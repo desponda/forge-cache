@@ -1,0 +1,9 @@
+*.db
+*.db-*
+*.sqlite*
+*.exe
+.env*
+node_modules/
+bazel-*/
+*.log
+*.tar.gz*
