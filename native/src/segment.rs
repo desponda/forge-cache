@@ -69,14 +69,14 @@ impl Segment {
     }
 
     pub fn append(&mut self, data: &[u8]) -> io::Result<Location> {
-        let offset = self.write_group(&[data])?;
+        let offset = self.append_slices(&[data])?;
         Ok(location(offset, data))
     }
 
     /// Explicit group commit. Return locations only after one successful sync.
     /// A failed group may leave an unpublished tail on disk.
     pub fn append_batch(&mut self, chunks: &[&[u8]]) -> io::Result<Vec<Location>> {
-        let mut offset = self.write_group(chunks)?;
+        let mut offset = self.append_slices(chunks)?;
         let mut locations = Vec::with_capacity(chunks.len());
         for data in chunks {
             locations.push(location(offset, data));
@@ -85,7 +85,10 @@ impl Segment {
         Ok(locations)
     }
 
-    fn write_group(&mut self, chunks: &[&[u8]]) -> io::Result<u64> {
+    /// Append 1–64 consecutive chunks (at most 4 MiB) and return their starting
+    /// offset after sync. Callers indexing the bytes must verify their own digests.
+    /// A failed write or sync requires reopening the segment.
+    pub fn append_slices(&mut self, chunks: &[&[u8]]) -> io::Result<u64> {
         if self.failed {
             return Err(Error::other("segment requires recovery"));
         }
@@ -361,6 +364,19 @@ mod read_many_tests {
             len: bytes.len() as u32,
             digest: Sha256::digest(bytes).into(),
         }
+    }
+
+    #[test]
+    fn raw_group_starts_after_existing_data_and_validates_before_writing() {
+        let mut file = segment(b"abcdefghi");
+        file.discard_unpublished_tail(3).unwrap();
+        assert!(file.append_slices(&[b"ok", b""]).is_err());
+        assert!(file.append_slices(&[b"ok", b"large"]).is_err());
+        assert_eq!(file.len(), 3);
+        assert_eq!(file.file.metadata().unwrap().len(), 3);
+        assert_eq!(file.append_slices(&[b"xy", b"1234"]).unwrap(), 3);
+        assert_eq!(file.read(&loc(3, b"xy")).unwrap(), b"xy");
+        assert_eq!(file.read(&loc(5, b"1234")).unwrap(), b"1234");
     }
 
     #[test]

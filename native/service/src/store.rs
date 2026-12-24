@@ -260,7 +260,7 @@ impl Store {
                             continue 'items;
                         };
                         next_end = n;
-                        missing.push(part);
+                        missing.push((hash, part));
                     }
                 }
                 objects
@@ -283,11 +283,17 @@ impl Store {
             } else {
                 64
             };
+            // Keep each digest paired with the immutable slice hashed above.
+            let mut slices = Vec::with_capacity(group_size.min(missing.len()));
             for group in missing.chunks(group_size) {
-                for loc in self.payload.append_batch(group)? {
+                slices.clear();
+                slices.extend(group.iter().map(|&(_, part)| part));
+                let mut offset = self.payload.append_slices(&slices)?;
+                for &(hash, part) in group {
                     chunks
-                        .insert(&loc.digest, (loc.offset, loc.len))
+                        .insert(&hash, (offset, part.len() as u32))
                         .map_err(Error::other)?;
+                    offset += part.len() as u64;
                 }
             }
             // A deduplicated put need not publish an unrelated, uncommitted tail.

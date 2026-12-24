@@ -565,3 +565,48 @@ fn orphan_cannot_alias_a_repeated_chunk_end() {
     assert_eq!(s.payload.len(), 262144);
     assert_eq!(s.get(key, data.len() as u64).unwrap().unwrap(), data);
 }
+
+#[test]
+fn batch_offsets_skip_rejected_and_reused_parts_across_groups() {
+    let dir = Dir::new();
+    let block = vec![7; 262144];
+    let shared = [block.as_slice(), b"tail"].concat();
+    let overflow = [block.as_slice(), b"oversized"].concat();
+    let keys: Vec<_> = (0..63u8).map(|n| [n]).collect();
+    let mut items: Vec<_> = keys.iter().map(|k| (digest(k), k.as_slice())).collect();
+    let key = digest(&block);
+    items.extend_from_slice(&[
+        (key, b"bad"),
+        (digest(&overflow), &overflow),
+        (key, &block),
+        (key, &block),
+        (digest(&shared), &shared),
+    ]);
+    let cap = (keys.len() + shared.len()) as u64;
+    let open = || Store::open(&dir.0, cap, 65, 66).unwrap();
+    let mut s = open();
+    let results = s.put_batch(&items).unwrap();
+    assert!(results[..63].iter().all(Result::is_ok));
+    assert_eq!(
+        results[63].as_ref().unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        results[64].as_ref().unwrap_err().kind(),
+        ErrorKind::StorageFull
+    );
+    assert!(results[65..].iter().all(Result::is_ok));
+    drop(s);
+    let s = open();
+    assert_eq!(s.audit(None).unwrap().end, cap);
+    assert_eq!(
+        s.get(digest(&shared), shared.len() as u64)
+            .unwrap()
+            .unwrap(),
+        shared
+    );
+    assert!(
+        !s.contains(digest(&overflow), overflow.len() as u64)
+            .unwrap()
+    );
+}

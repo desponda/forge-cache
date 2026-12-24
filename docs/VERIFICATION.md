@@ -112,6 +112,12 @@ A six-pair development run against 6dce0a5 used the same v1 request sequence and
 
 The grouped upload benefit was larger than the singleton change. Singleton upload p99 regressed. With only 128 calls per write trial this percentile is sensitive to individual stalls. Investigate concurrent singleton requests and durable sync cost on NVMe before drawing conclusions about sustained latency.
 
+### Chunk digest reuse
+
+Run the v1 comparison above against `aac72a5` to measure the cost of hashing new chunks again after sync. Compare server CPU per MiB of uploaded data and report wall time separately. The extra pass touches only new chunks, so repeated uploads exercise a different path. Disk sync can dominate small uploads.
+
+The service tests cover the 64-chunk group boundary with a rejected item and the 4 MiB boundary with repeated and shared chunks. They check the physical payload sequence, inject corruption into a later group and verify that a failed admission leaves no newly visible blob or appended prefix. The short-write test below covers failure after writing starts.
+
 ## Concurrent singleton uploads
 
 Run `python3 scripts/admit.py --concurrent BASELINE_BINARY CANDIDATE_BINARY` using the same environment as the serial test. Workload v2 uses one loopback channel, one outstanding singleton per lane, 64 warmups and 512 timed uploads. Each lane visits its own deterministic partition of distinct 60 KiB blobs. Each of six pairs rotates the order of 1, 4 and 8 lanes and alternates server order. Check all 36 rows, including 576 verified blobs per reopen. Compare medians of the trial statistics by lane count.

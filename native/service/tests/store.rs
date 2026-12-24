@@ -397,3 +397,56 @@ fn volume_restart_requires_a_complete_unmixed_native_pair() {
     fs::remove_file(dir.0.join("index.v1.redb")).unwrap();
     assert!(Store::open(&dir.0, 1 << 20, 8, 16).is_err());
 }
+
+#[test]
+fn multi_group_append_preserves_repeated_and_shared_chunks_on_rejection() {
+    use std::os::unix::fs::FileExt;
+
+    // These constant runs each cut at the CDC maximum. The first object
+    // owns block zero. The next appends 16 + 16 + 1 distinct full blocks
+    // and a short tail, with repeats spanning both group boundaries.
+    const BLOCK: usize = 256 << 10;
+    let blocks = |ids: &[u8]| ids.iter().flat_map(|&n| vec![n; BLOCK]).collect::<Vec<_>>();
+    let first = blocks(&[0]);
+    let mut data = blocks(&(1..=16).collect::<Vec<_>>());
+    data.extend(blocks(&[16, 0]));
+    data.extend(blocks(&(17..=33).collect::<Vec<_>>()));
+    data.extend(blocks(&[1, 17, 33]));
+    data.extend(b"tail");
+    let mut physical = blocks(&(0..=33).collect::<Vec<_>>());
+    physical.extend(b"tail");
+
+    let dir = Dir::new();
+    let open = || Store::open(&dir.0, (physical.len() + BLOCK) as u64, 4, 64).unwrap();
+    let path = dir.0.join("payload.v1.seg");
+    let mut db = open();
+    db.put(sha(&first), &first).unwrap();
+    db.put(sha(&data), &data).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), physical);
+    let shared = blocks(&[0, 33]);
+    db.put(sha(&shared), &shared).unwrap();
+    verify(&db, &data);
+    verify(&db, &shared);
+
+    // A new chunk fits, but its sibling is corrupt in the third group.
+    let file = OpenOptions::new().write(true).open(&path).unwrap();
+    let pos = (33 * BLOCK) as u64;
+    file.write_all_at(&[99], pos).unwrap();
+    let rejected = blocks(&[34, 33]);
+    let key = sha(&rejected);
+    assert_eq!(
+        db.put(key, &rejected).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert!(!db.contains(key, rejected.len() as u64).unwrap());
+    file.write_all_at(&[33], pos).unwrap();
+    drop(file);
+    drop(db);
+
+    let db = open();
+    assert!(db.get(key, rejected.len() as u64).unwrap().is_none());
+    assert_eq!(fs::read(path).unwrap(), physical);
+    verify(&db, &first);
+    verify(&db, &data);
+    verify(&db, &shared);
+}
