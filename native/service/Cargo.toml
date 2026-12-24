@@ -21,6 +21,9 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 serde_json = "1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
 [build-dependencies]
 tonic-prost-build = "0.14"
 protox = "0.9"

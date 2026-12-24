@@ -2,8 +2,11 @@
 //! digests and lengths. No queued entry establishes that bytes are present.
 use super::*;
 use std::ops::Bound::{Excluded, Unbounded};
+use std::time::Instant;
 
 const LIMIT: u64 = 65_536;
+// Read one additional row to reject an inconsistent length at the cap.
+const FULL_SCAN: usize = LIMIT as usize + 1;
 pub(super) const REPAIRS: TableDefinition<&Key, (u64, &Key)> = TableDefinition::new("repairs.v1");
 
 fn checksum(key: Key, size: u64) -> Key {
@@ -30,33 +33,124 @@ fn scan(
     tx: &redb::ReadTransaction,
     after: Option<Key>,
     limit: usize,
+    deadline: Option<Instant>,
     mut visit: impl FnMut(Key, u64),
 ) -> io::Result<()> {
-    let table = match tx.open_table(REPAIRS) {
+    let check_deadline = || {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(Error::new(ErrorKind::TimedOut, "repair snapshot timed out"));
+        }
+        Ok(())
+    };
+    check_deadline()?;
+    let table = tx.open_table(REPAIRS);
+    check_deadline()?;
+    let table = match table {
         Ok(table) => table,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
         Err(error) => return Err(Error::other(error)),
     };
-    if table.len().map_err(Error::other)? > LIMIT {
+    let count = table.len().map_err(Error::other)?;
+    if count > LIMIT {
         return Err(corrupt());
     }
     let start = after.as_ref().map_or(Unbounded, Excluded);
-    let rows = table
+    check_deadline()?;
+    let mut rows = table
         .range::<&Key>((start, Unbounded))
-        .map_err(Error::other)?;
-    for row in rows.take(limit) {
+        .map_err(Error::other)?
+        .take(limit);
+    let mut seen = 0;
+    loop {
+        check_deadline()?;
+        let Some(row) = rows.next() else {
+            break;
+        };
+        seen += 1;
+        if seen > count {
+            return Err(corrupt());
+        }
         let (key, value) = row.map_err(Error::other)?;
         let id = *key.value();
         visit(id, checked(id, value.value())?);
+    }
+    if after.is_none() && limit == FULL_SCAN && seen != count {
+        return Err(corrupt());
     }
     Ok(())
 }
 
 pub(super) fn audit(tx: &redb::ReadTransaction) -> io::Result<()> {
-    scan(tx, None, LIMIT as usize, |_, _| {})
+    scan(tx, None, FULL_SCAN, None, |_, _| {})
+}
+
+/// Read access to the current database without holding the outer store lock.
+pub struct RepairReader(Arc<Database>);
+
+impl RepairReader {
+    pub fn snapshot(&self) -> io::Result<RepairSnapshot> {
+        Ok(RepairSnapshot(self.0.begin_read().map_err(Error::other)?))
+    }
+}
+
+/// A single committed index revision. Drop promptly to let redb reuse pages.
+pub struct RepairSnapshot(redb::ReadTransaction);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RepairCount {
+    pub entries: u64,
+    pub logical_bytes: u64,
+}
+
+impl RepairSnapshot {
+    pub const CAPACITY: u64 = LIMIT;
+
+    /// Group validated rows with the caller's committed placement map.
+    pub fn counts(
+        self,
+        groups: usize,
+        deadline: Instant,
+        route: impl Fn(&[u8; 32]) -> usize,
+    ) -> io::Result<Vec<RepairCount>> {
+        if !(1..=8).contains(&groups) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid repair group count",
+            ));
+        }
+        let mut counts = vec![RepairCount::default(); groups];
+        let mut invalid_route = false;
+        scan(&self.0, None, FULL_SCAN, Some(deadline), |key, size| {
+            if let Some(group) = counts.get_mut(route(&key)) {
+                group.entries += 1;
+                group.logical_bytes += size;
+            } else {
+                invalid_route = true;
+            }
+        })?;
+        if invalid_route {
+            return Err(corrupt());
+        }
+        Ok(counts)
+    }
 }
 
 impl Store {
+    pub fn repair_reader(&self) -> io::Result<RepairReader> {
+        self.index()?;
+        Ok(RepairReader(self.db.clone()))
+    }
+
+    /// Recheck after creating the snapshot outside the store lock. A
+    /// concurrent failed commit could have fenced the database in between.
+    pub fn confirm_repair_reader(&self, reader: &RepairReader) -> io::Result<()> {
+        self.index()?;
+        if !Arc::ptr_eq(&self.db, &reader.0) {
+            return Err(Error::other("repair reader belongs to a different store"));
+        }
+        Ok(())
+    }
+
     /// One immediate transaction per changed batch. On capacity, invalid
     /// input or damaged metadata, no prefix of this batch is published.
     pub fn queue_repairs(&mut self, items: &[(Key, u64)]) -> io::Result<()> {
@@ -117,7 +211,7 @@ impl Store {
     pub fn pending_repairs(&self, after: Option<Key>) -> io::Result<Vec<(Key, u64)>> {
         let tx = self.index()?.begin_read().map_err(Error::other)?;
         let mut page = Vec::with_capacity(16);
-        scan(&tx, after, 16, |key, size| page.push((key, size)))?;
+        scan(&tx, after, 16, None, |key, size| page.push((key, size)))?;
         Ok(page)
     }
 
@@ -142,5 +236,148 @@ impl Store {
             }
         }
         self.commit(tx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::cas_dir::Dir;
+    use std::time::Duration;
+
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(10)
+    }
+
+    fn snapshot(store: &Store) -> RepairSnapshot {
+        let reader = store.repair_reader().unwrap();
+        let snapshot = reader.snapshot().unwrap();
+        store.confirm_repair_reader(&reader).unwrap();
+        snapshot
+    }
+
+    #[test]
+    fn repair_snapshot_uses_one_revision_and_rejects_corruption() {
+        let dir = Dir::new();
+        let mut store = Store::open(&dir.0, 1024, 4, 8).unwrap();
+        let route = |key: &Key| usize::from(key[0] & 1);
+        let a = [4; 32];
+        let b = [5; 32];
+        let c = [6; 32];
+        assert_eq!(
+            snapshot(&store).counts(2, deadline(), route).unwrap(),
+            [RepairCount::default(); 2]
+        );
+        store.queue_repairs(&[(a, 13), (b, 7), (a, 13)]).unwrap();
+        let previous = snapshot(&store);
+        store.complete_repair(a, 13).unwrap();
+        store.queue_repairs(&[(c, 3)]).unwrap();
+        let expected = |entries, logical_bytes| RepairCount {
+            entries,
+            logical_bytes,
+        };
+        assert_eq!(
+            previous.counts(2, deadline(), route).unwrap(),
+            [expected(1, 13), expected(1, 7)]
+        );
+        assert_eq!(
+            snapshot(&store).counts(2, deadline(), route).unwrap(),
+            [expected(1, 3), expected(1, 7)]
+        );
+        let tx = store.db.begin_write().unwrap();
+        tx.open_table(REPAIRS)
+            .unwrap()
+            .insert(&b, (8, &checksum(b, 7)))
+            .unwrap();
+        tx.commit().unwrap();
+        let error = snapshot(&store).counts(2, deadline(), route).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn repair_snapshot_counts_full_queue_and_rejects_over_capacity() {
+        let dir = Dir::new();
+        let store = Store::open(&dir.0, 1024, 4, 8).unwrap();
+        let insert = |start: u32, end: u32| {
+            let tx = store.db.begin_write().unwrap();
+            {
+                let mut table = tx.open_table(REPAIRS).unwrap();
+                for i in start..end {
+                    let mut key = [0; 32];
+                    key[..4].copy_from_slice(&i.to_be_bytes());
+                    let size = OBJECT_LIMIT as u64;
+                    table.insert(&key, (size, &checksum(key, size))).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        };
+        insert(0, 65_536);
+        assert_eq!(
+            snapshot(&store).counts(1, deadline(), |_| 0).unwrap(),
+            [RepairCount {
+                entries: 65_536,
+                logical_bytes: 1 << 40
+            }]
+        );
+        insert(65_536, 65_537);
+        let error = snapshot(&store).counts(1, deadline(), |_| 0).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn repair_snapshot_does_not_hold_the_store_lock_and_stops_on_deadline() {
+        use std::{
+            sync::{RwLock, mpsc},
+            thread,
+        };
+
+        let dir = Dir::new();
+        let mut store = Store::open(&dir.0, 1024, 4, 8).unwrap();
+        store.queue_repairs(&[([1; 32], 15)]).unwrap();
+        let store = RwLock::new(store);
+        let reader = store.read().unwrap().repair_reader().unwrap();
+        let pending = reader.snapshot().unwrap();
+        store
+            .read()
+            .unwrap()
+            .confirm_repair_reader(&reader)
+            .unwrap();
+        let (scanning, entered) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        thread::scope(|scope| {
+            let task = scope.spawn(move || {
+                pending.counts(1, deadline(), |_| {
+                    scanning.send(()).unwrap();
+                    paused.recv_timeout(Duration::from_secs(5)).unwrap();
+                    0
+                })
+            });
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+            let written = store.try_write().unwrap().queue_repairs(&[([2; 32], 20)]);
+            resume.send(()).unwrap();
+            written.unwrap();
+            assert_eq!(
+                task.join().unwrap().unwrap(),
+                [RepairCount {
+                    entries: 1,
+                    logical_bytes: 15
+                }]
+            );
+        });
+        let error = reader
+            .snapshot()
+            .unwrap()
+            .counts(1, Instant::now(), |_| 0)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert_eq!(
+            snapshot(&store.read().unwrap())
+                .counts(1, deadline(), |_| 0)
+                .unwrap(),
+            [RepairCount {
+                entries: 2,
+                logical_bytes: 35
+            }]
+        );
     }
 }

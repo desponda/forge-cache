@@ -76,12 +76,20 @@
           </dl>
         </div>
         <div>
-          <h3>Observed file lengths</h3>
+          <h3>Observed storage</h3>
+          <h4>Payload segment</h4>
           <dl>
-            <div><dt>Payload segment</dt><dd id="observedSegmentBytes"></dd></div>
-            <div><dt>Metadata index</dt><dd id="observedIndexBytes"></dd></div>
+            <div><dt>Apparent length</dt><dd id="observedSegmentBytes"></dd></div>
+            <div><dt>Allocated bytes</dt><dd id="allocatedSegmentBytes"></dd></div>
+            <div><dt>Filesystem available</dt><dd id="availableSegmentBytes"></dd></div>
           </dl>
-          <p>Sampled separately when opening the snapshot. Check the filesystem for free space.</p>
+          <h4>Metadata index</h4>
+          <dl>
+            <div><dt>Apparent length</dt><dd id="observedIndexBytes"></dd></div>
+            <div><dt>Allocated bytes</dt><dd id="allocatedIndexBytes"></dd></div>
+            <div><dt>Filesystem available</dt><dd id="availableIndexBytes"></dd></div>
+          </dl>
+          <p>Sampled at refresh. Files sharing a filesystem draw from the same pool.</p>
         </div>
       </div>
     </section>

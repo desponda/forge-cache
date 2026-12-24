@@ -1,6 +1,8 @@
 use crate::Backend;
 use crate::metrics::BatchReads;
-use forge_service::store::inventory::{FileLengths, Kind, Quota, Snapshot, Summary};
+use forge_service::store::inventory::{
+    FileObservation, Kind, Quota, Snapshot, StorageObservation, Summary,
+};
 use http_body_util::Full;
 use hyper::{
     Method, Request, Response, StatusCode as Code,
@@ -28,7 +30,7 @@ struct Session {
     page: usize,
     expires: Instant,
     snapshot: Snapshot,
-    files: FileLengths,
+    files: StorageObservation,
 }
 impl Session {
     fn cursor(&self) -> String {
@@ -58,7 +60,14 @@ fn quota(q: Quota) -> Value {
     })
 }
 
-fn capacity(s: &Summary, files: FileLengths) -> Result<Value, Code> {
+fn observed_storage(file: FileObservation) -> Value {
+    json!({
+        "allocatedBytes": file.allocated_bytes.map(|n| n.to_string()),
+        "filesystemAvailableBytes": file.filesystem_available_bytes.map(|n| n.to_string()),
+    })
+}
+
+fn capacity(s: &Summary, files: StorageObservation) -> Result<Value, Code> {
     let indexed = s.indexed_bytes.ok_or(Code::INTERNAL_SERVER_ERROR)?;
     let gaps = s.committed_end - indexed;
     Ok(json!({
@@ -82,8 +91,12 @@ fn capacity(s: &Summary, files: FileLengths) -> Result<Value, Code> {
             "actionResultBytes": s.action_bytes.to_string(),
         },
         "observedFileLengths": {
-            "segmentBytes": files.segment.map(|n| n.to_string()),
-            "indexBytes": files.index.map(|n| n.to_string()),
+            "segmentBytes": files.segment.apparent_bytes.map(|n| n.to_string()),
+            "indexBytes": files.index.apparent_bytes.map(|n| n.to_string()),
+        },
+        "observedStorage": {
+            "segment": observed_storage(files.segment),
+            "index": observed_storage(files.index),
         },
     }))
 }
@@ -96,7 +109,7 @@ impl Dashboard {
             .map_err(|_| Code::SERVICE_UNAVAILABLE)
     }
 
-    fn observe_files(&self) -> Result<FileLengths, Code> {
+    fn observe_files(&self) -> Result<StorageObservation, Code> {
         let files = self
             .store
             .try_read()

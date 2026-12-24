@@ -105,6 +105,7 @@ fn uncertain_repair_updates_fence_until_reopen() {
             let mut db = open();
             db.queue_repairs(&[entry(1), entry(2)]).unwrap();
             let fault = inject(&mut db, &dir.0);
+            let reader = db.repair_reader().unwrap();
             fault.arm(1, timing);
             let result = if removing {
                 db.complete_repair(entry(1).0, 1)
@@ -112,9 +113,12 @@ fn uncertain_repair_updates_fence_until_reopen() {
                 db.queue_repairs(&[entry(3), entry(4)])
             };
             assert!(result.is_err() && fault.fired());
+            assert!(db.confirm_repair_reader(&reader).is_err());
+            assert!(db.repair_reader().is_err());
             assert!(db.pending_repairs(None).is_err());
             assert!(db.queue_repairs(&[entry(4)]).is_err());
             assert!(db.complete_repair(entry(2).0, 1).is_err());
+            drop(reader);
             drop(db);
             let mut db = open();
             let recovered = db.pending_repairs(None).unwrap();

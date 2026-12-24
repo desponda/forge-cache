@@ -5,6 +5,7 @@ use super::{
 };
 use redb::{ReadableTable, ReadableTableMetadata, TableError};
 use std::io::{self, Error, ErrorKind};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,25 +68,56 @@ pub struct InventoryFiles {
     pub(super) index: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FileObservation {
+    pub apparent_bytes: Option<u64>,
+    pub allocated_bytes: Option<u64>,
+    pub filesystem_available_bytes: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FileLengths {
-    pub segment: Option<u64>,
-    pub index: Option<u64>,
+pub struct StorageObservation {
+    pub segment: FileObservation,
+    pub index: FileObservation,
 }
 
 impl InventoryFiles {
-    /// Sample apparent lengths at the owner's private store paths. Call outside
-    /// the store lock. These observations are independent of the redb revision.
-    pub fn observe(&self) -> FileLengths {
-        fn length(path: &Path) -> Option<u64> {
-            let metadata = path.metadata().ok()?;
-            metadata.is_file().then_some(metadata.len())
-        }
-        FileLengths {
-            segment: length(&self.segment),
-            index: length(&self.index),
+    /// Observe the files and their backing filesystems outside the store lock.
+    /// Each path lookup is independent of the redb revision.
+    pub fn observe(&self) -> StorageObservation {
+        StorageObservation {
+            segment: observe_file(&self.segment),
+            index: observe_file(&self.index),
         }
     }
+}
+
+fn observe_file(path: &Path) -> FileObservation {
+    let Ok(metadata) = path.metadata() else {
+        return FileObservation::default();
+    };
+    if !metadata.is_file() {
+        return FileObservation::default();
+    }
+    FileObservation {
+        apparent_bytes: Some(metadata.len()),
+        // st_blocks uses 512-byte units. The filesystem's allocation
+        // granularity and preferred I/O size can differ.
+        allocated_bytes: metadata.blocks().checked_mul(512),
+        filesystem_available_bytes: super::space::filesystem_available(path).ok(),
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn available_bytes(
+    available_blocks: u64,
+    blocks: u64,
+    fragment_size: u64,
+) -> Option<u64> {
+    if fragment_size == 0 || available_blocks > blocks {
+        return None;
+    }
+    available_blocks.checked_mul(fragment_size)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -552,7 +584,10 @@ mod tests {
         assert_eq!(after.bytes_quota, quota(3 * BLOCK + 12, 3 * BLOCK + 12));
         assert_eq!(after.objects_quota, quota(5, 4));
         assert_eq!(after.parts_quota, quota(6, 5));
-        assert_eq!(db.inventory_files().observe().segment, Some(3 * BLOCK + 8));
+        assert_eq!(
+            db.inventory_files().observe().segment.apparent_bytes,
+            Some(3 * BLOCK + 8)
+        );
         assert_eq!(*pinned.summary(), before);
         let old_action = pinned.page(32).unwrap().entries.pop().unwrap();
         assert_eq!(old_action.bytes, 2);
@@ -579,11 +614,15 @@ mod tests {
         std::fs::write(dir.0.join("payload.v1.seg"), b"").unwrap();
         assert!(db.get(digest(b"abc"), 3).is_err());
         let observed = db.inventory_files().observe();
-        assert_eq!(observed.segment, Some(0));
+        assert_eq!(observed.segment.apparent_bytes, Some(0));
+        let index = dir.0.join("index.v1.redb").metadata().unwrap();
+        assert_eq!(observed.index.apparent_bytes, Some(index.len()));
+        assert_eq!(observed.index.allocated_bytes, Some(index.blocks() * 512));
         assert_eq!(
-            observed.index,
-            Some(dir.0.join("index.v1.redb").metadata().unwrap().len())
+            observe_file(&dir.0.join("missing")),
+            FileObservation::default()
         );
+        assert_eq!(observe_file(&dir.0), FileObservation::default());
         assert_eq!(
             db.cas_page_after(None).unwrap().entries[0].digest,
             digest(b"abc")
@@ -591,6 +630,15 @@ mod tests {
         let mut page = db.inventory().unwrap();
         assert_eq!(page.summary().bytes_quota, quota(1024, 3));
         assert_eq!(page.page(1).unwrap().entries[0].digest, digest(b"abc"));
+    }
+
+    #[test]
+    fn filesystem_headroom_preserves_zero_and_rejects_invalid_counts() {
+        assert_eq!(available_bytes(0, 4096, 512), Some(0));
+        assert_eq!(available_bytes(123, 999, 4096), Some(503808));
+        assert_eq!(available_bytes(1, 3, 0), None);
+        assert_eq!(available_bytes(3, 1, 512), None);
+        assert_eq!(available_bytes(u64::MAX, u64::MAX, 512), None);
     }
 
     #[test]
