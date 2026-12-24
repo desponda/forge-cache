@@ -60,7 +60,7 @@ metadata:
   labels: {{ $labels | toJson }}
 spec:
   serviceName: {{ $name }}
-  replicas: 1
+  replicas: {{ ternary 0 1 .Values.lifecycle.maintenance }}
   {{- if not $storage.existingClaim }}
   persistentVolumeClaimRetentionPolicy:
     whenDeleted: Retain
@@ -72,6 +72,7 @@ spec:
     metadata:
       labels: {{ $labels | toJson }}
     spec:
+      terminationGracePeriodSeconds: {{ int .Values.lifecycle.terminationGracePeriodSeconds }}
       automountServiceAccountToken: false
       enableServiceLinks: false
       nodeSelector: {{ merge (dict "kubernetes.io/os" "linux") .Values.nodeSelector | toJson }}
@@ -108,6 +109,10 @@ spec:
                   exit 1
                 fi
               done
+              if [ ! -s "$1/index.v1.redb" ]; then
+                printf 'Expected a nonempty index.v1.redb. Verify the store was restored as a pair.\n' >&2
+                exit 1
+              fi
             - forge-store-check
             - /data
           securityContext:

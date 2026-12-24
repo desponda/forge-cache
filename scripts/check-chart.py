@@ -1,6 +1,7 @@
 """Render the local Helm chart without a kubeconfig or cluster."""
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 import yaml
@@ -9,15 +10,19 @@ import yaml
 chart = Path(__file__).resolve().parents[1] / "deploy/helm/forge-cache"
 
 
-def render(*args):
-    raw = subprocess.check_output(["helm", "template", "ci", str(chart), *args])
+def manifest(*args):
+    return subprocess.check_output(["helm", "template", "ci", str(chart), *args])
+
+
+def render(*args, replicas=1):
+    raw = manifest(*args)
     docs = list(yaml.safe_load_all(raw))
     assert sorted(d["kind"] for d in docs) == ["Service", "StatefulSet"]
     service, workload = sorted(docs, key=lambda d: d["kind"])
     assert "ports" not in service["spec"]
     assert service["spec"].get("type", "ClusterIP") == "ClusterIP"
     spec = workload["spec"]
-    assert spec["replicas"] == 1
+    assert spec["replicas"] == replicas
     assert service["spec"]["clusterIP"] == "None"
     assert service["metadata"]["name"] == spec["serviceName"]
     assert service["spec"]["selector"] == spec["selector"]["matchLabels"] == spec["template"]["metadata"]["labels"]
@@ -32,8 +37,9 @@ def render(*args):
     assert pod["automountServiceAccountToken"] is False
     assert pod["nodeSelector"]["kubernetes.io/os"] == "linux"
     container, = pod["containers"]
-    assert container.get("command") == ["forge-service"]
-    assert container.get("args") == ["/data", "9092"]
+    assert container["command"] == ["forge-service"]
+    assert container["args"] == ["/data", "9092"]
+    assert "preStop" not in container.get("lifecycle", {})
     assert container["readinessProbe"] == {
         "exec": {"command": ["forge-service", "check"]},
         "timeoutSeconds": 5, "periodSeconds": 15,
@@ -55,6 +61,7 @@ spec, pod, container, env = render("--kube-version", "1.27.0")
 assert container["image"] == "forge-cache:rust-dev"
 assert container["imagePullPolicy"] == "Never"
 assert container["terminationMessagePolicy"] == "FallbackToLogsOnError"
+assert pod["terminationGracePeriodSeconds"] == 45
 assert "startupProbe" not in container
 assert "initContainers" not in pod
 assert spec["persistentVolumeClaimRetentionPolicy"] == {"whenDeleted": "Retain", "whenScaled": "Retain"}
@@ -63,6 +70,14 @@ claim, = spec["volumeClaimTemplates"]
 assert claim["spec"]["accessModes"] == ["ReadWriteOnce"]
 assert "storageClassName" not in claim["spec"]
 assert claim["spec"]["resources"]["requests"]["storage"] == "8Gi"
+active_spec = spec
+maintenance_spec, maintenance_pod, _, _ = render("--set", "lifecycle.maintenance=true", replicas=0)
+assert maintenance_spec == {**active_spec, "replicas": 0}
+assert maintenance_pod["terminationGracePeriodSeconds"] == 45
+_, pod, _, _ = render("--set", "lifecycle.terminationGracePeriodSeconds=35")
+assert pod["terminationGracePeriodSeconds"] == 35
+_, pod, _, _ = render("--set", "lifecycle.terminationGracePeriodSeconds=75")
+assert pod["terminationGracePeriodSeconds"] == 75
 spec, pod, container, env = render(
     "--set", "cache.maxMiB=8192,cache.maxObjects=500000,cache.maxParts=2000000",
     "--set", "storage.className=local-nvme,storage.size=32Gi",
@@ -77,6 +92,10 @@ assert container["resources"]["requests"]["cpu"] == 2
 spec, pod, _, _ = render("--set", "storage.existingClaim=private-cache")
 assert "volumeClaimTemplates" not in spec
 assert pod["volumes"][0]["persistentVolumeClaim"]["claimName"] == "private-cache"
+maintained_claim, _, _, _ = render(
+    "--set", "storage.existingClaim=private-cache,lifecycle.maintenance=true", replicas=0,
+)
+assert maintained_claim == {**spec, "replicas": 0}
 
 # Inventory alone scans occupancy without enabling reference tracking or eviction.
 _, _, _, env = render("--set", "inventory.enabled=true,inventory.port=9094,cache.maxParts=262145")
@@ -125,6 +144,7 @@ with TemporaryDirectory() as directory:
         ("partial", "index.v1.redb"),
         ("directory", "index.v1.redb"),
         ("symlink", "index.v1.redb"),
+        ("empty-index", "index.v1.redb"),
         ("complete", None),
     ]:
         store = Path(directory) / state
@@ -137,6 +157,8 @@ with TemporaryDirectory() as directory:
             index.mkdir()
         if state == "symlink":
             index.symlink_to(payload)
+        if state == "empty-index":
+            index.touch()
         if state == "complete":
             index.write_bytes(b"fixture")
         command = guard["command"] + guard["args"][:-1] + [str(store)]
@@ -151,6 +173,72 @@ spec, pod, _, _ = render("--set", "storage.existingClaim=private-cache,storage.r
 assert "volumeClaimTemplates" not in spec
 assert "persistentVolumeClaimRetentionPolicy" not in spec
 assert pod["initContainers"][0]["volumeMounts"] == guard["volumeMounts"]
+
+# Run the operator preflight on real Helm output. A saved rollback manifest
+# travels through the same comparison as an upgrade preview.
+with TemporaryDirectory() as directory:
+    preflight = chart.parent / "check-owner-storage.py"
+    inputs = {}
+    for name, settings in [
+        ("serving", None),
+        ("maintenance", "lifecycle.maintenance=true,storage.requireExistingStore=true"),
+        ("resumed", "storage.requireExistingStore=true,image.ref=forge-cache:candidate"),
+        ("generated-size", "storage.size=16Gi"),
+        ("generated-class", "storage.className=another-class"),
+        ("generated-mode", "storage.accessMode=ReadWriteOncePod"),
+        ("supplied", "storage.existingClaim=private-cache"),
+        ("supplied-maintenance", "storage.existingClaim=private-cache,lifecycle.maintenance=true"),
+        ("supplied-different", "storage.existingClaim=other-cache"),
+    ]:
+        options = ["--kube-version", "1.29.0", "--is-upgrade"]
+        if settings:
+            options.extend(["--set", settings])
+        current = Path(directory) / f"{name}.yaml"
+        current.write_bytes(manifest(*options))
+        inputs[name] = current
+
+    unsafe = list(yaml.safe_load_all(inputs["serving"].read_bytes()))
+    owner = next(doc for doc in unsafe if doc["kind"] == "StatefulSet")
+    owner["spec"]["persistentVolumeClaimRetentionPolicy"]["whenScaled"] = "Delete"
+    inputs["deleting"] = Path(directory) / "deleting.yaml"
+    inputs["deleting"].write_text(yaml.safe_dump_all(unsafe))
+    del owner["spec"]["persistentVolumeClaimRetentionPolicy"]
+    inputs["legacy"] = Path(directory) / "legacy.yaml"
+    inputs["legacy"].write_text(yaml.safe_dump_all(unsafe))
+    owner["metadata"]["name"] = "forge-other"
+    inputs["different-owner"] = Path(directory) / "different-owner.yaml"
+    inputs["different-owner"].write_text(yaml.safe_dump_all(unsafe))
+    owner["metadata"]["name"] = "forge-ci"
+    cache, = owner["spec"]["template"]["spec"]["containers"]
+    cache["volumeMounts"][0]["subPath"] = "other-store"
+    inputs["subpath"] = Path(directory) / "subpath.yaml"
+    inputs["subpath"].write_text(yaml.safe_dump_all(unsafe))
+
+    for current, target, failure in [
+        ("serving", "maintenance", None),
+        ("maintenance", "resumed", None),
+        ("resumed", "serving", None),
+        ("resumed", "legacy", None),
+        ("supplied", "supplied-maintenance", None),
+        ("serving", "generated-size", "storage selection changed"),
+        ("serving", "generated-class", "storage selection changed"),
+        ("serving", "generated-mode", "storage selection changed"),
+        ("serving", "supplied", "storage selection changed"),
+        ("supplied", "serving", "storage selection changed"),
+        ("supplied", "supplied-different", "storage selection changed"),
+        ("serving", "deleting", "must retain the generated claim"),
+        ("serving", "different-owner", "same StatefulSet and namespace"),
+        ("serving", "subpath", "data volume directly at /data"),
+    ]:
+        outcome = subprocess.run(
+            [sys.executable, str(preflight), str(inputs[current]), str(inputs[target])],
+            capture_output=True, text=True, timeout=5,
+        )
+        if failure:
+            assert outcome.returncode == 1 and failure in outcome.stderr, (target, outcome.stderr)
+        else:
+            assert outcome.returncode == 0 and "unchanged" in outcome.stdout, (target, outcome.stderr)
+
 invalid = [
     "hostNetwork=true", "grpc.bind=0.0.0.0", "replicaCount=2", "cache.maxMiB=-1", "cache.maxMiB=0.5",
     "cache.maxParts=9007199254740992", "cache.maxMib=10", "storage.size=0Gi",
@@ -164,6 +252,8 @@ invalid = [
     "storage.reserveMiB=0",
     "probes.startupFailureThreshold=-1", "probes.startupFailureThreshold=721",
     "probes.liveness=true",
+    "lifecycle.maintenance=1", "lifecycle.terminationGracePeriodSeconds=34",
+    "lifecycle.terminationGracePeriodSeconds=301", "lifecycle.terminationGracePeriodSeconds=35.5",
     "tolerations[0].operator=In", "tolerations[0].effects=NoSchedule",
 ]
 for setting in invalid:

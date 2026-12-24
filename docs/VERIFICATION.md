@@ -690,3 +690,7 @@ Run `node scripts/native-reconcile.mjs native/service/target/debug/forge-service
 Run `node scripts/native-stall.mjs native/service/target/debug/forge-service` on Linux with Node 24. The fixture pauses a connected owner, acknowledges a batch after its deadline and checks a second batch, ByteStream upload, action publication, presence and upload status within four seconds total. It then pauses a second owner, requires refusal and verifies automatic recovery after resumption.
 
 In one ARM64 Linux VM debug run against `2e2dd3d`, the second batch alone took 5,012 ms and failed the budget. With cooldown the first request took 5,015 ms and the five subsequent operations took 68 ms combined. This is a deterministic process suspension scenario with tiny payloads. It provides no sustained throughput or tail latency estimate.
+
+## Native shutdown
+
+Run `node scripts/native-shutdown.mjs native/service/target/debug/forge-service` on Linux. The fixture requires an admitted upload to survive SIGTERM, verifies clean exit and reopens the store to check the exact bytes. It also exercises idle frontend and router shutdown. Run `python3 scripts/check-service-image.py --self-test` for offline harness checks. Mocked Docker tests do not verify a built image.

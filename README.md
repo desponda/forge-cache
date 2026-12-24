@@ -114,3 +114,5 @@ Enable [bounded frontend RAM caching](docs/FRONTEND_RAM.md) for frequently repea
 Use [live reconciliation](docs/RECONCILE.md) to restore missing immutable copies while the router serves requests.
 
 [Mirror restart handling](docs/decisions/0009-rolling-restarts.md) includes a bounded cooldown for a connected owner that stops responding.
+
+See [single-owner maintenance](docs/OPERATIONS.md) for scale-to-zero upgrades and graceful shutdown, and [local image checks](docs/IMAGE_SMOKE.md) for container verification.

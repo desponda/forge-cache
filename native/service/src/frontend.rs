@@ -32,6 +32,7 @@ struct Frontend {
 }
 
 pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
+    let mut shutdown = crate::shutdown::Shutdown::install()?;
     if owner == 0 || owner == port {
         return Err("expected a nonzero owner port distinct from the frontend".into());
     }
@@ -64,8 +65,11 @@ pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
     };
     let mut frontend = Frontend::new(owner::Owner::new(endpoint, owner), share);
     frontend.ram = ram;
+    if shutdown.requested().await {
+        return Ok(());
+    }
     println!("{address}");
-    crate::serve(listener, frontend, None, None).await?;
+    crate::serve(shutdown, listener, frontend, None, None).await?;
     Ok(())
 }
 
