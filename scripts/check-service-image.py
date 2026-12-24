@@ -49,7 +49,7 @@ def inspect_local_image(image: str) -> tuple[str, dict]:
         raise CheckFailure(f"could not inspect local image {image!r}") from exc
     config = record.get("Config") or {}
     image_id = record.get("Id")
-    if config.get("Cmd") != ["forge-service", "/data", "9092"]:
+    if config.get("Entrypoint") or config.get("Cmd") != ["forge-service", "/data", "9092"]:
         raise CheckFailure("image command does not match deploy/Dockerfile")
     user = config.get("User", "")
     if not user or not image_id:
@@ -222,6 +222,14 @@ def self_test() -> None:
     with mock.patch(__name__ + ".docker", return_value=json.dumps([image])):
         image_id, config = inspect_local_image("local-tag")
         assert image_id == image["Id"] and config["User"] == "1000:1000"
+    wrapped = {**image, "Config": {**image["Config"], "Entrypoint": ["sh", "-c"]}}
+    with mock.patch(__name__ + ".docker", return_value=json.dumps([wrapped])):
+        try:
+            inspect_local_image("wrapped")
+        except CheckFailure as exc:
+            assert "does not match" in str(exc)
+        else:
+            raise AssertionError("entrypoint wrapper must fail closed")
     wrong = {"Id": "sha256:" + "b" * 64, "Config": {"Cmd": ["sh"], "User": "1000"}}
     with mock.patch(__name__ + ".docker", return_value=json.dumps([wrong])):
         try:

@@ -199,6 +199,15 @@ with TemporaryDirectory() as directory:
 
     unsafe = list(yaml.safe_load_all(inputs["serving"].read_bytes()))
     owner = next(doc for doc in unsafe if doc["kind"] == "StatefulSet")
+    for name, field, value in (("ordinal", "ordinals", {"start": 1}), ("multiple", "replicas", 2)):
+        original = owner["spec"].get(field)
+        owner["spec"][field] = value
+        inputs[name] = Path(directory) / f"{name}.yaml"
+        inputs[name].write_text(yaml.safe_dump_all(unsafe))
+        if original is None:
+            del owner["spec"][field]
+        else:
+            owner["spec"][field] = original
     owner["spec"]["persistentVolumeClaimRetentionPolicy"]["whenScaled"] = "Delete"
     inputs["deleting"] = Path(directory) / "deleting.yaml"
     inputs["deleting"].write_text(yaml.safe_dump_all(unsafe))
@@ -226,6 +235,8 @@ with TemporaryDirectory() as directory:
         ("serving", "supplied", "storage selection changed"),
         ("supplied", "serving", "storage selection changed"),
         ("supplied", "supplied-different", "storage selection changed"),
+        ("serving", "ordinal", "single owner at ordinal zero"),
+        ("serving", "multiple", "single owner at ordinal zero"),
         ("serving", "deleting", "must retain the generated claim"),
         ("serving", "different-owner", "same StatefulSet and namespace"),
         ("serving", "subpath", "data volume directly at /data"),

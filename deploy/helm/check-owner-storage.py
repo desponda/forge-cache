@@ -19,6 +19,8 @@ def owner_storage(path):
     if metadata.get("labels", {}).get("app.kubernetes.io/name") != "forge-cache":
         raise ValueError(f"{path} does not describe a Forge Cache StatefulSet")
     spec = owner["spec"]
+    if spec.get("ordinals", {}).get("start", 0) != 0 or spec.get("replicas", 1) not in (0, 1):
+        raise ValueError(f"{path} must select a single owner at ordinal zero or suspend it")
     pod = spec["template"]["spec"]
     containers = [container for container in pod["containers"] if container["name"] == "cache"]
     if len(containers) != 1:
