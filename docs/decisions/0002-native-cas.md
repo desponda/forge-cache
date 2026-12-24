@@ -25,3 +25,28 @@ The fixture caps a logical object at 16 MiB, segment length at 64 MiB, objects a
 After an interrupted write, stop the service and retain the original index, WAL and segment together. Only use this operation with the authoritative index. An older, internally consistent backup can omit acknowledged objects. If the index is stale or its history is uncertain, preserve the directory and start a fresh cache instead.
 
 Run `native/target/debug/forge-cas DIR reclaim-tail` to check SQLite integrity, references, extent overlap and every object's contents under exclusive ownership. The command shortens and syncs the file only after checking the entire committed view. It prints the reduction in file length. This is not a device space measurement. Repeating it after success should return zero. If interrupted or a sync fails, reopen and verify again. This maintenance pass may scan substantially more logical bytes than the physical segment size. It never runs on a read and cannot recover gaps before the last live chunk.
+
+## Bound the cost of admission accounting
+
+The sole writer caches committed object and part counts in memory. Under BEGIN IMMEDIATE, check [data_version](https://sqlite.org/pragma.html#pragma_data_version) on the same connection. Recount on first use, after an external commit or after a failed commit. Install the exact increment only after successful publication. A duplicate increments neither count. A failed PUT still charges any appended bytes.
+
+Only the shipped schema is supported. SQLite does not change this version for writes on the same connection. Custom triggers that mutate manifests would invalidate accounting. Future eviction or repair on this connection must maintain or invalidate the totals. Persistent counters would add another metadata mutation and require a migration.
+
+### Admission v1
+
+From native/ run `cargo build --release --locked --example admission`, then `taskset -c 3 target/release/examples/admission`. For the baseline copy the example alone into 5aafcb2. Run baseline, candidate, candidate, baseline. Each invocation rotates three starting populations across three rounds. The shared host ran Debian 13, Linux 6.18.64, Rust 1.100.1, Xeon Platinum 8573C, 18,440,076 KiB visible RAM and overlayfs.
+
+Each fresh 128 MiB segment allows 131,072 objects and parts each. Seed distinct 1 KiB objects directly in one transaction outside timing. Seed 42 with a unique little-endian prefix. Warm with a GET miss for each timed key. Then run 256 serial new PUTs with WAL/FULL, including the first recount. After reopening, check every new object and sample existing data. Thread CPU comes from Linux schedstat. Device writes are unknown.
+
+Median across six trials in microseconds, with ranges for p50. Tail estimates use only 256 samples per trial. Full trial summaries accompany the PR.
+
+| Seeded | Counts | p50 (range) | p95 | p99 | Mean CPU per PUT |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 0 | Scan | 813 (759–1624) | 1677 | 3267 | 244 |
+| 0 | Cached | 784 (719–797) | 1622 | 2593 | 223 |
+| 4096 | Scan | 866 (785–990) | 2371 | 5058 | 329 |
+| 4096 | Cached | 761 (730–773) | 1400 | 2829 | 235 |
+| 65536 | Scan | 3579 (3345–5417) | 6777 | 16316 | 3102 |
+| 65536 | Cached | 808 (804–861) | 2062 | 4884 | 299 |
+
+The largest case shows a clear reduction in CPU and latency here. Small-store ranges overlap. This workload omits eviction, multiple writers, HTTP and physical NVMe measurements.
