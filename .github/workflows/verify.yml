@@ -27,6 +27,13 @@ jobs:
           package-manager-cache: false
       - run: npm ci --ignore-scripts
       - run: node --test
+      - name: Native storage compatibility
+        if: runner.os == 'Linux'
+        working-directory: native
+        run: |
+          rustc --version
+          cargo test --locked
+          cargo run --release --locked --example chunk_bench
       - name: Linux Bazel gRPC and HTTP replay
         if: runner.os == 'Linux'
         run: |
