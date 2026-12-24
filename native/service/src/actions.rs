@@ -17,7 +17,7 @@ fn missing() -> Status {
 }
 
 // Bound the work of checking a hot action even when output references repeat.
-fn verify_outputs(store: &Store, result: &ActionResult) -> Result<(), Status> {
+fn dependencies(result: &ActionResult) -> Result<HashSet<([u8; 32], u64)>, Status> {
     if !result.output_directories.is_empty() || result.output_files.len() > ITEMS {
         return Err(missing());
     }
@@ -27,10 +27,6 @@ fn verify_outputs(store: &Store, result: &ActionResult) -> Result<(), Status> {
         let (key, size) = parse(d).map_err(|_| missing())?;
         if seen.insert((key, size)) {
             remaining = remaining.checked_sub(size).ok_or_else(missing)?;
-            store
-                .get(key, size)
-                .map_err(storage_error)?
-                .ok_or_else(missing)?;
         }
         Ok::<_, Status>(())
     };
@@ -40,7 +36,33 @@ fn verify_outputs(store: &Store, result: &ActionResult) -> Result<(), Status> {
     for d in result.stdout_digest.iter().chain(&result.stderr_digest) {
         verify(d)?;
     }
+    Ok(seen)
+}
+
+fn verify_outputs(store: &Store, result: &ActionResult) -> Result<(), Status> {
+    for (key, size) in dependencies(result)? {
+        store
+            .get(key, size)
+            .map_err(storage_error)?
+            .ok_or_else(missing)?;
+    }
     Ok(())
+}
+
+pub(crate) fn stored_dependencies(bytes: &[u8]) -> std::io::Result<Vec<([u8; 32], u64)>> {
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid stored action");
+    crate::codec::preflight::<ActionResult>(bytes).map_err(|_| invalid())?;
+    let result = ActionResult::decode(bytes).map_err(|_| invalid())?;
+    if !result.stdout_raw.is_empty()
+        || !result.stderr_raw.is_empty()
+        || result.output_files.iter().any(|f| !f.contents.is_empty())
+    {
+        return Err(invalid());
+    }
+    Ok(dependencies(&result)
+        .map_err(|_| invalid())?
+        .into_iter()
+        .collect())
 }
 
 #[tonic::async_trait]

@@ -121,29 +121,45 @@ impl Segment {
         Ok(start)
     }
 
-    #[cfg(feature = "reference")]
     pub(crate) fn has_readers(&self) -> bool {
         Arc::strong_count(&self.file) > 1
     }
 
-    // Only for the owning CAS after verifying its index under a writer fence.
-    #[cfg(feature = "reference")]
-    pub(crate) fn discard_unpublished_tail(&mut self, end: u64) -> io::Result<u64> {
+    /// Verify the segment state before an offline index audit.
+    pub fn validate_for_maintenance(&self) -> io::Result<()> {
         if self.failed {
             return Err(Error::other("segment requires recovery"));
         }
-        if end > self.end || self.file.metadata()?.len() != self.end {
+        if self.has_readers() {
+            return Err(Error::new(
+                ErrorKind::WouldBlock,
+                "segment readers still active",
+            ));
+        }
+        if self.file.metadata()?.len() != self.end {
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 "inconsistent segment length",
             ));
         }
-        let reclaimed = self.end - end;
+        Ok(())
+    }
+
+    /// Only the exclusive index owner may supply the verified end of all
+    /// durably published locations. The segment cannot verify reachability.
+    pub fn discard_unpublished_tail(&mut self, verified_end: u64) -> io::Result<u64> {
+        self.validate_for_maintenance()?;
+        let reclaimed = self.end.checked_sub(verified_end).ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidData,
+                "published end exceeds segment length",
+            )
+        })?;
         if reclaimed != 0 {
             self.failed = true;
-            self.file.set_len(end)?;
+            self.file.set_len(verified_end)?;
             self.file.sync_all()?;
-            self.end = end;
+            self.end = verified_end;
             self.failed = false;
         }
         Ok(reclaimed)
@@ -297,6 +313,48 @@ mod read_many_tests {
             len: bytes.len() as u32,
             digest: Sha256::digest(bytes).into(),
         }
+    }
+
+    #[test]
+    fn maintenance_requires_exclusive_ownership_and_never_extends() {
+        let mut file = segment(b"kepttail");
+        let reader = file.reader().unwrap();
+        assert_eq!(
+            file.validate_for_maintenance().unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        assert!(file.discard_unpublished_tail(4).is_err());
+        assert_eq!(reader.read(&loc(4, b"tail")).unwrap(), b"tail");
+        drop(reader);
+
+        assert!(file.discard_unpublished_tail(9).is_err());
+        assert_eq!(file.file.metadata().unwrap().len(), 8);
+        assert_eq!(file.discard_unpublished_tail(4).unwrap(), 4);
+        assert_eq!(file.discard_unpublished_tail(4).unwrap(), 0);
+        assert_eq!(file.file.metadata().unwrap().len(), 4);
+        assert_eq!(file.read(&loc(0, b"kept")).unwrap(), b"kept");
+        assert_eq!(file.append(b"next").unwrap().offset, 4);
+        assert_eq!(file.discard_unpublished_tail(0).unwrap(), 8);
+        assert!(file.is_empty());
+    }
+
+    #[test]
+    fn maintenance_rejects_changed_length_or_uncertain_io() {
+        for actual in [2, 6] {
+            let mut file = segment(b"data");
+            file.file.set_len(actual).unwrap();
+            assert_eq!(
+                file.validate_for_maintenance().unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            assert!(file.discard_unpublished_tail(3).is_err());
+            assert_eq!(file.file.metadata().unwrap().len(), actual);
+        }
+        let mut file = segment(b"data");
+        file.failed = true;
+        assert!(file.validate_for_maintenance().is_err());
+        assert!(file.discard_unpublished_tail(0).is_err());
+        assert_eq!(file.file.metadata().unwrap().len(), 4);
     }
 
     #[test]

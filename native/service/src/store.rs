@@ -486,3 +486,5 @@ fn verified_manifest_requires_the_same_ordered_chunks() {
     swap();
     assert_eq!(db.get(key, size).unwrap().unwrap(), data);
 }
+
+pub mod audit;

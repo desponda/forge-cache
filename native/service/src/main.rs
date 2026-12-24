@@ -262,6 +262,24 @@ fn limit(key: &str, default: u64) -> Result<u64, Box<dyn std::error::Error>> {
     }
 }
 
+fn open_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
+    Ok(Store::open(
+        Path::new(dir),
+        limit("FORGE_MAX_BYTES", 1 << 30)?,
+        limit("FORGE_MAX_OBJECTS", 65536)?,
+        limit("FORGE_MAX_PARTS", 262144)?,
+    )?)
+}
+
+fn existing_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
+    for file in ["payload.v1.seg", "index.v1.redb"] {
+        if !Path::new(dir).join(file).symlink_metadata()?.is_file() {
+            return Err("expected existing native store files".into());
+        }
+    }
+    open_store(dir)
+}
+
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
@@ -270,16 +288,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
         return Ok(());
     }
+    match args.as_slice() {
+        [_, cmd, op, dir] if cmd == "maintenance" && op == "trim" => {
+            let reclaimed = existing_store(dir)?.trim()?;
+            println!("reclaimed_bytes={reclaimed}");
+            return Ok(());
+        }
+        [_, cmd, op, dir, hash] if cmd == "maintenance" && op == "evict" => {
+            let (key, _) = parse(&api::Digest {
+                hash: hash.clone(),
+                size_bytes: 0,
+            })?;
+            match existing_store(dir)?.evict(key, actions::stored_dependencies)? {
+                Some((invalidations, reclaimed)) => println!(
+                    "evicted=1 invalidations={} reclaimed_bytes={}",
+                    invalidations, reclaimed
+                ),
+                None => println!("evicted=0 invalidations=0 reclaimed_bytes=0"),
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
     let [_, dir, port] = args.as_slice() else {
-        return Err("usage: forge-service DIR PORT | check".into());
+        return Err("usage: forge-service DIR PORT | check | maintenance evict DIR SHA256 | maintenance trim DIR".into());
     };
     let port: u16 = port.parse()?;
-    let store = Store::open(
-        Path::new(dir),
-        limit("FORGE_MAX_BYTES", 1 << 30)?,
-        limit("FORGE_MAX_OBJECTS", 65536)?,
-        limit("FORGE_MAX_PARTS", 262144)?,
-    )?;
+    let store = open_store(dir)?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     println!("{}", listener.local_addr()?);
     let cache = Cache {
