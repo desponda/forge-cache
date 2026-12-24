@@ -714,3 +714,13 @@ Use the [cold-wave fixture](RAM_COALESCING.md), [paired owner-call workload](RAM
 ## Process loss and background work
 
 Run the [restart matrix](RESTART_COST.md), [overlapping outages](STAGGER.md), [repair restart](REPAIR_RESUMPTION.md), [blocked queue comparison](REPAIR_FAIRNESS.md), [interrupted retry](RECLAIM_RESUME.md), [scrub contention](SCRUB_LOAD.md), [inventory expiry](CAPACITY.md) and [closed-output checks](MAINTENANCE_FENCES.md). The checkpoint fixture requires the debug build. Use release for timings.
+
+## Rust-only verification
+
+Run from the repository root on Linux with the locked dependencies cached.
+
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --test wire_contract --test process_lifecycle --test inventory_expiry --test slow_replica
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --test inventory_expiry -- --ignored
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --example bazel-evidence --example ram-load --example forge-verify
+
+The [inventory](INVENTORY_EXPIRY.md) and [slow replica](RUST_SLOW_REPLICA.md) checks use real time. Follow the [wire contract](WIRE_CONTRACT.md), [child lifecycle](RUST_PROCESS_HARNESS.md), [RAM workload](RAM_LOAD_RUST.md), [build context](TOOLING.md) and [Bazel replay](../native/service/examples/bazel-evidence/README.md) guides for detailed results and external tool requirements.

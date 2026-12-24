@@ -20,4 +20,6 @@ The Rust client opens a separate Tonic channel per lane and polls each burst on 
 
 The focused tests compare the complete corpus and schedule against the Node fingerprint and check phase expectations, loopback startup parsing, metric counter parsing and byte validation.
 
-Two alternating pairs per client verified 720 replies each against the same ARM64 macOS compatibility debug service from `2a32053`. The workload fingerprints, per-phase read counts, traffic-class counts and owner-call deltas matched. The compatibility build used a temporary pathname-socket adaptation for the Linux-only cluster diagnostics module. This check did not measure Linux RSS or establish timing parity. A local control that ignored second-hit failed on the warmup owner count, and an interrupted startup reaped its child and removed the trial directory.
+## Linux workload comparison
+
+The Rust client ran two alternating release pairs on ARM64 Linux 7.3.9 with four virtual CPUs, 4 GB RAM and tmpfs. The workload hash matched the [Node mixed-v2 run](RAM_LOAD.md#mixed-admission-workload-v2). First-hit warmup, cold, scan and post-scan phases made 4, 8, 160 and 3 owner calls respectively. Second-hit made 8, 8, 120 and 0 calls. The four phase differences matched in both orders and both clients. This checks repeatability of the requests and counters across drivers. Compare latency and throughput only within a single driver and build.

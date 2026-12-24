@@ -4,6 +4,8 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+Rust fixtures exercise the wire contract, process loss, inventory deadlines and stalled replicas. The [tooling inventory](TOOLING.md) tracks remaining external clients. Establish matching Bazel replay evidence for single-owner and clustered scenarios before retiring existing checks.
+
 [Shared fills](RAM_LOAD.md) reduced duplicate owner calls and [early fallback](READ_FALLBACK.md) reduced the wait on a stopped primary in local trials. Next measure sustained foreground contention and concurrent cancellations on persistent volumes.
 
 [Overlapping restarts](STAGGER.md) preserved acknowledged data across four local groups. [Repair deferral](REPAIR_FAIRNESS.md) reduced cross-group delay. Next measure slow connected replicas, rejoin time with sustained arrivals and [startup cost](RESTART_COST.md) on persistent storage.

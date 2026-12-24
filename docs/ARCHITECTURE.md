@@ -95,3 +95,7 @@ The optional [frontend coalescer](RAM_COALESCING.md) shares one verified full re
 ## Repair progress and revision lifetime
 
 [Recovery](REPAIR_FAIRNESS.md) defers a transiently unavailable group within a page and rotates the first row on each sweep. This preserves one active job, the transfer budget and the original scan boundary. [Inventory pins](CAPACITY.md) expire at a fixed deadline even without a continuation. [Growth and replacement](MAINTENANCE_FENCES.md) release placement and store locks before writing reports.
+
+## Native verification boundary
+
+Keep developer drivers under Cargo examples and cross-process checks in integration tests. Neither becomes a service dependency. The [wire fixture](WIRE_CONTRACT.md) constructs gRPC messages independently of the generated clients. The [Bazel runner](../native/service/examples/bazel-evidence/README.md) checks real execution logs and output bytes. [Process fixtures](RUST_PROCESS_HARNESS.md) exercise actual owner and router lifecycles. The [Cargo layout audit](CARGO_LAYOUT.md) records why the service excludes the reference storage feature.

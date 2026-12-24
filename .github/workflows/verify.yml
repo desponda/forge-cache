@@ -55,6 +55,9 @@ jobs:
           cargo test --locked --manifest-path ../Cargo.toml --no-default-features
           cargo test --locked
           cargo build --locked
+          cargo test --locked --offline --example bazel-evidence --example ram-load --example forge-verify
+          cargo build --locked --offline --example bazel-evidence --example forge-verify
+          target/debug/examples/forge-verify context --check-only
           python3 ../../scripts/check-build-context.py
           node ../../scripts/native-config.mjs target/debug/forge-service
           node ../../scripts/native-mirror-metrics.mjs target/debug/forge-service
@@ -102,6 +105,7 @@ jobs:
           PATH="$RUNNER_TEMP:$PATH" npm run smoke:linux
           PATH="$RUNNER_TEMP:$PATH" bash scripts/linux-smoke.sh native/service/target/debug/forge-service
           PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/check.py native/service/target/debug/forge-service
+          native/service/target/debug/examples/bazel-evidence run native/service/target/debug/forge-service "$RUNNER_TEMP/bazel"
           PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/check.py native/service/target/debug/forge-service --cluster
           PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/check.py native/service/target/debug/forge-service --rolling-restart
           python3 -m unittest discover -s test/bazel -p "test_*.py"
