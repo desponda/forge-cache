@@ -126,10 +126,9 @@ impl Dashboard {
                 .store
                 .try_read()
                 .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
-            *store
-                .inventory()
+            store
+                .inventory_summary()
                 .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
-                .summary()
         };
         Ok(capacity(&summary, files)?.to_string())
     }
