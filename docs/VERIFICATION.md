@@ -473,3 +473,22 @@ Six trials on four ARM64 Linux virtual CPUs, 4 GiB RAM, tmpfs, Rust release buil
 | 4 | Second chance | 285.3 | 71.3 | 13.83 | 16.51 | 18.36 | 8,822 |
 
 The four-reader p99 ranged from 17.35 to 19.32 ms for FIFO and 17.47 to 24.17 ms for second chance. Each writer and each one-reader run recorded only 64 samples, below the 100-sample reporting threshold for tails. The small differences in throughput do not establish a policy advantage. The pinned object never leaves, so this measures progress under churn and excludes hit-rate changes. The client waits for a gRPC response between writes, unlike the continuous library writer. This setup leaves lock fairness under pipelined uploads, sustained memory pressure and NVMe behavior open.
+
+### Concurrent retention pressure v1
+
+Use Node 24 after npm ci and a Linux release binary. Run the same script against both binaries. Build A from 83f4313 and B with the queue change. Run two trials per invocation in A B B A A B B A order.
+
+    node scripts/retention-pressure.mjs native/service/target/release/forge-service 2 > trial.jsonl
+
+One channel sends 32 waves of four concurrent singleton BatchUpdateBlobs RPCs to a FIFO owner. Each 512 KiB blob shares a 256 KiB prefix and adds a private block. Seed eight blobs and pin the first with an 81-byte action. Alternate a full nine-block store and a 137-block append control, each with extra space for the action. Time only the waves, including client serialization and reply checks. Save all 128 outcomes and durations per trial. Check counters, exact bytes, misses, the pinned action and FIFO survivors by wave before reopening. Repeat the content checks after reopening and require identical survivors.
+
+Linux ARM64, four vCPUs, 4 GiB, tmpfs, musl release. Medians over eight trials per cell. Latencies are nearest-rank percentiles per trial across all replies, including refusals.
+
+| Mode | Build | Accepted in every trial | Successful writes/s | Wave sequence ms | p95 ms | p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Full | A | 64/128 | 68.2 | 938 | 31.11 | 31.52 |
+| Full | B | 128/128 | 85.1 | 1,504 | 48.00 | 49.50 |
+| Append | A | 128/128 | 381.3 | 336 | 12.45 | 13.13 |
+| Append | B | 128/128 | 382.6 | 335 | 12.15 | 13.02 |
+
+Under pressure, successful throughput rose about 25% while processing the fixed request count took 60% longer. Trial p99 ranged from 31.23 to 33.79 ms before and 48.43 to 52.71 ms after. The baseline completed half the requests with refusals. These are different mixes of work. Scheduling can change how many calls share the first flush. The append rates overlap. Short loopback runs cannot predict sustained tails, durable disk costs or other capacity limits.

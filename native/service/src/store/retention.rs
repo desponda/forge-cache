@@ -25,6 +25,7 @@ pub struct RetainingStore {
     queue: VecDeque<Key>,
     visited: BTreeMap<Key, AtomicBool>,
     reopen: bool,
+    pressure_seen: bool,
     monitor: RetentionMonitor,
 }
 
@@ -57,12 +58,27 @@ impl Store {
             queue,
             visited,
             reopen: false,
+            pressure_seen: false,
             monitor: RetentionMonitor::default(),
         })
     }
 }
 
 impl RetainingStore {
+    /// Upper bound for optimistically combining independent RPCs. Once a
+    /// replacement or refusal occurs, avoid giving several large puts a
+    /// single replacement opportunity when the tail has little room.
+    /// This hint ignores action bytes, sharing and gaps. It never admits data.
+    pub fn grouping_budget(&self) -> u64 {
+        if self.pressure_seen {
+            self.store
+                .max_bytes
+                .saturating_sub(self.store.payload.len())
+        } else {
+            u64::MAX
+        }
+    }
+
     pub fn monitor(&self) -> RetentionMonitor {
         self.monitor.clone()
     }
@@ -213,6 +229,7 @@ impl RetainingStore {
                 return Err(error);
             }
         };
+        self.pressure_seen |= placement != Placement::Stored;
         match placement {
             Placement::Tail(old) | Placement::Gap(old) => {
                 debug_assert_eq!(pending, Some(old));

@@ -95,7 +95,7 @@ async function runServer([program, ...args], dir, env, work, failure) {
       }
     }
     await work({ pid: child.pid, port: address.split(':')[1], inventory, put, verify,
-      read: rpc(cas, 'batchReadBlobs'), get: rpc(ac, 'getActionResult'), update: rpc(ac, 'updateActionResult') });
+      read: rpc(cas, 'batchReadBlobs'), batchUpdate: rpc(cas, 'batchUpdateBlobs'), get: rpc(ac, 'getActionResult'), update: rpc(ac, 'updateActionResult') });
     if (failure) {
       const [code, signal] = await Promise.race([
         onceClosed,
