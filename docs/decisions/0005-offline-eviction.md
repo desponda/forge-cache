@@ -35,7 +35,7 @@ For a victim, group its at most 1,024 references by end. Remove a chunk only whe
 
 The audit caps parts plus action rows at 262,144. Eviction additionally bounds the total number of distinct dependencies counted separately within each action to 262,144. Larger graphs can be valid for serving and still exceed this maintenance budget. Refusal leaves the data in place. A full audit can read up to 64 GiB of logical chunks at the reference cap. Runtime is unsuitable for the foreground upload path.
 
-An append-only layout strands interior gaps. The bounded compaction command below handles some of these gaps. Automatic eviction, service integration, disk exhaustion and device failure tests remain open.
+An append-only layout strands interior gaps. The bounded compaction command below handles some of these gaps. The owner can now opt into bounded replacement. Disk exhaustion and device failure qualification remain open.
 
 ## Live ownership inspection
 
@@ -106,7 +106,7 @@ The startup audit proves live extents are disjoint. Recheck the victim against i
 
 Commit the same two-phase removal as tail eviction without truncation. Clear volatile ownership before attempting publication. Only after success install the new interval, subtract all removed references and restore accounting. A lost acknowledgement requires reopening and rebuilding ownership before reuse. Both possible revisions still have their original segment bytes.
 
-The return value is usable span length, which can exceed the 4 MiB limit on one placement. Keep the writer lock through a subsequent `put_reusing_gap`. Recompute missing chunks because the victim may have been their last owner. A failed or interrupted refill can leave the victim absent. Never promise an atomic swap. We retain a single gap to bound memory. Smaller spans, including a previous cursor, can remain stranded until audit. A full free list would require additional consistency checks after every mutation. The service does not select victims automatically.
+The return value is usable span length, which can exceed the 4 MiB limit on one placement. Keep the writer lock through a subsequent `put_reusing_gap`. Recompute missing chunks because the victim may have been their last owner. A failed or interrupted refill can leave the victim absent. Never promise an atomic swap. We retain a single gap to bound memory. Smaller spans, including a previous cursor, can remain stranded until audit. A full free list would require additional consistency checks after every mutation. Automatic selection requires [explicit owner configuration](#opt-in-owner-retention).
 
 ## Bounded replacement
 
@@ -116,7 +116,7 @@ Recheck incoming shared chunks against the tracked extents and their bytes even 
 
 The caller controls candidate order and the cost of producing each key. The library verifies up to four 16 MiB victims serially under exclusive access. The incoming plan is bounded by 256 parts at the minimum chunk size. The store recomputes placement after removal, trading an extra verification pass for one publication path. Stop after one eviction, even on a refill error. `Full` removes nothing. A commit error can leave the victim absent and the replacement either complete or absent. Reopen and audit before retrying.
 
-The [tracked replay](../VERIFICATION.md#tracked-retention-v3) shows the cost of protecting all direct dependencies and retaining only one free interval. Neither queue policy recovered the hit count of the offline replay. Keep victim selection outside the service until fragmented placement and writer stalls are measured together.
+The [tracked replay](../VERIFICATION.md#tracked-retention-v3) shows the cost of protecting all direct dependencies and retaining only one free interval. Neither queue policy recovered the hit count of the offline replay. Keep victim selection disabled by default until fragmented placement and writer stalls are measured together.
 
 ## Joining adjacent free blocks
 
@@ -134,4 +134,18 @@ Choose FIFO or second chance. Only the second policy marks a verified nonempty h
 
 On pressure inspect at most eight queue entries. Move each visited object to the back cold. Offer at most four cold candidates, capped by the initial resident count, to the [coalescing planner](#joining-adjacent-free-blocks). Requeue refused candidates cold. An unsuccessful scan may advance the queue and clear flags without touching the index. An error after offering a candidate can leave membership uncertain. Refuse further mutations until reopening.
 
-A digest map provides ordered lookup in logarithmic time. Preallocate the queue to the smaller of the object and part quotas. Ownership tracking caps the latter at 262,144. At that ceiling the queue holds up to 8 MiB of keys and the map up to another 8 MiB of keys plus atomic flags, tree nodes and allocation overhead. These are field counts. Measure actual process memory and writer delay before enabling this in a service. A full clock sweep could visit every resident under a write lock. The fixed scan budget instead accepts occasional bypasses even with evictable objects available.
+A digest map provides ordered lookup in logarithmic time. Preallocate the queue to the smaller of the object and part quotas. Ownership tracking caps the latter at 262,144. At that ceiling the queue holds up to 8 MiB of keys and the map up to another 8 MiB of keys plus atomic flags, tree nodes and allocation overhead. These are field counts. Measure actual process memory and writer delay before enabling this by default. A full clock sweep could visit every resident under a write lock. The fixed scan budget instead accepts occasional bypasses even with evictable objects available.
+
+## Opt-in owner retention
+
+Set `FORGE_RETENTION=fifo` or `FORGE_RETENTION=second-chance` on a trusted storage owner to enable replacement. Unset or `off` preserves rejection at capacity. Reject other values before opening the store. A frontend rejects this owner-only variable. No public delete method, persistent format change or migration is needed.
+
+Enabling either policy requires the full ownership and action audit before listening. It works without an inventory port. If inventory is enabled the owner can also answer live ownership queries. The existing limits on parts, action fanout and unique associations apply. An action can never be evicted by this policy. Protect every direct output until the action is replaced. A cache dominated by pinned outputs or action bytes can still fill permanently.
+
+The owner uses one exclusive writer for initial admission, victim selection, removal and refill. A successful batch or ByteStream read through the retaining owner earns one second chance in that mode, including a range read that verified the whole blob. Inventory, presence checks, duplicate writes and action validation do not set flags. Readers already serving verified buffers can finish after removal. A later read checks current membership.
+
+ByteStream tries one bounded replacement after a logical capacity refusal. Batch updates first use the existing grouped commit. Retry only the first per-item capacity refusal, including when several queued callers share one flush. Protect all successful nonempty keys in that flush, even a later duplicate. Store up to 4,096 protected keys temporarily. A protected skip consumes one of eight inspections without clearing the popularity flag. Only one victim can leave per flush. This deliberately leaves other misses for callers to handle. A single replacement remains limited to 4 MiB and 64 distinct missing chunks. Never initiate eviction on a filesystem error.
+
+A successful CAS update gives no lease against later eviction. A client publishing an action after uploading its outputs can encounter a missing output and must restore it. A cancelled response can hide already committed work. The initial grouped commit can survive a failed retry, and removal can survive a failed refill. Check current results before retrying. On uncertain index publication or a failed replacement that fences the queue the owner exits. Reopen under supervision to reconstruct membership. Repair damaged volumes separately.
+
+This is experimental. Protecting outputs avoids cascading invalidations at the cost of stranded capacity. Measure writer stalls with mixed traffic and action-heavy traces before considering a change to the default.

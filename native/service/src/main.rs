@@ -7,6 +7,8 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 mod actions;
+mod backend;
+use backend::Backend;
 mod bytestream;
 mod codec;
 mod flights;
@@ -38,7 +40,7 @@ struct Cache {
     flights: Arc<flights::Flights>,
     transfers: Arc<Semaphore>,
     transfer_waiters: Arc<Semaphore>,
-    store: Arc<RwLock<Store>>,
+    store: Arc<RwLock<Backend>>,
     slots: Arc<Semaphore>,
     updates: Arc<updates::Queue>,
     metrics: Option<Arc<metrics::BatchReads>>,
@@ -49,12 +51,12 @@ struct Cache {
 mod cas_dir;
 
 impl Cache {
-    fn new(store: Store) -> Self {
+    fn new(store: impl Into<Backend>) -> Self {
         Self {
             flights: Arc::default(),
             transfers: Arc::new(Semaphore::new(4)),
             transfer_waiters: Arc::new(Semaphore::new(16)),
-            store: Arc::new(RwLock::new(store)),
+            store: Arc::new(RwLock::new(store.into())),
             slots: Arc::new(Semaphore::new(8)),
             updates: Arc::default(),
             metrics: None,
@@ -100,7 +102,7 @@ impl Cache {
 
     async fn run<T: Send + 'static>(
         &self,
-        work: impl FnOnce(&RwLock<Store>) -> Result<T, Status> + Send + 'static,
+        work: impl FnOnce(&RwLock<Backend>) -> Result<T, Status> + Send + 'static,
     ) -> Result<Response<T>, Status> {
         // Cancellation of the RPC must not free a slot while sync I/O is in progress.
         let slot = self
@@ -385,16 +387,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         1 => return Err("FORGE_TRACK_OWNERS requires FORGE_INVENTORY_PORT".into()),
         _ => return Err("FORGE_TRACK_OWNERS must be 0 or 1".into()),
     };
+    let policy = backend::policy(std::env::var_os("FORGE_RETENTION").as_deref())?;
     let mut store = open_store(dir)?;
-    if track {
-        store.enable_ownership_with_actions(actions::stored_dependencies)?;
-    } else if inventory_port.is_some() {
-        store.enable_occupancy()?;
-    }
     let (failed, failure) = tokio::sync::oneshot::channel();
     store.on_commit_failure(move || {
         let _ = failed.send(());
     });
+    let fenced = Arc::new(tokio::sync::Notify::new());
+    let store = if let Some(policy) = policy {
+        Backend::retaining(store, policy, fenced.clone())?
+    } else {
+        if track {
+            store.enable_ownership_with_actions(actions::stored_dependencies)?;
+        } else if inventory_port.is_some() {
+            store.enable_occupancy()?;
+        }
+        Backend::Standard(store)
+    };
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let mut cache = Cache::new(store);
     let address = listener.local_addr()?;
@@ -421,6 +430,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A listening socket would keep passing TCP readiness on an unusable index.
     tokio::select! {
         result = server => Ok(result?),
+        _ = fenced.notified() => Err("retention state unavailable, restart required".into()),
         Ok(()) = failure => Err("uncertain index commit, restart required".into()),
     }
 }
