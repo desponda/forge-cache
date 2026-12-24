@@ -40,7 +40,7 @@ jobs:
           cargo test --locked
           cargo build --locked --bin forge-cas
           node ../scripts/native-replay.mjs target/debug/forge-cas
-          cargo run --release --locked --example chunk_bench
+          cargo run --release --locked --no-default-features --example chunk_bench
       - name: Rust REAPI service
         if: runner.os == 'Linux'
         working-directory: native/service
@@ -51,6 +51,7 @@ jobs:
           node ../../scripts/native-grpc.mjs target/debug/forge-service
           node ../../scripts/native-crash.mjs target/debug/forge-service
           node ../../scripts/native-evict.mjs target/debug/forge-service
+          node ../../scripts/native-fsize.mjs target/debug/forge-service
       - name: Linux Bazel gRPC and HTTP replay
         if: runner.os == 'Linux'
         run: |
