@@ -24,6 +24,10 @@ The first peer of group 0 is absent, so a failed job can make at most one owner 
 
 ## Expected behavior and limits
 
-The current worker visits debt in digest order and advances its cursor after a failed attempt. Each small blocked job includes 11 ms of pacing and 100 ms of transient backoff, so 48 immediate failures can impose about 5.3 seconds before later digests on the first pass, plus RPC and scheduling time. This is a model of head-of-line delay. A finite blocked prefix still permits forward progress. The fixture tests that distinction with a bounded recovery deadline. Real Linux measurements are pending.
+After a transient peer failure, the worker keeps the 100 ms backoff and defers the same group for the rest of the 16-row page. It advances to the original highest key and rotates the first candidate each sweep. Every row leads within 16 sweeps of a stable page. A rejoined member may wait an extra sweep. Changing page contents preclude a per-key deadline.
 
 This single-host workload uses stopped processes and quiesced clients. Connected stalls, continuously replenished debt, persistent device contention and independent host failures need separate trials.
+
+## Linux comparison
+
+Two alternating release runs per version used Linux ARM64 7.3.9 with four virtual CPUs, 4 GB RAM, tmpfs and Node 24.24.0. With 48 blocked entries, the worker at `b03b0e3` completed the other groups after 6,135 and 6,182 ms. Deferring repeated attempts reduced this to 761 and 764 ms. Failed attempts observed at completion dropped from 48 to three. All 48 obligations remained durable. Controls without the blocked prefix took 256 and 516 ms before and 259 and 517 ms after. The 250 ms poll interval limits precision.

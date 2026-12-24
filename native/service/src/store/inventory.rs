@@ -391,6 +391,25 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_partial_snapshot_releases_the_redb_reader() {
+        let dir = Dir::new();
+        let mut db = Store::open(&dir.0, 64, 64, 64).unwrap();
+        for byte in 0..33 {
+            db.put(digest(&[byte]), &[byte]).unwrap();
+        }
+        let mut snapshot = db.inventory().unwrap();
+        assert!(snapshot.page(32).unwrap().more);
+        let index = std::sync::Arc::get_mut(&mut db.db).unwrap();
+        assert!(matches!(
+            index.compact(),
+            Err(redb::CompactionError::TransactionInProgress)
+        ));
+        drop(snapshot);
+        index.compact().unwrap();
+        assert_eq!(db.get(digest(&[32]), 1).unwrap(), Some(vec![32]));
+    }
+
+    #[test]
     fn capacity_summary_opens_no_inventory_ranges() {
         let dir = Dir::new();
         let mut db = Store::open(&dir.0, 32, 4, 8).unwrap();
