@@ -111,6 +111,15 @@ try {
     assert.deepEqual(data,object);
     writeFileSync(join(root,'restored.o'),data);
   });
+  // The stalled upload finishes last, so its three bytes are at the tail.
+  const last = sha('abc');
+  assert.equal(run(binary,[cache,'evict',last]).trim(),'evicted=true');
+  assert.equal(run(binary,[cache,'evict',last]).trim(),'evicted=false');
+  assert.equal(run(binary,[cache,'reclaim-tail']).trim(),'reclaimed_bytes=3');
+  await withServer(async request => {
+    assert.equal((await request(last)).status,404);
+    assert.deepEqual((await request(hash)).data,object);
+  });
   run('cc',['main.c','restored.o','-o','check']);
   assert.equal(run('./check',[]),'42\n');
   console.log(JSON.stringify({compiler,hash,bytes:object.length,duplicate:true,

@@ -476,3 +476,101 @@ fn recount_after_another_connection_commits() {
     drop(db);
     assert!(Cas::open(&dir.0, 64, 1, 2).is_err());
 }
+
+#[test]
+fn evict_shared_owner_releases_warm_metadata_slots_only() {
+    let dir = Dir::new();
+    let block = vec![7; 262_144];
+    let twice = [block.as_slice(), &block].concat();
+    let mut db = Cas::open(&dir.0, 262_144, 2, 3).unwrap();
+    db.put(sha(&block), &block).unwrap();
+    db.put(sha(&twice), &twice).unwrap();
+    let reader = db.reader().unwrap();
+    assert_eq!(
+        db.evict(sha(&twice)).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    assert_eq!(reader.get(sha(&twice)).unwrap().unwrap(), twice);
+    drop(reader);
+    assert!(db.evict(sha(&twice)).unwrap());
+    assert!(!db.evict(sha(&twice)).unwrap());
+    assert_eq!(db.get(sha(&block)).unwrap().unwrap(), block);
+    assert_eq!(db.reclaim_tail().unwrap(), 0);
+    // Reuse exactly two part slots and one object slot without payload space.
+    db.put(sha(&twice), &twice).unwrap();
+    full(&mut db, b"");
+    assert!(db.evict(sha(&block)).unwrap());
+    assert_eq!(db.get(sha(&twice)).unwrap().unwrap(), twice);
+    db.put(sha(b""), b"").unwrap();
+    assert!(db.evict(sha(b"")).unwrap());
+    assert!(db.evict(sha(&twice)).unwrap());
+    assert_eq!(fs::read(dir.payload()).unwrap(), block);
+    assert_eq!(db.reclaim_tail().unwrap(), 262_144);
+}
+
+#[test]
+fn evict_then_reopen_retains_charged_gaps_until_tail_reclaim() {
+    let dir = Dir::new();
+    let open = || Cas::open(&dir.0, 6, 4, 4).unwrap();
+    let mut db = open();
+    for data in [b"aa", b"bb", b"cc"] {
+        db.put(sha(data), data).unwrap();
+    }
+    let modified = fs::metadata(dir.payload()).unwrap().modified().unwrap();
+    assert!(db.evict(sha(b"aa")).unwrap());
+    assert!(db.evict(sha(b"cc")).unwrap());
+    drop(db); // Stop maintenance between metadata publication and physical cleanup.
+    let mut db = open();
+    assert!(db.get(sha(b"aa")).unwrap().is_none());
+    assert!(db.get(sha(b"cc")).unwrap().is_none());
+    assert_eq!(db.get(sha(b"bb")).unwrap().unwrap(), b"bb");
+    full(&mut db, b"x");
+    assert_eq!(fs::read(dir.payload()).unwrap(), b"aabbcc");
+    assert_eq!(
+        fs::metadata(dir.payload()).unwrap().modified().unwrap(),
+        modified
+    );
+    assert_eq!(db.reclaim_tail().unwrap(), 2);
+    full(&mut db, b"xyz");
+    db.put(sha(b"dd"), b"dd").unwrap();
+    assert_eq!(fs::read(dir.payload()).unwrap(), b"aabbdd");
+}
+
+#[test]
+fn evict_rollback_preserves_manifest_and_quota() {
+    let dir = Dir::new();
+    let open = || Cas::open(&dir.0, 32, 1, 1).unwrap();
+    drop(open());
+    let raw = rusqlite::Connection::open(dir.0.join("index.db")).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER stop AFTER DELETE ON objects BEGIN SELECT RAISE(ABORT,'fault'); END;",
+    )
+    .unwrap();
+    drop(raw);
+    let mut db = open();
+    db.put(sha(b"ok"), b"ok").unwrap();
+    assert!(db.evict(sha(b"ok")).is_err());
+    full(&mut db, b"x");
+    assert_eq!(db.get(sha(b"ok")).unwrap().unwrap(), b"ok");
+    drop(db);
+    let mut db = open();
+    assert_eq!(db.reclaim_tail().unwrap(), 0);
+    assert_eq!(db.get(sha(b"ok")).unwrap().unwrap(), b"ok");
+}
+
+#[test]
+fn evict_rejects_corrupt_victim_without_hiding_it() {
+    let dir = Dir::new();
+    let mut db = Cas::open(&dir.0, 32, 2, 2).unwrap();
+    let key = sha(b"abc");
+    db.put(key, b"abc").unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(dir.payload())
+        .unwrap()
+        .write_all(b"z")
+        .unwrap();
+    assert!(db.evict(key).is_err());
+    assert!(db.get(key).is_err());
+    assert_eq!(fs::read(dir.payload()).unwrap(), b"zbc");
+}

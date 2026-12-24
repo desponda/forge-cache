@@ -20,8 +20,7 @@ mod local {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
-    fn key(path: &str) -> Option<[u8; 32]> {
-        let hex = path.strip_prefix("/cas/")?;
+    fn key(hex: &str) -> Option<[u8; 32]> {
         if hex.len() != 64
             || !hex
                 .bytes()
@@ -69,7 +68,11 @@ mod local {
                 };
             }
         };
-        let digest = key(req.path.ok_or(bad)?).ok_or(bad)?;
+        let digest = req
+            .path
+            .and_then(|path| path.strip_prefix("/cas/"))
+            .and_then(key)
+            .ok_or(bad)?;
         let mut length = None;
         for header in req.headers.iter() {
             if header.name.eq_ignore_ascii_case("transfer-encoding") {
@@ -150,20 +153,28 @@ mod local {
 
     pub fn run() -> io::Result<()> {
         let args: Vec<_> = std::env::args().collect();
-        if args.len() != 3 {
-            return Err(io::Error::other("usage: forge-cas DIR PORT|reclaim-tail"));
-        }
-        let dir = Path::new(&args[1]);
+        let usage = || io::Error::other("usage: forge-cas DIR PORT|reclaim-tail|evict SHA256");
+        let dir = Path::new(args.get(1).ok_or_else(usage)?);
         let open = || Cas::open(dir, 64 * 1024 * 1024, 65536, 262144);
-        if args[2] == "reclaim-tail" {
+        let existing = || {
             if !dir.join("index.db").is_file() {
                 return Err(io::Error::other("expected an existing cache"));
             }
-            let freed = open()?.reclaim_tail()?;
-            println!("reclaimed_bytes={freed}");
-            return Ok(());
-        }
-        let port: u16 = args[2].parse().map_err(io::Error::other)?;
+            open()
+        };
+        let port: u16 = match &args[2..] {
+            [cmd] if cmd == "reclaim-tail" => {
+                println!("reclaimed_bytes={}", existing()?.reclaim_tail()?);
+                return Ok(());
+            }
+            [cmd, hex] if cmd == "evict" => {
+                let digest = key(hex).ok_or_else(usage)?;
+                println!("evicted={}", existing()?.evict(digest)?);
+                return Ok(());
+            }
+            [port] => port.parse().map_err(io::Error::other)?,
+            _ => return Err(usage()),
+        };
         let store = open()?;
         let readers = (0..2)
             .map(|_| store.reader())
