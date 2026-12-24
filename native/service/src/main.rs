@@ -18,6 +18,7 @@ mod inventory;
 mod metrics;
 mod migration;
 mod probe;
+mod shutdown;
 mod updates;
 use tonic::{Request, Response, Status, transport::Server};
 
@@ -459,6 +460,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let [_, dir, port] = args.as_slice() else {
         return Err("usage: forge-service DIR PORT | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | inspect-cluster ACTION_DIR | cluster-health ACTION_DIR | plan-growth ACTION_DIR WEIGHT | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
     };
+    let mut shutdown = shutdown::Shutdown::install()?;
     let port: u16 = port.parse()?;
     let inventory_port = std::env::var_os("FORGE_INVENTORY_PORT");
     let track = match limit("FORGE_TRACK_OWNERS", 0)? {
@@ -494,6 +496,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Backend::Standard(store)
     };
+    if shutdown.requested().await {
+        return Ok(());
+    }
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let retention = match &store {
         Backend::Standard(_) => None,
@@ -525,21 +530,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{address}");
     }
     let catalog = prefill.then(|| migration::Catalog::new(cache.clone()));
-    let server = serve(listener, cache, replica, catalog);
+    let server = serve(shutdown, listener, cache, replica, catalog);
     // A listening socket would keep passing TCP readiness on an unusable index.
     tokio::select! {
-        result = server => Ok(result?),
+        result = server => result,
         _ = fenced.notified() => Err("retention state unavailable, restart required".into()),
         Ok(()) = failure => Err("uncertain index commit, restart required".into()),
     }
 }
 
 async fn serve<T>(
+    shutdown: shutdown::Shutdown,
     listener: TcpListener,
     cache: T,
     replica: Option<hyper::header::HeaderValue>,
     catalog: Option<migration::Catalog>,
-) -> Result<(), tonic::transport::Error>
+) -> Result<(), Box<dyn std::error::Error>>
 where
     T: ContentAddressableStorage
         + Capabilities
@@ -547,7 +553,7 @@ where
         + wire::google::bytestream::byte_stream_server::ByteStream
         + Clone,
 {
-    Server::builder()
+    let routes = Server::builder()
         .layer(incoming::AdmissionLayer::new(replica))
         .layer(tower::util::MapRequestLayer::new(
             incoming::preserve_request_errors,
@@ -575,7 +581,12 @@ where
             ContentAddressableStorageServer::new(cache)
                 .max_decoding_message_size(4 << 20)
                 .max_encoding_message_size(8 << 20),
-        )
-        .serve_with_incoming(incoming::bounded(listener))
+        );
+    shutdown
+        .run(|stop| {
+            routes.serve_with_incoming_shutdown(incoming::bounded(listener), async {
+                let _ = stop.await;
+            })
+        })
         .await
 }

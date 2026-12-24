@@ -59,6 +59,8 @@ Apply a full set of overrides with `helm install build-rust deploy/helm/forge-ca
 | inventory.enabled and inventory.port | false and 9093 | Optional loopback dashboard, inventory API and metrics. |
 | inventory.trackOwners | false | Enable live ownership inspection when retention is off. Retention already tracks owners. |
 | probes.startupFailureThreshold | 0 | Optionally allow a bounded startup window using the same loopback check as readiness. |
+| lifecycle.maintenance | false | Request zero replicas without changing the claim. Wait for the old pod to terminate before using the volume. |
+| lifecycle.terminationGracePeriodSeconds | 45 | Kubernetes termination grace. Accepts 35–300 seconds to accommodate the supported owner's 30-second SIGTERM drain. |
 | resources | 250m CPU and 512Mi requested, 2Gi memory limit | No default CPU limit. Concurrent buffered transfers can exhaust memory. Monitor peak RSS and OOM events. |
 | nodeSelector and tolerations | Linux nodes | Match the volume topology. Local NVMe can pin the cache to one node. |
 

@@ -115,4 +115,6 @@ Use [live reconciliation](docs/RECONCILE.md) to restore missing immutable copies
 
 [Mirror restart handling](docs/decisions/0009-rolling-restarts.md) includes a bounded cooldown for a connected owner that stops responding.
 
+See [single-owner maintenance](docs/OPERATIONS.md) for scale-to-zero upgrades and graceful shutdown, and [local image checks](docs/IMAGE_SMOKE.md) for container verification.
+
 [Cluster workload results](docs/CLUSTER_LOAD.md) include hot and cold reads, growth under traffic and repair lag. [Second-hit RAM admission](docs/RAM_ADMISSION.md) can protect resident objects during cold scans.

@@ -691,6 +691,10 @@ Run `node scripts/native-stall.mjs native/service/target/debug/forge-service` on
 
 In one ARM64 Linux VM debug run against `2e2dd3d`, the second batch alone took 5,012 ms and failed the budget. With cooldown the first request took 5,015 ms and the five subsequent operations took 68 ms combined. This is a deterministic process suspension scenario with tiny payloads. It provides no sustained throughput or tail latency estimate.
 
+## Native shutdown
+
+Run `node scripts/native-shutdown.mjs native/service/target/debug/forge-service` on Linux. The fixture requires an admitted upload to survive SIGTERM, verifies clean exit and reopens the store to check the exact bytes. It also exercises idle frontend and router shutdown. Run `python3 scripts/check-service-image.py --self-test` for offline harness checks. Mocked Docker tests do not verify a built image.
+
 ## Workload suite
 
 Reproduce the [cluster and frontend trials](CLUSTER_LOAD.md) with the release executable. Use `node scripts/native-ram-admission.mjs native/service/target/debug/forge-service` for the [admission fixture](RAM_ADMISSION.md). Run `python3 -m unittest discover -s test/bazel -p 'test_*.py'` for offline checks and follow [Bazel weighted growth](BAZEL_GROWTH.md) for the live replay.
