@@ -1,10 +1,10 @@
 # Goals and acceptance criteria
 
-Build a Linux-first cache for Bazel and native builds that can explain which data it holds and why it writes to disk. Keep builds correct under pressure. A popular artifact should stay in place when read.
+Deliver a production-grade Linux CAS for Bazel and native builds, horizontally scalable to petabytes. [Production requirements](PRODUCTION.md) govern every milestone. Keep builds correct under pressure. A popular artifact should stay in place when read.
 
-## M1 · Demonstrate a bounded cache under churn
+## M1 · Enforce bounded storage under churn
 
-The starting code is the HTTP and gRPC cache in PR #3. Until it lands, base work on its current head. Keep the reference implementation in Node and SQLite for this milestone. Prove the contract before considering a Rust rewrite.
+Start from the integrated HTTP and gRPC cache on main. Keep the reference implementation in Node and SQLite for this milestone. Prove the contract before considering a Rust rewrite.
 
 A reviewer should be able to replay a build that repeatedly reads a hot library while cold artifacts fill the cache, watch the inventory change, restart the cache and retrieve the expected bytes. Include a small deterministic demo using the same code paths as the server.
 
@@ -23,7 +23,10 @@ A reviewer should be able to replay a build that repeatedly reads a hot library 
 | --- | --- | --- |
 | M2 · Storage engine | Does a Linux-native layout reduce write amplification under pressure? | Compare the reference, candidate and Buildbarn on the same versioned trace, capacity and durability settings. Include allocator overhead, tail latency and host writes. |
 | M3 · Interoperability | Which clients can use the cache unchanged? | Versioned REAPI capability matrix, real Bazel clients, ByteStream recovery, missing outputs and directory tests. |
-| M4 · Native builds | Can an unmodified CMake project reuse safe compile results across clean checkouts? | Clang launcher, Ninja fixture, header and toolchain invalidation, local fallback on uncertain inputs. |
-| M5 · Distributed execution | Can isolated workers recover without changing results? | Lease expiry, worker loss, reproducible outputs, locality experiment and traceable scheduling decisions. |
+| M4 · Reliability and access | Can shared users trust the service after faults? | Authentication, tenant isolation, bounded admission, corruption handling, crash tests and recovery runbooks. |
+| M5 · Distributed CAS | Can storage grow without downtime? | Sharded metadata, verified placement, fault injection, inventory consistency, expansion and repair under load. |
+| M6 · Qualification | Which deployment profiles meet the release gates? | Hardware-backed endurance, scale-out, soak, upgrade, rollback and operator evidence. Publish verified limits. |
+| M7 · Native builds | Can an unmodified CMake project reuse safe compile results across clean checkouts? | Clang launcher, Ninja fixture, header and toolchain invalidation, local fallback on uncertain inputs. |
+| M8 · Distributed execution | Can isolated workers recover without changing results? | Lease expiry, worker loss, reproducible outputs, locality experiment and traceable scheduling decisions. |
 
 Choose subsequent work based on evidence. Do not claim production readiness or superiority to another cache from a synthetic microbenchmark.

@@ -1,6 +1,6 @@
 # Working on Forge Cache
 
-Read [the project goals](docs/GOALS.md) and [the architecture](docs/ARCHITECTURE.md). Use [the verification guide](docs/VERIFICATION.md) for the active milestone. Treat this repository as a public engineering portfolio. A reviewer should be able to reproduce a claim from a clean checkout.
+Read [the project goals](docs/GOALS.md) and [the architecture](docs/ARCHITECTURE.md). Use [the verification guide](docs/VERIFICATION.md) for the active milestone. Build production infrastructure. Read [production requirements](docs/PRODUCTION.md) and include applicable gates in every subagent brief. Protect integrity, reliability, bounded resource use, horizontal scalability and operating cost. Identify failure modes and recovery behavior before changing storage semantics. Keep claims tied to evidence. Never call the service production-ready or petabyte-proven before the gates pass. A reviewer should be able to reproduce a claim from a clean checkout.
 
 ## Work autonomously within the assigned milestone
 
@@ -17,7 +17,7 @@ Read [the project goals](docs/GOALS.md) and [the architecture](docs/ARCHITECTURE
 - Organize files by responsibility. Keep protocol translation, storage policy, persistence and benchmarks independently testable. Give functions domain names and a single job. Explain invariants and unusual tradeoffs in comments.
 - Avoid speculative interfaces, unused toggles, placeholder implementations, generated prose, unrelated refactors and duplicate libraries. Preserve upstream schemas and attribution. Justify dependencies with a specific need.
 - Correctness wins over speed. Never weaken an assertion to pass CI, hide variance, silently change workload, or report file checksums as device write counts.
-- Before handoff report the commit, tests, benchmark commands, baseline, results, limitations and outstanding review items. Leave one clear next experiment.
+- Before handoff report the commit, tests, benchmark commands, baseline, results, limitations and outstanding review items. Leave the next unresolved production risk.
 
 ## Review and integration
 

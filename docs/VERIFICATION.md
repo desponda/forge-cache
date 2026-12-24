@@ -2,16 +2,16 @@
 
 ## Existing baseline
 
-On the REAPI branch use Linux x86-64, Node 24 and Bazel 7.6.1. The workflow pins the Linux Bazel binary by SHA-256.
+On main use Linux x86-64, Node 24 and Bazel 7.6.1. The workflow pins the Linux Bazel binary by SHA-256.
 
     npm ci --ignore-scripts
     node --test
     node replay.mjs
     bash linux-smoke.sh
 
-The replay compares SQLite database and WAL contents around verified reads. It cannot detect identical rewrites. The smoke test runs a 5 MiB fixture with separate Bazel output bases and checks both transports. On the original HTTP-only checkout use node --test and node replay.mjs without npm.
+The replay compares SQLite database and WAL contents around verified reads. It cannot detect identical rewrites. The smoke test runs a 5 MiB fixture with separate Bazel output bases and checks both transports.
 
-## M1 experiments to implement
+## M1 verification workloads
 
 Provide a single documented local command and a short CI mode. Generate fixtures from a fixed seed without network access. Include a versioned, small machine-readable result and a concise report. Keep large traces, databases and machine identifiers out of Git.
 
