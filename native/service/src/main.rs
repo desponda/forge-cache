@@ -271,8 +271,13 @@ fn limit(key: &str, default: u64) -> Result<u64, Box<dyn std::error::Error>> {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
+    if matches!(args.as_slice(), [_, command] if command == "check") {
+        let addr = (std::net::Ipv4Addr::LOCALHOST, 9092).into();
+        std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
+        return Ok(());
+    }
     let [_, dir, port] = args.as_slice() else {
-        return Err("usage: forge-service DIR PORT".into());
+        return Err("usage: forge-service DIR PORT | check".into());
     };
     let port: u16 = port.parse()?;
     let store = Store::open(

@@ -364,3 +364,36 @@ fn hot_manifest_never_masks_changed_payload() {
         ErrorKind::InvalidData
     );
 }
+
+#[test]
+fn reject_legacy_volumes_before_creating_native_files() {
+    for name in [
+        "forge.db",
+        "forge.db-wal",
+        "forge.db-shm",
+        "forge.db-journal",
+        "index.db",
+        "payload.seg",
+    ] {
+        let dir = Dir::new();
+        let path = dir.0.join(name);
+        fs::write(&path, b"legacy").unwrap();
+        assert!(Store::open(&dir.0, 1 << 20, 8, 16).is_err(), "{name}");
+        assert_eq!(fs::read(&path).unwrap(), b"legacy");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn volume_restart_requires_a_complete_unmixed_native_pair() {
+    let dir = Dir::new();
+    fs::create_dir(dir.0.join("lost+found")).unwrap();
+    dir.open().put(sha(b"data"), b"data").unwrap();
+    let link = dir.0.join("forge.db");
+    std::os::unix::fs::symlink("absent", &link).unwrap();
+    assert!(Store::open(&dir.0, 1 << 20, 8, 16).is_err());
+    fs::remove_file(link).unwrap();
+    verify(&dir.open(), b"data");
+    fs::remove_file(dir.0.join("index.v1.redb")).unwrap();
+    assert!(Store::open(&dir.0, 1 << 20, 8, 16).is_err());
+}
