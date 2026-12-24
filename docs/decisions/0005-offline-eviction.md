@@ -169,9 +169,11 @@ Subtract candidates and rotations from inspections to count skips for same-flush
 
 ## Concurrent upload pressure
 
-Combining unrelated queued uploads saves commits when appending. At capacity it can turn four independent opportunities to replace a resident into one. Keep the first waiting request whole. After the first replacement or final logical capacity refusal, limit each optional group of singleton requests to the smaller of 3 MiB and the byte limit minus the current segment length, floored at zero. Recompute this allowance under the writer lock. The observation resets on reopen. The default owner keeps its existing grouping rules.
+Combining unrelated queued uploads saves commits when appending. At capacity it can turn four independent opportunities to replace a resident into one. Waiting for a replacement or refusal before limiting groups let the [first wave behind readers](../VERIFICATION.md#mixed-load-v1) share a retry. This happened even with a completely full segment.
 
-This is a scheduling estimate. Action bytes and metadata limits can leave less space. Deduplication and gaps can leave more. The first group to hit pressure can still share a retry, as can small requests within the estimate. A large request can reduce later grouping even if the pressure was temporary. Per-client batches retain their single retry and all sibling protections. Expanding retries inside a flush would increase worst-case work under one lock. Separate turns can increase wait time and commit count, as seen in the [four-writer experiment](../VERIFICATION.md#concurrent-retention-pressure-v1).
+From the first flush, keep the first waiting request whole and cap optional grouping of singleton uploads at the smaller of 3 MiB and remaining append bytes. Under the writer lock subtract the current segment length and live encoded action bytes from the configured byte limit, flooring at zero. Use the audited action byte count on open. Replace the count only after the transaction recording a new or updated action commits. A failed commit drops ownership state and the hint falls back to zero. Tracked eviction preserves every action and its charge. The default owner keeps its existing grouping rules.
+
+The estimate never authorizes an admission. The store still validates capacity in the transaction. Deduplication and gaps can make separate turns unnecessary, and metadata quotas can still reject a request. Client batches retain their single retry and all sibling protections. Expanding retries inside a flush would increase worst-case work under one lock. Separate turns can increase wait time and commit count, as seen in the [four-writer experiment](../VERIFICATION.md#concurrent-retention-pressure-v1).
 
 ### Reusing a singleton refusal
 

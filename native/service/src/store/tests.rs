@@ -969,3 +969,6 @@ mod admission_fault;
 
 #[path = "tests/pressure.rs"]
 mod pressure;
+
+#[path = "tests/budget.rs"]
+mod budget;

@@ -312,6 +312,7 @@ impl Store {
         };
         self.indexed_bytes = Some(audit.indexed_bytes);
         self.owners = Some(Box::new(Owners {
+            action_bytes: audit.action_bytes,
             parts: audit.parts,
             gap: audit.gap,
             refs,

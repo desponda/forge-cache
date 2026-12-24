@@ -87,6 +87,8 @@ impl Extent {
 type Extents = std::collections::BTreeMap<u64, Extent>;
 
 struct Owners {
+    // Scheduling hint only. Admission still checks the transactional row.
+    action_bytes: u64,
     gap: Option<(u64, u64)>,
     parts: u64,
     refs: Extents,
@@ -521,7 +523,7 @@ impl Store {
         } else {
             None
         };
-        {
+        let committed_bytes = {
             let mut usage = tx.open_table(USAGE).map_err(Error::other)?;
             let (count, bytes) = action_usage(&usage)?;
             let count = count
@@ -555,9 +557,13 @@ impl Store {
                 .insert((&key, size), (&hash, data))
                 .map_err(Error::other)?;
             usage.insert(1, (count, bytes)).map_err(Error::other)?;
-        }
+            bytes
+        };
         let mut owners = self.owners.take();
         self.commit(tx)?;
+        if let Some(owners) = &mut owners {
+            owners.action_bytes = committed_bytes;
+        }
         if let Some(change) = change {
             let index = owners
                 .as_mut()

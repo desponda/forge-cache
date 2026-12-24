@@ -125,33 +125,37 @@ impl Queue {
                 }
             }
             drop(queue);
-            let jobs: Vec<_> = jobs
-                .into_iter()
-                .filter_map(|job| {
-                    if job.cancel.is_closed() {
-                        let _ = job.notify.send(Err(cancelled()));
-                        None
-                    } else {
-                        Some(job)
-                    }
-                })
-                .collect();
-            if !jobs.is_empty() {
-                let parts: Vec<_> = jobs
-                    .iter()
-                    .flat_map(|job| job.items.iter().map(|(key, data)| (*key, data.as_slice())))
-                    .collect();
-                let mut results = self.flush(&mut db, &parts, &jobs).map(Vec::into_iter);
-                for job in jobs {
-                    let reply = match &mut results {
-                        Ok(values) => Ok(values.by_ref().take(job.items.len()).collect()),
-                        Err(status) => Err(status.clone()),
-                    };
-                    let _ = job.notify.send(reply);
-                }
-            }
+            self.dispatch(&mut db, jobs);
             if let Ok(reply) = answer.try_recv() {
                 return reply;
+            }
+        }
+    }
+
+    fn dispatch(&self, db: &mut Backend, jobs: Vec<Job>) {
+        let jobs: Vec<_> = jobs
+            .into_iter()
+            .filter_map(|job| {
+                if job.cancel.is_closed() {
+                    let _ = job.notify.send(Err(cancelled()));
+                    None
+                } else {
+                    Some(job)
+                }
+            })
+            .collect();
+        if !jobs.is_empty() {
+            let parts: Vec<_> = jobs
+                .iter()
+                .flat_map(|job| job.items.iter().map(|(key, data)| (*key, data.as_slice())))
+                .collect();
+            let mut results = self.flush(db, &parts, &jobs).map(Vec::into_iter);
+            for job in jobs {
+                let reply = match &mut results {
+                    Ok(values) => Ok(values.by_ref().take(job.items.len()).collect()),
+                    Err(status) => Err(status.clone()),
+                };
+                let _ = job.notify.send(reply);
             }
         }
     }
@@ -348,6 +352,10 @@ mod tests {
         let (_a, mut first) = enqueue(&q, vec![block(3)]);
         let (_b, mut second) = enqueue(&q, vec![block(1)]);
         let (_c, mut third) = enqueue(&q, vec![block(4)]);
+        // Exercise dispatch with the original combined group even though
+        // the scheduler now separates these requests on a full store.
+        let jobs = q.0.lock().unwrap().drain(..).collect();
+        q.dispatch(&mut db.write().unwrap(), jobs);
         assert!(q.wait(&db, &mut first).unwrap()[0].is_ok());
         assert_eq!(
             q.wait(&db, &mut dropped).unwrap_err().code(),
@@ -513,3 +521,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod first_wave;
