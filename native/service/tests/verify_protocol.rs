@@ -16,6 +16,8 @@ mod codec {
 }
 
 use forge_service::store::Store;
+use http_body_util::StreamBody;
+use hyper::{HeaderMap, Response as HttpResponse, body::Frame, header::HeaderValue};
 use prost::{Message, bytes::Bytes};
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -33,10 +35,12 @@ use tokio::{
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{
     Code, Request, Response, Status,
+    body::Body,
     codegen::BoxStream,
     metadata::{Ascii, MetadataValue},
     transport::{Channel, Endpoint, Server},
 };
+use tower::util::MapResponseLayer;
 use wire::{
     build::bazel::remote::execution::v2::{
         ActionResult, Digest, GetActionResultRequest, GetCapabilitiesRequest, OutputFile,
@@ -56,6 +60,7 @@ use wire::{
 };
 
 const PIN: &str = "x-forge-static-replica-v1";
+const FIXTURE_WIRE: &str = "x-forge-fixture-wire-fault";
 const DEPENDENCY: &[u8] = b"shared action output and logs";
 const ACTION: &[u8] = b"stable verification fixture action key";
 const CAS_CONTROL: &[u8] = b"ordinary ByteStream control object";
@@ -103,6 +108,82 @@ enum Reply {
     NotFound,
     Unavailable,
     Unimplemented,
+    Wire(WireFault),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WireFault {
+    ConflictingSecondEntry,
+    DuplicateTrailerPin,
+    CorrectedTrailerPin,
+    InitialOkStatusWithData,
+}
+
+impl WireFault {
+    const ALL: [Self; 4] = [
+        Self::ConflictingSecondEntry,
+        Self::DuplicateTrailerPin,
+        Self::CorrectedTrailerPin,
+        Self::InitialOkStatusWithData,
+    ];
+
+    fn marker(self) -> &'static str {
+        match self {
+            Self::ConflictingSecondEntry => "conflicting-entry",
+            Self::DuplicateTrailerPin => "duplicate-trailer-pin",
+            Self::CorrectedTrailerPin => "corrected-trailer-pin",
+            Self::InitialOkStatusWithData => "initial-ok-status",
+        }
+    }
+}
+
+fn entry_frame(entry: &Entry) -> Frame<Bytes> {
+    let mut bytes = vec![0]; // Uncompressed gRPC message flag.
+    let length = u32::try_from(entry.encoded_len()).unwrap();
+    bytes.extend(length.to_be_bytes());
+    entry.encode(&mut bytes).unwrap();
+    Frame::data(Bytes::from(bytes))
+}
+
+fn malformed_wire(mut response: HttpResponse<Body>) -> HttpResponse<Body> {
+    let Some(marker) = response.headers_mut().remove(FIXTURE_WIRE) else {
+        return response;
+    };
+    let fault = WireFault::ALL
+        .into_iter()
+        .find(|fault| marker == fault.marker())
+        .expect("known wire fault marker");
+    let mut entry = Entry {
+        digest: sha(DEPENDENCY).to_vec(),
+        size: DEPENDENCY.len() as u64,
+    };
+    let mut frames = vec![Ok::<_, Status>(entry_frame(&entry))];
+    let mut trailers = HeaderMap::new();
+    trailers.insert("grpc-status", HeaderValue::from_static("0"));
+    match fault {
+        WireFault::ConflictingSecondEntry => {
+            entry.size += 1;
+            frames.push(Ok(entry_frame(&entry)));
+        }
+        WireFault::DuplicateTrailerPin | WireFault::CorrectedTrailerPin => {
+            let pin = response.headers().get(PIN).expect("fixture initial pin");
+            trailers.insert(PIN, pin.clone());
+            if matches!(fault, WireFault::CorrectedTrailerPin) {
+                // This validly formatted identity belongs to none of the peers.
+                let wrong_pin = HeaderValue::from_str(&format!("{:064x}", 4)).unwrap();
+                response.headers_mut().insert(PIN, wrong_pin);
+            }
+        }
+        WireFault::InitialOkStatusWithData => {
+            response
+                .headers_mut()
+                .insert("grpc-status", HeaderValue::from_static("0"));
+        }
+    }
+    frames.push(Ok(Frame::trailers(trailers)));
+    // Keep the normal HTTP status and content type, but bypass Tonic's unary
+    // response encoder so it cannot normalize these malformed wire replies.
+    response.map(|_| Body::new(StreamBody::new(tokio_stream::iter(frames))))
 }
 
 #[derive(Default, Debug)]
@@ -204,6 +285,11 @@ impl ContentVerifier for Peer {
                 reply.metadata_mut().insert(PIN, self.identity.clone());
             }
         }
+        if let Reply::Wire(fault) = mode {
+            reply
+                .metadata_mut()
+                .insert(FIXTURE_WIRE, MetadataValue::from_static(fault.marker()));
+        }
         Ok(reply)
     }
 }
@@ -276,6 +362,7 @@ impl Fixture {
             };
             servers.spawn(async move {
                 Server::builder()
+                    .layer(MapResponseLayer::new(malformed_wire))
                     .add_service(CapabilitiesServer::new(peer.clone()))
                     .add_service(ContentVerifierServer::new(peer.clone()))
                     .add_service(ByteStreamServer::new(peer))
@@ -508,4 +595,46 @@ async fn two_ack_authority_persists_one_debt_for_the_repeated_dependency() {
     // Do not race the repair worker here. The no-debt cases assert zero
     // dependency ByteStream calls and this one audits the obligation on disk.
     fixture.finish(&stored, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_verifier_wire_is_data_loss_under_both_ack_policies() {
+    let original = action(0);
+    let replacement = action(1);
+    for acks in [3, 2] {
+        let fixture = Fixture::start(acks).await;
+        assert_eq!(fixture.update(&original).await.unwrap(), original);
+        fixture.take_calls().all_verify();
+
+        for fault in WireFault::ALL {
+            // The third member alone sends malformed wire data. In two-ack
+            // mode the two healthy receipts cannot excuse a hard failure.
+            fixture.reply_as([Reply::Valid, Reply::Valid, Reply::Wire(fault)]);
+            let update = fixture.update(&replacement).await;
+            assert_eq!(
+                update.as_ref().err().map(Status::code),
+                Some(Code::DataLoss),
+                "{acks} acks, {fault:?} update: {update:?}"
+            );
+            fixture.take_calls().all_verify();
+
+            fixture.reply_as([Reply::Wire(fault); 3]);
+            let get = fixture.get().await;
+            assert_eq!(
+                get.as_ref().err().map(Status::code),
+                Some(Code::DataLoss),
+                "{acks} acks, {fault:?} lookup: {get:?}"
+            );
+            let calls = fixture.take_calls();
+            calls.verify_only();
+            assert!(calls.verify.iter().sum::<usize>() > 0, "{calls:?}");
+            assert!(
+                calls.verify.into_iter().all(|count| count <= 1),
+                "{calls:?}"
+            );
+        }
+        fixture.reply_as([Reply::Valid; 3]);
+        assert_eq!(fixture.get().await.unwrap(), original);
+        fixture.finish(&original, false).await;
+    }
 }
