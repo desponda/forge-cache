@@ -7,23 +7,33 @@ use std::{env, fs, io, path::Path, process::Command};
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    if let [mode, syscall] = args.as_slice() {
+    if let [mode, case] = args.as_slice() {
         assert_eq!(mode, "--child");
-        let syscall = syscall.to_str().unwrap();
-        assert!(matches!(syscall, "ftruncate" | "fsync" | "fdatasync"));
+        let case = case.to_str().unwrap();
+        assert!(matches!(
+            case,
+            "ftruncate" | "fsync" | "fdatasync" | "gap-pwrite64" | "gap-fsync"
+        ));
         let dir = Path::new(".");
-        assert_eq!(fs::read_to_string(dir.join("fault-case"))?, syscall);
-        workload::exercise(dir, syscall);
+        assert_eq!(fs::read_to_string(dir.join("fault-case"))?, case);
+        workload::exercise(dir, case);
         return Ok(());
     }
     assert!(args.is_empty());
     // Segment::open already synchronizes the file once. The directory and
     // redb syncs must be excluded from both tracing and injection.
-    for (syscall, nth) in [("fdatasync", 1), ("ftruncate", 1), ("fsync", 2)] {
+    for (case, nth) in [
+        ("fdatasync", 1),
+        ("ftruncate", 1),
+        ("fsync", 2),
+        ("gap-pwrite64", 1),
+        ("gap-fsync", 2),
+    ] {
+        let syscall = case.strip_prefix("gap-").unwrap_or(case);
         let tmp = cas_dir::Dir::new();
         let dir = tmp.0.canonicalize()?;
-        workload::seed(&dir);
-        fs::write(dir.join("fault-case"), syscall)?;
+        workload::seed(&dir, case);
+        fs::write(dir.join("fault-case"), case)?;
         let trace = dir.join("trace");
         let status = Command::new("strace")
             .current_dir(&dir)
@@ -36,10 +46,10 @@ fn main() -> io::Result<()> {
             .arg("-e")
             .arg(format!("inject={syscall}:error=EIO:when={nth}"))
             .arg(env::current_exe()?)
-            .args(["--child", syscall])
+            .args(["--child", case])
             .status()?;
         let log = fs::read_to_string(trace)?;
-        assert!(status.success(), "{syscall} child failed: {log}");
+        assert!(status.success(), "{case} child failed: {log}");
         let mut lines = log.lines().filter(|line| line.starts_with(syscall));
         assert!(
             lines
@@ -48,8 +58,8 @@ fn main() -> io::Result<()> {
             "{log}"
         );
         assert_eq!(log.matches("INJECTED").count(), 1);
-        workload::verify(&dir, syscall);
-        println!("{syscall} EIO recovery passed");
+        workload::verify(&dir, case);
+        println!("{case} EIO recovery passed");
     }
     Ok(())
 }

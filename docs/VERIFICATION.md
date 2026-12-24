@@ -175,6 +175,8 @@ cargo run --locked --manifest-path native/service/Cargo.toml --example segment_f
 
 Each child receives one EIO on the payload file. A failed append sync (`fdatasync`) leaves three unpublished bytes. A failed `ftruncate` after eviction leaves four unindexed bytes. A failed `fsync` after truncation leaves no suffix visible on process exit. Both eviction cases must retain the committed deletion. The test checks the trace, rejects further writes and maintenance, verifies retained data and its dependent action, then reopens, audits, trims and retries. These outcomes describe process exit with an injected syscall failure. Power loss and actual device writeback errors remain untested.
 
+Two more children exercise [direct gap reuse](#direct-gap-reuse). Failing the positional write leaves the old 4 KiB contents in the free block. Failing the subsequent sync leaves the replacement bytes visible in the file. In both cases the replacement must remain absent from the index. Check the surrounding blobs and retained action, reject further writes, reopen and retry, then verify every object after another reopen.
+
 ## Direct gap reuse
 
 On Linux, use private disposable directories with strace. The example leaves each directory available for inspection.
