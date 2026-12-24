@@ -162,10 +162,10 @@ fn expected(case: &Case) -> io::Result<Expected> {
         for chunk in forge_storage::split(object) {
             parts += 1;
             let chunk_key = key(chunk);
-            if let Some(previous) = chunks.insert(chunk_key, chunk.len() as u32) {
-                if previous != chunk.len() as u32 {
-                    return Err(Error::new(ErrorKind::InvalidData, "digest length conflict"));
-                }
+            if let Some(previous) = chunks.insert(chunk_key, chunk.len() as u32)
+                && previous != chunk.len() as u32
+            {
+                return Err(Error::new(ErrorKind::InvalidData, "digest length conflict"));
             }
         }
     }

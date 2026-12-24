@@ -4,7 +4,7 @@
 
 ## Reproduce
 
-Run from the repository root on a Unix host with Rust, a working host linker, a cached Cargo dependency set, and a system `timeout` on `PATH` that supports `--signal=KILL` and process-group timeouts.
+Run from the repository root on a Unix host with Rust, a working host linker, a cached Cargo dependency set and `/bin/sh`. The fixture supervises each compiler group with nonblocking sockets and caps combined diagnostic output at 8 KiB.
 
 ```sh
 cargo test --offline --locked --manifest-path native/Cargo.toml --no-default-features --example build_reuse

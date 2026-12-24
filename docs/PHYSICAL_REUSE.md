@@ -40,3 +40,16 @@ The ARM64 Linux target passed the focused build and Clippy checks. A macOS ARM64
 | 2 | 228 | 21,023,087 | 21,626,880 | 9,568,256 | 9,568,256 |
 | 4 | 424 | 37,517,247 | 39,796,736 | 19,103,744 | 19,103,744 |
 | 8 | 816 | 70,505,567 | 74,362,880 | 37,097,472 | 37,097,472 |
+
+## Linux check after integrating growth
+
+On ARM64 Linux 7.3.9 with four virtual CPUs, 4 GiB RAM and tmpfs, the release fixture verified all stored objects after reopen and reproduced the modeled byte counts above. The real Store used the growth branch at 83382b8. At 32 versions, summed allocation from filesystem metadata was as follows.
+
+| Owners | Allocated segment bytes | Allocated index bytes |
+| ---: | ---: | ---: |
+| 1 | 12,779,520 | 1,802,240 |
+| 2 | 21,024,768 | 3,469,312 |
+| 4 | 37,523,456 | 6,819,840 |
+| 8 | 70,524,928 | 13,500,416 |
+
+The layout with eight owners consumes 5.76 times the combined file allocation of one owner. This is an unusually similar set of objects. It illustrates the cost of scattering shared chunks across independent owners. Use the [multiple workload comparison](AFFINITY.md) to evaluate the resulting tradeoff with load balance.

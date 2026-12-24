@@ -4,6 +4,8 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+[Placement experiments](AFFINITY.md) show that whole-object routing can separate related chunks across owners. The minimum-chunk policy saves payload in the edit trace but increases peak load. Preserve the current routing contract while evaluating catalog cost and bounded skew.
+
 [Growth during restarts](decisions/0008-weighted-growth.md#defer-a-temporarily-unavailable-source) can stage a new group while a source is unavailable. Final publication still requires stopping writers. Next validate concurrent ingress, transfer progress and recovered contents through repeated growth. Online cutover needs a durable writer fence and a verified handoff of writes behind the scan cursor.
 
 [Verified range reads](decisions/0010-verified-ranges.md) reduce warm payload work while retaining independent owner and router checks. Measure cold and warm reads during replica rotation, concurrent pressure, retries and sustained churn on persistent volumes.
