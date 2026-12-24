@@ -3,6 +3,8 @@
 
 #[path = "../../tests/support/cas_dir.rs"]
 mod cas_dir;
+#[path = "support/growth_process.rs"]
+mod growth_process;
 
 #[allow(dead_code, clippy::doc_lazy_continuation)] // Generated upstream bindings.
 mod wire {
@@ -14,18 +16,17 @@ mod codec {
 }
 
 use forge_service::store::Store;
+use growth_process::Process;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeSet,
-    fs::{self, File, Permissions},
-    io::{self, Read},
+    fs::{self, Permissions},
     net::{Ipv4Addr, SocketAddrV4},
-    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
+    os::unix::fs::PermissionsExt,
     path::Path,
-    process::{Command, ExitStatus, Output, Stdio},
-    sync::{Arc, mpsc},
-    thread,
+    process::{Command, Output, Stdio},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -57,161 +58,45 @@ const CLEANUP_LIMIT: Duration = Duration::from_secs(2);
 const RECOVERY_LIMIT: Duration = Duration::from_secs(20);
 const OUTPUT_LIMIT: u64 = 16 << 10;
 
-struct Child {
-    root: Arc<cas_dir::Dir>,
-    label: &'static str,
-    stop: mpsc::Sender<()>,
-    exited: mpsc::Receiver<io::Result<ExitStatus>>,
+fn start(root: &Arc<cas_dir::Dir>, label: &str, args: &[&str], env: &[(&str, &str)]) -> Process {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
+    command
+        .args(args)
+        .current_dir(&root.0)
+        .env_clear()
+        .env("TOKIO_WORKER_THREADS", "2")
+        .env("FORGE_MAX_BYTES", CAP.to_string())
+        .env("FORGE_MAX_OBJECTS", OBJECTS.to_string())
+        .env("FORGE_MAX_PARTS", PARTS.to_string())
+        .envs(env.iter().copied())
+        .stdin(Stdio::null());
+    Process::start(root, label, command)
 }
 
-impl Child {
-    fn spawn(
-        root: &Arc<cas_dir::Dir>,
-        label: &'static str,
-        args: &[&str],
-        env: &[(&str, &str)],
-    ) -> Self {
-        let (stop, stopping) = mpsc::channel();
-        let (finished, exited) = mpsc::channel();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
-        command
-            .args(args)
-            .current_dir(&root.0)
-            .env_clear()
-            .env("TOKIO_WORKER_THREADS", "2")
-            .env("FORGE_MAX_BYTES", CAP.to_string())
-            .env("FORGE_MAX_OBJECTS", OBJECTS.to_string())
-            .env("FORGE_MAX_PARTS", PARTS.to_string())
-            .envs(env.iter().copied())
-            .stdin(Stdio::null())
-            .stdout(File::create(root.0.join(format!("{label}.out"))).unwrap())
-            .stderr(File::create(root.0.join(format!("{label}.err"))).unwrap());
-        let held_root = Arc::clone(root);
-        thread::Builder::new()
-            .name(format!("outage-scrub-{label}"))
-            .spawn(move || {
-                let _held_root = held_root;
-                let result = (|| {
-                    let mut process = command.spawn()?;
-                    loop {
-                        match process.try_wait() {
-                            Ok(Some(status)) => return Ok(status),
-                            Ok(None) => {}
-                            Err(error) => {
-                                let _ = process.kill();
-                                let _ = process.wait();
-                                return Err(error);
-                            }
-                        }
-                        if !matches!(
-                            stopping.recv_timeout(POLL),
-                            Err(mpsc::RecvTimeoutError::Timeout)
-                        ) {
-                            let kill = process.kill();
-                            let status = process.wait()?;
-                            kill?;
-                            return Ok(status);
-                        }
-                    }
-                })();
-                let _ = finished.send(result);
-            })
-            .expect("start child supervisor");
-        Self {
-            root: Arc::clone(root),
-            label,
-            stop,
-            exited,
-        }
-    }
-
-    fn log(&self, suffix: &str) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        let path = self.root.0.join(format!("{}.{suffix}", self.label));
-        File::open(path)
-            .unwrap()
-            .take(OUTPUT_LIMIT + 1)
-            .read_to_end(&mut bytes)
-            .unwrap();
-        assert!(
-            bytes.len() as u64 <= OUTPUT_LIMIT,
-            "{} {suffix} output limit",
-            self.label
-        );
-        bytes
-    }
-
-    fn exit_status(&self) -> Option<ExitStatus> {
-        match self.exited.try_recv() {
-            Ok(result) => Some(result.expect("supervise fixture child")),
-            Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => panic!("{} supervisor exited", self.label),
-        }
-    }
-
-    async fn ready(&self) -> (SocketAddrV4, Option<SocketAddrV4>) {
-        timeout(STARTUP_LIMIT, async {
-            loop {
-                if let Some(status) = self.exit_status() {
-                    panic!(
-                        "{} exited before readiness: {status}: {}",
-                        self.label,
-                        String::from_utf8_lossy(&self.log("err"))
-                    );
-                }
-                let bytes = self.log("out");
-                if let Some((line, _)) = std::str::from_utf8(&bytes).unwrap().split_once('\n') {
-                    let (rpc, metrics) = line
-                        .split_once(" inventory=")
-                        .map_or((line, None), |(rpc, metrics)| (rpc, Some(metrics)));
-                    let address = |value: &str| {
-                        let endpoint: SocketAddrV4 =
-                            value.parse().expect("child readiness address");
-                        assert_eq!(*endpoint.ip(), Ipv4Addr::LOCALHOST);
-                        assert_ne!(endpoint.port(), 0);
-                        endpoint
-                    };
-                    return (address(rpc), metrics.map(address));
-                }
-                sleep(POLL).await;
+async fn ready(child: &Process, label: &str) -> (SocketAddrV4, Option<SocketAddrV4>) {
+    timeout(STARTUP_LIMIT, async {
+        loop {
+            if let Some(output) = child.try_output() {
+                panic!("{label} exited before readiness: {output:?}");
             }
-        })
-        .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "{} readiness deadline: {}",
-                self.label,
-                String::from_utf8_lossy(&self.log("err"))
-            )
-        })
-    }
-
-    fn crash(self) {
-        self.stop.send(()).expect("child alive at planned crash");
-        let status = self
-            .exited
-            .recv_timeout(CLEANUP_LIMIT)
-            .expect("child cleanup deadline")
-            .expect("kill and reap fixture child");
-        assert_eq!(status.signal(), Some(9), "{}: {status}", self.label);
-    }
-
-    async fn output(self) -> Output {
-        timeout(RPC_LIMIT, async {
-            loop {
-                if let Some(status) = self.exit_status() {
-                    return Output {
-                        status,
-                        stdout: self.log("out"),
-                        stderr: self.log("err"),
-                    };
-                }
-                sleep(POLL).await;
+            let bytes = child.stdout();
+            if let Some((line, _)) = std::str::from_utf8(&bytes).unwrap().split_once('\n') {
+                let (rpc, metrics) = line
+                    .split_once(" inventory=")
+                    .map_or((line, None), |(rpc, metrics)| (rpc, Some(metrics)));
+                let address = |value: &str| {
+                    let endpoint: SocketAddrV4 = value.parse().expect("child readiness address");
+                    assert_eq!(*endpoint.ip(), Ipv4Addr::LOCALHOST);
+                    assert_ne!(endpoint.port(), 0);
+                    endpoint
+                };
+                return (address(rpc), metrics.map(address));
             }
-        })
-        .await
-        .expect("fixture command exit deadline")
-    }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{label} readiness deadline: {}", child.stderr()))
 }
 
 async fn owner(
@@ -220,8 +105,8 @@ async fn owner(
     dir: &str,
     port: u16,
     objects: u64,
-) -> (Child, SocketAddrV4) {
-    let child = Child::spawn(
+) -> (Process, SocketAddrV4) {
+    let child = start(
         root,
         label,
         &[dir, &port.to_string()],
@@ -230,7 +115,7 @@ async fn owner(
             ("FORGE_MAX_OBJECTS", &objects.to_string()),
         ],
     );
-    let (address, dashboard) = child.ready().await;
+    let (address, dashboard) = ready(&child, label).await;
     assert!(dashboard.is_none());
     (child, address)
 }
@@ -240,8 +125,8 @@ async fn router(
     label: &'static str,
     port: u16,
     [a, b, c]: [u16; 3],
-) -> (Child, SocketAddrV4, SocketAddrV4) {
-    let child = Child::spawn(
+) -> (Process, SocketAddrV4, SocketAddrV4) {
+    let child = start(
         root,
         label,
         &[
@@ -252,7 +137,7 @@ async fn router(
         ],
         &[("FORGE_MIRROR_ACKS", "2"), ("FORGE_INVENTORY_PORT", "0")],
     );
-    let (address, metrics) = child.ready().await;
+    let (address, metrics) = ready(&child, label).await;
     (child, address, metrics.expect("router metrics enabled"))
 }
 
@@ -363,13 +248,23 @@ async fn verify(client: &mut Cas, ledger: &[Blob]) {
     );
 }
 
-fn scrub(root: &Arc<cas_dir::Dir>, label: &'static str) -> Child {
-    Child::spawn(
+async fn scrub(root: &Arc<cas_dir::Dir>, label: &str) -> Output {
+    let child = start(
         root,
         label,
         &["scrub", "actions", "1", "0", "32", "start"],
         &[],
-    )
+    );
+    timeout(RPC_LIMIT, async {
+        loop {
+            if let Some(output) = child.try_output() {
+                return output;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{label} exit deadline: {}", child.stderr()))
 }
 
 fn verify_scrub(output: Output, sources: [u16; 3], ledger: &[Blob], absent: &Missing) {
@@ -504,12 +399,12 @@ async fn exercise() {
     verify(&mut survivor1, seed).await;
     verify(&mut survivor2, seed).await;
 
-    owner0.crash();
+    owner0.crash(CLEANUP_LIMIT);
     write(&mut route, acknowledged).await;
     assert_eq!(count(metrics, "degraded_write_items").await, FOLLOWUP);
     assert_eq!(count(metrics, "repair_completions").await, 0);
     let (failure, (), (), ()) = tokio::join!(
-        scrub(&root, "scrub-offline").output(),
+        scrub(&root, "scrub-offline"),
         verify(&mut route, &ledger),
         verify(&mut survivor1, &ledger),
         verify(&mut survivor2, &ledger),
@@ -531,19 +426,16 @@ async fn exercise() {
     let absent = missing(&mut client(returned).await, &ledger).await;
     assert_eq!(absent.len(), FOLLOWUP - 1);
     assert!(!absent.contains(&seed[0].item()));
-    let (partial, ()) = tokio::join!(
-        scrub(&root, "scrub-partial").output(),
-        verify(&mut route, &ledger)
-    );
+    let (partial, ()) = tokio::join!(scrub(&root, "scrub-partial"), verify(&mut route, &ledger));
     verify_scrub(partial, ports, &ledger, &absent);
-    initial.crash();
+    initial.crash(CLEANUP_LIMIT);
     drop(route);
     let actions = root.0.join("actions");
     assert_eq!(durable_debt(&actions), absent);
     let metadata = ["placement.v1", "members.v1"];
     let placement = metadata.map(|name| fs::read(actions.join(name)).unwrap());
 
-    limited.crash();
+    limited.crash(CLEANUP_LIMIT);
     let (restarted, rerouted, after_metrics) =
         router(&root, "router-restarted", routed.port(), ports).await;
     assert_eq!(rerouted, routed);
@@ -557,22 +449,22 @@ async fn exercise() {
 
     let mut returning = client(returned).await;
     let (final_report, (), (), (), ()) = tokio::join!(
-        scrub(&root, "scrub-recovered").output(),
+        scrub(&root, "scrub-recovered"),
         verify(&mut route, &ledger),
         verify(&mut returning, &ledger),
         verify(&mut survivor1, &ledger),
         verify(&mut survivor2, &ledger),
     );
     verify_scrub(final_report, ports, &ledger, &Missing::new());
-    restarted.crash();
+    restarted.crash(CLEANUP_LIMIT);
     assert!(durable_debt(&actions).is_empty());
     assert_eq!(
         metadata.map(|name| fs::read(actions.join(name)).unwrap()),
         placement
     );
-    restored.crash();
-    owner1.crash();
-    owner2.crash();
+    restored.crash(CLEANUP_LIMIT);
+    owner1.crash(CLEANUP_LIMIT);
+    owner2.crash(CLEANUP_LIMIT);
     println!(
         "{} degraded acknowledgements, one repair before restart, {} after, {} exact copies per owner",
         FOLLOWUP,

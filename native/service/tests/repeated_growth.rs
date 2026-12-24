@@ -1,26 +1,30 @@
 #![cfg(target_os = "linux")]
 
 use forge_service::store::{Store, inventory::Kind};
+use growth_process::Process;
 use prost::Message;
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeSet,
     fs,
-    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{Command, Output, Stdio},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
 #[path = "../../tests/support/cas_dir.rs"]
 mod cas_dir;
+#[path = "support/growth_process.rs"]
+mod growth_process;
 
 const MAX_BYTES: u64 = 128 << 10;
 const MAX_ROWS: u64 = 64;
 const BLOCK: usize = 4096;
 const PORTS: [&str; 3] = ["9101,9102,9103", "9201,9202,9203", "9301,9302,9303"];
 const DEADLINE: Duration = Duration::from_secs(15);
+const CLEANUP_LIMIT: Duration = Duration::from_secs(2);
 const ACTION_INPUT: &[u8] = b"repeated-growth action";
 
 // Fixed route vectors indexed by payload byte. Independently generated with
@@ -104,40 +108,6 @@ fn action(outputs: [u8; 2]) -> Vec<u8> {
     .encode_to_vec()
 }
 
-struct Process(Option<Child>);
-
-impl Process {
-    fn start(mut command: Command) -> Self {
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        Self(Some(command.spawn().unwrap()))
-    }
-
-    fn child(&mut self) -> &mut Child {
-        self.0.as_mut().unwrap()
-    }
-
-    fn wait(mut self) -> Output {
-        let deadline = Instant::now() + DEADLINE;
-        while self.child().try_wait().unwrap().is_none() {
-            assert!(
-                Instant::now() < deadline,
-                "maintenance subprocess timed out"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
-        self.0.take().unwrap().wait_with_output().unwrap()
-    }
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        if let Some(child) = &mut self.0 {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
 fn success(output: Output) -> String {
     assert!(output.status.success(), "{output:?}");
     String::from_utf8(output.stdout).unwrap()
@@ -152,7 +122,7 @@ fn refused(output: Output, why: &str) {
 }
 
 struct Cluster {
-    root: cas_dir::Dir,
+    root: Arc<cas_dir::Dir>,
     actions: PathBuf,
     owners: Vec<PathBuf>,
     // One exact physical-owner inventory per slot, including historical rows.
@@ -163,7 +133,7 @@ struct Cluster {
 
 impl Cluster {
     fn new() -> Self {
-        let root = cas_dir::Dir::new();
+        let root = Arc::new(cas_dir::Dir::new());
         let actions = root.0.join("actions");
         fs::create_dir(&actions).unwrap();
         let owners = fresh_triple(&root.0, "base");
@@ -209,8 +179,22 @@ impl Cluster {
         fs::read(self.actions.join("members.v1")).unwrap()
     }
 
+    fn start(&self, command: Command) -> Process {
+        let label = command
+            .get_args()
+            .next()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        Process::start(&self.root, &label, command)
+    }
+
+    fn run(&self, command: Command) -> Output {
+        self.start(command).wait(DEADLINE)
+    }
+
     fn inspect(&self, generation: u64, buckets: &[u32]) {
-        let report = success(Process::start(self.command(&["inspect-cluster"])).wait());
+        let report = success(self.run(self.command(&["inspect-cluster"])));
         let mut lines = report.lines();
         assert_eq!(lines.next().unwrap(), format!("generation={generation}"));
         for (group, &count) in buckets.iter().enumerate() {
@@ -259,7 +243,7 @@ impl Cluster {
             .arg(PORTS[era])
             .args(&self.owners)
             .args(new);
-        Process::start(cmd).wait()
+        self.run(cmd)
     }
 
     fn add(&mut self, era: usize, dirs: [PathBuf; 3]) {
@@ -380,7 +364,7 @@ fn repeated_weighted_growth_reopens_and_replaces_a_historical_owner() {
     cluster.inspect(3, &[10_923, 21_845, 32_768]);
     cluster.churn(2, [16, 17]);
     refused(
-        Process::start(cluster.reclaim(2)).wait(),
+        cluster.run(cluster.reclaim(2)),
         "membership generation changed",
     );
     cluster.verify(2);
@@ -403,14 +387,14 @@ fn repeated_weighted_growth_reopens_and_replaces_a_historical_owner() {
         .collect();
     assert!(old_inventory.len() > rebuilt.len());
     assert_eq!(
-        success(Process::start(rebuild).wait()).trim_end(),
+        success(cluster.run(rebuild)).trim_end(),
         format!("generation=4 rebuilt={}", rebuilt.len())
     );
     cluster.owners[0] = replacement;
     cluster.inventory[0] = rebuilt;
     cluster.inspect(4, &[10_923, 21_845, 32_768]);
     refused(
-        Process::start(cluster.reclaim(3)).wait(),
+        cluster.run(cluster.reclaim(3)),
         "membership generation changed",
     );
     let bad_replacement = cluster.root.0.join("stale-donor-target");
@@ -421,10 +405,7 @@ fn repeated_weighted_growth_reopens_and_replaces_a_historical_owner() {
         .arg(&retired)
         .arg(&cluster.owners[2])
         .arg(&bad_replacement);
-    refused(
-        Process::start(stale_donor).wait(),
-        "unexpected source member",
-    );
+    refused(cluster.run(stale_donor), "unexpected source member");
     assert!(fs::read_dir(bad_replacement).unwrap().next().is_none());
     cluster.verify(2);
     verify_owner(&retired, &old_inventory);
@@ -445,14 +426,13 @@ fn reclaim_with_restart(cluster: &mut Cluster) {
         let mut cmd = cluster.reclaim(3);
         cmd.stdin(Stdio::piped())
             .env("FORGE_TEST_RECLAIM_PAUSE", &checkpoint);
-        let mut proc = Process::start(cmd);
+        let proc = cluster.start(cmd);
         let marker = format!("reclaim_committed={}\n", hex(&[victims[0]; BLOCK]));
         let deadline = Instant::now() + DEADLINE;
         loop {
-            assert!(
-                proc.child().try_wait().unwrap().is_none(),
-                "reclaim exited before checkpoint"
-            );
+            if let Some(output) = proc.try_output() {
+                panic!("reclaim exited before checkpoint: {output:?}");
+            }
             if let Ok(actual) = fs::read_to_string(&checkpoint)
                 && actual.ends_with('\n')
             {
@@ -461,12 +441,13 @@ fn reclaim_with_restart(cluster: &mut Cluster) {
             }
             assert!(
                 Instant::now() < deadline,
-                "reclaim did not reach checkpoint"
+                "reclaim did not reach checkpoint: stdout={:?}, stderr={}",
+                String::from_utf8_lossy(&proc.stdout()),
+                proc.stderr()
             );
             thread::sleep(Duration::from_millis(5));
         }
-        proc.child().kill().unwrap();
-        assert_eq!(proc.wait().status.signal(), Some(9));
+        proc.crash(CLEANUP_LIMIT);
         assert!(cluster.inventory[0].remove(&victims[0]));
         cluster.verify(2);
         1
@@ -474,7 +455,7 @@ fn reclaim_with_restart(cluster: &mut Cluster) {
         0
     };
 
-    let report = success(Process::start(cluster.reclaim(3)).wait());
+    let report = success(cluster.run(cluster.reclaim(3)));
     let mut lines = report.lines();
     for &id in &victims[start..start + 2] {
         assert_eq!(
