@@ -61,9 +61,9 @@ fn action_usage(usage: &impl ReadableTable<u8, (u64, u64)>) -> io::Result<(u64, 
 
 mod debt;
 mod member;
-mod retention;
 #[cfg(test)]
 mod range_tests;
+mod retention;
 mod retention_metrics;
 pub use debt::{RepairCount, RepairReader, RepairSnapshot};
 mod space;

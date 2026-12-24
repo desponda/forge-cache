@@ -23,3 +23,14 @@ The benchmark reads `/proc/self/io` once at each phase boundary, using one succe
 
     cargo test --offline --locked --manifest-path native/service/Cargo.toml --example range-load
     cargo clippy --offline --locked --manifest-path native/service/Cargo.toml --example range-load -- -D warnings
+
+## First Linux pair
+
+Release build at de30c2b on an ARM64 Linux 7.3.9 VM with four virtual CPUs, 4 GiB RAM and tmpfs. Both modes verified all 4,096 requests after warmup. The trace crossed 2,147 chunk boundaries.
+
+| Mode | Adjusted process bytes read | Bytes read per returned byte | Read calls | p50 | p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Full then slice | 68,719,476,736 | 4,096 | 4,096 | 28.20 ms | 58.50 ms |
+| Verified range | 621,496,393 | 37.04 | 4,096 | 0.265 ms | 0.700 ms |
+
+Both modes returned 16 MiB. Process bytes read fell by a factor of 110.6 on this trace. Full reads ran first. This single pair is a correctness and byte-count observation. Repeat in both orders on persistent storage before drawing a latency conclusion. The benchmark bypasses the network and excludes concurrent clients and cold proofs.

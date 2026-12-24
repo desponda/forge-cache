@@ -144,7 +144,7 @@ async fn collect(
         }
         bytes.extend_from_slice(&frame.data);
     }
-    if !plan.verified(hash, bytes) {
+    if !plan.verified(hash, bytes).await {
         return Err(Status::data_loss("invalid replica content"));
     }
     Ok(())
@@ -471,3 +471,6 @@ mod tests {
         assert!(bytes.is_empty());
     }
 }
+
+#[cfg(test)]
+mod range_tests;

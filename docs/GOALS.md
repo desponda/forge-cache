@@ -4,6 +4,8 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+[Verified range reads](decisions/0010-verified-ranges.md) reduce warm payload work while retaining independent owner and router checks. Measure cold and warm reads during replica rotation, concurrent pressure, retries and sustained churn on persistent volumes.
+
 [Shared fills](RAM_LOAD.md) reduced duplicate owner calls and [early fallback](READ_FALLBACK.md) reduced the wait on a stopped primary in local trials. Next measure sustained foreground contention and concurrent cancellations on persistent volumes.
 
 [Overlapping restarts](STAGGER.md) preserved acknowledged data across four local groups. [Repair deferral](REPAIR_FAIRNESS.md) reduced cross-group delay. Next measure slow connected replicas, rejoin time with sustained arrivals and [startup cost](RESTART_COST.md) on persistent storage.

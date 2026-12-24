@@ -121,8 +121,8 @@ fn phase(
         "new_chunk_payload_bytes": new_chunk_bytes,
         "wchar": writes.wchar,
         "syscw": writes.syscw,
-        "wchar_per_new_chunk_payload_byte": (new_chunk_bytes != 0)
-            .then(|| writes.wchar as f64 / new_chunk_bytes as f64),
+        "wchar_per_new_chunk_payload_byte": std::num::NonZeroUsize::new(new_chunk_bytes)
+            .map(|n| writes.wchar as f64 / n.get() as f64),
         "footprint": footprint,
     })
 }

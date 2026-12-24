@@ -714,3 +714,16 @@ Use the [cold-wave fixture](RAM_COALESCING.md), [paired owner-call workload](RAM
 ## Process loss and background work
 
 Run the [restart matrix](RESTART_COST.md), [overlapping outages](STAGGER.md), [repair restart](REPAIR_RESUMPTION.md), [blocked queue comparison](REPAIR_FAIRNESS.md), [interrupted retry](RECLAIM_RESUME.md), [scrub contention](SCRUB_LOAD.md), [inventory expiry](CAPACITY.md) and [closed-output checks](MAINTENANCE_FENCES.md). The checkpoint fixture requires the debug build. Use release for timings.
+
+## Verified ByteStream ranges
+
+Run the service tests on Linux from the repository root.
+
+    cargo test --locked --manifest-path native/service/Cargo.toml range
+    cargo test --locked --manifest-path native/service/Cargo.toml --lib store::range_tests
+
+Require exact original bytes across repeated chunks and a short tail. Alter ordered hashes and lengths independently. Check warm reads skip unrelated payload and reject faults anywhere in a touched chunk. Reopen to require whole-object verification. Exercise EOF on present and missing keys, direct-map collisions, in-flight proof replacement and isolation from whole-object flights. See the [range decision](decisions/0010-verified-ranges.md) for traffic bounds and delayed detection of unrelated corruption.
+
+Measure owner process I/O using [range replay](RANGE_LOAD.md) and [retention write cost](WRITE_COST.md).
+
+The [cluster wire fixture](RANGE_WIRE.md) checks router requests and response sizes using synthetic peers.

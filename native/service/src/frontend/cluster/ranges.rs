@@ -44,7 +44,7 @@ impl Proofs {
         }
         let proof = self.slots[usize::from(range.key[0])]
             .lock()
-            .unwrap()
+            .unwrap_or_else(|err| err.into_inner())
             .as_ref()
             .filter(|proof| proof.key == range.key && proof.size == size)
             .cloned();
@@ -81,7 +81,9 @@ impl Proofs {
             size: bytes.len(),
             blocks,
         });
-        *self.slots[usize::from(key[0])].lock().unwrap() = Some(proof);
+        *self.slots[usize::from(key[0])]
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(proof);
     }
 }
 
@@ -102,7 +104,7 @@ impl Plan {
     }
 
     /// Authenticate the assembled request payload before returning any bytes.
-    pub fn verified(&self, hash: Sha256, bytes: &[u8]) -> bool {
+    pub async fn verified(&self, hash: Sha256, bytes: &[u8]) -> bool {
         if bytes.len() != self.length {
             return false;
         }
@@ -110,17 +112,18 @@ impl Plan {
             return Key::from(hash.finalize()) == self.key;
         };
         let first = self.offset / FRAME;
-        let count = bytes.len().div_ceil(FRAME);
-        self.offset.is_multiple_of(FRAME)
-            && proof
-                .blocks
-                .get(first..first + count)
-                .is_some_and(|blocks| {
-                    bytes
-                        .chunks(FRAME)
-                        .zip(blocks)
-                        .all(|(block, expected)| Key::from(Sha256::digest(block)) == *expected)
-                })
+        if !self.offset.is_multiple_of(FRAME) {
+            return false;
+        }
+        for (i, block) in bytes.chunks(FRAME).enumerate() {
+            if proof.blocks.get(first + i) != Some(&Key::from(Sha256::digest(block))) {
+                return false;
+            }
+            if (i + 1) % 16 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        true
     }
 }
 
@@ -147,12 +150,16 @@ mod tests {
         let plan = proofs.plan(&range);
         assert!(!plan.whole_read());
         assert_eq!((plan.offset, plan.length), (FRAME, 2 * FRAME + 11));
-        assert!(plan.verified(Sha256::new(), &bytes[FRAME..]));
-        assert!(!plan.verified(Sha256::new(), &bytes[FRAME..bytes.len() - 1]));
+        assert!(plan.verified(Sha256::new(), &bytes[FRAME..]).await);
+        assert!(
+            !plan
+                .verified(Sha256::new(), &bytes[FRAME..bytes.len() - 1])
+                .await
+        );
         for position in [0, FRAME, 2 * FRAME + 10] {
             let mut corrupt = bytes[FRAME..].to_vec();
             corrupt[position] ^= 1;
-            assert!(!plan.verified(Sha256::new(), &corrupt));
+            assert!(!plan.verified(Sha256::new(), &corrupt).await);
         }
 
         for (start, end) in [
@@ -162,9 +169,17 @@ mod tests {
         ] {
             let whole = proofs.plan(&request(&bytes, start, end));
             assert!(whole.whole_read());
-            assert!(whole.verified(Sha256::new_with_prefix(&bytes), &bytes));
-            assert!(!whole.verified(Sha256::new(), &bytes));
-            assert!(!whole.verified(Sha256::new_with_prefix(&bytes), &bytes[1..]));
+            assert!(
+                whole
+                    .verified(Sha256::new_with_prefix(&bytes), &bytes)
+                    .await
+            );
+            assert!(!whole.verified(Sha256::new(), &bytes).await);
+            assert!(
+                !whole
+                    .verified(Sha256::new_with_prefix(&bytes), &bytes[1..])
+                    .await
+            );
         }
     }
 
@@ -192,10 +207,14 @@ mod tests {
 
         proofs.remember(range_b.key, &b).await;
         assert!(proofs.plan(&range_a).whole_read());
-        assert!(pinned.verified(Sha256::new(), &a[FRAME..2 * FRAME]));
-        assert!(!pinned.verified(Sha256::new(), &b[FRAME..2 * FRAME]));
+        assert!(pinned.verified(Sha256::new(), &a[FRAME..2 * FRAME]).await);
+        assert!(!pinned.verified(Sha256::new(), &b[FRAME..2 * FRAME]).await);
         let replacement = proofs.plan(&range_b);
         assert!(!replacement.whole_read());
-        assert!(replacement.verified(Sha256::new(), &b[FRAME..2 * FRAME]));
+        assert!(
+            replacement
+                .verified(Sha256::new(), &b[FRAME..2 * FRAME])
+                .await
+        );
     }
 }
