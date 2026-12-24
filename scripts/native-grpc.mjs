@@ -188,7 +188,7 @@ async function checkActions(ac, deadline, restarted, dashboard) {
   }
 }
 
-async function checkMetrics(base, calls, failed, hits, misses, errors, bytes, streamReads) {
+async function checkMetrics(base, calls, failed, hits, misses, errors, bytes, streamReads, idlePins) {
   const url = 'http://' + base + '/metrics';
   const res = await fetch(url, {signal: AbortSignal.timeout(5000)});
   assert.equal(res.status, 200);
@@ -210,6 +210,7 @@ async function checkMetrics(base, calls, failed, hits, misses, errors, bytes, st
   if (!uploads.queued_calls) assert.equal(uploads.queue_wait_nanoseconds, 0);
   assert.equal(uploads.service_nanoseconds > 0, calls > 0);
   assert.deepEqual(samples.filter(line => !isUpload(line)).sort(), [
+    `forge_cache_inventory_idle_pins ${idlePins}`,
     `forge_cache_bytestream_reads_total{role="origin"} ${streamReads - joined}`,
     `forge_cache_bytestream_reads_total{role="joined"} ${joined}`,
     `forge_cache_batch_read_blobs_calls_total{outcome="ok"} ${calls}`,
@@ -259,12 +260,13 @@ async function inventory(base, update) {
   assert.deepEqual(await (await owner(extra.digest.hash)).json(),
     {parts: 1, exclusiveChunks: 1, exclusiveBytes: 1, dependentActions: 0});
   // Scrapes must not replace the open inventory cursor.
-  await checkMetrics(base, 2, 2, 5, 3, 1, limit + a.data.length + b.data.length, 10);
+  await checkMetrics(base, 2, 2, 5, 3, 1, limit + a.data.length + b.data.length, 10, 1);
   const suffix = '?cursor=' + first.nextCursor;
   const last = await page(suffix);
   assert.equal(last.snapshot, first.snapshot);
   assert.deepEqual(last.totals, first.totals);
   assert.equal(last.nextCursor, null);
+  await checkMetrics(base, 2, 2, 5, 3, 1, limit + a.data.length + b.data.length, 10, 0);
   const rows = first.items.concat(last.items);
   assert.deepEqual(rows.filter(r => r.kind === 'cas').map(r => r.hash).sort(),
     [a,b,x,y,streamed,...added].map(r => r.digest.hash).sort());
@@ -309,7 +311,7 @@ async function check(address, restarted, dashboard) {
     }
   }
   try {
-    if (restarted) await checkMetrics(dashboard, 0, 0, 0, 0, 0, 0, 0);
+    if (restarted) await checkMetrics(dashboard, 0, 0, 0, 0, 0, 0, 0, 0);
     const { cacheCapabilities } = await promisify(caps.getCapabilities.bind(caps))({}, deadline());
     assert.deepEqual(cacheCapabilities.digestFunctions, [1]);
     assert.equal(cacheCapabilities.actionCacheUpdateCapabilities.updateEnabled, true);
@@ -358,7 +360,7 @@ async function check(address, restarted, dashboard) {
         headers: {origin: 'https://example.invalid'}, signal: AbortSignal.timeout(5000)
       })).status, 403);
       await inventory(dashboard, update);
-      await checkMetrics(dashboard, 2, 2, 5, 3, 1, limit + a.data.length + b.data.length, 10);
+      await checkMetrics(dashboard, 2, 2, 5, 3, 1, limit + a.data.length + b.data.length, 10, 1);
     }
   } finally {
     cas.close();
