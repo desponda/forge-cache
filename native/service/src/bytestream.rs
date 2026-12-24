@@ -67,15 +67,18 @@ impl ByteStream for Cache {
             return Err(Status::invalid_argument("negative read limit"));
         }
         let permit = transfer(&self.transfers, &self.transfer_waiters).await?;
+        let flights = self.flights.clone();
         let (data, permit) = self
             .run(move |store| {
                 let db = store
                     .read()
                     .map_err(|_| Status::internal("store unavailable"))?;
-                let data = db
-                    .get(key, size)
-                    .map_err(storage_error)?
-                    .ok_or_else(|| Status::not_found("missing blob"))?;
+                let data = flights.read(key, size, || {
+                    db.get(key, size)
+                        .map_err(storage_error)?
+                        .map(Bytes::from)
+                        .ok_or_else(|| Status::not_found("missing blob"))
+                })?;
                 Ok((data, permit))
             })
             .await?
@@ -87,7 +90,7 @@ impl ByteStream for Cache {
         } else {
             (r.read_offset.saturating_add(r.read_limit) as u64).min(size) as usize
         };
-        let mut data = Bytes::from(data).slice(start..end);
+        let mut data = data.slice(start..end);
         let stream = tokio_stream::iter(std::iter::from_fn(move || {
             let _hold = &permit;
             if data.is_empty() {

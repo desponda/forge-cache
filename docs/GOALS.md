@@ -28,7 +28,7 @@ Start with bounded ownership tracking and reclamation. In parallel, test hot-key
 | Online reclamation | Offline only | Fill the store repeatedly while serving reads. Verify exact owners, shared chunks and affected actions across cancellation, relocation, failed commits and restart. Bound reverse-index memory, owner visits, action fanout and bytes moved. Refuse unsafe work and recover after ambiguous commits. |
 | Retention | Manual victim choice | Compare FIFO and bounded volatile popularity on hot libraries, scans and phase changes. Report useful hits, invalidations and stranded space with zero payload refresh or persistent recency writes on reads. |
 | Capacity | Partial quotas | Include physical index, pinned revisions, abandoned tails, temporary bytes and memory. Inject real volume exhaustion and failed syncs. Measure restart time and reconcile admitted objects independently. |
-| Frontend RAM | No cached payloads | Coalesce concurrent identical reads per trust domain before caching verified immutable bytes. Bound bytes, keys and waiters. Test leader cancellation, backend errors, pollution and independent frontends. Count origin requests, bytes, CPU and latency. Keep mutable action and presence checks authoritative. Recheck access after policy changes and define behavior on eviction. |
+| Frontend RAM | Overlapping ByteStream loads share verified bytes in one process | Measure sustained bursts and mixed traffic before retaining any completed reads. Bound bytes, keys and waiters. Test leader cancellation, backend errors, pollution and independent frontends. Count origin requests, bytes, CPU and latency. Keep mutable action and presence checks authoritative. Recheck access after policy changes and define behavior on eviction. |
 
 ### Client compatibility
 
@@ -50,7 +50,7 @@ Run separate clean output bases with disk caching disabled. Change a leaf input,
 | --- | --- | --- |
 | Transport identity | Loopback only | Test TLS identities, expiry, rotation and rejected peers before exposing a listener beyond loopback. |
 | Permissions | Trusted writers | Enforce separate CAS read, presence and write privileges and separate action read and write privileges. Deny untrusted action publication and test redaction. |
-| Metrics | [Opt-in BatchReadBlobs counters only](decisions/0004-rust-reapi.md#local-batch-read-metrics) | Reconcile per-method outcomes, bypasses, queue pressure, sync time, write categories and origin load under concurrency. Bound labels and measure collection overhead. |
+| Metrics | [BatchReadBlobs outcomes and ByteStream load sharing](decisions/0004-rust-reapi.md#local-read-metrics) | Reconcile per-method outcomes, bypasses, queue pressure, sync time, write categories and origin load under concurrency. Bound labels and measure collection overhead. |
 | Tracing | No export | Correlate sampled requests across frontend, storage and maintenance. Test exporter failure, bounded queues and privacy. |
 | Kubernetes | [One local replica](../deploy/helm/forge-cache/README.md) | Exercise persistent volume reattachment, resource pressure, readiness, upgrades and rollback on a real cluster. |
 

@@ -38,7 +38,7 @@ impl BatchReads {
         self.ok.fetch_add(1, Relaxed);
     }
 
-    pub fn render(&self) -> String {
+    pub fn render(&self, (origins, joined): (u64, u64)) -> String {
         format!(
             concat!(
                 "# TYPE forge_cache_batch_read_blobs_calls_total counter\n",
@@ -50,13 +50,18 @@ impl BatchReads {
                 "forge_cache_batch_read_blobs_items_total{{outcome=\"error\"}} {}\n",
                 "# TYPE forge_cache_batch_read_blobs_verified_bytes_total counter\n",
                 "forge_cache_batch_read_blobs_verified_bytes_total {}\n",
+                "# TYPE forge_cache_bytestream_reads_total counter\n",
+                "forge_cache_bytestream_reads_total{{role=\"origin\"}} {}\n",
+                "forge_cache_bytestream_reads_total{{role=\"joined\"}} {}\n",
             ),
             self.ok.load(Relaxed),
             self.failed.load(Relaxed),
             self.hits.load(Relaxed),
             self.misses.load(Relaxed),
             self.errors.load(Relaxed),
-            self.bytes.load(Relaxed)
+            self.bytes.load(Relaxed),
+            origins,
+            joined
         )
     }
 }

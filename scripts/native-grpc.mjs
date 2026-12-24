@@ -130,6 +130,10 @@ async function checkStream(bs, deadline, restarted) {
     const data = await read(path, offset, length);
     assert.ok(data.equals(streamed.data.subarray(offset, length ? offset + length : undefined)), 'wrong range');
   }
+  await Promise.all([0, 1, 65533, size - 7].map(async offset => {
+    const data = await read(path, offset, 131072);
+    assert.deepEqual(data, streamed.data.subarray(offset, offset + 131072));
+  }));
   await assert.rejects(read(path, -1), { code: OUT_OF_RANGE });
   await assert.rejects(read(path, size + 1), { code: OUT_OF_RANGE });
   await assert.rejects(read(path, 0, -1), { code: INVALID_ARGUMENT });
@@ -164,7 +168,7 @@ async function checkActions(ac, deadline, restarted) {
   assert.equal(result.exitCode, 0);
 }
 
-async function checkMetrics(base, calls, failed, hits, misses, errors, bytes) {
+async function checkMetrics(base, calls, failed, hits, misses, errors, bytes, streamReads) {
   const url = 'http://' + base + '/metrics';
   const res = await fetch(url, {signal: AbortSignal.timeout(5000)});
   assert.equal(res.status, 200);
@@ -173,7 +177,12 @@ async function checkMetrics(base, calls, failed, hits, misses, errors, bytes) {
   const text = await res.text();
   assert.ok(text.endsWith('\n'));
   const samples = text.trim().split('\n').filter(line => !line.startsWith('#'));
+  const joined = Number(text.match(/^forge_cache_bytestream_reads_total\{role="joined"\} (\d+)$/m)?.[1]);
+  // Only the four concurrent range reads can overlap.
+  assert.ok(Number.isInteger(joined) && joined <= Math.min(streamReads, 3));
   assert.deepEqual(samples.sort(), [
+    `forge_cache_bytestream_reads_total{role="origin"} ${streamReads - joined}`,
+    `forge_cache_bytestream_reads_total{role="joined"} ${joined}`,
     `forge_cache_batch_read_blobs_calls_total{outcome="ok"} ${calls}`,
     `forge_cache_batch_read_blobs_calls_total{outcome="error"} ${failed}`,
     `forge_cache_batch_read_blobs_items_total{outcome="hit"} ${hits}`,
@@ -211,7 +220,7 @@ async function inventory(base, update) {
   assert.equal(first.totals.objects, 35);
   await update({requests:[extra]});
   // Scrapes must not replace the open inventory cursor.
-  await checkMetrics(base, 2, 2, 5, 3, 1, limit + a.data.length + b.data.length);
+  await checkMetrics(base, 2, 2, 5, 3, 1, limit + a.data.length + b.data.length, 10);
   const suffix = '?cursor=' + first.nextCursor;
   const last = await page(suffix);
   assert.equal(last.snapshot, first.snapshot);
@@ -258,7 +267,7 @@ async function check(address, restarted, dashboard) {
     }
   }
   try {
-    if (restarted) await checkMetrics(dashboard, 0, 0, 0, 0, 0, 0);
+    if (restarted) await checkMetrics(dashboard, 0, 0, 0, 0, 0, 0, 0);
     const { cacheCapabilities } = await promisify(caps.getCapabilities.bind(caps))({}, deadline());
     assert.deepEqual(cacheCapabilities.digestFunctions, [1]);
     assert.equal(cacheCapabilities.actionCacheUpdateCapabilities.updateEnabled, true);
@@ -301,7 +310,7 @@ async function check(address, restarted, dashboard) {
         headers: {origin: 'https://example.invalid'}, signal: AbortSignal.timeout(5000)
       })).status, 403);
       await inventory(dashboard, update);
-      await checkMetrics(dashboard, 2, 2, 5, 3, 1, limit + a.data.length + b.data.length);
+      await checkMetrics(dashboard, 2, 2, 5, 3, 1, limit + a.data.length + b.data.length, 10);
     }
   } finally {
     cas.close();

@@ -64,7 +64,7 @@ On Linux with Rust 1.89 or newer, run from the repository root. Leave the invent
     npm ci --ignore-scripts
     node scripts/native-grpc.mjs native/service/target/release/forge-service
 
-The Node client checks gRPC before and after restart. It enables the local inventory on restart and checks that paging preserves one revision across an intervening upload. Only the Rust binary is needed to serve requests.
+The Node client checks gRPC before and after restart. It enables the local inventory on restart and checks that paging preserves one revision across an intervening upload. It also reconciles ByteStream counters across misses, sequential reads, four concurrent ranges and invalid offsets. Rust tests force overlapping loads and verify shared buffers, error propagation, retry and independent digest sizes. Only the Rust binary is needed to serve requests.
 
 Complete the Linux wire checks with [process loss](#native-process-loss), [offline eviction](decisions/0005-offline-eviction.md#verification) and [short payload writes](#short-payload-write). Use the release binary built above in place of any debug binary in those examples.
 
