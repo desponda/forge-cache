@@ -9,11 +9,23 @@ cache:
   maxMiB: 1024
   maxObjects: 65536
   maxParts: 262144
+  retention: "off"      # Experimental opt-in: fifo or second-chance.
+
+inventory:
+  enabled: false        # Loopback HTTP dashboard, inventory API and /metrics.
+  port: 9093
+  trackOwners: false    # For retention off only. Retention tracks owners itself.
 
 storage:
   size: 8Gi
   className: ""        # Empty selects the cluster default.
   existingClaim: ""    # Overrides size and className. Must have one owner.
+  accessMode: ReadWriteOnce   # ReadWriteOncePod requires a compatible CSI driver and Kubernetes 1.29+.
+  reserveMiB: 1        # Minimum gap between the byte budget and the generated claim request.
+  requireExistingStore: false  # Refuse to initialize an empty or incomplete volume.
+
+probes:
+  startupFailureThreshold: 0  # 0 disables startup probing. Each attempt is 5 seconds apart.
 
 resources:
   requests:

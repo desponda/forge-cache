@@ -2,7 +2,7 @@
 
 Run one pre-production Rust service for a trusted build environment. A single Linux pod owns the segment and redb index. The gRPC listener binds to 127.0.0.1 on port 9092. Other containers in the same pod share that access. The headless Service supplies StatefulSet identity only. A user with port-forward permission can read artifacts and overwrite action results through the tunnel. Restrict that permission and use a separate release and volume for each trust boundary.
 
-The [split deployment design](../../../docs/decisions/0006-frontend-storage.md) is planned. The chart does not route traffic between pods. Increasing the replica count or sharing a claim would violate storage ownership.
+The [split deployment design](../../../docs/decisions/0006-frontend-storage.md) is planned. The chart does not route traffic between pods. Increasing the replica count or sharing a claim would violate storage ownership. Use the [operator runbook](../../../docs/OPERATIONS.md) for retention, inventory, volume reuse and rollout recovery.
 
 ## Moving from chart 0.1
 
@@ -50,8 +50,15 @@ Apply a full set of overrides with `helm install build-rust deploy/helm/forge-ca
 | --- | --- | --- |
 | cache.maxMiB | 1024 | Segment length, including unpublished tails, plus live action bytes in MiB. Leave room for redb overhead and temporary files. |
 | cache.maxObjects and cache.maxParts | 65536 and 262144 | Limits for CAS objects and ordered references. Each action also consumes one slot in both limits. |
+| cache.retention | off | Experimental FIFO or second-chance replacement of unpinned CAS objects. See the operator runbook for admission limits. |
 | storage.size and storage.className | 8Gi and cluster default | Use local NVMe or a block volume supporting file locking and durable sync. Avoid shared network filesystems. |
+| storage.reserveMiB | 1 | Minimum difference between the generated claim request and the cache byte quota. Set a reserve based on measured overhead. |
+| storage.accessMode | ReadWriteOnce | Choose ReadWriteOncePod for a fresh generated claim on a compatible CSI driver and Kubernetes 1.29 or later. |
 | storage.existingClaim | unset | Mount a dedicated writable claim instead of creating one. Check free space and UID/GID 1000 access yourself. |
+| storage.requireExistingStore | false | Require both native store files before the first owner start in a pod. |
+| inventory.enabled and inventory.port | false and 9093 | Optional loopback dashboard, inventory API and metrics. |
+| inventory.trackOwners | false | Enable live ownership inspection when retention is off. Retention already tracks owners. |
+| probes.startupFailureThreshold | 0 | Optionally allow a bounded startup window using the same loopback check as readiness. |
 | resources | 250m CPU and 512Mi requested, 2Gi memory limit | No default CPU limit. Concurrent buffered transfers can exhaust memory. Monitor peak RSS and OOM events. |
 | nodeSelector and tolerations | Linux nodes | Match the volume topology. Local NVMe can pin the cache to one node. |
 
@@ -59,10 +66,10 @@ Apply a full set of overrides with `helm install build-rust deploy/helm/forge-ca
 
 - Every 15 seconds the readiness probe runs `forge-service check` inside the pod. It gives a loopback REAPI FindMissingBlobs call two seconds to complete, including connection setup. Both a hit and a miss pass. Persistent storage-worker saturation can make the pod unready. The probe reads the index without reading payload or recording recency. It cannot certify payload integrity, available capacity or durable writes. No liveness restart is configured.
 - If an index commit returns an error, the server exits with code 1. Check pod logs for `uncertain index commit`. Clients may lose in-flight calls. Investigate persistent storage errors before relying on a restarted pod.
-- The service accepts blobs up to 16 MiB and action results up to 1 MiB. Writes can fail at capacity. Monitor disk space and cache errors. There is no automatic eviction.
+- The service accepts blobs up to 16 MiB and action results up to 1 MiB. Writes can fail at capacity. Monitor disk space and cache errors. Automatic eviction requires explicit retention opt-in.
 - Changing pod settings restarts the single writer. Expect downtime and reconnect the tunnel. Reducing budgets below existing usage prevents startup. Restore the previous values if that happens.
 - Treat the claim template as immutable. For expansion follow your CSI driver's PVC procedure. For a new storage class or a switch to an existing claim use a new release and independent volume. Never scale the StatefulSet or mount its database in a second writer.
-- StatefulSet claims are retained by default on uninstall. For release build the generated PVC is data-forge-build-0. Reusing the name can reopen prior data. Check ownership and capacity before reuse. A supplied claim stays outside Helm ownership.
+- Generated StatefulSet claims are configured to retain on deletion and scale-down. For release build the generated PVC is data-forge-build-0. Reusing the name can reopen prior data. Check ownership and capacity before reuse. A supplied claim stays outside Helm ownership.
 - Inspect startup with `kubectl describe pod forge-build-0`, `kubectl logs forge-build-0` and `kubectl get pvc`. No TLS, client authentication, replication or automatic failover is provided.
 
 ## Offline checks

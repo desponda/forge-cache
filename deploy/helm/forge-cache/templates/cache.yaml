@@ -1,12 +1,44 @@
 {{- if contains "." .Release.Name -}}
   {{- fail "Use a release name without dots for the headless Service" -}}
 {{- end -}}
-{{- if not .Values.storage.existingClaim -}}
-  {{- $size := .Values.storage.size -}}
+{{- $storage := .Values.storage -}}
+{{- $cache := .Values.cache -}}
+{{- $inventory := .Values.inventory -}}
+{{- $retaining := ne $cache.retention "off" -}}
+{{- if and $inventory.trackOwners (not $inventory.enabled) -}}
+  {{- fail "inventory.trackOwners requires inventory.enabled" -}}
+{{- end -}}
+{{- if and $inventory.trackOwners $retaining -}}
+  {{- fail "inventory.trackOwners requires cache.retention=off because retention already tracks owners" -}}
+{{- end -}}
+{{- if and (or $retaining $inventory.trackOwners) (gt (int64 $cache.maxParts) 262144) -}}
+  {{- fail "cache.maxParts must be at most 262144 with retention or ownership tracking" -}}
+{{- end -}}
+{{- if $storage.existingClaim -}}
+  {{- if or (ne $storage.accessMode "ReadWriteOnce") (ne (int64 $storage.reserveMiB) 1) -}}
+    {{- fail "storage.accessMode and storage.reserveMiB can only be changed for generated claims. Check the supplied claim directly." -}}
+  {{- end -}}
+{{- else -}}
+  {{- $size := $storage.size -}}
   {{- $units := dict "Mi" 1 "Gi" 1024 "Ti" 1048576 -}}
   {{- $capacity := mul (regexFind "^[0-9]+" $size) (get $units (regexFind "..$" $size)) -}}
-  {{- if ge (int64 .Values.cache.maxMiB) $capacity -}}
-    {{- fail "cache.maxMiB must leave free space in storage.size for the native index and temporary files" -}}
+  {{- if gt $capacity 8796093022207 -}}
+    {{- fail "storage.size exceeds the Kubernetes maximum representable capacity" -}}
+  {{- end -}}
+  {{- if gt (add $cache.maxMiB $storage.reserveMiB) $capacity -}}
+    {{- fail "cache.maxMiB plus storage.reserveMiB must fit in storage.size" -}}
+  {{- end -}}
+  {{- if and (eq $storage.accessMode "ReadWriteOncePod") (not (semverCompare ">=1.29.0-0" .Capabilities.KubeVersion.Version)) -}}
+    {{- fail "storage.accessMode ReadWriteOncePod requires Kubernetes 1.29 or later and a compatible CSI driver" -}}
+  {{- end -}}
+{{- end -}}
+{{- range .Values.tolerations -}}
+  {{- $operator := default "Equal" .operator -}}
+  {{- if or (and (eq $operator "Equal") (not .key)) (and (eq $operator "Exists") .value) -}}
+    {{- fail "tolerations require a key for Equal and an empty value for Exists" -}}
+  {{- end -}}
+  {{- if and (hasKey . "tolerationSeconds") (ne (default "" .effect) "NoExecute") -}}
+    {{- fail "tolerationSeconds requires the NoExecute effect" -}}
   {{- end -}}
 {{- end -}}
 {{- $name := printf "forge-%s" .Release.Name -}}
@@ -29,6 +61,11 @@ metadata:
 spec:
   serviceName: {{ $name }}
   replicas: 1
+  {{- if not $storage.existingClaim }}
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+  {{- end }}
   selector:
     matchLabels: {{ $labels | toJson }}
   template:
@@ -55,17 +92,42 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
+      {{- if $storage.requireExistingStore }}
+      initContainers:
+        - name: require-existing-store
+          image: {{ .Values.image.ref | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          terminationMessagePolicy: FallbackToLogsOnError
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              for name in payload.v1.seg index.v1.redb; do
+                file="$1/$name"
+                if [ -L "$file" ] || [ ! -f "$file" ] || [ ! -r "$file" ]; then
+                  printf 'Expected readable regular store file at %s. Verify the bound volume before retrying.\n' "$file" >&2
+                  exit 1
+                fi
+              done
+            - forge-store-check
+            - /data
+          securityContext:
+            {{- include "forge-cache.containerSecurity" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+              readOnly: true
+      {{- end }}
       containers:
         - name: cache
           image: {{ .Values.image.ref | quote }}
           command: ["forge-service"]
           args: ["/data", "9092"]
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          terminationMessagePolicy: FallbackToLogsOnError
           securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
+            {{- include "forge-cache.containerSecurity" . | nindent 12 }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           env:
@@ -75,6 +137,26 @@ spec:
               value: {{ int64 .Values.cache.maxObjects | quote }}
             - name: FORGE_MAX_PARTS
               value: {{ int64 .Values.cache.maxParts | quote }}
+            {{- if $retaining }}
+            - name: FORGE_RETENTION
+              value: {{ $cache.retention | quote }}
+            {{- end }}
+            {{- if $inventory.enabled }}
+            - name: FORGE_INVENTORY_PORT
+              value: {{ int $inventory.port | quote }}
+            {{- if $inventory.trackOwners }}
+            - name: FORGE_TRACK_OWNERS
+              value: "1"
+            {{- end }}
+            {{- end }}
+          {{- if gt (int .Values.probes.startupFailureThreshold) 0 }}
+          startupProbe:
+            exec:
+              command: ["forge-service", "check"]
+            timeoutSeconds: 5
+            periodSeconds: 5
+            failureThreshold: {{ int .Values.probes.startupFailureThreshold }}
+          {{- end }}
           readinessProbe:
             exec:
               command: ["forge-service", "check"]
@@ -83,21 +165,21 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
-      {{- if .Values.storage.existingClaim }}
+      {{- if $storage.existingClaim }}
       volumes:
         - name: data
           persistentVolumeClaim:
-            claimName: {{ .Values.storage.existingClaim | quote }}
+            claimName: {{ $storage.existingClaim | quote }}
       {{- else }}
   volumeClaimTemplates:
     - metadata:
         name: data
       spec:
-        accessModes: ["ReadWriteOnce"]
-        {{- with .Values.storage.className }}
+        accessModes: [{{ $storage.accessMode | quote }}]
+        {{- with $storage.className }}
         storageClassName: {{ . | quote }}
         {{- end }}
         resources:
           requests:
-            storage: {{ .Values.storage.size | quote }}
+            storage: {{ $storage.size | quote }}
       {{- end }}
