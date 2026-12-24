@@ -1,0 +1,164 @@
+use crate::Result;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, fs};
+
+pub const ROLES: [&str; 4] = ["router", "owner_0", "owner_1", "owner_2"];
+const IO: [&str; 7] = [
+    "rchar",
+    "wchar",
+    "syscr",
+    "syscw",
+    "read_bytes",
+    "write_bytes",
+    "cancelled_write_bytes",
+];
+const NET: [&str; 4] = ["rx_bytes", "rx_packets", "tx_bytes", "tx_packets"];
+
+#[derive(Clone, Copy)]
+struct Process {
+    cpu: [u64; 2],
+    io: [u64; IO.len()],
+    rss: u64,
+    hwm: u64,
+}
+
+impl Process {
+    fn read(pid: u32) -> Result<Self> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+        let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+        let io = fs::read_to_string(format!("/proc/{pid}/io"))?;
+        let mut counters = [0; IO.len()];
+        for (output, name) in counters.iter_mut().zip(IO) {
+            *output = field(&io, name)?.parse()?;
+        }
+        Ok(Self {
+            cpu: cpu(&stat).ok_or("invalid process CPU ticks")?,
+            io: counters,
+            rss: kib(&status, "VmRSS")?,
+            hwm: kib(&status, "VmHWM")?,
+        })
+    }
+
+    fn since(self, before: Self) -> Result<Value> {
+        let [user, system] = delta(before.cpu, self.cpu).ok_or("process CPU ticks regressed")?;
+        let io: BTreeMap<_, _> = IO
+            .into_iter()
+            .zip(delta(before.io, self.io).ok_or("process I/O counters regressed")?)
+            .collect();
+        Ok(json!({
+            "user_ticks": user, "system_ticks": system,
+            "rss_before_kib": before.rss, "rss_after_kib": self.rss,
+            "lifetime_hwm_before_kib": before.hwm, "lifetime_hwm_after_kib": self.hwm,
+            "io": io,
+        }))
+    }
+}
+
+pub struct Sample {
+    processes: Vec<Process>,
+    net: Option<[u64; NET.len()]>,
+}
+
+impl Sample {
+    pub fn capture(pids: [u32; ROLES.len()], isolated_loopback: bool) -> Result<Self> {
+        let processes = pids
+            .into_iter()
+            .map(Process::read)
+            .collect::<Result<Vec<_>>>()?;
+        let net = isolated_loopback.then(loopback).flatten();
+        Ok(Self { processes, net })
+    }
+
+    pub fn since(&self, before: &Self) -> Result<Value> {
+        let by_process = ROLES
+            .into_iter()
+            .zip(self.processes.iter().zip(&before.processes))
+            .map(|(role, (&end, &start))| Ok((role, end.since(start)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let loopback = before
+            .net
+            .zip(self.net)
+            .and_then(|(a, b)| delta(a, b))
+            .map(|counts| NET.into_iter().zip(counts).collect::<BTreeMap<_, _>>());
+        Ok(json!({ "processes": by_process, "loopback": loopback }))
+    }
+}
+
+fn delta<const N: usize>(before: [u64; N], after: [u64; N]) -> Option<[u64; N]> {
+    let mut out = [0; N];
+    for ((value, start), end) in out.iter_mut().zip(before).zip(after) {
+        *value = end.checked_sub(start)?;
+    }
+    Some(out)
+}
+
+fn field<'a>(text: &'a str, name: &str) -> Result<&'a str> {
+    text.lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value.trim())
+        .ok_or_else(|| format!("missing procfs field {name}").into())
+}
+
+fn kib(status: &str, name: &str) -> Result<u64> {
+    let mut words = field(status, name)?.split_ascii_whitespace();
+    let value = words.next().ok_or("missing procfs RSS value")?.parse()?;
+    if words.next() != Some("kB") || words.next().is_some() || value == 0 {
+        return Err("invalid procfs RSS KiB".into());
+    }
+    Ok(value)
+}
+
+fn cpu(stat: &str) -> Option<[u64; 2]> {
+    // comm, field 2, can contain spaces and parentheses. Suffix starts at field 3.
+    let mut suffix = stat.rsplit_once(')')?.1.split_ascii_whitespace().skip(11);
+    Some([suffix.next()?.parse().ok()?, suffix.next()?.parse().ok()?])
+}
+
+pub fn loopback() -> Option<[u64; NET.len()]> {
+    parse_loopback(&fs::read_to_string("/proc/net/dev").ok()?)
+}
+
+fn parse_loopback(text: &str) -> Option<[u64; NET.len()]> {
+    let mut devices = text.lines().skip(2).filter(|line| !line.trim().is_empty());
+    let (device, values) = devices.next()?.split_once(':')?;
+    if device.trim() != "lo" || devices.next().is_some() {
+        return None;
+    }
+    let mut columns = values.split_ascii_whitespace();
+    let mut counters = [0; 16];
+    for counter in &mut counters {
+        *counter = columns.next()?.parse().ok()?;
+    }
+    columns
+        .next()
+        .is_none()
+        .then_some([counters[0], counters[1], counters[8], counters[9]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stat_parser_handles_parentheses_in_comm() {
+        assert_eq!(
+            cpu("77 (foo ) bar) R 1 2 3 4 5 6 7 8 9 10 184 23 92 3"),
+            Some([184, 23])
+        );
+        assert_eq!(cpu("77 (x) R 0"), None);
+    }
+
+    #[test]
+    fn net_sample_requires_an_exclusive_loopback_interface() {
+        let sample = "format header\ncolumn header\n lo: 100 3 0 0 0 0 0 0 101 4 0 0 0 0 0 0\n";
+        assert_eq!(parse_loopback(sample), Some([100, 3, 101, 4]));
+        assert_eq!(parse_loopback(&format!("{sample}eth0: 0\n")), None);
+        assert_eq!(
+            parse_loopback("format header\ncolumn header\n lo: 1 0\n"),
+            None
+        );
+        assert_eq!(delta([10, 2], [12, 3]), Some([2, 1]));
+        assert_eq!(delta([10, 2], [12, 1]), None);
+    }
+}

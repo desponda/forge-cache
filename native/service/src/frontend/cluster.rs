@@ -57,6 +57,7 @@ struct Cluster {
     actions: Authority,
     tolerate_one: bool,
     early_fallback: bool,
+    local_verify: bool,
     proofs: Arc<ranges::Proofs>,
     waves: Option<Arc<wave::Waves>>,
     rotation: Arc<rotation::Rotation>,
@@ -199,6 +200,10 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
             return Err(format!("{key} is unsupported on cluster routers").into());
         }
     }
+    let local_verify = crate::local_verification()?;
+    if local_verify && matches!(role, Role::Edge(_)) {
+        return Err("local verification requires an owner or cluster authority".into());
+    }
     let waves = match crate::limit("FORGE_CLUSTER_PARALLEL", 0)? {
         0 => None,
         1 => Some(Arc::default()),
@@ -309,6 +314,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     let router = Cluster {
         tolerate_one,
         early_fallback,
+        local_verify,
         proofs: Arc::default(),
         waves,
         rotation: Arc::new(rotation::Rotation::new(peers.len())),

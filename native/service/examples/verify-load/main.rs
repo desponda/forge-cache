@@ -1,0 +1,227 @@
+//! Measure streamed versus owner-local action dependency validation.
+#![forbid(unsafe_code)]
+
+#[allow(dead_code)]
+#[path = "../ram-load/local.rs"]
+mod local;
+mod procfs;
+mod traffic;
+mod codec {
+    pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
+}
+#[allow(clippy::doc_lazy_continuation)] // Upstream protobuf comments.
+pub mod wire {
+    include!(concat!(env!("OUT_DIR"), "/api.rs"));
+}
+
+use forge_service::store::Store;
+use local::{Server, TrialDir};
+use procfs::Sample;
+use serde_json::json;
+use std::{
+    env, fs,
+    path::Path,
+    process::{Command, Stdio},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    time::timeout,
+};
+use traffic::{Action, Blob, Op};
+use wire::build::bazel::remote::execution::v2 as api;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+const MAX_BYTES: u64 = 24 << 20;
+const MAX_OBJECTS: u64 = 64;
+const MAX_PARTS: u64 = 4096;
+const TRIAL_LIMIT: Duration = Duration::from_secs(40);
+const RUN_LIMIT: Duration = Duration::from_secs(240);
+const FILE_SEED: u64 = 0x4911_2b6b_2b3f_4344;
+const LOG_SEED: u64 = 0xfe3b_840f_ee2a_f298;
+
+fn open(path: &Path) -> Result<Store> {
+    Ok(Store::open(path, MAX_BYTES, MAX_OBJECTS, MAX_PARTS)?)
+}
+
+fn command(binary: &Path, root: &Path, local_verify: bool) -> Command {
+    let mut command = Server::command(binary, root);
+    command
+        .stderr(Stdio::null())
+        .env("FORGE_MAX_BYTES", MAX_BYTES.to_string())
+        .env("FORGE_MAX_OBJECTS", MAX_OBJECTS.to_string())
+        .env("FORGE_MAX_PARTS", MAX_PARTS.to_string());
+    if local_verify {
+        command.env("FORGE_LOCAL_VERIFY", "1");
+    }
+    command
+}
+
+async fn trial(
+    binary: &Path,
+    blobs: &[Blob; 2],
+    actions: &[Action],
+    pair: usize,
+    local_verify: bool,
+    isolated_loopback: bool,
+) -> Result<()> {
+    let root = Arc::new(TrialDir::new()?);
+    let paths = std::array::from_fn::<_, 3, _>(|i| root.0.join(format!("owner-{i}")));
+    for path in &paths {
+        fs::create_dir(path)?;
+        let mut store = open(path)?;
+        for blob in blobs {
+            store.put(blob.key, &blob.bytes)?;
+        }
+    }
+    let mut owners = Vec::new();
+    let mut ports = [0; 3];
+    for (path, port) in paths.iter().zip(&mut ports) {
+        let mut child = command(binary, &root.0, local_verify);
+        child.arg(path).arg("0");
+        let (server, address, _) = Server::start(child, &root, None).await?;
+        owners.push(server);
+        *port = address.port();
+    }
+    let authority = root.0.join("authority");
+    fs::create_dir(&authority)?;
+    let mut child = command(binary, &root.0, local_verify);
+    let [a, b, c] = ports;
+    child
+        .env("FORGE_MIRROR_ACKS", "3")
+        .arg("cluster")
+        .arg(authority)
+        .arg("0")
+        .arg(format!("{a},{b},{c}"));
+    let (mut router, address, _) = Server::start(child, &root, None).await?;
+    let mut client = traffic::connect(address).await?;
+    let pids = [
+        router.pid(),
+        owners[0].pid(),
+        owners[1].pid(),
+        owners[2].pid(),
+    ];
+    let start = Sample::capture(pids, isolated_loopback)?;
+    traffic::warm(
+        &mut client,
+        &Action::new(0, &blobs[0].digest, &blobs[1].digest),
+    )
+    .await?;
+    let before = Sample::capture(pids, isolated_loopback)?;
+    let publish = traffic::measure(&mut client, actions, Op::Publish).await;
+    let middle = Sample::capture(pids, isolated_loopback)?;
+    let lookup = traffic::measure(&mut client, actions, Op::Lookup).await;
+    let after = Sample::capture(pids, isolated_loopback)?;
+    let probe = traffic::missing_probe(&mut client, &blobs[0].digest).await;
+
+    router.running()?;
+    router.stop().await?;
+    for mut owner in owners {
+        owner.running()?;
+        owner.stop().await?;
+    }
+    for (slot, path) in paths.iter().enumerate() {
+        let store = open(path)?;
+        for blob in blobs {
+            if store
+                .get(blob.key, blob.digest.size_bytes as u64)?
+                .as_deref()
+                != Some(blob.bytes.as_slice())
+            {
+                return Err(format!("owner {slot} failed exact post-trial CAS read").into());
+            }
+        }
+    }
+    let valid = publish.complete && lookup.complete && probe.is_ok();
+    println!(
+        "{}",
+        json!({
+            "type": "trial", "pair": pair, "local_verify_requested": local_verify,
+        "publish": {"traffic": publish.report, "resources": middle.since(&before)?},
+            "lookup": {"traffic": lookup.report, "resources": after.since(&middle)?},
+            "warmup_resources": before.since(&start)?,
+            "missing_probe_error": probe.err().map(|error| error.to_string()),
+            "verified_owner_copies": 6, "valid": valid,
+        })
+    );
+    if !valid {
+        return Err("action validation trial failed".into());
+    }
+    Ok(())
+}
+
+async fn run(binary: &Path, quick: bool, loopback_requested: bool) -> Result<()> {
+    let (pairs, count) = if quick { (1, 4) } else { (5, 16) };
+    let blobs = [Blob::new(FILE_SEED), Blob::new(LOG_SEED)];
+    assert_ne!(blobs[0].key, blobs[1].key);
+    let actions: Vec<_> = (1..=count)
+        .map(|id| Action::new(id, &blobs[0].digest, &blobs[1].digest))
+        .collect();
+    let isolated_loopback = loopback_requested && procfs::loopback().is_some();
+    println!(
+        "{}",
+        json!({
+            "type": "workload", "version": "verify-load-v1", "pairs": pairs, "actions": count,
+            "binary_sha256": local::binary_hash(binary)?, "host": local::machine(),
+            "strict_acks": 3, "clients": 1, "dependency_bytes_each": traffic::BYTES, "distinct_dependencies": 2,
+            "seeds": [format!("0x{FILE_SEED:016x}"), format!("0x{LOG_SEED:016x}")],
+            "fixture_digests": blobs.iter().map(|blob| blob.digest.hash.as_str()).collect::<Vec<_>>(),
+            "loopback_requested": loopback_requested, "loopback_available": isolated_loopback,
+        })
+    );
+    for pair in 0..pairs {
+        for local_verify in [pair % 2 != 0, pair % 2 == 0] {
+            timeout(
+                TRIAL_LIMIT,
+                trial(
+                    binary,
+                    &blobs,
+                    &actions,
+                    pair + 1,
+                    local_verify,
+                    isolated_loopback,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                format!(
+                    "trial deadline: pair {} local verifier {local_verify}",
+                    pair + 1
+                )
+            })??;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn main() -> Result<()> {
+    let usage = "usage: verify-load FORGE_SERVICE [--quick] [--isolated-loopback]";
+    let mut args = env::args_os().skip(1);
+    let binary = args.next().ok_or(usage)?;
+    let (mut quick, mut loopback) = (false, false);
+    for arg in args {
+        match arg.to_str() {
+            Some("--quick") if !quick => quick = true,
+            Some("--isolated-loopback") if !loopback => loopback = true,
+            _ => return Err(usage.into()),
+        }
+    }
+    if !cfg!(target_os = "linux") {
+        return Err("verify-load requires Linux procfs".into());
+    }
+    let binary = Path::new(&binary).canonicalize()?;
+    if !binary.metadata()?.is_file() {
+        return Err("expected a regular forge-service executable".into());
+    }
+    let mut terminate = signal(SignalKind::terminate())?;
+    tokio::select! {
+        result = timeout(RUN_LIMIT, run(&binary, quick, loopback)) => result?,
+        _ = terminate.recv() => Err("interrupted by SIGTERM".into()),
+        result = tokio::signal::ctrl_c() => {
+            result?;
+            Err("interrupted by SIGINT".into())
+        }
+    }
+}

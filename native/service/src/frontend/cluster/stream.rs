@@ -40,6 +40,84 @@ pub(super) async fn read_peer(
     Ok(())
 }
 
+// Once an owner returns data or a receipt, a contradictory miss is never
+// permission to publish a degraded action with a repair obligation.
+fn after_evidence(error: Status) -> Status {
+    if error.code() == Code::NotFound {
+        Status::data_loss("replica disappeared mid-read")
+    } else {
+        error
+    }
+}
+
+// The trusted owner performs a fresh whole-object verification. A compact
+// receipt is valid for this one dependency only. Never use it for blob data.
+async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, Status> {
+    use crate::incoming::REPLICA;
+    use crate::wire::forge::migration::v1::Entry;
+    let expected = peer
+        .replica
+        .as_ref()
+        .ok_or_else(|| Status::failed_precondition("verification requires a pinned owner"))?;
+    let mut client = tonic::client::Grpc::new(peer.unary_channel()?)
+        .max_decoding_message_size(64)
+        .max_encoding_message_size(64);
+    let request = Entry {
+        digest: plan.key.to_vec(),
+        size: plan.size as u64,
+    };
+    // A unary decoder drains extra messages and merges headers with trailers.
+    // Read the same RPC as a stream so neither can mask a malformed receipt.
+    let check = async {
+        client
+            .ready()
+            .await
+            .map_err(|_| Status::unavailable("owner unavailable"))?;
+        let reply = client
+            .server_streaming(
+                Request::new(request),
+                hyper::http::uri::PathAndQuery::from_static(
+                    "/forge.migration.v1.ContentVerifier/Verify",
+                ),
+                tonic_prost::ProstCodec::<Entry, Entry>::default(),
+            )
+            .await?;
+        let invalid = || Status::data_loss("invalid owner verification receipt");
+        let pins = reply.metadata().get_all(REPLICA);
+        let mut ids = pins.iter();
+        if reply.metadata().contains_key("grpc-status")
+            || ids.next().map(|v| v.as_encoded_bytes()) != Some(expected.as_bytes())
+            || ids.next().is_some()
+        {
+            return Err(invalid());
+        }
+        let mut body = reply.into_inner();
+        let entry = body.message().await?.ok_or_else(invalid)?;
+        if entry.digest != plan.key
+            || entry.size != plan.size as u64
+            || body.message().await.map_err(after_evidence)?.is_some()
+        {
+            return Err(invalid());
+        }
+        let trailers = body
+            .trailers()
+            .await
+            .map_err(after_evidence)?
+            .ok_or_else(invalid)?;
+        let statuses = trailers.get_all("grpc-status");
+        let mut statuses = statuses.iter();
+        if trailers.contains_key(REPLICA)
+            || statuses.next().map(|v| v.as_encoded_bytes()) != Some(b"0".as_slice())
+            || statuses.next().is_some()
+        {
+            return Err(invalid());
+        }
+        Ok(Response::new(()))
+    };
+    forward_until(check, Instant::now() + PEER_TIMEOUT).await?;
+    Ok(ReadAttempt::Verified)
+}
+
 async fn read_attempt(
     peer: &Frontend,
     plan: &Plan,
@@ -137,12 +215,10 @@ async fn collect(
     let mut received = 0;
     let mut blocks = plan.blocks();
     while let Some(frame) = input.next().await {
-        // A miss after returning any bytes is never permission to repair.
-        let frame = match frame {
-            Err(e) if e.code() == Code::NotFound && count != 0 => {
-                return Err(Status::data_loss("replica disappeared mid-read"));
-            }
-            other => other?,
+        let frame = if count == 0 {
+            frame?
+        } else {
+            frame.map_err(after_evidence)?
         };
         count += 1;
         let len = frame.data.len();
@@ -185,7 +261,11 @@ impl Cluster {
         if let Some(metrics) = self.mirror_metrics(group) {
             metrics.peers[member].read_attempts.add(1);
         }
-        read_attempt(&self.shards[group][member], plan, bytes, first_budget).await
+        let peer = &self.shards[group][member];
+        if plan.at_owner {
+            return verify_at_owner(peer, plan).await;
+        }
+        read_attempt(peer, plan, bytes, first_budget).await
     }
 
     async fn stream_permit(&self) -> Result<OwnedSemaphorePermit, Status> {
@@ -203,7 +283,7 @@ impl Cluster {
         if size > OBJECT_LIMIT as u64 {
             return Err(Status::not_found("blob exceeds owner limit"));
         }
-        let plan = Plan::verify_only(key, size);
+        let plan = Plan::verify_only(key, size, self.local_verify);
         if !publish {
             self.fetch_verified(&plan, None).await?;
             return Ok(false);

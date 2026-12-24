@@ -52,6 +52,9 @@ pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
             return Err(format!("{name} applies only to storage").into());
         }
     }
+    if crate::local_verification()? {
+        return Err("local verification requires an owner or cluster authority".into());
+    }
     let metrics_port = ram_metrics::port()?;
     let admission =
         ram::Admission::parse(std::env::var_os("FORGE_FRONTEND_RAM_ADMISSION").as_deref())?;

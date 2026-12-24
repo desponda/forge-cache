@@ -21,3 +21,9 @@ message ListResponse {
   repeated Entry entries = 1;
   bool more = 2;
 }
+
+// Trusted local verification for action dependencies. Require an exact
+// member pin on the request and response. Missing objects return NOT_FOUND.
+service ContentVerifier {
+  rpc Verify(Entry) returns (Entry);
+}

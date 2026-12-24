@@ -47,6 +47,7 @@ The frontend rejects `FORGE_INVENTORY_PORT`, `FORGE_PREFILL_SOURCE`, `FORGE_TRAC
 
 | Variable | Default | Accepted values | Scope and restrictions |
 | --- | --- | --- | --- |
+| `FORGE_LOCAL_VERIFY` | `0` | `0` or `1` | Opt in on every trusted standard owner before enabling the cluster authority. Owners verify action outputs locally. Edges, single-owner frontends and retaining stores reject enablement. |
 | `FORGE_CLUSTER_PARALLEL` | `0` | `0` or `1` | Cluster only. Allow [one overlapping upload and one overlapping lookup](REPLICA_BOUNDS.md) per router. |
 | `FORGE_CLUSTER_READ_FALLBACK` | `0` | `0` or `1` | Cluster ByteStream reads only. After 200 ms without a first frame, try other replicas before retrying the primary. |
 | `FORGE_MIRROR_ACKS` | `3` | `2` or `3` | Cluster router only; ignored by owner and frontend. `2` allows one owner per shard to be unavailable for a write and records a durable repair obligation. Other values fail startup. |
@@ -96,6 +97,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
     { "name": "FORGE_FRONTEND_RAM_COALESCE", "role": "frontend", "default": "0", "accepted": "0 or 1", "restrictions": "requires a positive RAM budget to share fills; validated while RAM is disabled", "source": "native/service/src/frontend/ram.rs" },
     { "name": "FORGE_FRONTEND_METRICS_PORT", "role": "frontend", "default": "unset", "accepted": "port 0-65535", "restrictions": "loopback /metrics; cannot equal owner port", "source": "native/service/src/frontend/ram_metrics.rs" },
     { "name": "FORGE_SHARE_READS", "role": "frontend", "default": "0", "accepted": "0 or 1", "restrictions": "cluster router rejects it", "source": "native/service/src/frontend.rs", "rejections": [{ "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
+    { "name": "FORGE_LOCAL_VERIFY", "role": "owner and cluster authority", "default": "0", "accepted": "0 or 1", "restrictions": "trusted standard owners and cluster authority only", "source": "native/service/src/main.rs" },
     { "name": "FORGE_CLUSTER_PARALLEL", "role": "cluster router", "default": "0", "accepted": "0 or 1", "restrictions": "ByteStream writes, status and CAS presence queries only", "source": "native/service/src/frontend/cluster.rs" },
     { "name": "FORGE_CLUSTER_READ_FALLBACK", "role": "cluster router", "default": "0", "accepted": "0 or 1", "restrictions": "ByteStream reads only", "source": "native/service/src/frontend/cluster.rs" },
     { "name": "FORGE_MIRROR_ACKS", "role": "cluster router", "default": "3", "accepted": "2 or 3", "restrictions": "other values fail startup", "source": "native/service/src/frontend/cluster.rs" },
