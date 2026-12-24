@@ -54,6 +54,8 @@ jobs:
           node ../../scripts/native-crash.mjs target/debug/forge-service
           node ../../scripts/native-evict.mjs target/debug/forge-service
           node ../../scripts/native-fsize.mjs target/debug/forge-service
+          cargo build --locked --example retention_bench
+          node ../../scripts/retention-model.mjs target/debug/examples/retention_bench
       - name: Linux Bazel gRPC and HTTP replay
         if: runner.os == 'Linux'
         run: |
