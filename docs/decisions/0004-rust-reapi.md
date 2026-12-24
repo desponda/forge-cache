@@ -69,7 +69,7 @@ The registry drops the entry before releasing the store read lock. This prevents
 
 ## Local read metrics
 
-With `FORGE_INVENTORY_PORT` set, scrape `GET /metrics` on the same loopback address for Prometheus text format 0.0.4. The eight process counters reset on restart. They use fixed outcomes and include no digests, instance names or client identifiers. Scraping reads batch atomics independently, so concurrent requests can make totals briefly disagree. Scrapes do not open inventory snapshots or access storage.
+With `FORGE_INVENTORY_PORT` set, scrape `GET /metrics` on the same loopback address for Prometheus text format 0.0.4. The eight read counters reset on restart. Owners with retention enabled also export [replacement counters](0005-offline-eviction.md#measuring-replacement-under-load). They use fixed outcomes and include no digests, instance names or client identifiers. Scraping reads batch atomics independently, so concurrent requests can make totals briefly disagree. Scrapes do not open inventory snapshots or access storage.
 
 - `forge_cache_batch_read_blobs_calls_total` counts completed handlers by `outcome`. An `ok` response can contain item errors. An `error` includes invalid batch parameters or rejected storage admission and contributes no items.
 - `forge_cache_batch_read_blobs_items_total` counts each response item as a verified `hit`, a `miss` for NOT_FOUND, or an `error` for any other failure.

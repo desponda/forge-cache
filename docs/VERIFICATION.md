@@ -451,3 +451,25 @@ Mix a bad digest, an initially rejected upload, a later duplicate and another re
 Three consecutive ARM64 Linux release runs on tmpfs passed these checks, including two independent frontends and controlled shutdown after a failed victim read. The previous owner returned RESOURCE_EXHAUSTED on the first FIFO replacement.
 
 The Rust tests check protected skips at the inspection limit, cancellation of queued callers, successful sibling protection, paused ByteStream responses, and the restart signal on both write paths. [Owner retention](decisions/0005-offline-eviction.md#opt-in-owner-retention) remains disabled by default. Local recovery and small fixtures leave power loss, sustained churn latency and actual volume exhaustion open.
+
+### Service churn v1
+
+Build the release service on Linux as in [Rust REAPI service](#rust-reapi-service) and use Node 24. Put TMPDIR on the test filesystem. Capture complete paired trials in a local file.
+
+    node scripts/retention-churn.mjs native/service/target/release/forge-service 6 > churn.jsonl
+    node scripts/retention-churn-check.mjs < churn.jsonl
+
+Each trial starts fresh owners for one and four closed-loop readers. Compare FIFO then second chance with one reader and reverse that order with four. Reverse both pairs on even trials. Use one client channel and one sequential writer. All blobs share a 256 KiB prefix and have a distinct 256 KiB suffix. Start with eight residents, pin the first through one action, then replace 64 objects with 64 singleton batch calls. Readers continuously check the pinned blob. Warm each reader before timing. Include client overhead and byte checks. Exclude reads that finish after the writer, but verify their payloads too.
+
+The validator checks the [replacement counters](decisions/0005-offline-eviction.md#measuring-replacement-under-load) independently. The seven unpinned slots cycle in order, giving nine tail removals and 55 gap removals. The pinned object reaches the queue front ten times. Expect 74 inspections, including any rotations. Check every final resident, action and miss before and after reopening. Recompute nearest-rank percentiles from bounded samples and exclude both members of a pair from timing comparisons if any reader made no progress between the first and last completed write.
+
+Six trials on four ARM64 Linux virtual CPUs, 4 GiB RAM, tmpfs, Rust release build and Node 24.24.0. All 24 runs passed with no excluded pairs and no capacity refusals. Each reader completed 63–65 requests between the first and last write. Median per-run rates, read percentiles in milliseconds and owner high-water RSS in KiB follow.
+
+| Readers | Policy | Reads/s | Writes/s | Read p50 | Read p95 | Read p99 | Peak RSS |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | FIFO | 79.7 | 79.7 | 12.50 | — | — | 6,866 |
+| 1 | Second chance | 79.8 | 79.8 | 12.50 | — | — | 6,870 |
+| 4 | FIFO | 283.9 | 71.0 | 13.82 | 16.95 | 18.02 | 8,774 |
+| 4 | Second chance | 285.3 | 71.3 | 13.83 | 16.51 | 18.36 | 8,822 |
+
+The four-reader p99 ranged from 17.35 to 19.32 ms for FIFO and 17.47 to 24.17 ms for second chance. Each writer and each one-reader run recorded only 64 samples, below the 100-sample reporting threshold for tails. The small differences in throughput do not establish a policy advantage. The pinned object never leaves, so this measures progress under churn and excludes hit-rate changes. The client waits for a gRPC response between writes, unlike the continuous library writer. This setup leaves lock fairness under pipelined uploads, sustained memory pressure and NVMe behavior open.

@@ -169,3 +169,44 @@ fn corrupt_victim_aborts_batch_retry_and_fences_future_mutations() {
     assert!(db.store().contains(key(&a), 4096).unwrap());
     assert!(!db.store().contains(key(&b), 4096).unwrap());
 }
+
+#[test]
+fn retention_counters_classify_final_results_and_exclude_incomplete_calls() {
+    let dir = cas_dir::Dir::new();
+    let mut db = retaining(&dir, 2);
+    let monitor = db.monitor();
+    let [a, b, c, d] = [1, 2, 3, 4].map(block);
+    let result = db
+        .put_batch(&[item(&a), item(&b), item(&c), (key(&d), &a)])
+        .unwrap();
+    assert!(result[..2].iter().all(Result::is_ok));
+    let counts = monitor.snapshot();
+    assert_eq!((counts.stored, counts.full, counts.invalid), (2, 1, 1));
+    assert_eq!(counts.inspections, 0);
+    assert!(db.get(key(&a), 4096).unwrap().is_some());
+    let result = db.put_batch(&[item(&c), item(&d)]).unwrap();
+    assert!(result[0].is_ok() && result[1].is_err());
+    let counts = monitor.snapshot();
+    assert_eq!(
+        (counts.stored, counts.tail, counts.gap, counts.full),
+        (2, 1, 0, 2)
+    );
+    assert_eq!(
+        (counts.inspections, counts.rotations, counts.candidates),
+        (2, 1, 1)
+    );
+    assert_eq!(
+        db.put(key(&d), &d).unwrap().placement,
+        Placement::Gap(key(&a))
+    );
+    let counts = monitor.snapshot();
+    assert_eq!(
+        (counts.gap, counts.candidates, counts.inspections),
+        (1, 2, 3)
+    );
+    assert!(db.put_batch(&vec![item(&[]); 4097]).is_err());
+    assert_eq!(monitor.snapshot(), counts);
+    drop(db);
+    let db = retaining(&dir, 2);
+    assert_eq!(db.monitor().snapshot(), Default::default());
+}

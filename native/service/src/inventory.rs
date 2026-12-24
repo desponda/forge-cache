@@ -36,6 +36,7 @@ struct Dashboard {
     host: String,
     owner_slot: Arc<Semaphore>,
     metrics: Arc<BatchReads>,
+    retention: Option<forge_service::store::RetentionMonitor>,
     flights: Arc<crate::flights::Flights>,
     nonce: u64,
     sequence: AtomicU64,
@@ -149,10 +150,13 @@ impl Dashboard {
                 "text/javascript",
                 Bytes::from_static(include_bytes!("../ui/app.js")),
             )),
-            "/metrics" => Ok((
-                "text/plain; version=0.0.4; charset=utf-8",
-                self.metrics.render(self.flights.counts()).into(),
-            )),
+            "/metrics" => Ok(("text/plain; version=0.0.4; charset=utf-8", {
+                let mut text = self.metrics.render(self.flights.counts());
+                if let Some(monitor) = &self.retention {
+                    crate::metrics::render_retention(&mut text, monitor);
+                }
+                text.into()
+            })),
             "/api/ownership" => {
                 let hash = req
                     .uri()
@@ -236,6 +240,7 @@ pub async fn serve(
     listener: TcpListener,
     store: Arc<RwLock<Backend>>,
     metrics: Arc<BatchReads>,
+    retention: Option<forge_service::store::RetentionMonitor>,
     flights: Arc<crate::flights::Flights>,
 ) {
     let state = Arc::new(Dashboard {
@@ -248,6 +253,7 @@ pub async fn serve(
         sequence: AtomicU64::new(0),
         store,
         metrics,
+        retention,
         flights,
         active: Mutex::new(None),
     });
