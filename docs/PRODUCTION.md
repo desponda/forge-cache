@@ -1,0 +1,45 @@
+# Production requirements
+
+Forge Cache is a Linux content-addressed storage service for build infrastructure. Its target is sustained operation with at least one decimal petabyte of unique live payload across independent failure domains. This document defines release gates. The current implementation is **pre-production, single-host and restricted to trusted local use**.
+
+## Data contract
+
+1. Verify the digest and byte count before publishing a blob. A successful read must return the requested content. Verify ranges against trusted chunk metadata. Corruption, missing replicas and stale locations must never produce a successful wrong response.
+2. Separate immutable chunks, ordered manifests and mutable action results. Publish an action only after its output closure is available. Pin that closure during a read. Missing or unverifiable outputs produce a safe miss. Cache eviction can remove unleased data. Forge is not the sole copy of durable user data.
+3. Define the write acknowledgement point for every durability mode. For the first replicated profile, commit payloads on three distinct hosts before acknowledging the manifest through a metadata quorum. Retain read availability after one host failure for acknowledged, unexpired data. If placement cannot be satisfied, reject new writes with a retryable error. Never silently reduce durability.
+4. No refresh writes on a hit. Bound volatile popularity state. Schedule scrub, repair, garbage collection and relocation separately with per-device bandwidth limits. Report traffic for each cause. Repair must verify a healthy source and preserve the last known good copy.
+5. Enforce limits on memory, concurrent streams, queue depth, temporary bytes, metadata growth and physical space. Reject excess work early. Expose backpressure. Prove that small or empty objects cannot exhaust metadata under a payload-only quota.
+
+## Horizontal architecture to validate
+
+- **Request path.** Stateless REAPI front ends route by trust domain and digest to versioned virtual shards. Avoid a central service on each hit. Separate admission for reads, writes and maintenance. Use bounded streaming and cancellation throughout.
+- **Placement.** Spread shard replicas across hosts and configured rack or zone boundaries. Start with one deduplication domain per trust boundary. Evaluate co-locating manifests and chunks against network fan-out and lost deduplication. Track skew from hot keys and unequal drives.
+- **Metadata.** Use an established replicated consensus implementation per shard group for ownership epochs, manifest publication, leases and tombstones. Reject stale owners. Avoid cross-shard reference counting without a recovery protocol. Stage chunks before publication. Fence reclamation against concurrent publishers and readers. Prove safe orphan cleanup after interrupted commits.
+- **Expansion.** Copy, verify, switch ownership, drain readers, then reclaim. Kill the coordinator at each transition. Ensure idempotent recovery, no cluster-wide stop and bounded foreground impact. Adding a node must not require rehashing all stored objects.
+- **Inventory.** Index every committed object. Serve cursor-based pages bound to a snapshot with expiry. A cluster-wide exact snapshot requires a consistent cut across shards, including in-flight migrations. Show unavailable shards and stale revisions. Never present an incomplete total as exact. Keep inventory queries off the request path.
+- **Operations.** Require authenticated transport, scoped read/write permissions, isolation of untrusted build writers, restrictive defaults, audit logs, dependency provenance, rolling upgrades and rollback drills before shared access. Test denial cases and redaction. Keep credentials and raw build artifacts out of reports.
+
+## Evidence required before release
+
+| Gate | Required evidence |
+| --- | --- |
+| Integrity | Independent model and fault tests for truncation, bit flips, stale replicas, crash boundaries and concurrent eviction. Zero wrong successful reads and zero lost acknowledged leased blobs within the declared fault model. |
+| NVMe efficiency | Compared with a pinned Buildbarn baseline on the same trace and hardware. Report host bytes written per new payload byte, CPU per GiB, resident memory, physical occupancy, hit rate and p50/p95/p99 by object size. Zero read-triggered payload refresh bytes. |
+| Scale out | Test 3, 6 and 12 equivalent nodes with a load generator that has measured spare capacity. At fixed latency and error budgets target at least 80% of linear throughput growth from 3 nodes. Publish per-shard skew and the first saturation point. |
+| Recovery | Inject host loss, network partition, slow disk, full volume and interrupted rebalance. Measure detection, degraded throughput, time to restore redundancy and bytes moved. Verify previously acknowledged objects independently. |
+| Sustained load | Run a 72-hour trace under churn, including upgrade and rollback, while sampling queue depth, memory, device writes, errors and latency. Set numerical workload-specific latency, error and recovery budgets before testing. Publish any breaches. |
+| Petabyte claim | Exercise at least 1 PB of distinct stored payload, excluding replicas, under a real mixed workload. Verify inventory, node replacement, online expansion and recovery. Label smaller runs and simulations by actual scale. |
+| Distribution | Owner-approved license, third-party notices, supported protocol matrix, compatibility fixtures, migration procedure, operator runbook and vulnerability reporting process. |
+
+These are design targets. Record each tested revision, deployment profile, hardware, traces and limitations. A gate without evidence remains open.
+
+## Capacity planning
+
+Run `node tools/capacity.mjs 1 3 32 75` for 1 PB of unique encoded payload, three copies, 32 TB per node and 75% target occupancy. At a 128 KiB mean chunk size this yields 7,629,394,532 chunks. Assuming a 64-byte index entry, the index alone consumes about 488 GB per copy. The resulting 126 hosts are a lower bound for this example. Actual chunk distribution, manifest references, journal space, replication skew, failure reserves, network and IOPS constraints require separate sizing. This is arithmetic, not a benchmark.
+
+## Decisions to compare with current primary sources
+
+- Compare SIEVE with a simple baseline on build traces. [The NSDI paper](https://www.usenix.org/conference/nsdi24/presentation/zhang-yazhuo) studies web caches. Shared chunk ownership changes the cost of eviction here.
+- Evaluate placement and recovery throttling against [Ceph placement groups](https://docs.ceph.com/en/latest/rados/operations/placement-groups/) and [CRUSH failure domains](https://docs.ceph.com/en/latest/rados/operations/crush-map/).
+- Track [upstream REAPI](https://github.com/bazelbuild/remote-apis) against the pinned schema in this tree. Verify capability negotiation and interoperability before enabling protocol extensions.
+- For every storage or protocol decision, cite the source version, record alternatives and publish the workload that could disprove the choice. Recheck current upstream changes before implementation.

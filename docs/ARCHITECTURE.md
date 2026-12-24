@@ -1,6 +1,6 @@
 # Architecture
 
-The HTTP prototype is on the initial main branch. [PR #3](https://github.com/desponda/forge-cache/pull/3) adds the gRPC adapter and Linux integration fixture. Check the checkout for actual capabilities. This diagram describes the combined reference implementation.
+The diagram describes the current single-host service. See [production requirements](PRODUCTION.md) for the proposed shard layout, replication rules, operations and release gates.
 
 ```mermaid
 flowchart TD
@@ -35,4 +35,4 @@ A CAS eviction can strand an action result. Invalidate affected results atomical
 
 ## Deployment boundary
 
-The prototype buffers objects and uses synchronous SQLite on a single host. It trusts local clients. Keep listeners on loopback. No authentication, tenant isolation or execution sandbox is implied. Filesystem allocation, journal growth and SSD internals remain separate from the logical quota. Test native storage designs behind the same observable contract.
+The current server buffers objects and uses synchronous SQLite on a single host. It trusts local clients. Keep listeners on loopback. No authentication, tenant isolation or execution sandbox is implied. Filesystem allocation, journal growth and SSD internals remain separate from the logical quota. Test native storage designs behind the same observable contract.

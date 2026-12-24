@@ -1,10 +1,12 @@
 # Forge Cache
 
-A Linux-first Bazel gRPC and HTTP cache experiment. Keep payloads in place on reads, share chunks across slightly different blobs, and inspect every committed key in a browser.
+Forge Cache is a Linux-first content-addressed storage service for build infrastructure. It serves Bazel over gRPC and HTTP, shares chunks across artifacts and exposes a committed inventory. The [production requirements](docs/PRODUCTION.md) target low NVMe write amplification, fault tolerance and horizontal growth to petabytes.
+
+**Pre-production.** The current server runs on one trusted host. Cluster replication, high availability and petabyte capacity have not been demonstrated. Public development is underway. The project license is pending owner selection. Vendored schemas retain their upstream terms.
 
 ## Run
 
-Use Node.js 24.24 or newer in the 24.x line. Run these commands from the checkout.
+Use Node.js 24.22.3 or newer in the 24.x line. Run these commands from the checkout.
 
     npm ci --ignore-scripts
     node server.mjs forge.db 9091 9092
@@ -13,7 +15,7 @@ Open http://127.0.0.1:9091/ for the inventory. In an existing Bazel workspace ru
 
     bazel build --remote_cache=grpc://127.0.0.1:9092 //...
 
-Keep this on loopback. Any local client can read entries and overwrite action results. Use trusted builds and a separate database per trust boundary. The prototype has no storage quota or eviction. Stop the server before removing the database and its sidecars.
+Keep this on loopback. Any local client can read entries and overwrite action results. Use trusted builds and a separate database per trust boundary. The current server has no storage quota or eviction. Stop the server before removing the database and its sidecars.
 
 ## Validate locally
 
@@ -35,7 +37,7 @@ GitHub Actions runs tests and replay on Linux and Windows, with both cache trans
 - store.mjs uses a deterministic Gear hash with 16 KiB minimum and 256 KiB maximum chunks, except for the final tail. Each manifest orders SHA-256 chunk references. A SQLite transaction commits the manifest, new payloads, orphan cleanup and inventory revision together.
 - Reads reconstruct the object and verify its full digest. They never refresh payloads or persist popularity. HEAD currently pays the same reconstruction cost. SQLite owns physical placement.
 - GET /api/inventory returns one consistent snapshot. Logical bytes count every object. Unique bytes count distinct live chunk payloads. Inserted counts cumulative new payload bytes. None of these measures SSD writes. Plain HTTP uploads carry no guaranteed filenames or target labels.
-- This single-process reference uses synchronous SQLite, full inventory scans and buffered requests up to 128 MiB. Slow readers, large snapshots and concurrent requests can create memory pressure. Keep experiments small.
+- This single-process reference uses synchronous SQLite, full inventory scans and buffered requests up to 128 MiB. Slow readers, large snapshots and concurrent requests can create memory pressure. Use bounded local workloads.
 
 ## First local measurement
 
