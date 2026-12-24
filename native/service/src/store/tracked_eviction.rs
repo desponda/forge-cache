@@ -1,6 +1,11 @@
 use super::*;
 
-enum Target {
+#[path = "admission.rs"]
+mod admission;
+use admission::Demand;
+
+enum Target<'a> {
+    Admission(&'a Demand),
     Tail,
     Gap,
 }
@@ -27,6 +32,7 @@ impl Store {
     /// tracking from a trusted decoder. Reopen after a commit or trim error.
     pub fn evict_tail(&mut self, key: Key, min_bytes: u64) -> io::Result<Option<u64>> {
         self.evict_tracked(key, min_bytes, Target::Tail)
+            .map(|r| r.map(|(bytes, _)| bytes))
     }
 
     /// Remove a selected interior blob only if its exclusive chunks create
@@ -38,14 +44,15 @@ impl Store {
             return Err(ErrorKind::InvalidInput.into());
         }
         self.evict_tracked(key, min_bytes, Target::Gap)
+            .map(|r| r.map(|(bytes, _)| bytes))
     }
 
     fn evict_tracked(
         &mut self,
         key: Key,
         min_bytes: u64,
-        target: Target,
-    ) -> io::Result<Option<u64>> {
+        target: Target<'_>,
+    ) -> io::Result<Option<(u64, Placement)>> {
         if min_bytes == 0 {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -108,25 +115,35 @@ impl Store {
             .collect();
         let victim = victim_plan(&owners.refs, &mut references)?;
         let remaining_end = victim.remaining_end;
-        let gap = match target {
-            Target::Tail => {
-                if end.checked_sub(remaining_end).ok_or_else(corrupt)? < min_bytes {
-                    return Ok(None);
-                }
-                None
-            }
-            Target::Gap => {
-                if end != remaining_end {
-                    return Ok(None);
-                }
-                let gap = released_gap(locations, &victim.exclusive);
-                if gap.is_none_or(|(lo, hi)| hi - lo < min_bytes) {
-                    return Ok(None);
-                }
-                gap
-            }
-        };
         let remaining_parts = parts.checked_sub(victim.parts).ok_or_else(corrupt)?;
+        let needed = if let Target::Admission(demand) = target {
+            let free_parts = self.max_parts - actions - remaining_parts;
+            let Some(bytes) = demand.after_removal(&victim, free_parts) else {
+                return Ok(None);
+            };
+            bytes
+        } else {
+            min_bytes
+        };
+        // A reservation may use either release, but never combines holes
+        // or counts space that was already available at the tail.
+        let gap = if end == remaining_end {
+            if matches!(target, Target::Tail) {
+                return Ok(None);
+            }
+            let gap = released_gap(locations, &victim.exclusive);
+            if gap.is_none_or(|(lo, hi)| hi - lo < needed) {
+                return Ok(None);
+            }
+            gap
+        } else {
+            if matches!(target, Target::Gap)
+                || end.checked_sub(remaining_end).ok_or_else(corrupt)? < needed
+            {
+                return Ok(None);
+            }
+            None
+        };
         let plan = EvictionPlan {
             victim,
             remaining_parts,
@@ -163,7 +180,14 @@ impl Store {
         };
         self.indexed_bytes = Some(remaining_bytes);
         self.owners = Some(owners);
-        Ok(Some(freed))
+        Ok(Some((
+            freed,
+            if gap.is_some() {
+                Placement::Gap(key)
+            } else {
+                Placement::Tail(key)
+            },
+        )))
     }
 }
 
