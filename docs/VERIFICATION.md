@@ -100,3 +100,17 @@ A six-pair development run against 6dce0a5 used the same v1 request sequence and
 | Hot read | 741 → 820 | 0.94 → 0.92 | 2.39 → 2.31 | 6.40 → 5.22 |
 
 The grouped upload benefit was larger than the singleton change. Singleton upload p99 regressed. With only 128 calls per write trial this percentile is sensitive to individual stalls. Investigate concurrent singleton requests and durable sync cost on NVMe before drawing conclusions about sustained latency.
+
+## Concurrent singleton uploads
+
+Run `python3 scripts/admit.py --concurrent BASELINE_BINARY CANDIDATE_BINARY` using the same environment as the serial test. Workload v2 uses one loopback channel, one outstanding singleton per lane, 64 warmups and 512 timed uploads. Each lane visits its own deterministic partition of distinct 60 KiB blobs. Each of six pairs rotates the order of 1, 4 and 8 lanes and alternates server order. Check all 36 rows, including 576 verified blobs per reopen. Compare medians of the trial statistics by lane count.
+
+An initial dedicated writer improved eight-lane throughput but reduced single-lane throughput from 297 to 261 uploads/s. The next experiment kept the uncontended write on its original worker. A development run against e7d926d measured the following on shared Linux overlay storage. The client used the same fixture and partitioning before integration into the benchmark runner.
+
+| Lanes | Uploads/s before → after | p50 ms | p95 ms | p99 ms | Server CPU µs/upload |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 341 → 349 | 2.48 → 2.42 | 4.92 → 4.94 | 10.43 → 9.83 | 947 → 908 |
+| 4 | 461 → 603 | 7.32 → 5.63 | 15.99 → 13.50 | 26.11 → 18.61 | 1,074 → 820 |
+| 8 | 439 → 740 | 15.80 → 8.86 | 31.83 → 17.99 | 52.41 → 29.43 | 1,143 → 713 |
+
+All 20,736 reopened objects matched. Single-lane throughput ranges overlap. The worst eight-lane trial regressed from 66.98 to 119.72 ms p99. Median peak server RSS at eight lanes increased from 8,838 to 9,544 KiB. Investigate tail variability under sustained contention before extrapolating to deployment hardware.
