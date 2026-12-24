@@ -15,7 +15,7 @@ A reviewer should be able to replay a build that repeatedly reads a hot library 
 - [ ] Show quota, live bytes, evictions and shared space in a revision-consistent inventory. An independent audit must reconcile manifests with stored chunks. Make unknown provenance visible.
 - [ ] Compare CDC with whole-object storage on identical traces. Meet the evidence requirements in [Verification](VERIFICATION.md). Include at least one workload where CDC costs more than it saves. Report tradeoffs honestly.
 - [ ] On Linux prove cold execution and warm remote reuse over both Bazel HTTP and gRPC with matching output bytes. Add a changed-input case that produces the new output. Rerun the existing test suite and CI.
-- [ ] Supply a readable PR with reproduction instructions, an independent review and resolved critical findings. Report any missing evidence explicitly. No merge or release.
+- [ ] Supply a readable PR with reproduction instructions, an independent review and resolved critical findings. Report any missing evidence explicitly. Merge through the review gates in AGENTS.md and verify main. Releases are separate.
 
 ## Later milestones
 

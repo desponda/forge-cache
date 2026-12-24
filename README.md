@@ -1,16 +1,17 @@
 # Forge Cache
 
-A local Bazel HTTP cache experiment. Keep payloads in place on reads, share chunks across slightly different blobs, and inspect every committed key in a browser.
+A Linux-first Bazel gRPC and HTTP cache experiment. Keep payloads in place on reads, share chunks across slightly different blobs, and inspect every committed key in a browser.
 
 ## Run
 
-Use Node.js 24.24 or newer in the 24.x line. No npm install, containers or cloud resources required.
+Use Node.js 24.24 or newer in the 24.x line. Run these commands from the checkout.
 
-    node server.mjs forge.db 8080
+    npm ci --ignore-scripts
+    node server.mjs forge.db 9091 9092
 
-Open http://127.0.0.1:8080/ for the inventory. In an existing Bazel workspace run
+Open http://127.0.0.1:9091/ for the inventory. In an existing Bazel workspace run
 
-    bazel build --remote_cache=http://127.0.0.1:8080 //...
+    bazel build --remote_cache=grpc://127.0.0.1:9092 //...
 
 Keep this on loopback. Any local client can read entries and overwrite action results. Use trusted builds and a separate database per trust boundary. The prototype has no storage quota or eviction. Stop the server before removing the database and its sidecars.
 
@@ -19,16 +20,18 @@ Keep this on loopback. Any local client can read entries and overwrite action re
 | Command | Evidence |
 | --- | --- |
 | node --test | HTTP semantics, integrity, rollback, shared chunk lifetime, inventory and dashboard script |
+| bash linux-smoke.sh | Linux with Bazel 7.6.1 on PATH, 5 MiB artifact over both gRPC and HTTP |
 | node replay.mjs | Seeded CDC example, duplicate upload, reopen, 64 verified reads and DB/WAL checksums |
 | node smoke.mjs -Bazel C:\tools\bazel.exe | Windows, PowerShell 7 and Bazel 7.6.1. Runs a real genrule twice with fresh output bases and verifies a remote hit and matching hashes |
 
 The smoke test starts its own ephemeral loopback cache. Its fixture disables Bzlmod and repository downloads. A random input makes the cold action distinct each run.
 
-GitHub Actions runs tests and replay on Linux and Windows, with the Bazel smoke test on Windows. Pushing a v-prefixed version tag publishes a source archive and checksum to GitHub Releases after verification. No service is deployed.
+GitHub Actions runs tests and replay on Linux and Windows, with both cache transports tested on Linux and HTTP on Windows. Pushing a v-prefixed version tag publishes a source archive and checksum to GitHub Releases after verification. No service is deployed.
 
 ## Storage contract
 
-- http.mjs handles GET, HEAD and PUT for /cas/{sha256} and /ac/{sha256}. CAS checks the supplied digest before mutation. AC values are opaque and replaceable. No gRPC, remote execution or native compiler interception yet.
+- http.mjs handles GET, HEAD and PUT for /cas/{sha256} and /ac/{sha256}. CAS checks the supplied digest before mutation. AC values are opaque and replaceable. The dashboard and HTTP cache share port 9091.
+- grpc.mjs implements a subset of REAPI v2 on port 9092. Capabilities, ActionCache, FindMissingBlobs, batch reads/writes and ByteStream use SHA-256 and the default instance. Uploads start at offset zero. Directory action results conservatively miss until output tree verification is available. No partial resume, GetTree, wire-level chunking, remote execution or TLS. Use --remote_cache only.
 - store.mjs uses a deterministic Gear hash with 16 KiB minimum and 256 KiB maximum chunks, except for the final tail. Each manifest orders SHA-256 chunk references. A SQLite transaction commits the manifest, new payloads, orphan cleanup and inventory revision together.
 - Reads reconstruct the object and verify its full digest. They never refresh payloads or persist popularity. HEAD currently pays the same reconstruction cost. SQLite owns physical placement.
 - GET /api/inventory returns one consistent snapshot. Logical bytes count every object. Unique bytes count distinct live chunk payloads. Inserted counts cumulative new payload bytes. None of these measures SSD writes. Plain HTTP uploads carry no guaranteed filenames or target labels.

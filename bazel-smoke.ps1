@@ -19,7 +19,7 @@ try {
     foreach ($pass in 'cold','warm') {
         $log = & $Bazel --ignore_all_rc_files --batch "--output_user_root=$root/u" "--output_base=$root/$pass" build `
             --noenable_bzlmod --repository_disable_download --color=no --noshow_progress `
-            "--remote_cache=$Url" //:copy 2>&1 | Out-String
+            --noexperimental_remote_cache_async "--remote_cache=$Url" //:copy 2>&1 | Out-String
         Write-Host $log
         if ($LASTEXITCODE -ne 0) { throw "$pass build failed" }
         if (($log -match '\b1 remote cache hit\b') -ne ($pass -eq 'warm')) {
