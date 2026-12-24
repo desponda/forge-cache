@@ -1,4 +1,4 @@
-use super::{Cluster, ranges::Plan};
+use super::{Cluster, WaveKind, ranges::Plan};
 use crate::bytestream::{FRAME, resource, timed, transfer, upload, validate_read};
 use crate::frontend::{
     Frontend, OWNER_TIMEOUT, forward_until,
@@ -303,18 +303,15 @@ impl ByteStream for Cluster {
             _transfer: permit,
         });
         // A failed send may leave earlier copies committed. Never replay it.
-        let mut skipped = false;
         let group = self.shard(&key);
-        for (member, peer) in self.shards[group].iter().enumerate() {
-            self.mirror(
-                group,
-                member,
-                &mut skipped,
-                write_peer(peer, name.clone(), &payload),
-            )
+        // The handler retains its lease through repair recording.
+        let wave_payload = Arc::clone(&payload);
+        let acknowledgements = self
+            .mirror_wave(group, WaveKind::Upload, async move |_, peer| {
+                write_peer(peer, name.clone(), &wave_payload).await
+            })
             .await?;
-        }
-        if skipped {
+        if acknowledgements.iter().any(Option::is_none) {
             self.record(vec![(key, committed_size as u64)]).await?;
             if let Some(metrics) = self.mirror_metrics(group) {
                 metrics.degraded_write_items.add(1);
