@@ -420,10 +420,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let dashboard = ui.local_addr()?;
         let metrics = Arc::new(metrics::BatchReads::default());
         cache.metrics = Some(metrics.clone());
+        let uploads = Arc::new(metrics::Uploads::default());
+        cache.updates = Arc::new(updates::Queue::observed(uploads.clone()));
         tokio::spawn(inventory::serve(
             ui,
             cache.store.clone(),
             metrics,
+            uploads,
             retention,
             cache.flights.clone(),
         ));

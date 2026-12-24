@@ -1,20 +1,23 @@
+use crate::metrics::Uploads;
 use crate::{BATCH, Backend, storage_error};
 use std::collections::VecDeque;
 use std::io;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 use tokio::sync::oneshot;
 use tonic::Status;
 
 type Item = ([u8; 32], Vec<u8>);
 type Reply = Result<Vec<io::Result<()>>, Status>;
 struct Job {
+    enqueued: Option<Instant>,
     items: Vec<Item>,
     cancel: oneshot::Sender<()>,
     notify: oneshot::Sender<Reply>,
 }
 
 #[derive(Default)]
-pub(crate) struct Queue(Mutex<VecDeque<Job>>);
+pub(crate) struct Queue(Mutex<VecDeque<Job>>, Option<Arc<Uploads>>);
 
 fn cancelled() -> Status {
     Status::cancelled("client disconnected")
@@ -32,6 +35,28 @@ fn write(db: &mut Backend, items: &[([u8; 32], &[u8])]) -> Reply {
 }
 
 impl Queue {
+    pub fn observed(metrics: Arc<Uploads>) -> Self {
+        Self(Mutex::default(), Some(metrics))
+    }
+
+    // One duration per storage flush, one wait per participating queued
+    // RPC. A direct call never enters the FIFO and has no queue wait.
+    fn flush(&self, db: &mut Backend, items: &[([u8; 32], &[u8])], jobs: &[Job]) -> Reply {
+        let Some(metrics) = &self.1 else {
+            return write(db, items);
+        };
+        let start = Instant::now();
+        let result = write(db, items);
+        let service = start.elapsed().as_nanos() as u64;
+        let wait = jobs
+            .iter()
+            .filter_map(|job| job.enqueued)
+            .map(|at| start.duration_since(at).as_nanos() as u64)
+            .fold(0, u64::wrapping_add);
+        metrics.observe(jobs.len() as u64, wait, service, result.is_err());
+        result
+    }
+
     // Cache::run retains one of eight slots for each caller until its reply.
     pub fn submit(
         &self,
@@ -51,10 +76,11 @@ impl Queue {
                 .iter()
                 .map(|(key, data)| (*key, data.as_slice()))
                 .collect();
-            return write(&mut db, &parts);
+            return self.flush(&mut db, &parts, &[]);
         }
         let (notify, mut answer) = oneshot::channel();
         queue.push_back(Job {
+            enqueued: self.1.as_ref().map(|_| Instant::now()),
             items,
             cancel,
             notify,
@@ -115,7 +141,7 @@ impl Queue {
                     .iter()
                     .flat_map(|job| job.items.iter().map(|(key, data)| (*key, data.as_slice())))
                     .collect();
-                let mut results = write(&mut db, &parts).map(Vec::into_iter);
+                let mut results = self.flush(&mut db, &parts, &jobs).map(Vec::into_iter);
                 for job in jobs {
                     let reply = match &mut results {
                         Ok(values) => Ok(values.by_ref().take(job.items.len()).collect()),
@@ -149,6 +175,7 @@ mod tests {
         let (cancel, alive) = oneshot::channel();
         let (notify, answer) = oneshot::channel();
         queue.0.lock().unwrap().push_back(Job {
+            enqueued: queue.1.as_ref().map(|_| Instant::now()),
             items,
             cancel,
             notify,
@@ -160,7 +187,8 @@ mod tests {
     fn cancelled_head_and_item_errors_preserve_order_and_quota() {
         let dir = crate::cas_dir::Dir::new();
         let db = RwLock::new(Backend::from(Store::open(&dir.0, 1, 1, 1).unwrap()));
-        let q = Queue::default();
+        let metrics = Arc::new(Uploads::default());
+        let q = Queue::observed(metrics.clone());
         let (abort, mut a) = enqueue(&q, vec![item(1)]);
         drop(abort);
         let (_b, mut b) = enqueue(&q, vec![item(2)]);
@@ -172,6 +200,16 @@ mod tests {
         assert_eq!(q.wait(&db, &mut a).unwrap_err().code(), Code::Cancelled);
         assert!(q.wait(&db, &mut b).unwrap()[0].is_ok());
         assert_eq!(db.read().unwrap().get(item(2).0, 1).unwrap(), Some(vec![2]));
+        let counts = metrics.snapshot();
+        assert_eq!(
+            (
+                counts.direct,
+                counts.queued,
+                counts.flushes,
+                counts.failures
+            ),
+            (0, 2, 1, 0)
+        );
     }
 
     #[test]
@@ -212,12 +250,15 @@ mod tests {
             .write_all(&[2])
             .unwrap();
         let db = RwLock::new(Backend::from(db));
-        let q = Queue::default();
+        let metrics = Arc::new(Uploads::default());
+        let q = Queue::observed(metrics.clone());
         let (_a, mut a) = enqueue(&q, vec![item(1)]);
         let (_b, mut b) = enqueue(&q, vec![item(0)]);
         assert_eq!(q.wait(&db, &mut a).unwrap_err().code(), Code::DataLoss);
         assert_eq!(q.wait(&db, &mut b).unwrap_err().code(), Code::DataLoss);
         assert!(!db.read().unwrap().contains(item(1).0, 1).unwrap());
+        let counts = metrics.snapshot();
+        assert_eq!((counts.queued, counts.flushes, counts.failures), (2, 1, 1));
     }
 
     #[test]
@@ -243,7 +284,8 @@ mod tests {
     fn concurrent_callers_drain_without_an_external_wakeup() {
         let dir = crate::cas_dir::Dir::new();
         let db = RwLock::new(Backend::from(Store::open(&dir.0, 8, 8, 8).unwrap()));
-        let q = Queue::default();
+        let metrics = Arc::new(Uploads::default());
+        let q = Queue::observed(metrics.clone());
         std::thread::scope(|scope| {
             let fence = db.read().unwrap();
             for n in 0..8 {
@@ -261,11 +303,24 @@ mod tests {
                 );
                 std::thread::yield_now();
             }
+            // A scrape never waits for the owner lock or counts pending jobs.
+            assert_eq!(metrics.snapshot().queued, 0);
             drop(fence);
         });
         for n in 0..8 {
             assert_eq!(db.read().unwrap().get(item(n).0, 1).unwrap(), Some(vec![n]));
         }
+        let counts = metrics.snapshot();
+        assert_eq!(
+            (
+                counts.direct,
+                counts.queued,
+                counts.flushes,
+                counts.failures
+            ),
+            (0, 8, 1, 0)
+        );
+        assert!(counts.wait_ns > 0 && counts.service_ns > 0);
     }
     #[test]
     fn coalesced_callers_do_not_evict_a_successful_sibling() {
