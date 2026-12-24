@@ -203,6 +203,7 @@ dependencies = [
  "prost-types",
  "protox",
  "redb",
+ "rustix",
  "serde_json",
  "sha2",
  "tokio",

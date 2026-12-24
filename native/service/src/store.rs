@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Error, ErrorKind};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 type Key = [u8; 32];
 
@@ -63,6 +63,8 @@ mod debt;
 mod member;
 mod retention;
 mod retention_metrics;
+pub use debt::{RepairCount, RepairReader, RepairSnapshot};
+mod space;
 pub use retention::{RetainingStore, RetentionPolicy, RetentionResult};
 pub use retention_metrics::{RetentionCounters, RetentionMonitor};
 
@@ -107,7 +109,7 @@ pub struct Ownership {
 }
 
 pub struct Store {
-    db: Database,
+    db: Arc<Database>,
     uncertain: bool,
     on_commit_failure: Option<Box<dyn FnOnce() + Send + Sync>>,
     payload: Segment,
@@ -115,6 +117,7 @@ pub struct Store {
     max_bytes: u64,
     max_objects: u64,
     max_parts: u64,
+    min_free_bytes: u64,
     inventory_files: inventory::InventoryFiles,
     indexed_bytes: Option<u64>,
     owners: Option<Box<Owners>>,
@@ -238,13 +241,14 @@ impl Store {
             _ => return Err(corrupt()),
         };
         Ok(Self {
-            db,
+            db: Arc::new(db),
             uncertain: false,
             on_commit_failure: None,
             payload,
             max_bytes,
             max_objects,
             max_parts,
+            min_free_bytes: 0,
             inventory_files: inventory::InventoryFiles {
                 segment: seg,
                 index,
@@ -275,9 +279,11 @@ impl Store {
     /// Like put, but if appending would exceed capacity, place up to 64
     /// missing chunks (4 MiB total) together in the largest audited gap.
     /// Requires the same block isolation and private storage as compaction.
+    /// The retaining owner uses this to finish an already admitted turn after
+    /// committing a victim removal. Explicit offline reuse is maintenance.
     pub fn put_reusing_gap(&mut self, key: Key, data: &[u8]) -> io::Result<()> {
         let gap = self.owners.as_ref().and_then(|owners| owners.gap);
-        self.admit(&[(key, data)], gap)?.remove(0)
+        self.admit_storage(&[(key, data)], gap)?.remove(0)
     }
 
     fn verify_reused(&self, hash: Key, part: &[u8], (offset, len): (u64, u32)) -> io::Result<()> {
@@ -301,6 +307,17 @@ impl Store {
     }
 
     fn admit(
+        &mut self,
+        items: &[(Key, &[u8])],
+        gap: Option<(u64, u64)>,
+    ) -> io::Result<Vec<io::Result<()>>> {
+        // Return an outer error. Retention retries only per-item logical
+        // capacity refusals, so a low-space refusal cannot select a victim.
+        self.check_space(|| (items.iter().map(|(_, data)| data.len() as u64).sum(), 0))?;
+        self.admit_storage(items, gap)
+    }
+
+    fn admit_storage(
         &mut self,
         items: &[(Key, &[u8])],
         gap: Option<(u64, u64)>,
@@ -524,6 +541,7 @@ impl Store {
         if old.as_deref() == Some(data) {
             return Ok(());
         }
+        self.check_space(|| (0, data.len() as u64))?;
         let mut tx = self.index()?.begin_write().map_err(Error::other)?;
         tx.set_durability(Durability::Immediate);
         let change = if let Some(index) = self.owners.as_ref().and_then(|s| s.actions.as_ref()) {

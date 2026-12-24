@@ -73,3 +73,7 @@ The transport drain deadline excludes blocking storage work and runtime teardown
 ## Workload validation
 
 [Local load measurements](CLUSTER_LOAD.md) cover memory-backed storage on one host. Repeat the [reclamation comparison](RECLAIM_COST.md), [growth workload](PREFILL_IMPACT.md), [repair benchmark](REPAIR_LOAD.md) and [RAM comparison](RAM_LOAD.md) on dedicated devices before capacity planning.
+
+## Space pressure and diagnostics
+
+A preflight sample cannot reserve physical blocks. Verify [explicit owner refusal](CLUSTER_PRESSURE.md), index growth and the [repair queue](REPAIR_STATUS.md) on the intended volumes. Keep the router action directory provisioned independently. A sampled growth estimate omits later inserts and cannot authorize removal.

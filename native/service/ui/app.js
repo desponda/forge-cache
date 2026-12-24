@@ -5,7 +5,7 @@ const count = n => n.toLocaleString('en-US');
 const quotaKeys = ['bytes', 'objects', 'parts'];
 const countKeys = ['casObjects', 'actions', 'uniqueChunks', 'casParts'];
 const chargeKeys = ['indexedChunkBytes', 'committedEndBytes', 'gapBytes', 'tailBytes', 'actionResultBytes'];
-const fileKeys = ['segmentBytes', 'indexBytes'];
+const files = [['segment', 'Segment'], ['index', 'Index']];
 const filter = byId('filter');
 const rows = byId('rows');
 const previous = byId('prev');
@@ -87,18 +87,29 @@ function validate(data) {
           /^\d{1,20}$/.test(item.actionSizeBytes))))) {
     throw new Error('Invalid inventory response.');
   }
-  const {admission, counts, charges, observedFileLengths} = data.capacity;
+  const {admission, counts, charges, observedFileLengths, observedStorage} = data.capacity;
   const decimal = n => typeof n === 'string' && /^(0|[1-9]\d{0,19})$/.test(n);
+  const observed = n => n === null || decimal(n);
   if (typeof admission.segmentWritable !== 'boolean' ||
       !quotaKeys.every(key => ['limit', 'used', 'remaining'].every(field => decimal(admission[key][field]))) ||
       !countKeys.every(key => decimal(counts[key])) ||
       !chargeKeys.every(key => decimal(charges[key])) ||
-      !fileKeys.every(key => observedFileLengths[key] === null || decimal(observedFileLengths[key]))) {
+      !files.every(([file]) => observed(observedFileLengths[file + 'Bytes']) &&
+        observed(observedStorage[file].allocatedBytes) &&
+        observed(observedStorage[file].filesystemAvailableBytes))) {
     throw new Error('Invalid capacity response.');
   }
 }
 
-function renderCapacity({admission, counts, charges, observedFileLengths}) {
+function renderObservation(id, value) {
+  const element = byId(id);
+  if (value === null) {
+    element.textContent = 'Unavailable';
+    element.removeAttribute('title');
+  } else size(element, BigInt(value));
+}
+
+function renderCapacity({admission, counts, charges, observedFileLengths, observedStorage}) {
   for (const key of quotaKeys) {
     const card = byId('quota-' + key);
     const {used, limit, remaining} = admission[key];
@@ -114,13 +125,11 @@ function renderCapacity({admission, counts, charges, observedFileLengths}) {
   }
   for (const key of countKeys) byId(key).textContent = count(BigInt(counts[key]));
   for (const key of chargeKeys) size(byId(key), BigInt(charges[key]));
-  for (const [key, id] of [['segmentBytes', 'observedSegmentBytes'], ['indexBytes', 'observedIndexBytes']]) {
-    const element = byId(id);
-    const value = observedFileLengths[key];
-    if (value === null) {
-      element.textContent = 'Unavailable';
-      element.removeAttribute('title');
-    } else size(element, BigInt(value));
+  for (const [file, label] of files) {
+    const {allocatedBytes, filesystemAvailableBytes} = observedStorage[file];
+    renderObservation('observed' + label + 'Bytes', observedFileLengths[file + 'Bytes']);
+    renderObservation('allocated' + label + 'Bytes', allocatedBytes);
+    renderObservation('available' + label + 'Bytes', filesystemAvailableBytes);
   }
   byId('segment-recovery').hidden = admission.segmentWritable;
   byId('capacity').hidden = false;

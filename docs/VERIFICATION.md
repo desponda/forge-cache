@@ -698,3 +698,7 @@ Run `node scripts/native-shutdown.mjs native/service/target/debug/forge-service`
 ## Workload suite
 
 Reproduce the [cluster and frontend trials](CLUSTER_LOAD.md) with the release executable. Use `node scripts/native-ram-admission.mjs native/service/target/debug/forge-service` for the [admission fixture](RAM_ADMISSION.md). Run `python3 -m unittest discover -s test/bazel -p 'test_*.py'` for offline checks and follow [Bazel weighted growth](BAZEL_GROWTH.md) for the live replay.
+
+## Operator regression suite
+
+Follow the [CLI contracts](CLI.md), [capacity fixture](CAPACITY.md), [reserve checks](SPACE.md), [repair status](REPAIR_STATUS.md), [growth estimate](ESTIMATE.md), [outage matrix](MATRIX.md), [cluster pressure](CLUSTER_PRESSURE.md) and [Bazel replacement replay](BAZEL_REBUILD.md). For larger experiments run the [weighted placement oracle](GROWTH_SHAPE.md) and [reconciliation workload](RECONCILE_LOAD.md).

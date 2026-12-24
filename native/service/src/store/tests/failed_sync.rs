@@ -42,19 +42,21 @@ pub(super) fn inject(store: &mut Store, dir: &Path) -> Arc<Trigger> {
     // Release the index lock while retaining the segment lock and Store state.
     let mut builder = Database::builder();
     builder.set_cache_size(16 << 20);
-    store.db = builder.create_with_backend(InMemoryBackend::new()).unwrap();
+    store.db = Arc::new(builder.create_with_backend(InMemoryBackend::new()).unwrap());
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(dir.join("index.v1.redb"))
         .unwrap();
     let trigger = Arc::new(Trigger::default());
-    store.db = builder
-        .create_with_backend(Backend {
-            file: FileBackend::new(file).unwrap(),
-            trigger: trigger.clone(),
-        })
-        .unwrap();
+    store.db = Arc::new(
+        builder
+            .create_with_backend(Backend {
+                file: FileBackend::new(file).unwrap(),
+                trigger: trigger.clone(),
+            })
+            .unwrap(),
+    );
     trigger
 }
 

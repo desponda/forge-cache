@@ -2,11 +2,13 @@
 //! Mutable action keys have one fenced local authority per configuration.
 mod actions;
 mod cas;
+mod estimate;
 mod growth;
 mod health;
 mod members;
 mod placement;
 mod prefill;
+pub(crate) use estimate::estimate;
 pub(crate) use growth::{grow, inspect, plan};
 pub(crate) use health::health;
 use placement::Placement;
@@ -15,10 +17,12 @@ mod rebuild;
 mod reclaim;
 mod reconcile;
 mod repair;
+mod repair_status;
 mod union;
 pub(crate) use members::enroll;
 pub(crate) use rebuild::rebuild;
 pub(crate) use reconcile::reconcile;
+pub(crate) use repair_status::status as repair_status;
 mod availability;
 mod rotation;
 pub(crate) use reclaim::reclaim;
@@ -132,6 +136,7 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
         "FORGE_SHARE_READS",
         "FORGE_INVENTORY_PORT",
         "FORGE_PREFILL_SOURCE",
+        "FORGE_MIN_FREE_BYTES",
     ] {
         if std::env::var_os(key).is_some() {
             return Err(format!("{key} is unsupported on cluster routers").into());
@@ -168,7 +173,6 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
         let _ = notify.send(());
     });
     let peers = membership.connect(&ports)?;
-    drop(guard);
     let recover = tolerate_one || !store.pending_repairs(None)?.is_empty();
     let router = Cluster {
         tolerate_one,
@@ -177,6 +181,10 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
         actions: Cache::new(store),
         placement: Arc::new(placement),
     };
+    if let Err(error) = repair_status::start(root, &ports, &membership, &router) {
+        eprintln!("repair status listener unavailable ({error})");
+    }
+    drop(guard);
     if shutdown.requested().await {
         return Ok(());
     }

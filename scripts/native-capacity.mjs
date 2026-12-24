@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, renameSync, statSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, renameSync, statSync, truncateSync } from 'node:fs';
 import { join } from 'node:path';
 import grpc from '@grpc/grpc-js';
 import { blob, digest, withStore } from './lib/native-store.mjs';
@@ -9,6 +10,8 @@ const { RESOURCE_EXHAUSTED } = grpc.status;
 
 const segment = 'payload.v1.seg';
 const index = 'index.v1.redb';
+const accounting = ({ admission, counts, charges }) => ({ admission, counts, charges });
+const reportsAvailableSpace = process.platform === 'linux';
 const quota = (limit, used) => ({
   limit: String(limit), used: String(used), remaining: String(BigInt(limit) - BigInt(used))
 });
@@ -45,7 +48,8 @@ function dashboard(address) {
 function expect(capacity, dir, ceiling, state) {
   const {bytes, objects, parts} = ceiling;
   const {cas, casParts, chunks, actions, indexed, end, tail, actionBytes} = state;
-  assert.deepEqual(capacity, {
+  const { observedStorage, ...logicalAndLengths } = capacity;
+  assert.deepEqual(logicalAndLengths, {
     admission: {
       bytes: quota(bytes, end + tail + actionBytes),
       objects: quota(objects, cas + actions),
@@ -65,6 +69,44 @@ function expect(capacity, dir, ceiling, state) {
       indexBytes: String(statSync(join(dir, index), {bigint: true}).size)
     }
   });
+  expectPhysical(observedStorage, [
+    ['segment', join(dir, segment)],
+    ['index', join(dir, index)]
+  ]);
+}
+
+function availableSpace(paths) {
+  if (!reportsAvailableSpace) return [];
+  // stat -f reports available blocks, fundamental block size and block count.
+  // Node's statfs transfer size can differ from the filesystem fragment size.
+  const data = execFileSync('stat', ['-f', '-c', '%a %S %b', ...paths],
+    { encoding: 'utf8', timeout: 3000 });
+  return data.trim().split('\n').map(line => {
+    const [available, fragment, blocks] = line.split(' ').map(BigInt);
+    return [available * fragment, fragment, blocks * fragment];
+  });
+}
+
+function expectPhysical(physical, files) {
+  const filesystem = availableSpace(files.map(([, path]) => path));
+  assert.ok(physical);
+  for (const [i, [name, path]] of files.entries()) {
+    const { allocatedBytes, filesystemAvailableBytes } = physical[name];
+    assert.equal(allocatedBytes, String(statSync(path, { bigint: true }).blocks * 512n));
+    if (!reportsAvailableSpace) {
+      assert.equal(filesystemAvailableBytes, null);
+      continue;
+    }
+    assert.match(filesystemAvailableBytes, /^(0|[1-9]\d{0,19})$/);
+    const bytes = BigInt(filesystemAvailableBytes);
+    const [expected, fragment, total] = filesystem[i];
+    assert.equal(bytes % fragment, 0n);
+    assert.ok(bytes <= total);
+    // Separate sampling can observe unrelated writes on a shared test mount.
+    const tolerance = 16n << 20n;
+    assert.ok(bytes + tolerance >= expected && bytes <= expected + tolerance,
+      `${name} available bytes ${bytes} differ from statvfs ${expected}`);
+  }
 }
 
 const unit = 256 << 10;
@@ -98,11 +140,15 @@ await withStore(limits(ceiling.bytes, ceiling.objects, ceiling.parts), async ({ 
     assert.equal(first.items.length, 32);
     expect(first.capacity, dir, ceiling, initial);
     await put([prefix, repeated]); // Duplicate writes must change no charge.
-    expect(await api.capacity(), dir, ceiling, initial);
+    const unchanged = await api.capacity();
+    expect(unchanged, dir, ceiling, initial);
+    assert.deepEqual(accounting(unchanged), accounting(first.capacity));
     await put([more]);
     await update({ actionDigest, actionResult: { exitCode: 128 } });
     await put([rejected], RESOURCE_EXHAUSTED);
-    expect(await api.capacity(), dir, ceiling, fullSlots);
+    const live = await api.capacity();
+    expect(live, dir, ceiling, fullSlots);
+    assert.notDeepEqual(accounting(live), accounting(first.capacity));
     const second = await api.page(first.nextCursor);
     assert.equal(second.snapshot, first.snapshot);
     assert.deepEqual(second.capacity, first.capacity);
@@ -110,6 +156,7 @@ await withStore(limits(ceiling.bytes, ceiling.objects, ceiling.parts), async ({ 
     assert.equal(second.items.find(item => item.kind === 'action').sizeBytes, 2);
     assert.equal(second.nextCursor, null);
     assert.equal((await api.request('/api/inventory?cursor=' + first.nextCursor)).status, 410);
+    assert.deepEqual(accounting((await api.page()).capacity), accounting(live));
     await verify([prefix, repeated, more], [rejected]);
   });
 
@@ -166,10 +213,28 @@ await withStore(limits(maximum, maximum, maximum), async ({ dir, serve }) => {
       const sample = await api.capacity();
       assert.deepEqual(sample.admission, admission);
       assert.deepEqual(sample.observedFileLengths, { segmentBytes: '0', indexBytes: null });
+      assert.deepEqual(sample.observedStorage.index, { allocatedBytes: null, filesystemAvailableBytes: null });
+      expectPhysical(sample.observedStorage, [['segment', join(dir, segment)]]);
     } finally {
       renameSync(hidden, path);
     }
   });
+
+  // Extend the empty segment while the owner is stopped. On sparse-capable
+  // filesystems this adds apparent length and logical tail without blocks.
+  const bytes = 16 << 20;
+  const path = join(dir, segment);
+  truncateSync(path, bytes);
+  const allocation = statSync(path, { bigint: true }).blocks * 512n;
+  await serve(async ({ inventory }) => {
+    const sample = await dashboard(inventory).capacity();
+    assert.equal(sample.observedFileLengths.segmentBytes, String(bytes));
+    assert.equal(sample.charges.tailBytes, String(bytes));
+    assert.deepEqual(sample.admission.bytes, quota(maximum, bytes));
+    assert.equal(sample.observedStorage.segment.allocatedBytes, String(allocation));
+    expectPhysical(sample.observedStorage, [['segment', path], ['index', join(dir, index)]]);
+    console.log(`Synthetic tail accounted for ${bytes} apparent bytes and ${allocation} allocated bytes`);
+  });
 });
 
-console.log('Native owner capacity passed accounting, retention, restart and snapshot checks');
+console.log('Native owner capacity passed accounting, physical storage, retention, restart and snapshot checks');
