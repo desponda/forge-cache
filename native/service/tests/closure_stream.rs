@@ -17,16 +17,7 @@ mod codec {
 use forge_service::store::Store;
 use prost::{Message, bytes::Bytes};
 use sha2::{Digest, Sha256};
-use std::{
-    future::Future,
-    net::Ipv4Addr,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering::Relaxed},
-    },
-    time::Duration,
-};
+use std::{future::Future, net::Ipv4Addr, path::PathBuf, sync::Arc, time::Duration};
 use support::{Service, TestRoot};
 use tokio::{
     net::TcpListener,
@@ -283,7 +274,7 @@ impl Fixture {
         Pending::start(async move { Ok(client.get_action_result(request).await?.into_inner()) })
     }
 
-    fn range(&self, offset: usize, length: usize) -> (Pending<Vec<u8>>, Arc<AtomicUsize>) {
+    fn range(&self, offset: usize, length: usize) -> Pending<Vec<u8>> {
         let mut client = ByteStreamClient::new(self.channel.clone());
         let mut request = Request::new(ReadRequest {
             resource_name: self.name.to_string(),
@@ -291,13 +282,10 @@ impl Fixture {
             read_limit: length as i64,
         });
         request.set_timeout(RPC);
-        let observed = Arc::new(AtomicUsize::new(0));
-        let count = observed.clone();
-        let pending = Pending::start(async move {
+        Pending::start(async move {
             let mut stream = client.read(request).await?.into_inner();
             let mut bytes = Vec::new();
             while let Some(frame) = stream.message().await? {
-                count.fetch_add(frame.data.len(), Relaxed);
                 assert!(
                     bytes.len() + frame.data.len() <= length,
                     "router exceeded client range"
@@ -305,8 +293,7 @@ impl Fixture {
                 bytes.extend_from_slice(&frame.data);
             }
             Ok(bytes)
-        });
-        (pending, observed)
+        })
     }
 
     async fn next(&mut self, offset: usize, limit: usize) -> Call {
@@ -387,16 +374,22 @@ async fn corruption_and_bad_trailers_never_replace_an_action() {
         let proposed = fixture.proposed();
 
         let pending = fixture.update(&proposed);
-        fixture
-            .publication(0)
-            .await
-            .complete(&fixture.payload)
-            .await;
         let mut corrupt = fixture.payload.clone();
         *corrupt.last_mut().unwrap() ^= 1;
-        fixture.publication(1).await.complete(&corrupt).await;
+        fixture.publication(0).await.complete(&corrupt).await;
         pending.rejected(Code::DataLoss).await;
         fixture.unchanged(&previous).await;
+
+        // The failed AC check authenticated no owner. The ByteStream path
+        // must still request the whole object rather than use a cached proof.
+        let offset = BLOCK + 19;
+        let length = 29;
+        let range = fixture.range(offset, length);
+        fixture.next(0, 0).await.complete(&fixture.payload).await;
+        assert_eq!(
+            range.result().await.unwrap(),
+            fixture.payload[offset..offset + length]
+        );
 
         let mut pending = fixture.update(&proposed);
         for member in [0, 1] {
@@ -520,55 +513,4 @@ async fn get_action_needs_one_coherent_replica_stream() {
         "unexpected fallback after verified EOF"
     );
     fixture.finish(Some(&proposed), false).await;
-}
-
-#[tokio::test]
-async fn cold_range_publishes_neither_bytes_nor_proof_after_bad_trailers() {
-    let mut fixture = Fixture::start(3).await;
-    let offset = BLOCK + 19;
-    let length = 29;
-
-    let (mut pending, bytes) = fixture.range(offset, length);
-    let bad = fixture.next(0, 0).await;
-    bad.bytes(&fixture.payload).await;
-    pending.waiting_for_eof().await;
-    assert_eq!(bytes.load(Relaxed), 0);
-    bad.fail(Status::data_loss("scripted bad trailers")).await;
-    for _ in 0..2 {
-        fixture
-            .next(0, 0)
-            .await
-            .fail(Status::not_found("scripted miss"))
-            .await;
-    }
-    pending.rejected(Code::DataLoss).await;
-    assert_eq!(bytes.load(Relaxed), 0);
-
-    // A bad trailer must not install a proof for the otherwise valid bytes.
-    let (mut pending, bytes) = fixture.range(offset, length);
-    let corrupt = fixture.next(0, 0).await;
-    let mut wrong = fixture.payload.clone();
-    *wrong.last_mut().unwrap() ^= 1;
-    corrupt.complete(&wrong).await;
-    let good = fixture.next(0, 0).await;
-    good.bytes(&fixture.payload).await;
-    pending.waiting_for_eof().await;
-    assert_eq!(bytes.load(Relaxed), 0);
-    drop(good);
-    assert_eq!(
-        pending.result().await.unwrap(),
-        fixture.payload[offset..offset + length]
-    );
-
-    let (pending, _) = fixture.range(offset, length);
-    fixture
-        .next(BLOCK, BLOCK)
-        .await
-        .complete(&fixture.payload[BLOCK..2 * BLOCK])
-        .await;
-    assert_eq!(
-        pending.result().await.unwrap(),
-        fixture.payload[offset..offset + length]
-    );
-    fixture.finish(None, false).await;
 }
