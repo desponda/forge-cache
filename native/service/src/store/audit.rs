@@ -23,6 +23,34 @@ pub struct Victim {
     pub remaining_end: u64,
 }
 
+// The full audit proves each chunk has a unique end. Count repeated references,
+// so removing one manifest never requires finding its other owners.
+fn victim_plan(refs: &BTreeMap<u64, u32>, parts: &mut [(u64, Key)]) -> io::Result<Victim> {
+    parts.sort_unstable();
+    let mut ends = refs.keys().rev().copied();
+    let mut remaining_end = ends.next().unwrap_or(0);
+    let mut exclusive = Vec::new();
+    for group in parts.chunk_by(|a, b| a.0 == b.0).rev() {
+        let (stop, key) = group[0];
+        let count = *refs.get(&stop).ok_or_else(corrupt)? as usize;
+        if count < group.len() || group.last() != group.first() {
+            return Err(corrupt());
+        }
+        if count == group.len() {
+            exclusive.push(key);
+            if stop == remaining_end {
+                remaining_end = ends.next().unwrap_or(0);
+            }
+        }
+    }
+    exclusive.sort_unstable();
+    Ok(Victim {
+        parts: parts.len() as u64,
+        exclusive,
+        remaining_end,
+    })
+}
+
 impl Store {
     pub fn audit(&self, victim: Option<Key>) -> io::Result<Audit> {
         self.audit_with_actions(victim, |_, _, _| Ok(()))
@@ -85,9 +113,8 @@ impl Store {
             return Err(corrupt());
         }
 
-        // One entry per reachable key. True means a surviving manifest owns it.
-        let mut owners = BTreeMap::new();
-        let mut victim_parts = 0;
+        let mut refs = BTreeMap::new();
+        let mut victim_parts = Vec::new();
         let mut left = parts;
         for row in objects.iter().map_err(Error::other)? {
             let (key, value) = row.map_err(Error::other)?;
@@ -103,9 +130,6 @@ impl Store {
             }
             left = left.checked_sub(keys.len() as u64).ok_or_else(corrupt)?;
             let selected = Some(*key.value()) == victim;
-            if selected {
-                victim_parts = keys.len() as u64;
-            }
             let mut locations = Vec::with_capacity(keys.len());
             for hash in keys {
                 let (offset, len) = chunks
@@ -118,7 +142,12 @@ impl Store {
                     len,
                     digest: *hash,
                 });
-                *owners.entry(*hash).or_insert(false) |= !selected;
+                let stop = offset.checked_add(u64::from(len)).ok_or_else(corrupt)?;
+                // The running part budget bounds each count by MAX_ROWS.
+                *refs.entry(stop).or_insert(0u32) += 1;
+                if selected {
+                    victim_parts.push((stop, *hash));
+                }
             }
             let data = self.payload.read_many(&locations, size)?;
             if digest(&data) != *key.value()
@@ -129,28 +158,24 @@ impl Store {
                 return Err(corrupt());
             }
         }
-        if left != 0 || owners.len() as u64 != chunks.len().map_err(Error::other)? {
+        if left != 0 || refs.len() as u64 != chunks.len().map_err(Error::other)? {
             return Err(corrupt());
         }
-        let mut ranges = Vec::with_capacity(owners.len());
-        let mut exclusive = Vec::new();
-        let mut remaining_end = 0;
+        let mut ranges = Vec::with_capacity(refs.len());
         for row in chunks.iter().map_err(Error::other)? {
             let (key, value) = row.map_err(Error::other)?;
             let (offset, len) = value.value();
-            if ranges.len() >= owners.len() {
+            if ranges.len() >= refs.len() {
                 return Err(corrupt());
             }
             let stop = offset.checked_add(u64::from(len)).ok_or_else(corrupt)?;
             ranges.push((offset, stop, *key.value()));
-            if *owners.get(key.value()).ok_or_else(corrupt)? {
-                remaining_end = remaining_end.max(stop);
-            } else {
-                exclusive.push(*key.value());
+            if !refs.contains_key(&stop) {
+                return Err(corrupt());
             }
         }
         ranges.sort_unstable();
-        if ranges.len() != owners.len()
+        if ranges.len() != refs.len()
             || ranges.windows(2).any(|w| w[0].1 > w[1].0)
             || ranges.last().map_or(0, |r| r.1) != end
         {
@@ -191,11 +216,9 @@ impl Store {
             end,
             actions,
             action_bytes,
-            victim: (victim_parts != 0).then_some(Victim {
-                parts: victim_parts,
-                exclusive,
-                remaining_end,
-            }),
+            victim: (!victim_parts.is_empty())
+                .then(|| victim_plan(&refs, &mut victim_parts))
+                .transpose()?,
         })
     }
 }
