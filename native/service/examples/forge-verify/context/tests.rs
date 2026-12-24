@@ -11,6 +11,7 @@ const IGNORE: &str = "**\n\
     !native/Cargo.toml\n\
     !native/src/lib.rs\n\
     !native/src/segment.rs\n\
+    !native/src/segment/*.rs\n\
     !native/service/Cargo.toml\n\
     !native/service/Cargo.lock\n\
     !native/service/build.rs\n\
@@ -27,6 +28,7 @@ fn fixture() -> (Scratch, BTreeSet<&'static str>, BTreeSet<&'static str>) {
         "native/Cargo.toml",
         "native/src/lib.rs",
         "native/src/segment.rs",
+        "native/src/segment/stream.rs",
         "native/service/Cargo.toml",
         "native/service/Cargo.lock",
         "native/service/build.rs",
@@ -110,13 +112,13 @@ fn missing_paths_fail_even_when_present_in_checkout() {
 fn excluded_tracked_rust_and_proto_files_are_reported() {
     let (_checkout, tracked, _) = fixture();
     let rules = parse_rules(&format!(
-        "{IGNORE}\nnative/service/src/nested/\nproto/google/rpc/"
+        "{IGNORE}\nnative/service/src/nested/\nnative/src/segment/\nproto/google/rpc/"
     ))
     .unwrap();
     let error = check_required(&tracked, &rules).unwrap_err();
     assert_eq!(
         error,
-        "excluded required Docker build inputs:\n  native/service/src/nested/file with spaces.rs\n  proto/google/rpc/status.proto"
+        "excluded required Docker build inputs:\n  native/service/src/nested/file with spaces.rs\n  native/src/segment/stream.rs\n  proto/google/rpc/status.proto"
     );
 }
 

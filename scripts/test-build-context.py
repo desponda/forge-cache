@@ -29,6 +29,7 @@ IGNORE = """**
 !native/Cargo.toml
 !native/src/lib.rs
 !native/src/segment.rs
+!native/src/segment/*.rs
 !native/service/Cargo.toml
 !native/service/Cargo.lock
 !native/service/build.rs
@@ -51,6 +52,7 @@ class BuildContextFixtureTests(unittest.TestCase):
         self.files = {
             "native/Cargo.toml": "[package]\nname='fixture'\n",
             "native/src/lib.rs": "pub fn fixture() {}\n",
+            "native/src/segment/stream.rs": "// stream\n",
             "native/src/segment.rs": "pub struct Segment;\n",
             "native/service/Cargo.toml": "[package]\nname='forge-service'\n",
             "native/service/Cargo.lock": "version = 4\n",
@@ -87,6 +89,7 @@ class BuildContextFixtureTests(unittest.TestCase):
 
     def test_missing_required_inputs_fail(self):
         for missing in (
+            "native/src/segment/stream.rs",
             "native/service/Cargo.toml",
             "native/service/src/main.rs",
             "native/service/ui/app.js",
