@@ -9,6 +9,7 @@ use tokio::sync::Semaphore;
 mod actions;
 mod bytestream;
 mod codec;
+mod flights;
 mod incoming;
 mod inventory;
 mod metrics;
@@ -32,6 +33,7 @@ const ITEMS: usize = 4096;
 
 #[derive(Clone)]
 struct Cache {
+    flights: Arc<flights::Flights>,
     transfers: Arc<Semaphore>,
     transfer_waiters: Arc<Semaphore>,
     store: Arc<RwLock<Store>>,
@@ -358,6 +360,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store = open_store(dir)?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let mut cache = Cache {
+        flights: Arc::default(),
         transfers: Arc::new(Semaphore::new(4)),
         transfer_waiters: Arc::new(Semaphore::new(16)),
         store: Arc::new(RwLock::new(store)),
@@ -375,7 +378,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let dashboard = ui.local_addr()?;
         let metrics = Arc::new(metrics::BatchReads::default());
         cache.metrics = Some(metrics.clone());
-        tokio::spawn(inventory::serve(ui, cache.store.clone(), metrics));
+        tokio::spawn(inventory::serve(
+            ui,
+            cache.store.clone(),
+            metrics,
+            cache.flights.clone(),
+        ));
         println!("{address} inventory={dashboard}");
     } else {
         println!("{address}");

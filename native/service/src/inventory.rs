@@ -37,6 +37,7 @@ impl Session {
 struct Dashboard {
     host: String,
     metrics: Arc<BatchReads>,
+    flights: Arc<crate::flights::Flights>,
     nonce: u64,
     sequence: AtomicU64,
     store: Arc<RwLock<Store>>,
@@ -144,7 +145,7 @@ impl Dashboard {
             )),
             "/metrics" => Ok((
                 "text/plain; version=0.0.4; charset=utf-8",
-                self.metrics.render().into(),
+                self.metrics.render(self.flights.counts()).into(),
             )),
             "/api/inventory" => {
                 let cursor = match req.uri().query() {
@@ -185,7 +186,12 @@ impl Dashboard {
     }
 }
 
-pub async fn serve(listener: TcpListener, store: Arc<RwLock<Store>>, metrics: Arc<BatchReads>) {
+pub async fn serve(
+    listener: TcpListener,
+    store: Arc<RwLock<Store>>,
+    metrics: Arc<BatchReads>,
+    flights: Arc<crate::flights::Flights>,
+) {
     let state = Arc::new(Dashboard {
         host: match listener.local_addr().unwrap() {
             addr if addr.port() == 80 => addr.ip().to_string(),
@@ -195,6 +201,7 @@ pub async fn serve(listener: TcpListener, store: Arc<RwLock<Store>>, metrics: Ar
         sequence: AtomicU64::new(0),
         store,
         metrics,
+        flights,
         active: Mutex::new(None),
     });
     let slots = Arc::new(Semaphore::new(4));

@@ -40,15 +40,25 @@ Opening the previous CAS-only format is supported. Do not downgrade a store with
 
 Opening a snapshot briefly holds the store read lock. Paging uses the pinned revision independently and reads index entries, including inline action metadata. It never fetches segment payloads or verifies artifact health. The segment extent includes gaps and excludes unpublished tails. Action sizes measure encoded results. These totals exclude index files. A pinned revision can delay page reuse and increase index size during writes. A full scan would hold that revision longer and compete with foreground I/O.
 
-## Local batch read metrics
+## Sharing concurrent reads
 
-With `FORGE_INVENTORY_PORT` set, scrape `GET /metrics` on the same loopback address for Prometheus text format 0.0.4. The six process counters reset on restart. They use fixed outcomes and include no digests, instance names or client identifiers. Scraping reads atomics independently, so concurrent requests can make totals briefly disagree. Scrapes do not open inventory snapshots or access storage.
+Within one server, ByteStream reads of the same SHA-256 and declared size can share a full verified buffer or a storage error while a load is in progress. Each caller applies its own range afterward. The four existing transfer permits bound all participants together. Each participant still occupies a blocking slot during the load. Cancellation detaches the caller without interrupting shared work.
+
+The registry drops the entry before releasing the store read lock. This prevents a later read from joining a miss after an upload commits. Retaining completed responses would need separate capacity and invalidation rules. Batch reads, presence checks and actions continue to query the store directly.
+
+## Local read metrics
+
+With `FORGE_INVENTORY_PORT` set, scrape `GET /metrics` on the same loopback address for Prometheus text format 0.0.4. The eight process counters reset on restart. They use fixed outcomes and include no digests, instance names or client identifiers. Scraping reads batch atomics independently, so concurrent requests can make totals briefly disagree. Scrapes do not open inventory snapshots or access storage.
 
 - `forge_cache_batch_read_blobs_calls_total` counts completed handlers by `outcome`. An `ok` response can contain item errors. An `error` includes invalid batch parameters or rejected storage admission and contributes no items.
 - `forge_cache_batch_read_blobs_items_total` counts each response item as a verified `hit`, a `miss` for NOT_FOUND, or an `error` for any other failure.
 - `forge_cache_batch_read_blobs_verified_bytes_total` sums logical hit bytes, including repeated requests. Empty hits contribute zero bytes.
 
-These counters cover BatchReadBlobs only. They exclude pre-handler transport and decode errors. Client aborts have no counter. Aborts that cancel a handler before it returns leave no sample. They cannot confirm client delivery. With the listener disabled, handlers skip accounting. Use the wire check below to verify outcomes before comparing collection overhead under load.
+These three families cover BatchReadBlobs only. They exclude pre-handler transport and decode errors. Client aborts have no counter. Aborts that cancel a handler before it returns leave no sample. They cannot confirm client delivery. With the listener disabled, batch handlers skip accounting.
+
+The registry counts ByteStream participants even when the listener is disabled. `forge_cache_bytestream_reads_total` reports the first participant per load as `role="origin"` and overlapping participants as `role="joined"`. These counts include failed loads and detached callers. They exclude calls rejected before registration and do not measure physical I/O.
+
+Use the wire check below to verify outcomes before comparing collection overhead under load.
 
 ## Verification
 
