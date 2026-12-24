@@ -1,5 +1,7 @@
 # Verification and benchmark protocol
 
+On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test edge_debt_batch --test edge_debt_live --test edge_lifecycle --bin forge-service`. Verify exact repair entries after authority restart, separate groups, duplicate batch items, degraded upload status and repair completion. Exercise the [rollout order](EDGE.md#degraded-writes-during-owner-restarts) before enabling the local option.
+
 Run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --test verify_protocol --test verify_live --example verify-load --bin forge-service` on Linux. Exercise mixed versions, warmed corruption, restart, malformed receipts and durable repair. Follow [the paired load protocol](VERIFY_LOAD.md) to measure whole-cluster costs.
 
 Run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test range_framing --test closure_stream --bin forge-service --example router-memory` on Linux before measuring [router high water](ROUTER_MEMORY.md).
