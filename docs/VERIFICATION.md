@@ -495,7 +495,7 @@ Under pressure, successful throughput rose about 25% while processing the fixed 
 
 #### Three-build comparison
 
-A second experiment adds C, the [singleton optimization](decisions/0005-offline-eviction.md#reusing-a-singleton-refusal). Use A as above, B from 11cbc5b and C from this change. Keep the client and checker from C for all runs. With the three release binaries in the current directory named A, B and C, start with a new results directory.
+A second experiment adds C, the [singleton optimization](decisions/0005-offline-eviction.md#reusing-a-singleton-refusal). Use A as above, B from 11cbc5b and C from bc636be. A subsequent scheduling fix accounts for a refused sibling when a retry fills an existing gap. This fixture starts without gaps and uses singletons. Keep the client and checker from C for all runs. With the three release binaries in the current directory named A, B and C, start with a new results directory.
 
     mkdir results
     for build in A B C C B A B C A A C B C A B B A C; do

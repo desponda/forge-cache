@@ -141,3 +141,34 @@ fn failed_replacement_sync_fences_both_paths_without_counting_the_flush() {
         }
     }
 }
+
+#[test]
+fn successful_gap_retry_does_not_mask_a_refused_sibling() {
+    let dir = Dir::new();
+    let open = || Store::open(&dir.0, 8192, 8, 8).unwrap();
+    let mut store = open();
+    let [a, b, c, d] = [1, 2, 3, 4].map(|n| [n; 4096]);
+    store.put(digest(&a), &a).unwrap();
+    store.put(digest(&b), &b).unwrap();
+    store
+        .enable_ownership_with_actions(|_| unreachable!())
+        .unwrap();
+    assert_eq!(store.evict_for_gap(digest(&a), 4096).unwrap(), Some(4096));
+    drop(store);
+
+    let mut db = open()
+        .into_retaining(|_| unreachable!(), RetentionPolicy::Fifo)
+        .unwrap();
+    let replies = db.put_batch(&[(digest(&c), &c), (digest(&d), &d)]).unwrap();
+    assert!(replies[0].is_ok());
+    assert_eq!(
+        replies[1].as_ref().unwrap_err().kind(),
+        ErrorKind::StorageFull
+    );
+    let counts = db.monitor().snapshot();
+    assert_eq!(
+        (counts.stored, counts.full, counts.gap, counts.tail),
+        (1, 1, 0, 0)
+    );
+    assert_eq!(db.grouping_budget(), 0);
+}

@@ -176,7 +176,7 @@ impl RetainingStore {
                 results[i] = Ok(());
             }
         }
-        self.monitor.add(counts);
+        self.record(counts);
         Ok(results)
     }
 
@@ -188,8 +188,15 @@ impl RetainingStore {
         let (result, inspected) = self.place(key, data, Attempt::Direct)?;
         let mut counts = RetentionCounters::default();
         counts.observe(&result, inspected);
-        self.monitor.add(counts);
+        self.record(counts);
         Ok(result)
+    }
+
+    fn record(&mut self, counts: RetentionCounters) {
+        // A retry can fill an existing gap while a sibling remains refused.
+        // Observe the final outcomes of the entire flush.
+        self.pressure_seen |= counts.full != 0 || counts.gap != 0 || counts.tail != 0;
+        self.monitor.add(counts);
     }
 
     fn place(
@@ -254,7 +261,6 @@ impl RetainingStore {
                 return Err(error);
             }
         };
-        self.pressure_seen |= placement != Placement::Stored;
         match placement {
             Placement::Tail(old) | Placement::Gap(old) => {
                 debug_assert_eq!(pending, Some(old));
