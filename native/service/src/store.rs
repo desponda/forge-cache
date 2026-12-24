@@ -228,7 +228,7 @@ impl Store {
     }
 
     /// Like put, but if appending would exceed capacity, allow a single
-    /// whole-block chunk to occupy the largest gap from the ownership audit.
+    /// chunk to occupy whole free blocks in the largest audited gap.
     /// Requires the same block isolation and private storage as compaction.
     pub fn put_reusing_gap(&mut self, key: Key, data: &[u8]) -> io::Result<()> {
         let gap = self.owners.as_ref().and_then(|owners| owners.gap);
@@ -330,8 +330,7 @@ impl Store {
                         } else if let Some((lo, hi)) = gap.filter(|&(lo, hi)| {
                             items.len() == 1
                                 && part.len() == data.len()
-                                && len.is_multiple_of(4096)
-                                && hi - lo >= len
+                                && hi - lo >= len.next_multiple_of(4096)
                                 && hi <= committed_end
                                 && committed_end == start_end
                         }) {
@@ -422,7 +421,9 @@ impl Store {
         self.indexed_bytes = indexed.and_then(|n| n.checked_add(inserted));
         if let Some(state) = &mut owners {
             if let Some((lo, hi, len)) = reused {
-                state.gap = (lo + len < hi).then_some((lo + len, hi));
+                // Never let a later admission share the final block.
+                let next = lo + len.next_multiple_of(4096);
+                state.gap = (next < hi).then_some((next, hi));
             }
             // The enabled store's entire part budget fits in u32.
             state.parts += added.len() as u64;

@@ -153,7 +153,7 @@ impl Segment {
         Ok(())
     }
 
-    /// The exclusive index owner must prove the entire aligned range was
+    /// The exclusive index owner must prove every touched 4 KiB block was
     /// durably freed before this admission. Never reuse a staged deletion.
     pub fn write_verified_gap(
         &mut self,
@@ -163,7 +163,7 @@ impl Segment {
     ) -> io::Result<()> {
         self.validate_for_maintenance()?;
         let invalid = || Error::new(ErrorKind::InvalidInput, "invalid gap write");
-        if !offset.is_multiple_of(4096) || !data.len().is_multiple_of(4096) {
+        if !offset.is_multiple_of(4096) {
             return Err(invalid());
         }
         let len = u32::try_from(data.len()).map_err(|_| invalid())?;
@@ -172,7 +172,8 @@ impl Segment {
             len,
             digest,
         };
-        validate_range(self.end, &target).map_err(|_| invalid())?;
+        // Even a short final write must stay inside fully available blocks.
+        validate_range(self.end / 4096 * 4096, &target).map_err(|_| invalid())?;
         verify_chunk(data, &target)?;
 
         self.failed = true;
@@ -429,7 +430,7 @@ mod read_many_tests {
         for (offset, bytes) in [
             (1, &data[..]),
             (4096, &data[..0]),
-            (4096, &data[..4095]),
+            (4097, &data[..4095]),
             (12288, &data[..]),
             (u64::MAX - 4095, &data[..]),
         ] {
@@ -446,6 +447,14 @@ mod read_many_tests {
         file.validate_for_maintenance().unwrap();
         assert_eq!(file.len(), 12288);
 
+        let mut short = segment(&[1; 4097]);
+        let byte = &data[..1];
+        assert!(
+            short
+                .write_verified_gap(4096, byte, loc(4096, byte).digest)
+                .is_err()
+        );
+        short.read(&loc(0, &[1; 4097])).unwrap();
         let oversized = vec![0; MAX + 4096];
         let mut large = segment(&vec![1; MAX + 8192]);
         assert!(
