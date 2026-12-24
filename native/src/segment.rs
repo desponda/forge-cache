@@ -161,25 +161,47 @@ impl Segment {
         data: &[u8],
         digest: [u8; 32],
     ) -> io::Result<()> {
+        self.write_verified_gap_group(offset, &[(digest, data)])
+    }
+
+    /// Pack 1–64 chunks (at most 4 MiB) into one durably free aligned region.
+    /// The exclusive index owner must prove all touched blocks are free and
+    /// publish the group atomically, since adjacent chunks may share a block.
+    pub fn write_verified_gap_group(
+        &mut self,
+        mut offset: u64,
+        chunks: &[([u8; 32], &[u8])],
+    ) -> io::Result<()> {
         self.validate_for_maintenance()?;
         let invalid = || Error::new(ErrorKind::InvalidInput, "invalid gap write");
-        if !offset.is_multiple_of(4096) {
+        if !offset.is_multiple_of(4096) || !(1..=64).contains(&chunks.len()) {
             return Err(invalid());
         }
-        let len = u32::try_from(data.len()).map_err(|_| invalid())?;
-        let target = Location {
-            offset,
-            len,
-            digest,
-        };
-        // Even a short final write must stay inside fully available blocks.
-        validate_range(self.end / 4096 * 4096, &target).map_err(|_| invalid())?;
-        verify_chunk(data, &target)?;
+        let mut budget = 4u64 << 20;
+        let mut targets = Vec::with_capacity(chunks.len());
+        for &(digest, data) in chunks {
+            let len = u32::try_from(data.len()).map_err(|_| invalid())?;
+            let target = Location {
+                offset,
+                len,
+                digest,
+            };
+            // Even a short final write must stay inside fully available blocks.
+            validate_range(self.end / 4096 * 4096, &target).map_err(|_| invalid())?;
+            budget = budget.checked_sub(u64::from(len)).ok_or_else(invalid)?;
+            verify_chunk(data, &target)?;
+            targets.push(target);
+            offset += u64::from(len);
+        }
 
         self.failed = true;
-        self.file.write_all_at(data, offset)?;
+        for ((_, data), target) in chunks.iter().zip(&targets) {
+            self.file.write_all_at(data, target.offset)?;
+        }
         self.file.sync_all()?;
-        self.read(&target)?;
+        for target in &targets {
+            self.read(target)?;
+        }
         self.failed = false;
         Ok(())
     }
@@ -463,6 +485,46 @@ mod read_many_tests {
                 .is_err()
         );
         large.ensure_writable().unwrap();
+    }
+
+    #[test]
+    fn gap_group_checks_every_chunk_before_writing() {
+        let mut file = segment(&[1; 8192]);
+        let first = (loc(0, b"abc").digest, &b"abc"[..]);
+        let last = (loc(0, b"d").digest, &b"d"[..]);
+        let reader = file.reader().unwrap();
+        assert_eq!(
+            file.write_verified_gap_group(0, &[first, last])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::WouldBlock
+        );
+        drop(reader);
+        assert!(file.write_verified_gap_group(0, &[]).is_err());
+        assert!(file.write_verified_gap_group(0, &[first; 65]).is_err());
+        assert!(
+            file.write_verified_gap_group(0, &[first, ([0; 32], last.1)])
+                .is_err()
+        );
+        file.read(&loc(0, &[1; 8192])).unwrap();
+        file.write_verified_gap_group(0, &[first, last]).unwrap();
+        file.read(&loc(0, b"abcd")).unwrap();
+        file.read(&loc(4, &[1; 8188])).unwrap();
+    }
+
+    #[test]
+    fn gap_group_limits_total_bytes_independently_of_free_space() {
+        let mut file = segment(&vec![1; (4 << 20) + 4096]);
+        let data = vec![2; 65536];
+        let chunks = [(loc(0, &data).digest, data.as_slice()); 64];
+        let mut oversized = chunks;
+        let extra = vec![3; 65537];
+        oversized[63] = (loc(0, &extra).digest, &extra);
+        assert!(file.write_verified_gap_group(0, &oversized).is_err());
+        file.read(&loc(0, &[1])).unwrap();
+        file.write_verified_gap_group(0, &chunks).unwrap();
+        file.read(&loc(63 * 65536, &data)).unwrap();
+        file.read(&loc(4 << 20, &[1; 4096])).unwrap();
     }
 
     #[test]

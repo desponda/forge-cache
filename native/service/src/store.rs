@@ -227,8 +227,8 @@ impl Store {
         self.admit(items, None)
     }
 
-    /// Like put, but if appending would exceed capacity, allow a single
-    /// chunk to occupy whole free blocks in the largest audited gap.
+    /// Like put, but if appending would exceed capacity, place up to 64
+    /// missing chunks (4 MiB total) together in the largest audited gap.
     /// Requires the same block isolation and private storage as compaction.
     pub fn put_reusing_gap(&mut self, key: Key, data: &[u8]) -> io::Result<()> {
         let gap = self.owners.as_ref().and_then(|owners| owners.gap);
@@ -262,6 +262,10 @@ impl Store {
                 .ok_or_else(corrupt)?
                 .value();
             let mut end = start_end;
+            let limit = self.max_bytes.saturating_sub(action_bytes);
+            let gap = gap.filter(|&(_, hi)| {
+                items.len() == 1 && hi <= committed_end && committed_end == start_end
+            });
             let mut admitted = HashSet::new();
             let mut verified = HashSet::new();
             let mut missing = Vec::new();
@@ -291,7 +295,7 @@ impl Store {
                 // Stage this item's charges until its complete manifest fits.
                 let start = missing.len();
                 let mut next_parts = parts;
-                let mut next_end = end;
+                let mut unique_bytes = 0u64;
                 seen.clear();
                 manifest.clear();
                 for part in split(data) {
@@ -321,27 +325,29 @@ impl Store {
                             return Err(corrupt());
                         }
                     } else {
-                        let len = part.len() as u64;
-                        if let Some(n) = next_end
-                            .checked_add(len)
-                            .filter(|&n| n <= self.max_bytes.saturating_sub(action_bytes))
-                        {
-                            next_end = n;
-                        } else if let Some((lo, hi)) = gap.filter(|&(lo, hi)| {
-                            items.len() == 1
-                                && part.len() == data.len()
-                                && hi - lo >= len.next_multiple_of(4096)
-                                && hi <= committed_end
-                                && committed_end == start_end
-                        }) {
-                            reused = Some((lo, hi, len));
-                        } else {
+                        unique_bytes += part.len() as u64;
+                        if gap.is_none() && unique_bytes > limit.saturating_sub(end) {
                             missing.truncate(start);
                             results.push(Err(full()));
                             continue 'items;
                         }
                         missing.push((hash, part));
                     }
+                }
+                // Choose one location for the entire missing set. Even if a
+                // prefix fits at EOF, a gap placement must not advance EOF.
+                if unique_bytes <= limit.saturating_sub(end) {
+                    end += unique_bytes;
+                } else if let Some((lo, hi)) = gap.filter(|&(lo, hi)| {
+                    missing.len() <= 64
+                        && unique_bytes <= 4 << 20
+                        && unique_bytes.next_multiple_of(4096) <= hi - lo
+                }) {
+                    reused = Some((lo, hi, unique_bytes));
+                } else {
+                    missing.truncate(start);
+                    results.push(Err(full()));
+                    continue;
                 }
                 objects
                     .insert(&key, (data.len() as u32, manifest.as_flattened()))
@@ -350,35 +356,31 @@ impl Store {
                 verified.extend(seen.drain());
                 slots -= 1;
                 parts = next_parts;
-                end = next_end;
                 results.push(Ok(()));
             }
             if admitted.is_empty() {
                 return Ok(results);
             }
-            // Batches total at most 3 MiB. Larger standalone objects fit
-            // the segment's 4 MiB limit in groups of 16 maximum-size chunks.
-            let group_size = if end - start_end > 4 << 20 { 16 } else { 64 };
-            // Keep each digest paired with the immutable slice hashed above.
-            let mut slices = Vec::with_capacity(group_size.min(missing.len()));
-            for group in missing.chunks(group_size) {
-                slices.clear();
-                slices.extend(group.iter().map(|&(_, part)| part));
-                let mut offset = if let Some((lo, _, _)) = reused {
-                    let [(hash, data)] = group else {
-                        return Err(corrupt());
-                    };
-                    self.payload.write_verified_gap(lo, data, *hash)?;
-                    lo
-                } else {
-                    self.payload.append_slices(&slices)?
-                };
-                for &(hash, part) in group {
-                    chunks
-                        .insert(&hash, (offset, part.len() as u32))
-                        .map_err(Error::other)?;
-                    offset += part.len() as u64;
+            let mut offset = if let Some((lo, _, _)) = reused {
+                self.payload.write_verified_gap_group(lo, &missing)?;
+                lo
+            } else {
+                // Larger objects fit the 4 MiB sync limit in groups of
+                // 16 maximum-size chunks. Appends remain contiguous.
+                let group_size = if end - start_end > 4 << 20 { 16 } else { 64 };
+                let mut slices = Vec::with_capacity(group_size.min(missing.len()));
+                for group in missing.chunks(group_size) {
+                    slices.clear();
+                    slices.extend(group.iter().map(|&(_, part)| part));
+                    self.payload.append_slices(&slices)?;
                 }
+                start_end
+            };
+            for &(hash, part) in &missing {
+                chunks
+                    .insert(&hash, (offset, part.len() as u32))
+                    .map_err(Error::other)?;
+                offset += part.len() as u64;
             }
             // Only new accepted manifests count. Repeated references matter,
             // even if none of their chunks needed an append.
@@ -421,7 +423,7 @@ impl Store {
         self.indexed_bytes = indexed.and_then(|n| n.checked_add(inserted));
         if let Some(state) = &mut owners {
             if let Some((lo, hi, len)) = reused {
-                // Never let a later admission share the final block.
+                // Reserve the final block against subsequent gap placements.
                 let next = lo + len.next_multiple_of(4096);
                 state.gap = (next < hi).then_some((next, hi));
             }
