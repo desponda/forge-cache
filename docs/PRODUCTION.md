@@ -49,3 +49,7 @@ Run `node tools/capacity.mjs 1 3 32 75` for 1 PB of unique encoded payload, thre
 ## Operational evidence
 
 [Helm checks](OPERATIONS.md) cover rendered configuration only. Verify filesystem durability, exclusive access, available space and restoration on the intended storage class before rollout. A successful [identity probe](HEALTH.md) cannot prove blob integrity, free capacity or action availability.
+
+## Historical copies
+
+Limit [reclamation](RECLAIM.md) to offline, small dedicated CAS stores with original member directories. Repeated pages require repeated full audits. Validate power interruption, persistent volume behavior and time to reopen before automating cleanup.

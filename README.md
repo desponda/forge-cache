@@ -106,3 +106,5 @@ This synthetic case exercises boundary recovery. It cannot establish NVMe endura
 Start with [goals and milestones](docs/GOALS.md), [architecture](docs/ARCHITECTURE.md), [verification and benchmarks](docs/VERIFICATION.md) and [agent workflow](AGENTS.md).
 
 See [owner capacity](docs/CAPACITY.md), [live mirror diagnostics](docs/HEALTH.md) and [single-owner Helm operations](docs/OPERATIONS.md) for sizing, inspection and recovery.
+
+After weighted expansion, [preview and reclaim historical manifests](docs/RECLAIM.md) offline.

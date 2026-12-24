@@ -56,6 +56,7 @@ jobs:
           node ../../scripts/native-health.mjs target/debug/forge-service
           node ../../scripts/native-capacity.mjs target/debug/forge-service
           node ../../scripts/native-cluster.mjs target/debug/forge-service
+          node ../../scripts/native-reclaim.mjs target/debug/forge-service
           node ../../scripts/native-crash.mjs target/debug/forge-service
           node ../../scripts/native-evict.mjs target/debug/forge-service
           node ../../scripts/native-retention.mjs target/debug/forge-service

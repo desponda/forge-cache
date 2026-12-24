@@ -670,3 +670,9 @@ Mirror load v1 uses one 64 KiB digest, 24 warmups and 384 measured unary reads p
 Run `node scripts/check-doc-links.mjs`, `python3 scripts/check-service-context.py` and `python3 scripts/check-chart.py` from the repository root with Helm 3 and PyYAML installed. The context check covers the current ignore patterns. Build the service image separately to verify Docker behavior.
 
 On Linux run `node scripts/native-health.mjs native/service/target/debug/forge-service` and `node scripts/native-capacity.mjs native/service/target/debug/forge-service` after the debug build. These passed in an ARM64 Linux VM alongside 198 Rust tests. See [probe interpretation](HEALTH.md) and [accounting](CAPACITY.md).
+
+## After expansion
+
+Run `node scripts/native-reclaim.mjs native/service/target/debug/forge-service` on Linux for [historical replica recovery](RECLAIM.md). Use the debug executable for the commit checkpoint.
+
+Run `node scripts/native-growth-load.mjs native/service/target/release/forge-service` for one fresh expansion followed by one with prefill. Three ARM64 Linux tmpfs trials on the prefill implementation at `ddad381` moved 556 of 1,088 objects (15,978,496 of 31,158,272 logical bytes). Prefill copied 524 objects before reconciliation caught 32. Fresh growth took 348, 331 and 332 ms. Prefill took 821, 823 and 845 ms followed by stopped commands of 171, 170 and 172 ms. Fixed trial order and memory-backed storage limit interpretation. These command timings exclude shutdown, restart, readiness and reclamation.

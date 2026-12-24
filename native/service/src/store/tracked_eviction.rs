@@ -6,6 +6,7 @@ use admission::Demand;
 
 enum Target<'a> {
     Admission(&'a Demand, bool),
+    Historical,
     Tail,
     Gap,
 }
@@ -68,6 +69,14 @@ impl Store {
             .map(|r| r.map(|(bytes, _)| bytes))
     }
 
+    /// Retire one verified historical manifest under exclusive ownership.
+    /// Requires audited action tracking and a dedicated CAS. Never trim the
+    /// segment here, even if the last reference was at the published end.
+    pub fn remove_dedicated_cas(&mut self, key: Key) -> io::Result<bool> {
+        self.evict_tracked(key, 1, Target::Historical)
+            .map(|r| r.is_some())
+    }
+
     fn evict_tracked(
         &mut self,
         key: Key,
@@ -120,8 +129,12 @@ impl Store {
         {
             return Err(corrupt());
         }
+        let historical = matches!(target, Target::Historical);
+        if historical && actions != 0 {
+            return Err(corrupt());
+        }
         // A pre-existing unpublished suffix must be recovered separately.
-        if end != self.payload.len() {
+        if !historical && end != self.payload.len() {
             return Ok(None);
         }
         let Some(row) = objects.get(&key).map_err(Error::other)? else {
@@ -148,7 +161,10 @@ impl Store {
         };
         // A reservation may use either release, but never combines holes
         // or counts space that was already available at the tail.
-        let gap = if end == remaining_end {
+        let gap = if historical {
+            // No physical reuse is authorized by a placement change.
+            None
+        } else if end == remaining_end {
             if matches!(target, Target::Tail) {
                 return Ok(None);
             }
@@ -201,6 +217,7 @@ impl Store {
             }
         }
         let freed = match gap {
+            None if historical => 0,
             Some((lo, hi)) => hi - lo,
             None => self.payload.discard_unpublished_tail(remaining_end)?,
         };

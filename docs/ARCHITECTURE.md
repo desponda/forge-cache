@@ -53,3 +53,7 @@ Run `cargo test --locked` in `native/` for the segment and HTTP fixture. Follow 
 ## Owner observation
 
 The inventory captures admission charges and limits at the same revision. Treat sampled file lengths separately from quota and device allocation. The [health command](HEALTH.md) uses committed placement and pinned owner identities independently of the router. It leaves routing and repair state unchanged.
+
+## Historical placement
+
+[Reclamation](RECLAIM.md) requires exclusive access to the committed directory set and exact generation. Verify all three current copies before retiring a previous assignment. Use one audited ownership map per page with victims. Update it only after each durable transaction and leave segment trimming separate.

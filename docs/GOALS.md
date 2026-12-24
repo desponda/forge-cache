@@ -4,6 +4,8 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+[Historical copy removal](RECLAIM.md) now checks the current triple before every removal. Next measure repeated source audits and the stopped interval on persistent storage before increasing the page budget.
+
 Local operators can inspect [capacity](CAPACITY.md) and [mirror availability](HEALTH.md). Next exercise [volume recovery](OPERATIONS.md) with a persistent Linux volume and validate sustained pressure on real storage.
 
 M0 verified Bazel HTTP and gRPC within the documented scope. M1 [bounded payload storage](https://github.com/desponda/forge-cache/pull/5) landed at `6bd83c4` with 30 tests, cold, warm and edited Bazel builds on HTTP and gRPC, and five benchmark trials per storage mode. M1.1 [repository layout](https://github.com/desponda/forge-cache/pull/6) landed at `7f4a3f8`. Follow the [verification guide](VERIFICATION.md) for current commands. These milestones describe the Node reference. The Rust service uses a different storage format and quota contract.
