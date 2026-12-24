@@ -84,4 +84,4 @@ The [scripted coalescing fixture](RAM_COALESCING.md#local-verification) measures
 
 ### Linux shared-fill measurements
 
-Two alternating pairs with `2 --shared-v3` verified all 1,296 responses on an ARM64 Linux 7.3.9 VM with four virtual CPUs, 4 GB RAM, tmpfs, Node 24.24.0 and a release service. Duplicate waves used 256 owner calls per trial without sharing and 64 with sharing. The 32 serial reads and 36 distinct concurrent reads each made one call per request in both modes. Demand overlap and second-hit timing determine the savings on build traces.
+Two alternating pairs with `2 --shared-v3` verified all 1,296 responses on an ARM64 Linux 7.3.9 VM with four virtual CPUs, 4 GB RAM, tmpfs, Node 24.24.0 and a release service. Duplicate waves used 256 owner RPCs per trial without frontend sharing and 64 with sharing. The owner already combined overlapping calls. Origin reads fell from 68 and 81 to 64 in each run. The 32 serial reads and 36 distinct concurrent reads each made one call per request in both modes. Demand overlap and second-hit timing determine the savings on build traces.
