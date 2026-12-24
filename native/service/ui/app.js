@@ -2,7 +2,7 @@
 
 const byId = id => document.getElementById(id);
 const count = n => n.toLocaleString('en-US');
-const metrics = ['objects', 'actions', 'chunks', 'segmentBytes', 'actionBytes'];
+const metrics = ['objects', 'actions', 'chunks', 'segmentBytes', 'indexedBytes', 'gapBytes', 'actionBytes'];
 const filter = byId('filter');
 const rows = byId('rows');
 const previous = byId('prev');
@@ -77,6 +77,7 @@ function validate(data) {
   if (typeof data.snapshot !== 'string' || !data.snapshot ||
       !(data.nextCursor === null || (typeof data.nextCursor === 'string' && data.nextCursor)) ||
       !metrics.every(key => integer(data.totals[key])) ||
+      data.totals.segmentBytes - data.totals.indexedBytes !== data.totals.gapBytes ||
       !Array.isArray(data.items) || data.items.length > 32 || !data.items.every(item =>
         typeof item.hash === 'string' && /^[0-9a-f]{64}$/.test(item.hash) && integer(item.sizeBytes) &&
         ((item.kind === 'cas' && integer(item.parts)) ||

@@ -44,6 +44,8 @@ main svg { width: 18px; height: 18px; stroke: currentColor; stroke-width: 1.8; s
 dl, section { background: white; border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 2px 5px #102b2a05 }
 dl { display: grid; grid-template-columns: repeat(5, 1fr); gap: 1px; background: var(--line); overflow: hidden; margin: 24px 0 }
 dl div { background: white; padding: clamp(14px, 2vw, 25px) }
+.occupancy { margin: -10px 0 24px; color: var(--muted); font-size: 14px }
+.occupancy strong { font: inherit; font-weight: 600; color: var(--ink); letter-spacing: normal }
 dt { color: var(--muted); font-size: 14px }
 dd { font-size: clamp(20px, 2.3vw, 28px); font-weight: 600; letter-spacing: -.04em; margin-top: 4px; overflow-wrap: anywhere }
 .toolbar, nav { padding: 16px 22px; flex-wrap: wrap; justify-content: space-between }

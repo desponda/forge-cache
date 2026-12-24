@@ -54,7 +54,7 @@ Run separate clean output bases with disk caching disabled. Change a leaf input,
 | Tracing | No export | Correlate sampled requests across frontend, storage and maintenance. Test exporter failure, bounded queues and privacy. |
 | Kubernetes | [One local replica](../deploy/helm/forge-cache/README.md) | Exercise persistent volume reattachment, resource pressure, readiness, upgrades and rollback on a real cluster. |
 
-The [optional dashboard](decisions/0004-rust-reapi.md#local-inventory) serves a single expiring local snapshot. Verify complete, revision-consistent pagination during writes. Measure foreground latency, index growth and failed page requests with inspection disabled, idle and active. Report unknown provenance explicitly.
+The [optional dashboard](decisions/0004-rust-reapi.md#local-inventory) serves one expiring snapshot with indexed chunk bytes and interior gaps. A two-page fixture verifies stable totals during an upload. Measure startup scan time across catalog sizes. Measure foreground latency, index growth and failed page requests with inspection disabled, idle and active. Report unknown provenance explicitly.
 
 ### Distribution
 

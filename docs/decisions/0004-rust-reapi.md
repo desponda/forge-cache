@@ -38,6 +38,10 @@ Opening the previous CAS-only format is supported. Do not downgrade a store with
 
 `GET /api/inventory` starts one redb snapshot for the service. A new snapshot invalidates the old cursor. Pass the returned `nextCursor` once as `?cursor=...` to continue. Pages contain up to 32 CAS records followed in key order by action results. Refresh after a lost page or HTTP 410. HTTP 503 signals contention. The UI filters the displayed page and retains at most 16 pages. The cursor expires 30 seconds after creation. Idle cleanup runs once per second. Large catalogs can outlast this window.
 
+Enabling inventory adds one metadata scan before the server listens. The scan sums distinct chunk lengths with constant auxiliary space, checks length and extent bounds and fails startup on inconsistent totals. It does not check for overlapping ranges or unowned chunks. Use the offline audit for integrity. A volatile counter tracks bytes appended by successful admissions and bytes removed by eviction. Rebuilding it avoids another persistent counter and keeps older writers compatible. An uncertain CAS commit disables new snapshots until restart.
+
+Each page reports `indexedBytes` for the sum of indexed chunk lengths, `gapBytes` for the remaining space below the committed end, and `segmentBytes` for their sum. Duplicate references add no bytes. An unpublished suffix becomes an interior gap if a later append commits beyond it. Gaps need not be recoverable by bounded compaction.
+
 Opening a snapshot briefly holds the store read lock. Paging uses the pinned revision independently and reads index entries, including inline action metadata. It never fetches segment payloads or verifies artifact health. The segment extent includes gaps and excludes unpublished tails. Action sizes measure encoded results. These totals exclude index files. A pinned revision can delay page reuse and increase index size during writes. A full scan would hold that revision longer and compete with foreground I/O.
 
 ## Sharing concurrent reads
