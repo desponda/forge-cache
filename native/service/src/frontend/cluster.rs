@@ -11,7 +11,7 @@ use std::{
     collections::HashSet,
     error::Error,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     net::Ipv4Addr,
     path::Path,
     sync::Arc,
@@ -65,28 +65,41 @@ fn manifest(shards: &[Ports]) -> io::Result<String> {
 // Never silently remap a live action namespace. Creation is exclusive and
 // an incomplete manifest fails closed. The action store locks its segment.
 fn bind_layout(dir: &Path, shards: &[Ports]) -> io::Result<()> {
+    bind_layout_with(dir, shards, File::sync_all)
+}
+
+fn bind_layout_with(
+    dir: &Path,
+    shards: &[Ports],
+    sync: impl Fn(&File) -> io::Result<()>,
+) -> io::Result<()> {
     let path = dir.join("placement.v1");
     let expected = manifest(shards)?;
-    if !path.try_exists()? {
+    let file = if path.try_exists()? {
+        if !path.symlink_metadata()?.is_file() {
+            return Err(io::Error::other("invalid cluster placement file"));
+        }
+        File::open(&path)?
+    } else {
         if fs::read_dir(dir)?.next().is_some() {
             return Err(io::Error::other("expected a fresh cluster directory"));
         }
         let mut file = File::create_new(&path)?;
         file.write_all(expected.as_bytes())?;
-        file.sync_all()?;
-        File::open(dir)?.sync_all()?;
-    }
+        file.rewind()?;
+        file
+    };
     let mut bytes = Vec::new();
-    if !path.symlink_metadata()?.is_file() {
-        return Err(io::Error::other("invalid cluster placement file"));
-    }
-    File::open(&path)?
+    (&file)
         .take(expected.len() as u64 + 1)
         .read_to_end(&mut bytes)?;
     if bytes != expected.as_bytes() {
         return Err(io::Error::other("cluster placement changed or incomplete"));
     }
-    Ok(())
+    // A crashed creator can leave matching bytes visible in the page
+    // cache without having synced either the file or its directory.
+    sync(&file)?;
+    sync(&File::open(dir)?)
 }
 
 pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), Box<dyn Error>> {
@@ -208,6 +221,29 @@ impl Capabilities for Cluster {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interrupted_creation_requires_both_syncs_even_for_matching_bytes() {
+        use std::cell::Cell;
+        for fail_at in [1, 2] {
+            let dir = crate::cas_dir::Dir::new();
+            let ports = [[1, 2, 3]];
+            for _ in 0..2 {
+                let calls = Cell::new(0);
+                let result = bind_layout_with(&dir.0, &ports, |file| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(file.metadata()?.is_dir(), calls.get() == 2);
+                    if calls.get() == fail_at {
+                        return Err(io::Error::other("injected sync error"));
+                    }
+                    file.sync_all()
+                });
+                assert!(result.is_err());
+                assert_eq!(calls.get(), fail_at);
+            }
+            bind_layout(&dir.0, &ports).unwrap();
+        }
+    }
+
     #[test]
     fn topology_requires_complete_disjoint_mirrors_and_stable_order() {
         for invalid in ["1,2", "1,2,3,4", "0,2,3", "1,1,3", "1,2,7"] {
