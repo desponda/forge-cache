@@ -68,48 +68,110 @@ impl Segment {
     }
 
     pub fn append(&mut self, data: &[u8]) -> io::Result<Location> {
+        let offset = self.write_group(&[data])?;
+        Ok(location(offset, data))
+    }
+
+    /// Explicit group commit. Return locations only after one successful sync.
+    /// A failed group may leave an unpublished tail on disk.
+    pub fn append_batch(&mut self, chunks: &[&[u8]]) -> io::Result<Vec<Location>> {
+        let mut offset = self.write_group(chunks)?;
+        let mut locations = Vec::with_capacity(chunks.len());
+        for data in chunks {
+            locations.push(location(offset, data));
+            offset += data.len() as u64;
+        }
+        Ok(locations)
+    }
+
+    fn write_group(&mut self, chunks: &[&[u8]]) -> io::Result<u64> {
         if self.failed {
             return Err(Error::other("segment requires recovery"));
         }
-        if !(1..=MAX).contains(&data.len()) {
-            return Err(Error::new(ErrorKind::InvalidInput, "invalid chunk length"));
+        if !(1..=64).contains(&chunks.len()) {
+            return Err(Error::new(ErrorKind::InvalidInput, "invalid chunk count"));
         }
-        let offset = self.end;
-        let end = offset
-            .checked_add(data.len() as u64)
+        let mut bytes = 0;
+        for data in chunks {
+            if !(1..=MAX).contains(&data.len()) {
+                return Err(Error::new(ErrorKind::InvalidInput, "invalid chunk length"));
+            }
+            bytes += data.len();
+        }
+        if bytes > 4 * 1024 * 1024 {
+            return Err(Error::new(ErrorKind::InvalidInput, "batch exceeds 4 MiB"));
+        }
+        let start = self.end;
+        let end = start
+            .checked_add(bytes as u64)
             .filter(|&n| n <= self.max_bytes && n <= i64::MAX as u64)
             .ok_or_else(|| Error::new(ErrorKind::StorageFull, "segment capacity exceeded"))?;
 
         // A failed write or sync may have persisted any prefix. Never reuse it.
         self.failed = true;
         self.end = end;
-        self.file.write_all_at(data, offset)?;
+        let mut offset = start;
+        for data in chunks {
+            self.file.write_all_at(data, offset)?;
+            offset += data.len() as u64;
+        }
         self.file.sync_data()?;
         self.failed = false;
-        Ok(Location {
-            offset,
-            len: data.len() as u32,
-            digest: Sha256::digest(data).into(),
-        })
+        Ok(start)
     }
 
     pub fn read(&self, loc: &Location) -> io::Result<Vec<u8>> {
-        let len = loc.len as usize;
-        if !(1..=MAX).contains(&len)
-            || loc
-                .offset
-                .checked_add(u64::from(loc.len))
-                .is_none_or(|end| end > self.end)
-        {
-            return Err(Error::new(ErrorKind::InvalidData, "invalid chunk range"));
-        }
-        let mut data = vec![0; len];
-        self.file.read_exact_at(&mut data, loc.offset)?;
-        if Sha256::digest(&data)[..] != loc.digest {
-            return Err(Error::new(ErrorKind::InvalidData, "chunk digest mismatch"));
-        }
-        Ok(data)
+        read_verified(&self.file, self.end, loc)
     }
+
+    /// The cloned file description keeps the writer lock until the last reader drops.
+    pub fn reader(&self) -> io::Result<SegmentReader> {
+        if self.failed {
+            return Err(Error::other("segment requires recovery"));
+        }
+        Ok(SegmentReader {
+            file: self.file.try_clone()?,
+            end: self.end,
+        })
+    }
+}
+
+fn location(offset: u64, data: &[u8]) -> Location {
+    Location {
+        offset,
+        len: data.len() as u32,
+        digest: Sha256::digest(data).into(),
+    }
+}
+
+/// Reads are bounded by the segment length at snapshot creation.
+pub struct SegmentReader {
+    file: File,
+    end: u64,
+}
+
+impl SegmentReader {
+    pub fn read(&self, loc: &Location) -> io::Result<Vec<u8>> {
+        read_verified(&self.file, self.end, loc)
+    }
+}
+
+fn read_verified(file: &File, limit: u64, loc: &Location) -> io::Result<Vec<u8>> {
+    let len = loc.len as usize;
+    if !(1..=MAX).contains(&len)
+        || loc
+            .offset
+            .checked_add(u64::from(loc.len))
+            .is_none_or(|end| end > limit)
+    {
+        return Err(Error::new(ErrorKind::InvalidData, "invalid chunk range"));
+    }
+    let mut data = vec![0; len];
+    file.read_exact_at(&mut data, loc.offset)?;
+    if Sha256::digest(&data)[..] != loc.digest {
+        return Err(Error::new(ErrorKind::InvalidData, "chunk digest mismatch"));
+    }
+    Ok(data)
 }
 
 #[test]
