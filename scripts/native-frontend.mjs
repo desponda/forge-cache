@@ -144,6 +144,9 @@ async function checkCancellation(work) {
     await Promise.all(streams.map(async stream => {
       assert.deepEqual((await stream.next()).value.data, small.data.subarray(0, 1));
     }));
+    // Returning headers must not release a transfer slot.
+    const fifth = front.bs.read({ resourceName: resource(small.digest) }, deadline());
+    await assert.rejects(fifth[Symbol.asyncIterator]().next(), { code: grpc.status.RESOURCE_EXHAUSTED });
     assert.equal(stalled, 4);
     assert.equal(cancelled, 0);
     const ends = streams.map(stream => assert.rejects(stream.next(), { code: grpc.status.CANCELLED }));
