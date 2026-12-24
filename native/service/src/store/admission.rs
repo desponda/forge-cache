@@ -37,7 +37,7 @@ impl Store {
         let snapshot = self.index()?.begin_read().map_err(Error::other)?;
         let chunks = snapshot.open_table(CHUNKS).map_err(Error::other)?;
         let usage = snapshot.open_table(USAGE).map_err(Error::other)?;
-        let (_, actions) = action_usage(&usage)?;
+        let (_, action_bytes) = action_usage(&usage)?;
         let mut demand = Demand::default();
         let mut seen = HashSet::new();
         for part in split(data) {
@@ -57,7 +57,7 @@ impl Store {
         // Don't delete an object solely to make space in the metadata.
         let append = self
             .max_bytes
-            .saturating_sub(actions)
+            .saturating_sub(action_bytes)
             .saturating_sub(self.payload.len());
         if demand.chunks > 64
             || demand.missing <= append
@@ -79,6 +79,28 @@ impl Store {
         data: &[u8],
         candidates: impl IntoIterator<Item = Key>,
     ) -> io::Result<Placement> {
+        self.replace_one(key, data, candidates, false)
+    }
+
+    /// Like [Self::put_with_reclamation], but an interior release may extend
+    /// the remembered gap with adjacent, newly exclusive whole blocks.
+    /// Recovery and candidate limits are identical. Never spans a live block.
+    pub fn put_with_coalescing(
+        &mut self,
+        key: Key,
+        data: &[u8],
+        candidates: impl IntoIterator<Item = Key>,
+    ) -> io::Result<Placement> {
+        self.replace_one(key, data, candidates, true)
+    }
+
+    fn replace_one(
+        &mut self,
+        key: Key,
+        data: &[u8],
+        candidates: impl IntoIterator<Item = Key>,
+        join: bool,
+    ) -> io::Result<Placement> {
         let gap = self.owners.as_ref().and_then(|o| o.gap);
         // Only a per-item capacity refusal permits eviction. Propagate even
         // StorageFull from the underlying filesystem without trying a victim.
@@ -92,7 +114,7 @@ impl Store {
         };
         for candidate in candidates.into_iter().take(4) {
             if let Some((_, placement)) =
-                self.evict_tracked(candidate, demand.missing, Target::Admission(&demand))?
+                self.evict_tracked(candidate, demand.missing, Target::Admission(&demand, join))?
             {
                 self.put_reusing_gap(key, data)?;
                 return Ok(placement);

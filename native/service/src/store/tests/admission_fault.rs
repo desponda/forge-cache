@@ -125,3 +125,74 @@ fn recover_publication(tail: bool, timing: Timing) {
     check(&db, Some(next));
     assert!(std::fs::read(path).unwrap() == physical(&reuse));
 }
+
+#[test]
+fn interrupted_join_never_publishes_a_partial_replacement() {
+    for nth in 1..=3 {
+        for timing in [Timing::Before, Timing::After] {
+            let dir = Dir::new();
+            let open = || Store::open(&dir.0, 4 * BLOCK + 32, 8, 8).unwrap();
+            let [left, hole, victim, right, x, y] =
+                [1, 2, 3, 4, 5, 6].map(|b| vec![b; BLOCK as usize]);
+            let incoming = [&x[..], &y].concat();
+            let key = digest(&incoming);
+            let old = digest(&victim);
+            let action = digest(b"action");
+            let mut db = open();
+            for bytes in [&left, &hole, &victim, &right] {
+                db.put(digest(bytes), bytes).unwrap();
+            }
+            db.put_action(action, 6, &digest(&right)).unwrap();
+            db.enable_ownership_with_actions(decode).unwrap();
+            assert_eq!(db.evict_for_gap(digest(&hole), BLOCK).unwrap(), Some(BLOCK));
+            drop(db);
+            let mut db = open();
+            let fault = inject(&mut db, &dir.0);
+            db.enable_ownership_with_actions(decode).unwrap();
+            fault.arm(nth, timing);
+            assert!(db.put_with_coalescing(key, &incoming, [old]).is_err());
+            assert!(fault.fired());
+            assert!(db.get(old, BLOCK).is_err());
+            assert!(db.owners.is_none());
+            drop(db);
+            let middle = if nth < 3 {
+                [&hole[..], &victim].concat()
+            } else {
+                incoming.clone()
+            };
+            assert!(
+                std::fs::read(dir.0.join("payload.v1.seg")).unwrap()
+                    == [&left[..], &middle, &right].concat()
+            );
+            let mut db = open();
+            db.enable_ownership_with_actions(decode).unwrap();
+            let retained = db.contains(old, BLOCK).unwrap();
+            let published = db.contains(key, 2 * BLOCK).unwrap();
+            assert!(!(retained && published));
+            if nth < 3 {
+                assert!(!published);
+            } else {
+                assert!(!retained);
+            }
+            if retained {
+                assert!(db.get(old, BLOCK).unwrap().unwrap() == victim);
+            }
+            let expected = if retained {
+                Placement::Gap(old)
+            } else {
+                Placement::Stored
+            };
+            assert_eq!(
+                db.put_with_coalescing(key, &incoming, [old]).unwrap(),
+                expected
+            );
+            assert!(db.get(key, 2 * BLOCK).unwrap().unwrap() == incoming);
+            assert!(db.get(old, BLOCK).unwrap().is_none());
+            for bytes in [&left, &right] {
+                assert!(db.get(digest(bytes), BLOCK).unwrap().as_ref() == Some(bytes));
+            }
+            assert_eq!(db.get_action(action, 6).unwrap().unwrap(), digest(&right));
+            assert_eq!(db.audit(None).unwrap().indexed_bytes, 4 * BLOCK);
+        }
+    }
+}

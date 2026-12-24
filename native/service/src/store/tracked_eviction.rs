@@ -5,7 +5,7 @@ mod admission;
 use admission::Demand;
 
 enum Target<'a> {
-    Admission(&'a Demand),
+    Admission(&'a Demand, bool),
     Tail,
     Gap,
 }
@@ -13,17 +13,38 @@ enum Target<'a> {
 // The startup audit establishes disjoint extents. Only bytes losing their
 // last reference in this commit are candidates. Never bridge an unknown hole
 // or shared chunk. A repeated reference contributes its physical range once.
-fn released_gap(mut locations: Vec<Location>, exclusive: &[Key]) -> Option<(u64, u64)> {
+fn released_gap(
+    mut locations: Vec<Location>,
+    exclusive: &[Key],
+    mut cursor: Option<(u64, u64)>,
+) -> Option<(u64, u64)> {
     locations.retain(|loc| exclusive.binary_search(&loc.digest).is_ok());
     locations.sort_unstable_by_key(|loc| loc.offset);
     locations.dedup_by_key(|loc| loc.offset);
-    locations
-        .chunk_by(|a, b| a.offset + u64::from(a.len) == b.offset)
-        .filter_map(|run| {
-            let last = run.last()?;
-            whole_blocks(run[0].offset, last.offset + u64::from(last.len))
-        })
-        .max_by_key(|&(lo, hi)| (hi - lo, std::cmp::Reverse(lo)))
+    let runs = locations.chunk_by(|a, b| a.offset + u64::from(a.len) == b.offset);
+    let rank = |(lo, hi): (u64, u64)| (hi - lo, std::cmp::Reverse(lo));
+    let mut best = None;
+    for run in runs {
+        let last = &run[run.len() - 1];
+        let Some((lo, hi)) = whole_blocks(run[0].offset, last.offset + u64::from(last.len)) else {
+            continue;
+        };
+        // Disjoint runs can touch the cursor on either side. Round
+        // each run inward first to exclude partially reserved blocks.
+        if let Some((start, stop)) = &mut cursor {
+            if hi == *start {
+                *start = lo;
+            } else if lo == *stop {
+                *stop = hi;
+            }
+        }
+        if best.is_none_or(|old| rank((lo, hi)) > rank(old)) {
+            best = Some((lo, hi));
+        }
+    }
+    best.into_iter()
+        .chain(cursor)
+        .max_by_key(|&span| rank(span))
 }
 
 impl Store {
@@ -116,7 +137,7 @@ impl Store {
         let victim = victim_plan(&owners.refs, &mut references)?;
         let remaining_end = victim.remaining_end;
         let remaining_parts = parts.checked_sub(victim.parts).ok_or_else(corrupt)?;
-        let needed = if let Target::Admission(demand) = target {
+        let needed = if let Target::Admission(demand, _) = target {
             let free_parts = self.max_parts - actions - remaining_parts;
             let Some(bytes) = demand.after_removal(&victim, free_parts) else {
                 return Ok(None);
@@ -131,7 +152,12 @@ impl Store {
             if matches!(target, Target::Tail) {
                 return Ok(None);
             }
-            let gap = released_gap(locations, &victim.exclusive);
+            let cursor = if matches!(target, Target::Admission(_, true)) {
+                owners.gap
+            } else {
+                None
+            };
+            let gap = released_gap(locations, &victim.exclusive, cursor);
             if gap.is_none_or(|(lo, hi)| hi - lo < needed) {
                 return Ok(None);
             }
@@ -231,10 +257,44 @@ mod tests {
                 }
             }
             assert_eq!(
-                released_gap(locations, &exclusive),
+                released_gap(locations, &exclusive, None),
                 (best > 0).then_some(((stop - best) * 4096, stop * 4096)),
                 "bitmap {bits:010b}"
             );
+        }
+    }
+    #[test]
+    fn cursor_and_exclusive_runs_match_whole_block_union() {
+        // Six blocks. Enumerate all cursor intervals and every remaining
+        // block's ownership. Compare against all subranges of a bitmap.
+        for start in 0..6 {
+            for stop in start + 1..=6 {
+                for mask in 0..64 {
+                    let mut locations = Vec::new();
+                    let mut free = [false; 6];
+                    for (i, block) in free.iter_mut().enumerate() {
+                        if (start..stop).contains(&i) {
+                            *block = true;
+                        } else if mask & (1 << i) != 0 {
+                            *block = true;
+                            locations.push(Location {
+                                offset: i as u64 * 4096,
+                                len: 4096,
+                                digest: [1; 32],
+                            });
+                        }
+                    }
+                    let mut expected = None;
+                    for len in (1..=6).rev() {
+                        if let Some(i) = free.windows(len).position(|w| w.iter().all(|&b| b)) {
+                            expected = Some((i as u64 * 4096, (i + len) as u64 * 4096));
+                            break;
+                        }
+                    }
+                    let cursor = Some((start as u64 * 4096, stop as u64 * 4096));
+                    assert_eq!(released_gap(locations, &[[1; 32]], cursor), expected);
+                }
+            }
         }
     }
 }
