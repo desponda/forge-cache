@@ -31,7 +31,7 @@ GitHub Actions runs tests and replay on Linux and Windows, with both cache trans
 ## Storage contract
 
 - http.mjs handles GET, HEAD and PUT for /cas/{sha256} and /ac/{sha256}. CAS checks the supplied digest before mutation. AC values are opaque and replaceable. The dashboard and HTTP cache share port 9091.
-- grpc.mjs implements a subset of REAPI v2 on port 9092. Capabilities, ActionCache, FindMissingBlobs, batch reads/writes and ByteStream use SHA-256 and the default instance. Uploads start at offset zero. No partial resume, GetTree, wire-level chunking, remote execution or TLS. Use --remote_cache only.
+- grpc.mjs implements a subset of REAPI v2 on port 9092. Capabilities, ActionCache, FindMissingBlobs, batch reads/writes and ByteStream use SHA-256 and the default instance. Uploads start at offset zero. Directory action results conservatively miss until output tree verification is available. No partial resume, GetTree, wire-level chunking, remote execution or TLS. Use --remote_cache only.
 - store.mjs uses a deterministic Gear hash with 16 KiB minimum and 256 KiB maximum chunks, except for the final tail. Each manifest orders SHA-256 chunk references. A SQLite transaction commits the manifest, new payloads, orphan cleanup and inventory revision together.
 - Reads reconstruct the object and verify its full digest. They never refresh payloads or persist popularity. HEAD currently pays the same reconstruction cost. SQLite owns physical placement.
 - GET /api/inventory returns one consistent snapshot. Logical bytes count every object. Unique bytes count distinct live chunk payloads. Inserted counts cumulative new payload bytes. None of these measures SSD writes. Plain HTTP uploads carry no guaranteed filenames or target labels.

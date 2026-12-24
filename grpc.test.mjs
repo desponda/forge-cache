@@ -55,3 +55,27 @@ test('ActionCache distinguishes cache misses from unsupported instances', async 
   await assert.rejects(get({ actionDigest: id }, deadline()), { code: NOT_FOUND });
   await assert.rejects(get({ instanceName: 'foreign', actionDigest: id }, deadline()), { code: INVALID_ARGUMENT });
 });
+
+test('invalid digest cannot abort a valid sibling in a read batch', async t=>{
+  const cas=await client(t,api.ContentAddressableStorage);
+  const read=promisify(cas.batchReadBlobs.bind(cas));
+  const {responses}=await read({digests:[{hash:'invalid',sizeBytes:'1'},missing]},deadline());
+  assert.deepEqual(responses.map(r=>r.status.code),[INVALID_ARGUMENT,NOT_FOUND]);
+});
+
+test('action hits require available output files, logs and verified directories', async t=>{
+  const ac=await client(t,api.ActionCache);
+  const update=promisify(ac.updateActionResult.bind(ac));
+  const get=promisify(ac.getActionResult.bind(ac));
+  const key={actionDigest:id};
+  for(const actionResult of [
+    {outputFiles:[{path:'out',digest:missing}]},
+    {stdoutDigest:missing}, {stderrDigest:missing},
+    {outputDirectories:[{path:'folder',treeDigest:missing}]}
+  ]) {
+    await update({...key,actionResult},deadline());
+    await assert.rejects(get(key,deadline()),{code:NOT_FOUND});
+  }
+  await update({...key,actionResult:{exitCode:0}},deadline());
+  assert.equal((await get(key,deadline())).exitCode,0);
+});

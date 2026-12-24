@@ -47,11 +47,17 @@ function resource(name,upload) {
   return {hash:match[1],sizeBytes:match[2]};
 }
 function batch(items,fn) {
-  check(items.length<=4096 && items.reduce((n,d)=>n+size(d.digest??d),0)<=batchLimit,
+  // A malformed digest belongs to its individual result, not its siblings.
+  let total=0;
+  for (const item of items) {
+    try { total+=size(item.digest??item); }
+    catch { continue; }
+  }
+  check(items.length<=4096 && total<=batchLimit,
     'Batch is too large',S.RESOURCE_EXHAUSTED);
   return {responses:items.map(item=>{
     const digest=item.digest??item;
-    try { return {digest,status:{code:S.OK},...fn(item)}; }
+    try { size(digest); return {digest,status:{code:S.OK},...fn(item)}; }
     catch(e) { const {code,message}=error(e); return {digest,status:{code,message}}; }
   })};
 }
@@ -78,7 +84,14 @@ export async function startGrpc(store,port=9092) {
       size(r.actionDigest);
       const value=store.get('ac',r.actionDigest.hash);
       check(value,'Unknown action',S.NOT_FOUND);
-      return result.deserialize(value);
+      const action=result.deserialize(value);
+      // Directory closure verification is not implemented. A miss is safe.
+      check(!action.outputDirectories.length,'Directory result requires verification',S.NOT_FOUND);
+      const outputs=action.outputFiles.map(file=>file.digest);
+      if (action.stdoutDigest) outputs.push(action.stdoutDigest);
+      if (action.stderrDigest) outputs.push(action.stderrDigest);
+      check(outputs.every(d=>d && present(d)),'Incomplete action result',S.NOT_FOUND);
+      return action;
     }),
     updateActionResult:unary(r=>{
       size(r.actionDigest);
