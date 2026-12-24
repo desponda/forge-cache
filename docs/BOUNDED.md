@@ -1,6 +1,6 @@
-# Bounded storage on one Linux host
+# Bounded storage in the Node reference
 
-Use Node 24 with node:sqlite and Bazel 7.6.1 on PATH. Run from a clean checkout.
+Use Linux, Node.js 24.22.3 or newer in the 24.x line and Bazel 7.6.1 on PATH. Run from a clean checkout. For the Rust service, see [its separate storage contract](decisions/0004-rust-reapi.md#storage).
 
     npm ci --ignore-scripts
     node --test

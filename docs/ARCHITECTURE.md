@@ -1,48 +1,41 @@
 # Architecture
 
-The diagram describes the current single-host service. See [production requirements](PRODUCTION.md) for the proposed shard layout, replication rules, operations and release gates.
+The [Rust service](decisions/0004-rust-reapi.md) runs on one Linux host for trusted local clients. Bazel uses gRPC on loopback. The optional HTTP dashboard exposes metadata only. Keep each store in a private directory. See [production requirements](PRODUCTION.md) for the proposed shard layout, replication rules and release gates.
 
 ```mermaid
 flowchart TD
-  B[Bazel] --> H[HTTP CAS and AC]
-  B --> R[REAPI v2 cache and ByteStream]
-  H --> S[Store]
-  R --> S
-  S --> M[Object manifest and ordered parts]
-  M --> C[Shared SHA-256 chunks]
-  M --> I[Committed inventory snapshot]
-  C --> I
-  I --> D[Dashboard]
+  B[Bazel] --> R[REAPI cache and ByteStream]
+  R --> S[Rust store]
+  S --> M[redb manifests, action results and usage]
+  S --> C[Segment of shared SHA-256 chunks]
+  M --> I[Optional inventory dashboard]
 ```
 
-## Boundaries and invariants
+## Publication and reads
 
-| Boundary | Responsibility |
-| --- | --- |
-| Protocol | Validate instance, digest, size and request limits. Expose only supported capabilities. Keep whole-object SHA-256 identities stable across internal chunking changes. |
-| Storage | Map immutable CAS keys and replaceable AC keys to manifests. An AC lookup key describes an action. Its value has a separate content digest. |
-| Chunking | Internal Gear-based CDC with 16 KiB minimum and 256 KiB maximum except tails. Preserve order and repeated references. This does not imply REAPI wire chunk support. |
-| SQLite | Publish manifest, new chunks, orphan cleanup and revision in a single transaction. Rollback must preserve the last committed view. |
-| Inventory | Read one snapshot. Distinguish current unique payload, repeated logical bytes, cumulative inserts and file allocation. HTTP alone cannot reveal every path or repository. |
+- **CAS.** Validate the instance, SHA-256 digest, size and request limits. Split each object into [Gear CDC chunks](decisions/0001-native-cdc.md) of 16 to 256 KiB, allowing a short final chunk. Preserve order and repeated references. Internal chunking leaves the whole-object identity unchanged.
+- **Publication.** Verify shared chunks and sync new payloads before publishing locations, ordered manifests and usage in one redb transaction. A failed admission can leave an unpublished suffix. It still consumes capacity.
+- **Reads.** Check chunk lengths and digests on every retrieval. For a multi-chunk object, verify the whole digest on the first read. A bounded volatile cache can reuse that proof for the same object and ordered chunk digests. Reads never move payload to extend its lifetime.
+- **Action cache.** Store encoded results inline in redb. The lookup key identifies the action. A separate checksum binds the key to the result. Verify file and log dependencies before publishing or serving a result. A hit does not pin later downloads.
+- **Inventory.** The [local dashboard](decisions/0004-rust-reapi.md#local-inventory) pages through CAS and action metadata at one redb revision. It reports the committed segment extent, which includes interior gaps and excludes unpublished tails. It cannot establish payload health or physical disk usage.
 
-A read resolves the manifest, reconstructs bytes in sequence and verifies the whole hash. Missing or corrupt data must never become a successful wrong result. A hit may update volatile policy state. It must not move the payload to extend its lifetime.
+## Capacity and recovery
 
-## Proposed quota path for M1
+The byte budget covers segment length plus live encoded action bytes. Separate limits bound objects and ordered references. Each action consumes a slot in both limits. Writes that need more than the remaining budget fail. Allow additional space for the index, pinned revisions and temporary files.
 
-Validate and split incoming data, account for distinct new chunks, then choose victims using bounded in-memory history. Reclaim only chunks with no remaining owners after the proposed mutation. Two victims may jointly free a chunk even when neither individually owns it exclusively. Recheck the live total before committing. Abort when the write cannot fit. Keep failed admission invisible.
+Stop the service before [offline maintenance](decisions/0005-offline-eviction.md). Eviction removes a selected manifest, its last-owner chunks and dependent actions together. Trimming removes only an audited unpublished suffix. Bounded compaction can move live tail chunks into sufficiently large interior gaps. Automatic eviction and online reclamation remain open.
 
-A CAS eviction can strand an action result. Invalidate affected results atomically or validate the full output closure before serving a hit. HTTP AC values can be opaque. Document any conservative invalidation and include its cost in the replay.
+## Reference implementations
 
-## Deployment boundary
+- The [Node reference](BOUNDED.md) serves HTTP and gRPC over synchronous SQLite. It tracks live unique payload across CAS and action manifests. Admission chooses victims using bounded volatile history and removes unowned chunks in the same transaction. Evicting any CAS entry conservatively invalidates all remaining actions. Its inventory API reports logical, unique and cumulative inserted bytes.
+- The earlier [Rust HTTP fixture](decisions/0002-native-cas.md) uses a SQLite manifest and a separate segment. It tests CAS placement and [concurrent readers](decisions/0003-read-path.md). Keep the three formats in separate directories.
 
-The current server buffers objects and uses synchronous SQLite on a single host. It trusts local clients. Keep listeners on loopback. No authentication, tenant isolation or execution sandbox is implied. Filesystem allocation, journal growth and SSD internals remain separate from the logical quota. Test native storage designs behind the same observable contract.
+## Linux segment contract
 
-## Experimental Linux segments
+The Rust [segment](../native/src/segment.rs) has a byte cap and an exclusive advisory file lock. Protect the file and its parent from replacement. Creation and reopening recover the length under lock and sync the file and parent directory. A single append syncs immediately. `append_batch` validates up to 64 chunks and 4 MiB, writes them in order and returns locations only after successful [data synchronization](https://man7.org/linux/man-pages/man2/fsync.2.html).
 
-The Rust [segment](../native/src/segment.rs) holds raw immutable CDC chunks in a private local directory. The Node server remains independent. Each segment has a byte cap and an exclusive advisory file lock. Callers must prevent replacement of the file or its parent. Both creation and reopening recover the file length under lock and sync the file and parent directory. An append returns a location only after positional writes and [data synchronization](https://man7.org/linux/man-pages/man2/fsync.2.html) succeed. Single appends sync immediately. When chunks are already available together, append_batch validates the entire group (up to 64 chunks and 4 MiB), writes them in order and syncs once. The caller gets all locations or an error. Failed groups may leave an unpublished prefix. No implicit queue delays individual writes. Manifest publication still requires a separate transaction after sync.
+A segment reader holds the lock and captures the end at creation. Its public read verifies ranges within that boundary. The SQLite fixture can also resolve later extents through committed manifests and a fresh file-length check. Reclamation refuses to run while readers exist.
 
-A segment reader shares the open file and captures the current end. It can verify older ranges concurrently with later appends and holds the segment lock until dropped. Its public read cannot resolve a new location past that boundary. The CAS reader may read a later extent only via a committed manifest and a fresh file-length check. This relies on immutable append-only publication. Reclamation refuses to run while readers exist. Callers must bound reader lifetimes and descriptor counts.
+A payload write or sync failure blocks further writes on that handle. Reopen and reconcile committed locations before resuming. Opening the segment alone cannot detect lost data. Keep the authoritative index and segment together.
 
-A trusted manifest must supply the segment identity, offset, length and SHA-256. Reads validate bounds and digest. Reopening charges all remaining bytes, including unpublished tails. A failed append blocks further writes on that handle. Before resuming publication after failure, reconcile committed locations against the file. Opening alone cannot detect truncation or recover lost data. The manifest transaction, segment cleaning and automatic recovery remain open work.
-
-On Linux with Rust 1.89 or later run `cargo test --locked` in `native/`. The tests include a partial write under a child process file limit, corruption, competing writers and repeated verified reads. They do not establish power-loss safety.
+Run `cargo test --locked` in `native/` for the segment and HTTP fixture. Follow the [Rust service checks](VERIFICATION.md#rust-reapi-service) for redb and gRPC. These tests do not establish power-loss safety.

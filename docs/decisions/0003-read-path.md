@@ -1,6 +1,6 @@
 # 3. Keep transactional metadata while testing concurrent reads
 
-The native experiment uses SQLite for ordered manifests and publication. Payloads remain in segment files. Readers must verify every returned chunk and the complete object. A one-chunk object needs only one hash check when the manifest has exactly one entry, with the same length and digest as the request.
+The [forge-cas HTTP experiment](0002-native-cas.md) uses SQLite for ordered manifests and publication. The [Rust gRPC service](0004-rust-reapi.md) has a separate read path. Payloads remain in segment files. Readers must verify every returned chunk and the complete object. A one-chunk object needs only one hash check when the manifest has exactly one entry, with the same length and digest as the request.
 
 ## Evidence and decision
 
@@ -17,11 +17,11 @@ A local sensitivity test compared the two cached SQL lookups against a preloaded
 
 This exploratory test omits misses, updates, recovery and network costs. A key and location alone occupied 80 bytes before hash table overhead. A full RAM index would grow with the corpus. Test a fixed-budget cache on realistic small-object traces before considering a second index. Require measured hit rate, invalidation correctness and restart costs.
 
-For now retain a single writer and evaluate independent read connections. Bound workers and active buffers. Reads should overlap a writer waiting for sync without changing the publication boundary. Measure single-client cost as well as tail latency at saturation. Keep database, segment and transport timing separate.
+The experiment retained a single writer and evaluated independent read connections with bounded workers and active buffers. The goal was to overlap reads with writer sync without changing the publication boundary. Measure single-client cost as well as tail latency at saturation. Keep database, segment and transport timing separate.
 
 ## Worker count
 
-Choose two workers for the loopback fixture. Each owns a query-only SQLite connection. They share a locked segment and serialize PUTs after reading the body. The two-query GET relies on immutable, append-only publication. Before adding eviction, bind size and parts to one snapshot and pin reachable extents through verification.
+Choose two workers for the loopback fixture. Each owns a query-only SQLite connection. They share a locked segment and serialize PUTs after reading the body. The original two-query GET relied on immutable, append-only publication. The single-statement lookup below superseded it. Offline maintenance excludes live readers.
 
 An exploratory test compared the serial server with two and four workers using vectored responses. It ran six rounds covering every ordering, with 32 warmups and 128 verified requests per cell, fresh TCP and one hot key per size. At eight clients the median 1 MiB GET rate was 387, 718 and 560 requests/s respectively on the shared runner. At one client the median 60 KiB rates were 2,760, 2,365 and 2,057. The smaller pool allowed progress during a stalled upload and had the better concurrent result here. Single-client throughput regressed. Test connection reuse and small-object scheduling before raising concurrency. These short trials do not establish production limits.
 

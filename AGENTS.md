@@ -6,6 +6,8 @@ Read [the project goals](docs/GOALS.md) and [the architecture](docs/ARCHITECTURE
 
 Start each session and each handoff by checking the current main, open PRs and the active work in [GOALS](docs/GOALS.md). Use the repository as shared memory. Update the backlog, verified results, unresolved risks and next experiment as work lands. Record significant design decisions, alternatives and supporting measurements in concise decision records. Keep private conversation, credentials and raw user data out of the repository.
 
+Review the affected guides in `docs/` with every change. Update architecture, limits, verification commands and active goals in the same PR when behavior changes. Preserve historical measurements and label superseded experiments. Check local links and run the documented commands that changed.
+
 For ongoing autonomous work, continue across milestones in dependency order until the production gates are proven or no authorized work can proceed. Reprioritize when evidence warrants it. Report meaningful changes, regressions, blockers and next priorities. Escalate product decisions, missing access, irreversible actions and spending to the owner.
 
 Stay in the existing workspace and conversation. Limit repository work to desponda/forge-cache. Use only authorized public technical references and benchmark dependencies. Do not access organization repositories, create cloud sessions, choose a license, change security or billing settings, disclose credentials or publish releases.
