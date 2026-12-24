@@ -110,6 +110,15 @@ async function verify(server, capabilities) {
   await assert.rejects(status(absent), { code: NOT_FOUND });
   assert.deepEqual(await status(large), { committedSize: large.digest.sizeBytes, complete: true });
   await range(server.bs);
+  // The largest signed wire limit must clip to the remaining bytes.
+  for (const offset of [large.data.length - 1, large.data.length]) {
+    const request = {
+      resourceName: resource(large.digest), readOffset: offset, readLimit: '9223372036854775807'
+    };
+    const parts = [];
+    for await (const frame of server.bs.read(request, deadline())) parts.push(frame.data);
+    assert.deepEqual(Buffer.concat(parts), large.data.subarray(offset));
+  }
   const hit = await server.get(action);
   assert.equal(hit.outputFiles.length, 1);
   assert.equal(hit.outputFiles[0].path, 'out');

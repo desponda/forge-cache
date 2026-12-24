@@ -55,7 +55,16 @@ fn resource(name: &str, upload: bool) -> Result<([u8; 32], u64), Status> {
     })
 }
 
-pub(crate) fn validate_read(r: &ReadRequest) -> Result<([u8; 32], u64), Status> {
+pub(crate) const FRAME: usize = 64 * 1024;
+
+pub(crate) struct ReadRange {
+    key: [u8; 32],
+    size: u64,
+    pub start: u64,
+    pub end: u64,
+}
+
+pub(crate) fn validate_read(r: &ReadRequest) -> Result<ReadRange, Status> {
     let (key, size) = resource(&r.resource_name, false)?;
     if r.read_offset < 0 || r.read_offset as u64 > size {
         return Err(Status::out_of_range("offset outside blob"));
@@ -63,7 +72,18 @@ pub(crate) fn validate_read(r: &ReadRequest) -> Result<([u8; 32], u64), Status> 
     if r.read_limit < 0 {
         return Err(Status::invalid_argument("negative read limit"));
     }
-    Ok((key, size))
+    let start = r.read_offset as u64;
+    let end = if r.read_limit == 0 {
+        size
+    } else {
+        (start + r.read_limit as u64).min(size)
+    };
+    Ok(ReadRange {
+        key,
+        size,
+        start,
+        end,
+    })
 }
 
 pub(crate) async fn upload(
@@ -116,7 +136,12 @@ impl ByteStream for Cache {
         request: Request<ReadRequest>,
     ) -> Result<Response<BoxStream<ReadResponse>>, Status> {
         let r = request.into_inner();
-        let (key, size) = validate_read(&r)?;
+        let ReadRange {
+            key,
+            size,
+            start,
+            end,
+        } = validate_read(&r)?;
         let permit = transfer(&self.transfers, &self.transfer_waiters).await?;
         let flights = self.flights.clone();
         let (data, permit) = self
@@ -135,24 +160,17 @@ impl ByteStream for Cache {
             .await?
             .into_inner();
         // Verify the complete blob before returning any bytes, even for a range.
-        let start = r.read_offset as usize;
-        let end = if r.read_limit == 0 {
-            data.len()
-        } else {
-            (r.read_offset.saturating_add(r.read_limit) as u64).min(size) as usize
-        };
-        let mut data = data.slice(start..end);
+        let mut data = data.slice(start as usize..end as usize);
         let stream = tokio_stream::iter(std::iter::from_fn(move || {
-            let _hold = &permit;
             if data.is_empty() {
                 return None;
             }
             Some(Ok(ReadResponse {
-                data: data.split_to(data.len().min(65536)),
+                data: data.split_to(data.len().min(FRAME)),
             }))
         }));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        Ok(Response::new(timed(Box::pin(stream), deadline)))
+        Ok(Response::new(timed(Box::pin(stream), permit, deadline)))
     }
 
     async fn write(
