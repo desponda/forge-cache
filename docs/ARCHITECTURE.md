@@ -69,3 +69,7 @@ A [single-owner frontend](FRONTEND_RAM.md) can retain immutable full reads after
 ## Stalled storage owners
 
 A deadline failure creates a ten-second hint for a single pinned member. The [restart policy](decisions/0009-rolling-restarts.md) consumes the one permitted omission before dispatch in two-ack mode. Strict publication and background repair still contact every required member.
+
+## Process termination
+
+Owners, frontends and routers register SIGTERM before store initialization or connection bootstrap. They check for pending shutdown before announcing service. Tonic sends GOAWAY and waits up to 30 seconds for existing RPCs. A drain timeout returns an error. Commit failure handling stays active during drain. Tokio signal support adds the locked signal-hook-registry dependency and avoids application signal handlers in unsafe code.

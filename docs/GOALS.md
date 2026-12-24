@@ -4,6 +4,8 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+SIGTERM initiates bounded gRPC draining. Next verify actual image startup and pod termination during persistent-volume recovery. The [operations guide](OPERATIONS.md) includes maintenance and rollback checks.
+
 The [stall fixture](VERIFICATION.md#stalled-owner) exercises a connected but paused owner. Measure the initial five-second timeout and repair queue growth under sustained degraded traffic before shortening deadlines.
 
 [Live reconciliation](RECONCILE.md) covers inventory gaps left by failed uploads. Next measure repair cost and latency under sustained writes and slow owners.
