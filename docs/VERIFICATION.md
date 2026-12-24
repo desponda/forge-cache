@@ -64,6 +64,8 @@ On Linux with Rust 1.89 or newer, run from the repository root. Leave the invent
     npm ci --ignore-scripts
     node scripts/native-grpc.mjs native/service/target/release/forge-service
 
+Run `cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service publication_requires_clean_request_eof` to check the generated BatchUpdateBlobs and ByteStream Write routes. After a complete message, inject CANCELLED or UNAVAILABLE into the request body. Both must leave the blob absent. A clean end must publish the exact bytes.
+
 For the optional frontend, run the following from the repository root with Bazel 7.6.1 on PATH.
 
     node scripts/native-frontend.mjs native/service/target/release/forge-service
