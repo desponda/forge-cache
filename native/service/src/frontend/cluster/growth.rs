@@ -5,7 +5,7 @@ use super::{
     members::{Members, lock},
     prefill, read_layout,
     rebuild::{
-        check_actions, open_actions, scan, sync_target, write_committed_report, write_report,
+        check_growth_actions, open_actions, scan, sync_target, write_committed_report, write_report,
     },
 };
 use crate::{Store, existing_store, open_store};
@@ -254,7 +254,7 @@ fn run_growth(
     } else {
         None
     };
-    let mut history = members.placements(&base)?;
+    let history = members.placements(&base)?;
     let next = history.last().ok_or("missing placement")?.append(weight)?;
     let old = members.ids.len();
     if paths.len() != old + 3 {
@@ -297,12 +297,11 @@ fn run_growth(
         targets
     };
     let stats = migrate(&sources, &mut targets, &history, &next)?;
-    history.push(next);
-    for (target, path) in targets.iter().zip(&paths[old..]) {
-        check_actions(&actions, target, old / 3, &history)?;
+    check_growth_actions(&actions, &targets, old / 3, &next)?;
+    for path in &paths[old..] {
         sync_target(Path::new(path))?;
     }
-    drop(history);
+    drop((history, next));
     members.publish(root, &base)?;
     members.accept(&base, &mut actions)?;
     Ok((members.generation, stats))
