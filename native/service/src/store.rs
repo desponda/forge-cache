@@ -49,6 +49,16 @@ fn action_usage(usage: &impl ReadableTable<u8, (u64, u64)>) -> io::Result<(u64, 
         .map_or((0, 0), |v| v.value()))
 }
 
+type Owners = std::collections::BTreeMap<u64, u32>;
+
+/// Current indexed references only. No dependency or reclamation estimate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ownership {
+    pub parts: u64,
+    pub exclusive_chunks: u64,
+    pub exclusive_bytes: u64,
+}
+
 pub struct Store {
     db: Database,
     payload: Segment,
@@ -57,6 +67,7 @@ pub struct Store {
     max_objects: u64,
     max_parts: u64,
     indexed_bytes: Option<u64>,
+    owners: Option<Owners>,
 }
 
 impl Store {
@@ -154,6 +165,7 @@ impl Store {
             max_objects,
             max_parts,
             indexed_bytes: None,
+            owners: None,
             verified: (0..4096).map(|_| Mutex::new(None)).collect(),
         })
     }
@@ -177,6 +189,7 @@ impl Store {
 
     fn admit(&mut self, items: &[(Key, &[u8])]) -> io::Result<Vec<io::Result<()>>> {
         let start_end = self.payload.len();
+        let mut added = Vec::new();
         let mut results = Vec::with_capacity(items.len());
         let mut tx = self.db.begin_write().map_err(Error::other)?;
         tx.set_durability(Durability::Immediate);
@@ -295,6 +308,28 @@ impl Store {
                     offset += part.len() as u64;
                 }
             }
+            // Only new accepted manifests count. Repeated references matter,
+            // even if none of their chunks needed an append.
+            if self.owners.is_some() {
+                for key in admitted {
+                    let row = objects
+                        .get(&key)
+                        .map_err(Error::other)?
+                        .ok_or_else(corrupt)?;
+                    let (keys, extra) = row.value().1.as_chunks::<32>();
+                    if keys.is_empty() || !extra.is_empty() {
+                        return Err(corrupt());
+                    }
+                    for hash in keys {
+                        let (offset, len) = chunks
+                            .get(hash)
+                            .map_err(Error::other)?
+                            .ok_or_else(corrupt)?
+                            .value();
+                        added.push(offset.checked_add(u64::from(len)).ok_or_else(corrupt)?);
+                    }
+                }
+            }
             // A deduplicated put need not publish an unrelated, uncommitted tail.
             let committed_end = if missing.is_empty() {
                 committed_end
@@ -309,8 +344,16 @@ impl Store {
         // commit must leave the count unavailable until another scan.
         let appended = self.payload.len() - start_end;
         let indexed = self.indexed_bytes.take();
+        let mut owners = self.owners.take();
         tx.commit().map_err(Error::other)?;
         self.indexed_bytes = indexed.and_then(|n| n.checked_add(appended));
+        if let Some(refs) = &mut owners {
+            // The enabled store's entire part budget fits in u32.
+            for end in added {
+                *refs.entry(end).or_default() += 1;
+            }
+        }
+        self.owners = owners;
         Ok(results)
     }
 

@@ -113,12 +113,18 @@ fn scope(instance: &str, function: i32, count: usize) -> Result<(), Status> {
 }
 
 fn parse(d: &api::Digest) -> Result<([u8; 32], u64), Status> {
+    let size =
+        u64::try_from(d.size_bytes).map_err(|_| Status::invalid_argument("invalid digest size"))?;
+    Ok((parse_hash(&d.hash)?, size))
+}
+
+fn parse_hash(hash: &str) -> Result<[u8; 32], Status> {
     let bad = || Status::invalid_argument("invalid SHA-256 digest");
     let mut key = [0; 32];
-    if d.hash.len() != 64 || d.size_bytes < 0 {
+    if hash.len() != 64 {
         return Err(bad());
     }
-    for (byte, pair) in key.iter_mut().zip(d.hash.as_bytes().as_chunks::<2>().0) {
+    for (byte, pair) in key.iter_mut().zip(hash.as_bytes().as_chunks::<2>().0) {
         let digit = |c| match c {
             b'0'..=b'9' => Ok(c - b'0'),
             b'a'..=b'f' => Ok(c - b'a' + 10),
@@ -126,7 +132,7 @@ fn parse(d: &api::Digest) -> Result<([u8; 32], u64), Status> {
         };
         *byte = digit(pair[0])? * 16 + digit(pair[1])?;
     }
-    Ok((key, d.size_bytes as u64))
+    Ok(key)
 }
 
 fn batch<'a>(digests: impl Iterator<Item = &'a api::Digest>) -> Result<(), Status> {
@@ -319,10 +325,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         [_, cmd, op, dir, hash]
             if cmd == "maintenance" && matches!(op.as_str(), "preview" | "evict") =>
         {
-            let (key, _) = parse(&api::Digest {
-                hash: hash.clone(),
-                size_bytes: 0,
-            })?;
+            let key = parse_hash(hash)?;
             let mut store = existing_store(dir)?;
             if op == "preview" {
                 match store.preview_eviction(key, actions::stored_dependencies)? {
@@ -357,9 +360,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("usage: forge-service DIR PORT | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
     };
     let port: u16 = port.parse()?;
-    let mut store = open_store(dir)?;
     let inventory_port = std::env::var_os("FORGE_INVENTORY_PORT");
-    if inventory_port.is_some() {
+    let track = match limit("FORGE_TRACK_OWNERS", 0)? {
+        0 => false,
+        1 if inventory_port.is_some() => true,
+        1 => return Err("FORGE_TRACK_OWNERS requires FORGE_INVENTORY_PORT".into()),
+        _ => return Err("FORGE_TRACK_OWNERS must be 0 or 1".into()),
+    };
+    let mut store = open_store(dir)?;
+    if track {
+        store.enable_ownership()?;
+    } else if inventory_port.is_some() {
         store.enable_occupancy()?;
     }
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;

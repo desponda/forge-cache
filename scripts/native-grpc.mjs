@@ -221,7 +221,14 @@ async function inventory(base, update) {
   assert.equal(first.totals.gapBytes, 0);
   assert.equal(first.totals.indexedBytes, first.totals.segmentBytes);
   assert.ok(first.totals.indexedBytes < streamed.data.length);
+  const owner = hash => get('/api/ownership?hash=' + hash);
+  assert.equal((await owner('bad')).status, 400);
+  assert.equal((await owner(extra.digest.hash)).status, 404);
+  assert.deepEqual(await (await owner(a.digest.hash)).json(),
+    {parts: 1, exclusiveChunks: 0, exclusiveBytes: 0});
   await update({requests:[extra]});
+  assert.deepEqual(await (await owner(extra.digest.hash)).json(),
+    {parts: 1, exclusiveChunks: 1, exclusiveBytes: 1});
   // Scrapes must not replace the open inventory cursor.
   await checkMetrics(base, 2, 2, 5, 3, 1, limit + a.data.length + b.data.length, 10);
   const suffix = '?cursor=' + first.nextCursor;
@@ -327,7 +334,11 @@ async function check(address, restarted, dashboard) {
 async function trial(dir, restarted) {
   const env = { ...process.env };
   delete env.FORGE_INVENTORY_PORT;
-  if (restarted) env.FORGE_INVENTORY_PORT = '0';
+  delete env.FORGE_TRACK_OWNERS;
+  if (restarted) {
+    env.FORGE_INVENTORY_PORT = '0';
+    env.FORGE_TRACK_OWNERS = '1';
+  }
   const child = spawn(binary, [dir, '0'], { env, cwd: dir, stdio: ['ignore', 'pipe', 'inherit'] });
   const lines = createInterface({ input: child.stdout });
   const closed = new Promise(done => child.once('close', done));

@@ -36,6 +36,7 @@ impl Session {
 
 struct Dashboard {
     host: String,
+    owner_slot: Arc<Semaphore>,
     metrics: Arc<BatchReads>,
     flights: Arc<crate::flights::Flights>,
     nonce: u64,
@@ -93,7 +94,7 @@ impl Dashboard {
                 })
             })
             .collect();
-        let indexed = s.indexed_bytes.ok_or(Code::SERVICE_UNAVAILABLE)?;
+        let indexed = s.indexed_bytes.ok_or(Code::INTERNAL_SERVER_ERROR)?;
         let gaps = s
             .committed_end
             .checked_sub(indexed)
@@ -154,6 +155,45 @@ impl Dashboard {
                 "text/plain; version=0.0.4; charset=utf-8",
                 self.metrics.render(self.flights.counts()).into(),
             )),
+            "/api/ownership" => {
+                let hash = req
+                    .uri()
+                    .query()
+                    .and_then(|q| q.strip_prefix("hash="))
+                    .ok_or(Code::BAD_REQUEST)?;
+                let key = crate::parse_hash(hash).map_err(|_| Code::BAD_REQUEST)?;
+                // Retain the slot through blocking work even if the client disconnects.
+                let slot = self
+                    .owner_slot
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+                let data = tokio::task::spawn_blocking(move || {
+                    let _slot = slot;
+                    let store = self
+                        .store
+                        .try_read()
+                        .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+                    let owner = store
+                        .ownership(key)
+                        .map_err(|err| match err.kind() {
+                            std::io::ErrorKind::Unsupported => Code::NOT_IMPLEMENTED,
+                            _ => Code::INTERNAL_SERVER_ERROR,
+                        })?
+                        .ok_or(Code::NOT_FOUND)?;
+                    Ok::<_, Code>(
+                        json!({
+                            "parts": owner.parts,
+                            "exclusiveChunks": owner.exclusive_chunks,
+                            "exclusiveBytes": owner.exclusive_bytes,
+                        })
+                        .to_string(),
+                    )
+                })
+                .await
+                .map_err(|_| Code::INTERNAL_SERVER_ERROR)??;
+                Ok(("application/json", data.into()))
+            }
             "/api/inventory" => {
                 let cursor = match req.uri().query() {
                     None => None,
@@ -204,6 +244,7 @@ pub async fn serve(
             addr if addr.port() == 80 => addr.ip().to_string(),
             addr => addr.to_string(),
         },
+        owner_slot: Arc::new(Semaphore::new(1)),
         nonce: RandomState::new().hash_one("inventory"),
         sequence: AtomicU64::new(0),
         store,

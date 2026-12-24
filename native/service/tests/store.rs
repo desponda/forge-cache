@@ -544,3 +544,110 @@ fn occupancy_distinguishes_shared_bytes_holes_and_unpublished_tails() {
         verify(&db, b);
     }
 }
+
+fn assert_ownership_disabled(db: &Store, key: [u8; 32]) {
+    assert!(
+        db.ownership(key)
+            .is_err_and(|e| e.kind() == ErrorKind::Unsupported)
+    );
+}
+
+#[test]
+fn ownership_matches_distinct_surviving_manifests() {
+    use std::collections::BTreeSet;
+
+    // Constant runs cut at 256 KiB. Model ownership by comparing raw blocks
+    // across manifests, independently of the store's chunk keys and offsets.
+    const BLOCK: usize = 256 << 10;
+    let blocks = |ids: &[u8]| {
+        ids.iter()
+            .flat_map(|&id| vec![id; BLOCK])
+            .collect::<Vec<_>>()
+    };
+    let a = blocks(&[7, 7, 8]);
+    let b = blocks(&[7, 9, 9]);
+    let rejected = blocks(&[8, 10, 11]);
+    let mut c = blocks(&[10]);
+    c.extend(b"tail");
+    let check = |db: &Store, live: &[&[u8]]| {
+        let unique: BTreeSet<_> = live.iter().flat_map(|data| data.chunks(BLOCK)).collect();
+        let bytes: u64 = unique.iter().map(|part| part.len() as u64).sum();
+        assert_eq!(db.inventory().unwrap().summary().indexed_bytes, Some(bytes));
+        for &data in live {
+            let mut exclusive: BTreeSet<_> = data.chunks(BLOCK).collect();
+            for &other in live {
+                if other != data {
+                    for part in other.chunks(BLOCK) {
+                        exclusive.remove(part);
+                    }
+                }
+            }
+            let owner = db.ownership(sha(data)).unwrap().unwrap();
+            assert_eq!(owner.parts, data.len().div_ceil(BLOCK) as u64);
+            assert_eq!(owner.exclusive_chunks, exclusive.len() as u64);
+            assert_eq!(
+                owner.exclusive_bytes,
+                exclusive.iter().map(|p| p.len() as u64).sum::<u64>()
+            );
+        }
+        assert!(db.ownership(sha(&rejected)).unwrap().is_none());
+    };
+    let dir = Dir::new();
+    let open = || Store::open(&dir.0, (4 * BLOCK + 4) as u64, 8, 12).unwrap();
+    let mut db = open();
+    db.put(sha(&a), &a).unwrap();
+    db.enable_ownership().unwrap();
+    check(&db, &[&a]);
+
+    // The rejected item reaches shared block 8 and stages 10 before 11
+    // exceeds capacity. Only the later successful item may own block 10.
+    let batch = [&b, &b, &rejected, &c].map(|data| (sha(data), data.as_slice()));
+    let results = db.put_batch(&batch).unwrap();
+    assert_eq!(results.len(), 4);
+    for (i, result) in results.into_iter().enumerate() {
+        if i == 2 {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::StorageFull);
+        } else {
+            result.unwrap();
+        }
+    }
+    db.put(sha(&a), &a).unwrap();
+    check(&db, &[&a, &b, &c]);
+    drop(db);
+
+    let mut db = open();
+    assert_ownership_disabled(&db, sha(&a));
+    db.enable_ownership().unwrap();
+    check(&db, &[&a, &b, &c]);
+    assert_eq!(db.evict(sha(&b), |_| unreachable!()).unwrap(), Some((0, 0)));
+    assert_ownership_disabled(&db, sha(&a));
+    db.enable_ownership().unwrap();
+    check(&db, &[&a, &c]);
+    assert!(db.ownership(sha(&b)).unwrap().is_none());
+    verify(&db, &a);
+    verify(&db, &c);
+}
+
+#[test]
+fn ownership_refuses_oversized_limits_and_corrupt_payloads() {
+    let dir = Dir::new();
+    let key = sha(b"abc");
+    let mut db = Store::open(&dir.0, 1024, 8, 262145).unwrap();
+    db.put(key, b"abc").unwrap();
+    assert!(db.enable_ownership().is_err());
+    assert_ownership_disabled(&db, key);
+    verify(&db, b"abc");
+    drop(db);
+
+    let mut db = Store::open(&dir.0, 1024, 8, 262144).unwrap();
+    db.enable_ownership().unwrap();
+    assert_eq!(db.ownership(key).unwrap().unwrap().exclusive_bytes, 3);
+    drop(db);
+    fs::write(dir.0.join("payload.v1.seg"), b"xyz").unwrap();
+    let mut db = dir.open();
+    assert_eq!(
+        db.enable_ownership().unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_ownership_disabled(&db, key);
+}

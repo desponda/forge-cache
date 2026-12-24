@@ -19,13 +19,13 @@ These are objectives. Use the [production gates](PRODUCTION.md) to evaluate them
 
 The [Rust service](decisions/0004-rust-reapi.md) supports trusted, local Bazel builds over gRPC. [Offline maintenance](decisions/0005-offline-eviction.md) can preview shared ownership and action invalidations, evict selected blobs and reclaim space. Uploads exceeding the remaining quotas fail. Keep the offline ownership audit out of the request path.
 
-Start with bounded ownership tracking and reclamation. In parallel, test hot-key bursts, improve inspection under write load and extend clean Bazel replays. A local prototype or successful smoke test leaves the corresponding production gate open.
+Use [bounded ownership tracking](decisions/0005-offline-eviction.md#live-ownership-inspection) to test action invalidation and safe reclamation. In parallel, test hot-key bursts, improve inspection under write load and extend clean Bazel replays. A local prototype or successful smoke test leaves the corresponding production gate open.
 
 ### Storage and foreground traffic
 
 | Capability | Current limit | Evidence to close |
 | --- | --- | --- |
-| Online reclamation | Offline only | Fill the store repeatedly while serving reads. Verify exact owners, shared chunks and affected actions across cancellation, relocation, failed commits and restart. Bound reverse-index memory, owner visits, action fanout and bytes moved. Refuse unsafe work and recover after ambiguous commits. |
+| Online reclamation | Live chunk counts, offline eviction | Fill the store repeatedly while serving reads. Verify exact owners, shared chunks and affected actions across cancellation, relocation, failed commits and restart. Bound reverse-index memory, owner visits, action fanout and bytes moved. Refuse unsafe work and recover after ambiguous commits. |
 | Retention | Manual victim choice | Compare FIFO and bounded volatile popularity on hot libraries, scans and phase changes. Report useful hits, invalidations and stranded space with zero payload refresh or persistent recency writes on reads. |
 | Capacity | Partial quotas | Include physical index, pinned revisions, abandoned tails, temporary bytes and memory. Inject real volume exhaustion and failed syncs. Measure restart time and reconcile admitted objects independently. |
 | Frontend RAM | Overlapping ByteStream loads share verified bytes in one process | Measure sustained bursts and mixed traffic before retaining any completed reads. Bound bytes, keys and waiters. Test leader cancellation, backend errors, pollution and independent frontends. Count origin requests, bytes, CPU and latency. Keep mutable action and presence checks authoritative. Recheck access after policy changes and define behavior on eviction. |

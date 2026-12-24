@@ -8,6 +8,7 @@ const MAX_ROWS: u64 = 262144;
 
 #[derive(Debug)]
 pub struct Audit {
+    indexed_bytes: u64,
     relocation: (Vec<(Location, u64)>, u64),
     pub parts: u64,
     pub end: u64,
@@ -21,6 +22,24 @@ pub struct Victim {
     pub parts: u64,
     pub exclusive: Vec<Key>,
     pub remaining_end: u64,
+}
+
+impl Victim {
+    fn exclusive_bytes(
+        &self,
+        chunks: &redb::ReadOnlyTable<&'static Key, (u64, u32)>,
+    ) -> io::Result<u64> {
+        let mut exclusive_bytes = 0;
+        for hash in &self.exclusive {
+            let (_, len) = chunks
+                .get(hash)
+                .map_err(Error::other)?
+                .ok_or_else(corrupt)?
+                .value();
+            exclusive_bytes += u64::from(len);
+        }
+        Ok(exclusive_bytes)
+    }
 }
 
 // The full audit proves each chunk has a unique end. Count repeated references,
@@ -61,8 +80,16 @@ impl Store {
     pub fn audit_with_actions(
         &self,
         victim: Option<Key>,
-        mut visit: impl FnMut(Key, u64, &[u8]) -> io::Result<()>,
+        visit: impl FnMut(Key, u64, &[u8]) -> io::Result<()>,
     ) -> io::Result<Audit> {
+        self.audit_owners(victim, visit).map(|(report, _)| report)
+    }
+
+    fn audit_owners(
+        &self,
+        victim: Option<Key>,
+        mut visit: impl FnMut(Key, u64, &[u8]) -> io::Result<()>,
+    ) -> io::Result<(Audit, Owners)> {
         self.payload.validate_for_maintenance()?;
         let tx = self.db.begin_read().map_err(Error::other)?;
         use redb::TableHandle;
@@ -210,7 +237,9 @@ impl Store {
         if rows != 0 || bytes != action_bytes {
             return Err(corrupt());
         }
-        Ok(Audit {
+        let report = Audit {
+            // Sorted and disjoint within the committed extent.
+            indexed_bytes: ranges.iter().map(|(start, stop, _)| stop - start).sum(),
             relocation: plan(&ranges),
             parts,
             end,
@@ -219,7 +248,68 @@ impl Store {
             victim: (!victim_parts.is_empty())
                 .then(|| victim_plan(&refs, &mut victim_parts))
                 .transpose()?,
-        })
+        };
+        Ok((report, refs))
+    }
+
+    /// Rebuild volatile counts under exclusive ownership from a full audit.
+    pub fn enable_ownership(&mut self) -> io::Result<()> {
+        self.owners = None;
+        if self.max_parts > MAX_ROWS {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "ownership part limit exceeded",
+            ));
+        }
+        let (audit, refs) = self.audit_owners(None, |_, _, _| Ok(()))?;
+        self.indexed_bytes = Some(audit.indexed_bytes);
+        self.owners = Some(refs);
+        Ok(())
+    }
+
+    /// Inspect one manifest using the audited end offsets. No payload reads.
+    pub fn ownership(&self, key: Key) -> io::Result<Option<Ownership>> {
+        let refs = self.owners.as_ref().ok_or(ErrorKind::Unsupported)?;
+        let tx = self.db.begin_read().map_err(Error::other)?;
+        let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
+        let Some(row) = objects.get(&key).map_err(Error::other)? else {
+            return Ok(None);
+        };
+        let (size, manifest) = row.value();
+        let (keys, extra) = manifest.as_chunks::<32>();
+        if !(1..=OBJECT_LIMIT).contains(&(size as usize))
+            || keys.is_empty()
+            || !extra.is_empty()
+            || keys.len() > (size as usize).div_ceil(16 << 10)
+        {
+            return Err(corrupt());
+        }
+        let chunks = tx.open_table(CHUNKS).map_err(Error::other)?;
+        let mut parts = Vec::with_capacity(keys.len());
+        let mut left = size;
+        for hash in keys {
+            let (offset, len) = chunks
+                .get(hash)
+                .map_err(Error::other)?
+                .ok_or_else(corrupt)?
+                .value();
+            let end = offset.checked_add(u64::from(len)).ok_or_else(corrupt)?;
+            if !(1..=256 << 10).contains(&len) || end > self.payload.len() {
+                return Err(corrupt());
+            }
+            left = left.checked_sub(len).ok_or_else(corrupt)?;
+            parts.push((end, *hash));
+        }
+        if left != 0 {
+            return Err(corrupt());
+        }
+        let victim = victim_plan(refs, &mut parts)?;
+        let exclusive_bytes = victim.exclusive_bytes(&chunks)?;
+        Ok(Some(Ownership {
+            parts: victim.parts,
+            exclusive_chunks: victim.exclusive.len() as u64,
+            exclusive_bytes,
+        }))
     }
 }
 
@@ -285,15 +375,7 @@ impl Store {
         };
         let snapshot = self.db.begin_read().map_err(Error::other)?;
         let chunks = snapshot.open_table(CHUNKS).map_err(Error::other)?;
-        let mut exclusive_bytes = 0;
-        for hash in &plan.victim.exclusive {
-            let (_, len) = chunks
-                .get(hash)
-                .map_err(Error::other)?
-                .ok_or_else(corrupt)?
-                .value();
-            exclusive_bytes += u64::from(len);
-        }
+        let exclusive_bytes = plan.victim.exclusive_bytes(&chunks)?;
         Ok(Some(EvictionPreview {
             parts: plan.victim.parts,
             exclusive_chunks: plan.victim.exclusive.len() as u64,
@@ -400,6 +482,7 @@ impl Store {
             }
         }
         let indexed = self.indexed_bytes.take();
+        self.owners = None;
         tx.commit().map_err(Error::other)?;
         self.indexed_bytes = indexed.and_then(|n| n.checked_sub(removed));
         Ok(Some(Eviction {
