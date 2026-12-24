@@ -4,9 +4,16 @@ Forge Cache is a Linux-first content-addressed storage service for build infrast
 
 **Pre-production.** The current server runs on one trusted host. Cluster replication, high availability and petabyte capacity have not been demonstrated. Public development is underway. The project license is pending owner selection. Vendored schemas retain their upstream terms.
 
-See the [experimental Rust CAS](docs/decisions/0002-native-cas.md) for the local compiler replay and storage limits. The Node reference below provides the build cache protocols.
+## Rust service
 
-## Run
+The [native service](docs/decisions/0004-rust-reapi.md) runs REAPI batch CAS requests directly in Rust with a redb index and CDC segments. On Linux use a fresh, private directory.
+
+    cargo build --locked --release --manifest-path native/service/Cargo.toml
+    native/service/target/release/forge-service "$(mktemp -d)" 9092
+
+The service supports capabilities, missing-blob queries and uncompressed batch uploads and downloads. It binds to loopback. [Verification](docs/VERIFICATION.md#rust-reapi-service) covers restart, corruption and request limits. Full Bazel builds still require the reference server for ActionCache and ByteStream. The two servers use different data directories and cannot share a port.
+
+## Run the Node reference
 
 Use Node.js 24.22.3 or newer in the 24.x line. Run these commands from the checkout.
 
@@ -57,7 +64,8 @@ This synthetic case exercises boundary recovery. It cannot establish NVMe endura
 
 | Directory | Contents |
 | --- | --- |
-| [src/](src/) | Cache server, storage, HTTP and gRPC adapters, inventory dashboard |
+| [native/service/](native/service/) | Rust REAPI server and persistent index |
+| [src/](src/) | Reference cache server, storage, HTTP and gRPC adapters, inventory dashboard |
 | [test/](test/) | Protocol, storage and capacity tests |
 | [tools/](tools/) | Demo, inventory audit, replay, benchmarks and capacity planning |
 | [scripts/](scripts/) | Linux and Windows Bazel smoke tests |

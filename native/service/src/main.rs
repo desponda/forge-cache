@@ -1,0 +1,284 @@
+#![forbid(unsafe_code)]
+
+use forge_service::store::Store;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+mod codec;
+mod incoming;
+use tonic::{Request, Response, Status, transport::Server};
+
+#[allow(clippy::doc_lazy_continuation)] // Upstream protobuf comments.
+pub mod wire {
+    include!(concat!(env!("OUT_DIR"), "/api.rs"));
+}
+
+use api::capabilities_server::{Capabilities, CapabilitiesServer};
+use api::content_addressable_storage_server::{
+    ContentAddressableStorage, ContentAddressableStorageServer,
+};
+use wire::build::bazel::{remote::execution::v2 as api, semver::SemVer};
+use wire::google::rpc;
+
+const BATCH: u64 = 3 * 1024 * 1024;
+const ITEMS: usize = 4096;
+
+struct Cache {
+    store: Arc<RwLock<Store>>,
+    slots: Arc<Semaphore>,
+}
+
+impl Cache {
+    async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&RwLock<Store>) -> Result<T, Status> + Send + 'static,
+    ) -> Result<Response<T>, Status> {
+        // Cancellation of the RPC must not free a slot while sync I/O is in progress.
+        let slot = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("storage busy"))?;
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            work(&store).map(Response::new)
+        })
+        .await
+        .map_err(|_| Status::internal("storage worker failed"))?
+    }
+}
+
+fn scope(instance: &str, function: i32, count: usize) -> Result<(), Status> {
+    if !instance.is_empty() || !matches!(function, 0 | 1) {
+        return Err(Status::invalid_argument(
+            "expected default instance and SHA-256",
+        ));
+    }
+    if count > ITEMS {
+        return Err(Status::resource_exhausted("too many entries"));
+    }
+    Ok(())
+}
+
+fn parse(d: &api::Digest) -> Result<([u8; 32], u64), Status> {
+    let bad = || Status::invalid_argument("invalid SHA-256 digest");
+    let mut key = [0; 32];
+    if d.hash.len() != 64 || d.size_bytes < 0 {
+        return Err(bad());
+    }
+    for (byte, pair) in key.iter_mut().zip(d.hash.as_bytes().as_chunks::<2>().0) {
+        let digit = |c| match c {
+            b'0'..=b'9' => Ok(c - b'0'),
+            b'a'..=b'f' => Ok(c - b'a' + 10),
+            _ => Err(bad()),
+        };
+        *byte = digit(pair[0])? * 16 + digit(pair[1])?;
+    }
+    Ok((key, d.size_bytes as u64))
+}
+
+fn batch<'a>(digests: impl Iterator<Item = &'a api::Digest>) -> Result<(), Status> {
+    let mut remaining = BATCH;
+    for d in digests {
+        if let Ok(n) = u64::try_from(d.size_bytes) {
+            remaining = remaining
+                .checked_sub(n)
+                .ok_or_else(|| Status::invalid_argument("batch exceeds 3 MiB"))?;
+        }
+    }
+    Ok(())
+}
+
+fn storage_error(e: std::io::Error) -> Status {
+    use std::io::ErrorKind;
+    match e.kind() {
+        ErrorKind::StorageFull => Status::resource_exhausted("cache full"),
+        ErrorKind::InvalidInput => Status::invalid_argument("invalid blob"),
+        ErrorKind::InvalidData => Status::data_loss("corrupt blob"),
+        _ => Status::internal("storage error"),
+    }
+}
+
+fn status(err: Option<Status>) -> Option<rpc::Status> {
+    err.map(|e| rpc::Status {
+        code: e.code() as i32,
+        message: e.message().to_owned(),
+        details: vec![],
+    })
+}
+
+#[tonic::async_trait]
+impl ContentAddressableStorage for Cache {
+    async fn find_missing_blobs(
+        &self,
+        request: Request<api::FindMissingBlobsRequest>,
+    ) -> Result<Response<api::FindMissingBlobsResponse>, Status> {
+        let r = request.into_inner();
+        scope(&r.instance_name, r.digest_function, r.blob_digests.len())?;
+        self.run(move |db| {
+            let db = db
+                .read()
+                .map_err(|_| Status::internal("store unavailable"))?;
+            let mut missing_blob_digests = vec![];
+            for d in r.blob_digests {
+                let (key, n) = parse(&d)?;
+                if !db.contains(key, n).map_err(storage_error)? {
+                    missing_blob_digests.push(d);
+                }
+            }
+            Ok(api::FindMissingBlobsResponse {
+                missing_blob_digests,
+            })
+        })
+        .await
+    }
+
+    async fn batch_read_blobs(
+        &self,
+        request: Request<api::BatchReadBlobsRequest>,
+    ) -> Result<Response<api::BatchReadBlobsResponse>, Status> {
+        let r = request.into_inner();
+        scope(&r.instance_name, r.digest_function, r.digests.len())?;
+        batch(r.digests.iter())?;
+        self.run(move |db| {
+            let db = db
+                .read()
+                .map_err(|_| Status::internal("store unavailable"))?;
+            let responses = r
+                .digests
+                .into_iter()
+                .map(|d| {
+                    let result = parse(&d).and_then(|(key, n)| {
+                        db.get(key, n)
+                            .map_err(storage_error)?
+                            .ok_or_else(|| Status::not_found("missing blob"))
+                    });
+                    let (data, err) = match result {
+                        Ok(data) => (data, None),
+                        Err(e) => (vec![], Some(e)),
+                    };
+                    api::batch_read_blobs_response::Response {
+                        digest: Some(d),
+                        data,
+                        compressor: 0,
+                        status: status(err),
+                    }
+                })
+                .collect();
+            Ok(api::BatchReadBlobsResponse { responses })
+        })
+        .await
+    }
+
+    async fn batch_update_blobs(
+        &self,
+        request: Request<api::BatchUpdateBlobsRequest>,
+    ) -> Result<Response<api::BatchUpdateBlobsResponse>, Status> {
+        let r = request.into_inner();
+        scope(&r.instance_name, r.digest_function, r.requests.len())?;
+        batch(r.requests.iter().filter_map(|item| item.digest.as_ref()))?;
+        // A cancelled client may have committed a prefix. Complete any in-flight
+        // sync but do not keep admitting the rest of a dropped batch.
+        let (cancelled, _guard) = tokio::sync::oneshot::channel::<()>();
+        self.run(move |db| {
+            let mut responses = Vec::with_capacity(r.requests.len());
+            for item in r.requests {
+                let d = item.digest.unwrap_or_default();
+                let mut db = db
+                    .write()
+                    .map_err(|_| Status::internal("store unavailable"))?;
+                if cancelled.is_closed() {
+                    return Err(Status::cancelled("client disconnected"));
+                }
+                let result = parse(&d).and_then(|(key, n)| {
+                    if item.compressor != 0 || n != item.data.len() as u64 {
+                        return Err(Status::invalid_argument(
+                            "expected uncompressed blob of declared size",
+                        ));
+                    }
+                    db.put(key, &item.data).map_err(storage_error)
+                });
+                responses.push(api::batch_update_blobs_response::Response {
+                    digest: Some(d),
+                    status: status(result.err()),
+                });
+            }
+            Ok(api::BatchUpdateBlobsResponse { responses })
+        })
+        .await
+    }
+}
+
+struct Versions;
+
+#[tonic::async_trait]
+impl Capabilities for Versions {
+    async fn get_capabilities(
+        &self,
+        request: Request<api::GetCapabilitiesRequest>,
+    ) -> Result<Response<api::ServerCapabilities>, Status> {
+        scope(&request.get_ref().instance_name, 0, 0)?;
+        Ok(Response::new(api::ServerCapabilities {
+            low_api_version: Some(SemVer {
+                major: 2,
+                ..Default::default()
+            }),
+            high_api_version: Some(SemVer {
+                major: 2,
+                minor: 2,
+                ..Default::default()
+            }),
+            cache_capabilities: Some(api::CacheCapabilities {
+                digest_functions: vec![1],
+                max_batch_total_size_bytes: BATCH as i64,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+    }
+}
+
+fn limit(key: &str, default: u64) -> Result<u64, Box<dyn std::error::Error>> {
+    match std::env::var(key) {
+        Ok(value) => Ok(value.parse()?),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[tokio::main(worker_threads = 2)]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<_> = std::env::args().collect();
+    let [_, dir, port] = args.as_slice() else {
+        return Err("usage: forge-service DIR PORT".into());
+    };
+    let port: u16 = port.parse()?;
+    let store = Store::open(
+        Path::new(dir),
+        limit("FORGE_MAX_BYTES", 1 << 30)?,
+        limit("FORGE_MAX_OBJECTS", 65536)?,
+        limit("FORGE_MAX_PARTS", 262144)?,
+    )?;
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    println!("{}", listener.local_addr()?);
+    let cache = Cache {
+        store: Arc::new(RwLock::new(store)),
+        slots: Arc::new(Semaphore::new(8)),
+    };
+    Server::builder()
+        .max_concurrent_streams(8)
+        .concurrency_limit_per_connection(8)
+        .timeout(Duration::from_secs(30))
+        .add_service(CapabilitiesServer::new(Versions))
+        .add_service(
+            ContentAddressableStorageServer::new(cache)
+                .max_decoding_message_size(4 << 20)
+                .max_encoding_message_size(8 << 20),
+        )
+        .serve_with_incoming(incoming::bounded(listener))
+        .await?;
+    Ok(())
+}
