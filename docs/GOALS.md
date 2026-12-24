@@ -4,7 +4,7 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
-M0 verified Bazel HTTP and gRPC within the documented scope. M1 [bounded payload storage](https://github.com/desponda/forge-cache/pull/5) landed at `6bd83c4` with 30 tests, cold, warm and edited Bazel builds on HTTP and gRPC, and five benchmark trials per storage mode. M1.1 [repository layout](https://github.com/desponda/forge-cache/pull/6) landed at `7f4a3f8`. Follow the [verification guide](VERIFICATION.md) for current commands. The single-host reference is for trusted use. Payload limits leave metadata, temporary space and physical allocation outside the quota.
+M0 verified Bazel HTTP and gRPC within the documented scope. M1 [bounded payload storage](https://github.com/desponda/forge-cache/pull/5) landed at `6bd83c4` with 30 tests, cold, warm and edited Bazel builds on HTTP and gRPC, and five benchmark trials per storage mode. M1.1 [repository layout](https://github.com/desponda/forge-cache/pull/6) landed at `7f4a3f8`. Follow the [verification guide](VERIFICATION.md) for current commands. The single-host reference is for trusted use. Object and part limits bound live row counts. Temporary space and physical allocation remain outside the quota.
 
 ## Engineering targets
 
@@ -17,7 +17,7 @@ These are objectives. Use the [production gates](PRODUCTION.md) to evaluate them
 
 ## M2 · Active backlog
 
-1. [Benchmark v2](https://github.com/desponda/forge-cache/pull/8) separates fixed requests, repairs and close costs. All five pairs admitted 5,905,935 mixed bytes per run. Process write calls accepted 17,355,128 bytes in whole mode and 18,158,120 with CDC before close. Host writes remain unknown. The [audit](https://github.com/desponda/forge-cache/pull/7#issuecomment-8015255344) found unbounded metadata for empty objects and 95 action misses in 96 probes. Bound objects and parts, then measure selective invalidation.
+1. [Benchmark v2](https://github.com/desponda/forge-cache/pull/8) separates fixed requests, repairs and close costs. All five pairs admitted 5,905,935 mixed bytes per run. Process write calls accepted 17,355,128 bytes in whole mode and 18,158,120 with CDC before close. Host writes remain unknown. The [audit](https://github.com/desponda/forge-cache/pull/7#issuecomment-8015255344) found unbounded metadata for empty objects and 95 action misses in 96 probes. The reference now caps objects and parts. Measure selective invalidation next.
 2. Start with [CDC v1 compatibility](decisions/0001-native-cdc.md). Evaluate a Linux NVMe-first native engine in Rust against the independent reference oracle. Document the decision and alternatives using measured results. Test bounded admission, metadata growth, shared-chunk eviction, action invalidation, concurrent access and recovery after interrupted writes. Specify acknowledgement, consistency and compatibility guarantees.
 3. Compare against pinned Buildbarn and other relevant caches such as SkyCache where reproducible. Match hardware, workload, durability and capacity. Publish weak cases, throughput, tail latency, resource use, host writes, deduplication, hit rates, recovery time and operator effort. Keep unsupported comparisons open.
 

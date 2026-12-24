@@ -15,7 +15,7 @@ export function audit(file, inventory) {
     const unseen=new Map(inventory.objects.map(o=>[o.kind+o.key,o]));
     assert.equal(unseen.size,inventory.objects.length);
     const seen=new Set();
-    let logical=0, unique=0;
+    let logical=0, unique=0, partCount=0;
     const parts=db.prepare('SELECT seq,chunk,data FROM parts JOIN chunks ON chunks.id=chunk WHERE obj=? ORDER BY seq');
     for (const row of db.prepare('SELECT * FROM objects').iterate()) {
       const key=row.kind+row.key;
@@ -38,6 +38,7 @@ export function audit(file, inventory) {
       assert.deepEqual({...unseen.get(key)},{...object,parts:count});
       unseen.delete(key);
       logical+=bytes;
+      partCount+=count;
     }
     assert.equal(unseen.size,0);
     assert.equal(db.prepare('SELECT count(*) AS n FROM chunks').get().n,seen.size);
@@ -45,6 +46,9 @@ export function audit(file, inventory) {
     assert.equal(inventory.logical,logical);
     assert.equal(inventory.uniqueBytes,unique);
     assert.equal(inventory.sharedBytes,logical-unique);
+    assert.equal(partCount,inventory.partCount);
+    assert.ok(partCount<=inventory.maxParts);
+    assert.ok(inventory.objects.length<=inventory.maxObjects);
     assert.ok(unique<=inventory.maxBytes);
   } finally { db.close(); }
 }

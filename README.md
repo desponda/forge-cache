@@ -15,7 +15,7 @@ Open http://127.0.0.1:9091/ for the inventory. In an existing Bazel workspace ru
 
     bazel build --remote_cache=grpc://127.0.0.1:9092 //...
 
-Keep this on loopback. Any local client can read entries and overwrite action results. Use trusted builds and a separate database per trust boundary. The default live payload budget is 1 GiB. Set FORGE_MAX_BYTES to an integer byte count before startup. See [bounded storage and verification](docs/BOUNDED.md). Stop the server before removing the database and its sidecars.
+Keep this on loopback. Any local client can read entries and overwrite action results. Use trusted builds and a separate database per trust boundary. The default live payload budget is 1 GiB. Set `FORGE_MAX_BYTES`, `FORGE_MAX_OBJECTS` (default 65,536) and `FORGE_MAX_PARTS` (default 262,144) before startup. See [bounded storage and verification](docs/BOUNDED.md). Stop the server before removing the database and its sidecars.
 
 ## Validate locally
 
