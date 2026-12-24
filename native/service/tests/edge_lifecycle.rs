@@ -316,6 +316,10 @@ async fn exercise() {
         action_result
     );
 
+    // Reserve the new triple while every old listener still owns its port.
+    let reservations = reserve_ports();
+    let added_ports = ports(&reservations);
+
     // Stop the authority. Strict CAS remains available through the edge;
     // mutable actions fail unavailable until the same authority returns.
     authority.crash(RPC).expect("stop authority");
@@ -356,8 +360,6 @@ async fn exercise() {
         owner.crash(RPC).expect("stop owner for offline growth");
     }
 
-    let reservations = reserve_ports();
-    let added_ports = ports(&reservations);
     let all_dirs: Vec<_> = owner_dirs.iter().chain(&target_dirs).cloned().collect();
     let mut grow = grow_command(&actions_dir, added_ports, &all_dirs);
     grow.current_dir(actions_dir.parent().unwrap());
