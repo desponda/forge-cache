@@ -19,7 +19,7 @@ different tree, symlinked artifacts, and unrequested index files. The fixture
 and its logs are trusted local test inputs. Keep the fixture quiescent while
 verifying it.
 
-## Offline validator tests
+## Offline tests
 
 From the repository root on Linux with the locked Rust packages already cached:
 
@@ -30,63 +30,51 @@ cargo clippy --offline --locked --manifest-path native/service/Cargo.toml --exam
 
 The tests create disposable execution logs and output files. They exercise
 mixed hits and misses, exact size and digest reporting, stale artifacts,
-malformed evidence, and input bounds. Logs are limited to 4 MiB and 1,024
+malformed evidence, and input bounds. Simulated children exercise all phases,
+process startup and timeout, failure diagnostics, and scratch cleanup. Logs are limited to 4 MiB and 1,024
 records. Each source is limited to 64 KiB. The tests require symlink support.
 
-## Optional live comparison
+## Live replay
 
-Use a Linux environment with Bazel 7.6.1 and GNU `timeout` already installed,
-outbound access restricted to loopback, and a fresh disposable Forge owner
-already listening on loopback. Build the example offline from the repository
-root. Set `EVIDENCE` to the absolute path of the example executable and
-`PORT` to the disposable owner's port.
-
-```sh
-cargo build --offline --locked --manifest-path native/service/Cargo.toml --example bazel-evidence
-```
-
-Run the snippet below in a disposable shell. The same owner must stay up for
-all six phases. Use the default Cargo target directory's
-`native/service/target/debug/examples/bazel-evidence` unless your build
-overrode it.
+Use Linux with an already installed standalone Bazel 7.6.1 binary and
+outbound access restricted to loopback. Build the owner and runner offline
+from the repository root. Pass the path to the pinned Bazel binary as
+`BAZEL`.
 
 ```sh
-set -eu
-command -v bazel >/dev/null
-test "$(timeout 10s bazel --version)" = 'bazel 7.6.1'
-root=$(mktemp -d)
-trap 'rm -rf -- "$root"' EXIT
-"$EVIDENCE" fixture "$root"
-
-phase() {
-  name=$1
-  shift
-  test ! -e "$root/$name" && test ! -L "$root/$name" || return 1
-  test ! -e "$root/$name.json" && test ! -L "$root/$name.json" || return 1
-  group=
-  if [ "${1-}" = --index ]; then group=--output_groups=+source_index; fi
-  (
-    cd "$root/fixture"
-    timeout --kill-after=5s 90s bazel --ignore_all_rc_files --batch \
-      --output_user_root="$root/user" --output_base="$root/$name" build \
-      --noenable_bzlmod --repository_disable_download --noshow_progress \
-      --color=no --jobs=3 --noexperimental_remote_cache_async \
-      --remote_cache="grpc://127.0.0.1:$PORT" --remote_download_outputs=all \
-      --execution_log_json_file="$root/$name.json" ${group:+"$group"} //:all
-  ) || return 1
-  "$EVIDENCE" verify "$root" "$name" "$@"
-}
-
-phase cold admin.bundle shop.bundle isolated.bundle
-phase warm
-phase extended --index admin.sources shop.sources isolated.sources
-phase extended-warm --index
-printf '%s\n' '// admin v2' > "$root/fixture/admin.js"
-phase leaf --index admin.bundle admin.sources
-printf '%s\n' '// shared changed' > "$root/fixture/shared.js"
-phase shared --index admin.bundle shop.bundle admin.sources shop.sources
+cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin forge-service --example bazel-evidence
+native/service/target/debug/examples/bazel-evidence run \
+  native/service/target/debug/forge-service "$BAZEL"
 ```
 
-The validator covers per-build action and byte evidence. Continue to use the
-existing Python replay for owner lifecycle, outage, inventory, and repair
-checks. Live comparison with Bazel is required before changing the CI replay.
+Pass `--jobs=1` for the serialized control. The default uses three jobs.
+The runner checks the Bazel version before starting a fresh Forge owner
+on `127.0.0.1` with an ephemeral port. It uses a private, mode-0700 scratch
+directory for the owner store, fixture, Bazel home, temporary files, user
+root, and all output bases. The runner provides a clean child environment,
+disables Bazel configuration files and repository downloads, uses batch
+mode and caps the Bazel JVM heap at 512 MiB. The host supplies network
+isolation.
+
+| Phase | Remote hits | Local executions |
+| --- | ---: | ---: |
+| Cold | 0 | 3 |
+| Warm | 3 | 0 |
+| Request the index output group | 3 | 3 |
+| Repeat the index output group | 6 | 0 |
+| Edit the admin input | 4 | 2 |
+| Edit the shared input | 2 | 4 |
+| Warm replay of both edits | 6 | 0 |
+
+Every phase uses the validator above and emits its exact artifact sizes and
+digests. The version check and owner startup each have a 10-second deadline.
+Each build has a 90-second deadline, with a 5-second reap allowance on
+forced shutdown. Diagnostics are polled for growth beyond 1 MiB and failures
+include up to the last 4 KiB of relevant output. These limits allow writes
+between polls. The runner stops the owner and removes its scratch tree on
+success or a reported failure. Forced termination of the runner itself can
+leave scratch files behind.
+
+Use the existing Python replay for distributed outage, inventory, and repair
+checks. Compare the live single-owner result with the Python fixture before
+changing the CI replay.
