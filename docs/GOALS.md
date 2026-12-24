@@ -2,28 +2,51 @@
 
 Deliver a production-grade Linux CAS for Bazel and native builds, horizontally scalable to petabytes. [Production requirements](PRODUCTION.md) govern every milestone. Keep builds correct under pressure. A popular artifact should stay in place when read.
 
-## M1 · Enforce bounded storage under churn
+## Current status and next work
+
+M0 verified Bazel HTTP and gRPC within the documented scope. M1 [bounded payload storage](https://github.com/desponda/forge-cache/pull/5) landed at `6bd83c4` with 30 tests, cold, warm and edited Bazel builds on HTTP and gRPC, and five benchmark trials per storage mode. M1.1 [repository layout](https://github.com/desponda/forge-cache/pull/6) landed at `7f4a3f8`. Follow the [verification guide](VERIFICATION.md) for current commands. The single-host reference is for trusted use. Payload limits leave metadata, temporary space and physical allocation outside the quota.
+
+## Engineering targets
+
+These are objectives. Use the [production gates](PRODUCTION.md) to evaluate them.
+
+- Zero incorrect successful reads, zero read-triggered payload writes and zero persistent recency updates on hits.
+- Lower NVMe write amplification than competitive baselines, effective deduplication across build generations and competitive p95 and p99 latency under sustained churn.
+- Explicit memory limits, deterministic recovery with measured duration and at least 80% linear scaling efficiency under fixed latency and error budgets.
+- Explain each artifact and write category through inventory and telemetry. Make installation and operation reproducible from a clean environment.
+
+## M2 · Active backlog
+
+1. Audit the Node/SQLite reference against the architecture and production gates. Establish a reproducible baseline for write amplification. Separate the fixed request trace from outcome-dependent repairs. Account for CPU, memory, allocated space and process I/O including close. Keep device writes unknown without reliable hardware counters.
+2. Evaluate a Linux NVMe-first native engine in Rust against the independent reference oracle. Document the decision and alternatives using measured results. Test bounded admission, metadata growth, shared-chunk eviction, action invalidation, concurrent access and recovery after interrupted writes. Specify acknowledgement, consistency and compatibility guarantees.
+3. Compare against pinned Buildbarn and other relevant caches such as SkyCache where reproducible. Match hardware, workload, durability and capacity. Publish weak cases, throughput, tail latency, resource use, host writes, deduplication, hit rates, recovery time and operator effort. Keep unsupported comparisons open.
+
+Preserve zero read-triggered payload refresh writes, CDC, revision-consistent queryable inventory, standard REAPI and native build integration. The open-source distribution goal depends on owner license selection. Scaling across independent failure domains remains unproven.
+
+## M1 · Original acceptance criteria for bounded storage
 
 Start from the integrated HTTP and gRPC cache on main. Keep the reference implementation in Node and SQLite for this milestone. Prove the contract before considering a Rust rewrite.
 
 A reviewer should be able to replay a build that repeatedly reads a hot library while cold artifacts fill the cache, watch the inventory change, restart the cache and retrieve the expected bytes. Include a small deterministic demo using the same code paths as the server.
 
-- [ ] Add an explicit, configurable budget for **unique live chunk payload bytes**. Keep the default documented. Reject a single object larger than the configured cap without losing existing entries. Report payload, metadata and measured disk footprint separately.
-- [ ] Evict logical objects under pressure. Preserve shared chunks until their last reference disappears. Never return a stale action hit with unavailable outputs. A conservative action invalidation strategy is acceptable if documented and measured.
-- [ ] Verify each committed mutation against an independent reference model. Cover repeated chunks, duplicate puts, AC replacement, empty objects, shared owners, failed commits, capacity boundaries and restart. Include a deterministic seed in failures.
-- [ ] Cache hits cause zero application payload refresh writes and zero synchronous persistent recency updates. Prove this with instrumented write paths and an independent read-only check. Bound the memory used for popularity tracking.
-- [ ] Show quota, live bytes, evictions and shared space in a revision-consistent inventory. An independent audit must reconcile manifests with stored chunks. Make unknown provenance visible.
-- [ ] Compare CDC with whole-object storage on identical traces. Meet the evidence requirements in [Verification](VERIFICATION.md). Include at least one workload where CDC costs more than it saves. Report tradeoffs honestly.
-- [ ] On Linux prove cold execution and warm remote reuse over both Bazel HTTP and gRPC with matching output bytes. Add a changed-input case that produces the new output. Rerun the existing test suite and CI.
-- [ ] Supply a readable PR with reproduction instructions, an independent review and resolved critical findings. Report any missing evidence explicitly. Merge through the review gates in AGENTS.md and verify main. Releases are separate.
+- Add an explicit, configurable budget for **unique live chunk payload bytes**. Keep the default documented. Reject a single object larger than the configured cap without losing existing entries. Report payload, metadata and measured disk footprint separately.
+- Evict logical objects under pressure. Preserve shared chunks until their last reference disappears. Never return a stale action hit with unavailable outputs. A conservative action invalidation strategy is acceptable if documented and measured.
+- Verify each committed mutation against an independent reference model. Cover repeated chunks, duplicate puts, AC replacement, empty objects, shared owners, failed commits, capacity boundaries and restart. Include a deterministic seed in failures.
+- Cache hits cause zero application payload refresh writes and zero synchronous persistent recency updates. Prove this with instrumented write paths and an independent read-only check. Bound the memory used for popularity tracking.
+- Show quota, live bytes, evictions and shared space in a revision-consistent inventory. An independent audit must reconcile manifests with stored chunks. Make unknown provenance visible.
+- Compare CDC with whole-object storage on identical traces. Meet the evidence requirements in [Verification](VERIFICATION.md). Include at least one workload where CDC costs more than it saves. Report tradeoffs honestly.
+- On Linux prove cold execution and warm remote reuse over both Bazel HTTP and gRPC with matching output bytes. Add a changed-input case that produces the new output. Rerun the existing test suite and CI.
+- Supply a readable PR with reproduction instructions, an independent review and resolved critical findings. Report any missing evidence explicitly. Merge through the review gates in AGENTS.md and verify main. Releases are separate.
 
-## Later milestones
+## Roadmap from M2 onward
+
+M2 is next. M3 through M8 are planned.
 
 | Phase | Question to answer | Exit evidence |
 | --- | --- | --- |
 | M2 · Storage engine | Does a Linux-native layout reduce write amplification under pressure? | Compare the reference, candidate and Buildbarn on the same versioned trace, capacity and durability settings. Include allocator overhead, tail latency and host writes. |
 | M3 · Interoperability | Which clients can use the cache unchanged? | Versioned REAPI capability matrix, real Bazel clients, ByteStream recovery, missing outputs and directory tests. |
-| M4 · Reliability and access | Can shared users trust the service after faults? | Authentication, tenant isolation, bounded admission, corruption handling, crash tests and recovery runbooks. |
+| M4 · Crash recovery, bounds and access | Can shared users trust the service after faults? | Authentication, tenant isolation, bounded admission, corruption handling, crash tests and recovery runbooks. |
 | M5 · Distributed CAS | Can storage grow without downtime? | Sharded metadata, verified placement, fault injection, inventory consistency, expansion and repair under load. |
 | M6 · Qualification | Which deployment profiles meet the release gates? | Hardware-backed endurance, scale-out, soak, upgrade, rollback and operator evidence. Publish verified limits. |
 | M7 · Native builds | Can an unmodified CMake project reuse safe compile results across clean checkouts? | Clang launcher, Ninja fixture, header and toolchain invalidation, local fallback on uncertain inputs. |
