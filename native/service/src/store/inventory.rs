@@ -81,6 +81,13 @@ pub struct StorageObservation {
     pub index: FileObservation,
 }
 
+impl StorageObservation {
+    /// The sum of the two file samples when both allocations are known.
+    pub fn total_allocated_bytes(&self) -> Option<u128> {
+        Some(u128::from(self.segment.allocated_bytes?) + u128::from(self.index.allocated_bytes?))
+    }
+}
+
 impl InventoryFiles {
     /// Observe the files and their backing filesystems outside the store lock.
     /// Each path lookup is independent of the redb revision.
@@ -381,6 +388,25 @@ mod tests {
             used,
             remaining: limit - used,
         }
+    }
+
+    #[test]
+    fn dropping_a_partial_snapshot_releases_the_redb_reader() {
+        let dir = Dir::new();
+        let mut db = Store::open(&dir.0, 64, 64, 64).unwrap();
+        for byte in 0..33 {
+            db.put(digest(&[byte]), &[byte]).unwrap();
+        }
+        let mut snapshot = db.inventory().unwrap();
+        assert!(snapshot.page(32).unwrap().more);
+        let index = std::sync::Arc::get_mut(&mut db.db).unwrap();
+        assert!(matches!(
+            index.compact(),
+            Err(redb::CompactionError::TransactionInProgress)
+        ));
+        drop(snapshot);
+        index.compact().unwrap();
+        assert_eq!(db.get(digest(&[32]), 1).unwrap(), Some(vec![32]));
     }
 
     #[test]
@@ -695,6 +721,22 @@ mod tests {
         let mut page = db.inventory().unwrap();
         assert_eq!(page.summary().bytes_quota, quota(1024, 3));
         assert_eq!(page.page(1).unwrap().entries[0].digest, digest(b"abc"));
+    }
+
+    #[test]
+    fn allocated_total_requires_both_samples_and_preserves_the_full_sum() {
+        let mut files = StorageObservation {
+            segment: FileObservation::default(),
+            index: FileObservation::default(),
+        };
+        assert_eq!(files.total_allocated_bytes(), None);
+        files.segment.allocated_bytes = Some(0);
+        assert_eq!(files.total_allocated_bytes(), None);
+        files.index.allocated_bytes = Some(0);
+        assert_eq!(files.total_allocated_bytes(), Some(0));
+        files.segment.allocated_bytes = Some(u64::MAX - 511);
+        files.index.allocated_bytes = Some(u64::MAX - 511);
+        assert_eq!(files.total_allocated_bytes(), Some((1u128 << 65) - 1024));
     }
 
     #[test]
