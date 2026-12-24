@@ -29,6 +29,7 @@ export class Store {
   #maxBytes;
   #maxObjects;
   #maxParts;
+  #committed;
   #mode;
   #recent = new Map();
   #admitting=false;
@@ -95,10 +96,15 @@ export class Store {
   #fits(usage) {
     return usage.bytes<=this.#maxBytes && usage.objects<=this.#maxObjects && usage.parts<=this.#maxParts;
   }
-  #trim(id,kind) {
+  #freeOrphan(chunk) {
+    const freed=this.#sql(`DELETE FROM chunks WHERE id=?
+      AND NOT EXISTS(SELECT 1 FROM parts WHERE chunk=?)
+      RETURNING length(data) AS bytes`).get(chunk,chunk);
+    return freed?.bytes ?? 0;
+  }
+  #trim(id,kind,usage) {
     const victims=new Set();
     let invalidations=0;
-    const usage=this.#usage();
     if (this.#fits(usage)) return victims;
     const rank=new Map([...this.#recent.keys()].map((id,i)=>[id,i]));
     const rows=this.#sql('SELECT id,kind FROM objects WHERE id<>? ORDER BY id').all(id);
@@ -109,10 +115,7 @@ export class Store {
       usage.objects--;
       for (const {chunk,refs} of parts) {
         usage.parts-=refs;
-        const freed=this.#sql(`DELETE FROM chunks WHERE id=?
-          AND NOT EXISTS(SELECT 1 FROM parts WHERE chunk=?)
-          RETURNING length(data) AS bytes`).get(chunk,chunk);
-        if (freed) usage.bytes-=freed.bytes;
+        usage.bytes-=this.#freeOrphan(chunk);
       }
       victims.add(row.id);
     };
@@ -132,7 +135,10 @@ export class Store {
       }
       if (this.#fits(usage)) break;
     }
-    if (!this.#fits(this.#usage())) throw capacityError();
+    if (!this.#fits(usage)) throw capacityError();
+    const actual=this.#usage();
+    if (actual.bytes!==usage.bytes || actual.parts!==usage.parts || actual.objects!==usage.objects)
+      throw Error('Eviction accounting mismatch');
     this.#sql('UPDATE policy SET evictions=evictions+?,invalidations=invalidations+?')
       .run(victims.size,invalidations);
     return victims;
@@ -162,11 +168,16 @@ export class Store {
     const change=this.#transaction(()=>{
       const old = this.#sql('SELECT id,hash FROM objects WHERE kind=? AND key=?').get(kind,key);
       if (old?.hash === hash) return {id:old.id};
+      // BEGIN IMMEDIATE excludes concurrent writers until commit. Recount after
+      // another connection commits and only publish this copy after COMMIT.
+      const version=this.#sql('PRAGMA data_version').get().data_version;
+      const usage=this.#committed?.version===version ? {...this.#committed} : {...this.#usage(),version};
       const id = this.#sql(`INSERT INTO objects(kind,key,hash,bytes,created) VALUES(?,?,?,?,?)
         ON CONFLICT(kind,key) DO UPDATE SET hash=excluded.hash,bytes=excluded.bytes,
         created=excluded.created RETURNING id`).get(kind,key,hash,data.length,Date.now()).id;
       const prior = old ? this.#sql('SELECT DISTINCT chunk FROM parts WHERE obj=?').all(id) : [];
-      if (old) this.#sql('DELETE FROM parts WHERE obj=?').run(id);
+      if (old) usage.parts-=this.#sql('DELETE FROM parts WHERE obj=?').run(id).changes;
+      else usage.objects++;
       let seq=0, added=0;
       const parts=this.#mode==='whole' && data.length ? [data] : split(data);
       for (const part of parts) {
@@ -178,13 +189,17 @@ export class Store {
         }
         this.#sql('INSERT INTO parts VALUES(?,?,?)').run(id,seq++,chunk);
       }
-      for (const {chunk} of prior)
-        this.#sql('DELETE FROM chunks WHERE id=? AND NOT EXISTS(SELECT 1 FROM parts WHERE chunk=?)').run(chunk,chunk);
-      const victims=this.#trim(id,kind);
+      usage.parts+=seq;
+      usage.bytes+=added;
+      for (const {chunk} of prior) {
+        usage.bytes-=this.#freeOrphan(chunk);
+      }
+      const victims=this.#trim(id,kind,usage);
       this.#sql('UPDATE counters SET revision=revision+1,inserted=inserted+?').run(added);
-      return {id,victims};
+      return {id,victims,usage};
     },true);
     if (change.victims) {
+      this.#committed=change.usage;
       this.#writes.mutations++;
       for (const id of change.victims) this.#recent.delete(id);
     }

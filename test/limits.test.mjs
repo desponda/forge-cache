@@ -101,3 +101,22 @@ test('restart refuses tighter metadata budgets without dropping data', t => {
     assert.deepEqual(reopened.get('ac', digest('empty')), empty);
   } finally { reopened.close(); }
 });
+
+test('a commit from another connection invalidates cached usage', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'forge-counts-'));
+  const file = join(dir, 'store.db');
+  const first = new Store(file, { maxObjects: 2 });
+  const second = new Store(file, { maxObjects: 2 });
+  t.after(() => {
+    second.close();
+    first.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  first.put('ac', digest('one'), empty);
+  second.put('ac', digest('two'), empty);
+  first.put('ac', digest('three'), empty);
+  const info = first.inventory();
+  assert.equal(info.objects.length, 2);
+  assert.equal(info.evictions, 1);
+  assert.deepEqual(first.get('ac', digest('three')), empty);
+});
