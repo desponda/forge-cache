@@ -37,3 +37,6 @@ pub fn split(mut data: &[u8]) -> impl Iterator<Item = &[u8]> {
         Some(chunk)
     })
 }
+
+#[cfg(target_os = "linux")]
+pub mod segment;

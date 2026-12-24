@@ -36,3 +36,11 @@ A CAS eviction can strand an action result. Invalidate affected results atomical
 ## Deployment boundary
 
 The current server buffers objects and uses synchronous SQLite on a single host. It trusts local clients. Keep listeners on loopback. No authentication, tenant isolation or execution sandbox is implied. Filesystem allocation, journal growth and SSD internals remain separate from the logical quota. Test native storage designs behind the same observable contract.
+
+## Experimental Linux segments
+
+The Rust [segment](../native/src/segment.rs) holds raw immutable CDC chunks in a private local directory. The Node server remains independent. Each segment has a byte cap and an exclusive advisory file lock. Callers must prevent replacement of the file or its parent. Creation syncs both the new file and its directory. An append returns a location only after positional writes and [data synchronization](https://man7.org/linux/man-pages/man2/fsync.2.html) succeed. Syncing once per chunk gives a conservative baseline. A later group commit must sync all referenced payloads before metadata publication.
+
+A trusted manifest must supply the segment identity, offset, length and SHA-256. Reads validate bounds and digest. Reopening charges all remaining bytes, including unpublished tails. A failed append blocks further writes on that handle. Before resuming publication after failure, reconcile committed locations against the file. Opening alone cannot detect truncation or recover lost data. The manifest transaction, segment cleaning and automatic recovery remain open work.
+
+On Linux with Rust 1.89 or later run `cargo test --locked --test segment` in `native/`. The tests include a partial write under a child process file limit, corruption, competing writers and repeated verified reads. They do not establish power-loss safety.
