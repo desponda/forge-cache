@@ -10,6 +10,10 @@ const MIN: usize = 16 * 1024;
 const MAX: usize = 256 * 1024;
 const SEED: u32 = 42;
 
+#[cfg(test)]
+#[path = "placement_reuse/corpus.rs"]
+mod corpus;
+
 // Derive the published CDC v1 table locally so this example needs no library API.
 static GEAR: LazyLock<[u32; 256]> = LazyLock::new(|| {
     std::array::from_fn(|i| {
@@ -179,6 +183,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     struct Frames<R> {
         source: R,
@@ -277,6 +282,100 @@ mod tests {
             offset += used;
         }
         assert!(actual.next().is_none());
+    }
+
+    // Copy only the bytes consumed by CDC, so reconstruction cannot recover
+    // content by slicing the oracle input at the reported chunk offsets.
+    struct StagedFrames<'a> {
+        source: BufReader<Cursor<&'a [u8]>>,
+        chunk: Vec<u8>,
+        peak_live: usize,
+        eof: bool,
+    }
+
+    impl Read for StagedFrames<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let len = self.fill_buf()?.read(buf)?;
+            self.consume(len);
+            Ok(len)
+        }
+    }
+
+    impl BufRead for StagedFrames<'_> {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            let frame = self.source.fill_buf()?;
+            self.peak_live = self.peak_live.max(self.chunk.len() + frame.len());
+            self.eof |= frame.is_empty();
+            Ok(frame)
+        }
+
+        fn consume(&mut self, len: usize) {
+            assert!(self.chunk.len() + len <= MAX);
+            self.chunk.extend_from_slice(&self.source.buffer()[..len]);
+            self.source.consume(len);
+        }
+    }
+
+    #[test]
+    fn corpus_reconstructs_with_bounded_payload() {
+        for frame in [4096, 65536, MAX] {
+            let (mut objects, mut bytes, mut chunks) = (0, 0, 0);
+            let (mut first_min, mut first_max, mut first_total, mut first_ahead) =
+                (usize::MAX, 0, 0, 0);
+            let (mut peak_staged, mut peak_live) = (0, 0);
+            corpus::visit(|workload, family, revision, data| {
+                let mut actual = StreamingCdc::new(StagedFrames {
+                    source: BufReader::with_capacity(frame, Cursor::new(data)),
+                    chunk: Vec::with_capacity(MAX),
+                    peak_live: 0,
+                    eof: false,
+                });
+                let context = (workload, family, revision, frame);
+                let mut reconstructed = Sha256::new();
+                for (index, expected) in split(data).enumerate() {
+                    let chunk = actual.next().expect("missing chunk").unwrap();
+                    let staged = &actual.source.chunk;
+                    assert_eq!(staged, expected, "{context:?} chunk {index}");
+                    assert_eq!(chunk, identify(staged), "{context:?} chunk {index}");
+                    reconstructed.update(staged);
+                    peak_staged = peak_staged.max(staged.len());
+                    if index == 0 {
+                        let pulled = actual.source.source.get_ref().position() as usize;
+                        let expected_pull =
+                            (expected.len().div_ceil(frame) * frame).min(data.len());
+                        assert_eq!(pulled, expected_pull, "{context:?}");
+                        if data.len() <= MIN {
+                            assert!(actual.source.eof, "{context:?} first chunk needs EOF");
+                        }
+                        first_min = first_min.min(pulled);
+                        first_max = first_max.max(pulled);
+                        first_total += pulled;
+                        first_ahead = first_ahead.max(pulled - chunk.len);
+                    }
+                    actual.source.chunk.clear();
+                    chunks += 1;
+                }
+                assert!(
+                    actual.next().is_none(),
+                    "{context:?} unexpected extra chunk"
+                );
+                assert_eq!(
+                    reconstructed.finalize(),
+                    Sha256::digest(data),
+                    "{context:?}"
+                );
+                assert!(actual.source.peak_live <= MAX + frame, "{context:?}");
+                peak_live = peak_live.max(actual.source.peak_live);
+                objects += 1;
+                bytes += data.len();
+            });
+            assert_eq!((objects, bytes, chunks), (512, 360_769_592, 4868));
+            assert_eq!(peak_staged, MAX);
+            let first_mean = first_total / objects;
+            println!(
+                "{{\"workload\":\"cdc-corpus-boundary-v1\",\"objects\":{objects},\"bytes\":{bytes},\"chunks\":{chunks},\"frame_bytes\":{frame},\"first_input_bytes_min\":{first_min},\"first_input_bytes_max\":{first_max},\"first_input_bytes_mean\":{first_mean},\"first_read_ahead_bytes_max\":{first_ahead},\"peak_staged_payload_bytes\":{peak_staged},\"peak_live_payload_bytes\":{peak_live}}}"
+            );
+        }
     }
 
     #[test]

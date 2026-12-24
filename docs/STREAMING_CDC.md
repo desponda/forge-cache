@@ -9,7 +9,7 @@ Each refill continues at the same byte offset in the chunk. Gear sees the same s
 Run from the repository root with the pinned Rust dependencies available to Cargo.
 
 ```sh
-cargo test --offline --locked --manifest-path native/Cargo.toml --no-default-features --example streaming_cdc --test compatibility
+cargo test --offline --locked --release --manifest-path native/Cargo.toml --no-default-features --example streaming_cdc --test compatibility -- --nocapture
 cargo run --offline --locked --release --manifest-path native/Cargo.toml --no-default-features --example streaming_cdc
 ```
 
@@ -29,6 +29,22 @@ One network-disabled ARM64 Linux VM run used Linux 7.3.9, 3.82 GiB guest RAM and
 | 64 KiB | Streaming | 256.624, 256.352, 255.373, 254.836, 257.534 | 256.352 | 254.836–257.534 |
 
 Streaming took about 0.7% longer at the median in both sets. The 4 KiB set included a 272 ms streaming sample. This run measures in-memory chunking and digest work for one object shape. Transport, staging, publication and concurrent foreground work remain unmeasured.
+
+## Corpus reconstruction and frame accounting
+
+The `cdc-corpus-boundary-v1` test visits the [placement corpus](../native/examples/placement_reuse/corpus.rs) in its original order, including reordered archives, edited linked objects, unrelated tiny objects and regenerated objects. For each frame size it reconstructs 512 objects and 360,769,592 bytes through 4,868 ordered chunks. A test reader copies the bytes actually consumed by CDC into one staging buffer. Each emitted chunk must match the corresponding slice-split chunk byte for byte and identify the staged bytes with its length and digest. The test incrementally hashes the reconstructed object and compares that digest with the source object's SHA-256.
+
+The first-chunk input measure counts bytes pulled into the reader through the first completed chunk, including any unread remainder in its final frame. The slice oracle independently determines the first boundary. The test requires exactly the number of bytes needed to reach that boundary in whole frames, capped by object length. Tiny objects also require an observed EOF before the first chunk is returned. Read-ahead is the difference between bytes pulled and the first chunk length.
+
+The offline ARM64 Linux VM produced the following exact byte counts. Means are rounded down and all other values are extrema across the corpus.
+
+| Reader frame | First chunk input range | Mean first chunk input | Max first chunk read-ahead | Peak staged chunk payload | Peak staged plus unread payload |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 KiB | 64–262,144 | 58,110 | 4,068 | 262,144 | 266,231 |
+| 64 KiB | 64–262,144 | 82,022 | 65,235 | 262,144 | 326,200 |
+| 256 KiB | 64–262,144 | 196,710 | 245,732 | 262,144 | 522,751 |
+
+Peak staged payload counts bytes retained for the current chunk before its handoff. The combined peak counts those bytes plus unread frame bytes at refill. Consumption transfers bytes between the two counts and handoff clears the staging buffer. The buffers reserve up to one 256 KiB chunk plus one frame for payload. The measurements exclude the corpus generator's single reusable object, the oracle input and hash state, allocator overhead, process RSS and downstream queues. Input bytes measure how much data the reader pulled, with elapsed transport time outside this test.
 
 ## Path to adoption
 
