@@ -684,3 +684,9 @@ Run `node scripts/native-ram.mjs native/service/target/debug/forge-service` afte
 ## Live replica recovery
 
 Run `node scripts/native-reconcile.mjs native/service/target/debug/forge-service` from the root on Linux. The [live recovery procedure](RECONCILE.md) covers disjoint inventories, direct replica checks, partial page replay and conflicting or corrupt owners.
+
+## Stalled owner
+
+Run `node scripts/native-stall.mjs native/service/target/debug/forge-service` on Linux with Node 24. The fixture pauses a connected owner, acknowledges a batch after its deadline and checks a second batch, ByteStream upload, action publication, presence and upload status within four seconds total. It then pauses a second owner, requires refusal and verifies automatic recovery after resumption.
+
+In one ARM64 Linux VM debug run against `2e2dd3d`, the second batch alone took 5,012 ms and failed the budget. With cooldown the first request took 5,015 ms and the five subsequent operations took 68 ms combined. This is a deterministic process suspension scenario with tiny payloads. It provides no sustained throughput or tail latency estimate.

@@ -112,3 +112,5 @@ After weighted expansion, [preview and reclaim historical manifests](docs/RECLAI
 Enable [bounded frontend RAM caching](docs/FRONTEND_RAM.md) for frequently repeated reads on a single owner. Keep it disabled if owner eviction must immediately revoke access.
 
 Use [live reconciliation](docs/RECONCILE.md) to restore missing immutable copies while the router serves requests.
+
+[Mirror restart handling](docs/decisions/0009-rolling-restarts.md) includes a bounded cooldown for a connected owner that stops responding.

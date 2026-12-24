@@ -76,13 +76,13 @@ impl ContentAddressableStorage for Cluster {
         // A partial write must remain visible as missing, so that a client
         // can safely resubmit the immutable bytes to the complete set.
         let mut missing = HashSet::new();
-        for (peers, positions) in self.shards.iter().zip(groups) {
+        for (group, (peers, positions)) in self.shards.iter().zip(groups).enumerate() {
             if positions.is_empty() {
                 continue;
             }
             let requested: HashSet<_> = positions.iter().map(|&i| keys[i]).collect();
             let mut skipped = false;
-            for peer in peers {
+            for (member, peer) in peers.iter().enumerate() {
                 let query = api::FindMissingBlobsRequest {
                     digest_function: 1,
                     blob_digests: positions
@@ -91,8 +91,9 @@ impl ContentAddressableStorage for Cluster {
                         .collect(),
                     ..Default::default()
                 };
-                let result = forward_until(peer.cas()?.find_missing_blobs(query), deadline()).await;
-                let Some(reply) = self.accept(result, &mut skipped)? else {
+                let mut client = peer.cas()?;
+                let call = forward_until(client.find_missing_blobs(query), deadline());
+                let Some(reply) = self.mirror(group, member, &mut skipped, call).await? else {
                     continue;
                 };
                 for digest in reply.into_inner().missing_blob_digests {
@@ -145,9 +146,9 @@ impl ContentAddressableStorage for Cluster {
         // One bounded sub-batch at a time. A failed RPC can leave earlier
         // replicas committed. A tolerated outage still needs durable repair.
         let mut debt = Vec::new();
-        for (peers, mut positions) in self.shards.iter().zip(groups) {
+        for (group, (peers, mut positions)) in self.shards.iter().zip(groups).enumerate() {
             let mut skipped = false;
-            for peer in peers {
+            for (member, peer) in peers.iter().enumerate() {
                 if positions.is_empty() {
                     break;
                 }
@@ -156,8 +157,9 @@ impl ContentAddressableStorage for Cluster {
                     requests: positions.iter().map(|&i| r.requests[i].clone()).collect(),
                     ..Default::default()
                 };
-                let reply = forward_until(peer.cas()?.batch_update_blobs(query), deadline()).await;
-                let Some(reply) = self.accept(reply, &mut skipped)? else {
+                let mut client = peer.cas()?;
+                let call = forward_until(client.batch_update_blobs(query), deadline());
+                let Some(reply) = self.mirror(group, member, &mut skipped, call).await? else {
                     continue;
                 };
                 let result = reply.into_inner();
@@ -225,9 +227,7 @@ impl ContentAddressableStorage for Cluster {
                         }
                     }
                     Err(error) => {
-                        if super::availability::transient(&error) {
-                            self.rotation.unavailable(group, member);
-                        }
+                        self.observe_failure(group, member, &error);
                         Err(error.code())
                     }
                 };

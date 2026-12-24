@@ -3,6 +3,7 @@ use std::time::Instant;
 
 const MEMBERS: usize = 3;
 const UNAVAILABLE_MS: u64 = 1_000;
+const COOLDOWN_MS: u64 = 10_000;
 
 pub(super) struct Rotation {
     started: Instant,
@@ -13,6 +14,7 @@ pub(super) struct Rotation {
 struct Group {
     turn: AtomicU64,
     unavailable_until: [AtomicU64; MEMBERS],
+    cooldown_until: [AtomicU64; MEMBERS],
 }
 
 impl Rotation {
@@ -31,6 +33,14 @@ impl Rotation {
         self.groups[group].unavailable(member, self.now_ms());
     }
 
+    pub(super) fn timed_out(&self, group: usize, member: usize) {
+        self.groups[group].timed_out(member, self.now_ms());
+    }
+
+    pub(super) fn cooling(&self, group: usize, member: usize) -> bool {
+        self.groups[group].cooling(member, self.now_ms())
+    }
+
     fn now_ms(&self) -> u64 {
         self.started
             .elapsed()
@@ -46,39 +56,46 @@ impl Group {
         self.unavailable_until[member].fetch_max(now_ms.saturating_add(UNAVAILABLE_MS), Relaxed);
     }
 
-    fn order(&self, now_ms: u64) -> [usize; MEMBERS] {
-        let healthy = self
-            .unavailable_until
-            .each_ref()
-            .map(|deadline| deadline.load(Relaxed) <= now_ms);
-        let mut preferred = [0; MEMBERS];
-        let mut count = 0;
-        for (member, healthy) in healthy.into_iter().enumerate() {
-            if healthy {
-                preferred[count] = member;
-                count += 1;
-            }
-        }
+    fn timed_out(&self, member: usize, now_ms: u64) {
+        self.cooldown_until[member].fetch_max(now_ms.saturating_add(COOLDOWN_MS), Relaxed);
+    }
 
+    fn cooling(&self, member: usize, now_ms: u64) -> bool {
+        self.cooldown_until[member].load(Relaxed) > now_ms
+    }
+
+    fn order(&self, now_ms: u64) -> [usize; MEMBERS] {
+        // Healthy peers lead, followed by ordinary failures and then timeouts.
+        let priority: [usize; MEMBERS] = std::array::from_fn(|member| {
+            if self.cooling(member, now_ms) {
+                2
+            } else {
+                usize::from(self.unavailable_until[member].load(Relaxed) > now_ms)
+            }
+        });
+        let mut counts = [0; 3];
+        for rank in priority {
+            counts[rank] += 1;
+        }
+        let best = *priority.iter().min().unwrap();
+        let preferred = counts[best];
         let turn = self.turn.fetch_add(1, Relaxed);
         // With a single preferred member, still rotate the order of the fallbacks.
-        let start = if count > 1 {
-            preferred[(turn % count as u64) as usize]
+        let start = if preferred > 1 {
+            (0..MEMBERS)
+                .filter(|&member| priority[member] == best)
+                .nth((turn % preferred as u64) as usize)
+                .unwrap()
         } else {
             (turn % MEMBERS as u64) as usize
         };
         let mut order = [0; MEMBERS];
-        let mut next_preferred = 0;
-        let mut next_fallback = count;
+        let mut next = [0, counts[0], counts[0] + counts[1]];
         for step in 0..MEMBERS {
             let member = (start + step) % MEMBERS;
-            if healthy[member] {
-                order[next_preferred] = member;
-                next_preferred += 1;
-            } else {
-                order[next_fallback] = member;
-                next_fallback += 1;
-            }
+            let slot = &mut next[priority[member]];
+            order[*slot] = member;
+            *slot += 1;
         }
         order
     }
@@ -86,7 +103,7 @@ impl Group {
 
 #[cfg(test)]
 mod tests {
-    use super::Rotation;
+    use super::{COOLDOWN_MS, Rotation};
 
     #[test]
     fn rotates_each_group_independently() {
@@ -125,5 +142,44 @@ mod tests {
         assert_eq!(group.order(0), [0, 1, 2]);
         assert_eq!(group.order(0), [1, 2, 0]);
         assert_eq!(group.order(0), [2, 0, 1]);
+    }
+
+    #[test]
+    fn cooldown_preserves_newer_deadline_when_older_observation_publishes_last() {
+        let rotation = Rotation::new(2);
+        let group = &rotation.groups[0];
+        std::thread::scope(|scope| {
+            scope.spawn(|| group.timed_out(1, 50)).join().unwrap();
+            group.timed_out(1, 20);
+        });
+        assert!(group.cooling(1, 49 + COOLDOWN_MS));
+        assert!(!group.cooling(1, 50 + COOLDOWN_MS));
+        assert!(!rotation.groups[1].cooling(1, 50));
+        assert_eq!(rotation.groups[1].order(50), [0, 1, 2]);
+    }
+
+    #[test]
+    fn timeout_ranks_below_ordinary_failure_until_exact_expiry() {
+        let rotation = Rotation::new(1);
+        let group = &rotation.groups[0];
+        group.timed_out(0, 0);
+        group.unavailable(2, COOLDOWN_MS - 1);
+        assert!(!group.cooling(2, COOLDOWN_MS - 1));
+        assert_eq!(group.order(COOLDOWN_MS - 1), [1, 2, 0]);
+        assert_eq!(group.order(COOLDOWN_MS), [1, 0, 2]);
+    }
+
+    #[test]
+    fn retains_and_rotates_all_cooled_fallbacks() {
+        let rotation = Rotation::new(1);
+        let group = &rotation.groups[0];
+        group.timed_out(0, 0);
+        group.timed_out(2, 0);
+        assert_eq!(group.order(0), [1, 0, 2]);
+        assert_eq!(group.order(0), [1, 2, 0]);
+        group.timed_out(1, 0);
+        assert_eq!(group.order(0), [2, 0, 1]);
+        assert_eq!(group.order(0), [0, 1, 2]);
+        assert_eq!(group.order(0), [1, 2, 0]);
     }
 }

@@ -59,6 +59,7 @@ jobs:
           node ../../scripts/native-cluster.mjs target/debug/forge-service
           node ../../scripts/native-reclaim.mjs target/debug/forge-service
           node ../../scripts/native-reconcile.mjs target/debug/forge-service
+          node ../../scripts/native-stall.mjs target/debug/forge-service
           node ../../scripts/native-crash.mjs target/debug/forge-service
           node ../../scripts/native-evict.mjs target/debug/forge-service
           node ../../scripts/native-retention.mjs target/debug/forge-service

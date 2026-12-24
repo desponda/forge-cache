@@ -61,3 +61,7 @@ Limit [reclamation](RECLAIM.md) to offline, small dedicated CAS stores with orig
 ## Online inventory limits
 
 A [live sweep](RECONCILE.md) observes independent owner revisions. Test concurrent member loss, foreground pressure and restart on persistent devices. Keep concurrency under operator control until shared maintenance admission is available.
+
+## Stalled mirror limits
+
+[Connected-owner coverage](VERIFICATION.md#stalled-owner) uses process suspension on loopback. The first timeout and in-flight requests may still miss client deadlines. Measure false timeouts, queue capacity and traffic against slow disks before changing defaults.
