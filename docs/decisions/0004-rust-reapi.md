@@ -31,7 +31,11 @@ Tonic 0.14.11 limits concurrency per connection through response headers. Sixtee
 
 Hold a slot through dispatch and the response body. A DATA frame can outlive the body, so each frame shares the slot via bytes 1.12.2 owner-backed storage. Slices and clones keep the charge without another payload copy. This accounts for retained application buffers. Transport copies, kernel buffers, detached storage work and outbound frontend requests have separate lifetimes.
 
-A zero-window peer can hold a slot until reset or disconnect even after the ByteStream source watchdog releases its transfer permit. Eight such responses can deny that class of service. Keep this limited to trusted loopback clients pending a transport drain deadline. Dropping the charge on a timer while the transport still owns the bytes would allow new allocations behind stalled responses.
+A zero-window peer can hold a slot until reset or disconnect even after the ByteStream source watchdog releases its transfer permit. Eight such responses exhausted unary capacity for longer than 60 seconds in the loopback test. Releasing the charge on a timer would allow new allocations behind stalled responses.
+
+After dispatch returns, allow 45 seconds total for delivery, leaving 15 seconds beyond the owner source deadline. This is an initial policy for trusted loopback clients. Every three seconds one task per connection checks weak references to outstanding permits. It closes both directions of that socket on expiry. Scheduling delays can extend detection. Pruning on insertion bounds each list by the combined admission slots. Each accepted connection uses one additional socket descriptor so shutdown remains possible without a body poll.
+
+Tonic 0.14.11 gives the handler no stream reset handle once the body is handed off. Closing the connection also interrupts healthy streams sharing that socket. A write already admitted may still commit. Recheck CAS presence or action state before retrying. Measure reconnect cost and the effect on multiplexed traffic before widening deployment.
 
 ## Large blobs and action results
 

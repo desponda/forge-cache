@@ -56,7 +56,11 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, request: Request<Body>) -> Self::Future {
+    fn call(&mut self, mut request: Request<Body>) -> Self::Future {
+        let peer = request.extensions_mut().remove::<super::drain::Peer>();
+        if let Some(peer) = &peer {
+            request.extensions_mut().insert(peer.address.clone());
+        }
         let pool = match request.uri().path() {
             // Streaming uploads acquire transfer capacity before polling messages.
             "/google.bytestream.ByteStream/Write" => return Box::pin(self.inner.call(request)),
@@ -71,7 +75,11 @@ where
         let call = self.inner.call(request);
         Box::pin(async move {
             let response = call.await?;
-            Ok(response.map(|body| charge_body(body, Arc::new(permit))))
+            let permit = Arc::new(permit);
+            if let Some(peer) = peer {
+                peer.track(&permit);
+            }
+            Ok(response.map(|body| charge_body(body, permit)))
         })
     }
 }
