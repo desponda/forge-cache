@@ -4,7 +4,7 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
-M0 verified Bazel HTTP and gRPC within the documented scope. M1 [bounded payload storage](https://github.com/desponda/forge-cache/pull/5) landed at `6bd83c4` with 30 tests, cold, warm and edited Bazel builds on HTTP and gRPC, and five benchmark trials per storage mode. M1.1 [repository layout](https://github.com/desponda/forge-cache/pull/6) landed at `7f4a3f8`. Follow the [verification guide](VERIFICATION.md) for current commands. The single-host reference is for trusted use. Object and part limits bound live row counts. Temporary space and physical allocation remain outside the quota.
+M0 verified Bazel HTTP and gRPC within the documented scope. M1 [bounded payload storage](https://github.com/desponda/forge-cache/pull/5) landed at `6bd83c4` with 30 tests, cold, warm and edited Bazel builds on HTTP and gRPC, and five benchmark trials per storage mode. M1.1 [repository layout](https://github.com/desponda/forge-cache/pull/6) landed at `7f4a3f8`. Follow the [verification guide](VERIFICATION.md) for current commands. These milestones describe the Node reference. The Rust service uses a different storage format and quota contract.
 
 ## Engineering targets
 
@@ -15,13 +15,60 @@ These are objectives. Use the [production gates](PRODUCTION.md) to evaluate them
 - Explicit memory limits, deterministic recovery with measured duration and at least 80% linear scaling efficiency under fixed latency and error budgets.
 - Explain each artifact and write category through inventory and telemetry. Make installation and operation reproducible from a clean environment.
 
-## M2 · Active backlog
+## Active work
 
-1. [Benchmark v2](https://github.com/desponda/forge-cache/pull/8) separates fixed requests, repairs and close costs. All five pairs admitted 5,905,935 mixed bytes per run. Process write calls accepted 17,355,128 bytes in whole mode and 18,158,120 with CDC before close. Host writes remain unknown. The [audit](https://github.com/desponda/forge-cache/pull/7#issuecomment-8015255344) found unbounded metadata for empty objects and 95 action misses in 96 probes. The reference now caps objects and parts. Measure selective invalidation next.
-2. The [Rust REAPI service](decisions/0004-rust-reapi.md) uses native CDC and a transactional binary index. Prioritize end-to-end measurements with identical protocol clients. ByteStream and ActionCache support the Bazel file replay. The [verified read and admission workloads](VERIFICATION.md#verified-native-reads) separate single-object reads, bulk writes and singleton latency. The [native Helm chart](../deploy/helm/forge-cache/README.md) targets one trusted loopback service with a dedicated volume. [Concurrent uploads](VERIFICATION.md#concurrent-singleton-uploads) now share durable commits under contention. Investigate latency outliers and test concurrent builds. Cluster lifecycle and failure-domain tests remain open. Keep the Node oracle and the [earlier Rust experiment](decisions/0002-native-cas.md) separate. [Process-loss checks](VERIFICATION.md#native-process-loss) cover grouped publication and reopen. Next inject disk exhaustion and faults at explicit sync boundaries. The new store needs bounded eviction, inventory and write accounting before sustained churn.
-3. Measure each supported operation against pinned external baselines. Target lower latency and resource use per verified request. Match hardware, workload, durability and capacity. Record weak cases, throughput, tail latency, resource use, host writes, deduplication, hit rates, recovery time and operator effort. Keep unsupported comparisons open.
+The [Rust service](decisions/0004-rust-reapi.md) supports trusted, local Bazel builds over gRPC. [Offline maintenance](decisions/0005-offline-eviction.md) can evict selected blobs, invalidate dependent actions and reclaim space. Uploads exceeding the remaining quotas fail. Keep the offline ownership audit out of the request path.
 
-Preserve zero read-triggered payload refresh writes, CDC, revision-consistent queryable inventory, standard REAPI and native build integration. The open-source distribution goal depends on owner license selection. Scaling across independent failure domains remains unproven.
+Start with bounded ownership tracking and reclamation. In parallel, test hot-key bursts, improve inspection under write load and extend clean Bazel replays. A local prototype or successful smoke test leaves the corresponding production gate open.
+
+### Storage and foreground traffic
+
+| Capability | Current limit | Evidence to close |
+| --- | --- | --- |
+| Online reclamation | Offline only | Fill the store repeatedly while serving reads. Verify exact owners, shared chunks and affected actions across cancellation, relocation, failed commits and restart. Bound reverse-index memory, owner visits, action fanout and bytes moved. Refuse unsafe work and recover after ambiguous commits. |
+| Retention | Manual victim choice | Compare FIFO and bounded volatile popularity on hot libraries, scans and phase changes. Report useful hits, invalidations and stranded space with zero payload refresh or persistent recency writes on reads. |
+| Capacity | Partial quotas | Include physical index, pinned revisions, abandoned tails, temporary bytes and memory. Inject real volume exhaustion and failed syncs. Measure restart time and reconcile admitted objects independently. |
+| Frontend RAM | No cached payloads | Coalesce concurrent identical reads per trust domain before caching verified immutable bytes. Bound bytes, keys and waiters. Test leader cancellation, backend errors, pollution and independent frontends. Count origin requests, bytes, CPU and latency. Keep mutable action and presence checks authoritative. Recheck access after policy changes and define behavior on eviction. |
+
+### Client compatibility
+
+| Capability | Current limit | Evidence to close |
+| --- | --- | --- |
+| ByteStream | Buffered up to 16 MiB, retry from zero | Stream larger artifacts under a fixed memory budget. Verify interrupted uploads, offsets, limits, retries and cancellation without corrupt successful reads. |
+| Directory results | File outputs only | Rebuild nested trees after a clean hit. Withhold one child and verify a safe miss. Include empty directories and missing logs. |
+| Compression | Identity only | Negotiate Zstandard. Bound decompressed bytes, reject malformed streams and compare CPU to wire savings. |
+| Instances | Default only | Issue identical keys in two namespaces. Prove tenant isolation through storage, admission and cached reads. |
+| Digest selection | SHA-256 only | Select additional functions from client demand. Exercise explicit negotiation, ambiguous lengths and key separation. |
+| Capability negotiation | REAPI subset | Compare advertised versions, limits and features with positive and negative wire fixtures on pinned clients. |
+| Wire chunk mapping | Internal chunking only | Round-trip external chunk lists via `GetChunkMapping` and `RegisterChunkMapping`. The pinned schema retires [SplitBlob](../proto/build/bazel/remote/execution/v2/remote_execution.proto#L443-L448) and [SpliceBlob](../proto/build/bazel/remote/execution/v2/remote_execution.proto#L527-L533) in v2.13. Reject wrong order, missing chunks and incorrect final digest without publishing the blob. |
+
+Run separate clean output bases with disk caching disabled. Change a leaf input, a shared dependency and the toolchain independently. Check output groups, byte equality and execution logs. Distinguish local reuse, client bypass, remote misses and complete remote hits.
+
+### Operations and isolation
+
+| Capability | Current limit | Evidence to close |
+| --- | --- | --- |
+| Transport identity | Loopback only | Test TLS identities, expiry, rotation and rejected peers before exposing a listener beyond loopback. |
+| Permissions | Trusted writers | Enforce separate CAS read, presence and write privileges and separate action read and write privileges. Deny untrusted action publication and test redaction. |
+| Metrics | Offline measurements | Reconcile per-method outcomes, bypasses, queue pressure, sync time, write categories and origin load under concurrency. Bound labels and measure collection overhead. |
+| Tracing | No export | Correlate sampled requests across frontend, storage and maintenance. Test exporter failure, bounded queues and privacy. |
+| Kubernetes | [One local replica](../deploy/helm/forge-cache/README.md) | Exercise persistent volume reattachment, resource pressure, readiness, upgrades and rollback on a real cluster. |
+
+The [optional dashboard](decisions/0004-rust-reapi.md#local-inventory) serves a single expiring local snapshot. Verify complete, revision-consistent pagination during writes. Measure foreground latency, index growth and failed page requests with inspection disabled, idle and active. Report unknown provenance explicitly.
+
+### Distribution
+
+| Capability | Current limit | Evidence to close |
+| --- | --- | --- |
+| Remote storage | Local files | Verify forwarded requests under slow backends, cancellation, retry limits and partial responses. Bound fan-out and in-flight data. |
+| Weighted placement | One host | Measure skew, movement and latency on unequal nodes. Interrupt expansion and reject stale owners. |
+| Replication | One copy | Enforce the [replicated profile](PRODUCTION.md#data-contract) across failure domains. Verify acknowledged reads after host loss and refuse unsafe admissions. |
+| Repair | Detection only | Corrupt a replica, verify the source, throttle repair and restart mid-copy. Reconcile inventory and never discard the last healthy copy. |
+
+### Baselines
+
+- [Reference benchmark v2](https://github.com/desponda/forge-cache/pull/8) admitted 5,905,935 mixed bytes per run. Process write calls accepted 17,355,128 bytes in whole mode and 18,158,120 with CDC before close. The [audit](https://github.com/desponda/forge-cache/pull/7#issuecomment-8015255344) found 95 action misses in 96 probes. These figures describe the Node reference.
+- Retain the slow eight-lane trial in [concurrent uploads](VERIFICATION.md#concurrent-singleton-uploads). Extend [process-loss checks](VERIFICATION.md#native-process-loss) to explicit sync boundaries. Keep external comparisons private. Match workload, hardware, capacity and durability. NVMe host writes, sustained churn, horizontal scaling and production qualification remain open.
 
 ## M1 · Original acceptance criteria for bounded storage
 
@@ -40,7 +87,7 @@ A reviewer should be able to replay a build that repeatedly reads a hot library 
 
 ## Roadmap from M2 onward
 
-M2 and the file-output portion of M3 are in progress. M4 through M8 are planned.
+M2 and the file-output portion of M3 are in progress. M4 has process-loss and short-write tests. The remaining M4 gates and M5 through M8 are open.
 
 | Phase | Question to answer | Exit evidence |
 | --- | --- | --- |

@@ -1,8 +1,8 @@
 # Verification and benchmark protocol
 
-## Existing baseline
+## Node reference baseline
 
-On main use Linux x86-64, Node 24 and Bazel 7.6.1. The workflow pins the Linux Bazel binary by SHA-256.
+Use Linux x86-64, Node.js 24.22.3 or newer in the 24.x line and Bazel 7.6.1. Use the same Node version for the test clients below. The workflow pins the Linux Bazel binary by SHA-256.
 
     npm ci --ignore-scripts
     node --test
@@ -52,8 +52,9 @@ Each 64 MiB store gets 16 warmup PUT/GET pairs, then 128 distinct 60 KiB PUTs ea
 
 ## Rust REAPI service
 
-On Linux with Rust 1.89 or newer, run from the repository root.
+On Linux with Rust 1.89 or newer, run from the repository root. Leave the inventory port unset for fixtures that parse a single gRPC address at startup.
 
+    unset FORGE_INVENTORY_PORT
     cd native/service
     cargo test --locked
     cargo clippy --locked --all-targets -- -D warnings
@@ -63,7 +64,11 @@ On Linux with Rust 1.89 or newer, run from the repository root.
     npm ci --ignore-scripts
     node scripts/native-grpc.mjs native/service/target/release/forge-service
 
-The final two commands provide the independent Node 24 test client. Only the Rust binary is needed to serve requests. For manual checks use an empty private directory and an available local port.
+The Node client checks gRPC before and after restart. It enables the local inventory on restart and checks that paging preserves one revision across an intervening upload. Only the Rust binary is needed to serve requests.
+
+Complete the Linux wire checks with [process loss](#native-process-loss), [offline eviction](decisions/0005-offline-eviction.md#verification) and [short payload writes](#short-payload-write). Use the release binary built above in place of any debug binary in those examples.
+
+For manual checks use an empty private directory and an available local port.
 
     native/service/target/release/forge-service "$(mktemp -d)" 9092
 
@@ -73,7 +78,7 @@ With Bazel 7.6.1 on PATH, run `bash scripts/linux-smoke.sh native/service/target
 
 ### Parallel Bazel action reuse
 
-Run `python3 test/bazel/check.py native/service/target/debug/forge-service` with Bazel 7.6.1 on PATH on Linux. Use `--jobs=1` for the serialized control. The default uses three jobs. The fixture starts a fresh server, ignores Bazel configuration files, uses a new output base for every build and requests all output bytes. No disk cache is configured. Run without Python optimization so assertions remain enabled.
+Run `python3 test/bazel/check.py native/service/target/release/forge-service` with Bazel 7.6.1 on PATH on Linux. Use `--jobs=1` for the serialized control. The default uses three jobs. The fixture starts a fresh server, ignores Bazel configuration files, uses a new output base for every build and requests all output bytes. No disk cache is configured. Run without Python optimization so assertions remain enabled.
 
 The test checks execution logs and output bytes for three bundles. Two share an input. A separate output group adds three byte-count files. Expect zero of three remote hits cold, three of three warm, three of six on first requesting the group and six of six on repetition. Editing a leaf permits four of six hits. Editing the shared input permits two of six. A successful Bazel exit alone can hide failed uploads. Check the per-action results.
 
