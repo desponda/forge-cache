@@ -70,6 +70,8 @@ The restarted fixture enables [ownership inspection](decisions/0005-offline-evic
 
 Complete the Linux wire checks with [process loss](#native-process-loss), [offline eviction](decisions/0005-offline-eviction.md#verification) and [short payload writes](#short-payload-write). Use the release binary built above in place of any debug binary in those examples.
 
+Run `cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service probe::` to check readiness. A plain HTTP listener, stalled socket or exhausted storage pool must fail. A serving owner must pass before and after storing the probe key. The chart invokes `forge-service check` on loopback port 9092. A successful check exercises gRPC and the metadata read path only.
+
 For manual checks use an empty private directory and an available local port.
 
     native/service/target/release/forge-service "$(mktemp -d)" 9092

@@ -13,6 +13,7 @@ mod flights;
 mod incoming;
 mod inventory;
 mod metrics;
+mod probe;
 mod updates;
 use tonic::{Request, Response, Status, transport::Server};
 
@@ -324,9 +325,7 @@ fn existing_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     if matches!(args.as_slice(), [_, command] if command == "check") {
-        let addr = (std::net::Ipv4Addr::LOCALHOST, 9092).into();
-        std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
-        return Ok(());
+        return probe::check((std::net::Ipv4Addr::LOCALHOST, 9092).into()).await;
     }
     match args.as_slice() {
         [_, cmd, op, dir] if cmd == "maintenance" && op == "compact" => {

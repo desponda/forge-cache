@@ -9,7 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         [root],
     )?;
     tonic_prost_build::configure()
-        .build_client(false)
+        .build_client(true)
         .bytes(".google.bytestream.ReadResponse.data")
         .codec_path("crate::codec::BatchCodec")
         .generate_default_stubs(true)
