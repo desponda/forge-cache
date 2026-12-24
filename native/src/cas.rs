@@ -250,9 +250,9 @@ impl Cas {
     pub fn get(&self, digest: [u8; 32]) -> io::Result<Option<Vec<u8>>> {
         let size: Option<usize> = self
             .db
-            .query_row("SELECT bytes FROM objects WHERE digest=?", [digest], |r| {
-                r.get(0)
-            })
+            .prepare_cached("SELECT bytes FROM objects WHERE digest=?")
+            .map_err(Error::other)?
+            .query_row([digest], |r| r.get(0))
             .optional()
             .map_err(Error::other)?;
         let Some(size) = size else {
@@ -261,15 +261,15 @@ impl Cas {
         if size > OBJECT_LIMIT {
             return Err(corrupt());
         }
-        let mut data = Vec::with_capacity(size);
+        let mut data = Vec::new();
         let mut query = self
             .db
-            .prepare(
+            .prepare_cached(
                 "SELECT seq,offset,len,chunk FROM parts LEFT JOIN chunks ON chunk=digest
              WHERE object=? ORDER BY seq",
             )
             .map_err(Error::other)?;
-        let rows = query
+        let mut rows = query
             .query_map([digest], |r| {
                 Ok((
                     r.get::<_, usize>(0)?,
@@ -280,11 +280,22 @@ impl Cas {
                     },
                 ))
             })
-            .map_err(Error::other)?;
-        for (expected, row) in rows.enumerate() {
+            .map_err(Error::other)?
+            .enumerate();
+        while let Some((expected, row)) = rows.next() {
             let (seq, loc) = row.map_err(Error::other)?;
             if seq != expected || loc.len as usize > size - data.len() {
                 return Err(corrupt());
+            }
+            if seq == 0 {
+                // Segment::read verifies this same digest and returns exactly loc.len bytes.
+                if loc.len as usize == size && loc.digest == digest {
+                    if rows.next().is_some() {
+                        return Err(corrupt());
+                    }
+                    return self.payload.read(&loc).map(Some);
+                }
+                data.reserve_exact(size);
             }
             data.extend_from_slice(&self.payload.read(&loc)?);
         }
