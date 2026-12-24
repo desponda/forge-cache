@@ -2,7 +2,11 @@
 //! Mutable action keys have one fenced local authority per configuration.
 mod actions;
 mod cas;
+mod members;
+mod rebuild;
 mod repair;
+pub(crate) use members::enroll;
+pub(crate) use rebuild::rebuild;
 mod stream;
 
 use super::{Capabilities, Frontend, api, owner};
@@ -116,20 +120,24 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let address = listener.local_addr()?;
     let ports = layout(groups, address.port())?;
-    bind_layout(Path::new(dir), &ports)?;
+    let root = Path::new(dir);
+    bind_layout(root, &ports)?;
+    let guard = members::lock(root, false)?;
+    let membership = members::bootstrap(root, &ports).await?;
     let mut store = crate::open_local_store(dir)?;
     let (notify, failed) = tokio::sync::oneshot::channel();
     store.on_commit_failure(move || {
         let _ = notify.send(());
     });
-    let peers = connect(ports)?;
+    let peers = membership.connect(&ports)?;
+    drop(guard);
     let router = Cluster {
         shards: Arc::new(peers),
         actions: Cache::new(store),
     };
     println!("{address}");
     tokio::select! {
-        result = crate::serve(listener, router, false) => Ok(result?),
+        result = crate::serve(listener, router, None) => Ok(result?),
         Ok(()) = failed => Err("uncertain action commit, restart required".into()),
     }
 }
@@ -145,14 +153,13 @@ fn connect(ports: Vec<Ports>) -> Result<Vec<[Frontend; 3]>, Box<dyn Error>> {
                 .connect_timeout(Duration::from_secs(2));
             let owner = owner::Owner::new(endpoint, port);
             // Every destination shares the same body and transfer budgets.
-            let mut peer = match &pools {
+            let peer = match &pools {
                 None => Frontend::new(owner, false),
                 Some(first) => Frontend {
                     owner,
                     ..first.clone()
                 },
             };
-            peer.replica = true;
             pools.get_or_insert_with(|| peer.clone());
             triple.push(peer);
         }
@@ -166,6 +173,15 @@ pub(crate) async fn repair_one(
     key: [u8; 32],
     size: u64,
 ) -> Result<usize, Box<dyn Error>> {
+    let root = Path::new(dir);
+    let _guard = members::lock(root, true)?;
+    let ports = read_layout(dir)?;
+    let peers = members::Members::load(root, &ports)?.connect(&ports)?;
+    let members = &peers[shard_for(&key, ports.len())];
+    Ok(repair::repair(members, key, size).await?)
+}
+
+fn read_layout(dir: &str) -> Result<Vec<Ports>, Box<dyn Error>> {
     let path = Path::new(dir).join("placement.v1");
     if !path.symlink_metadata()?.is_file() {
         return Err("expected a cluster placement file".into());
@@ -184,9 +200,7 @@ pub(crate) async fn repair_one(
     if text != manifest(&validated)? {
         return Err("invalid placement revision or checksum".into());
     }
-    let group = validated[shard_for(&key, validated.len())];
-    let members = connect(vec![group])?;
-    Ok(repair::repair(&members[0], key, size).await?)
+    Ok(validated)
 }
 
 fn shard_for(key: &[u8; 32], groups: usize) -> usize {

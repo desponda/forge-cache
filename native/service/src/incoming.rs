@@ -250,3 +250,13 @@ mod admission_tests;
 
 // Trusted loopback role check, never an authorization credential.
 pub(crate) const REPLICA: &str = "x-forge-static-replica-v1";
+
+pub(crate) fn member_header(id: &[u8; 32]) -> hyper::header::HeaderValue {
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut encoded = [0; 64];
+    for (byte, pair) in id.iter().zip(encoded.as_chunks_mut::<2>().0) {
+        pair[0] = HEX[usize::from(byte >> 4)];
+        pair[1] = HEX[usize::from(byte & 15)];
+    }
+    hyper::header::HeaderValue::from_bytes(&encoded).expect("hex header")
+}

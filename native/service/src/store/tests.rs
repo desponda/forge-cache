@@ -972,3 +972,6 @@ mod pressure;
 
 #[path = "tests/budget.rs"]
 mod budget;
+
+#[path = "tests/identity.rs"]
+mod identity;
