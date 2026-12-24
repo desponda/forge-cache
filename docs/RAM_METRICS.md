@@ -6,7 +6,7 @@ The single-owner frontend can expose its [volatile read-cache](FRONTEND_RAM.md) 
 
 When enabled, the startup line includes `metrics=127.0.0.1:9093` alongside the gRPC address. A bad port or failed bind prevents startup. The port must be distinct from the owner's port and the frontend's gRPC port. The metrics option does not turn on payload caching. With a zero cache budget, every sample reads zero.
 
-Scrape the listener using `GET /metrics` and its loopback address as the Host header. The endpoint accepts HTTP/1 requests from trusted local clients. Cross-origin requests, a mismatched Host, and query strings are rejected. The seven fixed series expose aggregate counts without labels. The shared metrics transport caps response text at 16 KiB. The listener admits at most four concurrent connections, closes each after one request, and gives each connection five seconds. Excess connections are dropped. A scrape returns HTTP 503 with an empty body if the resident cache is busy updating its state.
+Scrape the listener using `GET /metrics` and its loopback address as the Host header. The endpoint accepts HTTP/1 requests from trusted local clients. Cross-origin requests, a mismatched Host, and query strings are rejected. The eight fixed series expose aggregate counts without labels. The shared metrics transport caps response text at 16 KiB. The listener admits at most four concurrent connections, closes each after one request, and gives each connection five seconds. Excess connections are dropped. A scrape returns HTTP 503 with an empty body if the resident cache is busy updating its state.
 
     curl --fail --silent --show-error http://127.0.0.1:9093/metrics
 
@@ -23,6 +23,7 @@ The endpoint returns the following Prometheus text series. All names have the pr
 | `verified_fills_total` | Counter | Eligible owner replies that reach successful EOF and pass full size and SHA-256 checks. Concurrent fills for one key each count. |
 | `failures_total` | Counter | Eligible owner reads that fail or are cancelled before the verified result enters the admission path. Includes dispatch errors, misses at the owner, malformed responses and timeouts during fill. |
 | `evictions_total` | Counter | Resident entries removed by the cache clock. |
+| `coalesced_joins_total` | Counter | Eligible cache misses that joined an existing [coalesced fill](RAM_COALESCING.md). Includes joined callers that later cancel. |
 
 A verified fill counts once per eligible owner reply, including a first reply held on [second-hit probation](RAM_ADMISSION.md) and a concurrent reply that finds the same key already resident. Resident admission occurs when a payload is added to the resident index. A probation marker does not charge either resident gauge or cause an eviction. An admission can replace another resident entry and leave the gauges at the same values.
 

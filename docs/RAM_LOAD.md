@@ -62,3 +62,26 @@ Successful pairs include `secondHitMinusFirstHit` with signed deltas for owner c
 ### Linux observations
 
 The release build at `3a52af2` ran on Linux ARM64 7.3.9 with four virtual CPUs, 4 GB RAM, tmpfs and Node 24.24.0. Two alternating pairs with `2 --mixed-v2` each cost four additional owner reads during hot warmup under second-hit admission. They saved 40 reads during the mixed scan and three in the final hot phase. Mixed-scan p99 fell by 0.93 and 0.45 ms. Cold-prelude p99 moved in opposite directions, down 1.45 ms and up 1.94 ms. Two pairs cannot establish a general latency improvement.
+
+## Overlapping cold fills v3
+
+Use `--shared-v3` to compare [frontend coalescing](RAM_COALESCING.md) off and on. Both trials use second-hit admission, a 1 MiB RAM budget and the same 33 MiB corpus. The default is one pair. Longer runs alternate the order, with a fresh owner and frontend for every trial.
+
+    node scripts/native-ram-load.mjs native/service/target/release/forge-service --shared-v3
+    node scripts/native-ram-load.mjs native/service/target/release/forge-service 6 --shared-v3 > ram-shared-v3.jsonl
+
+| Phase | Requests | Owner calls with coalescing off | Owner calls with coalescing on |
+| --- | ---: | ---: | ---: |
+| Single-reader cold baseline | 32 serial reads of 32 keys | 32 | 32 |
+| Overlapping cold waves | 64 waves of four reads of one new key each | 128–256 | 64–128 |
+| Distinct-key isolation | 9 four-reader waves of 36 new keys | 36 | 36 |
+
+The three phases use disjoint key sets. For a duplicate wave, second-hit admission without sharing needs at least two owner reads and can dispatch all four before publication. With sharing, calls arriving during the first verification can join it. Later calls can trigger a second verification and admit the key. Client and owner scheduling determine the observed counts within these bounds. The shared trial must record at least one join. The baseline and distinct-key phases require zero joins and zero resident hits.
+
+The harness checks every returned byte, counts owner calls from direct `origin` plus `joined` samples, and reconciles fills, failures and joins against the frontend counters. A caller can record an initial miss and find a resident on the registration recheck. Consequently, verified fills plus joins can be less than total misses. The workload reports per-phase throughput, p50, p95, p99 and sampled process RSS. On Linux it also records lifetime `VmHWM` for the owner, frontend and client at each phase boundary. These high-water values include startup and prior phases. The client process spans all pairs. On macOS the high-water field is null and sampled RSS remains available.
+
+The [scripted coalescing fixture](RAM_COALESCING.md#local-verification) measures the exact owner-call reduction with owner EOF held behind a gate. It checks cancellation independently of the real-owner timing replay. Repeated waves are bounded and exercise cold traffic, but this run does not establish a sustained RSS plateau or predict overlap under open-loop build traffic.
+
+### Linux shared-fill measurements
+
+Two alternating pairs with `2 --shared-v3` verified all 1,296 responses on an ARM64 Linux 7.3.9 VM with four virtual CPUs, 4 GB RAM, tmpfs, Node 24.24.0 and a release service. Duplicate waves used 256 owner calls per trial without sharing and 64 with sharing. The 32 serial reads and 36 distinct concurrent reads each made one call per request in both modes. Demand overlap and second-hit timing determine the savings on build traces.

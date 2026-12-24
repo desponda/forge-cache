@@ -87,3 +87,7 @@ An optional [second-hit policy](RAM_ADMISSION.md) remembers up to 4,096 digest a
 [Scrub](SCRUB.md) shares the bounded union walk with reconciliation. Its separate cursor prevents a read-only pass from advancing a repair job. It requires a reachable inventory on every member and verifies payloads without publishing repairs. [Batch reclamation](RECLAIM_BATCH.md) holds the offline locks across at most 16 pages and 64 victims. It reuses one audited reference map, commits each removal separately and drops locks before writing the report. A lost report requires retry from the original input cursor.
 
 [Mirror](MIRROR_METRICS.md) and [frontend](RAM_METRICS.md) counters share one loopback HTTP implementation with four connections per listener, fixed series and a 16 KiB response ceiling. A router must leave all configured member ports available during restarts.
+
+## Read concurrency
+
+The optional [frontend coalescer](RAM_COALESCING.md) shares one verified full read across eligible callers and retains a transfer permit per reader. [Router fallback](READ_FALLBACK.md) bounds the first-frame wait without simultaneous peer reads. [Parallel scrub](SCRUB_LOAD.md) works one digest at a time and falls back to serial verification when three buffers exceed 16 MiB.

@@ -4,6 +4,8 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+[Shared fills](RAM_LOAD.md) reduced duplicate owner calls and [early fallback](READ_FALLBACK.md) reduced the wait on a stopped primary in local trials. Next measure sustained foreground contention and concurrent cancellations on persistent volumes.
+
 [Offline batching](RECLAIM_BATCH.md) reduced audit work in two Linux pairs per profile. [Pinned inventory](ALLOCATION_LOAD.md) increased observed index allocation during churn. Next measure restart cost and cursor lifetime during sustained growth, including clean shutdown, abrupt process loss and one unavailable owner. Verify every acknowledged digest after repair with [live scrub](SCRUB.md).
 
 The [outage matrix](MATRIX.md) now covers multiple simultaneous failures across groups. The [growth estimator](ESTIMATE.md) measures logical transfer from pinned inventories. Next measure growth and repair under simultaneous foreground load with physical device pressure.

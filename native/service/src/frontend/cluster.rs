@@ -53,6 +53,7 @@ struct Cluster {
     shards: Arc<Vec<[Frontend; 3]>>,
     actions: Cache,
     tolerate_one: bool,
+    early_fallback: bool,
     rotation: Arc<rotation::Rotation>,
     placement: Arc<Placement>,
     metrics: Option<Arc<metrics::Metrics>>,
@@ -145,6 +146,11 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
             return Err(format!("{key} is unsupported on cluster routers").into());
         }
     }
+    let early_fallback = match crate::limit("FORGE_CLUSTER_READ_FALLBACK", 0)? {
+        0 => false,
+        1 => true,
+        _ => return Err("FORGE_CLUSTER_READ_FALLBACK must be 0 or 1".into()),
+    };
     let tolerate_one = match crate::limit("FORGE_MIRROR_ACKS", 3)? {
         2 => true,
         3 => false,
@@ -191,6 +197,7 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
     let recover = tolerate_one || !store.pending_repairs(None)?.is_empty();
     let router = Cluster {
         tolerate_one,
+        early_fallback,
         rotation: Arc::new(rotation::Rotation::new(peers.len())),
         metrics: inventory
             .as_ref()

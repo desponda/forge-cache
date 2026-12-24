@@ -59,6 +59,7 @@ jobs:
           node ../../scripts/native-config.mjs target/debug/forge-service
           node ../../scripts/native-mirror-metrics.mjs target/debug/forge-service
           node ../../scripts/native-ram-metrics.mjs target/debug/forge-service
+          node ../../scripts/native-ram-coalescing.mjs target/debug/forge-service
           node ../../scripts/native-scrub.mjs target/debug/forge-service
           node ../../scripts/native-maintenance-fences.mjs target/debug/forge-service
           node ../../scripts/native-reclaim-batch.mjs target/debug/forge-service
