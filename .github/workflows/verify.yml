@@ -53,6 +53,7 @@ jobs:
           node ../../scripts/native-grpc.mjs target/debug/forge-service
           node ../../scripts/native-admission.mjs target/debug/forge-service
           node ../../scripts/native-frontend.mjs target/debug/forge-service
+          node ../../scripts/native-ram.mjs target/debug/forge-service
           node ../../scripts/native-health.mjs target/debug/forge-service
           node ../../scripts/native-capacity.mjs target/debug/forge-service
           node ../../scripts/native-cluster.mjs target/debug/forge-service

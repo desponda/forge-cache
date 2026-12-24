@@ -53,3 +53,7 @@ Run `node tools/capacity.mjs 1 3 32 75` for 1 PB of unique encoded payload, thre
 ## Historical copies
 
 Limit [reclamation](RECLAIM.md) to offline, small dedicated CAS stores with original member directories. Repeated pages require repeated full audits. Validate power interruption, persistent volume behavior and time to reopen before automating cleanup.
+
+## Retained content
+
+[Frontend RAM](FRONTEND_RAM.md) defaults off. Verified copies can outlive owner eviction or access changes. Restart each frontend to purge them. Include in-flight reads, encoded buffers and allocator overhead when sizing memory. Validate sustained RSS and mixed workloads independently.

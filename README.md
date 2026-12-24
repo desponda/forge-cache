@@ -108,3 +108,5 @@ Start with [goals and milestones](docs/GOALS.md), [architecture](docs/ARCHITECTU
 See [owner capacity](docs/CAPACITY.md), [live mirror diagnostics](docs/HEALTH.md) and [single-owner Helm operations](docs/OPERATIONS.md) for sizing, inspection and recovery.
 
 After weighted expansion, [preview and reclaim historical manifests](docs/RECLAIM.md) offline.
+
+Enable [bounded frontend RAM caching](docs/FRONTEND_RAM.md) for frequently repeated reads on a single owner. Keep it disabled if owner eviction must immediately revoke access.
