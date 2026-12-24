@@ -22,9 +22,14 @@ REQUIRED_FILES = (
     "native/service/Cargo.toml",
     "native/service/Cargo.lock",
     "native/service/build.rs",
+    "native/service/src/lib.rs",
+    "native/service/src/main.rs",
+    "native/service/protocol/migration.proto",
     "native/service/ui/index.html",
     "native/service/ui/app.js",
     "native/service/ui/app.css",
+    "proto/build/bazel/remote/execution/v2/remote_execution.proto",
+    "proto/google/bytestream/bytestream.proto",
 )
 
 
@@ -84,8 +89,19 @@ def required_paths(tracked: list[str]) -> list[str]:
 
 
 def check(ignore_text: str, tracked: list[str]) -> list[str]:
+    absent, excluded = validate_context(ignore_text, tracked)
+    return sorted(absent + excluded)
+
+
+def validate_context(ignore_text: str, tracked: list[str]) -> tuple[list[str], list[str]]:
     rules = parse_rules(ignore_text)
-    return [path for path in required_paths(tracked) if not included(path, rules)]
+    tracked_set = set(tracked)
+    absent = sorted(path for path in REQUIRED_FILES if path not in tracked_set)
+    excluded = sorted(
+        path for path in required_paths(tracked)
+        if path in tracked_set and not included(path, rules)
+    )
+    return absent, excluded
 
 
 def tracked_paths(root: Path) -> list[str]:
@@ -106,13 +122,18 @@ def main() -> int:
     root = args.root.resolve()
     ignore = args.ignore if args.ignore.is_absolute() else root / args.ignore
     try:
-        missing = check(ignore.read_text(), tracked_paths(root))
+        absent, excluded = validate_context(ignore.read_text(), tracked_paths(root))
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:
         print(f"service context check: {exc}", file=sys.stderr)
         return 2
-    if missing:
-        print("excluded required Docker build inputs:")
-        for path in missing:
+    if absent or excluded:
+        if absent:
+            print("missing required tracked build inputs:")
+        for path in absent:
+            print(f"  {path}")
+        if excluded:
+            print("excluded required Docker build inputs:")
+        for path in excluded:
             print(f"  {path}")
         return 1
     print("service Docker build context includes all tracked production inputs")

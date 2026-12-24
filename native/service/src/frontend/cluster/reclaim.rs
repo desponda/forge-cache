@@ -8,15 +8,91 @@ use super::{
 use crate::{Store, existing_store, parse_hash};
 use forge_service::store::inventory::Entry;
 use sha2::{Digest, Sha256};
-use std::{error::Error, io, path::Path};
+use std::{
+    error::Error,
+    io::{self, Write},
+    path::Path,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-const MAX_VICTIMS: usize = 8;
+const MAX_PAGE_VICTIMS: usize = 8;
+const MAX_BATCH_VICTIMS: usize = 64;
+const MAX_BATCH_PAGES: usize = 16;
 
-struct ReclaimPage {
+struct ReclaimScan {
     victims: Vec<Entry>,
     scanned: usize,
+    pages: usize,
+    audited: bool,
     next: Option<[u8; 32]>,
+}
+
+struct ReclaimReport {
+    scan: ReclaimScan,
+    generation: u64,
+    port: u16,
+    scope: String,
+    batch: bool,
+    apply: bool,
+}
+
+impl ReclaimReport {
+    fn write(&self, mut output: impl Write) -> io::Result<()> {
+        self.write_lines(&mut output)
+            .and_then(|()| output.flush())
+            .map_err(|error| {
+                let outcome = if self.apply {
+                    format!("Apply committed {} removal(s)", self.scan.victims.len())
+                } else {
+                    "Preview completed without changes".into()
+                };
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "could not write reclaim report ({error}). {outcome}. Retry from the input cursor."
+                    ),
+                )
+            })
+    }
+
+    fn write_lines(&self, output: &mut impl Write) -> io::Result<()> {
+        let ReclaimScan {
+            victims,
+            scanned,
+            pages,
+            audited,
+            next,
+        } = &self.scan;
+        let next = next.map_or_else(
+            || "done".to_string(),
+            |key| format!("{}:{}", self.scope, hex_key(key)),
+        );
+        let mode = if self.apply { "apply" } else { "preview" };
+        for entry in victims {
+            writeln!(
+                output,
+                "digest={} size={}",
+                hex_key(entry.digest),
+                entry.size
+            )?;
+        }
+        write!(
+            output,
+            "mode={mode} generation={} source_port={} scanned={scanned} victims={} logical_bytes={}",
+            self.generation,
+            self.port,
+            victims.len(),
+            victims.iter().map(|entry| entry.size).sum::<u64>()
+        )?;
+        if self.batch {
+            write!(
+                output,
+                " pages={pages} source_audits={}",
+                u8::from(*audited)
+            )?;
+        }
+        writeln!(output, " next_cursor={next}")
+    }
 }
 
 fn hex_key(key: [u8; 32]) -> String {
@@ -39,18 +115,13 @@ fn reclaim_page(
     history: &[Placement],
     source: usize,
     budget: usize,
-    after: Option<[u8; 32]>,
     apply: bool,
-) -> Result<ReclaimPage> {
+    scan: &mut ReclaimScan,
+) -> Result<()> {
     let (current, previous) = history.split_last().ok_or("missing placement")?;
     let source_group = source / 3;
-    if owners[source].inventory()?.summary().actions != 0 {
-        return Err("reclaim source must be dedicated CAS".into());
-    }
-
-    let page = owners[source].cas_page_after(after)?;
+    let page = owners[source].cas_page_after(scan.next)?;
     let page_len = page.entries.len();
-    let mut victims = Vec::with_capacity(budget);
     let mut scanned = 0;
     let mut last = None;
     for entry in page.entries {
@@ -81,11 +152,12 @@ fn reclaim_page(
             }
         }
 
-        // Establish ownership once, only on pages containing a victim.
-        // Each durable removal updates the audited reference counts.
-        if victims.is_empty() {
+        // The source stays locked across pages. Each durable removal
+        // updates the map, so the first audit remains valid for the scan.
+        if !scan.audited {
             owners[source]
                 .enable_ownership_with_actions(|_| Err(io::Error::other("action on CAS source")))?;
+            scan.audited = true;
         }
         let found = if apply {
             owners[source].remove_dedicated_cas(entry.digest)
@@ -98,39 +170,94 @@ fn reclaim_page(
         if !found {
             return Err(format!("source lost selected object {hex}").into());
         }
-        victims.push(entry);
+        scan.victims.push(entry);
         #[cfg(all(debug_assertions, target_os = "linux"))]
-        if apply && victims.len() == 1 && std::env::var_os("FORGE_TEST_RECLAIM_PAUSE").is_some() {
-            use io::{Read, Write};
+        if apply
+            && scan.victims.len() == 1
+            && let Some(checkpoint) = std::env::var_os("FORGE_TEST_RECLAIM_PAUSE")
+        {
+            use io::Read;
 
             // The integration fixture kills this process while it still holds
-            // every lock and before it considers a second victim.
-            println!("reclaim_committed={hex}");
-            io::stdout().flush()?;
+            // every lock. Use a fresh regular file to signal the fixture.
+            writeln!(
+                std::fs::File::create_new(checkpoint)?,
+                "reclaim_committed={hex}"
+            )?;
             io::stdin().read_exact(&mut [0])?;
         }
-        if victims.len() == budget {
+        if scan.victims.len() == budget {
             break;
         }
     }
-    let next = last.filter(|_| page.more || scanned < page_len);
-    Ok(ReclaimPage {
-        victims,
-        scanned,
-        next,
-    })
+    scan.scanned += scanned;
+    scan.pages += 1;
+    scan.next = last.filter(|_| page.more || scanned < page_len);
+    Ok(())
+}
+
+fn reclaim_pages(
+    owners: &mut [Store],
+    history: &[Placement],
+    source: usize,
+    victims: usize,
+    pages: usize,
+    after: Option<[u8; 32]>,
+    apply: bool,
+) -> Result<ReclaimScan> {
+    if owners[source].inventory()?.summary().actions != 0 {
+        return Err("reclaim source must be dedicated CAS".into());
+    }
+    let mut scan = ReclaimScan {
+        victims: Vec::with_capacity(victims),
+        scanned: 0,
+        pages: 0,
+        audited: false,
+        next: after,
+    };
+    for _ in 0..pages {
+        reclaim_page(owners, history, source, victims, apply, &mut scan)?;
+        if scan.next.is_none() || scan.victims.len() == victims {
+            break;
+        }
+    }
+    Ok(scan)
 }
 
 pub(crate) fn reclaim(
     dir: &str,
     generation: u64,
     port: u16,
-    budget: usize,
+    limits: (usize, Option<usize>),
     cursor: &str,
     paths: &[String],
     apply: bool,
 ) -> Result<()> {
-    if !(1..=MAX_VICTIMS).contains(&budget) {
+    // The report owns only metadata. All storage and placement locks have
+    // been released before stdout can block or fail.
+    let report = run_reclaim(dir, generation, port, limits, cursor, paths, apply)?;
+    report.write(io::stdout().lock())?;
+    Ok(())
+}
+
+fn run_reclaim(
+    dir: &str,
+    generation: u64,
+    port: u16,
+    limits: (usize, Option<usize>),
+    cursor: &str,
+    paths: &[String],
+    apply: bool,
+) -> Result<ReclaimReport> {
+    let (victim_budget, page_budget) = limits;
+    if let Some(pages) = page_budget {
+        if !(1..=MAX_BATCH_VICTIMS).contains(&victim_budget) {
+            return Err("reclaim-batch victim budget must be 1 through 64".into());
+        }
+        if !(1..=MAX_BATCH_PAGES).contains(&pages) {
+            return Err("reclaim-batch page budget must be 1 through 16".into());
+        }
+    } else if !(1..=MAX_PAGE_VICTIMS).contains(&victim_budget) {
         return Err("reclaim victim budget must be 1 through 8".into());
     }
 
@@ -173,36 +300,116 @@ pub(crate) fn reclaim(
     }
 
     let history = members.placements(&base)?;
-    let ReclaimPage {
-        victims,
-        scanned,
-        next,
-    } = reclaim_page(&mut owners, &history, source, budget, after, apply)?;
-    let next = next.map_or_else(
-        || "done".to_string(),
-        |key| format!("{scope}:{}", hex_key(key)),
-    );
-    let mode = if apply { "apply" } else { "preview" };
-    for entry in &victims {
-        println!("digest={} size={}", hex_key(entry.digest), entry.size);
-    }
-    println!(
-        "mode={mode} generation={generation} source_port={port} scanned={scanned} victims={} logical_bytes={} next_cursor={next}",
-        victims.len(),
-        victims.iter().map(|entry| entry.size).sum::<u64>()
-    );
-    Ok(())
+    let scan = reclaim_pages(
+        &mut owners,
+        &history,
+        source,
+        victim_budget,
+        page_budget.unwrap_or(1),
+        after,
+        apply,
+    )?;
+    Ok(ReclaimReport {
+        scan,
+        generation,
+        port,
+        scope,
+        batch: page_budget.is_some(),
+        apply,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cas_dir::Dir;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::Duration;
 
     fn open(dirs: &[Dir], capacity: u64) -> Vec<Store> {
         dirs.iter()
             .map(|dir| Store::open(&dir.0, capacity, 1024, 4096).unwrap())
             .collect()
+    }
+
+    struct PausedOutput {
+        entered: Option<Sender<()>>,
+        resume: Receiver<()>,
+    }
+
+    impl Write for PausedOutput {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if let Some(entered) = self.entered.take() {
+                entered.send(()).unwrap();
+                self.resume.recv().unwrap();
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn blocked_reclaim_report_holds_no_cluster_locks() {
+        let actions = Dir::new();
+        let root = &actions.0;
+        let dir = root.to_str().unwrap();
+        let base = [[9101, 9102, 9103]];
+        super::super::bind_layout(root, &base).unwrap();
+        drop(crate::open_local_store(dir).unwrap());
+        let dirs: Vec<_> = (0..6).map(|_| Dir::new()).collect();
+        let paths: Vec<_> = dirs
+            .iter()
+            .map(|dir| dir.0.to_str().unwrap().to_owned())
+            .collect();
+        let ids = open(&dirs, 4096)
+            .iter_mut()
+            .map(|store| store.ensure_member_id().unwrap())
+            .collect();
+        {
+            let _placement = lock(root, false).unwrap();
+            Members {
+                ids,
+                generation: 2,
+                added: vec![([9201, 9202, 9203], 1)],
+            }
+            .publish(root, &base)
+            .unwrap();
+        }
+
+        for pages in [None, Some(2)] {
+            let (entered, waiting) = channel();
+            let (resume, paused) = channel();
+            std::thread::scope(|thread| {
+                let paths = &paths;
+                let reporting = thread.spawn(move || {
+                    let report =
+                        run_reclaim(dir, 2, 9101, (1, pages), "start", paths, false).unwrap();
+                    report
+                        .write(PausedOutput {
+                            entered: Some(entered),
+                            resume: paused,
+                        })
+                        .unwrap();
+                });
+                let reached_output = waiting.recv_timeout(Duration::from_secs(5));
+                let reopened = (|| -> Result<()> {
+                    let _placement = lock(root, false)?;
+                    let _actions = open_actions(dir)?;
+                    let _owners = paths
+                        .iter()
+                        .map(|path| existing_store(path))
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok(())
+                })();
+                let _ = resume.send(());
+                reporting.join().unwrap();
+                reached_output.unwrap();
+                reopened.unwrap();
+            });
+        }
     }
 
     #[test]
@@ -254,7 +461,7 @@ mod tests {
         };
 
         let mut owners = open(&dirs, capacity);
-        let Err(error) = reclaim_page(&mut owners, &history, 0, 2, None, true) else {
+        let Err(error) = reclaim_pages(&mut owners, &history, 0, 2, 1, None, true) else {
             panic!("expected third current replica to be missing");
         };
         assert!(error.to_string().contains("current replica 9"));
@@ -270,14 +477,14 @@ mod tests {
 
         let mut owners = open(&dirs, capacity);
         owners[8].put(moving[1].0, &moving[1].1).unwrap();
-        let page = reclaim_page(&mut owners, &history, 0, 2, None, false).unwrap();
+        let page = reclaim_pages(&mut owners, &history, 0, 2, 1, None, false).unwrap();
         assert_eq!(page.victims[0].digest, moving[1].0);
         assert!(page.next.is_none());
         assert_eq!(
             owners[0].get(moving[1].0, size).unwrap(),
             Some(moving[1].1.clone())
         );
-        let page = reclaim_page(&mut owners, &history, 0, 2, None, true).unwrap();
+        let page = reclaim_pages(&mut owners, &history, 0, 2, 1, None, true).unwrap();
         assert_eq!(page.victims.len(), 1);
         assert!(page.next.is_none());
         assert_eq!(segment.metadata().unwrap().len(), capacity);
@@ -313,14 +520,17 @@ mod tests {
                 result.unwrap();
             }
         }
-        let first = reclaim_page(&mut owners, &history, 0, 1, None, true).unwrap();
+        let first = reclaim_pages(&mut owners, &history, 0, 1, 1, None, true).unwrap();
         assert!(first.victims.is_empty());
         assert_eq!(first.scanned, 128);
         let cursor = first.next.unwrap();
-        let second = reclaim_page(&mut owners, &history, 0, 1, Some(cursor), true).unwrap();
+        let second = reclaim_pages(&mut owners, &history, 0, 1, 1, Some(cursor), true).unwrap();
         assert!(second.victims.is_empty());
         assert_eq!(second.scanned, 1);
         assert!(second.next.is_none());
+        let both = reclaim_pages(&mut owners, &history, 0, 1, 2, None, true).unwrap();
+        assert_eq!((both.scanned, both.pages), (129, 2));
+        assert!(both.victims.is_empty() && both.next.is_none() && !both.audited);
         assert_eq!(owners[0].inventory().unwrap().summary().objects, 129);
 
         // A valid object copied directly to a shard that never owned it is
@@ -329,7 +539,7 @@ mod tests {
         for owner in &mut owners[..4] {
             owner.put(foreign, &bytes).unwrap();
         }
-        let Err(error) = reclaim_page(&mut owners, &history, 3, 1, None, true) else {
+        let Err(error) = reclaim_pages(&mut owners, &history, 3, 1, 1, None, true) else {
             panic!("expected foreign copy to block reclamation");
         };
         assert!(error.to_string().contains("unexpected off-shard object"));

@@ -2,6 +2,7 @@
   {{- fail "Use a release name without dots for the headless Service" -}}
 {{- end -}}
 {{- $storage := .Values.storage -}}
+{{- $minFreeMiB := int64 $storage.minFreeMiB -}}
 {{- $cache := .Values.cache -}}
 {{- $inventory := .Values.inventory -}}
 {{- $retaining := ne $cache.retention "off" -}}
@@ -27,6 +28,9 @@
   {{- end -}}
   {{- if gt (add $cache.maxMiB $storage.reserveMiB) $capacity -}}
     {{- fail "cache.maxMiB plus storage.reserveMiB must fit in storage.size" -}}
+  {{- end -}}
+  {{- if ge $minFreeMiB $capacity -}}
+    {{- fail "storage.minFreeMiB must be smaller than storage.size" -}}
   {{- end -}}
   {{- if and (eq $storage.accessMode "ReadWriteOncePod") (not (semverCompare ">=1.29.0-0" .Capabilities.KubeVersion.Version)) -}}
     {{- fail "storage.accessMode ReadWriteOncePod requires Kubernetes 1.29 or later and a compatible CSI driver" -}}
@@ -142,6 +146,10 @@ spec:
               value: {{ int64 .Values.cache.maxObjects | quote }}
             - name: FORGE_MAX_PARTS
               value: {{ int64 .Values.cache.maxParts | quote }}
+            {{- if gt $minFreeMiB 0 }}
+            - name: FORGE_MIN_FREE_BYTES
+              value: {{ mul $minFreeMiB 1048576 | quote }}
+            {{- end }}
             {{- if $retaining }}
             - name: FORGE_RETENTION
               value: {{ $cache.retention | quote }}

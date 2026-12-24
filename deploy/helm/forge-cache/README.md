@@ -53,6 +53,7 @@ Apply a full set of overrides with `helm install build-rust deploy/helm/forge-ca
 | cache.retention | off | Experimental FIFO or second-chance replacement of unpinned CAS objects. See the operator runbook for admission limits. |
 | storage.size and storage.className | 8Gi and cluster default | Use local NVMe or a block volume supporting file locking and durable sync. Avoid shared network filesystems. |
 | storage.reserveMiB | 1 | Minimum difference between the generated claim request and the cache byte quota. Set a reserve based on measured overhead. |
+| storage.minFreeMiB | 0 | Runtime free-space threshold for new writes, in whole MiB. Zero disables sampling and omits `FORGE_MIN_FREE_BYTES`. Use an owner image that supports the setting. |
 | storage.accessMode | ReadWriteOnce | Choose ReadWriteOncePod for a fresh generated claim on a compatible CSI driver and Kubernetes 1.29 or later. |
 | storage.existingClaim | unset | Mount a dedicated writable claim instead of creating one. Check free space and UID/GID 1000 access yourself. |
 | storage.requireExistingStore | false | Require both native store files before the first owner start in a pod. |
@@ -66,6 +67,7 @@ Apply a full set of overrides with `helm install build-rust deploy/helm/forge-ca
 
 ## Lifecycle
 
+- `storage.minFreeMiB` checks available filesystem space before admitting a new write. The owner requires the threshold plus the input bytes charged to the segment or index. A low-space refusal returns `RESOURCE_EXHAUSTED` without triggering retention eviction. Reads remain available. The setting reserves no blocks. The chart checks the threshold against a generated claim request. For a supplied claim, verify capacity and writable headroom with the [offline sizing check](../../../docs/SIZING.md#byte-quota-and-pvc-overhead).
 - Every 15 seconds the readiness probe runs `forge-service check` inside the pod. It gives a loopback REAPI FindMissingBlobs call two seconds to complete, including connection setup. Both a hit and a miss pass. Persistent storage-worker saturation can make the pod unready. The probe reads the index without reading payload or recording recency. It cannot certify payload integrity, available capacity or durable writes. No liveness restart is configured.
 - If an index commit returns an error, the server exits with code 1. Check pod logs for `uncertain index commit`. Clients may lose in-flight calls. Investigate persistent storage errors before relying on a restarted pod.
 - The service accepts blobs up to 16 MiB and action results up to 1 MiB. Writes can fail at capacity. Monitor disk space and cache errors. Automatic eviction requires explicit retention opt-in.

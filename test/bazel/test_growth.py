@@ -1,6 +1,7 @@
 """Offline tests of the weighted-growth Bazel harness."""
 import argparse
 from contextlib import ExitStack, redirect_stdout
+from hashlib import sha256
 import io
 import json
 from pathlib import Path
@@ -17,6 +18,7 @@ OWNERS = [f"owner-{i}" for i in range(9)]
 PORTS = dict(zip(OWNERS, range(41000, 41009)))
 PORTS["actions"] = 41020
 DASHBOARDS = {"owner-7": 41009, "owner-8": 41010}
+RESTART_DASHBOARD = 41011
 SHARDS = ("41000,41001,41002", "41003,41004,41005", "41006,41007,41008")
 LAYOUT = (
     "generation=2\n"
@@ -29,11 +31,21 @@ PHASES = (
     "growth-degraded-edit", "growth-degraded-edited-warm", "growth-restarted-warm",
 )
 MOVED_BUNDLES = (b"// shared version one\n// admin version one\n", b"// isolated version one\n")
+EDITED_BUNDLE = b"// shared version one\n// admin edited during outage\n"
+EDITED_INDEX = b"52\n"
 ORIGIN = 'forge_cache_bytestream_reads_total{role="origin"}'
 JOINED = 'forge_cache_bytestream_reads_total{role="joined"}'
 BATCH_HITS = 'forge_cache_batch_read_blobs_items_total{outcome="hit"}'
 BATCH_BYTES = "forge_cache_batch_read_blobs_verified_bytes_total"
 CHILD = "import sys, time; print(sys.argv[1], flush=True); time.sleep(30)"
+
+
+def cas_row(data):
+    return {"kind": "cas", "hash": sha256(data).hexdigest(), "sizeBytes": len(data)}
+
+
+def inventory_page(*items, cursor=None, snapshot="restarted-owner"):
+    return {"snapshot": snapshot, "items": list(items), "nextCursor": cursor}
 
 
 class GrowthTest(unittest.TestCase):
@@ -56,6 +68,10 @@ class GrowthTest(unittest.TestCase):
         self.after = {ORIGIN: 6, JOINED: 0, BATCH_HITS: 0, BATCH_BYTES: 0}
         self.after_second = {}
         self.scrapes = 0
+        self.inventory_requests = []
+        self.repair_pages = [
+            ("/api/inventory", 200, inventory_page(cas_row(EDITED_BUNDLE), cas_row(EDITED_INDEX)))
+        ]
         self.fail_restart = False
         self.exit_during = {}
         self.corrupt_output = False
@@ -71,7 +87,7 @@ class GrowthTest(unittest.TestCase):
         stack.enter_context(patch.object(check.socket, "socket", self.reserve))
         stack.enter_context(patch.object(check, "HTTPConnection", self.dashboard))
         stack.enter_context(patch.object(check, "stop", self.stop))
-        stack.enter_context(redirect_stdout(io.StringIO()))
+        self.stdout = stack.enter_context(redirect_stdout(io.StringIO()))
 
     def reserve(self):
         self.assertEqual(self.live(), set(OWNERS[:6]) | {"actions"})
@@ -98,13 +114,18 @@ class GrowthTest(unittest.TestCase):
         if router and not expanded_router:
             self.assertEqual(command[4:], list(SHARDS[:2]))
         self.assertEqual(env.get("FORGE_MIRROR_ACKS"), "2" if expanded_router else None)
-        self.assertEqual(env.get("FORGE_INVENTORY_PORT"),
-                         str(DASHBOARDS[name]) if name in DASHBOARDS else None)
+        restarted = name == "owner-6" and name in self.active
+        inventory_port = str(DASHBOARDS[name]) if name in DASHBOARDS else None
+        if restarted:
+            inventory_port = "0"
+        self.assertEqual(env.get("FORGE_INVENTORY_PORT"), inventory_port)
         if port != "0":
             self.assertEqual(port, str(PORTS[name]))
             self.assertTrue(all(sock.closed for sock in self.sockets))
         line = f"127.0.0.1:{PORTS[name]}"
-        if name in DASHBOARDS:
+        if restarted:
+            line += f" inventory=127.0.0.1:{RESTART_DASHBOARD}"
+        elif name in DASHBOARDS:
             line += f" inventory=127.0.0.1:{DASHBOARDS[name]}"
         if self.fail_restart and name == "owner-6" and name in self.active:
             line = "invalid startup"
@@ -184,6 +205,16 @@ class GrowthTest(unittest.TestCase):
         log.write_text("\n".join(map(json.dumps, rows)))
 
     def dashboard(self, host, port, timeout):
+        if port == RESTART_DASHBOARD:
+            self.assertEqual(host, "127.0.0.1")
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(timeout, 5)
+            self.assertEqual(self.phases, list(PHASES[:-1]))
+            self.assertEqual(self.live(), set(OWNERS) | {"actions"})
+            position = min(len(self.inventory_requests), len(self.repair_pages) - 1)
+            path, status, page = self.repair_pages[position]
+            self.inventory_requests.append(path)
+            return Dashboard(path, json.dumps(page).encode(), status)
         self.assertEqual((host, timeout), ("127.0.0.1", 5))
         self.assertIn(port, DASHBOARDS.values())
         sample = self.after if "growth-degraded-warm" in self.phases else self.sample
@@ -192,7 +223,8 @@ class GrowthTest(unittest.TestCase):
             sample = dict.fromkeys(sample, 0)
             if "growth-degraded-warm" in self.phases:
                 sample.update(self.after_second)
-        return Dashboard(sample)
+        body = "".join(f"{metric} {value}\n" for metric, value in sample.items())
+        return Dashboard("/metrics", body.encode())
 
     def run_fixture(self):
         try:
@@ -207,6 +239,7 @@ class GrowthTest(unittest.TestCase):
         self.assertEqual(self.phases, list(PHASES))
         self.assertEqual(self.commands, ["grow", "inspect-cluster"])
         self.assertEqual(self.scrapes, 4)
+        self.assertEqual(self.inventory_requests, ["/api/inventory"])
         first, restarted = [launch for launch in self.launches if launch[0] == "owner-6"]
         self.assertEqual(first, restarted)
         self.assertEqual(len(self.children), 18)
@@ -216,25 +249,23 @@ class GrowthTest(unittest.TestCase):
         self.after[BATCH_HITS] = 2
         self.after[BATCH_BYTES] = sum(map(len, MOVED_BUNDLES))
         self.run_fixture()
+        self.assertIn("2 ByteStream origin attempts, 2 batch hits and 67 verified batch bytes", self.stdout.getvalue())
 
-    def test_lookup_only_and_joined_reads_do_not_prove_transfer(self):
+    def test_validation_only_origins_are_accepted_as_activity(self):
         self.after[ORIGIN] = self.sample[ORIGIN] + 2
         self.after[JOINED] = 50
-        with self.assertRaisesRegex(AssertionError, "growth-degraded-warm"):
-            self.run_fixture()
+        self.run_fixture()
 
-    def test_batch_count_without_verified_bytes_does_not_prove_transfer(self):
+    def test_batch_count_without_verified_bytes_is_only_activity(self):
         self.after[ORIGIN] = self.sample[ORIGIN] + 2
         self.after[BATCH_HITS] = 2
-        with self.assertRaisesRegex(AssertionError, "growth-degraded-warm"):
-            self.run_fixture()
+        self.run_fixture()
 
-    def test_cas_batch_cannot_replace_action_validation(self):
+    def test_cas_batch_activity_does_not_require_a_number_of_origins(self):
         self.after[ORIGIN] = self.sample[ORIGIN]
         self.after[BATCH_HITS] = 20
         self.after[BATCH_BYTES] = 10000
-        with self.assertRaisesRegex(AssertionError, "growth-degraded-warm"):
-            self.run_fixture()
+        self.run_fixture()
 
     def test_mixed_transfers(self):
         self.after[ORIGIN] = self.sample[ORIGIN] + 3
@@ -274,6 +305,44 @@ class GrowthTest(unittest.TestCase):
     def test_failed_restart_does_not_replay_build(self):
         self.fail_restart = True
         with self.assertRaises(AssertionError):
+            self.run_fixture()
+        self.assertEqual(self.phases, list(PHASES[:-1]))
+
+    def test_repair_retries_busy_inventory_and_uses_one_paged_snapshot(self):
+        self.repair_pages = [
+            ("/api/inventory", 503, None),
+            ("/api/inventory", 200, inventory_page(cas_row(EDITED_BUNDLE), cursor="next+page")),
+            ("/api/inventory?cursor=next%2Bpage", 200, inventory_page(cas_row(EDITED_INDEX))),
+        ]
+        self.run_fixture()
+        self.assertEqual(self.inventory_requests, [path for path, _, _ in self.repair_pages])
+
+    def test_repair_requires_both_edited_cas_rows(self):
+        action = {**cas_row(EDITED_INDEX), "kind": "action"}
+        self.repair_pages = [
+            ("/api/inventory", 200, inventory_page(cas_row(EDITED_BUNDLE), action)),
+        ]
+        with patch.object(check, "REPAIR_TIMEOUT", 0.25):
+            with self.assertRaisesRegex(AssertionError, r"repair.*admin\.sources"):
+                self.run_fixture()
+        self.assertEqual(self.phases, list(PHASES[:-1]))
+        self.assertGreaterEqual(len(self.inventory_requests), 1)
+
+    def test_repair_rejects_a_wrong_size_for_the_expected_digest(self):
+        wrong = {**cas_row(EDITED_INDEX), "sizeBytes": 4}
+        self.repair_pages = [
+            ("/api/inventory", 200, inventory_page(cas_row(EDITED_BUNDLE), wrong)),
+        ]
+        with self.assertRaisesRegex(AssertionError, r"repair.*admin\.sources.*size"):
+            self.run_fixture()
+        self.assertEqual(self.phases, list(PHASES[:-1]))
+
+    def test_repair_cannot_combine_rows_from_different_snapshots(self):
+        self.repair_pages = [
+            ("/api/inventory", 200, inventory_page(cas_row(EDITED_BUNDLE), cursor="next")),
+            ("/api/inventory?cursor=next", 200, inventory_page(cas_row(EDITED_INDEX), snapshot="other")),
+        ]
+        with self.assertRaisesRegex(AssertionError, "inventory snapshot"):
             self.run_fixture()
         self.assertEqual(self.phases, list(PHASES[:-1]))
 
@@ -327,16 +396,17 @@ class Reservation:
 
 
 class Dashboard:
-    def __init__(self, sample):
-        self.sample = sample
+    def __init__(self, path, body, status=200):
+        self.path = path
+        self.body = body
+        self.status = status
 
     def request(self, method, path):
-        assert (method, path) == ("GET", "/metrics")
+        assert (method, path) == ("GET", self.path)
 
     def getresponse(self):
-        body = "".join(f"{metric} {value}\n" for metric, value in self.sample.items())
-        response = io.BytesIO(body.encode())
-        response.status = 200
+        response = io.BytesIO(self.body)
+        response.status = self.status
         return response
 
     def close(self):

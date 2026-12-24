@@ -97,6 +97,21 @@ maintained_claim, _, _, _ = render(
 )
 assert maintained_claim == {**spec, "replicas": 0}
 
+# The runtime brake can intentionally stop writes before the logical quota.
+_, _, _, env = render("--set", "storage.minFreeMiB=7680,cache.retention=fifo")
+assert env["FORGE_MAX_BYTES"] == "1073741824"
+assert env["FORGE_MIN_FREE_BYTES"] == "8053063680"
+assert env["FORGE_RETENTION"] == "fifo"
+spec, _, _, env = render(
+    "--set", "storage.existingClaim=private-cache,storage.size=1024Mi,storage.minFreeMiB=2048",
+)
+assert "volumeClaimTemplates" not in spec
+assert env["FORGE_MIN_FREE_BYTES"] == "2147483648"
+_, _, _, env = render("--set", "storage.existingClaim=private-cache,storage.minFreeMiB=8796093022207")
+assert env["FORGE_MIN_FREE_BYTES"] == "9223372036853727232"
+_, _, _, env = render("--set", "storage.minFreeMiB=0")
+assert "FORGE_MIN_FREE_BYTES" not in env
+
 # Inventory alone scans occupancy without enabling reference tracking or eviction.
 _, _, _, env = render("--set", "inventory.enabled=true,inventory.port=9094,cache.maxParts=262145")
 assert env == {
@@ -261,6 +276,8 @@ invalid = [
     "storage.requireExistingStore=1", "storage.existingClaim=Invalid_Claim",
     "storage.accessMode=ReadWriteMany",
     "storage.reserveMiB=0",
+    "storage.minFreeMiB=-1", "storage.minFreeMiB=0.5", "storage.minFreeMiB=1Mi",
+    "storage.minFreeMiB=8796093022208",
     "probes.startupFailureThreshold=-1", "probes.startupFailureThreshold=721",
     "probes.liveness=true",
     "lifecycle.maintenance=1", "lifecycle.terminationGracePeriodSeconds=34",
@@ -281,6 +298,8 @@ refusals = [
     ("storage.size=1024Mi", "cache.maxMiB plus storage.reserveMiB"),
     ("cache.maxMiB=9000", "cache.maxMiB plus storage.reserveMiB"),
     ("storage.size=2Gi,storage.reserveMiB=1025", "cache.maxMiB plus storage.reserveMiB"),
+    ("storage.minFreeMiB=8192", "storage.minFreeMiB must be smaller than storage.size"),
+    ("storage.minFreeMiB=8193", "storage.minFreeMiB must be smaller than storage.size"),
     ("storage.size=9999999999Ti", "maximum representable capacity"),
     ("storage.existingClaim=private-cache,storage.reserveMiB=1024", "only be changed for generated claims"),
     ("storage.existingClaim=private-cache,storage.accessMode=ReadWriteOncePod", "only be changed for generated claims"),

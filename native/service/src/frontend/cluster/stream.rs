@@ -101,6 +101,20 @@ async fn collect(
 }
 
 impl Cluster {
+    async fn read_candidate(
+        &self,
+        group: usize,
+        member: usize,
+        key: [u8; 32],
+        size: u64,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(), Status> {
+        if let Some(metrics) = self.mirror_metrics(group) {
+            metrics.peers[member].read_attempts.add(1);
+        }
+        read_peer(&self.shards[group][member], key, size, bytes).await
+    }
+
     async fn stream_permit(&self) -> Result<OwnedSemaphorePermit, Status> {
         let pool = self.transport();
         transfer(&pool.transfers, &pool.transfer_waiters).await
@@ -123,8 +137,8 @@ impl Cluster {
         let mut bytes = Vec::with_capacity(size as usize);
         let mut skipped = false;
         let group = self.shard(&key);
-        for (member, peer) in self.shards[group].iter().enumerate() {
-            let read = read_peer(peer, key, size, &mut bytes);
+        for member in 0..self.shards[group].len() {
+            let read = self.read_candidate(group, member, key, size, &mut bytes);
             if let Err(error) = self.mirror(group, member, &mut skipped, read).await {
                 if self.tolerate_one && !skipped && error.code() == Code::NotFound {
                     skipped = true;
@@ -146,9 +160,16 @@ impl Cluster {
         let mut failure = Status::not_found("missing blob");
         let group = self.shard(&key);
         for member in self.rotation.order(group) {
-            let peer = &self.shards[group][member];
-            match read_peer(peer, key, size, &mut bytes).await {
-                Ok(_) => return Ok(bytes),
+            match self
+                .read_candidate(group, member, key, size, &mut bytes)
+                .await
+            {
+                Ok(()) => {
+                    if let Some(metrics) = self.mirror_metrics(group) {
+                        metrics.peers[member].read_selected_items.add(1);
+                    }
+                    return Ok(bytes);
+                }
                 Err(error) => {
                     self.observe_failure(group, member, &error);
                     if error.code() != Code::NotFound && failure.code() != Code::DataLoss {
@@ -218,6 +239,9 @@ impl ByteStream for Cluster {
         }
         if skipped {
             self.record(vec![(key, committed_size as u64)]).await?;
+            if let Some(metrics) = self.mirror_metrics(group) {
+                metrics.degraded_write_items.add(1);
+            }
         }
         Ok(Response::new(WriteResponse { committed_size }))
     }
