@@ -48,7 +48,9 @@ pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
             return Err(format!("{name} applies only to storage").into());
         }
     }
-    let ram = ram::Cache::configured(crate::limit("FORGE_FRONTEND_RAM_BYTES", 0)?)?;
+    let admission =
+        ram::Admission::parse(std::env::var_os("FORGE_FRONTEND_RAM_ADMISSION").as_deref())?;
+    let ram = ram::Cache::configured(crate::limit("FORGE_FRONTEND_RAM_BYTES", 0)?, admission)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let address = listener.local_addr()?;
     if address.port() == owner {

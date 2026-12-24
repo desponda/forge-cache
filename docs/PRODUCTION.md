@@ -65,3 +65,7 @@ A [live sweep](RECONCILE.md) observes independent owner revisions. Test concurre
 ## Stalled mirror limits
 
 [Connected-owner coverage](VERIFICATION.md#stalled-owner) uses process suspension on loopback. The first timeout and in-flight requests may still miss client deadlines. Measure false timeouts, queue capacity and traffic against slow disks before changing defaults.
+
+## Workload validation
+
+[Local load measurements](CLUSTER_LOAD.md) cover memory-backed storage on one host. Repeat the [reclamation comparison](RECLAIM_COST.md), [growth workload](PREFILL_IMPACT.md), [repair benchmark](REPAIR_LOAD.md) and [RAM comparison](RAM_LOAD.md) on dedicated devices before capacity planning.

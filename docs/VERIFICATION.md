@@ -690,3 +690,7 @@ Run `node scripts/native-reconcile.mjs native/service/target/debug/forge-service
 Run `node scripts/native-stall.mjs native/service/target/debug/forge-service` on Linux with Node 24. The fixture pauses a connected owner, acknowledges a batch after its deadline and checks a second batch, ByteStream upload, action publication, presence and upload status within four seconds total. It then pauses a second owner, requires refusal and verifies automatic recovery after resumption.
 
 In one ARM64 Linux VM debug run against `2e2dd3d`, the second batch alone took 5,012 ms and failed the budget. With cooldown the first request took 5,015 ms and the five subsequent operations took 68 ms combined. This is a deterministic process suspension scenario with tiny payloads. It provides no sustained throughput or tail latency estimate.
+
+## Workload suite
+
+Reproduce the [cluster and frontend trials](CLUSTER_LOAD.md) with the release executable. Use `node scripts/native-ram-admission.mjs native/service/target/debug/forge-service` for the [admission fixture](RAM_ADMISSION.md). Run `python3 -m unittest discover -s test/bazel -p 'test_*.py'` for offline checks and follow [Bazel weighted growth](BAZEL_GROWTH.md) for the live replay.

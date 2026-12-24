@@ -54,6 +54,7 @@ jobs:
           node ../../scripts/native-admission.mjs target/debug/forge-service
           node ../../scripts/native-frontend.mjs target/debug/forge-service
           node ../../scripts/native-ram.mjs target/debug/forge-service
+          node ../../scripts/native-ram-admission.mjs target/debug/forge-service
           node ../../scripts/native-health.mjs target/debug/forge-service
           node ../../scripts/native-capacity.mjs target/debug/forge-service
           node ../../scripts/native-cluster.mjs target/debug/forge-service
@@ -80,6 +81,8 @@ jobs:
           PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/check.py native/service/target/debug/forge-service
           PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/check.py native/service/target/debug/forge-service --cluster
           PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/check.py native/service/target/debug/forge-service --rolling-restart
+          python3 -m unittest discover -s test/bazel -p "test_*.py"
+          PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/check.py native/service/target/debug/forge-service --weighted-growth
       - run: npm run replay
       - run: npm run demo
       - run: npm run benchmark -- --ci

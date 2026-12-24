@@ -69,3 +69,7 @@ A [single-owner frontend](FRONTEND_RAM.md) can retain immutable full reads after
 ## Stalled storage owners
 
 A deadline failure creates a ten-second hint for a single pinned member. The [restart policy](decisions/0009-rolling-restarts.md) consumes the one permitted omission before dispatch in two-ack mode. Strict publication and background repair still contact every required member.
+
+## Scan-resistant RAM admission
+
+An optional [second-hit policy](RAM_ADMISSION.md) remembers up to 4,096 digest and size pairs after fully verified misses. It retains a payload only on a second verified fill while the marker survives. The default policy still admits the first verified reply when caching is enabled.
