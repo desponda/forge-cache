@@ -621,3 +621,23 @@ After success start all nine owners on their assigned ports. Restart the router 
     "$service" cluster "$ACTION_DIR" 9092 9101,9102,9103 9201,9202,9203 9301,9302,9303
 
 Check writes, presence and restored actions before resuming traffic. In case of failure keep all directories and inspect the committed generation, ports, weights and bucket counts with `"$service" inspect-cluster "$ACTION_DIR"`. The router rejects any port sequence inconsistent with the recovered membership. Never modify membership manually or reuse a nonempty destination. A pre-publication retry needs fresh directories. Preserve original data until the [migration limits](decisions/0008-weighted-growth.md) are understood.
+
+### Live prefill
+
+Use the same initial layout and new directories as [weighted growth](#weighted-growth). Start each existing standard owner with FORGE_PREFILL_SOURCE=1 before prefill. Enabling the option requires restarting those processes. Leave the router running. Keep the new directories private, initially empty and offline. Run one maintenance process at a time with the intended destination quotas.
+
+    service=native/service/target/release/forge-service
+    FORGE_PREFILL_MIB_PER_SECOND=64 "$service" prefill "$ACTION_DIR" 2 9301,9302,9303 4096 \
+      "$DIR_9301" "$DIR_9302" "$DIR_9303"
+
+Repeat with the same directories in order until budget_exhausted=false. The object budget accepts 1 through 65536. The optional rate accepts 1 through 4096 MiB/s and defaults to 64. A completed pass only means the cursors reached the end. Recent insertions may still need copying. Retry busy owners after the competing operation ends. If membership changes, use fresh destinations.
+
+Stop the router and all owners, then reconcile the staged triple using the existing source directories in placement order.
+
+    "$service" finish-growth "$ACTION_DIR" 2 9301,9302,9303 \
+      "$DIR_9101" "$DIR_9102" "$DIR_9103" "$DIR_9201" "$DIR_9202" "$DIR_9203" \
+      "$DIR_9301" "$DIR_9302" "$DIR_9303"
+
+Check the committed generation and restart as for weighted growth. The caught_up counter counts distinct moving digests that needed at least one target write during reconciliation. After uncertain publication, inspect the generation and ports before retrying. Keep all directories intact. Never reuse a prefilled triple for another generation. Disable source enumeration on ordinary restarts.
+
+The cluster fixture compares fresh and prefilled transfers. It copies one object, resumes for three and finds zero more on the next pass while issuing foreground reads and action lookups. The original cluster then accepts a five-byte write. Offline reconciliation catches that digest and verifies all five moving objects totaling 24 logical bytes per new replica. It also tests mismatched weights, reversed stage order, missing source opt-in, locked sources, restart and subsequent mirror replacement. These checks establish behavior. Measure elapsed downtime and contention separately before choosing a migration strategy.

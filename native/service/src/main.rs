@@ -16,6 +16,7 @@ mod frontend;
 mod incoming;
 mod inventory;
 mod metrics;
+mod migration;
 mod probe;
 mod updates;
 use tonic::{Request, Response, Status, transport::Server};
@@ -340,8 +341,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return probe::check((std::net::Ipv4Addr::LOCALHOST, 9092).into()).await;
     }
     match args.as_slice() {
-        [_, cmd, dir, weight, triple, paths @ ..] if cmd == "grow" => {
-            return frontend::cluster::grow(dir, weight.parse()?, triple, paths);
+        [_, cmd, dir, weight, triple, budget, a, b, c] if cmd == "prefill" => {
+            return frontend::cluster::prefill(
+                dir,
+                weight.parse()?,
+                triple,
+                budget.parse()?,
+                [a, b, c],
+            )
+            .await;
+        }
+        [_, cmd, dir, weight, triple, paths @ ..] if cmd == "grow" || cmd == "finish-growth" => {
+            return frontend::cluster::grow(
+                dir,
+                weight.parse()?,
+                triple,
+                paths,
+                cmd == "finish-growth",
+            );
         }
         [_, cmd, dir] if cmd == "inspect-cluster" => return frontend::cluster::inspect(dir),
         [_, cmd, dir, weight] if cmd == "plan-growth" => {
@@ -408,7 +425,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
     let [_, dir, port] = args.as_slice() else {
-        return Err("usage: forge-service DIR PORT | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | inspect-cluster ACTION_DIR | plan-growth ACTION_DIR WEIGHT | grow ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
+        return Err("usage: forge-service DIR PORT | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | inspect-cluster ACTION_DIR | plan-growth ACTION_DIR WEIGHT | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
     };
     let port: u16 = port.parse()?;
     let inventory_port = std::env::var_os("FORGE_INVENTORY_PORT");
@@ -419,6 +436,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("FORGE_TRACK_OWNERS must be 0 or 1".into()),
     };
     let policy = backend::policy(std::env::var_os("FORGE_RETENTION").as_deref())?;
+    let prefill = match limit("FORGE_PREFILL_SOURCE", 0)? {
+        0 => false,
+        1 if policy.is_none() => true,
+        _ => return Err("prefill requires a standard owner and a value of 0 or 1".into()),
+    };
     let mut store = open_store(dir)?;
     let replica = if policy.is_none() {
         Some(incoming::member_header(&store.ensure_member_id()?))
@@ -470,7 +492,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         println!("{address}");
     }
-    let server = serve(listener, cache, replica);
+    let catalog = prefill.then(|| migration::Catalog::new(cache.clone()));
+    let server = serve(listener, cache, replica, catalog);
     // A listening socket would keep passing TCP readiness on an unusable index.
     tokio::select! {
         result = server => Ok(result?),
@@ -483,6 +506,7 @@ async fn serve<T>(
     listener: TcpListener,
     cache: T,
     replica: Option<hyper::header::HeaderValue>,
+    catalog: Option<migration::Catalog>,
 ) -> Result<(), tonic::transport::Error>
 where
     T: ContentAddressableStorage
@@ -509,6 +533,11 @@ where
             api::action_cache_server::ActionCacheServer::new(cache.clone())
                 .max_decoding_message_size(2 << 20),
         )
+        .add_optional_service(catalog.map(|service| {
+            wire::forge::migration::v1::migration_server::MigrationServer::new(service)
+                .max_decoding_message_size(64)
+                .max_encoding_message_size(8192)
+        }))
         .add_service(CapabilitiesServer::new(cache.clone()))
         .add_service(
             ContentAddressableStorageServer::new(cache)

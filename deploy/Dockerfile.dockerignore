@@ -11,7 +11,8 @@
 !native/service/Cargo.lock
 !native/service/build.rs
 !native/service/src/*.rs
-!native/service/src/store/*.rs
+!native/service/src/**/*.rs
+!native/service/protocol/*.proto
 !proto/**
 !native/service/ui/index.html
 !native/service/ui/app.js

@@ -5,8 +5,10 @@ mod cas;
 mod growth;
 mod members;
 mod placement;
+mod prefill;
 pub(crate) use growth::{grow, inspect, plan};
 use placement::Placement;
+pub(crate) use prefill::prefill;
 mod rebuild;
 mod repair;
 pub(crate) use members::enroll;
@@ -117,6 +119,7 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
         "FORGE_TRACK_OWNERS",
         "FORGE_SHARE_READS",
         "FORGE_INVENTORY_PORT",
+        "FORGE_PREFILL_SOURCE",
     ] {
         if std::env::var_os(key).is_some() {
             return Err(format!("{key} is unsupported on cluster routers").into());
@@ -156,7 +159,7 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
     };
     println!("{address}");
     tokio::select! {
-        result = crate::serve(listener, router, None) => Ok(result?),
+        result = crate::serve(listener, router, None,None) => Ok(result?),
         Ok(()) = failed => Err("uncertain action commit, restart required".into()),
     }
 }
