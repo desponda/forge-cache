@@ -101,6 +101,16 @@ fn charge(remaining: &mut usize) -> Result<(), Status> {
     Ok(())
 }
 
+// Keep packed enum parsing out of the loop over ordinary digest entries.
+#[inline(never)]
+fn charge_packed(mut packed: &[u8], remaining: &mut usize) -> Result<(), Status> {
+    while !packed.is_empty() {
+        decode_varint(&mut packed).map_err(|_| Status::internal("invalid protobuf frame"))?;
+        charge(remaining)?;
+    }
+    Ok(())
+}
+
 // Only descend through known REAPI message fields. The schema below is acyclic.
 fn scan(schema: Schema, mut wire: &[u8], remaining: &mut usize) -> Result<(), Status> {
     let malformed = |_: prost::DecodeError| Status::internal("invalid protobuf frame");
@@ -126,11 +136,7 @@ fn scan(schema: Schema, mut wire: &[u8], remaining: &mut usize) -> Result<(), St
         wire = rest;
         let (repeated, child) = match (schema, tag) {
             (Schema::BatchRead, 3) => {
-                let mut packed = value;
-                while !packed.is_empty() {
-                    decode_varint(&mut packed).map_err(malformed)?;
-                    charge(&mut compressors)?;
-                }
+                charge_packed(value, &mut compressors)?;
                 continue;
             }
             (Schema::BatchReply, 1)
