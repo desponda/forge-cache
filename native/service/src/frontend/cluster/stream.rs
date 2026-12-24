@@ -355,7 +355,7 @@ impl ByteStream for Cluster {
             // Two owner commits can outlive a cancelled request whose
             // repair transaction never committed. A query is read-only.
             let pending = self
-                .actions
+                .local_actions()?
                 .run(move |store| {
                     store
                         .read()

@@ -18,6 +18,8 @@ A wrong storage member response fails the mirrored operation even in two-ack mod
 
 ## Horizontal architecture to validate
 
+[Local edges](EDGE.md) exercise multiple processes on one host. Require independent failure domains, authenticated routing and metadata quorum before relying on this topology for host loss. Measure latency and refusals alongside aggregate throughput.
+
 - **Request path.** Stateless REAPI front ends route by trust domain and digest to versioned virtual shards. Avoid a central service on each hit. Separate admission for reads, writes and maintenance. Use bounded streaming and cancellation throughout.
 - **Placement.** Spread shard replicas across hosts and configured rack or zone boundaries. Start with one deduplication domain per trust boundary. Evaluate co-locating manifests and chunks against network fan-out and lost deduplication. Track skew from hot keys and unequal drives.
 - **Metadata.** Use an established replicated consensus implementation per shard group for ownership epochs, manifest publication, leases and tombstones. Reject stale owners. Avoid cross-shard reference counting without a recovery protocol. Stage chunks before publication. Fence reclamation against concurrent publishers and readers. Prove safe orphan cleanup after interrupted commits.

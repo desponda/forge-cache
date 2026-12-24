@@ -252,6 +252,21 @@ impl Members {
     }
 }
 
+// Existing authorities only read the placement. Their exclusive database
+// lock still fences action publication. Enrollment must exclude all readers.
+pub(super) async fn open_authority(
+    dir: &Path,
+    base: &[Ports],
+    requested: &[Ports],
+) -> Result<(Members, File)> {
+    if dir.join(FILE).try_exists()? {
+        let guard = lock(dir, true)?;
+        return Ok((Members::load(dir, base)?, guard));
+    }
+    let guard = lock(dir, false)?;
+    Ok((bootstrap(dir, base, requested).await?, guard))
+}
+
 pub(super) async fn bootstrap(dir: &Path, ports: &[Ports], requested: &[Ports]) -> Result<Members> {
     if !dir.join(FILE).try_exists()? {
         // A failed first discovery may have persisted just the base map.

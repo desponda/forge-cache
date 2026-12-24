@@ -84,6 +84,12 @@ impl Capture {
     }
 }
 
+// A concurrent fork can inherit a fixture writer until exec even with
+// CLOEXEC. Keep this test-only gate around script creation and spawn,
+// never around a running subprocess or its capture loop.
+#[cfg(test)]
+pub(crate) static FIXTURE_EXEC: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub(crate) struct Process {
     child: Child,
     name: String,
@@ -113,6 +119,8 @@ impl Process {
                 .try_clone()
                 .map_err(|e| format!("{name}: open stderr: {e}"))?,
         };
+        #[cfg(test)]
+        let _guard = FIXTURE_EXEC.lock().unwrap();
         let child = command
             .process_group(0)
             .stdin(Stdio::null())

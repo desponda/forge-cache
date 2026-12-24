@@ -78,7 +78,7 @@ pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
     if shutdown.requested().await {
         return Ok(());
     }
-    let service = crate::serve(shutdown, listener, frontend, None, None);
+    let service = crate::serve(shutdown, listener, frontend, Default::default(), None);
     if let Some(port) = metrics_port {
         if port == owner {
             return Err("frontend metrics cannot bind the owner port".into());
@@ -139,6 +139,23 @@ impl Frontend {
             channel: self.owner.channel(&permit)?,
             permit,
         })
+    }
+
+    async fn action_channel(&self) -> Result<RequestChannel, Status> {
+        // Only an edge forwards actions to a pinned authority. Up to eight
+        // admitted unary calls may converge on the four shared outbound slots.
+        // Queue within the existing admission budget, never beyond it.
+        if self.replica.is_none() {
+            return self.unary_channel();
+        }
+        let permit = tokio::time::timeout(
+            Duration::from_millis(100),
+            self.unary.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| Status::resource_exhausted("action channel busy"))?
+        .map_err(|_| Status::unavailable("action channel closed"))?;
+        self.dispatch(permit)
     }
 
     fn cas(&self) -> Result<ContentAddressableStorageClient<RequestChannel>, Status> {
@@ -261,7 +278,8 @@ impl ActionCache for Frontend {
         request: Request<api::GetActionResultRequest>,
     ) -> Result<Response<api::ActionResult>, Status> {
         forward(
-            ActionCacheClient::new(self.unary_channel()?).get_action_result(request.into_inner()),
+            ActionCacheClient::new(self.action_channel().await?)
+                .get_action_result(request.into_inner()),
         )
         .await
     }
@@ -271,7 +289,7 @@ impl ActionCache for Frontend {
         request: Request<api::UpdateActionResultRequest>,
     ) -> Result<Response<api::ActionResult>, Status> {
         forward(
-            ActionCacheClient::new(self.unary_channel()?)
+            ActionCacheClient::new(self.action_channel().await?)
                 .update_action_result(request.into_inner()),
         )
         .await
