@@ -42,7 +42,23 @@ struct Cache {
     metrics: Option<Arc<metrics::BatchReads>>,
 }
 
+#[cfg(test)]
+#[path = "../../tests/support/cas_dir.rs"]
+mod cas_dir;
+
 impl Cache {
+    fn new(store: Store) -> Self {
+        Self {
+            flights: Arc::default(),
+            transfers: Arc::new(Semaphore::new(4)),
+            transfer_waiters: Arc::new(Semaphore::new(16)),
+            store: Arc::new(RwLock::new(store)),
+            slots: Arc::new(Semaphore::new(8)),
+            updates: Arc::default(),
+            metrics: None,
+        }
+    }
+
     async fn read_batch(
         &self,
         request: Request<api::BatchReadBlobsRequest>,
@@ -378,15 +394,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = failed.send(());
     });
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-    let mut cache = Cache {
-        flights: Arc::default(),
-        transfers: Arc::new(Semaphore::new(4)),
-        transfer_waiters: Arc::new(Semaphore::new(16)),
-        store: Arc::new(RwLock::new(store)),
-        slots: Arc::new(Semaphore::new(8)),
-        updates: Arc::default(),
-        metrics: None,
-    };
+    let mut cache = Cache::new(store);
     let address = listener.local_addr()?;
     if let Some(value) = inventory_port {
         let port = value

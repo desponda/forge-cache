@@ -211,3 +211,6 @@ mod tests {
         assert_eq!(waiting.available_permits(), 1);
     }
 }
+
+#[cfg(test)]
+mod reuse;
