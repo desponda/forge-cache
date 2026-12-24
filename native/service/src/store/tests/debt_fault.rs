@@ -24,7 +24,10 @@ fn queue_is_ordered_durable_and_idempotent() {
     );
     assert!(db.complete_repair(entry(15).0, 2).is_err());
     assert!(db.queue_repairs(&[entry(18), (entry(15).0, 2)]).is_err());
+    assert!(db.repair_pending(entry(15).0, 1).unwrap());
+    assert!(!db.repair_pending(entry(15).0, 2).unwrap());
     db.complete_repair(entry(15).0, 1).unwrap();
+    assert!(!db.repair_pending(entry(15).0, 1).unwrap());
     drop(db);
     let mut db = open();
     assert_eq!(

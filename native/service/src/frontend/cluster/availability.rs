@@ -30,6 +30,9 @@ impl Cluster {
     }
 
     pub(super) async fn record(&self, items: Vec<Item>) -> Result<(), Status> {
+        if items.len() > crate::ITEMS {
+            return Err(Status::resource_exhausted("too many degraded dependencies"));
+        }
         if items.is_empty() {
             return Ok(());
         }

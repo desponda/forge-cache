@@ -97,6 +97,21 @@ impl Store {
         self.commit(tx)
     }
 
+    /// A degraded upload-status reply may confirm only an acknowledged
+    /// upload with a matching durable recovery obligation.
+    pub fn repair_pending(&self, key: Key, size: u64) -> io::Result<bool> {
+        let tx = self.index()?.begin_read().map_err(Error::other)?;
+        let table = match tx.open_table(REPAIRS) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
+            Err(e) => return Err(Error::other(e)),
+        };
+        let Some(row) = table.get(&key).map_err(Error::other)? else {
+            return Ok(false);
+        };
+        Ok(checked(key, row.value())? == size)
+    }
+
     /// Fetch at most 16 entries strictly after the last attempted digest.
     /// Wrap to None after an empty page to include earlier insertions.
     pub fn pending_repairs(&self, after: Option<Key>) -> io::Result<Vec<(Key, u64)>> {

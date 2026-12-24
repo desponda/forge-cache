@@ -446,6 +446,12 @@ async function mirrorRestarts() {
   let router = await restart('0');
   await owners[0].stop();
   await batch(router, 'write', [left, right, left]);
+  // Simulate a disconnected upload after two commits but before durable
+  // repair enrollment. Status must not turn an unacknowledged prefix into
+  // a completed upload with no recovery work.
+  await upload(owners[1]);
+  await upload(owners[2]);
+  await assert.rejects(router.query({ resourceName }), { code: NOT_FOUND });
   assert.equal((await upload(router)).committedSize, large.digest.sizeBytes);
   const committed = [left, right, large];
   await missing(router, committed, []);

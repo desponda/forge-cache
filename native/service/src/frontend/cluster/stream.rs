@@ -241,6 +241,24 @@ impl ByteStream for Cluster {
                 return Err(Status::data_loss("unexpected replica size"));
             }
         }
+        if skipped {
+            // Two owner commits can outlive a cancelled request whose
+            // repair transaction never committed. A query is read-only.
+            let pending = self
+                .actions
+                .run(move |store| {
+                    store
+                        .read()
+                        .map_err(|_| Status::internal("action store unavailable"))?
+                        .repair_pending(key, size)
+                        .map_err(crate::storage_error)
+                })
+                .await?
+                .into_inner();
+            if !pending {
+                return Err(Status::not_found("retry upload to confirm replication"));
+            }
+        }
         Ok(Response::new(QueryWriteStatusResponse {
             committed_size: size as i64,
             complete: true,
