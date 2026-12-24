@@ -1,6 +1,11 @@
 use super::super::debt::REPAIRS;
 use super::*;
 use failed_sync::{Timing, inject};
+use std::{
+    sync::{RwLock, TryLockError, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
 
 fn entry(id: u32) -> (Key, u64) {
     let mut key = [0; 32];
@@ -135,5 +140,98 @@ fn uncertain_repair_updates_fence_until_reopen() {
             }
             assert_eq!(db.pending_repairs(None).unwrap(), after);
         }
+    }
+}
+
+#[test]
+fn failed_repair_insert_with_pinned_snapshot() {
+    let wait = Duration::from_secs(5);
+    let initial = [(entry(1).0, 7), (entry(2).0, 11)];
+    let batch = [(entry(3).0, 13), (entry(4).0, 17)];
+    let complete = [initial, batch].concat();
+    let action = digest(b"action");
+    let acknowledged = b"acknowledged result";
+    for timing in [Timing::Before, Timing::After] {
+        let dir = Dir::new();
+        let open = || Store::open(&dir.0, 1024, 4, 8).unwrap();
+        let mut db = open();
+        db.put_action(action, 6, b"old result").unwrap();
+        db.queue_repairs(&initial).unwrap();
+        let fault = inject(&mut db, &dir.0);
+        let reader = db.repair_reader().unwrap();
+        let snapshot = reader.snapshot().unwrap();
+        db.confirm_repair_reader(&reader).unwrap();
+        let store = RwLock::new(db);
+        let (scanning, entered) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let (attempting, attempted) = mpsc::channel();
+        thread::scope(|scope| {
+            let scan = scope.spawn(move || {
+                snapshot.counts(2, Instant::now() + 2 * wait, |key| {
+                    if *key == initial[0].0 {
+                        scanning.send(()).unwrap();
+                        paused.recv_timeout(wait).unwrap();
+                    }
+                    usize::from(key[3] & 1)
+                })
+            });
+            entered.recv_timeout(wait).unwrap();
+            // The diagnostic keeps its read transaction without holding the
+            // store lock. One action commits while the scan is paused.
+            let mut writer = store.try_write().unwrap();
+            writer.put_action(action, 6, acknowledged).unwrap();
+            let pending_action = scope.spawn(|| {
+                assert!(matches!(store.try_write(), Err(TryLockError::WouldBlock)));
+                attempting.send(()).unwrap();
+                store
+                    .write()
+                    .unwrap()
+                    .put_action(action, 6, b"later result")
+            });
+            attempted.recv_timeout(wait).unwrap();
+            fault.arm(1, timing);
+            assert!(writer.queue_repairs(&batch).is_err());
+            assert!(fault.fired(), "{timing:?}");
+            assert!(writer.confirm_repair_reader(&reader).is_err());
+            drop(writer);
+            let refused = pending_action.join().unwrap().unwrap_err();
+            assert!(refused.to_string().contains("uncertain index commit"));
+            resume.send(()).unwrap();
+            assert_eq!(
+                scan.join().unwrap().unwrap(),
+                [
+                    RepairCount {
+                        entries: 1,
+                        logical_bytes: 11
+                    },
+                    RepairCount {
+                        entries: 1,
+                        logical_bytes: 7
+                    },
+                ]
+            );
+        });
+        drop(reader);
+        drop(store);
+
+        let mut db = open();
+        let recovered = db.pending_repairs(None).unwrap();
+        assert!(
+            recovered == initial || recovered == complete,
+            "{timing:?}: {recovered:?}"
+        );
+        assert_eq!(db.get_action(action, 6).unwrap().unwrap(), acknowledged);
+        let audit = db.audit(None).unwrap();
+        assert_eq!(
+            (audit.actions, audit.action_bytes),
+            (1, acknowledged.len() as u64)
+        );
+        db.queue_repairs(&batch).unwrap();
+        assert_eq!(db.pending_repairs(None).unwrap(), complete);
+        db.put_action(action, 6, b"later result").unwrap();
+        drop(db);
+        let db = open();
+        assert_eq!(db.pending_repairs(None).unwrap(), complete);
+        assert_eq!(db.get_action(action, 6).unwrap().unwrap(), b"later result");
     }
 }

@@ -109,13 +109,14 @@ pub(crate) async fn estimate(
     let guard = lock(root, true)?;
     let base = read_layout(dir)?;
     let members = Members::snapshot(root, &base)?;
+    // Encoding replays the placement history. Release those maps before building the estimate.
+    let scope = CursorScope::new(&members.encode(&base)?, weight, group);
     let placements = members.placements(&base)?;
     let (current, previous) = placements.split_last().ok_or("missing placement")?;
     if group >= current.weights().len() {
         return Err("unknown estimate source group".into());
     }
     let proposed = current.append(weight)?;
-    let scope = CursorScope::new(&members.encode(&base)?, weight, group);
     let after = scope.after(cursor)?;
     let owners = members.connect(&base)?;
     let (rows, more) = union::page(&owners[group], after, max_rows).await?;

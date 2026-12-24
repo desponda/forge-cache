@@ -46,6 +46,7 @@ pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
         "FORGE_MAX_BYTES",
         "FORGE_MAX_PARTS",
         "FORGE_MAX_OBJECTS",
+        "FORGE_MIN_FREE_BYTES",
     ] {
         if std::env::var_os(name).is_some() {
             return Err(format!("{name} applies only to storage").into());

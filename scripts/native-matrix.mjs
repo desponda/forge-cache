@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -153,7 +153,7 @@ function connect(address, signal, remaining) {
     } catch (error) {
       signal.throwIfAborted();
       if (error.code !== UNAVAILABLE && error.code !== NOT_FOUND && error.code !== DEADLINE_EXCEEDED) throw error;
-      return { code: error.code };
+      return { code: error.code, details: error.details };
     }
   }
 
@@ -216,7 +216,6 @@ function probeMissing({ code, codes }) {
 
 const mixed = items => [items.at(-1), ...items];
 const ok = items => items.map(() => OK);
-const absent = items => items.map(() => NOT_FOUND);
 const actionKey = { actionDigest: digest(Buffer.from('forge-matrix-v1 action')) };
 const actionFor = (items, exitCode) => ({
   outputFiles: items.map(({ group, digest }) => ({ path: 'group-' + group + '.o', digest })),
@@ -232,7 +231,8 @@ async function run(acks, report) {
   const interrupt = name => controller.abort(Error('Interrupted by ' + name));
   process.once('SIGINT', interrupt);
   process.once('SIGTERM', interrupt);
-  const cluster = processes(root, acks, signal, () => Math.max(0, CASE_MS - (performance.now() - start)));
+  const remaining = () => Math.max(0, CASE_MS - (performance.now() - start));
+  const cluster = processes(root, acks, signal, remaining);
   const owners = groupIds.map(() => []);
   const ports = groupIds.map(() => []);
   const name = (group, member) => 'owner-' + group + '-' + member;
@@ -242,6 +242,8 @@ async function run(acks, report) {
     ports[group][member] = owner.port;
   };
   const acknowledged = new Map();
+  const denied = new Map();
+  const debt = new Map();
   const record = items => { for (const item of items) acknowledged.set(item.digest.hash, item); };
   const stable = groupIds.map(group => fixture(group, 'stable'));
   const invalid = fixture(0, 'invalid');
@@ -274,11 +276,56 @@ async function run(acks, report) {
     expectBatch(await router.read(request), ok(request));
     await assertAction();
   }
-  async function progress(label) {
+  async function progress(label, degraded = false) {
     const entries = controlGroups.map(group => fixture(group, 'control/' + label));
     await writeAck(entries);
+    if (degraded) for (const item of entries) debt.set(item.digest.hash, item);
     expectBatch(await router.read(entries), ok(entries));
     return entries.length;
+  }
+  async function diagnostic(command) {
+    return promisify(execFile)(binary, [command, join(root, 'actions')], {
+      cwd: root, env: { PATH: process.env.PATH }, signal,
+      timeout: Math.max(1, Math.min(4000, remaining())), killSignal: 'SIGKILL', maxBuffer: 32768
+    });
+  }
+  async function expectDebt() {
+    const groups = groupIds.map(group => {
+      const items = [...debt.values()].filter(item => item.group === group);
+      return { group, entries: items.length, logical_bytes: items.reduce((sum, item) => sum + item.data.length, 0) };
+    });
+    const expected = { version: 1, generation: '1', capacity: 65536, entries: debt.size, groups,
+      logical_bytes: groups.reduce((sum, group) => sum + group.logical_bytes, 0) };
+    const deadline = performance.now() + 6000;
+    for (;;) {
+      try {
+        const { stdout, stderr } = await diagnostic('repair-status');
+        assert.equal(stderr, '');
+        assert.deepEqual(JSON.parse(stdout), expected);
+        return expected.entries;
+      } catch (error) {
+        if (error.code !== 1 || error.stdout ||
+            !/repair status busy|action store busy or unavailable|cannot contact the live action authority/.test(error.stderr)) {
+          throw error;
+        }
+      }
+      assert.ok(performance.now() < deadline, 'repair status did not become ready');
+      await sleep(125, undefined, { signal });
+    }
+  }
+  async function auditDenied(items, unreachable) {
+    for (const item of items) {
+      assert.ok(!denied.has(item.digest.hash));
+      const copies = [NOT_FOUND, NOT_FOUND, NOT_FOUND];
+      for (const [member, owner] of owners[item.group].entries()) {
+        if (unreachable.some(([group, index]) => item.group === group && index === member)) continue;
+        const reply = await owner.read([item]);
+        assert.equal(reply.code, OK);
+        assert.ok([OK, NOT_FOUND].includes(reply.codes[0]));
+        copies[member] = reply.codes[0];
+      }
+      denied.set(item.digest.hash, { item, copies });
+    }
   }
   async function waitReady(items, deadline) {
     for (;;) {
@@ -296,7 +343,9 @@ async function run(acks, report) {
   try {
     report.phase = 'bootstrap';
     for (const group of groupIds) for (let member = 0; member < 3; member++) await boot(group, member);
-    router = await cluster.start('actions', '0', ports.map(triple => triple.join(',')));
+    const layout = ports.map(triple => triple.join(','));
+    const startRouter = (port = '0') => cluster.start('actions', port, layout);
+    router = await startRouter();
     const initial = [...mixed(stable), invalidWire];
     expectBatch(await router.write(initial), [...ok(initial.slice(0, -1)), INVALID_ARGUMENT]);
     record(stable);
@@ -309,11 +358,13 @@ async function run(acks, report) {
     }
 
     report.phase = 'simultaneous-single-outages';
-    await parallel([owners[0][2].crash(), owners[1][0].crash()]);
+    const singleOffline = [[0, 2], [1, 0]];
+    await parallel(singleOffline.map(([group, member]) => owners[group][member].crash()));
     const input = mixed(outage);
     if (acks === 2) {
       expectBatch(await router.write(input), ok(input));
       record(outage);
+      for (const item of outage.slice(0, 2)) debt.set(item.digest.hash, item);
       for (const [group, members] of [[0, [0, 1]], [1, [1, 2]]]) {
         for (const member of members) {
           expectBatch(await owners[group][member].read([outage[group]]), [OK]);
@@ -322,23 +373,27 @@ async function run(acks, report) {
       await publish(actionFor(outage, 7), OK);
     } else {
       expectUnavailable(await router.write(input));
+      await auditDenied(outage, singleOffline);
       await publish(actionFor(stable, 7), UNAVAILABLE);
     }
     report.singleOutages = { groups: [0, 1], mixedWriteCode: acks === 2 ? OK : UNAVAILABLE,
       mixedAcknowledged: acks === 2 ? outage.length : 0, actionUpdateCode: acks === 2 ? OK : UNAVAILABLE };
     await readStable();
-    if (groupCount === 4 || acks === 2) report.singleOutages.controlWrites = await progress('single');
+    if (groupCount === 4 || acks === 2) report.singleOutages.controlWrites = await progress('single', groupCount === 2);
 
     report.phase = 'same-group-double-outage';
     await owners[0][1].crash();
+    const doubleOffline = [...singleOffline, [0, 1]];
     expectUnavailable(await router.write(mixed(doubleDenied)));
+    await auditDenied(doubleDenied, doubleOffline);
     expectUnavailable(await router.find([stable[0], stable[1]]));
     await publish({ ...expectedAction, exitCode: 9 }, UNAVAILABLE);
     await readStable();
     if (acks === 2) expectBatch(await router.read(outage), ok(outage));
     report.doubleOutage = { group: 0, writeCode: UNAVAILABLE, presenceCode: UNAVAILABLE,
       actionUpdateCode: UNAVAILABLE, oldActionAvailable: true };
-    if (groupCount === 4 || acks === 2) report.doubleOutage.controlWrites = await progress('double');
+    if (groupCount === 4 || acks === 2) report.doubleOutage.controlWrites = await progress('double', groupCount === 2);
+    report.doubleOutage.repairEntries = await expectDebt();
 
     report.phase = 'swapped-owners';
     // Both real volumes remain live but are rejected at the other pinned endpoint.
@@ -347,19 +402,39 @@ async function run(acks, report) {
     ]);
     expectBatch(await swapped[0].write([ghost]), [OK]);
     expectBatch(await swapped[0].read([ghost]), [OK]);
+    const healthStdout = await diagnostic('cluster-health').then(() => {
+      assert.fail('cluster health accepted swapped stores');
+    }, error => {
+      assert.equal(error.code, 1, error.stderr || error.message);
+      return error.stdout;
+    });
+    const health = JSON.parse(healthStdout);
+    assert.equal(health.generation, 1);
+    const pinned = health.groups[0].owners.map(({ port, status }) => ({ port, status }));
+    assert.deepEqual(pinned, ports[0].map((port, member) => ({
+      port: Number(port), status: member === 0 ? 'ok' : 'identity_mismatch'
+    })));
+    // Reopen the same authority to eliminate the old router's outbound backoff.
+    await router.crash();
+    router = await startRouter(router.port);
     const wrongRead = await router.read([ghost, stable[1]]);
     assert.equal(wrongRead.code, OK);
     assert.ok([NOT_FOUND, UNAVAILABLE].includes(wrongRead.codes[0]), 'router read from an unpinned volume');
     assert.equal(wrongRead.codes[1], OK);
-    expectUnavailable(await router.write([swapDenied]));
+    const refusedSwap = await router.write([swapDenied]);
+    expectUnavailable(refusedSwap);
+    assert.equal(refusedSwap.details, 'wrong storage member');
     for (const owner of swapped) {
       expectBatch(await owner.read([stable[0], swapDenied]), [OK, NOT_FOUND]);
       if (acks === 2) expectBatch(await owner.read([outage[0]]), owner === swapped[0] ? [OK] : [NOT_FOUND]);
     }
+    await auditDenied([swapDenied], doubleOffline);
     await publish({ ...expectedAction, exitCode: 11 }, UNAVAILABLE);
     report.swappedOwners = { group: 0, members: [1, 2], routerGhostCode: wrongRead.codes[0],
-      writeCode: UNAVAILABLE, actionUpdateCode: UNAVAILABLE, targetedWritesOnSwappedOwners: 0 };
-    if (groupCount === 4 || acks === 2) report.swappedOwners.controlWrites = await progress('swapped');
+      writeCode: UNAVAILABLE, actionUpdateCode: UNAVAILABLE, targetedWritesOnSwappedOwners: 0,
+      pinnedStatuses: pinned.map(owner => owner.status), refusalDetails: refusedSwap.details };
+    if (groupCount === 4 || acks === 2) report.swappedOwners.controlWrites = await progress('swapped', groupCount === 2);
+    report.swappedOwners.repairEntries = await expectDebt();
     await parallel(swapped.map(owner => owner.crash()));
 
     report.phase = 'automatic-healing';
@@ -412,8 +487,10 @@ async function run(acks, report) {
     const entries = [...acknowledged.values(), invalid, unseen];
     report.verifiedCopies = 0;
     report.verifiedAbsences = 0;
+    report.deniedAudit = { digests: denied.size, copies: 0, absences: 0 };
+    const rejected = [...denied.values()];
     for (const group of groupIds) {
-      for (const owner of owners[group]) {
+      for (const [member, owner] of owners[group].entries()) {
         for (let i = 0; i < entries.length; i += 32) {
           const chunk = entries.slice(i, i + 32);
           const expected = chunk.map(item => item.group === group && acknowledged.has(item.digest.hash) ? OK : NOT_FOUND);
@@ -421,6 +498,10 @@ async function run(acks, report) {
           report.verifiedCopies += expected.filter(code => code === OK).length;
           report.verifiedAbsences += expected.filter(code => code === NOT_FOUND).length;
         }
+        const expected = rejected.map(({ item, copies }) => item.group === group ? copies[member] : NOT_FOUND);
+        expectBatch(await owner.read(rejected.map(({ item }) => item)), expected);
+        report.deniedAudit.copies += expected.filter(code => code === OK).length;
+        report.deniedAudit.absences += expected.filter(code => code === NOT_FOUND).length;
       }
     }
     assert.equal(report.verifiedCopies, 3 * acknowledged.size);

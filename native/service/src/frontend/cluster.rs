@@ -137,6 +137,7 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
         "FORGE_TRACK_OWNERS",
         "FORGE_SHARE_READS",
         "FORGE_PREFILL_SOURCE",
+        "FORGE_MIN_FREE_BYTES",
     ] {
         if std::env::var_os(key).is_some() {
             return Err(format!("{key} is unsupported on cluster routers").into());
@@ -189,7 +190,7 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
         actions: Cache::new(store),
         placement: Arc::new(placement),
     };
-    if let Err(error) = repair_status::start(root, membership.generation, &router) {
+    if let Err(error) = repair_status::start(root, &ports, &membership, &router) {
         eprintln!("repair status listener unavailable ({error})");
     }
     drop(guard);

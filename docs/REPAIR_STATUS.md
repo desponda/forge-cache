@@ -6,7 +6,7 @@ Run the command with the active router's action directory, from the same Linux h
 forge-service repair-status "$ACTION_DIR"
 ```
 
-The router answers over an abstract Unix socket named from the action directory's device and inode. Both sides check the kernel-reported peer UID. The command validates the immutable base layout and the membership published by atomic rename, then checks the response's generation against that membership. It acquires no placement lock. The router uses its existing redb handle and opens and scans one read transaction outside the store lock. No TCP listener, token, socket file or second action store handle is involved.
+The router answers over an abstract Unix socket named from the action directory's device and inode. Both sides check the kernel-reported peer UID. The command validates the immutable base layout and the membership published by atomic rename. It checks the reply's generation and membership fingerprint against that snapshot. A replacement action directory can have the same generation and a different membership. The fingerprint stays on the private socket and the command prints only the status report. Use the CLI and router from the same build. The command acquires no placement lock. The router uses its existing redb handle and opens and scans one read transaction outside the store lock. No TCP listener, token, socket file or second action store handle is involved.
 
 Exit 0 prints one versioned JSON object.
 
@@ -31,9 +31,10 @@ From a clean checkout on Linux with Rust and Node 24, run:
 
 ```sh
 cargo test --locked --manifest-path native/service/Cargo.toml repair_snapshot
+cargo test --locked --manifest-path native/service/Cargo.toml repair_status_rejects_replaced_directory
 cargo build --locked --manifest-path native/service/Cargo.toml
 npm ci --ignore-scripts
 node scripts/native-repair-status.mjs native/service/target/debug/forge-service
 ```
 
-The Rust fixtures check an empty queue, duplicate admission, snapshot isolation, independent group totals, a damaged queue row and occupancy at and beyond capacity. A scan paused between records must let an action-store write proceed. The process fixture creates two groups, queues distinct known sizes during paired owner outages, checks duplicate accounting and reads acknowledged bytes through the active router. It kills and restarts the router with a nonreading client attached and verifies that an identically named ordinary file survives. It holds the diagnostic address open across startup, pauses a diagnostic client and checks action writes before and after the address becomes available. Eight concurrent polls run alongside additional action writes. The fixture then restores owners one group at a time and verifies the repaired bytes directly. It also checks an inactive router and damaged membership in the disposable directory.
+The Rust fixtures check an empty queue, duplicate admission, snapshot isolation, independent group totals, a damaged queue row and occupancy at and beyond capacity. A scan paused between records must let an action-store write proceed. The membership fixture replaces a disposable action directory after validation with a different directory at the same generation. It requires rejection of the old snapshot and checks that a fresh snapshot yields the unchanged public report without the fingerprint. The process fixture creates two groups, queues distinct known sizes during paired owner outages, checks duplicate accounting and reads acknowledged bytes through the active router. It kills and restarts the router with a nonreading client attached and verifies that an identically named ordinary file survives. It holds the diagnostic address open across startup, pauses a diagnostic client and checks action writes before and after the address becomes available. Eight concurrent polls run alongside additional action writes. The fixture then restores owners one group at a time and verifies the repaired bytes directly. It also checks an inactive router and damaged membership in the disposable directory.

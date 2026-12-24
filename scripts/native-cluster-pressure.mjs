@@ -45,7 +45,9 @@ function onShard(name, group) {
   }
   assert.fail('fixture could not form a digest for group ' + group);
 }
-const healthy = ['seed', 'batch', 'stream'].map(name => onShard('independent-' + name, 0));
+const healthy = ['seed', 'batch', 'stream', 'mixed-batch', 'mixed-stream']
+  .map(name => onShard('independent-' + name, 0));
+const mixedDenied = ['batch', 'stream'].map(name => onShard('combined-refusal-' + name, 1));
 const offline = onShard('transport-control', 1);
 const partial = Buffer.concat([prefix.data, denied[0].data.subarray(0, chunk / 2)]);
 const digests = items => items.map(item => item.digest);
@@ -83,6 +85,7 @@ async function start(dir, fixture, signal, port, peers, fault) {
       child.unref();
       throw new Error(dir + ' did not exit after SIGKILL');
     }
+    return outcome;
   }
   const stop = () => stopping ??= terminate();
   fixture.add(stop);
@@ -154,6 +157,40 @@ async function waitUntil(check, description, signal) {
   assert.fail('Timed out waiting for ' + description);
 }
 
+function debtFor(items) {
+  const logicalBytes = items.reduce((sum, item) => sum + item.data.length, 0);
+  return { version: 1, generation: '1', capacity: 65536, entries: items.length,
+    logical_bytes: logicalBytes, groups: [{ group: 0, entries: 0, logical_bytes: 0 },
+      { group: 1, entries: items.length, logical_bytes: logicalBytes }] };
+}
+
+async function expectDebt(actions, items, signal, draining = []) {
+  const wanted = debtFor(items);
+  const deadline = performance.now() + 6000;
+  for (;;) {
+    signal.throwIfAborted();
+    try {
+      const { stdout, stderr } = await promisify(execFile)(binary, ['repair-status', actions], {
+        env, signal, timeout: 2500, killSignal: 'SIGKILL', maxBuffer: 8192
+      });
+      assert.equal(stderr, '');
+      const actual = JSON.parse(stdout);
+      if (!draining.length || actual.entries === wanted.entries) {
+        assert.deepEqual(actual, wanted);
+        return;
+      }
+      assert.deepEqual(actual, debtFor(draining));
+    } catch (error) {
+      if (error.code !== 1 || error.stdout ||
+          !/repair status busy|action store busy or unavailable|cannot contact the live action authority/.test(error.stderr)) {
+        throw error;
+      }
+    }
+    assert.ok(performance.now() < deadline, 'repair status did not reach its expected state');
+    await delay(125, undefined, { signal });
+  }
+}
+
 async function exercise(fault) {
   const root = mkdtempSync(join(tmpdir(), 'forge-cluster-pressure-'));
   const fixture = new Set();
@@ -161,6 +198,10 @@ async function exercise(fault) {
   const { signal } = controller;
   const stopAll = () => { for (const stop of fixture) void stop().catch(() => {}); };
   const interrupt = () => { process.exitCode = 1; controller.abort(); stopAll(); };
+  const caseTimer = setTimeout(() => {
+    controller.abort(new Error(fault + ' case exceeded its time budget'));
+    stopAll();
+  }, 65000);
   process.on('exit', stopAll);
   process.once('SIGINT', interrupt);
   process.once('SIGTERM', interrupt);
@@ -171,9 +212,13 @@ async function exercise(fault) {
       owners.push(await start(dir, fixture, signal, '0', [], i === 5 ? fault : undefined));
     }
     const [other, affected] = [owners.slice(0, 3), owners.slice(3)];
+    const healthyWrites = healthy.slice(0, fault === 'quota' ? healthy.length : 3);
+    const refused = fault === 'quota' ? [...denied, ...mixedDenied] : denied;
     const failed = affected[2]; // Both preceding replicas commit before the injected failure.
-    const router = await start(join(root, 'actions'), fixture, signal, '0',
-      [other, affected].map(group => group.map(peer => peer.port).join(',')));
+    const actions = join(root, 'actions');
+    const layout = [other, affected].map(group => group.map(peer => peer.port).join(','));
+    const startRouter = (port = '0') => start(actions, fixture, signal, port, layout);
+    let router = await startRouter();
     const payload = join(dirs[5], 'payload.v1.seg');
 
     await batch(router, 'update', [prefix, healthy[0]]);
@@ -200,8 +245,6 @@ async function exercise(fault) {
     // A second write to the still-connected pressured owner must also fail.
     if (fault === 'quota') await batch(router, 'update', [denied[0]], [error]);
     else await assert.rejects(batch(router, 'update', [denied[0]]), { code: error });
-    for (const peer of other) await batch(peer, 'read', healthy);
-    await batch(router, 'read', [prefix, ...healthy]);
     for (const peer of affected.slice(0, 2)) await batch(peer, 'read', [prefix, ...denied]);
     assert.equal(failed.child.exitCode, null);
     assert.equal(failed.child.signalCode, null);
@@ -211,45 +254,85 @@ async function exercise(fault) {
     assert.equal(statSync(payload).size, stored.length);
     assert.deepEqual(readFileSync(payload), stored);
 
+    if (fault === 'quota') {
+      const middlePort = affected[1].port;
+      assert.equal((await affected[1].stop()).signal, 'SIGKILL');
+      // The first owner can commit, the middle owner is disconnected, and
+      // the last owner is still serving but rejects new payload bytes.
+      await batch(router, 'update', [mixedDenied[0], healthy[3]], [RESOURCE_EXHAUSTED, OK]);
+      await Promise.all([
+        assert.rejects(upload(router, mixedDenied[1]), { code: RESOURCE_EXHAUSTED }),
+        upload(router, healthy[4])
+      ]);
+      await batch(affected[0], 'read', [prefix, ...mixedDenied]);
+      await batch(failed, 'read', [prefix, ...mixedDenied], [OK, NOT_FOUND, NOT_FOUND]);
+      assert.deepEqual(readFileSync(payload), prefix.data);
+      await expectMissing(router, [prefix, ...mixedDenied], mixedDenied);
+      await expectDebt(actions, [], signal);
+      affected[1] = await start(dirs[4], fixture, signal, middlePort, []);
+      await batch(affected[1], 'read', [prefix, ...denied, ...mixedDenied],
+        [OK, OK, OK, NOT_FOUND, NOT_FOUND]);
+      assert.equal((await router.stop()).signal, 'SIGKILL');
+      router = await startRouter(router.port);
+      await expectMissing(router, [prefix, ...refused], refused);
+    } else {
+      await expectDebt(actions, [], signal);
+    }
+    for (const peer of other) await batch(peer, 'read', healthyWrites);
+    await batch(router, 'read', [prefix, ...healthyWrites]);
+
     await failed.stop();
     const query = item => router.query({ resourceName: uploadName(item) });
-    for (const item of denied) await assert.rejects(query(item), { code: NOT_FOUND });
+    for (const item of refused) await assert.rejects(query(item), { code: NOT_FOUND });
     // The same router can acknowledge a real transport outage and enroll
     // repair for a fresh digest. The rejected inputs have no such enrollment.
     await upload(router, offline);
     assert.deepEqual(await query(offline), { committedSize: offline.digest.sizeBytes, complete: true });
+    await expectDebt(actions, [offline], signal);
 
     if (fault === 'fsize') {
       const { stdout } = await promisify(execFile)(binary, ['maintenance', 'trim', dirs[5]], {
-        env, cwd: dirs[5], timeout: 8000, killSignal: 'SIGKILL', maxBuffer: 4096
+        env, signal, cwd: dirs[5], timeout: 8000, killSignal: 'SIGKILL', maxBuffer: 4096
       });
       assert.equal(stdout.trim(), 'reclaimed_bytes=' + chunk / 2);
       assert.deepEqual(readFileSync(payload), prefix.data);
     }
 
     const recovered = await start(dirs[5], fixture, signal, failed.port, []);
-    await batch(recovered, 'read', [prefix, ...denied], [OK, NOT_FOUND, NOT_FOUND]);
+    await batch(recovered, 'read', [prefix, ...refused], [OK, ...refused.map(() => NOT_FOUND)]);
     // The other two contain both blobs. Missing replies demonstrate that the
     // router can reach the reopened member before the explicit client retry.
     await waitUntil(async () => {
       const { missingBlobDigests } = await router.find({ digestFunction: 1, blobDigests: digests(denied) });
-      return missingBlobDigests.length === denied.length;
+      if (!missingBlobDigests.length) return false;
+      assert.deepEqual(missingBlobDigests, digests(denied));
+      return true;
     }, 'router contact with the reopened owner', signal);
+    if (fault === 'quota') await batch(affected[1], 'read', mixedDenied, [NOT_FOUND, NOT_FOUND]);
     await batch(router, 'update', [denied[0]]);
     await upload(router, denied[1]);
-    for (const peer of [...affected.slice(0, 2), recovered]) await batch(peer, 'read', [prefix, ...denied]);
-    await batch(router, 'read', [prefix, ...denied, ...healthy]);
-    assert.deepEqual(await query(denied[1]), { committedSize: denied[1].digest.sizeBytes, complete: true });
+    if (fault === 'quota') {
+      await batch(router, 'update', [mixedDenied[0]]);
+      await upload(router, mixedDenied[1]);
+    }
+    for (const peer of [...affected.slice(0, 2), recovered]) await batch(peer, 'read', [prefix, ...refused]);
+    await batch(router, 'read', [prefix, ...refused, ...healthyWrites]);
+    for (const item of refused) {
+      assert.deepEqual(await query(item), { committedSize: item.digest.sizeBytes, complete: true });
+    }
     await waitUntil(async () => {
       const { missingBlobDigests } = await recovered.find({ blobDigests: digests([offline]) });
       return missingBlobDigests.length === 0;
     }, 'repair of the acknowledged transport control', signal);
     for (const peer of [...affected.slice(0, 2), recovered]) await batch(peer, 'read', [offline]);
+    await expectDebt(actions, [], signal, [offline]);
 
     console.log(JSON.stringify({ fault, refused: error, deniedObjects: denied.length,
-      unaffectedObjects: healthy.length, verifiedCopiesAfterRetry: 3,
+      mixedDeniedObjects: refused.length - denied.length, unaffectedObjects: healthyWrites.length,
+      verifiedCopiesAfterRetry: 3, repairDebtDrained: true,
       reclaimedTailBytes: stored.length - prefix.data.length, acknowledgedTransportControl: true }));
   } finally {
+    clearTimeout(caseTimer);
     const results = await Promise.allSettled([...fixture].map(stop => stop()));
     process.removeListener('exit', stopAll);
     process.removeListener('SIGINT', interrupt);

@@ -1,8 +1,9 @@
 //! Read diagnostics through the active authority's existing redb handle.
-use super::{Cluster, members, read_layout};
+use super::{Cluster, Ports, members::Members, read_layout};
 use crate::Backend;
 use forge_service::store::{RepairSnapshot, Store};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     error::Error,
     fs,
@@ -23,6 +24,11 @@ const VERSION: u64 = 1;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const SCAN_LIMIT: Duration = Duration::from_secs(1);
 
+fn fingerprint(membership: &Members, base: &[Ports]) -> Result<String, Box<dyn Error>> {
+    // The canonical encoding also binds the base layout and placement replay.
+    Ok(format!("{:x}", Sha256::digest(membership.encode(base)?)))
+}
+
 fn endpoint(dir: &Path) -> io::Result<(TokioAddr, u32)> {
     let metadata = fs::metadata(dir)?;
     let (local, _) = UnixStream::pair()?;
@@ -37,14 +43,21 @@ fn endpoint(dir: &Path) -> io::Result<(TokioAddr, u32)> {
     Ok((SocketAddr::from_abstract_name(name)?.into(), uid))
 }
 
-pub(super) fn start(dir: &Path, generation: u64, router: &Cluster) -> io::Result<()> {
+pub(super) fn start(
+    dir: &Path,
+    base: &[Ports],
+    membership: &Members,
+    router: &Cluster,
+) -> Result<(), Box<dyn Error>> {
+    let generation = membership.generation;
+    let fingerprint = fingerprint(membership, base)?;
     let (addr, uid) = endpoint(dir)?;
     let mut listener = UnixListener::bind_addr(&addr);
     let router = router.clone();
     tokio::spawn(async move {
         loop {
             let error = match listener {
-                Ok(bound) => serve(bound, uid, generation, &router).await,
+                Ok(bound) => serve(bound, uid, generation, &fingerprint, &router).await,
                 Err(error) => error,
             };
             eprintln!("repair status listener unavailable, retrying ({error})");
@@ -61,7 +74,13 @@ pub(super) fn start(dir: &Path, generation: u64, router: &Cluster) -> io::Result
     Ok(())
 }
 
-async fn serve(listener: UnixListener, uid: u32, generation: u64, router: &Cluster) -> io::Error {
+async fn serve(
+    listener: UnixListener,
+    uid: u32,
+    generation: u64,
+    fingerprint: &str,
+    router: &Cluster,
+) -> io::Error {
     let mut next_sample = Instant::now();
     loop {
         let (mut stream, _) = match listener.accept().await {
@@ -80,7 +99,9 @@ async fn serve(listener: UnixListener, uid: u32, generation: u64, router: &Clust
             // Wait for the blocking scan even if the client times out. A
             // disconnected client must never free a sampling slot early.
             match tokio::task::spawn_blocking(move || sample(&router, generation, deadline)).await {
-                Ok(Ok(report)) => report,
+                Ok(Ok(report)) => {
+                    json!({ "membership_fingerprint": fingerprint, "report": report })
+                }
                 Ok(Err(message)) => json!({ "error": message }),
                 Err(_) => json!({ "error": "repair status worker failed" }),
             }
@@ -149,9 +170,20 @@ pub(crate) async fn status(dir: &str) -> Result<(), Box<dyn Error>> {
     // The base layout is immutable and membership is published by rename.
     // A paused CLI must not hold the placement lock across router restart.
     let base = read_layout(dir)?;
-    let members = members::Members::snapshot(root, &base)?;
+    let members = Members::snapshot(root, &base)?;
+    let expected = fingerprint(&members, &base)?;
+    let report = fetch_report(root, members.generation, &expected).await?;
+    writeln!(io::stdout().lock(), "{report}")?;
+    Ok(())
+}
+
+async fn fetch_report(
+    root: &Path,
+    generation: u64,
+    expected_fingerprint: &str,
+) -> Result<Value, Box<dyn Error>> {
     let (addr, uid) = endpoint(root)?;
-    let report = timeout(DEADLINE, async {
+    let mut reply = timeout(DEADLINE, async {
         let socket = UnixStream::connect_addr(&addr).await.map_err(|e| {
             io::Error::new(
                 e.kind(),
@@ -172,13 +204,85 @@ pub(crate) async fn status(dir: &str) -> Result<(), Box<dyn Error>> {
         Ok(serde_json::from_slice::<Value>(&bytes)?)
     })
     .await??;
-    if let Some(error) = report["error"].as_str() {
+    if let Some(error) = reply["error"].as_str() {
         return Err(error.to_owned().into());
     }
-    let generation = report["generation"].as_str().and_then(|s| s.parse().ok());
-    if report["version"] != VERSION || generation != Some(members.generation) {
-        return Err("repair status revision differs from committed membership".into());
+    let mismatch = "repair status revision differs from committed membership";
+    if reply["membership_fingerprint"].as_str() != Some(expected_fingerprint) {
+        return Err(mismatch.into());
     }
-    writeln!(io::stdout().lock(), "{report}")?;
-    Ok(())
+    // The binding travels on the private socket. Preserve the public JSON schema.
+    let report = reply.get_mut("report").map(Value::take).ok_or(mismatch)?;
+    let reported_generation = report["generation"].as_str().and_then(|s| s.parse().ok());
+    if report["version"] != VERSION || reported_generation != Some(generation) {
+        return Err(mismatch.into());
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cas_dir::Dir;
+
+    #[tokio::test]
+    async fn repair_status_rejects_replaced_directory_at_same_generation() {
+        let scratch = Dir::new();
+        let actions = scratch.0.join("actions");
+        let replacement = scratch.0.join("replacement");
+        let base = [[9101, 9102, 9103]];
+        for (dir, ids) in [
+            (&actions, vec![[1; 32], [2; 32], [3; 32]]),
+            (&replacement, vec![[4; 32], [5; 32], [6; 32]]),
+        ] {
+            fs::create_dir(dir).unwrap();
+            super::super::bind_layout(dir, &base).unwrap();
+            Members {
+                ids,
+                generation: 1,
+                added: vec![],
+            }
+            .publish(dir, &base)
+            .unwrap();
+        }
+        let saved = Members::snapshot(&actions, &base).unwrap();
+        let saved_fingerprint = fingerprint(&saved, &base).unwrap();
+        let live = Members::snapshot(&replacement, &base).unwrap();
+        assert_eq!(saved.generation, live.generation);
+        // Build the reply independently from the replacement's published bytes.
+        let live_fingerprint = format!(
+            "{:x}",
+            Sha256::digest(fs::read(replacement.join("members.v1")).unwrap())
+        );
+        assert_ne!(saved_fingerprint, live_fingerprint);
+        let (addr, _) = endpoint(&replacement).unwrap();
+        let listener = UnixListener::bind_addr(&addr).unwrap();
+        fs::rename(&actions, scratch.0.join("retired")).unwrap();
+        fs::rename(&replacement, &actions).unwrap();
+
+        let public = json!({ "version": 1, "generation": "1", "entries": 0, "capacity": 65536,
+            "logical_bytes": 0, "groups": [{ "group": 0, "entries": 0, "logical_bytes": 0 }] });
+        let wire =
+            json!({ "membership_fingerprint": live_fingerprint, "report": public }).to_string();
+        let responder = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket.write_all(wire.as_bytes()).await.unwrap();
+            }
+        });
+        let rejected = fetch_report(&actions, saved.generation, &saved_fingerprint)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            rejected.to_string(),
+            "repair status revision differs from committed membership"
+        );
+        let current = Members::snapshot(&actions, &base).unwrap();
+        let current_fingerprint = fingerprint(&current, &base).unwrap();
+        let accepted = fetch_report(&actions, current.generation, &current_fingerprint)
+            .await
+            .unwrap();
+        assert_eq!(accepted, public);
+        responder.await.unwrap();
+    }
 }

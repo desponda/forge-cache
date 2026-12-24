@@ -10,6 +10,7 @@ const { RESOURCE_EXHAUSTED } = grpc.status;
 
 const segment = 'payload.v1.seg';
 const index = 'index.v1.redb';
+const accounting = ({ admission, counts, charges }) => ({ admission, counts, charges });
 const reportsAvailableSpace = process.platform === 'linux';
 const quota = (limit, used) => ({
   limit: String(limit), used: String(used), remaining: String(BigInt(limit) - BigInt(used))
@@ -139,11 +140,15 @@ await withStore(limits(ceiling.bytes, ceiling.objects, ceiling.parts), async ({ 
     assert.equal(first.items.length, 32);
     expect(first.capacity, dir, ceiling, initial);
     await put([prefix, repeated]); // Duplicate writes must change no charge.
-    expect(await api.capacity(), dir, ceiling, initial);
+    const unchanged = await api.capacity();
+    expect(unchanged, dir, ceiling, initial);
+    assert.deepEqual(accounting(unchanged), accounting(first.capacity));
     await put([more]);
     await update({ actionDigest, actionResult: { exitCode: 128 } });
     await put([rejected], RESOURCE_EXHAUSTED);
-    expect(await api.capacity(), dir, ceiling, fullSlots);
+    const live = await api.capacity();
+    expect(live, dir, ceiling, fullSlots);
+    assert.notDeepEqual(accounting(live), accounting(first.capacity));
     const second = await api.page(first.nextCursor);
     assert.equal(second.snapshot, first.snapshot);
     assert.deepEqual(second.capacity, first.capacity);
@@ -151,6 +156,7 @@ await withStore(limits(ceiling.bytes, ceiling.objects, ceiling.parts), async ({ 
     assert.equal(second.items.find(item => item.kind === 'action').sizeBytes, 2);
     assert.equal(second.nextCursor, null);
     assert.equal((await api.request('/api/inventory?cursor=' + first.nextCursor)).status, 410);
+    assert.deepEqual(accounting((await api.page()).capacity), accounting(live));
     await verify([prefix, repeated, more], [rejected]);
   });
 

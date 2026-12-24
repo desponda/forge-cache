@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFileSync, renameSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { readFileSync, readdirSync, renameSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import grpc from '@grpc/grpc-js';
 import loader from '@grpc/proto-loader';
 import { blob, digest, withStore } from './lib/native-store.mjs';
@@ -20,6 +22,34 @@ const segment = 'payload.v1.seg';
 const index = 'index.v1.redb';
 const maximum = String((1n << 64n) - 1n);
 const linux = process.platform === 'linux';
+const exec = promisify(execFile);
+
+await withStore({}, async ({ dir }) => {
+  const binary = resolve(process.argv[2]);
+  const roles = [
+    [['frontend', '1', '0'], /FORGE_MIN_FREE_BYTES applies only to storage/],
+    [['cluster', dir, '0', '1,2,3'], /FORGE_MIN_FREE_BYTES is unsupported on cluster routers/]
+  ];
+  for (const [args, message] of roles) {
+    for (const reserve of ['1', '0', '']) {
+      await assert.rejects(exec(binary, args, {
+        cwd: dir,
+        env: { PATH: process.env.PATH, FORGE_MIN_FREE_BYTES: reserve },
+        timeout: 5000,
+        killSignal: 'SIGKILL',
+        maxBuffer: 4096
+      }), error => {
+        assert.equal(error.code, 1);
+        assert.equal(error.signal, null);
+        assert.equal(error.stdout, '');
+        assert.match(error.stderr, message);
+        return true;
+      });
+    }
+  }
+  assert.deepEqual(readdirSync(dir), []);
+});
+console.log('Frontend and cluster router rejected the owner reserve setting before startup');
 
 function writeStream(client, item) {
   return new Promise((resolve, reject) => {

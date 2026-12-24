@@ -3,7 +3,7 @@
 use super::{
     ACTION_LIMIT, ACTIONS, CHUNKS, Key, OBJECT_LIMIT, OBJECTS, Store, USAGE, action_usage, corrupt,
 };
-use redb::{ReadableTable, ReadableTableMetadata, TableError};
+use redb::{ReadOnlyTable, ReadableTable, ReadableTableMetadata, TableError};
 use std::io::{self, Error, ErrorKind};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -132,6 +132,19 @@ pub struct Snapshot {
     rows: Option<Box<dyn Iterator<Item = io::Result<Entry>> + Send>>,
 }
 
+type ActionTable = ReadOnlyTable<(&'static Key, u64), (&'static Key, &'static [u8])>;
+
+struct InventoryRevision {
+    summary: Summary,
+    objects: ReadOnlyTable<&'static Key, (u32, &'static [u8])>,
+    actions: Option<ActionTable>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static INVENTORY_RANGES_OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn cas_entry(key: Key, value: (u32, &[u8])) -> io::Result<Entry> {
     let (size, manifest) = value;
     if !(1..=OBJECT_LIMIT).contains(&(size as usize))
@@ -212,8 +225,9 @@ impl Store {
         Ok(())
     }
 
-    /// The two owned ranges pin the same revision without borrowing the writer.
-    pub fn inventory(&self) -> io::Result<Snapshot> {
+    // The table handles retain the transaction on which the totals depend.
+    // Capture the in-memory segment charges while the caller holds the store.
+    fn inventory_revision(&self) -> io::Result<InventoryRevision> {
         let tx = self.index()?.begin_read().map_err(Error::other)?;
         let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
         let actions = match tx.open_table(ACTIONS) {
@@ -270,34 +284,53 @@ impl Store {
         {
             return Err(corrupt());
         }
+        Ok(InventoryRevision {
+            summary,
+            objects,
+            actions,
+        })
+    }
+
+    /// Read accounting at one revision. No ranges or long-lived cursor.
+    pub fn inventory_summary(&self) -> io::Result<Summary> {
+        Ok(self.inventory_revision()?.summary)
+    }
+
+    /// The two owned ranges pin the same revision without borrowing the writer.
+    pub fn inventory(&self) -> io::Result<Snapshot> {
+        let InventoryRevision {
+            summary,
+            objects,
+            actions,
+        } = self.inventory_revision()?;
         let blobs = objects.range::<&Key>(..).map_err(Error::other)?.map(|row| {
             let (key, value) = row.map_err(Error::other)?;
             cas_entry(*key.value(), value.value())
         });
-        let results = actions
+        let action_rows = actions
             .map(|t| t.range::<(&Key, u64)>(..))
             .transpose()
-            .map_err(Error::other)?
-            .into_iter()
-            .flatten()
-            .map(|row| {
-                let (key, value) = row.map_err(Error::other)?;
-                let (hash, size) = key.value();
-                let (_, data) = value.value();
-                if data.len() > ACTION_LIMIT {
-                    return Err(corrupt());
-                }
-                Ok(Entry {
-                    kind: Kind::Action,
-                    digest: *hash,
-                    size,
-                    bytes: data.len() as u64,
-                    parts: 1,
-                })
-            });
+            .map_err(Error::other)?;
+        #[cfg(test)]
+        INVENTORY_RANGES_OPENED.with(|n| n.set(n.get() + 1 + usize::from(action_rows.is_some())));
+        let results = action_rows.into_iter().flatten().map(|row| {
+            let (key, value) = row.map_err(Error::other)?;
+            let (hash, size) = key.value();
+            let (_, data) = value.value();
+            if data.len() > ACTION_LIMIT {
+                return Err(corrupt());
+            }
+            Ok(Entry {
+                kind: Kind::Action,
+                digest: *hash,
+                size,
+                bytes: data.len() as u64,
+                parts: 1,
+            })
+        });
         Ok(Snapshot {
             summary,
-            remaining: all_objects,
+            remaining: summary.objects_quota.used,
             rows: Some(Box::new(blobs.chain(results))),
         })
     }
@@ -348,6 +381,33 @@ mod tests {
             used,
             remaining: limit - used,
         }
+    }
+
+    #[test]
+    fn capacity_summary_opens_no_inventory_ranges() {
+        let dir = Dir::new();
+        let mut db = Store::open(&dir.0, 32, 4, 8).unwrap();
+        db.enable_occupancy().unwrap();
+        INVENTORY_RANGES_OPENED.set(0);
+
+        let empty = db.inventory_summary().unwrap();
+        assert_eq!(empty.objects_quota, quota(4, 0));
+        assert_eq!(empty.actions, 0);
+        assert_eq!(INVENTORY_RANGES_OPENED.take(), 0);
+        assert_eq!(*db.inventory().unwrap().summary(), empty);
+        assert_eq!(INVENTORY_RANGES_OPENED.take(), 1);
+
+        let blob = digest(b"abc");
+        db.put(blob, b"abc").unwrap();
+        db.put_action(blob, 3, b"out").unwrap();
+        let populated = db.inventory_summary().unwrap();
+        assert_eq!(populated.objects_quota, quota(4, 2));
+        assert_eq!(populated.parts_quota, quota(8, 2));
+        assert_eq!(populated.bytes_quota, quota(32, 6));
+        assert_eq!(populated.indexed_bytes, Some(3));
+        assert_eq!(INVENTORY_RANGES_OPENED.take(), 0);
+        assert_eq!(*db.inventory().unwrap().summary(), populated);
+        assert_eq!(INVENTORY_RANGES_OPENED.take(), 2);
     }
 
     #[test]
@@ -464,6 +524,8 @@ mod tests {
         db.put_action(key, 1, b"one").unwrap();
         db.put_action(key, 2, b"").unwrap();
         let mut old = db.inventory().unwrap();
+        let original = db.inventory_summary().unwrap();
+        assert_eq!(original, *old.summary());
         assert_eq!(
             *old.summary(),
             Summary {
@@ -500,6 +562,7 @@ mod tests {
             db
         });
         let db = writer.join().unwrap();
+        assert_eq!(*old.summary(), original);
         let last = std::thread::spawn(move || old.page(2).unwrap())
             .join()
             .unwrap();
@@ -524,6 +587,8 @@ mod tests {
             ]
         );
         let mut fresh = db.inventory().unwrap();
+        let live = db.inventory_summary().unwrap();
+        assert_eq!(live, *fresh.summary());
         assert_eq!(
             *fresh.summary(),
             Summary {
@@ -656,7 +721,10 @@ mod tests {
             .insert(&keys[32], (1, &b"x"[..]))
             .unwrap();
         tx.commit().unwrap();
+        let summary = db.inventory_summary().unwrap();
+        assert_eq!(summary.objects, 33);
         let mut snapshot = db.inventory().unwrap();
+        assert_eq!(*snapshot.summary(), summary);
         for n in [0, 33, usize::MAX] {
             assert_eq!(
                 snapshot.page(n).unwrap_err().kind(),
