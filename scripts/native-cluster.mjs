@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -59,7 +59,7 @@ async function start(name, port = '0', shards = [], env = {}) {
   const rpc = (client, method) => body => promisify(client[method].bind(client))(
     { digestFunction: 1, ...body }, deadline());
   return {
-    port: address.split(':')[1], stop, bs, query: rpc(bs, 'queryWriteStatus'),
+    name, port: address.split(':')[1], stop, bs, query: rpc(bs, 'queryWriteStatus'),
     update: rpc(ac, 'updateActionResult'), get: rpc(ac, 'getActionResult'),
     write: rpc(cas, 'batchUpdateBlobs'), read: rpc(cas, 'batchReadBlobs'), find: rpc(cas, 'findMissingBlobs')
   };
@@ -228,13 +228,88 @@ async function partialCommit(cluster, owners) {
   await checkAction(cluster);
 }
 
+function rebuild(port, destination, sources = ['owner5', 'owner4']) {
+  const dir = join(root, destination);
+  mkdirSync(dir, { mode: 0o700 });
+  const args = ['rebuild', join(root, 'actions'), port, ...sources.map(s => join(root, s)), dir];
+  return promisify(execFile)(binary, args, {
+    cwd: root, env: { PATH: process.env.PATH }, timeout: 30000, killSignal: 'SIGKILL', maxBuffer: 4096
+  });
+}
+
+async function replaceMember(cluster, owners, shards) {
+  // Reuse the router port so an ephemeral bind cannot claim an offline peer's port.
+  const routerPort = cluster.port;
+  const restart = () => start('actions', routerPort, shards);
+  const port = owners[3].port;
+  const [a, b, probe] = ['withdrawn', 'east', 'new'].map(s => blob(Buffer.from(s)));
+  assert.deepEqual([a, b, probe].map(shard), [1, 1, 1]);
+  await cluster.stop();
+  await owners[3].stop();
+  cluster = await restart();
+  await checkAction(cluster);
+  await range(cluster);
+  await cluster.stop();
+
+  // A live but unrecognized listener must never receive the mutation.
+  async function rejectVolume(name) {
+    const impostor = await start(name, port);
+    const router = await restart();
+    await assert.rejects(router.write({ requests: [probe] }), { code: UNAVAILABLE });
+    await batch(impostor, 'read', [probe], [NOT_FOUND]);
+    await batch(router, 'read', [right]);
+    await checkAction(router);
+    await range(router);
+    await router.stop();
+    await impostor.stop();
+  }
+  await rejectVolume('wrong-volume');
+
+  // Each source holds one unique partial write. Rebuilding either source
+  // alone, or intersecting them, would silently lose recoverable content.
+  await batch(owners[4], 'write', [a]);
+  await batch(owners[5], 'write', [b]);
+  cluster = await restart();
+  await owners[4].stop();
+  await owners[5].stop();
+  await assert.rejects(rebuild(port, 'locked-actions'), { code: 1 });
+  await cluster.stop();
+  owners[4] = await start('owner4', owners[4].port);
+  await assert.rejects(rebuild(port, 'locked-source'), { code: 1 });
+  await owners[4].stop();
+  await assert.rejects(rebuild(port, 'wrong-source', ['owner3', 'owner5']), { code: 1 });
+
+  // Exercise the original mapping again after the failed attempts.
+  for (const i of [3, 4, 5]) owners[i] = await start('owner' + i, owners[i].port);
+  cluster = await restart();
+  await missing(cluster, [right, a, b], [a, b]);
+  await checkAction(cluster);
+  await cluster.stop();
+  for (const i of [3, 4, 5]) await owners[i].stop();
+
+  await rebuild(port, 'replacement');
+  for (const i of [4, 5]) owners[i] = await start('owner' + i, owners[i].port);
+  await rejectVolume('owner3');
+  owners[3] = await start('replacement', port);
+  await batch(owners[3], 'read', [right, retry, a, b]);
+  await range(owners[3]);
+  cluster = await restart();
+  await missing(cluster, [right, a, b], [a, b]);
+  await batch(cluster, 'write', [a, b, probe]);
+  await missing(cluster, [a, b, probe], []);
+  for (const owner of owners.slice(3)) await batch(owner, 'read', [a, b, probe]);
+  await checkAction(cluster);
+  await range(cluster);
+  return cluster;
+}
+
 async function corruptReplicas(cluster, owners) {
   const { DATA_LOSS } = grpc.status;
   for (const i of [3, 4, 5]) {
     const port = owners[i].port;
     await owners[i].stop();
     // Locate known plaintext in this stopped fixture, independent of its index.
-    const path = join(root, 'owner' + i, 'payload.v1.seg');
+    const path = join(root, owners[i].name, 'payload.v1.seg');
     const segment = readFileSync(path);
     for (const prefix of [right.data, data.subarray(0, 64)]) {
       const offset = segment.indexOf(prefix);
@@ -242,7 +317,7 @@ async function corruptReplicas(cluster, owners) {
       segment[offset] ^= 1;
     }
     writeFileSync(path, segment);
-    owners[i] = await start('owner' + i, port);
+    owners[i] = await start(owners[i].name, port);
     await batch(owners[i], 'read', [right], [DATA_LOSS]);
     await assert.rejects(range(owners[i]), { code: DATA_LOSS });
     await waitForReplica(cluster, retry);
@@ -272,14 +347,20 @@ async function run() {
   const ports = owners.map(o => o.port);
   const shards = [ports.slice(0, 3).join(','), ports.slice(3).join(',')];
   await rejectConfig('invalid', [shards[0], shards[0]]);
+  // First enrollment needs every owner. A copy on another port is not a new member.
+  await owners[0].stop();
+  await rejectConfig('actions', shards);
+  cpSync(join(root, 'owner0'), join(root, 'clone'), { recursive: true });
+  owners[0] = await start('owner0', ports[0]);
+  const clone = await start('clone');
+  await rejectConfig('duplicate', [[ports[0], clone.port, ports[2]].join(',')]);
+  await clone.stop();
   let cluster = await start('actions', '0', shards);
 
   // A router must reject recursive forwarding and owners allowed to evict.
   const evicting = await start('retaining', '0', [], { FORGE_RETENTION: 'fifo' });
   for (const [name, port] of [['recursive', cluster.port], ['unsafe', evicting.port]]) {
-    const invalid = await start(name, '0', [[port, ports[1], ports[2]].join(',')]);
-    await assert.rejects(invalid.write({ requests: [partial] }), { code: grpc.status.FAILED_PRECONDITION });
-    await invalid.stop();
+    await rejectConfig(name, [[port, ports[1], ports[2]].join(',')]);
   }
   await evicting.stop();
   for (const owner of owners) await missing(owner, [partial], [partial]);
@@ -321,6 +402,18 @@ async function run() {
   await partialCommit(cluster, owners);
 
   await cluster.stop();
+  const membership = join(root, 'actions', 'members.v1');
+  const enroll = () => promisify(execFile)(binary, ['enroll', join(root, 'actions')],
+    { env: { PATH: process.env.PATH }, timeout: 15000 });
+  await assert.rejects(enroll(), { code: 1 });
+  writeFileSync(membership, Buffer.alloc(8));
+  await rejectConfig('actions', shards);
+  await assert.rejects(enroll(), { code: 1 });
+  // Simulate a stopped legacy action store. Ordinary startup cannot bind
+  // arbitrary listeners to pre-existing actions without explicit enrollment.
+  rmSync(membership);
+  await rejectConfig('actions', shards);
+  await enroll();
   const marker = join(root, 'actions', 'placement.v1');
   const original = readFileSync(marker);
   const damaged = Buffer.from(original);
@@ -334,6 +427,7 @@ async function run() {
   await checkAction(cluster);
   await batch(cluster, 'read', [retry, left, right]);
   await range(cluster);
+  cluster = await replaceMember(cluster, owners, shards);
   await corruptReplicas(cluster, owners);
 }
 
@@ -344,7 +438,7 @@ process.on('exit', stopAll);
 for (const event of ['SIGINT', 'SIGTERM']) process.once(event, () => process.exit(1));
 try {
   await run();
-  console.log('Verified sharded replication, action closure, degraded reads and recovery');
+  console.log('Verified sharded replication, action closure, identity fencing, rebuild and degraded reads');
 } finally {
   await stopAll();
   rmSync(root, { recursive: true, force: true });

@@ -19,7 +19,7 @@ use tonic::{Code, Request, Response, Status, transport::Channel};
 
 #[derive(Clone)]
 struct Frontend {
-    replica: bool,
+    replica: Option<hyper::header::HeaderValue>,
     owner: Arc<owner::Owner>,
     unary: Arc<Semaphore>,
     pending: Option<Arc<batch::Pending>>,
@@ -60,14 +60,14 @@ pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
     };
     let frontend = Frontend::new(owner::Owner::new(endpoint, owner), share);
     println!("{address}");
-    crate::serve(listener, frontend, false).await?;
+    crate::serve(listener, frontend, None).await?;
     Ok(())
 }
 
 impl Frontend {
     fn new(owner: Arc<owner::Owner>, share: bool) -> Self {
         Self {
-            replica: false,
+            replica: None,
             owner,
             unary: Arc::new(Semaphore::new(4)),
             pending: share.then(Arc::default),
@@ -97,7 +97,7 @@ impl Frontend {
     fn dispatch(&self, permit: OwnedSemaphorePermit) -> Result<RequestChannel, Status> {
         let permit = Arc::new(permit);
         Ok(RequestChannel {
-            replica: self.replica,
+            replica: self.replica.clone(),
             channel: self.owner.channel(&permit)?,
             permit,
         })
@@ -112,7 +112,7 @@ impl Frontend {
 // An early owner response can leave the HTTP/2 sender alive. Share one
 // permit between the generated client and all outstanding request bytes.
 struct RequestChannel {
-    replica: bool,
+    replica: Option<hyper::header::HeaderValue>,
     channel: Channel,
     permit: Arc<OwnedSemaphorePermit>,
 }
@@ -132,11 +132,10 @@ impl tower::Service<HttpRequest> for RequestChannel {
     }
 
     fn call(&mut self, mut request: HttpRequest) -> Self::Future {
-        if self.replica {
-            request.headers_mut().insert(
-                crate::incoming::REPLICA,
-                hyper::header::HeaderValue::from_static("1"),
-            );
+        if let Some(id) = &self.replica {
+            request
+                .headers_mut()
+                .insert(crate::incoming::REPLICA, id.clone());
         }
         self.channel
             .call(request.map(|body| crate::incoming::charge_body(body, self.permit.clone())))

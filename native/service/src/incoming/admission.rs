@@ -12,19 +12,19 @@ use tower::{Layer, Service};
 
 #[derive(Clone)]
 pub(crate) struct AdmissionLayer {
-    replica: bool,
+    replica: Option<hyper::header::HeaderValue>,
     unary: Arc<Semaphore>,
     reads: Arc<Semaphore>,
 }
 
 impl Default for AdmissionLayer {
     fn default() -> Self {
-        Self::new(false)
+        Self::new(None)
     }
 }
 
 impl AdmissionLayer {
-    pub(crate) fn new(replica: bool) -> Self {
+    pub(crate) fn new(replica: Option<hyper::header::HeaderValue>) -> Self {
         Self {
             replica,
             unary: Arc::new(Semaphore::new(8)),
@@ -67,13 +67,11 @@ where
     fn call(&mut self, mut request: Request<Body>) -> Self::Future {
         // Reject accidental forwarding loops and stores that can evict
         // outputs while a cluster action is being published.
-        if !self.limits.replica && request.headers().contains_key(super::REPLICA) {
-            return Box::pin(async {
-                Ok(
-                    Status::failed_precondition("expected a non-retaining storage owner")
-                        .into_http(),
-                )
-            });
+        let mut requested = request.headers().get_all(super::REPLICA).iter();
+        if let Some(id) = requested.next()
+            && (Some(id) != self.limits.replica.as_ref() || requested.next().is_some())
+        {
+            return Box::pin(async { Ok(Status::unavailable("wrong storage member").into_http()) });
         }
         let peer = request.extensions_mut().remove::<super::drain::Peer>();
         if let Some(peer) = &peer {
@@ -90,9 +88,19 @@ where
                 Ok(Status::resource_exhausted("RPC capacity exhausted").into_http())
             });
         };
+        let identity = if request.uri().path()
+            == "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities"
+        {
+            self.limits.replica.clone()
+        } else {
+            None
+        };
         let call = self.inner.call(request);
         Box::pin(async move {
-            let response = call.await?;
+            let mut response = call.await?;
+            if let Some(id) = identity {
+                response.headers_mut().insert(super::REPLICA, id);
+            }
             let permit = Arc::new(permit);
             if let Some(peer) = peer {
                 peer.track(&permit);

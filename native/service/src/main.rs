@@ -340,6 +340,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return probe::check((std::net::Ipv4Addr::LOCALHOST, 9092).into()).await;
     }
     match args.as_slice() {
+        [_, cmd, dir] if cmd == "enroll" => return frontend::cluster::enroll(dir).await,
+        [_, cmd, dir, port, a, b, target] if cmd == "rebuild" => {
+            return frontend::cluster::rebuild(dir, port.parse()?, [a, b], target);
+        }
         [_, cmd, dir, hash, size] if cmd == "repair" => {
             let count =
                 frontend::cluster::repair_one(dir, parse_hash(hash)?, size.parse()?).await?;
@@ -397,7 +401,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
     let [_, dir, port] = args.as_slice() else {
-        return Err("usage: forge-service DIR PORT | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
+        return Err("usage: forge-service DIR PORT | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
     };
     let port: u16 = port.parse()?;
     let inventory_port = std::env::var_os("FORGE_INVENTORY_PORT");
@@ -409,6 +413,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let policy = backend::policy(std::env::var_os("FORGE_RETENTION").as_deref())?;
     let mut store = open_store(dir)?;
+    let replica = if policy.is_none() {
+        Some(incoming::member_header(&store.ensure_member_id()?))
+    } else {
+        None
+    };
     let (failed, failure) = tokio::sync::oneshot::channel();
     store.on_commit_failure(move || {
         let _ = failed.send(());
@@ -454,7 +463,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         println!("{address}");
     }
-    let server = serve(listener, cache, policy.is_none());
+    let server = serve(listener, cache, replica);
     // A listening socket would keep passing TCP readiness on an unusable index.
     tokio::select! {
         result = server => Ok(result?),
@@ -466,7 +475,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn serve<T>(
     listener: TcpListener,
     cache: T,
-    replica: bool,
+    replica: Option<hyper::header::HeaderValue>,
 ) -> Result<(), tonic::transport::Error>
 where
     T: ContentAddressableStorage

@@ -574,3 +574,22 @@ For manual recovery of a known missing immutable blob on the [static layout](dec
     forge-service repair "$ACTION_DIR" "$HASH" "$SIZE"
 
 The count reports verified repairs. A second run on three healthy copies prints `repaired=0`. The tool checks the placement file independently. Investigate a mismatched layout, unavailable peer or corrupt payload before repeating. Never remove the placement file to force a new layout.
+
+### Replacing a mirror
+
+The [sharded mirrors](#sharded-mirrors) wire fixture also checks first boot with a missing process, duplicate identities, explicit enrollment, live locks, wrong sources, stale volumes and a rebuilt mirror with distinct partial writes on both sources. Rust tests cover identity commit faults, membership sync failures on either side of rename, corrupt input, pagination and insufficient destination capacity.
+
+For a fresh cluster, start all owners before the router. To upgrade a known port-only cluster, stop the router and upgrade all owners together. Inspect each store and confirm the original port assignments. With every owner running, execute the following once from the repository root.
+
+    service=native/service/target/release/forge-service
+    "$service" enroll "$ACTION_DIR"
+
+Enrollment trusts the current listeners. Never use it to replace lost or damaged membership. Preserve the entire action directory including placement.v1 and members.v1. Keep members.pending reserved for staging.
+
+To replace the first member of the second triple in the README example, stop the router, repairs and all three members of that triple. Use the original survivor directories and a new empty private directory on a durable volume. Preserve the configured store limits and keep the retired directory offline.
+
+    service=native/service/target/release/forge-service
+    mkdir -m 700 "$NEW_DIR"
+    "$service" rebuild "$ACTION_DIR" 9201 "$DIR_9202" "$DIR_9203" "$NEW_DIR"
+
+After success start the new directory on 9201 and restart the survivors and router on their original ports. Confirm a complete write and FindMissingBlobs on the affected shard and read known outputs directly from the new owner. A failed rebuild can leave a partial destination. Preserve it and both source stores, especially after an uncertain directory sync. On restart the router accepts only the selected identity. Check a three-member presence query against the recovered configuration before resuming traffic. Do not edit the map or reuse a partially built directory for another attempt.

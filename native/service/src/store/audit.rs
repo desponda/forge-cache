@@ -141,7 +141,14 @@ impl Store {
         self.payload.validate_for_maintenance()?;
         let tx = self.index()?.begin_read().map_err(Error::other)?;
         use redb::TableHandle;
-        let known = [OBJECTS.name(), CHUNKS.name(), USAGE.name(), ACTIONS.name()];
+        member::read(&tx)?;
+        let known = [
+            OBJECTS.name(),
+            CHUNKS.name(),
+            USAGE.name(),
+            ACTIONS.name(),
+            member::MEMBER.name(),
+        ];
         if tx
             .list_tables()
             .map_err(Error::other)?
