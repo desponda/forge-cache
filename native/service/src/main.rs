@@ -11,6 +11,7 @@ mod bytestream;
 mod codec;
 mod incoming;
 mod inventory;
+mod metrics;
 mod updates;
 use tonic::{Request, Response, Status, transport::Server};
 
@@ -36,9 +37,47 @@ struct Cache {
     store: Arc<RwLock<Store>>,
     slots: Arc<Semaphore>,
     updates: Arc<updates::Queue>,
+    metrics: Option<Arc<metrics::BatchReads>>,
 }
 
 impl Cache {
+    async fn read_batch(
+        &self,
+        request: Request<api::BatchReadBlobsRequest>,
+    ) -> Result<Response<api::BatchReadBlobsResponse>, Status> {
+        let r = request.into_inner();
+        scope(&r.instance_name, r.digest_function, r.digests.len())?;
+        batch(r.digests.iter())?;
+        self.run(move |db| {
+            let db = db
+                .read()
+                .map_err(|_| Status::internal("store unavailable"))?;
+            let responses = r
+                .digests
+                .into_iter()
+                .map(|d| {
+                    let result = parse(&d).and_then(|(key, n)| {
+                        db.get(key, n)
+                            .map_err(storage_error)?
+                            .ok_or_else(|| Status::not_found("missing blob"))
+                    });
+                    let (data, err) = match result {
+                        Ok(data) => (data, None),
+                        Err(e) => (vec![], Some(e)),
+                    };
+                    api::batch_read_blobs_response::Response {
+                        digest: Some(d),
+                        data,
+                        compressor: 0,
+                        status: status(err),
+                    }
+                })
+                .collect();
+            Ok(api::BatchReadBlobsResponse { responses })
+        })
+        .await
+    }
+
     async fn run<T: Send + 'static>(
         &self,
         work: impl FnOnce(&RwLock<Store>) -> Result<T, Status> + Send + 'static,
@@ -148,37 +187,11 @@ impl ContentAddressableStorage for Cache {
         &self,
         request: Request<api::BatchReadBlobsRequest>,
     ) -> Result<Response<api::BatchReadBlobsResponse>, Status> {
-        let r = request.into_inner();
-        scope(&r.instance_name, r.digest_function, r.digests.len())?;
-        batch(r.digests.iter())?;
-        self.run(move |db| {
-            let db = db
-                .read()
-                .map_err(|_| Status::internal("store unavailable"))?;
-            let responses = r
-                .digests
-                .into_iter()
-                .map(|d| {
-                    let result = parse(&d).and_then(|(key, n)| {
-                        db.get(key, n)
-                            .map_err(storage_error)?
-                            .ok_or_else(|| Status::not_found("missing blob"))
-                    });
-                    let (data, err) = match result {
-                        Ok(data) => (data, None),
-                        Err(e) => (vec![], Some(e)),
-                    };
-                    api::batch_read_blobs_response::Response {
-                        digest: Some(d),
-                        data,
-                        compressor: 0,
-                        status: status(err),
-                    }
-                })
-                .collect();
-            Ok(api::BatchReadBlobsResponse { responses })
-        })
-        .await
+        let result = self.read_batch(request).await;
+        if let Some(metrics) = &self.metrics {
+            metrics.observe(&result);
+        }
+        result
     }
 
     async fn batch_update_blobs(
@@ -323,12 +336,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let port: u16 = port.parse()?;
     let store = open_store(dir)?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-    let cache = Cache {
+    let mut cache = Cache {
         transfers: Arc::new(Semaphore::new(4)),
         transfer_waiters: Arc::new(Semaphore::new(16)),
         store: Arc::new(RwLock::new(store)),
         slots: Arc::new(Semaphore::new(8)),
         updates: Arc::default(),
+        metrics: None,
     };
     let address = listener.local_addr()?;
     if let Some(value) = std::env::var_os("FORGE_INVENTORY_PORT") {
@@ -338,7 +352,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .parse::<u16>()?;
         let ui = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
         let dashboard = ui.local_addr()?;
-        tokio::spawn(inventory::serve(ui, cache.store.clone()));
+        let metrics = Arc::new(metrics::BatchReads::default());
+        cache.metrics = Some(metrics.clone());
+        tokio::spawn(inventory::serve(ui, cache.store.clone(), metrics));
         println!("{address} inventory={dashboard}");
     } else {
         println!("{address}");
