@@ -498,3 +498,70 @@ fn relocation_keeps_old_bytes_until_trim_and_reopens_the_published_layout() {
         }
     }
 }
+
+#[test]
+fn ownership_matches_surviving_manifests() {
+    // Each of five physical positions is a hole, retained only, victim only,
+    // repeated by the victim, or repeated and shared. Keys run opposite to ends.
+    for mut layout in 0..5u32.pow(5) {
+        let mut refs = BTreeMap::new();
+        let mut parts = Vec::new();
+        let mut exclusive = Vec::new();
+        let mut remaining_end = 0;
+        for i in 1..=5 {
+            let stop = u64::from(i) * 7;
+            let key = [6 - i; 32];
+            let (victim, retained) =
+                [(0, 0), (0, 1), (1, 0), (2, 0), (2, 1)][(layout % 5) as usize];
+            layout /= 5;
+            if victim + retained != 0 {
+                refs.insert(stop, victim + retained);
+            }
+            if retained != 0 {
+                remaining_end = stop;
+            } else if victim != 0 {
+                exclusive.push(key);
+            }
+            for _ in 0..victim {
+                parts.push((stop, key));
+            }
+        }
+        let half = parts.len() / 2;
+        parts.rotate_left(half);
+        exclusive.sort_unstable();
+        let plan = victim_plan(&refs, &mut parts).unwrap();
+        assert_eq!(plan.parts, parts.len() as u64);
+        assert_eq!(plan.remaining_end, remaining_end);
+        assert_eq!(plan.exclusive, exclusive);
+    }
+}
+
+#[test]
+fn reject_inconsistent_victim_references() {
+    let refs = BTreeMap::from([(7, 2)]);
+    assert!(victim_plan(&refs, &mut [(8, [0; 32])]).is_err());
+    assert!(victim_plan(&refs, &mut [(7, [0; 32]); 3]).is_err());
+    assert!(victim_plan(&refs, &mut [(7, [0; 32]), (7, [1; 32])]).is_err());
+}
+
+#[test]
+fn orphan_cannot_alias_a_repeated_chunk_end() {
+    let dir = Dir::new();
+    let mut s = Store::open(&dir.0, 1 << 20, 4, 8).unwrap();
+    let data = vec![7; 2 * 262144];
+    let key = digest(&data);
+    s.put(key, &data).unwrap();
+    assert_eq!(s.audit(None).unwrap().parts, 2);
+    let tx = s.db.begin_write().unwrap();
+    tx.open_table(CHUNKS)
+        .unwrap()
+        .insert(&digest(&[7]), (262143, 1))
+        .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        s.evict(key, |_| Ok(vec![])).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(s.payload.len(), 262144);
+    assert_eq!(s.get(key, data.len() as u64).unwrap().unwrap(), data);
+}
