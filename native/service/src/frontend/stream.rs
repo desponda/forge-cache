@@ -76,8 +76,10 @@ impl ByteStream for Frontend {
         let range = validate_read(&r)?;
         let permit = transfer(&self.transfers, &self.transfer_waiters).await?;
         let deadline = Instant::now() + OWNER_TIMEOUT;
-        let mut client =
-            ByteStreamClient::new(self.channel.clone()).max_decoding_message_size(FRAME + 16);
+        // The owner can finish its reply before accepting this ReadRequest.
+        // Keep queued request bytes independent of the response transfer slot.
+        let channel = self.request_channel(&self.read_bodies, "owner read queue full")?;
+        let mut client = ByteStreamClient::new(channel).max_decoding_message_size(FRAME + 16);
         let input = forward_until(client.read(r), deadline).await?.into_inner();
         let stream = Relay {
             input,
