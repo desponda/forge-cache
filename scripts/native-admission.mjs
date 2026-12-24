@@ -125,3 +125,44 @@ await withStore({}, ({ serve, frontend }) => serve(async owner => {
   await check(owner, 'owner');
   await frontend(owner.port, server => check(server, 'frontend'));
 }));
+
+// Each role needs a separate owner. Saturating a shared owner would also
+// reject the frontend's requests before it can queue its own responses.
+async function checkDrain({ port, verify }, role) {
+  const address = 'http://127.0.0.1:' + port;
+  const probe = http2.connect(address);
+  const blocked = http2.connect(address, { settings: { initialWindowSize: 0 } });
+  try {
+    await once(blocked, 'localSettings', { signal: AbortSignal.timeout(5000) });
+    await recovered(probe, missing, '0');
+    const streams = [];
+    const start = performance.now();
+    for (let i = 0; i < 8; i++) {
+      const stream = rpc(blocked, batch.path);
+      streams.push(stream);
+      stream.end(request);
+      assert.equal(await headers(stream), undefined);
+    }
+    await overloaded(probe, missing);
+    assert.ok(streams.every(stream => !stream.closed));
+
+    // Never grant credit or reset a stalled stream. The server must close
+    // this socket after the 45-second response deadline, leaving probe usable.
+    await once(blocked, 'close', { signal: AbortSignal.timeout(60000) }).catch(cause => {
+      throw Error(role + ' did not drain stalled responses', { cause });
+    });
+    assert.ok(performance.now() - start >= 45000, role + ' closed before the deadline');
+    await recovered(probe, missing, '0');
+    await verify([item]);
+  } finally {
+    blocked.destroy();
+    probe.destroy();
+  }
+}
+
+await Promise.all(['owner', 'frontend'].map(role =>
+  withStore({}, ({ serve, frontend }) => serve(async owner => {
+    await owner.put([item]);
+    if (role === 'owner') await checkDrain(owner, role);
+    else await frontend(owner.port, server => checkDrain(server, role));
+  }))));
