@@ -535,3 +535,25 @@ Six paired trials on Linux ARM64, four vCPUs, 4 GiB, tmpfs, musl release. Ten tr
 | 4 | 102.2 | 41.66 | 102.6 | 42.42 | 13.73 | 9.07 | 92.8% | 10,586 |
 
 With readers, trial write p99 ranged from 40.06 to 42.16 ms and read p99 from 42.14 to 42.93 ms. Service share sums serialized admission time over the client interval. It excludes other lock users and overlapping waits. The client waits for each wave, and a single action keeps the read key resident. This short run leaves sustained fairness, varied key distributions, actual disk synchronization cost and the effect of monitoring itself unresolved.
+
+### First-wave admission
+
+The original [mixed workload](#mixed-load-v1) exposed a race in scheduling. Run the Linux service tests filtered to `first_full_wave` and `tests::budget` to reproduce the controlled case. The queue test holds a reader until four callers are pending on a full store with a pinned action. The old scheduler returned StorageFull. The new test requires four successful flushes, exactly five candidate inspections and the expected eight survivors. Budget tests cover action growth, shrink, duplicate updates, capacity refusals, corruption, ambiguous sync failures, reopen and the difference between an interior hole and append space.
+
+Compare release binaries A from b83d100 and B with the [current append allowance](decisions/0005-offline-eviction.md#concurrent-upload-pressure). Use the same Linux VM and client as mixed load v1. In A B B A order, run these commands once per invocation, saving each pair of files separately.
+
+    node scripts/retention-mixed.mjs ./A 4 > mixed.jsonl
+    node scripts/retention-mixed-check.mjs < mixed.jsonl
+    node scripts/retention-pressure.mjs ./A 2 > control.jsonl
+    node scripts/retention-pressure-check.mjs < control.jsonl
+
+All pairs passed the checkers. Across eight four-reader trials per build, A accepted 125, 126, 127, 125, 128, 128, 125 and 128 of 128 requests. All 12 refusals were in the first wave. B accepted all 1,024 requests. Readers completed 31–32 reads per lane between writer replies on A and 31 each on B. The zero-reader runs accepted every request. Medians across individual trials follow, including all replies in each p99.
+
+| Readers | Build | Successful writes/s | Write p99 ms | Reads/s |
+| ---: | --- | ---: | ---: | ---: |
+| 0 | A | 106.4 | 39.74 | — |
+| 0 | B | 106.8 | 40.01 | — |
+| 4 | A | 101.6 | 41.41 | 102.5 |
+| 4 | B | 102.2 | 41.19 | 102.2 |
+
+Four append controls per build gave median rates of 382.1 and 378.9 writes/s, with ranges of 378.9–390.8 and 366.6–383.2. Four controls are insufficient for a throughput conclusion. The full-store controls without readers or queue scrapes between seed and upload admitted all requests. This workload exercises distinct missing blobs. A near-full store receiving duplicates or heavily shared uploads can lose grouping opportunities and needs separate measurement.

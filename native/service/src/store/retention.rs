@@ -31,7 +31,6 @@ pub struct RetainingStore {
     queue: VecDeque<Key>,
     visited: BTreeMap<Key, AtomicBool>,
     reopen: bool,
-    pressure_seen: bool,
     monitor: RetentionMonitor,
 }
 
@@ -64,25 +63,24 @@ impl Store {
             queue,
             visited,
             reopen: false,
-            pressure_seen: false,
             monitor: RetentionMonitor::default(),
         })
     }
 }
 
 impl RetainingStore {
-    /// Upper bound for optimistically combining independent RPCs. Once a
-    /// replacement or refusal occurs, avoid giving several large puts a
-    /// single replacement opportunity when the tail has little room.
-    /// This hint ignores action bytes, sharing and gaps. It never admits data.
+    /// Limit optional grouping from the first flush, including after
+    /// reopen. Charge complete inputs against the append allowance.
+    /// Sharing and gaps may make separate turns conservative. The
+    /// transactional admission checks remain authoritative.
     pub fn grouping_budget(&self) -> u64 {
-        if self.pressure_seen {
-            self.store
-                .max_bytes
-                .saturating_sub(self.store.payload.len())
-        } else {
-            u64::MAX
-        }
+        let Some(owners) = &self.store.owners else {
+            return 0;
+        };
+        self.store
+            .max_bytes
+            .saturating_sub(self.store.payload.len())
+            .saturating_sub(owners.action_bytes)
     }
 
     pub fn monitor(&self) -> RetentionMonitor {
@@ -176,7 +174,7 @@ impl RetainingStore {
                 results[i] = Ok(());
             }
         }
-        self.record(counts);
+        self.monitor.add(counts);
         Ok(results)
     }
 
@@ -188,15 +186,8 @@ impl RetainingStore {
         let (result, inspected) = self.place(key, data, Attempt::Direct)?;
         let mut counts = RetentionCounters::default();
         counts.observe(&result, inspected);
-        self.record(counts);
-        Ok(result)
-    }
-
-    fn record(&mut self, counts: RetentionCounters) {
-        // A retry can fill an existing gap while a sibling remains refused.
-        // Observe the final outcomes of the entire flush.
-        self.pressure_seen |= counts.full != 0 || counts.gap != 0 || counts.tail != 0;
         self.monitor.add(counts);
+        Ok(result)
     }
 
     fn place(
