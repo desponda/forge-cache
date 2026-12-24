@@ -323,3 +323,22 @@ A release build on ARM64 Linux with tmpfs matched the model for both policies. T
 | Second chance | 22 / 0 / 22 | 264 | 252 | 34 | 4 | 4 | 2 | 8 |
 
 Second chance saved four misses and invalidated four fewer actions. Its eight rotations brought total victim inspections to 42 versus 38 for FIFO. Neither policy retained the first hot pair through the scan. Both ended with the same eight residents. The trace has no shared chunks and uniform action fanout among the four library objects. Keep victim selection offline until tests cover shared ownership, concurrent readers and bounded writer stalls.
+
+### Shared retention v2
+
+Use the same release build and ordered requests as v1. Run both policies against fresh stores with the shared profile.
+
+    node scripts/retention-model.mjs native/service/target/release/examples/retention_bench shared
+
+The 4 MiB segment holds sixteen 256 KiB blocks. Each object starts with a prefix shared by IDs with the same remainder modulo four. Even IDs then have two private blocks, odd IDs one. Synthetic direct action counts for IDs 0 through 3 are 3, 1, 1 and 3. Reserve a further 256 bytes for those action results.
+
+After each eviction the model derives reachable blocks from surviving manifests. Losing the final owner of a prefix can increase the next reservation. The missing blocks must fit as a group at the tail or inside one audited gap. Count newly placed chunk bytes at each successful admission, including a reinserted chunk if its previous owners were all evicted. This excludes action and index writes. Device write amplification still requires hardware measurements.
+
+Two ARM64 Linux release runs on tmpfs matched the independent model exactly. The Rust replay checks chunk boundaries, indexed bytes, direct action invalidations and surviving manifests and dependencies after reopening.
+
+| Policy | Hits | Hit MiB | Logical admission MiB | New chunk MiB | Evictions | Invalidations | Peak hole MiB | Fragmented rejections |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| FIFO | 38 | 23.75 | 30 | 19.5 | 40 | 20 | 1.75 | 15 |
+| Second chance | 44 | 27.5 | 26.25 | 17 | 34 | 8 | 0.75 | 6 |
+
+The scan reversed part of the gain. Both policies missed all fourteen requests in that phase, but second chance placed 22 blocks versus 21 for FIFO. Across the trace it placed ten fewer blocks. This small deterministic experiment rebuilds ownership offline. It cannot predict foreground maintenance latency or savings on a real build trace.
