@@ -18,9 +18,17 @@ Use Linux, Rust 1.89+, a C compiler and Node 24. From the repository root run
 
 The replay compiles a C object, checks duplicate and invalid PUTs, restarts the server, verifies the retrieved bytes and links and runs a program. For manual checks run `native/target/debug/forge-cas DIR 0` with an existing empty private directory. Use the printed loopback address for GET or PUT at `/cas/<lowercase SHA-256>`. PUT requires Content-Length. httparse handles bounded header parsing. Two workers each accept a single connection at a time. Each has a read-only SQLite connection and shares the segment. PUTs serialize only after receiving the body. Two slow clients can occupy all workers until timeout. Keep the endpoint on a trusted machine.
 
-The fixture caps a logical object at 16 MiB, segment length at 64 MiB, objects at 65,536 and references at 262,144. At capacity it returns 507. Database, WAL and temporary files require additional space. This format is independent of the Node database. There is no eviction, interior compaction, AC, native REAPI service or authentication yet. If first initialization stops between file creation and schema commit, preserve both files for diagnosis and use a new empty directory. Never delete an existing index to bypass an open error.
+The fixture caps a logical object at 16 MiB, segment length at 64 MiB, objects at 65,536 and references at 262,144. At capacity it returns 507. Database, WAL and temporary files require additional space. This format is independent of the Node database. There is no automatic eviction, interior compaction, AC, native REAPI service or authentication yet. If first initialization stops between file creation and schema commit, preserve both files for diagnosis and use a new empty directory. Never delete an existing index to bypass an open error.
 
-## Offline recovery of unpublished tails
+## Offline removal and recovery
+
+Stop the service and use the current authoritative index. Run `native/target/debug/forge-cas DIR evict SHA256` with one lowercase digest. This removes the key from the cache. The command returns evicted=false on a miss. With a live reader the library refuses maintenance. With a damaged victim, verification fails before deletion.
+
+An immediate transaction verifies the victim, removes its ordered references, drops only chunks with no remaining owners and removes its object row. The first actual eviction builds a persistent index on parts(chunk) for owner and foreign key checks. Reserve space for the build, WAL and additional index entries on subsequent writes. A failed command may have committed. Reopen and check the key before retrying.
+
+Eviction releases metadata slots. It leaves segment bytes untouched. This ordering keeps the old payload intact if the transaction rolls back or the process exits before commit. After commit, a separate reclaim-tail pass can release an unused suffix. A gap before a live extent stays charged. There is no secure erase, interior reuse or background cleaning.
+
+### Reclaiming the tail
 
 After an interrupted write, stop the service and retain the original index, WAL and segment together. Only use this operation with the authoritative index. An older, internally consistent backup can omit acknowledged objects. If the index is stale or its history is uncertain, preserve the directory and start a fresh cache instead.
 
@@ -30,7 +38,7 @@ Run `native/target/debug/forge-cas DIR reclaim-tail` to check SQLite integrity, 
 
 The sole writer caches committed object and part counts in memory. Under BEGIN IMMEDIATE, check [data_version](https://sqlite.org/pragma.html#pragma_data_version) on the same connection. Recount on first use, after an external commit or after a failed commit. Install the exact increment only after successful publication. A duplicate increments neither count. A failed PUT still charges any appended bytes.
 
-Only the shipped schema is supported. SQLite does not change this version for writes on the same connection. Custom triggers that mutate manifests would invalidate accounting. Future eviction or repair on this connection must maintain or invalidate the totals. Persistent counters would add another metadata mutation and require a migration.
+Only the shipped schema is supported. SQLite does not change this version for writes on the same connection. Custom triggers that mutate manifests would invalidate accounting. Offline eviction invalidates the totals before commit. Any future repair on this connection must also maintain or invalidate them. Persistent counters would add another metadata mutation and require a migration.
 
 ### Admission v1
 

@@ -118,9 +118,7 @@ impl Cas {
         })
     }
 
-    /// Explicit maintenance. Verify every manifest and retain all bytes through
-    /// the last indexed chunk, including any gaps left by failed admissions.
-    pub fn reclaim_tail(&mut self) -> io::Result<u64> {
+    fn require_offline(&mut self) -> io::Result<()> {
         // An exclusive borrow prevents new handles until maintenance returns.
         if self.payload.has_readers() {
             return Err(Error::new(
@@ -128,6 +126,55 @@ impl Cas {
                 "CAS readers still active",
             ));
         }
+        Ok(())
+    }
+
+    /// Remove a verified manifest offline. The segment remains unchanged until
+    /// explicit tail reclamation. Interior holes still count against capacity.
+    pub fn evict(&mut self, digest: [u8; 32]) -> io::Result<bool> {
+        self.require_offline()?;
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)
+            .map_err(Error::other)?;
+        if self.get(digest)?.is_none() {
+            return Ok(false);
+        }
+        // Build once on first eviction, including for pre-existing stores.
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS parts_by_chunk ON parts(chunk)")
+            .map_err(Error::other)?;
+        let removed = tx
+            .prepare("DELETE FROM parts WHERE object=? RETURNING chunk")
+            .map_err(Error::other)?
+            .query_map([digest], |row| row.get::<_, [u8; 32]>(0))
+            .map_err(Error::other)?
+            .collect::<rusqlite::Result<HashSet<_>>>()
+            .map_err(Error::other)?;
+        {
+            let mut delete = tx
+                .prepare(
+                    "DELETE FROM chunks WHERE digest=?1 AND NOT EXISTS
+                (SELECT 1 FROM parts WHERE chunk=?1)",
+                )
+                .map_err(Error::other)?;
+            for chunk in removed {
+                delete.execute([chunk]).map_err(Error::other)?;
+            }
+        }
+        if tx
+            .execute("DELETE FROM objects WHERE digest=?", [digest])
+            .map_err(Error::other)?
+            != 1
+        {
+            return Err(corrupt());
+        }
+        self.committed = None;
+        tx.commit().map_err(Error::other)?;
+        Ok(true)
+    }
+
+    /// Explicit maintenance. Verify every manifest and retain all bytes through
+    /// the last indexed chunk, including any gaps left by failed admissions.
+    pub fn reclaim_tail(&mut self) -> io::Result<u64> {
+        self.require_offline()?;
         // Keep concurrent metadata writers out while get() uses this connection.
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)
             .map_err(Error::other)?;
@@ -291,7 +338,7 @@ impl Cas {
         Ok(())
     }
 
-    /// Create one read-only connection per worker. Drop all handles before reclamation.
+    /// Create one read-only connection per worker. Drop all handles before maintenance.
     pub fn reader(&self) -> io::Result<CasReader> {
         let payload = self.payload.reader()?;
         let db = Connection::open_with_flags(&self.index, OpenFlags::SQLITE_OPEN_READ_ONLY)
