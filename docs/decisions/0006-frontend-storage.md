@@ -1,0 +1,34 @@
+# 0006. Frontend and storage roles
+
+Accepted design. The [chart](../../deploy/helm/forge-cache/README.md) currently runs only the combined service on loopback.
+
+## Decision
+
+Ship one Rust product with a common configuration model, wire contracts, diagnostics and Helm chart. Small installations keep a single process and one volume. Split installations run independent frontend and storage pods from the same image. Neither mode requires an external cache service.
+
+| Role | Owns | Kubernetes target |
+| --- | --- | --- |
+| Frontend | Client authentication, authorization, REAPI, admission limits, routing, request coalescing and an optional bounded RAM cache | Deployment behind a ClusterIP Service, no persistent volume |
+| Storage | Chunking, verified reads, durable publication, action dependency checks, inventory revisions and recovery | StatefulSet with stable identity and one exclusive volume per storage pod |
+
+Start with multiple frontends and one storage owner in a single trust domain. Use a separate owner and volume for each domain. The default REAPI instance offers no tenant isolation. A frontend sends writes and presence checks to the owner and acknowledges only the owner's result. Use the same storage operations in combined mode without a loopback RPC. Keep action validation with the owner of the complete dependency set until cross-shard consistency is proven. A disconnected writer may have committed. Retry immutable writes by digest and never blindly replay an action replacement.
+
+A Kubernetes Service can balance equivalent frontends. Balancing independent stores that way would send reads to nodes that have never seen the data. Add storage replicas only with versioned shard placement, fencing, verified transfer and the [replication contract](../PRODUCTION.md). Scaling frontend replicas alone adds neither durability nor storage capacity.
+
+## Hot objects
+
+Each frontend may cache any authorized shard's immutable bytes. Verify the complete digest and length before admission. Bound bytes, entries, in-flight fills, waiters and response buffers separately. Coalesce concurrent misses locally. A popular object can still cause one cold load per frontend. Measure skew and total origin traffic as frontend count increases.
+
+Authorize each caller before joining a fill or serving a hit. Never cache mutable action results, missing responses or inventory as authoritative state. Keep completed reads out of the serving path until tests establish eviction and revocation semantics, including stale routes, cancellation, corruption and backend loss. Preserve the local store's corruption checks. A cache hit must cause no persistent recency update or payload refresh.
+
+## Interoperability
+
+Use the [vendored REAPI schema](../../proto/build/bazel/remote/execution/v2/remote_execution.proto) as the external boundary. Test both directions independently. A successful Bazel build against Forge does not establish that another frontend can use Forge as its storage backend.
+
+Negotiate by instance, API version, digest function, size limits and compression. A peer may require chunk mapping even for small objects. In REAPI 2.13 the split and splice flags refer to streaming GetChunkMapping and RegisterChunkMapping. Version 2.12 used unary SplitBlob and SpliceBlob. Never set capability flags to bypass negotiation. Implement and validate the advertised algorithm and parameters against independent vectors. Keep wire mappings separate from the local CDC layout. Verify the ordered reconstruction and bound mapping size, fanout and retained metadata. Test missing chunks, eviction and restart. External adapters must remain optional.
+
+## Rollout gates
+
+1. Run a two-process loopback test against a single owner. Check capabilities, CAS, ByteStream ranges, action outputs, errors and cancellation against direct access. Repeat with two frontends and count owner traffic. Deny a caller requesting the same digest during an authorized fill. Keep action outputs pinned through the frontend read or fail safely. Race eviction with cancellation and upstream loss to verify that pins are released.
+2. Before cross-pod traffic, require authenticated encrypted transport, service identity and scoped authorization. Reject unauthenticated clients and direct storage bypass. Bound connection pools and deadlines. Check readiness with an authenticated backend operation and keep liveness independent of downstream outages.
+3. Only then expose split mode in Helm. Validate separate selectors, persistent claim ownership, resource limits, network isolation, DNS changes, restart and rollback. Keep inventory on a restricted management path. Do not migrate existing volumes implicitly.

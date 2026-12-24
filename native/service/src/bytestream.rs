@@ -116,7 +116,7 @@ impl ByteStream for Cache {
         let name = std::mem::take(&mut frame.resource_name);
         let (key, size) = resource(&name, true)?;
         if size > OBJECT_LIMIT as u64 {
-            return Err(Status::resource_exhausted("blob exceeds 16 MiB"));
+            return Err(Status::invalid_argument("blob exceeds 16 MiB"));
         }
         let mut bytes = Vec::with_capacity(size as usize);
         let mut frames = 0;
