@@ -126,6 +126,18 @@ await withStore({}, ({ serve, frontend }) => serve(async owner => {
   await frontend(owner.port, server => check(server, 'frontend'));
 }));
 
+async function fillResponses(session, probe) {
+  const streams = [];
+  for (let i = 0; i < 8; i++) {
+    const stream = rpc(session, batch.path);
+    streams.push(stream);
+    stream.end(request);
+    assert.equal(await headers(stream), undefined);
+  }
+  await overloaded(probe, missing);
+  assert.ok(streams.every(stream => !stream.closed));
+}
+
 // Each role needs a separate owner. Saturating a shared owner would also
 // reject the frontend's requests before it can queue its own responses.
 async function checkDrain({ port, verify }, role) {
@@ -135,16 +147,8 @@ async function checkDrain({ port, verify }, role) {
   try {
     await once(blocked, 'localSettings', { signal: AbortSignal.timeout(5000) });
     await recovered(probe, missing, '0');
-    const streams = [];
     const start = performance.now();
-    for (let i = 0; i < 8; i++) {
-      const stream = rpc(blocked, batch.path);
-      streams.push(stream);
-      stream.end(request);
-      assert.equal(await headers(stream), undefined);
-    }
-    await overloaded(probe, missing);
-    assert.ok(streams.every(stream => !stream.closed));
+    await fillResponses(blocked, probe);
 
     // Never grant credit or reset a stalled stream. The server must close
     // this socket after the 45-second response deadline, leaving probe usable.
@@ -154,6 +158,14 @@ async function checkDrain({ port, verify }, role) {
     assert.ok(performance.now() - start >= 45000, role + ' closed before the deadline');
     await recovered(probe, missing, '0');
     await verify([item]);
+    // A successful probe alone could hide a partial leak.
+    const replacement = http2.connect(address, { settings: { initialWindowSize: 0 } });
+    try {
+      await once(replacement, 'localSettings', { signal: AbortSignal.timeout(5000) });
+      await fillResponses(replacement, probe);
+    } finally {
+      replacement.destroy();
+    }
   } finally {
     blocked.destroy();
     probe.destroy();

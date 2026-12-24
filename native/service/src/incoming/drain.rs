@@ -54,8 +54,11 @@ impl Peer {
                 return;
             };
             if self.expired() {
-                let _ = socket.shutdown(Shutdown::Both);
-                return;
+                match socket.shutdown(Shutdown::Both) {
+                    Ok(()) => return,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotConnected => return,
+                    Err(_) => continue, // Retry on the next tick while delivery is overdue.
+                }
             }
         }
     }

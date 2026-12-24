@@ -69,7 +69,7 @@ The admission fixture holds eight incomplete unary frames and eight incomplete B
 
 On `11e3180`, one debug run on a four-vCPU ARM64 Linux VM with 4 GiB RAM, tmpfs and Node 24.24.0 recorded peak values of 67,020 KiB for storage and 68,720 KiB for the frontend. RSS after recovery was 9,384 and 6,828 KiB respectively. These observations cover the original cancellation cases only.
 
-The fixture also runs the two roles concurrently against separate stores. Leave eight batch responses on a single socket without receive credit or client resets. Require closure after at least 45 seconds and within the 60-second test guard. The existing second socket must recover and the stored bytes must still match. Run `cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service admission_tests` for cancellation and DATA clone lifetime checks.
+The fixture also runs the two roles concurrently against separate stores. Leave eight batch responses on a single socket without receive credit or client resets. Require closure after at least 45 seconds and within the 60-second test guard. The existing second socket must recover and the stored bytes must still match. Refill all eight slots on a new connection. Run `cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service admission_tests` for cancellation and DATA clone lifetime checks.
 
 Run `cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service publication_requires_clean_request_eof` to check the generated BatchUpdateBlobs and ByteStream Write routes. After a complete message, inject CANCELLED or UNAVAILABLE into the request body. Both must leave the blob absent. A clean end must publish the exact bytes.
 
