@@ -1,6 +1,6 @@
 use crate::Backend;
 use crate::metrics::BatchReads;
-use forge_service::store::inventory::{Kind, Snapshot};
+use forge_service::store::inventory::{FileLengths, Kind, Quota, Snapshot, Summary};
 use http_body_util::Full;
 use hyper::{
     Method, Request, Response, StatusCode as Code,
@@ -9,7 +9,7 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     convert::Infallible,
     hash::{BuildHasher, RandomState},
@@ -17,7 +17,10 @@ use std::{
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
-use tokio::{net::TcpListener, sync::Semaphore};
+use tokio::{
+    net::TcpListener,
+    sync::{OwnedSemaphorePermit, Semaphore},
+};
 
 const TTL: Duration = Duration::from_secs(30);
 struct Session {
@@ -25,6 +28,7 @@ struct Session {
     page: usize,
     expires: Instant,
     snapshot: Snapshot,
+    files: FileLengths,
 }
 impl Session {
     fn cursor(&self) -> String {
@@ -35,6 +39,7 @@ impl Session {
 struct Dashboard {
     host: String,
     owner_slot: Arc<Semaphore>,
+    sample_slot: Arc<Semaphore>,
     metrics: Arc<BatchReads>,
     uploads: Arc<crate::metrics::Uploads>,
     retention: Option<forge_service::store::RetentionMonitor>,
@@ -45,8 +50,80 @@ struct Dashboard {
     active: Mutex<Option<Session>>,
 }
 
+fn quota(q: Quota) -> Value {
+    json!({
+        "limit": q.limit.to_string(),
+        "used": q.used.to_string(),
+        "remaining": q.remaining.to_string(),
+    })
+}
+
+fn capacity(s: &Summary, files: FileLengths) -> Result<Value, Code> {
+    let indexed = s.indexed_bytes.ok_or(Code::INTERNAL_SERVER_ERROR)?;
+    let gaps = s.committed_end - indexed;
+    Ok(json!({
+        "admission": {
+            "bytes": quota(s.bytes_quota),
+            "objects": quota(s.objects_quota),
+            "parts": quota(s.parts_quota),
+            "segmentWritable": s.segment_writable,
+        },
+        "counts": {
+            "casObjects": s.objects.to_string(),
+            "actions": s.actions.to_string(),
+            "uniqueChunks": s.chunks.to_string(),
+            "casParts": s.cas_parts.to_string(),
+        },
+        "charges": {
+            "indexedChunkBytes": indexed.to_string(),
+            "committedEndBytes": s.committed_end.to_string(),
+            "gapBytes": gaps.to_string(),
+            "tailBytes": s.tail_bytes.to_string(),
+            "actionResultBytes": s.action_bytes.to_string(),
+        },
+        "observedFileLengths": {
+            "segmentBytes": files.segment.map(|n| n.to_string()),
+            "indexBytes": files.index.map(|n| n.to_string()),
+        },
+    }))
+}
+
 impl Dashboard {
+    fn sample_permit(&self) -> Result<OwnedSemaphorePermit, Code> {
+        self.sample_slot
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Code::SERVICE_UNAVAILABLE)
+    }
+
+    fn observe_files(&self) -> Result<FileLengths, Code> {
+        let files = self
+            .store
+            .try_read()
+            .map_err(|_| Code::SERVICE_UNAVAILABLE)?
+            .inventory_files()
+            .clone();
+        Ok(files.observe())
+    }
+
+    fn capacity(&self) -> Result<String, Code> {
+        let files = self.observe_files()?;
+        let summary = {
+            let store = self
+                .store
+                .try_read()
+                .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+            *store
+                .inventory()
+                .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
+                .summary()
+        };
+        Ok(capacity(&summary, files)?.to_string())
+    }
+
     fn page(&self, query: Option<String>) -> Result<String, Code> {
+        // A slow file observation must not hold the store lock or a revision.
+        let files = query.is_none().then(|| self.observe_files()).transpose()?;
         let mut active = self
             .active
             .try_lock()
@@ -58,7 +135,7 @@ impl Dashboard {
                 return Err(Code::GONE);
             }
             active.take().unwrap()
-        } else {
+        } else if let Some(files) = files {
             let store = self
                 .store
                 .try_read()
@@ -71,7 +148,10 @@ impl Dashboard {
                 page: 0,
                 expires: now + TTL,
                 snapshot,
+                files,
             }
+        } else {
+            return Err(Code::INTERNAL_SERVER_ERROR);
         };
         let page = session
             .snapshot
@@ -95,14 +175,12 @@ impl Dashboard {
             })
             .collect();
         let indexed = s.indexed_bytes.ok_or(Code::INTERNAL_SERVER_ERROR)?;
-        let gaps = s
-            .committed_end
-            .checked_sub(indexed)
-            .ok_or(Code::INTERNAL_SERVER_ERROR)?;
+        let gaps = s.committed_end - indexed;
         let result = json!({
             "snapshot": session.id,
             "nextCursor": page.more.then(|| session.cursor()),
             "items": items,
+            "capacity": capacity(s, session.files)?,
             "totals": {
                 "objects": s.objects,
                 "actions": s.actions,
@@ -208,9 +286,26 @@ impl Dashboard {
                             .to_owned(),
                     ),
                 };
-                let data = tokio::task::spawn_blocking(move || self.page(cursor))
-                    .await
-                    .map_err(|_| Code::INTERNAL_SERVER_ERROR)??;
+                let permit = cursor.is_none().then(|| self.sample_permit()).transpose()?;
+                let data = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    self.page(cursor)
+                })
+                .await
+                .map_err(|_| Code::INTERNAL_SERVER_ERROR)??;
+                Ok(("application/json", data.into()))
+            }
+            "/api/capacity" => {
+                if req.uri().query().is_some() {
+                    return Err(Code::BAD_REQUEST);
+                }
+                let permit = self.sample_permit()?;
+                let data = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    self.capacity()
+                })
+                .await
+                .map_err(|_| Code::INTERNAL_SERVER_ERROR)??;
                 Ok(("application/json", data.into()))
             }
             _ => Err(Code::NOT_FOUND),
@@ -252,6 +347,7 @@ pub async fn serve(
             addr => addr.to_string(),
         },
         owner_slot: Arc::new(Semaphore::new(1)),
+        sample_slot: Arc::new(Semaphore::new(1)),
         nonce: RandomState::new().hash_one("inventory"),
         sequence: AtomicU64::new(0),
         store,

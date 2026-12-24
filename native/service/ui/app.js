@@ -2,7 +2,10 @@
 
 const byId = id => document.getElementById(id);
 const count = n => n.toLocaleString('en-US');
-const metrics = ['objects', 'actions', 'chunks', 'segmentBytes', 'indexedBytes', 'gapBytes', 'actionBytes'];
+const quotaKeys = ['bytes', 'objects', 'parts'];
+const countKeys = ['casObjects', 'actions', 'uniqueChunks', 'casParts'];
+const chargeKeys = ['indexedChunkBytes', 'committedEndBytes', 'gapBytes', 'tailBytes', 'actionResultBytes'];
+const fileKeys = ['segmentBytes', 'indexBytes'];
 const filter = byId('filter');
 const rows = byId('rows');
 const previous = byId('prev');
@@ -18,6 +21,7 @@ let loading = false;
 let notice;
 
 function bytes(n) {
+  n = Number(n);
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
   let i = 0;
   while (n >= 1024 && i < units.length - 1) {
@@ -76,8 +80,6 @@ function validate(data) {
   const integer = n => Number.isSafeInteger(n) && n >= 0;
   if (typeof data.snapshot !== 'string' || !data.snapshot ||
       !(data.nextCursor === null || (typeof data.nextCursor === 'string' && data.nextCursor)) ||
-      !metrics.every(key => integer(data.totals[key])) ||
-      data.totals.segmentBytes - data.totals.indexedBytes !== data.totals.gapBytes ||
       !Array.isArray(data.items) || data.items.length > 32 || !data.items.every(item =>
         typeof item.hash === 'string' && /^[0-9a-f]{64}$/.test(item.hash) && integer(item.sizeBytes) &&
         ((item.kind === 'cas' && integer(item.parts)) ||
@@ -85,6 +87,43 @@ function validate(data) {
           /^\d{1,20}$/.test(item.actionSizeBytes))))) {
     throw new Error('Invalid inventory response.');
   }
+  const {admission, counts, charges, observedFileLengths} = data.capacity;
+  const decimal = n => typeof n === 'string' && /^(0|[1-9]\d{0,19})$/.test(n);
+  if (typeof admission.segmentWritable !== 'boolean' ||
+      !quotaKeys.every(key => ['limit', 'used', 'remaining'].every(field => decimal(admission[key][field]))) ||
+      !countKeys.every(key => decimal(counts[key])) ||
+      !chargeKeys.every(key => decimal(charges[key])) ||
+      !fileKeys.every(key => observedFileLengths[key] === null || decimal(observedFileLengths[key]))) {
+    throw new Error('Invalid capacity response.');
+  }
+}
+
+function renderCapacity({admission, counts, charges, observedFileLengths}) {
+  for (const key of quotaKeys) {
+    const card = byId('quota-' + key);
+    const {used, limit, remaining} = admission[key];
+    const meter = card.querySelector('meter');
+    // A disabled (zero-limit) quota has no meaningful fraction.
+    meter.hidden = limit === '0';
+    meter.value = limit === '0' ? 0 : Number(used) / Number(limit);
+    for (const [field, value] of Object.entries({used, limit, remaining})) {
+      const element = card.querySelector('.' + field);
+      if (key === 'bytes') size(element, BigInt(value));
+      else element.textContent = count(BigInt(value));
+    }
+  }
+  for (const key of countKeys) byId(key).textContent = count(BigInt(counts[key]));
+  for (const key of chargeKeys) size(byId(key), BigInt(charges[key]));
+  for (const [key, id] of [['segmentBytes', 'observedSegmentBytes'], ['indexBytes', 'observedIndexBytes']]) {
+    const element = byId(id);
+    const value = observedFileLengths[key];
+    if (value === null) {
+      element.textContent = 'Unavailable';
+      element.removeAttribute('title');
+    } else size(element, BigInt(value));
+  }
+  byId('segment-recovery').hidden = admission.segmentWritable;
+  byId('capacity').hidden = false;
 }
 
 function showPage(index) {
@@ -130,7 +169,7 @@ async function load(fresh) {
     const data = await response.json();
     validate(data);
     if (!fresh && (data.snapshot !== current.snapshot ||
-        metrics.some(key => data.totals[key] !== current.totals[key]))) {
+        JSON.stringify(data.capacity) !== JSON.stringify(current.capacity))) {
       expired = true;
       throw new Error();
     }
@@ -147,10 +186,7 @@ async function load(fresh) {
     showPage(pages.length - 1);
     byId('snapshot').textContent = current.snapshot;
     byId('revision').hidden = false;
-    for (const key of metrics) {
-      if (key.endsWith('Bytes')) size(byId(key), current.totals[key]);
-      else byId(key).textContent = count(current.totals[key]);
-    }
+    renderCapacity(current.capacity);
     state.textContent = 'Snapshot loaded';
     state.setAttribute('data-ready', '');
   } catch {

@@ -664,3 +664,9 @@ Mirror load v1 uses one 64 KiB digest, 24 warmups and 384 measured unary reads p
 | All | 4 | 3632 | 3710 | 2.871 | 2.394 | 4.299 | 4.347 |
 | Two | 1 | 1898 | 1941 | 0.574 | 0.613 | 3.139 | 2.823 |
 | Two | 4 | 3818 | 3833 | 1.958 | 2.553 | 3.951 | 4.091 |
+
+## Operator checks
+
+Run `node scripts/check-doc-links.mjs`, `python3 scripts/check-service-context.py` and `python3 scripts/check-chart.py` from the repository root with Helm 3 and PyYAML installed. The context check covers the current ignore patterns. Build the service image separately to verify Docker behavior.
+
+On Linux run `node scripts/native-health.mjs native/service/target/debug/forge-service` and `node scripts/native-capacity.mjs native/service/target/debug/forge-service` after the debug build. These passed in an ARM64 Linux VM alongside 198 Rust tests. See [probe interpretation](HEALTH.md) and [accounting](CAPACITY.md).
