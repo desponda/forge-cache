@@ -6,12 +6,12 @@
   {{- $units := dict "Mi" 1 "Gi" 1024 "Ti" 1048576 -}}
   {{- $capacity := mul (regexFind "^[0-9]+" $size) (get $units (regexFind "..$" $size)) -}}
   {{- if ge (int64 .Values.cache.maxMiB) $capacity -}}
-    {{- fail "cache.maxMiB must leave free space in storage.size for SQLite metadata and WAL" -}}
+    {{- fail "cache.maxMiB must leave free space in storage.size for the native index and temporary files" -}}
   {{- end -}}
 {{- end -}}
 {{- $name := printf "forge-%s" .Release.Name -}}
 {{- $labels := dict "app.kubernetes.io/name" "forge-cache" "app.kubernetes.io/instance" .Release.Name -}}
-# Governing headless Service for StatefulSet identity. Neither listener binds the pod IP.
+# Governing headless Service for StatefulSet identity. The gRPC listener stays on loopback.
 apiVersion: v1
 kind: Service
 metadata:
@@ -58,6 +58,8 @@ spec:
       containers:
         - name: cache
           image: {{ .Values.image.ref | quote }}
+          command: ["forge-service"]
+          args: ["/data", "9092"]
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
             allowPrivilegeEscalation: false
@@ -75,14 +77,7 @@ spec:
               value: {{ int64 .Values.cache.maxParts | quote }}
           readinessProbe:
             exec:
-              command:
-                - node
-                - -e
-                - |
-                  for (const port of [9091, 9092]) {
-                    const socket = require('node:net').connect(port, '127.0.0.1', () => socket.destroy());
-                    socket.on('error', () => process.exit(1));
-                  }
+              command: ["forge-service", "check"]
             timeoutSeconds: 5
             periodSeconds: 15
           volumeMounts:

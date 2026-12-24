@@ -1,17 +1,22 @@
 # Forge Cache on Kubernetes
 
-Run the Node reference server for one trusted build environment. One Linux pod owns a SQLite database. Both listeners stay on loopback. Other containers in the same pod share that access. The headless Service supplies StatefulSet identity only. A user with port-forward permission can read artifacts and overwrite action results through the tunnel. Restrict that permission and use a separate release and volume for each trust boundary.
+Run one pre-production Rust service for a trusted build environment. A single Linux pod owns the segment and redb index. The gRPC listener binds to 127.0.0.1 on port 9092. Other containers in the same pod share that access. The headless Service supplies StatefulSet identity only. A user with port-forward permission can read artifacts and overwrite action results through the tunnel. Restrict that permission and use a separate release and volume for each trust boundary.
+
+## Moving from chart 0.1
+
+Install chart 0.2 under a new release name with a new dedicated volume. Check for a retained PVC before installation. Keep the old Node release and its data separate. The native service uses `payload.v1.seg` and `index.v1.redb` directly under `/data` and refuses a directory containing `forge.db`. This check cannot identify every legacy or incomplete store. There is no in-place data migration. Rebuild to warm the new cache. For rollback, reconnect to the old release with its original volume.
 
 ## Local quick start
 
 Use Helm 3, Kubernetes 1.27 or later, a default StorageClass with POSIX locking and a Linux node. These examples assume an existing local kind cluster and the current namespace. Choose a release name without dots. From the repository root run
 
-    docker build -f deploy/Dockerfile -t forge-cache:dev .
-    kind load docker-image forge-cache:dev
-    helm upgrade --install build deploy/helm/forge-cache --wait --timeout 5m
-    kubectl port-forward --address 127.0.0.1 pod/forge-build-0 9091:9091 9092:9092
+    docker build -f deploy/Dockerfile -t forge-cache:rust-dev .
+    bash scripts/check-image.sh
+    kind load docker-image forge-cache:rust-dev
+    helm install build deploy/helm/forge-cache --wait --timeout 5m
+    kubectl port-forward --address 127.0.0.1 pod/forge-build-0 9092:9092
 
-Keep the tunnel open. Open http://127.0.0.1:9091/ for inventory or run the following in a Bazel workspace.
+Keep the tunnel open and run the following in a Bazel workspace. This image serves REAPI only. The earlier HTTP dashboard is unavailable.
 
     bazel build --remote_cache=grpc://127.0.0.1:9092 //...
 
@@ -37,20 +42,21 @@ Start with [values.yaml](values.yaml). For example, save these overrides as buil
     nodeSelector:
       disk: nvme
 
-Apply a full set of overrides with `helm upgrade --install build deploy/helm/forge-cache -f build.yaml --wait`. This example illustrates configuration. Size the pod from measured demand.
+Apply a full set of overrides with `helm install build-rust deploy/helm/forge-cache -f build.yaml --wait`. This example illustrates configuration. Size the pod from measured demand.
 
 | Setting | Default | Operational effect |
 | --- | --- | --- |
-| cache.maxMiB | 1024 | Unique live chunk payload budget in MiB. Allow extra space for indexes, WAL, free pages and temporary files. |
-| cache.maxObjects and cache.maxParts | 65536 and 262144 | Limits for objects and ordered references. Increase for many small artifacts or large manifests. |
-| storage.size and storage.className | 8Gi and cluster default | Use local NVMe or a block volume supporting SQLite WAL, file locking and sync. Avoid shared network filesystems. |
+| cache.maxMiB | 1024 | Segment length, including unpublished tails, plus live action bytes in MiB. Leave room for redb overhead and temporary files. |
+| cache.maxObjects and cache.maxParts | 65536 and 262144 | Limits for CAS objects and ordered references. Each action also consumes one slot in both limits. |
+| storage.size and storage.className | 8Gi and cluster default | Use local NVMe or a block volume supporting file locking and durable sync. Avoid shared network filesystems. |
 | storage.existingClaim | unset | Mount a dedicated writable claim instead of creating one. Check free space and UID/GID 1000 access yourself. |
-| resources | 250m CPU and 512Mi requested, 2Gi memory limit | No default CPU limit. Buffered transfers and inventory scans can exhaust memory. Monitor peak RSS and OOM events. |
+| resources | 250m CPU and 512Mi requested, 2Gi memory limit | No default CPU limit. Concurrent buffered transfers can exhaust memory. Monitor peak RSS and OOM events. |
 | nodeSelector and tolerations | Linux nodes | Match the volume topology. Local NVMe can pin the cache to one node. |
 
 ## Lifecycle
 
-- The readiness probe connects to both listeners every 15 seconds. It cannot certify stored data. A slow startup or a busy SQLite writer should not trigger a liveness restart.
+- Every 15 seconds the readiness probe runs `forge-service check` inside the pod. It checks TCP connectivity to the loopback listener. It cannot certify RPC health or storage integrity. No liveness restart is configured.
+- The service accepts blobs up to 16 MiB and action results up to 1 MiB. Writes can fail at capacity. Monitor disk space and cache errors. There is no automatic eviction.
 - Changing pod settings restarts the single writer. Expect downtime and reconnect the tunnel. Reducing budgets below existing usage prevents startup. Restore the previous values if that happens.
 - Treat the claim template as immutable. For expansion follow your CSI driver's PVC procedure. For a new storage class or a switch to an existing claim use a new release and independent volume. Never scale the StatefulSet or mount its database in a second writer.
 - StatefulSet claims are retained by default on uninstall. For release build the generated PVC is data-forge-build-0. Reusing the name can reopen prior data. Check ownership and capacity before reuse. A supplied claim stays outside Helm ownership.

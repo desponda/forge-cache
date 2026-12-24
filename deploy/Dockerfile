@@ -1,17 +1,15 @@
-FROM node:24.22.3-bookworm-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530
+FROM rust:1.100.1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS build
+WORKDIR /build
+COPY native/ native/
+COPY proto/ proto/
+# Optional build-only CA bundle for environments with TLS inspection.
+RUN --mount=type=secret,id=cargo_ca \
+    if [ -f /run/secrets/cargo_ca ]; then export CARGO_HTTP_CAINFO=/run/secrets/cargo_ca; fi; \
+    cargo build --manifest-path native/service/Cargo.toml --release --locked --bin forge-service \
+    && install -m 0555 native/service/target/release/forge-service /forge-service
 
-WORKDIR /app
-COPY package.json package-lock.json ./
-# Optional build-only trust bundle for networks with a TLS proxy.
-RUN --mount=type=secret,id=npm_ca \
-    if [ -f /run/secrets/npm_ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/npm_ca; fi; \
-    npm ci --ignore-scripts --omit=dev --no-audit --no-fund \
-    && npm cache clean --force \
-    && install -d -o 1000 -g 1000 -m 0700 /data
-
-COPY src/ ./src/
-COPY proto/ ./proto/
-RUN chmod -R a+rX src proto package*.json
-ENV NODE_ENV=production
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+RUN install -d -o 1000 -g 1000 -m 0700 /data
+COPY --from=build /forge-service /usr/local/bin/forge-service
 USER 1000:1000
-CMD ["node", "src/server.mjs", "/data/forge.db"]
+CMD ["forge-service", "/data", "9092"]

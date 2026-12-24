@@ -1,21 +1,21 @@
 # Forge Cache
 
-Forge Cache is a Linux-first content-addressed storage service for build infrastructure. It serves Bazel over gRPC and HTTP, shares chunks across artifacts and exposes a committed inventory. The [production requirements](docs/PRODUCTION.md) target low NVMe write amplification, fault tolerance and horizontal growth to petabytes.
+Forge Cache is a remote build cache for Bazel. It reuses build outputs across machines and stores identical chunks only once.
 
-**Pre-production.** The current server runs on one trusted host. Cluster replication, high availability and petabyte capacity have not been demonstrated. Public development is underway. The project license is pending owner selection. Vendored schemas retain their upstream terms.
+**Pre-production.** The Rust server supports trusted clients on a single host. See the [production requirements](docs/PRODUCTION.md) for open reliability and scaling work. The project license is pending owner selection. Vendored schemas retain their upstream terms.
 
 ## Rust service
 
-The [native service](docs/decisions/0004-rust-reapi.md) serves Bazel gRPC requests directly in Rust with a redb index and CDC segments. On Linux use a fresh, private directory.
+The [Rust server](docs/decisions/0004-rust-reapi.md) supports a subset of the Remote Execution API over gRPC. On Linux, start it with a fresh, private directory.
 
     cargo build --locked --release --manifest-path native/service/Cargo.toml
     native/service/target/release/forge-service "$(mktemp -d)" 9092
 
 Use `bazel build --remote_cache=grpc://127.0.0.1:9092 //...` for trusted builds. The Rust server supports batch CAS, ByteStream and ActionCache for file outputs. [Verification](docs/VERIFICATION.md#rust-reapi-service) covers cold builds, remote hits, edited inputs and restart. Blobs are limited to 16 MiB. Directory outputs, HTTP, inventory and automatic eviction remain open. Keep the two servers on distinct ports and in separate directories.
 
-## Run the Node reference
+## Node reference server
 
-Use Node.js 24.22.3 or newer in the 24.x line. Run these commands from the checkout.
+The reference implementation also serves the HTTP cache and inventory dashboard. Use Node.js 24.22.3 or newer in the 24.x line. Run these commands from the checkout.
 
     npm ci --ignore-scripts
     npm start
@@ -28,7 +28,7 @@ Keep this on loopback. Any local client can read entries and overwrite action re
 
 ## Kubernetes
 
-The [Helm chart](deploy/helm/forge-cache/README.md) runs one Linux reference server with persistent storage and loopback access through kubectl port forwarding. Set the cache budget, storage class, node labels and container resources in one values file.
+The [Helm chart](deploy/helm/forge-cache/README.md) runs one native Rust gRPC server on Linux with persistent storage and loopback access through kubectl port forwarding. Set the cache budget, storage class, node labels and container resources in one values file. Use a fresh release and volume when moving from the Node chart.
 
 ## Validate locally
 
@@ -45,7 +45,7 @@ The smoke test starts its own ephemeral loopback cache. Its fixture disables Bzl
 
 GitHub Actions runs tests and replay on Linux and Windows, with both cache transports tested on Linux and HTTP on Windows. Pushing a v-prefixed version tag publishes a source archive and checksum to GitHub Releases after verification. No service is deployed.
 
-## Storage contract
+## Reference server storage contract
 
 - [`src/http.mjs`](src/http.mjs) handles GET, HEAD and PUT for /cas/{sha256} and /ac/{sha256}. CAS checks the supplied digest before mutation. AC writes replace prior values. Reads require a decodable ActionResult with verified outputs. The dashboard and HTTP cache share port 9091.
 - [`src/grpc.mjs`](src/grpc.mjs) implements a subset of REAPI v2 on port 9092. Capabilities, ActionCache, FindMissingBlobs, batch reads/writes and ByteStream use SHA-256 and the default instance. Uploads start at offset zero. Directory action results conservatively miss until output tree verification is available. No partial resume, GetTree, wire-level chunking, remote execution or TLS. Use --remote_cache only.

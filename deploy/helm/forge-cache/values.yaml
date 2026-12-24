@@ -1,10 +1,10 @@
 # Load this locally built image on the node, or set a registry reference and IfNotPresent.
 image:
-  ref: forge-cache:dev
+  ref: forge-cache:rust-dev
   pullPolicy: Never
   pullSecrets: []
 
-# Live payload only. Leave space on disk for SQLite, WAL and temporary files.
+# Segment length plus live action bytes. Reserve additional space for redb overhead.
 cache:
   maxMiB: 1024
   maxObjects: 65536

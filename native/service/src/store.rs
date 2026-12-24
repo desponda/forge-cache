@@ -60,14 +60,24 @@ pub struct Store {
 
 impl Store {
     pub fn open(dir: &Path, max_bytes: u64, max_objects: u64, max_parts: u64) -> io::Result<Self> {
-        if dir.join("index.db").try_exists()?
-            || dir.join("payload.seg").try_exists()?
-            || dir.join("forge.db").try_exists()?
-        {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "use a separate directory for the native store",
-            ));
+        for name in [
+            "index.db",
+            "payload.seg",
+            "forge.db",
+            "forge.db-wal",
+            "forge.db-shm",
+            "forge.db-journal",
+        ] {
+            match dir.join(name).symlink_metadata() {
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+                Ok(_) => {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "use a separate directory for the native store",
+                    ));
+                }
+            }
         }
         let seg = dir.join("payload.v1.seg");
         let index = dir.join("index.v1.redb");

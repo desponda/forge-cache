@@ -1,10 +1,10 @@
-Wait for the single cache pod and forward both loopback listeners.
+Wait for the single cache pod and forward the loopback gRPC listener.
 
   kubectl -n {{ .Release.Namespace }} rollout status statefulset/forge-{{ .Release.Name }}
-  kubectl -n {{ .Release.Namespace }} port-forward --address 127.0.0.1 pod/forge-{{ .Release.Name }}-0 9091:9091 9092:9092
+  kubectl -n {{ .Release.Namespace }} port-forward --address 127.0.0.1 pod/forge-{{ .Release.Name }}-0 9092:9092
 
 In your Bazel workspace run
   bazel build --remote_cache=grpc://127.0.0.1:9092 //...
 
-Inventory is at http://127.0.0.1:9091/
+Keep this volume separate from older Node releases.
 Use only trusted clients. Keep the volume when removing the release.
