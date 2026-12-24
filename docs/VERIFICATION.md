@@ -71,6 +71,12 @@ Use the same directory on restart. A fresh directory starts a new cache. See [de
 
 With Bazel 7.6.1 on PATH, run `bash scripts/linux-smoke.sh native/service/target/release/forge-service`. Separate output bases exercise a 5 MiB cold build, a warm gRPC hit and an edited-input rebuild. Each pass checks exact bytes. The Node process in the fixture generates input data. The server runs entirely in Rust. Omit the binary argument to test both reference transports.
 
+## Native process loss
+
+On Linux, run `node scripts/native-crash.mjs native/service/target/release/forge-service` with the same pinned client dependencies. Use a local filesystem with file notifications. Nine seeded trials kill a disposable server after a segment or index modification notification, or after the first response to competing singleton uploads. Each trial reopens the store, checks exact bytes and missing-blob responses, admits more objects, kills the server and verifies a second reopen.
+
+Every acknowledged upload must survive. The eight valid items in a single interrupted batch must be either all visible or all absent. Unacknowledged singletons may commit independently. File notifications can arrive after a commit. These tests cover process loss and cannot distinguish individual sync boundaries or establish power-loss safety.
+
 ## Verified native reads
 
 Run `cargo run --locked --release --manifest-path native/service/Cargo.toml --example read_bench` on Linux. Workload v1 checks seed-42 fixtures against fixed digests, warms each size and compares every timed result byte for byte. Alternate the two release binaries six times on an otherwise idle host. For a base without the example, copy the same example into both checkouts. Report medians across trials. The procfs thread read count excludes the observation itself. It measures calls, not physical disk access.
