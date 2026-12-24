@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { promisify } from 'node:util';
 import grpc from '@grpc/grpc-js';
-import { Store, digest } from './store.mjs';
-import { startGrpc, api, bytestream } from './grpc.mjs';
+import { Store, digest } from '../src/store.mjs';
+import { startGrpc, api, bytestream } from '../src/grpc.mjs';
 
 const { OK, INVALID_ARGUMENT, NOT_FOUND, OUT_OF_RANGE } = grpc.status;
 const data = Buffer.from('0123456789');

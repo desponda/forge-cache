@@ -1,4 +1,4 @@
-import { Store,digest } from './store.mjs';
+import { Store,digest } from '../src/store.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mkdtempSync,readFileSync,rmSync } from 'node:fs';

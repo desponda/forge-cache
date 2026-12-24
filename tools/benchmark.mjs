@@ -4,8 +4,8 @@ import { mkdtempSync, readFileSync, rmSync, statfsSync, statSync } from 'node:fs
 import { cpus, platform, release, tmpdir, totalmem } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { result, availableAction } from './actions.mjs';
-import { Store, digest } from './store.mjs';
+import { result, availableAction } from '../src/actions.mjs';
+import { Store, digest } from '../src/store.mjs';
 import { audit } from './audit.mjs';
 
 const ci = process.argv.includes('--ci');
@@ -215,7 +215,7 @@ try {
     cpu:cpus()[0]?.model, ramBytes:totalmem(), filesystemType:statfsSync(root).type,
     node:process.version, sqlite:process.versions.sqlite, compiler:trace.compiler,
     compilerObject:trace.compiler ? trace.unrelated.at(-1).key : null,
-    command:'node benchmark.mjs'+(ci?' --ci':''), concurrency:1, journal:'WAL, FULL',
+    command:'node tools/benchmark.mjs'+(ci?' --ci':''), concurrency:1, journal:'WAL, FULL',
     hostWrites:null, metadataWrites:null, journalWrites:null, maintenanceWrites:null
   };
   const trials = [];

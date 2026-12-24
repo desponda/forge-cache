@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { request } from 'node:http';
-import { createServer } from './http.mjs';
+import { createServer } from '../src/http.mjs';
 
 const key = 'a'.repeat(64);
 async function fixture(t) {
@@ -67,7 +67,7 @@ test('parallel requests cannot overcommit the buffer budget', async t => {
 });
 
 test('real cache validates whole digests and preserves inventory across HTTP hits', async t => {
-  const { Store, digest } = await import('./store.mjs');
+  const { Store, digest } = await import('../src/store.mjs');
   const store = new Store(':memory:');
   const server = createServer(store);
   server.listen(0, '127.0.0.1');

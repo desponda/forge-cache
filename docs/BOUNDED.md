@@ -4,16 +4,16 @@ Use Node 24 with node:sqlite and Bazel 7.6.1 on PATH. Run from a clean checkout.
 
     npm ci --ignore-scripts
     node --test
-    node demo.mjs
-    node replay.mjs
-    bash linux-smoke.sh
-    node benchmark.mjs > ../forge-results.json
+    npm run demo
+    npm run replay
+    npm run smoke:linux
+    npm run --silent benchmark > ../forge-results.json
 
-Use node benchmark.mjs --ci for a single pair. The full command alternates order across five pairs and prints versioned JSON. Keep the output outside the checkout so Git status describes the measured code. No network is required for the benchmark. When cc is present it compiles a tiny C object. The Linux smoke script uses fresh output bases and requires local execution, a remote hit, then local execution with an edited input for each transport. It compares all six outputs byte for byte.
+Use npm run benchmark -- --ci for a single pair. The full command alternates order across five pairs and prints versioned JSON. Keep the output outside the checkout so Git status describes the measured code. No network is required for the benchmark. When cc is present it compiles a tiny C object. The Linux smoke script uses fresh output bases and requires local execution, a remote hit, then local execution with an edited input for each transport. It compares all six outputs byte for byte.
 
 ## Admission and recovery
 
-    FORGE_MAX_BYTES=67108864 node server.mjs forge.db 9091 9092
+    FORGE_MAX_BYTES=67108864 npm start -- forge.db 9091 9092
 
 The default is 1 GiB of unique live payload across CAS and AC. Zero permits only empty objects. A lower startup budget than existing live bytes fails without discarding entries. Reopen with a sufficient limit. A single object must fit by logical length even if it deduplicates. HTTP returns 507 and gRPC returns RESOURCE_EXHAUSTED for quota refusal. Transport size limits also apply.
 

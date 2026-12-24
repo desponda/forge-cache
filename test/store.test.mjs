@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { Store, digest } from './store.mjs';
+import { Store, digest } from '../src/store.mjs';
 
 function fixture(t) {
   const dir=mkdtempSync(join(tmpdir(),'forge-'));

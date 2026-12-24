@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
-import { Store } from './store.mjs';
-import { startGrpc } from './grpc.mjs';
+import { Store } from '../src/store.mjs';
+import { startGrpc } from '../src/grpc.mjs';
 
 const store = new Store(':memory:');
 const { server, port } = await startGrpc(store, 0);

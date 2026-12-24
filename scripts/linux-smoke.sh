@@ -7,7 +7,7 @@ cleanup() {
   rm -rf -- "$root"
 }
 trap cleanup EXIT
-node server.mjs "$root/cache.db" 0 0 > "$root/log" &
+node "$(dirname "$0")/../src/server.mjs" "$root/cache.db" 0 0 > "$root/log" &
 pid=$!
 cd "$root"
 for i in {1..100}; do

@@ -1,1 +1,16 @@
-{"name":"forge-cache","private":true,"scripts":{"test":"node --test"},"dependencies":{"@grpc/grpc-js":"1.14.7","@grpc/proto-loader":"0.8.1"}}
+{
+  "name": "forge-cache",
+  "private": true,
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test",
+    "demo": "node tools/demo.mjs",
+    "replay": "node tools/replay.mjs",
+    "benchmark": "node tools/benchmark.mjs",
+    "smoke:linux": "bash scripts/linux-smoke.sh"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": "1.14.7",
+    "@grpc/proto-loader": "0.8.1"
+  }
+}

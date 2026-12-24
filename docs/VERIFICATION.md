@@ -6,8 +6,8 @@ On main use Linux x86-64, Node 24 and Bazel 7.6.1. The workflow pins the Linux B
 
     npm ci --ignore-scripts
     node --test
-    node replay.mjs
-    bash linux-smoke.sh
+    npm run replay
+    npm run smoke:linux
 
 The replay compares SQLite database and WAL contents around verified reads. It cannot detect identical rewrites. The smoke test runs a 5 MiB fixture with separate Bazel output bases and checks both transports.
 

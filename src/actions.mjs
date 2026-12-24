@@ -3,7 +3,7 @@ import loader from '@grpc/proto-loader';
 import { fileURLToPath } from 'node:url';
 import { digest } from './store.mjs';
 
-const root = fileURLToPath(new URL('./proto/', import.meta.url));
+const root = fileURLToPath(new URL('../proto/', import.meta.url));
 const prefix = 'build.bazel.remote.execution.v2';
 const definitions = loader.loadSync([
   'build/bazel/remote/execution/v2/remote_execution.proto',
