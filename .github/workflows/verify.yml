@@ -30,6 +30,8 @@ jobs:
       - name: Render the Kubernetes chart offline
         if: runner.os == 'Linux'
         run: |
+          python3 scripts/check-service-context.py
+          node scripts/check-doc-links.mjs
           helm version
           /usr/bin/python3 scripts/check-chart.py
       - name: Native storage compatibility
@@ -51,7 +53,10 @@ jobs:
           node ../../scripts/native-grpc.mjs target/debug/forge-service
           node ../../scripts/native-admission.mjs target/debug/forge-service
           node ../../scripts/native-frontend.mjs target/debug/forge-service
+          node ../../scripts/native-health.mjs target/debug/forge-service
+          node ../../scripts/native-capacity.mjs target/debug/forge-service
           node ../../scripts/native-cluster.mjs target/debug/forge-service
+          node ../../scripts/native-reclaim.mjs target/debug/forge-service
           node ../../scripts/native-crash.mjs target/debug/forge-service
           node ../../scripts/native-evict.mjs target/debug/forge-service
           node ../../scripts/native-retention.mjs target/debug/forge-service

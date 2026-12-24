@@ -45,3 +45,11 @@ Run `node tools/capacity.mjs 1 3 32 75` for 1 PB of unique encoded payload, thre
 - Evaluate placement and recovery throttling against [Ceph placement groups](https://docs.ceph.com/en/latest/rados/operations/placement-groups/) and [CRUSH failure domains](https://docs.ceph.com/en/latest/rados/operations/crush-map/).
 - Track [upstream REAPI](https://github.com/bazelbuild/remote-apis) against the pinned schema in this tree. Verify capability negotiation and interoperability before enabling protocol extensions.
 - For every storage or protocol decision, cite the source version, record alternatives and publish the workload that could disprove the choice. Recheck current upstream changes before implementation.
+
+## Operational evidence
+
+[Helm checks](OPERATIONS.md) cover rendered configuration only. Verify filesystem durability, exclusive access, available space and restoration on the intended storage class before rollout. A successful [identity probe](HEALTH.md) cannot prove blob integrity, free capacity or action availability.
+
+## Historical copies
+
+Limit [reclamation](RECLAIM.md) to offline, small dedicated CAS stores with original member directories. Repeated pages require repeated full audits. Validate power interruption, persistent volume behavior and time to reopen before automating cleanup.

@@ -115,6 +115,7 @@ pub struct Store {
     max_bytes: u64,
     max_objects: u64,
     max_parts: u64,
+    inventory_files: inventory::InventoryFiles,
     indexed_bytes: Option<u64>,
     owners: Option<Box<Owners>>,
 }
@@ -175,7 +176,7 @@ impl Store {
             (false, false) => {
                 let payload = Segment::create(&seg, max_bytes)?;
                 let db = builder
-                    .create_file(File::create_new(index)?)
+                    .create_file(File::create_new(&index)?)
                     .map_err(Error::other)?;
                 let mut tx = db.begin_write().map_err(Error::other)?;
                 tx.set_durability(Durability::Immediate);
@@ -194,7 +195,7 @@ impl Store {
                     return Err(full());
                 }
                 let payload = Segment::open(&seg, max_bytes)?;
-                let db = builder.open(index).map_err(Error::other)?;
+                let db = builder.open(&index).map_err(Error::other)?;
                 let tx = db.begin_read().map_err(Error::other)?;
                 member::read(&tx)?;
                 debt::audit(&tx)?;
@@ -244,6 +245,10 @@ impl Store {
             max_bytes,
             max_objects,
             max_parts,
+            inventory_files: inventory::InventoryFiles {
+                segment: seg,
+                index,
+            },
             indexed_bytes: None,
             owners: None,
             verified: (0..4096).map(|_| Mutex::new(None)).collect(),

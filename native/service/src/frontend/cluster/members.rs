@@ -185,6 +185,17 @@ impl Members {
     }
 
     pub(super) fn load(dir: &Path, base: &[Ports]) -> Result<Self> {
+        let (members, file) = Self::read(dir, base)?;
+        file.sync_all()?;
+        File::open(dir)?.sync_all()?;
+        Ok(members)
+    }
+
+    pub(super) fn snapshot(dir: &Path, base: &[Ports]) -> Result<Self> {
+        Ok(Self::read(dir, base)?.0)
+    }
+
+    fn read(dir: &Path, base: &[Ports]) -> Result<(Self, File)> {
         let path = dir.join(FILE);
         if !path.symlink_metadata()?.is_file() {
             return Err("invalid members file".into());
@@ -195,9 +206,7 @@ impl Members {
             .take((MAX_BYTES + 1) as u64)
             .read_to_end(&mut bytes)?;
         let members = Self::decode(&bytes, base)?;
-        file.sync_all()?;
-        File::open(dir)?.sync_all()?;
-        Ok(members)
+        Ok((members, file))
     }
 
     // Caller holds the exclusive placement lock. A crash before rename

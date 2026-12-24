@@ -41,13 +41,20 @@ main svg { width: 18px; height: 18px; stroke: currentColor; stroke-width: 1.8; s
 #state[data-ready] { color: var(--accent) }
 #state::before { content: ""; display: inline-block; background: currentColor; width: 7px; height: 7px; border-radius: 50%; margin-right: 7px }
 #problem { background: #fff2d9; color: #763b08; padding: 12px 16px; border-radius: 8px }
-dl, section { background: white; border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 2px 5px #102b2a05 }
-dl { display: grid; grid-template-columns: repeat(5, 1fr); gap: 1px; background: var(--line); overflow: hidden; margin: 24px 0 }
-dl div { background: white; padding: clamp(14px, 2vw, 25px) }
-.occupancy { margin: -10px 0 24px; color: var(--muted); font-size: 14px }
-.occupancy strong { font: inherit; font-weight: 600; color: var(--ink); letter-spacing: normal }
-dt { color: var(--muted); font-size: 14px }
-dd { font-size: clamp(20px, 2.3vw, 28px); font-weight: 600; letter-spacing: -.04em; margin-top: 4px; overflow-wrap: anywhere }
+section { background: white; border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 2px 5px #102b2a05 }
+#capacity { margin: 20px 0; padding: clamp(14px, 2vw, 22px) }
+.quotas, .breakdown { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 14px }
+.quotas > div { padding: 14px; background: #f4f8f7; border: 1px solid var(--line); border-radius: 8px }
+#capacity h3, #capacity p { margin: 0; font-size: 14px; overflow-wrap: anywhere }
+.quotas .used { font-size: 20px; font-weight: 650 }
+.headroom, .breakdown p { color: var(--muted) }
+meter { width: 100%; height: 12px; accent-color: var(--accent) }
+.breakdown dl { margin: 7px 0 }
+.breakdown dl div { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; font-size: 13px }
+.breakdown dt { color: var(--muted) }
+.breakdown dd { font-weight: 600; text-align: right; overflow-wrap: anywhere }
+.subtotal { border-top: 1px solid var(--line) }
+#capacity #segment-recovery { margin-top: 12px; color: #763b08; font-weight: 600 }
 .toolbar, nav { padding: 16px 22px; flex-wrap: wrap; justify-content: space-between }
 label { position: relative; width: min(100%, 270px) }
 label svg { position: absolute; left: 12px; top: 11px; color: var(--muted) }
@@ -70,18 +77,12 @@ nav { border-top: 1px solid var(--line); gap: 8px }
 #page { margin-right: auto }
 #legend { margin: 15px 0 36px }
 #feedback:not(:empty) { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--ink); color: white; padding: 12px 18px; border-radius: 10px }
-@media (max-width: 860px) {
-  dl { grid-template-columns: repeat(6, 1fr) }
-  dl div { grid-column: span 2 }
-  dl div:nth-child(n+4) { grid-column: span 3 }
-}
 @media (max-width: 650px) {
   .local { display: none }
   .heading { margin-top: 24px }
   .toolbar, nav { padding: 14px }
   label { width: 100% }
-  dl div { padding: 10px }
-  dt { font-size: 12px }
+  .quotas, .breakdown { grid-template-columns: 1fr }
   thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden }
   tbody, table { display: block }
   tbody tr { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 6px; border-top: 1px solid var(--line); padding: 14px }
