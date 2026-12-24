@@ -1,0 +1,29 @@
+# Goals and acceptance criteria
+
+Build a Linux-first cache for Bazel and native builds that can explain which data it holds and why it writes to disk. Keep builds correct under pressure. A popular artifact should stay in place when read.
+
+## M1 · Demonstrate a bounded cache under churn
+
+The starting code is the HTTP and gRPC cache in PR #3. Until it lands, base work on its current head. Keep the reference implementation in Node and SQLite for this milestone. Prove the contract before considering a Rust rewrite.
+
+A reviewer should be able to replay a build that repeatedly reads a hot library while cold artifacts fill the cache, watch the inventory change, restart the cache and retrieve the expected bytes. Include a small deterministic demo using the same code paths as the server.
+
+- [ ] Add an explicit, configurable budget for **unique live chunk payload bytes**. Keep the default documented. Reject a single object larger than the configured cap without losing existing entries. Report payload, metadata and measured disk footprint separately.
+- [ ] Evict logical objects under pressure. Preserve shared chunks until their last reference disappears. Never return a stale action hit with unavailable outputs. A conservative action invalidation strategy is acceptable if documented and measured.
+- [ ] Verify each committed mutation against an independent reference model. Cover repeated chunks, duplicate puts, AC replacement, empty objects, shared owners, failed commits, capacity boundaries and restart. Include a deterministic seed in failures.
+- [ ] Cache hits cause zero application payload refresh writes and zero synchronous persistent recency updates. Prove this with instrumented write paths and an independent read-only check. Bound the memory used for popularity tracking.
+- [ ] Show quota, live bytes, evictions and shared space in a revision-consistent inventory. An independent audit must reconcile manifests with stored chunks. Make unknown provenance visible.
+- [ ] Compare CDC with whole-object storage on identical traces. Meet the evidence requirements in [Verification](VERIFICATION.md). Include at least one workload where CDC costs more than it saves. Report tradeoffs honestly.
+- [ ] On Linux prove cold execution and warm remote reuse over both Bazel HTTP and gRPC with matching output bytes. Add a changed-input case that produces the new output. Rerun the existing test suite and CI.
+- [ ] Supply a readable PR with reproduction instructions, an independent review and resolved critical findings. Report any missing evidence explicitly. No merge or release.
+
+## Later milestones
+
+| Phase | Question to answer | Exit evidence |
+| --- | --- | --- |
+| M2 · Storage engine | Does a Linux-native layout reduce write amplification under pressure? | Compare the reference, candidate and Buildbarn on the same versioned trace, capacity and durability settings. Include allocator overhead, tail latency and host writes. |
+| M3 · Interoperability | Which clients can use the cache unchanged? | Versioned REAPI capability matrix, real Bazel clients, ByteStream recovery, missing outputs and directory tests. |
+| M4 · Native builds | Can an unmodified CMake project reuse safe compile results across clean checkouts? | Clang launcher, Ninja fixture, header and toolchain invalidation, local fallback on uncertain inputs. |
+| M5 · Distributed execution | Can isolated workers recover without changing results? | Lease expiry, worker loss, reproducible outputs, locality experiment and traceable scheduling decisions. |
+
+Choose subsequent work based on evidence. Do not claim production readiness or superiority to another cache from a synthetic microbenchmark.
