@@ -1,5 +1,7 @@
 # Verification and benchmark protocol
 
+Run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test range_framing --test closure_stream --bin forge-service --example router-memory` on Linux before measuring [router high water](ROUTER_MEMORY.md).
+
 On Linux run `cargo test --locked --offline --manifest-path native/Cargo.toml --no-default-features --lib --test stream_verification` and `cargo test --locked --offline --manifest-path native/service/Cargo.toml --test cold_proof --test growth_dependencies --test range_pressure --example cold-rss --example repeat-extent`. Compare [cold range memory](COLD_RSS.md) and [full repeated reads](REPEAT_EXTENT.md) separately.
 
 Run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test edge_lifecycle --test edge_outage --test edge_pinning --example edge-load` on Linux. Verify the [startup and growth sequence](EDGE.md), then run [fixed-client comparisons](EDGE_LOAD.md) with equal client counts.

@@ -4,6 +4,8 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+[Streaming router checks](ROUTER_MEMORY.md) cut memory for cold slices and action validation. Full owner responses still cross the transport. Measure that cost and the small warm latency regression separately.
+
 [Cold partial reads](COLD_RSS.md) release the large owner allocation and [repeated chunks](REPEAT_EXTENT.md) need fewer reads. Measure router retention during authenticated reads and action checks next.
 
 [Local edges](EDGE.md) separate CAS routing from the action process. [Two-group load](EDGE_LOAD.md) improved with two edges and flattened with four. Measure independent host scaling and action-authority availability before generalizing.

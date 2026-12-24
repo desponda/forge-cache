@@ -1,5 +1,6 @@
 //! Router-local block proofs from previously authenticated whole responses.
 use crate::bytestream::{FRAME, ReadRange};
+#[cfg(test)]
 use forge_service::store::OBJECT_LIMIT;
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
@@ -23,6 +24,9 @@ pub(super) struct Plan {
     pub offset: usize,
     pub length: usize,
     proof: Option<Arc<Proof>>,
+    // Interval relative to the owner response, independent of wire length.
+    pub retain: std::ops::Range<usize>,
+    populate: Option<Arc<Proofs>>,
 }
 
 impl Default for Proofs {
@@ -55,39 +59,92 @@ impl Proofs {
             offset,
             length: end - offset,
             proof: Some(proof),
+            retain: 0..end - offset,
+            populate: None,
         }
     }
 
-    /// The caller must authenticate the complete response against `key` first.
-    /// Hash outside the slot lock. A concurrent lookup can pin the old proof.
-    pub async fn remember(&self, key: Key, bytes: &[u8]) {
-        if bytes.len() > OBJECT_LIMIT {
-            return;
-        }
-        const MIB: usize = 1024 * 1024;
-        let mut blocks = Vec::with_capacity(bytes.len().div_ceil(FRAME));
-        for group in bytes.chunks(MIB) {
-            blocks.extend(
-                group
-                    .chunks(FRAME)
-                    .map(|block| Key::from(Sha256::digest(block))),
-            );
-            if group.len() == MIB {
-                tokio::task::yield_now().await;
+    pub fn streaming(self: &Arc<Self>, range: &ReadRange) -> Plan {
+        let mut plan = self.plan(range);
+        if plan.whole_read() {
+            plan.retain = range.start as usize..range.end as usize;
+            if plan.size > FRAME && !plan.retain.is_empty() && plan.retain.len() < plan.size {
+                plan.populate = Some(self.clone());
             }
         }
-        let proof = Arc::new(Proof {
-            key,
-            size: bytes.len(),
-            blocks,
-        });
+        plan
+    }
+
+    fn insert(&self, key: Key, size: usize, blocks: Vec<Key>) {
+        let proof = Arc::new(Proof { key, size, blocks });
         *self.slots[usize::from(key[0])]
             .lock()
             .unwrap_or_else(|err| err.into_inner()) = Some(proof);
     }
+
+    #[cfg(test)]
+    pub async fn remember(&self, key: Key, bytes: &[u8]) {
+        if bytes.len() <= OBJECT_LIMIT {
+            self.insert(
+                key,
+                bytes.len(),
+                bytes
+                    .chunks(FRAME)
+                    .map(|b| Sha256::digest(b).into())
+                    .collect(),
+            );
+        }
+    }
+}
+
+// The peer can split a logical block across arbitrary gRPC frames. Keep
+// only the in-progress hash and at most 256 digests until clean EOF.
+pub(super) struct Blocks {
+    hash: Sha256,
+    pending: usize,
+    complete: Vec<Key>,
+}
+
+impl Blocks {
+    pub fn feed(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let n = bytes.len().min(FRAME - self.pending);
+            self.hash.update(&bytes[..n]);
+            self.pending += n;
+            bytes = &bytes[n..];
+            if self.pending == FRAME {
+                self.complete.push(self.hash.finalize_reset().into());
+                self.pending = 0;
+            }
+        }
+    }
 }
 
 impl Plan {
+    pub fn verify_only(key: Key, size: u64) -> Self {
+        Self {
+            retain: 0..0,
+            ..Self::whole(key, size)
+        }
+    }
+
+    pub fn blocks(&self) -> Option<Blocks> {
+        self.populate.as_ref().map(|_| Blocks {
+            hash: Sha256::new(),
+            pending: 0,
+            complete: Vec::with_capacity(self.size.div_ceil(FRAME)),
+        })
+    }
+
+    pub fn publish(&self, blocks: Option<Blocks>) {
+        if let (Some(cache), Some(mut blocks)) = (&self.populate, blocks) {
+            if blocks.pending != 0 {
+                blocks.complete.push(blocks.hash.finalize().into());
+            }
+            cache.insert(self.key, self.size, blocks.complete);
+        }
+    }
+
     pub fn whole(key: Key, size: u64) -> Self {
         let size = size as usize;
         Self {
@@ -96,6 +153,8 @@ impl Plan {
             offset: 0,
             length: size,
             proof: None,
+            retain: 0..size,
+            populate: None,
         }
     }
 
@@ -105,7 +164,7 @@ impl Plan {
 
     /// Authenticate the assembled request payload before returning any bytes.
     pub async fn verified(&self, hash: Sha256, bytes: &[u8]) -> bool {
-        if bytes.len() != self.length {
+        if bytes.len() != self.retain.len() {
             return false;
         }
         let Some(proof) = &self.proof else {

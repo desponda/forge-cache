@@ -227,3 +227,91 @@ async fn cold_receiver_only_supplies_proof_input_after_whole_verification() {
         "warm retry retained full-response bytes"
     );
 }
+
+#[tokio::test]
+async fn cold_capture_keeps_only_the_slice_and_never_seeds_from_a_failed_tail() {
+    let input = (0..(2 * FRAME + 19))
+        .map(|n| (n % 251) as u8)
+        .collect::<Vec<_>>();
+    let key = Sha256::digest(&input).into();
+    let request = ReadRange {
+        key,
+        size: input.len() as u64,
+        start: (FRAME - 3) as u64,
+        end: (FRAME + 5) as u64,
+    };
+    let cache = Arc::new(Proofs::default());
+    let plan = cache.streaming(&request);
+    let mut output = Vec::with_capacity(plan.retain.len());
+    assert_eq!(output.capacity(), 8);
+    let mut corrupt = input.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    let mut failed = framed(&input);
+    failed.push(Err(Status::unavailable("no clean EOF")));
+    for frames in [framed(&corrupt), failed, framed(&input[..input.len() - 1])] {
+        assert!(
+            collect(tokio_stream::iter(frames), &plan, &mut output)
+                .await
+                .is_err()
+        );
+        assert!(cache.streaming(&request).whole_read());
+        assert_eq!(output.capacity(), 8);
+    }
+    // A cancelled read received every logical byte but still awaits trailers.
+    let pending = tokio_stream::iter(framed(&input)).chain(tokio_stream::pending());
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(25),
+            collect(pending, &plan, &mut output)
+        )
+        .await
+        .is_err()
+    );
+    assert!(cache.streaming(&request).whole_read());
+    let frames = input.chunks(997).map(frame).collect::<Vec<_>>();
+    collect(tokio_stream::iter(frames), &plan, &mut output)
+        .await
+        .unwrap();
+    assert_eq!(output, input[FRAME - 3..FRAME + 5]);
+    assert_eq!(output.capacity(), 8);
+    let warm = cache.streaming(&request);
+    assert_eq!((warm.offset, warm.length), (0, 2 * FRAME));
+    assert!(!warm.whole_read());
+    collect(
+        tokio_stream::iter(framed(&input[..2 * FRAME])),
+        &warm,
+        &mut output,
+    )
+    .await
+    .unwrap();
+    let tail = cache.streaming(&ReadRange {
+        start: (2 * FRAME + 5) as u64,
+        end: input.len() as u64,
+        ..request
+    });
+    assert_eq!((tail.offset, tail.length), (2 * FRAME, 19));
+    collect(
+        tokio_stream::iter(framed(&input[2 * FRAME..])),
+        &tail,
+        &mut output,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn action_check_retains_no_payload_and_rejects_same_length_corruption() {
+    let mut data = vec![31; FRAME * 17 + 5];
+    let plan = Plan::verify_only(Sha256::digest(&data).into(), data.len() as u64);
+    let mut bytes = Vec::new();
+    collect(tokio_stream::iter(framed(&data)), &plan, &mut bytes)
+        .await
+        .unwrap();
+    assert_eq!(bytes.capacity(), 0);
+    data[FRAME + 1] ^= 4;
+    let err = collect(tokio_stream::iter(framed(&data)), &plan, &mut bytes)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::DataLoss);
+    assert_eq!(bytes.capacity(), 0);
+}
