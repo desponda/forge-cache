@@ -1,5 +1,7 @@
 # Verification and benchmark protocol
 
+On Linux run `cargo test --locked --offline --manifest-path native/Cargo.toml --no-default-features --lib --test stream_verification` and `cargo test --locked --offline --manifest-path native/service/Cargo.toml --test cold_proof --test growth_dependencies --test range_pressure --example cold-rss --example repeat-extent`. Compare [cold range memory](COLD_RSS.md) and [full repeated reads](REPEAT_EXTENT.md) separately.
+
 Run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test edge_lifecycle --test edge_outage --test edge_pinning --example edge-load` on Linux. Verify the [startup and growth sequence](EDGE.md), then run [fixed-client comparisons](EDGE_LOAD.md) with equal client counts.
 
 Run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --test growth_dependencies --example growth-actions --bin forge-service` on Linux before the [paired cutover benchmark](GROWTH_ACTIONS.md).
