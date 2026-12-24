@@ -233,6 +233,14 @@ Three more children exercise [direct gap reuse](#direct-gap-reuse). Fail the fir
 
 ## Direct gap reuse
 
+Check [tracked interior removal](decisions/0005-offline-eviction.md#reclaiming-an-interior-span-in-an-open-store) on Linux from the repository root.
+
+    cargo test --locked --manifest-path native/service/Cargo.toml --test tracked_gap
+    cargo test --locked --manifest-path native/service/Cargo.toml --lib tracked_gap_fault
+    cargo test --locked --manifest-path native/service/Cargo.toml --lib exclusive_half_blocks
+
+Verify unaligned neighbors, shared and repeated references, action replacement and sixteen successive replacements in a full store. The independent bitmap covers 1,024 combinations of exclusive half-blocks. Inject failure before and after each of two commit syncs with either previous commit mode. Require unchanged segment bytes, blocked reuse until reopen and exact surviving data and dependencies after refill.
+
 On Linux, use private disposable directories with strace. The example leaves each directory available for inspection.
 
 ```sh

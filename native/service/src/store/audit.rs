@@ -541,16 +541,21 @@ impl Store {
     }
 }
 
-#[path = "tail.rs"]
-mod tail;
+#[path = "tracked_eviction.rs"]
+mod tracked_eviction;
+
+fn whole_blocks(start: u64, end: u64) -> Option<(u64, u64)> {
+    let lo = start.checked_next_multiple_of(4096)?;
+    let hi = end / 4096 * 4096;
+    (lo < hi).then_some((lo, hi))
+}
 
 fn gaps(ranges: &[(u64, u64, Key)]) -> impl Iterator<Item = (u64, u64)> {
     let mut prev = 0u64;
     ranges.iter().filter_map(move |&(start, end, _)| {
-        let lo = prev.checked_next_multiple_of(4096);
+        let gap = whole_blocks(prev, start);
         prev = end;
-        let hi = start / 4096 * 4096;
-        lo.filter(|&offset| offset < hi).map(|offset| (offset, hi))
+        gap
     })
 }
 

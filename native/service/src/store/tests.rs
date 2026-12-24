@@ -682,6 +682,8 @@ mod failed_sync;
 mod gap;
 #[path = "tests/gap_group.rs"]
 mod gap_group;
+#[path = "tests/tracked_gap_fault.rs"]
+mod tracked_gap_fault;
 
 #[derive(Clone, Copy)]
 enum Mutation {
