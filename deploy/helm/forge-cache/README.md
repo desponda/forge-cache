@@ -2,6 +2,8 @@
 
 Run one pre-production Rust service for a trusted build environment. A single Linux pod owns the segment and redb index. The gRPC listener binds to 127.0.0.1 on port 9092. Other containers in the same pod share that access. The headless Service supplies StatefulSet identity only. A user with port-forward permission can read artifacts and overwrite action results through the tunnel. Restrict that permission and use a separate release and volume for each trust boundary.
 
+The [split deployment design](../../../docs/decisions/0006-frontend-storage.md) is planned. The chart does not route traffic between pods. Increasing the replica count or sharing a claim would violate storage ownership.
+
 ## Moving from chart 0.1
 
 Install chart 0.2 under a new release name with a new dedicated volume. Check for a retained PVC before installation. Keep the old Node release and its data separate. The native service uses `payload.v1.seg` and `index.v1.redb` directly under `/data` and refuses a directory containing `forge.db`. This check cannot identify every legacy or incomplete store. There is no in-place data migration. Rebuild to warm the new cache. For rollback, reconnect to the old release with its original volume.

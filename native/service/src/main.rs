@@ -286,6 +286,7 @@ impl Capabilities for Versions {
                     update_enabled: true,
                 }),
                 max_batch_total_size_bytes: BATCH as i64,
+                max_cas_blob_size_bytes: forge_service::store::OBJECT_LIMIT as i64,
                 ..Default::default()
             }),
             ..Default::default()

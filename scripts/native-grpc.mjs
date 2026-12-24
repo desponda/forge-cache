@@ -95,7 +95,7 @@ async function checkStream(bs, deadline, restarted) {
     await assert.rejects(write([{...complete, resourceName: pending + '/' + 'x'.repeat(4096)}]),
       { code: RESOURCE_EXHAUSTED });
     const tooLarge = uploadFor({ ...missing.digest, sizeBytes: '16777217' });
-    await assert.rejects(write([{ ...complete, resourceName: tooLarge }]), { code: RESOURCE_EXHAUSTED });
+    await assert.rejects(write([{ ...complete, resourceName: tooLarge }]), { code: INVALID_ARGUMENT, details: 'blob exceeds 16 MiB' });
     const frames = [], width = 256 * 1024;
     for (let offset = 0; offset < streamed.data.length; offset += width) {
       frames.push({ resourceName: offset ? '' : uploadName, writeOffset: offset,
@@ -304,6 +304,12 @@ async function check(address, restarted, dashboard) {
     assert.deepEqual(cacheCapabilities.digestFunctions, [1]);
     assert.equal(cacheCapabilities.actionCacheUpdateCapabilities.updateEnabled, true);
     assert.equal(cacheCapabilities.maxBatchTotalSizeBytes, String(limit));
+    assert.equal(cacheCapabilities.maxCasBlobSizeBytes, String(16 << 20));
+    // Local CDC does not make the wire mapping methods available.
+    assert.equal(cacheCapabilities.splitBlobSupport, false);
+    assert.equal(cacheCapabilities.spliceBlobSupport, false);
+    assert.equal(cacheCapabilities.repMaxCdcParams, null);
+    assert.equal(cacheCapabilities.fastCdc_2020Params, null);
     if (!restarted) {
       await batch(false, [[a, NOT_FOUND], [empty, OK]]);
       await batch(true, [[a, OK]]);
