@@ -492,3 +492,28 @@ Linux ARM64, four vCPUs, 4 GiB, tmpfs, musl release. Medians over eight trials p
 | Append | B | 128/128 | 382.6 | 335 | 12.15 | 13.02 |
 
 Under pressure, successful throughput rose about 25% while processing the fixed request count took 60% longer. Trial p99 ranged from 31.23 to 33.79 ms before and 48.43 to 52.71 ms after. The baseline completed half the requests with refusals. These are different mixes of work. Scheduling can change how many calls share the first flush. The append rates overlap. Short loopback runs cannot predict sustained tails, durable disk costs or other capacity limits.
+
+#### Three-build comparison
+
+A second experiment adds C, the [singleton optimization](decisions/0005-offline-eviction.md#reusing-a-singleton-refusal). Use A as above, B from 11cbc5b and C from this change. Keep the client and checker from C for all runs. With the three release binaries in the current directory named A, B and C, start with a new results directory.
+
+    mkdir results
+    for build in A B C C B A B C A A C B C A B B A C; do
+        node scripts/retention-pressure.mjs "./$build" 2 >> "results/$build.jsonl" || exit 1
+    done
+    for build in A B C; do
+        node scripts/retention-pressure-check.mjs < "results/$build.jsonl" || exit 1
+    done
+
+The checker reconstructs wave membership, tail placements and inspections, validates the samples and reports ranges and medians for each build. It flags fewer than five pairs and fewer than 100 successful samples per run. Files must contain complete runs, up to 64 pairs and 1 MiB per build. As above, use all replies for these percentiles. A has too few successes per pressure run to compare successful-only tails.
+
+| Mode | Build | Accepted in every trial | Successful writes/s | Wave sequence ms | p95 ms | p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Full | A | 64/128 | 68.0 | 942 | 31.35 | 31.79 |
+| Full | B | 128/128 | 84.9 | 1,508 | 48.04 | 49.50 |
+| Full | C | 128/128 | 106.2 | 1,205 | 38.56 | 39.81 |
+| Append | A | 128/128 | 380.3 | 337 | 12.42 | 12.78 |
+| Append | B | 128/128 | 379.1 | 338 | 12.49 | 12.83 |
+| Append | C | 128/128 | 380.1 | 337 | 12.40 | 12.94 |
+
+Twelve trials per cell on the same VM. At capacity C completed 25% more successful writes per second than B with identical admissions and inspection counts. Its p99 ranged from 39.35 to 49.79 ms. Relative to A, C delivered 56% more successful writes per second but took 28% longer to answer all requests. The original grouping tradeoff remains visible. Append median throughput differed by less than 1% across builds.

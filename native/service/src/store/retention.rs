@@ -17,6 +17,12 @@ pub struct RetentionResult {
     pub rotations: u64,
 }
 
+enum Attempt<'a> {
+    Direct,
+    RefusedSingleton,
+    RefusedBatch(&'a [Key]),
+}
+
 /// A bounded queue containing every nonempty CAS object exactly once.
 /// Only the writer changes membership. Readers can set one volatile bit.
 pub struct RetainingStore {
@@ -159,7 +165,12 @@ impl RetainingStore {
             let (key, data) = items[i];
             // Replace the initial refusal with its final outcome exactly once.
             counts.full -= 1;
-            let (outcome, inspected) = self.place(key, data, &protected)?;
+            let attempt = if items.len() == 1 {
+                Attempt::RefusedSingleton
+            } else {
+                Attempt::RefusedBatch(&protected)
+            };
+            let (outcome, inspected) = self.place(key, data, attempt)?;
             counts.observe(&outcome, inspected);
             if outcome.placement != Placement::Full {
                 results[i] = Ok(());
@@ -174,7 +185,7 @@ impl RetainingStore {
     /// A replacement error requires reopening because removal may have committed.
     pub fn put(&mut self, key: Key, data: &[u8]) -> io::Result<RetentionResult> {
         self.ensure_ready()?;
-        let (result, inspected) = self.place(key, data, &[])?;
+        let (result, inspected) = self.place(key, data, Attempt::Direct)?;
         let mut counts = RetentionCounters::default();
         counts.observe(&result, inspected);
         self.monitor.add(counts);
@@ -185,8 +196,12 @@ impl RetainingStore {
         &mut self,
         key: Key,
         data: &[u8],
-        protected: &[Key],
+        attempt: Attempt<'_>,
     ) -> io::Result<(RetentionResult, u64)> {
+        let protected = match attempt {
+            Attempt::RefusedBatch(keys) => keys,
+            _ => &[],
+        };
         let mut pending = None;
         let mut rotations = 0;
         let mut attempts = 0;
@@ -220,7 +235,17 @@ impl RetainingStore {
             }
             None
         });
-        let placement = match self.store.put_with_coalescing(key, data, candidates) {
+        // Only a rejected singleton guarantees the first transaction
+        // published no siblings. Batch admission never tries a tracked gap.
+        let result = if matches!(attempt, Attempt::RefusedSingleton)
+            && self.store.owners.as_ref().is_some_and(|o| o.gap.is_none())
+        {
+            self.store
+                .replace_after_refusal(key, data, candidates, true)
+        } else {
+            self.store.put_with_coalescing(key, data, candidates)
+        };
+        let placement = match result {
             Ok(result) => result,
             Err(error) => {
                 // No later mutation can rely on a queue whose last candidate
