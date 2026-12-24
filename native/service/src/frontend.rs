@@ -22,6 +22,7 @@ struct Frontend {
     pending: Option<Arc<batch::Pending>>,
     transfers: Arc<Semaphore>,
     transfer_waiters: Arc<Semaphore>,
+    upload_bodies: Arc<Semaphore>,
 }
 
 pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
@@ -48,23 +49,29 @@ pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
         .buffer_size(8)
         .connect_timeout(Duration::from_secs(2))
         .connect_lazy();
-    let frontend = Frontend {
-        channel,
-        unary: Arc::new(Semaphore::new(4)),
-        pending: match crate::limit("FORGE_SHARE_READS", 0)? {
-            0 => None,
-            1 => Some(Arc::default()),
-            _ => return Err("FORGE_SHARE_READS must be 0 or 1".into()),
-        },
-        transfers: Arc::new(Semaphore::new(4)),
-        transfer_waiters: Arc::new(Semaphore::new(16)),
+    let share = match crate::limit("FORGE_SHARE_READS", 0)? {
+        0 => false,
+        1 => true,
+        _ => return Err("FORGE_SHARE_READS must be 0 or 1".into()),
     };
+    let frontend = Frontend::new(channel, share);
     println!("{address}");
     crate::serve(listener, frontend).await?;
     Ok(())
 }
 
 impl Frontend {
+    fn new(channel: Channel, share: bool) -> Self {
+        Self {
+            channel,
+            unary: Arc::new(Semaphore::new(4)),
+            pending: share.then(Arc::default),
+            transfers: Arc::new(Semaphore::new(4)),
+            transfer_waiters: Arc::new(Semaphore::new(16)),
+            upload_bodies: Arc::new(Semaphore::new(4)),
+        }
+    }
+
     fn unary_permit(&self) -> Result<OwnedSemaphorePermit, Status> {
         self.unary
             .clone()

@@ -115,7 +115,7 @@ async fn overlapping_handlers_dispatch_once_even_if_the_leader_drops() {
         metrics::BatchReads,
     };
     use std::time::Duration;
-    use tokio::{net::TcpListener, sync::Semaphore};
+    use tokio::net::TcpListener;
     use tonic::transport::Channel;
 
     let dir = cas_dir::Dir::new();
@@ -129,15 +129,10 @@ async fn overlapping_handlers_dispatch_once_even_if_the_leader_drops() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(crate::serve(listener, owner));
-    let frontend = Frontend {
-        channel: Channel::from_shared(format!("http://{addr}"))
-            .unwrap()
-            .connect_lazy(),
-        unary: Arc::new(Semaphore::new(4)),
-        pending: Some(Arc::default()),
-        transfers: Arc::new(Semaphore::new(4)),
-        transfer_waiters: Arc::new(Semaphore::new(16)),
-    };
+    let channel = Channel::from_shared(format!("http://{addr}"))
+        .unwrap()
+        .connect_lazy();
+    let frontend = Frontend::new(channel, true);
     let call = || {
         frontend.batch_read_blobs(tonic::Request::new(Request {
             digests: vec![crate::api::Digest {

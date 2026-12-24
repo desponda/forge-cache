@@ -9,19 +9,34 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use tokio::time::Instant;
-use tokio_stream::{Stream, StreamExt};
+use tokio::{sync::OwnedSemaphorePermit, time::Instant};
+use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming, codegen::BoxStream};
 
-fn frames(mut name: String, bytes: Vec<u8>) -> impl Iterator<Item = WriteRequest> {
-    (0..bytes.len().max(1)).step_by(FRAME).map(move |start| {
-        let end = (start + FRAME).min(bytes.len());
-        WriteRequest {
+struct Upload {
+    bytes: Vec<u8>,
+    _transfer: OwnedSemaphorePermit,
+}
+
+// A response can finish before HTTP/2 accepts the request body. Only the
+// handler owns the upload between polls. Bound queued bodies independently.
+fn frames(
+    mut name: String,
+    upload: &Arc<Upload>,
+    slot: OwnedSemaphorePermit,
+) -> impl Iterator<Item = WriteRequest> + use<> {
+    let len = upload.bytes.len();
+    let source = Arc::downgrade(upload);
+    (0..len.max(1)).step_by(FRAME).map_while(move |start| {
+        let _hold = &slot;
+        let upload = source.upgrade()?;
+        let end = (start + FRAME).min(len);
+        Some(WriteRequest {
             resource_name: std::mem::take(&mut name),
             write_offset: start as i64,
-            finish_write: end == bytes.len(),
-            data: bytes[start..end].to_vec(),
-        }
+            finish_write: end == len,
+            data: upload.bytes[start..end].to_vec(),
+        })
     })
 }
 
@@ -75,20 +90,23 @@ impl ByteStream for Frontend {
         &self,
         request: Request<Streaming<WriteRequest>>,
     ) -> Result<Response<WriteResponse>, Status> {
-        let permit = Arc::new(transfer(&self.transfers, &self.transfer_waiters).await?);
+        let permit = transfer(&self.transfers, &self.transfer_waiters).await?;
+        let slot = self
+            .upload_bodies
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("owner upload queue full"))?;
         // A generated client stream cannot express decode errors. Validate
         // through clean EOF before forwarding a potentially committing frame.
         let (_, name, bytes) = upload(request.into_inner()).await?;
-        let size = bytes.len() as i64;
-        // A queued transport body can outlive cancellation of this handler.
-        let body_permit = permit.clone();
-        let body = tokio_stream::iter(frames(name, bytes)).map(move |frame| {
-            let _hold = &body_permit;
-            frame
+        let payload = Arc::new(Upload {
+            bytes,
+            _transfer: permit,
         });
+        let body = tokio_stream::iter(frames(name, &payload, slot));
         let mut client = ByteStreamClient::new(self.channel.clone());
         let response = forward(client.write(body)).await?;
-        if response.get_ref().committed_size != size {
+        if response.get_ref().committed_size != payload.bytes.len() as i64 {
             return Err(Status::data_loss("unexpected owner acknowledgement"));
         }
         Ok(response)
@@ -108,13 +126,49 @@ impl ByteStream for Frontend {
 mod tests {
     use super::*;
 
+    fn permit() -> OwnedSemaphorePermit {
+        Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap()
+    }
+
+    #[test]
+    fn queued_body_cannot_pin_or_resume_an_abandoned_upload() {
+        let active = Arc::new(tokio::sync::Semaphore::new(1));
+        let bodies = Arc::new(tokio::sync::Semaphore::new(1));
+        for started in [false, true] {
+            let payload = Arc::new(Upload {
+                bytes: vec![0; FRAME + 1],
+                _transfer: active.clone().try_acquire_owned().unwrap(),
+            });
+            let mut body = frames(
+                "name".into(),
+                &payload,
+                bodies.clone().try_acquire_owned().unwrap(),
+            );
+            if started {
+                assert!(!body.next().unwrap().finish_write);
+            }
+            drop(payload);
+            assert_eq!(active.available_permits(), 1);
+            assert_eq!(bodies.available_permits(), 0);
+            assert!(body.next().is_none());
+            drop(body);
+            assert_eq!(bodies.available_permits(), 1);
+        }
+    }
+
     #[test]
     fn reframing_finishes_exactly_once_even_when_empty() {
         for len in [0, 1, 65536, 65537, 131072] {
             let data: Vec<_> = (0..len).map(|n| n as u8).collect();
             let mut offset = 0;
             let mut finished = false;
-            for frame in frames("name".into(), data.clone()) {
+            let payload = Arc::new(Upload {
+                bytes: data.clone(),
+                _transfer: permit(),
+            });
+            for frame in frames("name".into(), &payload, permit()) {
                 assert!(!finished);
                 assert_eq!(frame.resource_name, if offset == 0 { "name" } else { "" });
                 assert_eq!(frame.write_offset, offset as i64);
