@@ -101,11 +101,73 @@ async function verify(server, capabilities) {
   assert.deepEqual(responses.map(r => r.digest), digests);
   assert.deepEqual(responses.map(r => r.status?.code ?? OK), [OK, NOT_FOUND, OK]);
   assert.deepEqual(responses.map(r => r.data), [small.data, Buffer.alloc(0), large.data]);
+  const status = item => promisify(server.bs.queryWriteStatus.bind(server.bs))({
+    resourceName: 'uploads/' + randomUUID() + '/' + resource(item.digest)
+  }, deadline());
+  await assert.rejects(status(absent), { code: NOT_FOUND });
+  assert.deepEqual(await status(large), { committedSize: large.digest.sizeBytes, complete: true });
   await range(server.bs);
   const hit = await server.get(action);
   assert.equal(hit.outputFiles.length, 1);
   assert.equal(hit.outputFiles[0].path, 'out');
   assert.deepEqual(hit.outputFiles[0].digest, large.digest);
+}
+
+async function checkCancellation(work) {
+  const stub = new grpc.Server();
+  const replacements = [];
+  const released = Promise.withResolvers(), ready = Promise.withResolvers();
+  let stalled = 0, cancelled = 0;
+  stub.addService(ByteStream.service, {
+    read(call) {
+      if (call.request.resourceName === resource(small.digest)) {
+        stalled++;
+        call.on('cancelled', () => { if (++cancelled === 4) released.resolve(); });
+        call.write({ data: small.data.subarray(0, 1) });
+      } else {
+        replacements.push(call);
+        if (replacements.length === 4) ready.resolve();
+      }
+    }
+  });
+  const bounded = (promise, label) => Promise.race([
+    promise,
+    once(AbortSignal.timeout(1500), 'abort').then(() => assert.fail(label))
+  ]);
+  try {
+    const port = await promisify(stub.bindAsync.bind(stub))('127.0.0.1:0', grpc.ServerCredentials.createInsecure());
+    const front = await start(work, 'frontend', String(port), '0');
+    const reads = item => Array.from({ length: 4 }, () =>
+      front.bs.read({ resourceName: resource(item.digest) }, deadline()));
+    const calls = reads(small);
+    const streams = calls.map(call => call[Symbol.asyncIterator]());
+    await Promise.all(streams.map(async stream => {
+      assert.deepEqual((await stream.next()).value.data, small.data.subarray(0, 1));
+    }));
+    assert.equal(stalled, 4);
+    assert.equal(cancelled, 0);
+    const ends = streams.map(stream => assert.rejects(stream.next(), { code: grpc.status.CANCELLED }));
+    for (const call of calls) call.cancel();
+    await bounded(Promise.all([...ends, released.promise]), 'stalled owner calls survived cancellation');
+
+    // Hold every replacement open until all four permits have been reacquired.
+    const done = Promise.all(reads(absent).map(async call => {
+      const parts = [];
+      for await (const frame of call) parts.push(frame.data);
+      assert.deepEqual(Buffer.concat(parts), absent.data);
+    }));
+    await bounded(Promise.race([ready.promise, done]), 'transfer capacity did not recover');
+    for (const call of replacements) {
+      assert.equal(call.request.resourceName, resource(absent.digest));
+      call.write({ data: absent.data });
+      call.end();
+    }
+    await done;
+    assert.deepEqual([stalled, cancelled, replacements.length], [4, 4, 4]);
+    await front.stop();
+  } finally {
+    stub.forceShutdown();
+  }
 }
 
 // An adversarial owner makes truncated streams and early success observable.
@@ -195,6 +257,7 @@ try {
   await b.stop();
   await reopened.stop();
   await checkRelay(work);
+  await checkCancellation(work);
   assert.deepEqual(readdirSync(work), []);
   console.log('Two loopback frontends passed direct owner checks, loss and recovery');
 } finally {
