@@ -116,8 +116,7 @@ impl ByteStream for Frontend {
         &self,
         request: Request<QueryWriteStatusRequest>,
     ) -> Result<Response<QueryWriteStatusResponse>, Status> {
-        let _permit = self.unary_permit()?;
-        let mut client = ByteStreamClient::new(self.channel.clone());
+        let mut client = ByteStreamClient::new(self.unary_channel()?);
         forward(client.query_write_status(request.into_inner())).await
     }
 }

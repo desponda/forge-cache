@@ -71,22 +71,23 @@ where
         let call = self.inner.call(request);
         Box::pin(async move {
             let response = call.await?;
-            let permit = Arc::new(permit);
-            Ok(response.map(|body| {
-                Body::new(body.map_frame(move |frame| {
-                    frame.map_data(|bytes| {
-                        Bytes::from_owner(QueuedData {
-                            bytes,
-                            _permit: permit.clone(),
-                        })
-                    })
-                }))
-            }))
+            Ok(response.map(|body| charge_body(body, Arc::new(permit))))
         })
     }
 }
 
-// HTTP/2 can keep slices of DATA after dropping the response body. Charge
+pub(crate) fn charge_body(body: Body, permit: Arc<OwnedSemaphorePermit>) -> Body {
+    Body::new(body.map_frame(move |frame| {
+        frame.map_data(|bytes| {
+            Bytes::from_owner(QueuedData {
+                bytes,
+                _permit: permit.clone(),
+            })
+        })
+    }))
+}
+
+// HTTP/2 can keep slices of DATA after dropping the body. Charge
 // those buffers until their final reference goes away without copying payloads.
 struct QueuedData {
     bytes: Bytes,

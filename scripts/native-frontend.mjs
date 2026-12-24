@@ -170,7 +170,7 @@ async function checkStalledReaders(work, proxy) {
 // Rejected response ends before the transport has sent the upload body.
 async function checkEarlyRejection(work) {
   const owner = http2.createServer({ settings: { initialWindowSize: 0 } });
-  const sessions = new Set(), reads = [], writes = [];
+  const sessions = new Set(), reads = [], writes = [], batches = [];
   let received = 0;
   owner.on('session', s => {
     sessions.add(s);
@@ -186,11 +186,13 @@ async function checkEarlyRejection(work) {
   }
   owner.on('stream', (s, headers) => {
     s.on('error', () => {}); // Peer may reset a rejected upload.
-    if (headers[':path'] === ByteStream.service.Write.path) {
-      writes.push(s);
+    const path = headers[':path'];
+    if (path === ByteStream.service.Write.path || path === ContentAddressableStorage.service.BatchUpdateBlobs.path) {
+      const pending = path === ByteStream.service.Write.path ? writes : batches;
+      pending.push(s);
       s.on('data', data => { received += data.length; });
       s.respond({ ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '8',
-        'grpc-message': writes.length > 4 ? 'owner resumed' : 'owner busy' }, { endStream: true });
+        'grpc-message': pending.length > 4 ? 'owner resumed' : 'owner busy' }, { endStream: true });
       return;
     }
     assert.equal(headers[':path'], ByteStream.service.Read.path);
@@ -219,14 +221,31 @@ async function checkEarlyRejection(work) {
       code: grpc.status.RESOURCE_EXHAUSTED, details: 'owner upload queue full'
     });
     assert.equal(writes.length, 4);
-    await Promise.all(writes.map(s => {
-      const closed = once(s, 'close', { signal: AbortSignal.timeout(3000) });
-      s.close(http2.constants.NGHTTP2_CANCEL);
-      return closed;
-    }));
-    await read(); // Round trip after the resets.
+    async function reset(streams) {
+      await Promise.all(streams.map(s => {
+        const closed = once(s, 'close', { signal: AbortSignal.timeout(3000) });
+        s.close(http2.constants.NGHTTP2_CANCEL);
+        return closed;
+      }));
+      await read(); // Round trip after the resets.
+    }
+    await reset(writes);
     await assert.rejects(write(front.bs, large), { code: grpc.status.RESOURCE_EXHAUSTED, details: 'owner resumed' });
     assert.equal(writes.length, 5);
+
+    // Sequential calls release the handler slot, but the transport still holds each batch.
+    const item = blob(Buffer.alloc(3 << 20, 42));
+    const put = () => front.put({ requests: [item] });
+    for (let i = 0; i < 4; i++) {
+      await assert.rejects(put(), { code: grpc.status.RESOURCE_EXHAUSTED, details: 'owner busy' });
+    }
+    assert.equal(batches.length, 4);
+    assert.ok(batches.every(s => !s.closed));
+    await assert.rejects(put(), { code: grpc.status.RESOURCE_EXHAUSTED, details: 'owner unary queue full' });
+    assert.equal(batches.length, 4);
+    await reset(batches);
+    await assert.rejects(put(), { code: grpc.status.RESOURCE_EXHAUSTED, details: 'owner resumed' });
+    assert.equal(batches.length, 5);
     assert.equal(received, 0);
     await front.stop();
   } finally {
