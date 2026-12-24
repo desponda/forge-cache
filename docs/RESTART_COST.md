@@ -37,6 +37,22 @@ Times use the client's monotonic clock and are emitted in nanoseconds.
 
 Divide 64 by `sustainedWindowNs / 1e9` for verified reads per second in the fixed wave sequence. Keep raw trial values. The measured waves are too few for a tail-latency claim. A startup snapshot of `/proc/PID/io` reports `rchar`, `syscr`, and `read_bytes` when available. These are cumulative process counters, including work outside the segment. Warm cache hits can consume logical read bytes without increasing `read_bytes`. The file samples report apparent lengths and allocated blocks before restart and after the full read audit. They do not measure device writes. [Filesystem observations](CAPACITY.md)
 
+## Owner phase measurements
+
+Set `FORGE_OWNER_STARTUP_PHASES=1` on a direct owner to emit one JSON line on standard error. Unset or `0` disables it. The line is at most 512 bytes and contains the fixed event `forge_owner_startup`, schema `version` 1, elapsed nanoseconds, and `null` for phases that did not run. It contains no directory, endpoint, digest, or tenant data. The owner writes the record after the configured sockets bind, before the inventory or gRPC servers start and before the existing stdout listener line. If startup fails or exits before reaching that point, no timing record is emitted. Keep the log sink drained during the measurement.
+
+| Field | Owner-side interval |
+| --- | --- |
+| `total_ns` | Direct-owner configuration entry to the point immediately before emitting the record |
+| `volume_open_ns` | Opening or creating the store, including segment and directory sync, redb open or recovery, and store metadata checks |
+| `identity_ns` | The standard owner's member identity lookup or first assignment |
+| `ownership_audit_ns` | Full ownership audit for tracked inventory or retention, including action dependency reconstruction |
+| `inventory_scan_ns` | Chunk metadata occupancy pass for inventory without ownership tracking |
+| `retention_prepare_ns` | Retention queue allocation and reconstruction after the audit, including the FIFO and second-chance policies |
+| `grpc_bind_ns`, `inventory_bind_ns` | The individual binds for the gRPC socket and optional inventory socket |
+
+The benchmark enables this flag on restarts and includes the validated record as `ownerStartupPhases`. It also checks that seeding emits no record. Use `--no-owner-phases` for the same driver against an earlier binary or to measure the flag's overhead. The external `socketNs` still includes process spawn, scheduling, the diagnostic write when enabled, and stdout observation. Profile phases are disjoint; the difference between `total_ns` and their sum includes uninstrumented setup. Run `cargo test --locked --manifest-path native/service/Cargo.toml startup` for the timing schema and audit-boundary regressions.
+
 ## Synchronous startup work
 
 These counts follow the source path for this fixture. Each object fits within the CDC minimum chunk size, so $N$ objects of size $S$ create $N$ unique chunk rows and $N$ manifest references. The fixture seeds no actions or repair obligations. Run the deterministic model without a service binary or Node dependencies.
@@ -54,10 +70,12 @@ node scripts/native-restart-load.mjs --model-only
 
 The common reopen locks and syncs the segment and its directory, opens redb, and checks usage and table counts before the role-specific work. A killed process can cause redb to load allocator state or recover the index before any Forge audit. The model excludes redb page visits, filesystem cache effects and synchronization time. At 1,024 objects of 4 KiB, the tracked profiles model 4 MiB of segment reads and 8 MiB of SHA-256 input per startup. At 16 KiB the same row counts model 16 MiB and 32 MiB respectively. [Owner startup](../native/service/src/main.rs) · [Store reopen](../native/service/src/store.rs) · [Occupancy pass](../native/service/src/store/inventory.rs) · [Ownership audit](../native/service/src/store/audit.rs) · [Retention queue rebuild](../native/service/src/store/retention.rs)
 
-Compare `socketNs` within each trial and shutdown mode. Inventory minus default includes the occupancy walk and dashboard startup. Tracked inventory minus inventory replaces the occupancy walk with the full audit while keeping the dashboard enabled. FIFO minus tracked inventory adds the queue rebuild and switches the owner role, which also omits the extra standard-owner identity lookup. Compare SIGKILL and SIGTERM first in the default profile to estimate the added reopen cost before the extra scans. Then compare sizes at fixed $N$ and counts at fixed $S$. Growth in startup logical reads with $S$ should appear in the audited profiles. Growth with $N$ alone can also come from redb or queue metadata. These comparisons identify candidate dominant stages. Function-level CPU or syscall profiling on a separate run can resolve overlapping file, hashing, and allocator work.
+Compare owner phase times within each trial and shutdown mode. Use `volume_open_ns` in the default profile to measure added reopen work after SIGKILL. Compare `inventory_scan_ns`, `ownership_audit_ns`, and `retention_prepare_ns` to see where each option spends its startup time. Then vary $S$ at fixed $N$ to test audit byte costs, and vary $N$ at fixed $S$ to test row scaling. When using an earlier binary without phase timings, compare `socketNs` across matching cells. Function-level CPU or syscall profiling on a separate run can resolve overlapping file, hashing, and allocator work within a phase.
 
-The model and fixture checks establish expected work and recovery assertions. Live timings for the exact revision still need the Linux run. Persistent storage, cold page caches, action dependencies, heavily shared chunks and power-loss recovery remain separate measurements. [Production recovery gates](PRODUCTION.md#evidence-required-before-release)
+The model and fixture checks establish expected work and recovery assertions. Persistent storage, cold page caches, action dependencies, heavily shared chunks and power-loss recovery remain separate measurements. [Production recovery gates](PRODUCTION.md#evidence-required-before-release)
 
 ## Linux verification
 
 One run used Linux ARM64 7.3.9, four virtual CPUs, 4 GB RAM, tmpfs and Node 24.24.0. At 1,024 objects of 4 KiB the default profile took 3.8 ms from spawn to the first verified read after SIGTERM and 4.7 ms after SIGKILL. Inventory took 4.4 and 8.0 ms, tracked inventory 20.3 and 21.0 ms, and FIFO 21.2 and 23.9 ms respectively. Every cell verified the full corpus. The one-trial timings include scheduling and process startup and cannot establish a recovery deadline.
+
+A separate instrumented run on the same VM measured 1,024-object SIGKILL recovery. The ownership audit took 16.67 ms of 18.30 ms measured inside tracked inventory startup and 16.40 ms of 18.27 ms inside FIFO startup. All 16 cells passed phase coverage and full byte verification. These internal totals exclude process launch and client work.

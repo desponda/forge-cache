@@ -38,7 +38,8 @@ const { values, positionals } = parseArgs({
     objects: { type: 'string', default: '64,1024' },
     'object-bytes': { type: 'string', default: '4096' },
     trials: { type: 'string', default: '1' },
-    'model-only': { type: 'boolean' }
+    'model-only': { type: 'boolean' },
+    'no-owner-phases': { type: 'boolean' }
   }
 });
 const decimal = (text, lo, hi) => {
@@ -134,6 +135,39 @@ function startupIo(pid) {
   }
 }
 
+function verifyStartupPhases(line, profile) {
+  assert.ok(Buffer.byteLength(line) <= 512, 'oversized owner startup record');
+  const report = JSON.parse(line);
+  assert.equal(report.event, 'forge_owner_startup');
+  assert.equal(report.version, 1);
+  const required = [
+    'volume_open_ns', 'identity_ns', 'ownership_audit_ns', 'inventory_scan_ns',
+    'retention_prepare_ns', 'grpc_bind_ns', 'inventory_bind_ns'
+  ];
+  assert.deepEqual(Object.keys(report).sort(), [...required, 'event', 'version', 'total_ns'].sort());
+  const expected = [
+    true,
+    profile !== 'fifo',
+    profile === 'inventory-tracked' || profile === 'fifo',
+    profile === 'inventory',
+    profile === 'fifo',
+    true,
+    Object.hasOwn(PROFILES[profile], 'FORGE_INVENTORY_PORT')
+  ];
+  const validTiming = key => {
+    const value = report[key];
+    assert.ok(Number.isSafeInteger(value) && value >= 0, `invalid timing for ${key}`);
+    return value;
+  };
+  let sum = 0;
+  for (const [i, phase] of required.entries()) {
+    if (expected[i]) sum += validTiming(phase);
+    else assert.equal(report[phase], null, `unexpected sample for ${phase}`);
+  }
+  assert.ok(validTiming('total_ns') >= sum, 'owner phases overlap or exceed total startup');
+  return report;
+}
+
 function fileFootprint(dir) {
   const size = name => {
     const stat = statSync(join(dir, name), { bigint: true });
@@ -170,14 +204,28 @@ async function benchmark(binary) {
 
   async function start(dir, profile, port = '0', observeIo = false) {
     abort.throwIfAborted();
+    const phasesEnabled = observeIo && !values['no-owner-phases'];
+    const env = { PATH: process.env.PATH, ...LIMITS, ...PROFILES[profile] };
+    if (phasesEnabled) env.FORGE_OWNER_STARTUP_PHASES = '1';
     const started = now();
     const child = spawn(binary, [dir, port], {
-      cwd: dir, env: { PATH: process.env.PATH, ...LIMITS, ...PROFILES[profile] }, stdio: ['ignore', 'pipe', 'inherit']
+      cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe']
     });
     children.add(child);
     const closed = once(child, 'exit').then(status => ({ status, at: now() }))
       .finally(() => children.delete(child));
     const lines = createInterface({ input: child.stdout });
+    const diagnostics = createInterface({ input: child.stderr });
+    const diagnosticsDone = once(diagnostics, 'close');
+    let phaseLine = '';
+    let phaseRecords = 0;
+    diagnostics.on('line', line => {
+      if (line.includes('"forge_owner_startup"')) {
+        if (phaseRecords++ === 0 && Buffer.byteLength(line) <= 512) phaseLine = line;
+      } else {
+        process.stderr.write(line + '\n');
+      }
+    });
     const terminate = async signal => {
       const dispatched = now();
       assert.ok(child.kill(signal), `failed to send ${signal}`);
@@ -207,7 +255,11 @@ async function benchmark(binary) {
         port: match[2], call, started, socketAt, io,
         async stop(signal) {
           client.close();
-          return terminate(signal);
+          const durationNs = await terminate(signal);
+          await within(diagnosticsDone, 5000, 'owner stderr drain');
+          assert.equal(phaseRecords, phasesEnabled ? 1 : 0, 'unexpected owner startup record count');
+          const ownerStartupPhases = phasesEnabled ? verifyStartupPhases(phaseLine, profile) : null;
+          return { durationNs, ownerStartupPhases };
         }
       };
     } catch (error) {
@@ -247,7 +299,7 @@ async function benchmark(binary) {
         }
       }
       const reboundPort = owner.port;
-      const shutdownNs = await owner.stop(signal);
+      const { durationNs: shutdownNs } = await owner.stop(signal);
       owner = undefined;
       const beforeRestart = fileFootprint(dir);
       assert.equal(beforeRestart.segment.lengthBytes, String(objects * objectBytes));
@@ -278,7 +330,7 @@ async function benchmark(binary) {
       const auditNs = elapsed(auditStarted);
       const afterAudit = fileFootprint(dir);
       assert.equal(afterAudit.segment.lengthBytes, String(objects * objectBytes));
-      await owner.stop('SIGTERM');
+      const { ownerStartupPhases } = await owner.stop('SIGTERM');
       const { started, socketAt, io } = owner;
       owner = undefined;
       return {
@@ -290,7 +342,7 @@ async function benchmark(binary) {
         firstReadRpcNs: elapsed(dispatch, firstVerified),
         firstWaveVerifiedNs: elapsed(started, firstVerified) + waveNs[0],
         sustainedVerifiedNs: elapsed(started, phase), sustainedWindowNs: elapsed(firstVerified, phase),
-        lanes: LANES, waves: WAVES, waveNs, startupIo: io,
+        lanes: LANES, waves: WAVES, waveNs, startupIo: io, ownerStartupPhases,
         verifiedObjects: objects, verifiedBytes: objects * objectBytes, auditNs,
         beforeRestart, afterAudit
       };

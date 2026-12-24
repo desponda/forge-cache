@@ -38,11 +38,23 @@ impl Store {
     /// Audit ownership with the trusted action decoder. Start all objects
     /// cold in digest order. No access history is persisted across restarts.
     pub fn into_retaining(
-        mut self,
+        self,
         decode: Decode,
         policy: RetentionPolicy,
     ) -> io::Result<RetainingStore> {
+        self.into_retaining_after_audit(decode, policy, || {})
+    }
+
+    /// Observe the boundary between the required audit and cold queue rebuild.
+    #[doc(hidden)]
+    pub fn into_retaining_after_audit(
+        mut self,
+        decode: Decode,
+        policy: RetentionPolicy,
+        after_audit: impl FnOnce(),
+    ) -> io::Result<RetainingStore> {
         self.enable_ownership_with_actions(decode)?;
+        after_audit();
         // Every resident consumes a part. The audit caps max_parts at 262144.
         // Allocate once to keep queue growth out of the writer's critical path.
         let mut queue = VecDeque::with_capacity(self.max_objects.min(self.max_parts) as usize);
@@ -275,5 +287,38 @@ impl RetainingStore {
             },
             inspected,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::cas_dir::Dir;
+
+    #[test]
+    fn retention_startup_notifies_once_after_a_successful_audit() {
+        let good = Dir::new();
+        let mut store = Store::open(&good.0, 4096, 4, 8).unwrap();
+        let data = b"resident";
+        let key = digest(data);
+        store.put(key, data).unwrap();
+        let mut notified = 0;
+        let ready = store
+            .into_retaining_after_audit(|_| unreachable!(), RetentionPolicy::Fifo, || notified += 1)
+            .unwrap();
+        assert_eq!(notified, 1);
+        assert_eq!(
+            ready.get(key, data.len() as u64).unwrap().as_deref(),
+            Some(data.as_slice())
+        );
+
+        let invalid = Dir::new();
+        let store = Store::open(&invalid.0, 4096, 4, 262_145).unwrap();
+        let result = store.into_retaining_after_audit(
+            |_| unreachable!(),
+            RetentionPolicy::Fifo,
+            || panic!("failed audit reported completion"),
+        );
+        assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidInput));
     }
 }
