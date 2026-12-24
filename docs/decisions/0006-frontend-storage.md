@@ -21,7 +21,7 @@ Run `forge-service DIR 9092` and, in another process, `forge-service frontend 90
 
 The frontend admits four unary calls to the owner and four ByteStream transfers. Up to 16 transfers may wait for two seconds. One shared channel has eight queue slots and a two-second connect timeout. Owner calls time out after 25 seconds. For streaming reads the relay checks the deadline and remaining range on each poll. A stalled consumer may retain a permit until polling resumes or the stream drops. Uploads buffer up to 16 MiB each through clean EOF before sending 64 KiB frames and checking the committed size. There is no application retry.
 
-The frontend trusts the owner to verify content and forwards no caller credentials. It has no persistent state, retained hits, endpoint authentication or action leases. Use only on a trusted host. The [wire and Bazel checks](../VERIFICATION.md#rust-reapi-service) cover local forwarding and recovery. Cancellation under pressure and eviction races remain open.
+The frontend trusts the owner to verify content and forwards no caller credentials. It has no persistent state, retained hits, endpoint authentication or action leases. Use only on a trusted host. The [wire and Bazel checks](../VERIFICATION.md#rust-reapi-service) cover local forwarding and recovery. Cancelling four stalled reads releases all four transfer slots in the scripted owner test. Cancelled uploads, stalled downstream consumers and eviction races still need coverage.
 
 ## Hot objects
 
