@@ -52,7 +52,7 @@ impl Store {
     /// One metadata pass. Does not verify ownership, disjointness or payloads.
     pub fn enable_occupancy(&mut self) -> io::Result<()> {
         self.indexed_bytes = None;
-        let tx = self.db.begin_read().map_err(Error::other)?;
+        let tx = self.index()?.begin_read().map_err(Error::other)?;
         let usage = tx.open_table(USAGE).map_err(Error::other)?;
         let (parts, end) = usage
             .get(0)
@@ -86,7 +86,7 @@ impl Store {
 
     /// The two owned ranges pin the same revision without borrowing the writer.
     pub fn inventory(&self) -> io::Result<Snapshot> {
-        let tx = self.db.begin_read().map_err(Error::other)?;
+        let tx = self.index()?.begin_read().map_err(Error::other)?;
         let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
         let actions = match tx.open_table(ACTIONS) {
             Ok(table) => Some(table),

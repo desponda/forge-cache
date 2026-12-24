@@ -90,6 +90,12 @@ On Linux, run `node scripts/native-crash.mjs native/service/target/release/forge
 
 Every acknowledged upload must survive. The eight valid items in a single interrupted batch must be either all visible or all absent. Unacknowledged singletons may commit independently. File notifications can arrive after a commit. These tests cover process loss and cannot distinguish individual sync boundaries or establish power-loss safety.
 
+## Index sync failures
+
+Run `cargo test --locked --lib failed_` in `native/service` on Linux. A test backend wraps redb’s file backend and returns an error immediately before or after a selected real sync. The twelve cases cover batch publication, action replacement and both eviction phases after one-phase and two-phase commits. An error before sync leaves writes in the OS page cache. An error after the final sync tests a lost acknowledgement. Neither simulates power loss.
+
+The handle must reject new index operations, including trimming. Before reopening, check that the physical suffix remains intact. Reopen, verify the complete recovered revision, audit the payload and action references, then trim twice. The second trim must reclaim zero bytes.
+
 ## Verified native reads
 
 Run `cargo run --locked --release --manifest-path native/service/Cargo.toml --example read_bench` on Linux. Workload v1 checks seed-42 fixtures against fixed digests, warms each size and compares every timed result byte for byte. Alternate the two release binaries six times on an otherwise idle host. For a base without the example, copy the same example into both checkouts. Report medians across trials. The procfs thread read count excludes the observation itself. It measures calls, not physical disk access.

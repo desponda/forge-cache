@@ -675,3 +675,141 @@ fn preview_requires_a_complete_dependency_audit_even_on_miss() {
     assert_eq!(err.kind(), ErrorKind::InvalidData);
     assert_eq!(store.get_action([7; 32], 1).unwrap().unwrap(), b"bad");
 }
+
+#[path = "tests/failed_sync.rs"]
+mod failed_sync;
+
+#[derive(Clone, Copy)]
+enum Mutation {
+    Publish,
+    Replace,
+    Evict,
+}
+
+fn uncertain_commit(op: Mutation, nth: usize, previous_two_phase: bool) {
+    use failed_sync::{Timing, inject};
+
+    // Each encoded byte names one CAS output, including repeated references.
+    fn decode(data: &[u8]) -> io::Result<Vec<(Key, u64)>> {
+        Ok(data.iter().map(|&b| (digest(&[b]), 1)).collect())
+    }
+
+    for timing in [Timing::Before, Timing::After] {
+        let dir = Dir::new();
+        let open = || Store::open(&dir.0, 128, 8, 16).unwrap();
+        let mut db = open();
+        let (a, b, c, d) = (digest(b"a"), digest(b"b"), digest(b"c"), digest(b"d"));
+        let action = digest(b"action");
+        db.put(a, b"a").unwrap();
+        db.put(b, b"b").unwrap();
+        db.put_action(action, 1, b"a").unwrap();
+        db.put_action(action, 2, b"b").unwrap();
+        let fault = inject(&mut db, &dir.0);
+        db.enable_ownership_with_actions(decode).unwrap();
+        assert_eq!(db.ownership(b).unwrap().unwrap().dependent_actions, Some(1));
+
+        // The previous primary slot determines recovery during phase one.
+        let mut tx = db.db.begin_write().unwrap();
+        tx.set_durability(Durability::Immediate);
+        tx.set_two_phase_commit(previous_two_phase);
+        tx.commit().unwrap();
+        fault.arm(nth, timing);
+        match op {
+            Mutation::Publish => assert!(db.put_batch(&[(c, b"c"), (d, b"d")]).is_err()),
+            Mutation::Replace => assert!(db.put_action(action, 2, b"aa").is_err()),
+            Mutation::Evict => assert!(db.evict(b, decode).is_err()),
+        }
+        assert!(fault.fired());
+        assert!(db.trim().is_err(), "trim trusted an uncertain revision");
+        assert!(db.get(a, 1).is_err(), "read trusted an uncertain revision");
+        assert!(db.contains(b, 1).is_err());
+        assert!(db.get_action(action, 2).is_err());
+        assert!(db.put_action(action, 1, b"a").is_err());
+        assert!(db.put(a, b"a").is_err());
+        assert!(db.inventory().is_err());
+        assert!(db.owners.is_none());
+        assert!(db.enable_ownership_with_actions(decode).is_err());
+        if !matches!(op, Mutation::Replace) {
+            assert!(db.indexed_bytes.is_none());
+        }
+        drop(db);
+
+        // Never truncate on an uncertain deletion, even if the commit survived.
+        let physical: &[u8] = if matches!(op, Mutation::Publish) {
+            b"abcd"
+        } else {
+            b"ab"
+        };
+        assert_eq!(
+            std::fs::read(dir.0.join("payload.v1.seg")).unwrap(),
+            physical
+        );
+        let mut db = open();
+        db.enable_ownership_with_actions(decode).unwrap();
+        let audit = db.audit(None).unwrap();
+        assert_eq!(db.get(a, 1).unwrap().as_deref(), Some(b"a".as_slice()));
+        assert_eq!(
+            db.get_action(action, 1).unwrap().as_deref(),
+            Some(b"a".as_slice())
+        );
+
+        // An uncertain transaction can publish either complete revision only.
+        let second = db.get_action(action, 2).unwrap();
+        let result = second.as_deref();
+        match op {
+            Mutation::Publish => assert_eq!(result, Some(b"b".as_slice())),
+            Mutation::Replace => assert!(matches!(result, Some(b"b" | b"aa"))),
+            Mutation::Evict => assert!(matches!(result, Some(b"b") | None)),
+        }
+        let removed = result.is_none();
+        let replaced = result == Some(b"aa");
+        let added = db.contains(c, 1).unwrap();
+        assert!(!added || matches!(op, Mutation::Publish));
+        // An injected error after the real final sync loses the acknowledgement,
+        // not the revision. The first phase alone has no such guarantee.
+        if matches!(timing, Timing::After) {
+            match op {
+                Mutation::Publish => assert!(added),
+                Mutation::Replace => assert!(replaced),
+                Mutation::Evict if nth == 2 => assert!(removed),
+                Mutation::Evict if previous_two_phase => assert!(!removed),
+                Mutation::Evict => {}
+            }
+        }
+        for (key, byte, present) in [(b, b'b', !removed), (c, b'c', added), (d, b'd', added)] {
+            assert_eq!(db.get(key, 1).unwrap(), present.then(|| vec![byte]));
+        }
+        let dependents = |key| db.ownership(key).unwrap().unwrap().dependent_actions;
+        assert_eq!(dependents(a), Some(1 + u64::from(replaced)));
+        if !removed {
+            assert_eq!(dependents(b), Some(u64::from(!replaced)));
+        }
+        let end = 2 + 2 * u64::from(added) - u64::from(removed);
+        assert_eq!(
+            (audit.parts, audit.end, audit.indexed_bytes),
+            (end, end, end)
+        );
+        assert_eq!(audit.actions, 2 - u64::from(removed));
+        assert_eq!(audit.action_bytes, audit.actions + u64::from(replaced));
+        assert_eq!(db.trim().unwrap(), physical.len() as u64 - end);
+        assert_eq!(db.trim().unwrap(), 0);
+    }
+}
+
+#[test]
+fn failed_batch_sync_never_partially_publishes() {
+    uncertain_commit(Mutation::Publish, 1, false);
+}
+
+#[test]
+fn failed_action_sync_preserves_a_complete_dependency_set() {
+    uncertain_commit(Mutation::Replace, 1, false);
+}
+
+#[test]
+fn failed_eviction_sync_never_truncates_or_detaches_an_action() {
+    for nth in [1, 2] {
+        uncertain_commit(Mutation::Evict, nth, false);
+        uncertain_commit(Mutation::Evict, nth, true);
+    }
+}

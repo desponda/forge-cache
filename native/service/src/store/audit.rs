@@ -91,7 +91,7 @@ impl Store {
         mut visit: impl FnMut(Key, u64, &[u8]) -> io::Result<()>,
     ) -> io::Result<(Audit, BTreeMap<u64, u32>)> {
         self.payload.validate_for_maintenance()?;
-        let tx = self.db.begin_read().map_err(Error::other)?;
+        let tx = self.index()?.begin_read().map_err(Error::other)?;
         use redb::TableHandle;
         let known = [OBJECTS.name(), CHUNKS.name(), USAGE.name(), ACTIONS.name()];
         if tx
@@ -271,7 +271,7 @@ impl Store {
             ));
         }
         let (audit, refs) = if let Some(index) = &mut actions {
-            let snapshot = self.db.begin_read().map_err(Error::other)?;
+            let snapshot = self.index()?.begin_read().map_err(Error::other)?;
             let objects = snapshot.open_table(OBJECTS).map_err(Error::other)?;
             self.audit_owners(None, |key, size, data| {
                 let change = index.stage(&objects, (key, size), None, data)?;
@@ -289,7 +289,7 @@ impl Store {
     /// Inspect one manifest using the audited end offsets. No payload reads.
     pub fn ownership(&self, key: Key) -> io::Result<Option<Ownership>> {
         let owners = self.owners.as_ref().ok_or(ErrorKind::Unsupported)?;
-        let tx = self.db.begin_read().map_err(Error::other)?;
+        let tx = self.index()?.begin_read().map_err(Error::other)?;
         let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
         let Some(row) = objects.get(&key).map_err(Error::other)? else {
             return Ok(None);
@@ -393,7 +393,7 @@ impl Store {
         let Some(plan) = self.plan_eviction(key, dependencies)? else {
             return Ok(None);
         };
-        let snapshot = self.db.begin_read().map_err(Error::other)?;
+        let snapshot = self.index()?.begin_read().map_err(Error::other)?;
         let chunks = snapshot.open_table(CHUNKS).map_err(Error::other)?;
         let exclusive_bytes = plan.victim.exclusive_bytes(&chunks)?;
         Ok(Some(EvictionPreview {
@@ -416,7 +416,7 @@ impl Store {
         let mut doomed = Vec::new();
         let mut bytes = 0u64;
         let mut budget = MAX_ROWS;
-        let snapshot = self.db.begin_read().map_err(Error::other)?;
+        let snapshot = self.index()?.begin_read().map_err(Error::other)?;
         let objects = snapshot.open_table(OBJECTS).map_err(Error::other)?;
         let report = self.audit_with_actions(Some(key), |action, size, data| {
             let outputs = dependencies(data)?;
@@ -466,7 +466,7 @@ impl Store {
         };
         let invalidations = plan.doomed.len() as u64;
         let mut removed = 0u64;
-        let mut tx = self.db.begin_write().map_err(Error::other)?;
+        let mut tx = self.index()?.begin_write().map_err(Error::other)?;
         tx.set_durability(Durability::Immediate);
         tx.set_two_phase_commit(true);
         {
@@ -503,7 +503,7 @@ impl Store {
         }
         let indexed = self.indexed_bytes.take();
         self.owners = None;
-        tx.commit().map_err(Error::other)?;
+        self.commit(tx)?;
         self.indexed_bytes = indexed.and_then(|n| n.checked_sub(removed));
         Ok(Some(Eviction {
             invalidations,
@@ -581,7 +581,7 @@ impl Store {
             return Ok((0, 0));
         }
         let moved = moves.iter().map(|(src, _)| u64::from(src.len)).sum();
-        let mut tx = self.db.begin_write().map_err(Error::other)?;
+        let mut tx = self.index()?.begin_write().map_err(Error::other)?;
         tx.set_durability(Durability::Immediate);
         tx.set_two_phase_commit(true);
         {
@@ -608,7 +608,7 @@ impl Store {
         }
         self.payload.copy_to_verified_gaps(&moves)?;
         checkpoint(false)?;
-        tx.commit().map_err(Error::other)?;
+        self.commit(tx)?;
         checkpoint(true)?;
         Ok((moved, self.payload.discard_unpublished_tail(end)?))
     }
