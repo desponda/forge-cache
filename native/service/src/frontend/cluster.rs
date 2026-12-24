@@ -10,11 +10,13 @@ pub(crate) use growth::{grow, inspect, plan};
 use placement::Placement;
 pub(crate) use prefill::prefill;
 mod rebuild;
+mod reclaim;
 mod repair;
 pub(crate) use members::enroll;
 pub(crate) use rebuild::rebuild;
 mod availability;
 mod rotation;
+pub(crate) use reclaim::reclaim;
 mod stream;
 
 use super::{Capabilities, Frontend, api, owner};

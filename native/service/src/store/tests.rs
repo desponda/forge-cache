@@ -978,3 +978,28 @@ mod identity;
 
 #[path = "tests/debt_fault.rs"]
 mod debt_fault;
+
+#[test]
+fn historical_removal_keeps_unpublished_tail_across_multiple_commits() {
+    let dir = Dir::new();
+    let mut store = Store::open(&dir.0, 4096, 8, 8).unwrap();
+    for bytes in [b"a", b"b", b"c"] {
+        store.put(digest(bytes), bytes).unwrap();
+    }
+    assert!(store.remove_dedicated_cas(digest(b"c")).is_err());
+    store
+        .enable_ownership_with_actions(|_| Err(corrupt()))
+        .unwrap();
+    for bytes in [b"c", b"b"] {
+        assert!(store.remove_dedicated_cas(digest(bytes)).unwrap());
+        assert_eq!(store.payload.len(), 3);
+    }
+    drop(store);
+    let mut store = Store::open(&dir.0, 4096, 8, 8).unwrap();
+    assert_eq!(store.audit(None).unwrap().end, 1);
+    assert_eq!(store.payload.len(), 3);
+    store.put_action([3; 32], 2, b"x").unwrap();
+    store.enable_ownership_with_actions(|_| Ok(vec![])).unwrap();
+    assert!(store.remove_dedicated_cas(digest(b"a")).is_err());
+    assert_eq!(store.get(digest(b"a"), 1).unwrap().unwrap(), b"a");
+}
