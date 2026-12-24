@@ -120,6 +120,28 @@ impl Segment {
         Ok(start)
     }
 
+    // Only for the owning CAS after verifying its index under a writer fence.
+    pub(crate) fn discard_unpublished_tail(&mut self, end: u64) -> io::Result<u64> {
+        if self.failed {
+            return Err(Error::other("segment requires recovery"));
+        }
+        if end > self.end || self.file.metadata()?.len() != self.end {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "inconsistent segment length",
+            ));
+        }
+        let reclaimed = self.end - end;
+        if reclaimed != 0 {
+            self.failed = true;
+            self.file.set_len(end)?;
+            self.file.sync_all()?;
+            self.end = end;
+            self.failed = false;
+        }
+        Ok(reclaimed)
+    }
+
     pub fn read(&self, loc: &Location) -> io::Result<Vec<u8>> {
         read_verified(&self.file, self.end, loc)
     }
