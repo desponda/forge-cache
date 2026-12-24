@@ -1,4 +1,4 @@
-use super::{Cluster, ranges::Plan};
+use super::{Cluster, WaveKind, ranges::Plan};
 use crate::bytestream::{FRAME, resource, timed, transfer, upload, validate_read};
 use crate::frontend::{
     Frontend, OWNER_TIMEOUT, forward_until,
@@ -58,6 +58,14 @@ pub(super) async fn write_peer(
     payload: &Arc<Upload>,
 ) -> Result<(), Status> {
     let channel = peer.request_channel(&peer.upload_bodies, "owner upload queue full")?;
+    write_channel(channel, name, payload).await
+}
+
+async fn write_channel(
+    channel: crate::frontend::RequestChannel,
+    name: String,
+    payload: &Arc<Upload>,
+) -> Result<(), Status> {
     let mut client = ByteStreamClient::new(channel).max_decoding_message_size(128);
     let body = tokio_stream::iter(frames(name, payload));
     let reply = forward_until(client.write(body), Instant::now() + PEER_TIMEOUT).await?;
@@ -303,18 +311,15 @@ impl ByteStream for Cluster {
             _transfer: permit,
         });
         // A failed send may leave earlier copies committed. Never replay it.
-        let mut skipped = false;
         let group = self.shard(&key);
-        for (member, peer) in self.shards[group].iter().enumerate() {
-            self.mirror(
-                group,
-                member,
-                &mut skipped,
-                write_peer(peer, name.clone(), &payload),
-            )
+        // The handler retains its lease through repair recording.
+        let wave_payload = Arc::clone(&payload);
+        let acknowledgements = self
+            .mirror_wave(group, WaveKind::Upload, async move |channel| {
+                write_channel(channel, name.clone(), &wave_payload).await
+            })
             .await?;
-        }
-        if skipped {
+        if acknowledgements.iter().any(Option::is_none) {
             self.record(vec![(key, committed_size as u64)]).await?;
             if let Some(metrics) = self.mirror_metrics(group) {
                 metrics.degraded_write_items.add(1);
@@ -329,25 +334,24 @@ impl ByteStream for Cluster {
     ) -> Result<Response<QueryWriteStatusResponse>, Status> {
         let request = request.into_inner();
         let (key, size) = resource(&request.resource_name, true)?;
-        let mut skipped = false;
         let group = self.shard(&key);
-        for (member, peer) in self.shards[group].iter().enumerate() {
-            let mut client =
-                ByteStreamClient::new(peer.unary_channel()?).max_decoding_message_size(128);
-            let call = client.query_write_status(request.clone());
-            let result = forward_until(call, Instant::now() + PEER_TIMEOUT);
-            let Some(response) = self.mirror(group, member, &mut skipped, result).await? else {
-                continue;
-            };
-            let reply = response.into_inner();
-            if !reply.complete {
-                return Err(Status::not_found("incomplete replica"));
-            }
-            if reply.committed_size != size as i64 {
-                return Err(Status::data_loss("unexpected replica size"));
-            }
-        }
-        if skipped {
+        let replies = self
+            .mirror_wave(group, WaveKind::Lookup, async move |channel| {
+                let mut client = ByteStreamClient::new(channel).max_decoding_message_size(128);
+                let call = client.query_write_status(request.clone());
+                let reply = forward_until(call, Instant::now() + PEER_TIMEOUT)
+                    .await?
+                    .into_inner();
+                if !reply.complete {
+                    return Err(Status::not_found("incomplete replica"));
+                }
+                if reply.committed_size != size as i64 {
+                    return Err(Status::data_loss("unexpected replica size"));
+                }
+                Ok(())
+            })
+            .await?;
+        if replies.iter().any(Option::is_none) {
             // Two owner commits can outlive a cancelled request whose
             // repair transaction never committed. A query is read-only.
             let pending = self

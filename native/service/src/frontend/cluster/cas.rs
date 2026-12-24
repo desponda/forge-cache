@@ -1,4 +1,4 @@
-use super::Cluster;
+use super::{Cluster, WaveKind};
 use crate::{
     ContentAddressableStorage,
     api::{
@@ -21,6 +21,23 @@ fn deadline() -> Instant {
 
 fn malformed() -> Status {
     Status::data_loss("inconsistent replica response")
+}
+
+type BlobKey = ([u8; 32], u64);
+
+fn verified_missing(
+    requested: &HashSet<BlobKey>,
+    reply: api::FindMissingBlobsResponse,
+) -> Result<HashSet<BlobKey>, Status> {
+    let mut missing = HashSet::new();
+    for digest in reply.missing_blob_digests {
+        let key = parse(&digest).map_err(|_| malformed())?;
+        if !requested.contains(&key) {
+            return Err(malformed());
+        }
+        missing.insert(key);
+    }
+    Ok(missing)
 }
 
 fn failure(code: Code) -> Option<crate::rpc::Status> {
@@ -76,34 +93,30 @@ impl ContentAddressableStorage for Cluster {
         // A partial write must remain visible as missing, so that a client
         // can safely resubmit the immutable bytes to the complete set.
         let mut missing = HashSet::new();
-        for (group, (peers, positions)) in self.shards.iter().zip(groups).enumerate() {
+        for (group, positions) in groups.into_iter().enumerate() {
             if positions.is_empty() {
                 continue;
             }
             let requested: HashSet<_> = positions.iter().map(|&i| keys[i]).collect();
-            let mut skipped = false;
-            for (member, peer) in peers.iter().enumerate() {
-                let query = api::FindMissingBlobsRequest {
-                    digest_function: 1,
-                    blob_digests: positions
-                        .iter()
-                        .map(|&i| r.blob_digests[i].clone())
-                        .collect(),
-                    ..Default::default()
-                };
-                let mut client = peer.cas()?;
-                let call = forward_until(client.find_missing_blobs(query), deadline());
-                let Some(reply) = self.mirror(group, member, &mut skipped, call).await? else {
-                    continue;
-                };
-                for digest in reply.into_inner().missing_blob_digests {
-                    let key = parse(&digest).map_err(|_| malformed())?;
-                    if !requested.contains(&key) {
-                        return Err(malformed());
-                    }
-                    missing.insert(key);
-                }
-            }
+            let query = api::FindMissingBlobsRequest {
+                digest_function: 1,
+                blob_digests: positions
+                    .into_iter()
+                    .map(|i| r.blob_digests[i].clone())
+                    .collect(),
+                ..Default::default()
+            };
+            let replies = self
+                .mirror_wave(group, WaveKind::Lookup, async move |channel| {
+                    let mut client = channel.into_cas();
+                    let reply =
+                        forward_until(client.find_missing_blobs(query.clone()), deadline()).await?;
+                    // A malformed reply is a fatal wave outcome, even when
+                    // the other mirrors already returned valid responses.
+                    verified_missing(&requested, reply.into_inner())
+                })
+                .await?;
+            missing.extend(replies.into_iter().flatten().flatten());
         }
         let missing_blob_digests = r
             .blob_digests
@@ -293,6 +306,50 @@ impl ContentAddressableStorage for Cluster {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_replies_can_only_contribute_requested_hash_and_size_pairs() {
+        let digest = |data: &[u8]| api::Digest {
+            hash: format!("{:x}", Sha256::digest(data)),
+            size_bytes: data.len() as i64,
+        };
+        let a = digest(b"abc");
+        let b = digest(b"def");
+        let key_a = parse(&a).unwrap();
+        let key_b = parse(&b).unwrap();
+        let requested = HashSet::from([key_a, key_b]);
+        let reply = |missing_blob_digests| api::FindMissingBlobsResponse {
+            missing_blob_digests,
+        };
+        assert_eq!(
+            verified_missing(&requested, reply(vec![b.clone(), a.clone(), b])).unwrap(),
+            requested
+        );
+        assert!(
+            verified_missing(&requested, reply(Vec::new()))
+                .unwrap()
+                .is_empty()
+        );
+
+        for invalid in [
+            digest(b"xyz"),
+            api::Digest {
+                size_bytes: 4,
+                ..a.clone()
+            },
+            api::Digest {
+                size_bytes: -1,
+                ..a.clone()
+            },
+            api::Digest {
+                hash: "invalid".into(),
+                ..a.clone()
+            },
+        ] {
+            let error = verified_missing(&requested, reply(vec![a.clone(), invalid])).unwrap_err();
+            assert_eq!(error.code(), Code::DataLoss);
+        }
+    }
 
     #[test]
     fn an_ok_status_never_substitutes_for_content_and_identity() {

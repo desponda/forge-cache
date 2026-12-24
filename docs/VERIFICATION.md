@@ -1,5 +1,9 @@
 # Verification and benchmark protocol
 
+## Parallel mirrors
+
+On Linux run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service --test wave_overlap --test wave_failure --test wave_pressure --test wave_integrity --test wave_missing --example wave-load`. Use the [paired release workload](WAVE_LOAD.md) for throughput and [replica bounds](REPLICA_BOUNDS.md) for remaining stress cases.
+
 ## Node reference baseline
 
 Use Linux x86-64, Node.js 24.22.3 or newer in the 24.x line and Bazel 7.6.1. Use the same Node version for the test clients below. The workflow pins the Linux Bazel binary by SHA-256.

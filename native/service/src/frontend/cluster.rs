@@ -15,6 +15,8 @@ pub(crate) use health::health;
 use placement::Placement;
 pub(crate) use prefill::prefill;
 mod ranges;
+mod wave;
+use wave::WaveKind;
 mod rebuild;
 mod reclaim;
 mod reconcile;
@@ -56,6 +58,7 @@ struct Cluster {
     tolerate_one: bool,
     early_fallback: bool,
     proofs: Arc<ranges::Proofs>,
+    waves: Option<Arc<wave::Waves>>,
     rotation: Arc<rotation::Rotation>,
     placement: Arc<Placement>,
     metrics: Option<Arc<metrics::Metrics>>,
@@ -148,6 +151,11 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
             return Err(format!("{key} is unsupported on cluster routers").into());
         }
     }
+    let waves = match crate::limit("FORGE_CLUSTER_PARALLEL", 0)? {
+        0 => None,
+        1 => Some(Arc::default()),
+        _ => return Err("FORGE_CLUSTER_PARALLEL must be 0 or 1".into()),
+    };
     let early_fallback = match crate::limit("FORGE_CLUSTER_READ_FALLBACK", 0)? {
         0 => false,
         1 => true,
@@ -202,6 +210,7 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
         tolerate_one,
         early_fallback,
         proofs: Arc::default(),
+        waves,
         rotation: Arc::new(rotation::Rotation::new(peers.len())),
         metrics: inventory
             .as_ref()
