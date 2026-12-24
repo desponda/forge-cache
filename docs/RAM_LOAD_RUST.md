@@ -23,3 +23,16 @@ The focused tests compare the complete corpus and schedule against the Node fing
 ## Linux workload comparison
 
 The Rust client ran two alternating release pairs on ARM64 Linux 7.3.9 with four virtual CPUs, 4 GB RAM and tmpfs. The workload hash matched the [Node mixed-v2 run](RAM_LOAD.md#mixed-admission-workload-v2). First-hit warmup, cold, scan and post-scan phases made 4, 8, 160 and 3 owner calls respectively. Second-hit made 8, 8, 120 and 0 calls. The four phase differences matched in both orders and both clients. This checks repeatability of the requests and counters across drivers. Compare latency and throughput only within a single driver and build.
+
+## Shared cold fills v3
+
+Pass `--shared-v3` to compare coalescing off and on under second-hit admission. Use a service binary with `FORGE_FRONTEND_RAM_COALESCE` and the frontend join counter. The mixed-v2 command above remains available on the admission-only base.
+
+    cargo run --locked --offline --release --manifest-path native/service/Cargo.toml --example ram-load -- native/service/target/release/forge-service 6 --shared-v3
+
+The known-answer workload hash `57f4474d27628232f54c3d40d37dbb63f4c4ffa430cf4e59f281e92e8f7a6d72` covers the same corpus and lane order as Node shared-v3. Each trial warms no keys. The single-reader phase reads 32 distinct keys, the duplicate phase runs 64 four-reader waves on fresh keys, and the isolation phase reads 36 further distinct keys. The serial and isolation phases require exactly 32 and 36 owner RPCs in both trials. The duplicate phase allows 128–256 owner RPCs with sharing off and 64–128 with sharing on. The enabled run must observe at least one frontend join.
+
+Each phase reconciles attempted requests with frontend hits and misses, direct owner RPCs with verified fills, and frontend joins with the initial miss count. A registration recheck can find a resident after the initial miss. The report distinguishes forwarded owner RPCs from owner-origin loads and owner-joined RPCs. A reduction in forwarded calls can exceed the reduction in origin loads because the owner also shares work. On Linux, shared-v3 records lifetime `VmHWM` for the three processes in addition to sampled RSS. Both measurements are null off Linux.
+
+The trial supervisor gives a stopped child up to three seconds to be reaped. On interruption or cleanup failure, the destructor polls for at most 250 ms per child. If either child is still unreaped, the trial directory is retained and its path is reported.
+

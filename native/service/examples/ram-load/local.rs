@@ -1,4 +1,4 @@
-//! Process supervision and loopback observations for the mixed-v2 example.
+//! Process supervision and loopback observations for the RAM benchmarks.
 use crate::Result;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -8,22 +8,28 @@ use std::{
     net::SocketAddrV4,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicU32, Ordering},
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::oneshot,
-    time::timeout,
+    time::{sleep, timeout},
 };
 
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const STARTUP_BYTES: u64 = 256;
 const METRICS_BYTES: u64 = 16 * 1024;
+const REAP_TIMEOUT: Duration = Duration::from_secs(3);
+const DROP_TIMEOUT: Duration = Duration::from_millis(250);
+const REAP_POLL: Duration = Duration::from_millis(10);
 
-pub struct TrialDir(pub PathBuf);
+pub struct TrialDir(pub PathBuf, AtomicBool);
 
 impl TrialDir {
     pub fn new() -> io::Result<Self> {
@@ -42,7 +48,7 @@ impl TrialDir {
                 builder.mode(0o700);
             }
             match builder.create(&dir) {
-                Ok(()) => return Ok(Self(dir)),
+                Ok(()) => return Ok(Self(dir, AtomicBool::new(false))),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
             }
@@ -51,10 +57,35 @@ impl TrialDir {
             "could not reserve a private trial directory",
         ))
     }
+
+    fn retain_unless_reaped(&self, until: Instant, mut try_reap: impl FnMut() -> io::Result<bool>) {
+        loop {
+            match try_reap() {
+                Ok(true) => return,
+                Ok(false) => {
+                    let remaining = until.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(REAP_POLL.min(remaining));
+                }
+                Err(_) => break,
+            }
+        }
+        // A stuck child may still hold or write the store.
+        self.1.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Drop for TrialDir {
     fn drop(&mut self) {
+        if self.1.load(Ordering::Relaxed) {
+            eprintln!(
+                "benchmark child could not be reaped, preserving {}",
+                self.0.display()
+            );
+            return;
+        }
         if let Err(error) = fs::remove_dir_all(&self.0) {
             eprintln!("temporary trial cleanup failed: {error}");
         }
@@ -65,6 +96,7 @@ impl Drop for TrialDir {
 // still kill and reap the child before its disposable directory is removed.
 pub struct Server {
     process: Child,
+    dir: Arc<TrialDir>,
 }
 
 impl Server {
@@ -79,10 +111,12 @@ impl Server {
 
     pub async fn start(
         mut command: Command,
-        owner: bool,
+        dir: &Arc<TrialDir>,
+        diagnostic: Option<&str>,
     ) -> Result<(Self, SocketAddrV4, Option<SocketAddrV4>)> {
         let mut server = Self {
             process: command.spawn()?,
+            dir: dir.clone(),
         };
         let stdout = server.process.stdout.take().ok_or("missing child stdout")?;
         let (send, receive) = oneshot::channel();
@@ -97,7 +131,7 @@ impl Server {
                 let _ = send.send(result);
             })?;
         let line = timeout(STARTUP_TIMEOUT, receive).await??;
-        let (address, diagnostic) = startup(&line?, owner)?;
+        let (address, diagnostic) = startup(&line?, diagnostic)?;
         Ok((server, address, diagnostic))
     }
 
@@ -113,14 +147,32 @@ impl Server {
         }
         Ok(())
     }
+
+    pub async fn stop(mut self) -> Result<()> {
+        // A child that exits between kill and try_wait is already safe to reap.
+        let _ = self.process.kill();
+        timeout(REAP_TIMEOUT, async {
+            while self.process.try_wait()?.is_none() {
+                sleep(REAP_POLL).await;
+            }
+            Ok::<_, io::Error>(())
+        })
+        .await
+        .map_err(|_| io::Error::other("benchmark child reap deadline expired"))??;
+        Ok(())
+    }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.process.kill();
-        if let Err(error) = self.process.wait() {
-            eprintln!("could not reap benchmark child: {error}");
+        if self.process.try_wait().is_ok_and(|status| status.is_some()) {
+            return;
         }
+        let _ = self.process.kill();
+        self.dir
+            .retain_unless_reaped(Instant::now() + DROP_TIMEOUT, || {
+                self.process.try_wait().map(|status| status.is_some())
+            });
     }
 }
 
@@ -132,18 +184,18 @@ fn loopback(text: &str) -> Result<SocketAddrV4> {
     Ok(address)
 }
 
-fn startup(text: &str, owner: bool) -> Result<(SocketAddrV4, Option<SocketAddrV4>)> {
+fn startup(text: &str, diagnostic: Option<&str>) -> Result<(SocketAddrV4, Option<SocketAddrV4>)> {
     let line = text
         .strip_suffix('\n')
         .ok_or("missing bounded service startup line")?;
-    if owner {
+    if let Some(diagnostic) = diagnostic {
         let (address, inventory) = line
-            .split_once(" inventory=")
-            .ok_or("missing owner inventory address")?;
+            .split_once(diagnostic)
+            .ok_or("missing diagnostic listener address")?;
         let address = loopback(address)?;
         let inventory = loopback(inventory)?;
         if address == inventory {
-            return Err("owner inventory and gRPC addresses overlap".into());
+            return Err("diagnostic and gRPC addresses overlap".into());
         }
         Ok((address, Some(inventory)))
     } else {
@@ -152,56 +204,113 @@ fn startup(text: &str, owner: bool) -> Result<(SocketAddrV4, Option<SocketAddrV4
 }
 
 pub async fn owner_reads(address: SocketAddrV4) -> Result<[u64; 2]> {
+    read_counters(&metrics(address, false).await?)
+}
+
+async fn metrics(address: SocketAddrV4, retry_busy: bool) -> Result<String> {
     timeout(CALL_TIMEOUT, async {
-        let mut stream = TcpStream::connect(address).await?;
-        stream
-            .write_all(format!("GET /metrics HTTP/1.0\r\nHost: {address}\r\n\r\n").as_bytes())
-            .await?;
-        let mut response = Vec::new();
-        stream
-            .take(METRICS_BYTES + 1)
-            .read_to_end(&mut response)
-            .await?;
-        if response.len() as u64 > METRICS_BYTES {
-            return Err("owner metrics exceeded response limit".into());
+        loop {
+            if let Some(body) = scrape(address, retry_busy).await? {
+                return Ok(body);
+            }
+            sleep(REAP_POLL).await;
         }
-        let text = std::str::from_utf8(&response)?;
-        let (headers, body) = text
-            .split_once("\r\n\r\n")
-            .ok_or("malformed owner metrics response")?;
-        let mut lines = headers.lines();
-        if !matches!(lines.next(), Some("HTTP/1.0 200 OK" | "HTTP/1.1 200 OK")) {
-            return Err("owner metrics request failed".into());
-        }
-        let length = lines.find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse::<usize>())
-        });
-        if length.transpose()? != Some(body.len()) {
-            return Err("incomplete owner metrics body".into());
-        }
-        read_counters(body)
     })
     .await?
 }
 
-fn read_counters(body: &str) -> Result<[u64; 2]> {
-    fn counter(body: &str, prefix: &str) -> Result<u64> {
-        let mut samples = body.lines().filter_map(|line| line.strip_prefix(prefix));
-        let value = samples
-            .next()
-            .ok_or("missing owner read counter")?
-            .parse()?;
-        if samples.next().is_some() {
-            return Err("duplicate owner read counter".into());
-        }
-        Ok(value)
+async fn scrape(address: SocketAddrV4, retry_busy: bool) -> Result<Option<String>> {
+    let mut stream = TcpStream::connect(address).await?;
+    stream
+        .write_all(format!("GET /metrics HTTP/1.0\r\nHost: {address}\r\n\r\n").as_bytes())
+        .await?;
+    let mut response = Vec::new();
+    stream
+        .take(METRICS_BYTES + 1)
+        .read_to_end(&mut response)
+        .await?;
+    if response.len() as u64 > METRICS_BYTES {
+        return Err("owner metrics exceeded response limit".into());
     }
+    let text = std::str::from_utf8(&response)?;
+    let (headers, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or("malformed owner metrics response")?;
+    let mut lines = headers.lines();
+    let status = lines.next().and_then(|line| {
+        let mut parts = line.split_whitespace();
+        match parts.next()? {
+            "HTTP/1.0" | "HTTP/1.1" => parts.next(),
+            _ => None,
+        }
+    });
+    match status {
+        Some("200") => {}
+        Some("503") if retry_busy => return Ok(None),
+        _ => return Err("metrics request failed".into()),
+    }
+    let length = lines.find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>())
+    });
+    if length.transpose()? != Some(body.len()) {
+        return Err("incomplete metrics body".into());
+    }
+    Ok(Some(body.to_owned()))
+}
+
+fn counter(body: &str, prefix: &str) -> Result<u64> {
+    let mut samples = body.lines().filter_map(|line| line.strip_prefix(prefix));
+    let value = samples
+        .next()
+        .ok_or_else(|| format!("missing metrics sample {prefix}"))?
+        .parse()?;
+    if samples.next().is_some() {
+        return Err(format!("duplicate metrics sample {prefix}").into());
+    }
+    Ok(value)
+}
+
+fn read_counters(body: &str) -> Result<[u64; 2]> {
     Ok([
         counter(body, "forge_cache_bytestream_reads_total{role=\"origin\"} ")?,
         counter(body, "forge_cache_bytestream_reads_total{role=\"joined\"} ")?,
     ])
+}
+
+pub struct FrontendReads {
+    pub hits: u64,
+    pub misses: u64,
+    pub fills: u64,
+    pub failures: u64,
+    pub joins: u64,
+}
+
+impl FrontendReads {
+    pub async fn scrape(address: SocketAddrV4) -> Result<Self> {
+        let body = metrics(address, true).await?;
+        let read = |name| counter(&body, name);
+        Ok(Self {
+            joins: read("forge_cache_frontend_ram_coalesced_joins_total ")
+                .map_err(|err| format!("shared-v3 requires a coalescing-enabled service: {err}"))?,
+            hits: read("forge_cache_frontend_ram_hits_total ")?,
+            misses: read("forge_cache_frontend_ram_misses_total ")?,
+            fills: read("forge_cache_frontend_ram_verified_fills_total ")?,
+            failures: read("forge_cache_frontend_ram_failures_total ")?,
+        })
+    }
+
+    pub fn since(&self, before: &Self) -> Result<Self> {
+        let delta = |now: u64, start| now.checked_sub(start).ok_or("frontend counter reset");
+        Ok(Self {
+            hits: delta(self.hits, before.hits)?,
+            misses: delta(self.misses, before.misses)?,
+            fills: delta(self.fills, before.fills)?,
+            failures: delta(self.failures, before.failures)?,
+            joins: delta(self.joins, before.joins)?,
+        })
+    }
 }
 
 pub fn binary_hash(binary: &Path) -> io::Result<String> {
@@ -211,13 +320,21 @@ pub fn binary_hash(binary: &Path) -> io::Result<String> {
 }
 
 pub fn rss(pids: [u32; 3]) -> Result<Option<[u64; 3]>> {
+    proc_memory(pids, "VmRSS:")
+}
+
+pub fn high_water(pids: [u32; 3]) -> Result<Option<[u64; 3]>> {
+    proc_memory(pids, "VmHWM:")
+}
+
+fn proc_memory(pids: [u32; 3], field: &str) -> Result<Option<[u64; 3]>> {
     if !cfg!(target_os = "linux") {
         return Ok(None);
     }
     let mut values = [0; 3];
     for (i, pid) in pids.into_iter().enumerate() {
         let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
-        values[i] = proc_kib(&status, "VmRSS:").ok_or("missing VmRSS")?;
+        values[i] = proc_kib(&status, field).ok_or_else(|| format!("missing {field}"))?;
         if values[i] == 0 {
             return Err("process has no reportable RSS".into());
         }
@@ -267,21 +384,97 @@ mod tests {
 
     #[test]
     fn loopback_startup_and_metric_parsers_reject_ambiguous_replies() {
-        assert!(startup("127.0.0.1:9001 inventory=127.0.0.1:9002\n", true).is_ok());
+        assert!(
+            startup(
+                "127.0.0.1:9001 inventory=127.0.0.1:9002\n",
+                Some(" inventory=")
+            )
+            .is_ok()
+        );
+        assert!(startup("127.0.0.1:9001 metrics=127.0.0.1:9002\n", Some(" metrics=")).is_ok());
         for bad in [
             "0.0.0.0:9001\n",
             "127.0.0.1:0\n",
             "127.0.0.1:9001",
             "127.0.0.1:9001 unexpected\n",
         ] {
-            assert!(startup(bad, false).is_err());
+            assert!(startup(bad, None).is_err());
         }
-        assert!(startup("127.0.0.1:9001 inventory=127.0.0.1:9001\n", true).is_err());
+        assert!(
+            startup(
+                "127.0.0.1:9001 inventory=127.0.0.1:9001\n",
+                Some(" inventory=")
+            )
+            .is_err()
+        );
         let body = "forge_cache_bytestream_reads_total{role=\"origin\"} 8\nforge_cache_bytestream_reads_total{role=\"joined\"} 0\n";
         assert_eq!(read_counters(body).unwrap(), [8, 0]);
         assert!(read_counters(&body.repeat(2)).is_err());
         assert!(read_counters(body.lines().next().unwrap()).is_err());
         assert_eq!(proc_kib("VmRSS:\t1024 kB\n", "VmRSS:"), Some(1024));
         assert_eq!(proc_kib("VmRSS: 1 MiB\n", "VmRSS:"), None);
+    }
+
+    #[test]
+    fn held_child() {
+        if env::var_os("FORGE_TEST_RAM_LOAD_HOLD_CHILD").is_some() {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_reaps_a_running_child_before_removing_its_directory() {
+        let dir = Arc::new(TrialDir::new().unwrap());
+        let path = dir.0.clone();
+        let child = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "local::tests::held_child"])
+            .env("FORGE_TEST_RAM_LOAD_HOLD_CHILD", "1")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut server = Server {
+            process: child,
+            dir,
+        };
+        server.running().unwrap();
+        assert!(path.is_dir());
+        timeout(REAP_TIMEOUT + DROP_TIMEOUT, server.stop())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn cancelled_trial_drop_reaps_a_child_within_its_fallback_budget() {
+        let dir = Arc::new(TrialDir::new().unwrap());
+        let path = dir.0.clone();
+        let child = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "local::tests::held_child"])
+            .env("FORGE_TEST_RAM_LOAD_HOLD_CHILD", "1")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let server = Server {
+            process: child,
+            dir,
+        };
+        let start = Instant::now();
+        drop(server);
+        assert!(start.elapsed() < REAP_TIMEOUT);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn reap_deadline_preserves_directory_if_child_is_still_running() {
+        let dir = TrialDir::new().unwrap();
+        let path = dir.0.clone();
+        let start = Instant::now();
+        let budget = Duration::from_millis(25);
+        dir.retain_unless_reaped(start + budget, || Ok(false));
+        assert!(start.elapsed() >= budget && start.elapsed() < REAP_TIMEOUT);
+        drop(dir);
+        assert!(path.is_dir());
+        fs::remove_dir(path).unwrap();
     }
 }
