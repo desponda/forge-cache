@@ -676,3 +676,7 @@ On Linux run `node scripts/native-health.mjs native/service/target/debug/forge-s
 Run `node scripts/native-reclaim.mjs native/service/target/debug/forge-service` on Linux for [historical replica recovery](RECLAIM.md). Use the debug executable for the commit checkpoint.
 
 Run `node scripts/native-growth-load.mjs native/service/target/release/forge-service` for one fresh expansion followed by one with prefill. Three ARM64 Linux tmpfs trials on the prefill implementation at `ddad381` moved 556 of 1,088 objects (15,978,496 of 31,158,272 logical bytes). Prefill copied 524 objects before reconciliation caught 32. Fresh growth took 348, 331 and 332 ms. Prefill took 821, 823 and 845 ms followed by stopped commands of 171, 170 and 172 ms. Fixed trial order and memory-backed storage limit interpretation. These command timings exclude shutdown, restart, readiness and reclamation.
+
+## Frontend RAM verification
+
+Run `node scripts/native-ram.mjs native/service/target/debug/forge-service` after a Linux debug build. The [RAM fixture](FRONTEND_RAM.md) observed 11 owner reads with caching off and 2 with 2 MiB enabled in an ARM64 VM. Concurrent duplicate fills and missing gRPC trailers are covered. A Rust test stalls four readers on separate evicted allocations and checks that their deadlines release memory and permits.

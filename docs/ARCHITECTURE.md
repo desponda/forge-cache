@@ -57,3 +57,7 @@ The inventory captures admission charges and limits at the same revision. Treat 
 ## Historical placement
 
 [Reclamation](RECLAIM.md) requires exclusive access to the committed directory set and exact generation. Verify all three current copies before retiring a previous assignment. Use one audited ownership map per page with victims. Update it only after each durable transaction and leave segment trimming separate.
+
+## Verified frontend reads
+
+A [single-owner frontend](FRONTEND_RAM.md) can retain immutable full reads after size, SHA-256 and stream completion checks. Resident bytes and keys have separate ceilings. Four transfer permits bound concurrent fills and evicted payloads still pinned by readers. Visiting only occupied slots avoids walking thousands of empty entries under a small byte budget.
