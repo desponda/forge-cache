@@ -34,23 +34,10 @@ owner requires direct reads.
 
 ## Offline tests
 
-In a disposable checkout that contains these files, add an ephemeral example
-that includes the two modules. This leaves the existing CLI untouched.
+Run the tests from the repository root on Linux with the locked dependencies cached.
 
 ```sh
-set -eu
-mkdir native/service/examples/growth-module-test
-trap 'rm -r -- native/service/examples/growth-module-test' EXIT
-cat > native/service/examples/growth-module-test/main.rs <<'RS'
-#[allow(dead_code)]
-#[path = "../bazel-evidence/evidence.rs"]
-mod evidence;
-#[allow(dead_code)]
-#[path = "../bazel-evidence/growth.rs"]
-mod growth;
-fn main() {}
-RS
-cargo test --offline --locked --manifest-path native/service/Cargo.toml --example growth-module-test
+cargo test --offline --locked --manifest-path native/service/Cargo.toml --example bazel-evidence growth::tests
 ```
 
 The tests use literal action evidence and synthetic metrics and inventory

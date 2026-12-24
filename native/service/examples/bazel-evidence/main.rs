@@ -1,4 +1,6 @@
 mod evidence;
+#[cfg(all(unix, test))]
+mod growth;
 #[cfg(unix)]
 mod process;
 #[cfg(unix)]

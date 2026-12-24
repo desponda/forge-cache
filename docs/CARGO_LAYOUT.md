@@ -10,6 +10,8 @@ This preserves the current package separation:
 - `native/service/Cargo.toml` is `forge-service`; its path dependency on `forge-storage` sets `default-features = false`.
 - `native/Cargo.lock` and `native/service/Cargo.lock` resolve those package trees independently.
 
+The [dependency graph guard](../native/service/examples/dependency-check/README.md) checks the locked Linux service graph in CI. It requires the reviewed direct normal and build dependencies and rejects active reference and SQLite dependencies.
+
 ## Isolated workspace trial
 
 The trial used a temporary archive of commit `2a32053b1cf38e3bcb716a2f401e24430fef9915` under `/private/tmp`. No manifest, lockfile, workflow, Docker input, or source in the repository was changed. The temporary `native/Cargo.toml` received only this workspace stanza:

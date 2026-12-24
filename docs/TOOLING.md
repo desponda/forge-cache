@@ -18,6 +18,8 @@ The static check tests the tracked-input allowlist. The full check also validate
 
 The check verifies the reconstructed source and build path. Actual container startup, readiness, persistence and termination require the [image smoke check](IMAGE_SMOKE.md). Keep the [Python baseline and workflow](BUILD_CONTEXT.md) through parity review. A missing local toolchain, target or crate cache fails the Rust check.
 
+The [Rust image contract](../native/service/examples/image-contract/README.md) runs mock-only tests in Linux CI. Its runtime check requires a locally built image and a local Docker socket. The [dependency guard](../native/service/examples/dependency-check/README.md) also runs in CI and checks the service's locked dependency graph without contacting the registry.
+
 ## Migration inventory
 
 | Area | Current Python entrypoints and callers | Migration and acceptance |

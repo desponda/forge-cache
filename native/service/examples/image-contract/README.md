@@ -2,7 +2,7 @@
 
 This example ports the local image smoke contract to Rust. It inspects an image already present in a local Docker daemon, pins the result to its immutable image ID, and checks the runtime under a disposable labelled volume. It does not build, pull, publish, or deploy an image.
 
-Run the offline mock-only tests and metadata build from the repository root:
+Run the offline mock-only tests from the repository root. Linux CI runs the same suite.
 
 ```sh
 cargo test --offline --locked --manifest-path native/service/Cargo.toml --example image-contract

@@ -262,19 +262,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct Scratch(PathBuf);
 
     impl Scratch {
         fn new() -> Self {
+            static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
             let nonce = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .expect("system clock after epoch")
                 .as_nanos();
             let path = env::temp_dir().join(format!(
-                "forge-dependency-check-{}-{nonce}",
-                std::process::id()
+                "forge-dependency-check-{}-{nonce}-{}",
+                std::process::id(),
+                SEQUENCE.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir(&path).expect("create unique scratch directory");
             Self(path)
@@ -361,12 +364,10 @@ mod tests {
 
     #[test]
     fn production_service_graph_is_clean() {
-        let manifest = Path::new(DEFAULT_MANIFEST);
-        assert!(
-            manifest.is_file(),
-            "run the fixture suite from the repository root"
-        );
-        fixture_check(manifest)
+        let manifest = option_env!("CARGO_MANIFEST_DIR")
+            .map(|dir| Path::new(dir).join("Cargo.toml"))
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_MANIFEST));
+        check_manifest(&manifest)
             .expect("production forge-service graph must exclude reference and SQLite");
     }
 
