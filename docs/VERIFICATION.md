@@ -174,3 +174,23 @@ cargo run --locked --manifest-path native/service/Cargo.toml --example segment_f
 ```
 
 Each child receives one EIO on the payload file. A failed append sync (`fdatasync`) leaves three unpublished bytes. A failed `ftruncate` after eviction leaves four unindexed bytes. A failed `fsync` after truncation leaves no suffix visible on process exit. Both eviction cases must retain the committed deletion. The test checks the trace, rejects further writes and maintenance, verifies retained data and its dependent action, then reopens, audits, trims and retries. These outcomes describe process exit with an injected syscall failure. Power loss and actual device writeback errors remain untested.
+
+## Direct gap reuse
+
+On Linux, use private disposable directories with strace. The example leaves each directory available for inspection.
+
+```sh
+cargo test --locked --manifest-path native/Cargo.toml gap
+cargo test --locked --manifest-path native/service/Cargo.toml --lib gap
+cargo build --release --locked --manifest-path native/service/Cargo.toml --example gap_bench
+bin=native/service/target/release/examples/gap_bench
+for mode in gap compact put; do
+  dir=$(mktemp -d)
+  "$bin" seed "$dir"
+  strace -qq -P "$dir/payload.v1.seg" -e trace=pwrite64,fsync,fdatasync,ftruncate "$bin" "$mode" "$dir"
+done
+```
+
+Seed three distinct 256 KiB chunks, an action referring to the last chunk and an eviction of the middle chunk. Exclude seeding. Sum successful payload `pwrite64` return values. On local Linux overlay storage, gap reuse wrote 262,144 bytes once. Compaction followed by append wrote 524,288 bytes across two calls and truncated once. Ordinary put rejected the upload without writing payload. Each mode reopened and verified the layout, blobs and action. These counts exclude index writes, filesystem metadata and device amplification. Tracing affects timings. This fixture provides an exact aligned fit.
+
+The tests also cover pinned inventory, invalid sizes, tail shrink followed by append, readback failure and an error on either side of the index sync. Require a fresh ownership audit before reusing space after a failed commit.

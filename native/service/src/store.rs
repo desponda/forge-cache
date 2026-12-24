@@ -53,6 +53,7 @@ mod dependencies;
 use dependencies::{Decode, Dependencies};
 
 struct Owners {
+    gap: Option<(u64, u64)>,
     parts: u64,
     refs: std::collections::BTreeMap<u64, u32>,
     actions: Option<Dependencies>,
@@ -210,7 +211,7 @@ impl Store {
     }
 
     pub fn put(&mut self, key: Key, data: &[u8]) -> io::Result<()> {
-        self.admit(&[(key, data)])?.remove(0)
+        self.admit(&[(key, data)], None)?.remove(0)
     }
 
     /// Item errors reject that item only. Storage errors fail the whole batch.
@@ -223,12 +224,25 @@ impl Store {
         {
             return Err(Error::new(ErrorKind::InvalidInput, "batch exceeds limit"));
         }
-        self.admit(items)
+        self.admit(items, None)
     }
 
-    fn admit(&mut self, items: &[(Key, &[u8])]) -> io::Result<Vec<io::Result<()>>> {
+    /// Like put, but if appending would exceed capacity, allow a single
+    /// whole-block chunk to occupy the largest gap from the ownership audit.
+    /// Requires the same block isolation and private storage as compaction.
+    pub fn put_reusing_gap(&mut self, key: Key, data: &[u8]) -> io::Result<()> {
+        let gap = self.owners.as_ref().and_then(|owners| owners.gap);
+        self.admit(&[(key, data)], gap)?.remove(0)
+    }
+
+    fn admit(
+        &mut self,
+        items: &[(Key, &[u8])],
+        gap: Option<(u64, u64)>,
+    ) -> io::Result<Vec<io::Result<()>>> {
         self.payload.ensure_writable()?;
         let start_end = self.payload.len();
+        let mut reused = None;
         let mut added = Vec::new();
         let mut results = Vec::with_capacity(items.len());
         let mut tx = self.index()?.begin_write().map_err(Error::other)?;
@@ -307,15 +321,26 @@ impl Store {
                             return Err(corrupt());
                         }
                     } else {
-                        let Some(n) = next_end
-                            .checked_add(part.len() as u64)
+                        let len = part.len() as u64;
+                        if let Some(n) = next_end
+                            .checked_add(len)
                             .filter(|&n| n <= self.max_bytes.saturating_sub(action_bytes))
-                        else {
+                        {
+                            next_end = n;
+                        } else if let Some((lo, hi)) = gap.filter(|&(lo, hi)| {
+                            items.len() == 1
+                                && part.len() == data.len()
+                                && len.is_multiple_of(4096)
+                                && hi - lo >= len
+                                && hi <= committed_end
+                                && committed_end == start_end
+                        }) {
+                            reused = Some((lo, hi, len));
+                        } else {
                             missing.truncate(start);
                             results.push(Err(full()));
                             continue 'items;
-                        };
-                        next_end = n;
+                        }
                         missing.push((hash, part));
                     }
                 }
@@ -340,7 +365,15 @@ impl Store {
             for group in missing.chunks(group_size) {
                 slices.clear();
                 slices.extend(group.iter().map(|&(_, part)| part));
-                let mut offset = self.payload.append_slices(&slices)?;
+                let mut offset = if let Some((lo, _, _)) = reused {
+                    let [(hash, data)] = group else {
+                        return Err(corrupt());
+                    };
+                    self.payload.write_verified_gap(lo, data, *hash)?;
+                    lo
+                } else {
+                    self.payload.append_slices(&slices)?
+                };
                 for &(hash, part) in group {
                     chunks
                         .insert(&hash, (offset, part.len() as u32))
@@ -382,12 +415,15 @@ impl Store {
         }
         // Existing unpublished bytes are already below start_end. An uncertain
         // commit must leave the count unavailable until another scan.
-        let appended = self.payload.len() - start_end;
+        let inserted = self.payload.len() - start_end + reused.map_or(0, |(_, _, len)| len);
         let indexed = self.indexed_bytes.take();
         let mut owners = self.owners.take();
         self.commit(tx)?;
-        self.indexed_bytes = indexed.and_then(|n| n.checked_add(appended));
+        self.indexed_bytes = indexed.and_then(|n| n.checked_add(inserted));
         if let Some(state) = &mut owners {
+            if let Some((lo, hi, len)) = reused {
+                state.gap = (lo + len < hi).then_some((lo + len, hi));
+            }
             // The enabled store's entire part budget fits in u32.
             state.parts += added.len() as u64;
             for end in added {
