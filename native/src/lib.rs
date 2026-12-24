@@ -40,3 +40,6 @@ pub fn split(mut data: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 #[cfg(target_os = "linux")]
 pub mod segment;
+
+#[cfg(target_os = "linux")]
+pub mod cas;

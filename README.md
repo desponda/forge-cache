@@ -4,6 +4,8 @@ Forge Cache is a Linux-first content-addressed storage service for build infrast
 
 **Pre-production.** The current server runs on one trusted host. Cluster replication, high availability and petabyte capacity have not been demonstrated. Public development is underway. The project license is pending owner selection. Vendored schemas retain their upstream terms.
 
+See the [experimental Rust CAS](docs/decisions/0002-native-cas.md) for the local compiler replay and storage limits. The Node reference below provides the build cache protocols.
+
 ## Run
 
 Use Node.js 24.22.3 or newer in the 24.x line. Run these commands from the checkout.
