@@ -23,7 +23,7 @@ flowchart TD
 
 The byte budget covers segment length plus live encoded action bytes. Separate limits bound objects and ordered references. Each action consumes a slot in both limits. Writes that need more than the remaining budget fail. Allow additional space for the index, pinned revisions and temporary files.
 
-Stop the service before [offline maintenance](decisions/0005-offline-eviction.md). Eviction removes a selected manifest, its last-owner chunks and dependent actions together. Trimming removes only an audited unpublished suffix. Bounded compaction can move live tail chunks into sufficiently large interior gaps. Optional [live reference counts](decisions/0005-offline-eviction.md#live-ownership-inspection) describe one blob at a time, including which bytes are exclusive and how many action results refer to it. Automatic eviction and online reclamation remain open.
+Stop the service before [offline maintenance](decisions/0005-offline-eviction.md). Eviction removes a selected manifest, its last-owner chunks and dependent actions together. Trimming removes only an audited unpublished suffix. Bounded compaction can move live tail chunks into sufficiently large interior gaps. Optional [live reference counts](decisions/0005-offline-eviction.md#live-ownership-inspection) describe one blob at a time, including which bytes are exclusive and how many action results refer to it. The Rust library can [reclaim a selected tail](decisions/0005-offline-eviction.md#reclaiming-a-selected-tail-in-an-open-store) under exclusive ownership. The service still rejects writes at capacity.
 
 ## Reference implementations
 

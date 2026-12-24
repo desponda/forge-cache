@@ -1,4 +1,4 @@
-//! Offline integrity checks and capacity recovery. Never apply a report after releasing exclusive
+//! Integrity checks and capacity recovery. Never apply a report after releasing exclusive
 //! ownership. A mutation must recheck the snapshot under the writer lock.
 use super::*;
 use std::collections::BTreeMap;
@@ -70,7 +70,52 @@ fn victim_plan(refs: &BTreeMap<u64, u32>, parts: &mut [(u64, Key)]) -> io::Resul
     })
 }
 
+fn manifest_keys(size: usize, manifest: &[u8]) -> io::Result<&[Key]> {
+    let (keys, extra) = manifest.as_chunks::<32>();
+    if !(1..=OBJECT_LIMIT).contains(&size)
+        || keys.is_empty()
+        || !extra.is_empty()
+        || keys.len() > size.div_ceil(16 << 10)
+    {
+        return Err(corrupt());
+    }
+    Ok(keys)
+}
+
 impl Store {
+    // read_many checks every ordered chunk against its digest. Always recheck
+    // the complete object and canonical boundaries before destructive maintenance.
+    fn verified_locations(
+        &self,
+        key: Key,
+        size: usize,
+        keys: &[Key],
+        chunks: &redb::ReadOnlyTable<&'static Key, (u64, u32)>,
+    ) -> io::Result<Vec<Location>> {
+        let mut locations = Vec::with_capacity(keys.len());
+        for hash in keys {
+            let (offset, len) = chunks
+                .get(hash)
+                .map_err(Error::other)?
+                .ok_or_else(corrupt)?
+                .value();
+            locations.push(Location {
+                offset,
+                len,
+                digest: *hash,
+            });
+        }
+        let data = self.payload.read_many(&locations, size)?;
+        if digest(&data) != key
+            || split(&data)
+                .map(|p| p.len())
+                .ne(locations.iter().map(|l| l.len as usize))
+        {
+            return Err(corrupt());
+        }
+        Ok(locations)
+    }
+
     pub fn audit(&self, victim: Option<Key>) -> io::Result<Audit> {
         self.audit_with_actions(victim, |_, _, _| Ok(()))
     }
@@ -147,42 +192,16 @@ impl Store {
             let (key, value) = row.map_err(Error::other)?;
             let (size, manifest) = value.value();
             let size = size as usize;
-            let (keys, extra) = manifest.as_chunks::<32>();
-            if !(1..=OBJECT_LIMIT).contains(&size)
-                || keys.is_empty()
-                || !extra.is_empty()
-                || keys.len() > size.div_ceil(16 << 10)
-            {
-                return Err(corrupt());
-            }
+            let keys = manifest_keys(size, manifest)?;
             left = left.checked_sub(keys.len() as u64).ok_or_else(corrupt)?;
             let selected = Some(*key.value()) == victim;
-            let mut locations = Vec::with_capacity(keys.len());
-            for hash in keys {
-                let (offset, len) = chunks
-                    .get(hash)
-                    .map_err(Error::other)?
-                    .ok_or_else(corrupt)?
-                    .value();
-                locations.push(Location {
-                    offset,
-                    len,
-                    digest: *hash,
-                });
-                let stop = offset.checked_add(u64::from(len)).ok_or_else(corrupt)?;
-                // The running part budget bounds each count by MAX_ROWS.
+            for loc in self.verified_locations(*key.value(), size, keys, &chunks)? {
+                // read_many validated each end. The part budget bounds each count.
+                let stop = loc.offset + u64::from(loc.len);
                 *refs.entry(stop).or_insert(0u32) += 1;
                 if selected {
-                    victim_parts.push((stop, *hash));
+                    victim_parts.push((stop, loc.digest));
                 }
-            }
-            let data = self.payload.read_many(&locations, size)?;
-            if digest(&data) != *key.value()
-                || split(&data)
-                    .map(|p| p.len())
-                    .ne(locations.iter().map(|l| l.len as usize))
-            {
-                return Err(corrupt());
             }
         }
         if left != 0 || refs.len() as u64 != chunks.len().map_err(Error::other)? {
@@ -282,7 +301,11 @@ impl Store {
             self.audit_owners(None, |_, _, _| Ok(()))?
         };
         self.indexed_bytes = Some(audit.indexed_bytes);
-        self.owners = Some(Box::new(Owners { refs, actions }));
+        self.owners = Some(Box::new(Owners {
+            parts: audit.parts,
+            refs,
+            actions,
+        }));
         Ok(())
     }
 
@@ -295,14 +318,7 @@ impl Store {
             return Ok(None);
         };
         let (size, manifest) = row.value();
-        let (keys, extra) = manifest.as_chunks::<32>();
-        if !(1..=OBJECT_LIMIT).contains(&(size as usize))
-            || keys.is_empty()
-            || !extra.is_empty()
-            || keys.len() > (size as usize).div_ceil(16 << 10)
-        {
-            return Err(corrupt());
-        }
+        let keys = manifest_keys(size as usize, manifest)?;
         let chunks = tx.open_table(CHUNKS).map_err(Error::other)?;
         let mut parts = Vec::with_capacity(keys.len());
         let mut left = size;
@@ -465,6 +481,23 @@ impl Store {
             return Ok(None);
         };
         let invalidations = plan.doomed.len() as u64;
+        let remaining_end = plan.victim.remaining_end;
+        let (tx, removed) = self.stage_eviction(key, plan)?;
+        let indexed = self.indexed_bytes.take();
+        self.owners = None;
+        self.commit(tx)?;
+        self.indexed_bytes = indexed.and_then(|n| n.checked_sub(removed));
+        Ok(Some(Eviction {
+            invalidations,
+            remaining_end,
+        }))
+    }
+
+    fn stage_eviction(
+        &self,
+        key: Key,
+        plan: EvictionPlan,
+    ) -> io::Result<(redb::WriteTransaction, u64)> {
         let mut removed = 0u64;
         let mut tx = self.index()?.begin_write().map_err(Error::other)?;
         tx.set_durability(Durability::Immediate);
@@ -488,7 +521,7 @@ impl Store {
             usage
                 .insert(0, (plan.remaining_parts, plan.victim.remaining_end))
                 .map_err(Error::other)?;
-            if invalidations != 0 {
+            if !plan.doomed.is_empty() {
                 let mut actions = tx.open_table(ACTIONS).map_err(Error::other)?;
                 for (action, size) in plan.doomed {
                     actions
@@ -501,16 +534,12 @@ impl Store {
                     .map_err(Error::other)?;
             }
         }
-        let indexed = self.indexed_bytes.take();
-        self.owners = None;
-        self.commit(tx)?;
-        self.indexed_bytes = indexed.and_then(|n| n.checked_sub(removed));
-        Ok(Some(Eviction {
-            invalidations,
-            remaining_end: plan.victim.remaining_end,
-        }))
+        Ok((tx, removed))
     }
 }
+
+#[path = "tail.rs"]
+mod tail;
 
 // Consume only whole free 4 KiB blocks in the first 64 gaps. Destinations
 // stay below the entire source suffix. No chained moves or partial chunks.

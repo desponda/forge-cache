@@ -827,3 +827,47 @@ fn failed_eviction_sync_never_truncates_or_detaches_an_action() {
         uncertain_commit(Mutation::Evict, nth, true);
     }
 }
+
+#[test]
+fn failed_tail_commit_keeps_payload_until_recovery() {
+    use failed_sync::{Timing, inject};
+
+    for nth in [1, 2] {
+        for timing in [Timing::Before, Timing::After] {
+            let dir = Dir::new();
+            let mut db = Store::open(&dir.0, 128, 8, 16).unwrap();
+            let kept = digest(b"kept");
+            let tail = digest(b"tail");
+            db.put(kept, b"kept").unwrap();
+            db.put(tail, b"tail").unwrap();
+            let fault = inject(&mut db, &dir.0);
+            db.enable_ownership_with_actions(|_| unreachable!())
+                .unwrap();
+
+            fault.arm(nth, timing);
+            assert!(db.evict_tail(tail, 4).is_err());
+            assert!(fault.fired());
+            assert!(db.owners.is_none());
+            assert!(db.get(kept, 4).is_err());
+            assert!(db.trim().is_err());
+            drop(db);
+            assert_eq!(
+                std::fs::read(dir.0.join("payload.v1.seg")).unwrap(),
+                b"kepttail"
+            );
+
+            let mut db = Store::open(&dir.0, 128, 8, 16).unwrap();
+            db.enable_ownership_with_actions(|_| unreachable!())
+                .unwrap();
+            let removed = db.get(tail, 4).unwrap().is_none();
+            if nth == 2 && matches!(timing, Timing::After) {
+                assert!(removed);
+            }
+            assert_eq!(db.trim().unwrap(), if removed { 4 } else { 0 });
+            assert_eq!(db.get(kept, 4).unwrap().unwrap(), b"kept");
+            db.put(tail, b"tail").unwrap();
+            assert_eq!(db.evict_tail(tail, 4).unwrap(), Some(4));
+            assert_eq!(db.audit(None).unwrap().end, 4);
+        }
+    }
+}

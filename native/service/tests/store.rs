@@ -711,3 +711,120 @@ fn dependent_actions_count_distinct_live_keys_across_replacement_and_eviction() 
     assert_eq!(owner.dependent_actions, Some(1));
     verify(&db, b"b");
 }
+
+#[test]
+fn live_tail_reuses_only_exclusive_bytes_and_preserves_pinned_metadata() {
+    const BLOCK: u64 = 256 << 10;
+    let dir = Dir::new();
+    let open = || Store::open(&dir.0, 2 * BLOCK, 2, 4).unwrap();
+    let a = vec![7; BLOCK as usize];
+    let b = vec![8; BLOCK as usize];
+    let victim = [&a[..], &b, &b].concat();
+    let replacement = vec![9; BLOCK as usize];
+    let key = sha(&victim);
+    let mut db = open();
+    db.enable_ownership_with_actions(|_| unreachable!())
+        .unwrap();
+    db.put(sha(&a), &a).unwrap();
+    db.put(key, &victim).unwrap();
+    assert_eq!(db.evict_tail(sha(&a), 1).unwrap(), None);
+    assert_eq!(db.evict_tail(key, BLOCK + 1).unwrap(), None);
+    verify(&db, &victim);
+
+    let mut pinned = db.inventory().unwrap();
+    let before = *pinned.summary();
+    assert_eq!(db.evict_tail(key, BLOCK).unwrap(), Some(BLOCK));
+    assert!(db.get(key, victim.len() as u64).unwrap().is_none());
+    assert!(db.ownership(key).unwrap().is_none());
+    assert_eq!(
+        db.ownership(sha(&a)).unwrap().unwrap().exclusive_bytes,
+        BLOCK
+    );
+    assert_eq!(db.inventory().unwrap().summary().indexed_bytes, Some(BLOCK));
+    assert_eq!(fs::read(dir.0.join("payload.v1.seg")).unwrap(), a);
+    db.put(sha(&replacement), &replacement).unwrap();
+    verify(&db, &a);
+    verify(&db, &replacement);
+    let mut expected = [key, sha(&a)];
+    expected.sort_unstable();
+    let page = pinned.page(32).unwrap();
+    assert_eq!(
+        page.entries.iter().map(|e| e.digest).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(pinned.summary(), &before);
+    drop(pinned);
+
+    assert_eq!(db.evict_tail(sha(&replacement), 1).unwrap(), Some(BLOCK));
+    db.put(key, &victim).unwrap();
+    drop(db);
+    let db = open();
+    assert_eq!(db.audit(None).unwrap().end, 2 * BLOCK);
+    verify(&db, &a);
+    verify(&db, &victim);
+}
+
+#[test]
+fn live_tail_requires_complete_tracking_and_no_current_dependents() {
+    let dir = Dir::new();
+    let mut db = dir.open();
+    let key = sha(b"b");
+    let action = sha(b"action");
+    db.put(sha(b"a"), b"a").unwrap();
+    db.put(key, b"b").unwrap();
+    db.enable_ownership().unwrap();
+    assert_eq!(
+        db.evict_tail(key, 1).unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    db.enable_ownership_with_actions(|data| Ok(vec![(sha(data), 1)]))
+        .unwrap();
+    assert_eq!(
+        db.evict_tail(key, 0).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(db.evict_tail(sha(b"a"), 1).unwrap(), None);
+    db.put_action(action, 1, b"b").unwrap();
+    assert_eq!(db.evict_tail(key, 1).unwrap(), None);
+    verify(&db, b"b");
+    db.put_action(action, 1, b"a").unwrap();
+    assert_eq!(db.evict_tail(key, 1).unwrap(), Some(1));
+    assert_eq!(db.evict_tail(key, 1).unwrap(), None);
+    assert_eq!(db.get_action(action, 1).unwrap().unwrap(), b"a");
+    verify(&db, b"a");
+}
+
+#[test]
+fn live_tail_refuses_unpublished_suffix_and_damaged_victim() {
+    let dir = Dir::new();
+    let path = dir.0.join("payload.v1.seg");
+    let key = sha(b"victim");
+    dir.open().put(key, b"victim").unwrap();
+    OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"?")
+        .unwrap();
+    let mut db = dir.open();
+    db.enable_ownership_with_actions(|_| unreachable!())
+        .unwrap();
+    assert_eq!(db.evict_tail(key, 1).unwrap(), None);
+    assert_eq!(fs::read(&path).unwrap(), b"victim?");
+    verify(&db, b"victim");
+    assert_eq!(db.trim().unwrap(), 1);
+    db.enable_ownership_with_actions(|_| unreachable!())
+        .unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"X")
+        .unwrap();
+    assert_eq!(
+        db.evict_tail(key, 1).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"Xictim");
+    assert!(db.contains(key, 6).unwrap());
+}
