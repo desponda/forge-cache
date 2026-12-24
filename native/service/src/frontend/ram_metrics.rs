@@ -10,6 +10,7 @@ pub(super) struct Counts {
     pub(super) verified_fills: u64,
     pub(super) failures: u64,
     pub(super) evictions: u64,
+    pub(super) coalesced_joins: u64,
 }
 
 #[derive(Default)]
@@ -38,6 +39,8 @@ impl Snapshot {
                 "forge_cache_frontend_ram_failures_total {}\n",
                 "# TYPE forge_cache_frontend_ram_evictions_total counter\n",
                 "forge_cache_frontend_ram_evictions_total {}\n",
+                "# TYPE forge_cache_frontend_ram_coalesced_joins_total counter\n",
+                "forge_cache_frontend_ram_coalesced_joins_total {}\n",
             ),
             self.resident_bytes,
             self.resident_keys,
@@ -46,6 +49,7 @@ impl Snapshot {
             self.counts.verified_fills,
             self.counts.failures,
             self.counts.evictions,
+            self.counts.coalesced_joins,
         )
     }
 }

@@ -7,17 +7,31 @@ use std::{
     collections::{HashMap, VecDeque},
     ffi::OsStr,
     io,
-    sync::{Arc, Mutex},
+    pin::Pin,
+    sync::{Arc, Mutex, Weak},
 };
-use tokio::time::{Instant, timeout_at};
+use tokio::{
+    sync::Mutex as AsyncMutex,
+    time::{Instant, timeout_at},
+};
 use tonic::{Status, Streaming, codegen::BoxStream};
 
 const MAX_CAPACITY: u64 = 256 << 20;
 const MAX_OBJECT: u64 = 4 << 20;
 const SLOTS: usize = 4096;
 const PROBATION_SLOTS: usize = 4096;
+const MAX_FLIGHTS: usize = 4;
 
 type Key = ([u8; 32], u64);
+type FillResult = Result<Bytes, Status>;
+type FillFuture = Pin<Box<dyn Future<Output = FillResult> + Send>>;
+
+enum Flight {
+    Pending(FillFuture),
+    Finished(FillResult),
+}
+
+type SharedFlight = AsyncMutex<Flight>;
 
 pub(super) enum Admission {
     FirstHit,
@@ -84,9 +98,10 @@ struct Clock {
     capacity: usize,
     counts: Option<Counts>,
     probation: Option<Probation>,
+    flights: Vec<(Key, Weak<SharedFlight>)>,
 }
 
-pub(super) struct Cache(Mutex<Clock>);
+pub(super) struct Cache(Mutex<Clock>, bool);
 
 struct FillAttempt<'a>(Option<&'a Cache>);
 
@@ -109,6 +124,17 @@ impl Cache {
         admission: Admission,
         observed: bool,
     ) -> io::Result<Option<Arc<Self>>> {
+        let setting = std::env::var_os("FORGE_FRONTEND_RAM_COALESCE");
+        let coalesces = match setting.as_deref().map(OsStr::to_str) {
+            None | Some(Some("0")) => false,
+            Some(Some("1")) => true,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "FORGE_FRONTEND_RAM_COALESCE must be 0 or 1",
+                ));
+            }
+        };
         match capacity {
             0 => Ok(None),
             1..=MAX_CAPACITY => {
@@ -117,7 +143,7 @@ impl Cache {
                 if matches!(admission, Admission::SecondHit) {
                     clock.probation = Some(Probation::new());
                 }
-                Ok(Some(Arc::new(Self(Mutex::new(clock)))))
+                Ok(Some(Arc::new(Self(Mutex::new(clock), coalesces))))
             }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -154,6 +180,81 @@ impl Cache {
             && range.end == range.size
             && range.size <= MAX_OBJECT
             && range.size <= self.0.lock().unwrap().capacity as u64
+    }
+
+    pub(super) fn coalesces(&self) -> bool {
+        self.1
+    }
+
+    pub(super) async fn coalesce<F>(
+        &self,
+        range: &ReadRange,
+        deadline: Instant,
+        load: impl FnOnce(ReadRange) -> F,
+    ) -> FillResult
+    where
+        F: Future<Output = FillResult> + Send + 'static,
+    {
+        let key = (range.key, range.size);
+        let flight = {
+            let mut clock = self.0.lock().unwrap();
+            // A fill may have completed since the initial cache lookup.
+            if let Some(bytes) = clock.get(key) {
+                return Ok(bytes);
+            }
+            clock
+                .flights
+                .retain(|(_, flight)| flight.strong_count() != 0);
+            if let Some(flight) = clock
+                .flights
+                .iter()
+                .find(|(digest, _)| *digest == key)
+                .and_then(|(_, flight)| flight.upgrade())
+            {
+                if let Some(counts) = &mut clock.counts {
+                    counts.coalesced_joins = counts.coalesced_joins.saturating_add(1);
+                }
+                flight
+            } else {
+                clock.flights.retain(|(digest, _)| *digest != key);
+                if clock.flights.len() >= MAX_FLIGHTS {
+                    return Err(Status::resource_exhausted(
+                        "frontend fill capacity exhausted",
+                    ));
+                }
+                let future = load(ReadRange {
+                    key: range.key,
+                    size: range.size,
+                    start: range.start,
+                    end: range.end,
+                });
+                let flight = Arc::new(AsyncMutex::new(Flight::Pending(Box::pin(future))));
+                clock.flights.push((key, Arc::downgrade(&flight)));
+                flight
+            }
+        };
+        timeout_at(deadline, async {
+            // A participating handler polls the future under the async mutex.
+            // If it is cancelled, another participant can resume the same
+            // future. The weak registry owns neither payload nor transfer work.
+            let mut state = flight.lock().await;
+            if let Flight::Pending(fill) = &mut *state {
+                let result = fill.as_mut().await;
+                // Only participants already registered may observe this result.
+                self.0
+                    .lock()
+                    .unwrap()
+                    .flights
+                    .retain(|(digest, _)| *digest != key);
+                *state = Flight::Finished(result);
+            }
+            let Flight::Finished(result) = &*state else {
+                unreachable!()
+            };
+            result.clone()
+        })
+        .await
+        .map_err(|_| Status::deadline_exceeded("read timed out"))?
     }
 
     pub(super) async fn fill(
@@ -210,6 +311,7 @@ impl Clock {
             capacity,
             counts: None,
             probation: None,
+            flights: Vec::new(),
         }
     }
 
@@ -220,8 +322,7 @@ impl Clock {
     }
 
     fn insert(&mut self, key: Key, bytes: Bytes) -> Bytes {
-        // Two overlapping fills may verify the same blob. Reuse the resident
-        // allocation without evicting anything to finish the second request.
+        // Keep any existing immutable resident when a verified fill completes.
         if let Some(data) = self.get(key) {
             return data;
         }
@@ -286,6 +387,107 @@ pub(super) fn frames(bytes: Bytes, range: &ReadRange) -> BoxStream<ReadResponse>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        future::{poll_fn, ready},
+        task::Poll,
+        time::Duration,
+    };
+    use tokio::sync::oneshot;
+
+    fn range(id: u32, size: usize) -> ReadRange {
+        let (key, size) = key(id, size);
+        ReadRange {
+            key,
+            size,
+            start: 0,
+            end: size,
+        }
+    }
+
+    async fn park(future: Pin<&mut impl Future>) {
+        let mut future = future;
+        poll_fn(|cx| {
+            assert!(future.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn coalesced_waiter_resumes_the_same_owner_future_after_driver_cancellation() {
+        let cache = Cache::configured(1024, Admission::SecondHit, true)
+            .unwrap()
+            .unwrap();
+        let range = range(1, 3);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (release, gate) = oneshot::channel();
+        let mut driver =
+            Box::pin(cache.coalesce(&range, deadline, |_| async { gate.await.unwrap() }));
+        park(driver.as_mut()).await;
+        let mut waiter = Box::pin(cache.coalesce(&range, deadline, |_| async {
+            panic!("waiter started another owner fill");
+        }));
+        park(waiter.as_mut()).await;
+        drop(driver);
+        assert!(release.send(Ok(Bytes::from_static(b"abc"))).is_ok());
+        assert_eq!(waiter.await.unwrap(), b"abc"[..]);
+        assert!(cache.0.lock().unwrap().flights.is_empty());
+    }
+
+    #[tokio::test]
+    async fn coalesced_error_reaches_existing_waiters_and_does_not_stick() {
+        let cache = Cache::configured(1024, Admission::FirstHit, true)
+            .unwrap()
+            .unwrap();
+        let range = range(1, 3);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (release, gate) = oneshot::channel();
+        let mut first =
+            Box::pin(cache.coalesce(&range, deadline, |_| async { gate.await.unwrap() }));
+        park(first.as_mut()).await;
+        let mut joined = Box::pin(cache.coalesce(&range, deadline, |_| async {
+            panic!("joined read dispatched");
+        }));
+        park(joined.as_mut()).await;
+        assert!(release.send(Err(Status::data_loss("fixture"))).is_ok());
+        assert_eq!(first.await.unwrap_err().code(), tonic::Code::DataLoss);
+        let retry = cache.coalesce(&range, deadline, |_| ready(Ok(Bytes::from_static(b"abc"))));
+        assert_eq!(retry.await.unwrap(), b"abc"[..]);
+        assert_eq!(joined.await.unwrap_err().code(), tonic::Code::DataLoss);
+    }
+
+    #[tokio::test]
+    async fn coalesced_flight_keys_are_bounded_and_last_cancel_drops_the_source() {
+        let cache = Cache::configured(1024, Admission::FirstHit, true)
+            .unwrap()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ranges: Vec<_> = (0..=MAX_FLIGHTS as u32).map(|id| range(id, 3)).collect();
+        let mut active = Vec::new();
+        let mut releases = Vec::new();
+        for range in &ranges[..MAX_FLIGHTS] {
+            let (release, gate) = oneshot::channel();
+            let mut flight =
+                Box::pin(cache.coalesce(range, deadline, |_| async { gate.await.unwrap() }));
+            park(flight.as_mut()).await;
+            releases.push(release);
+            active.push(flight);
+        }
+        let excess = &ranges[MAX_FLIGHTS];
+        let denied = cache
+            .coalesce(excess, deadline, |_| ready(Ok(Bytes::new())))
+            .await;
+        assert_eq!(denied.unwrap_err().code(), tonic::Code::ResourceExhausted);
+        drop(active.pop());
+        assert!(releases.pop().unwrap().is_closed());
+        assert_eq!(
+            cache
+                .coalesce(excess, deadline, |_| ready(Ok(Bytes::from_static(b"abc"))))
+                .await
+                .unwrap(),
+            b"abc"[..]
+        );
+    }
 
     fn add(clock: &mut Clock, id: u32, bytes: &'static [u8]) -> Bytes {
         clock.insert(key(id, bytes.len()), Bytes::from_static(bytes))

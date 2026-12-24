@@ -46,7 +46,13 @@ try {
   const frontend = rejected(['frontend', '1', '0'], { FORGE_MIN_FREE_BYTES: '1' },
     'FORGE_MIN_FREE_BYTES applies only to storage');
   assert.ok(!frontend.stdout.includes('metrics='), 'frontend must reject storage config before binding');
+  const malformedCoalescing = rejected(['frontend', '1', '0'], {
+    FORGE_FRONTEND_RAM_BYTES: '0', FORGE_FRONTEND_RAM_COALESCE: '2'
+  }, 'FORGE_FRONTEND_RAM_COALESCE must be 0 or 1');
+  assert.equal(malformedCoalescing.stdout, '', 'frontend must validate coalescing before binding');
 
+  rejected(['cluster', path.join(scratch, 'bad-budget'), '0', '1,2,3'],
+    { FORGE_CLUSTER_READ_FALLBACK: '2' }, 'FORGE_CLUSTER_READ_FALLBACK must be 0 or 1');
   const routerDir = path.join(scratch, 'invalid-router');
   rejected(['cluster', routerDir, '0', '1,2,3'], { FORGE_MIN_FREE_BYTES: '1' },
     'FORGE_MIN_FREE_BYTES is unsupported on cluster routers');

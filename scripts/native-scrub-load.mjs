@@ -14,8 +14,11 @@ import loader from '@grpc/proto-loader';
 import { blob } from './lib/native-store.mjs';
 import { distribution } from './lib/pressure-validation.mjs';
 
-assert.equal(process.argv.length, 3, 'Usage: node scripts/native-scrub-load.mjs BINARY');
-const binary = resolve(process.argv[2]);
+const [executable, order = 'serial-first', ...extra] = process.argv.slice(2);
+assert.ok(executable && !extra.length && ['serial-first', 'parallel-first'].includes(order),
+  'Usage: node scripts/native-scrub-load.mjs BINARY [serial-first|parallel-first]');
+const binary = resolve(executable);
+const modes = order === 'serial-first' ? ['serial', 'parallel'] : ['parallel', 'serial'];
 const definitions = loader.loadSync('build/bazel/remote/execution/v2/remote_execution.proto', {
   includeDirs: [fileURLToPath(new URL('../proto/', import.meta.url))], longs: String, defaults: true
 });
@@ -113,11 +116,12 @@ function verifyRead({ responses }, items) {
   });
 }
 
-async function scrub(limit, cursor) {
+async function scrub(mode, limit, cursor) {
   signal.throwIfAborted();
   const begin = now();
   const child = exec(binary, ['scrub', action, '1', '0', String(limit), cursor], {
-    cwd: root, env, timeout: 15000, killSignal: 'SIGKILL', maxBuffer: 262144
+    cwd: root, env: { ...env, FORGE_SCRUB_PARALLEL: mode === 'parallel' ? '1' : '0' },
+    timeout: 15000, killSignal: 'SIGKILL', maxBuffer: 262144
   });
   active.set(child.child, async () => { kill(child.child); await child.catch(() => {}); });
   try {
@@ -148,10 +152,10 @@ function expectedPage(report, entries, ports, done) {
   }
 }
 
-async function walk(entries, ports, limit, cursor = 'start', offset = 0) {
+async function walk(mode, entries, ports, limit, cursor = 'start', offset = 0) {
   const pages = [];
   while (offset < entries.length) {
-    const page = await scrub(limit, cursor);
+    const page = await scrub(mode, limit, cursor);
     const end = Math.min(offset + limit, entries.length);
     expectedPage(page.report, entries.slice(offset, end), ports, end === entries.length);
     cursor = page.report.next_cursor;
@@ -231,8 +235,8 @@ function capture(owners) {
   };
 }
 
-async function measure(router, ports) {
-  const active = await withReaders(router, () => walk(sorted(seed), ports, throughputPageRows));
+async function measure(mode, router, ports) {
+  const active = await withReaders(router, () => walk(mode, sorted(seed), ports, throughputPageRows));
   const pages = active.result;
   const begin = pages[1].begin, end = pages.at(-1).end;
   const elapsed = end - begin;
@@ -261,8 +265,9 @@ async function measure(router, ports) {
 async function faults(router, owners, ports) {
   for (const i of ownerIndexes) await load(owners[i], partial.filter(item => item.mask & (1 << i)));
   const before = capture(owners);
-  const head = (await scrub(faultPageRows, 'start')).report;
+  const head = (await scrub('serial', faultPageRows, 'start')).report;
   expectedPage(head, ledger.slice(0, faultPageRows), ports, false);
+  assert.deepEqual((await scrub('parallel', faultPageRows, 'start')).report, head);
   assert.deepEqual(capture(owners), before);
   const cursor = head.next_cursor;
   const originalDirs = owners.map(owner => owner.dir);
@@ -271,17 +276,17 @@ async function faults(router, owners, ports) {
 
   await Promise.all([owners[1].stop(), owners[2].stop()]);
   const survivor = capture([owners[0]]);
-  await assert.rejects(scrub(faultPageRows, cursor), unavailable);
+  await assert.rejects(scrub('parallel', faultPageRows, cursor), unavailable);
   assert.deepEqual(verifyRead(await router.call('batchReadBlobs', { digests: [seed[0].request.digest] }), [seed[0]]), [OK]);
   assert.deepEqual(capture([owners[0]]), survivor);
   owners[1] = await start(originalDirs[1], String(ports[1]));
   const twoLive = capture(owners.slice(0, 2));
-  await assert.rejects(scrub(faultPageRows, cursor), unavailable);
+  await assert.rejects(scrub('parallel', faultPageRows, cursor), unavailable);
   assert.deepEqual(capture(owners.slice(0, 2)), twoLive);
   owners[2] = await start(originalDirs[2], String(ports[2]));
 
   const recovered = capture(owners);
-  const resumed = await walk(ledger, ports, faultPageRows, cursor, faultPageRows);
+  const resumed = await walk('parallel', ledger, ports, faultPageRows, cursor, faultPageRows);
   assert.deepEqual(capture(owners), recovered);
   for (const i of ownerIndexes) {
     for (let offset = 0; offset < partial.length; offset += 16) {
@@ -311,11 +316,12 @@ try {
   const router = await start(action, '0', ports.join(','));
   await load(router, seed);
   const before = capture(owners);
-  const paired = await measure(router, ports);
+  const paired = {};
+  for (const mode of modes) paired[mode] = await measure(mode, router, ports);
   assert.deepEqual(capture(owners), before);
   const fault = await faults(router, owners, ports);
-  console.log(JSON.stringify({ workload: 'native-scrub-load-v1', seedCount, objectBytes, throughputPageRows,
-    faultPageRows, lanes, thinkMs, order: ['scrub', 'baseline'], ...paired, fault }));
+  console.log(JSON.stringify({ workload: 'native-scrub-load-v2', seedCount, objectBytes, throughputPageRows,
+    faultPageRows, lanes, thinkMs, order: modes, withinModeOrder: ['scrub', 'baseline'], cases: paired, fault }));
 } finally {
   clearTimeout(timer);
   const stopped = await Promise.allSettled([...active.values()].map(stop => stop()));

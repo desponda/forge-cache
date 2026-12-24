@@ -76,11 +76,22 @@ impl Frontend {
                 return Ok(ram::frames(bytes, range));
             }
             if cache.can_fill(range) {
-                let input = self.owner_read(request, deadline);
-                return Ok(ram::frames(
-                    cache.fill(input, range, deadline).await?,
-                    range,
-                ));
+                let bytes = if cache.coalesces() {
+                    let frontend = self.clone();
+                    let fill_cache = cache.clone();
+                    cache
+                        .coalesce(range, deadline, move |range| async move {
+                            fill_cache
+                                .fill(frontend.owner_read(request, deadline), &range, deadline)
+                                .await
+                        })
+                        .await?
+                } else {
+                    cache
+                        .fill(self.owner_read(request, deadline), range, deadline)
+                        .await?
+                };
+                return Ok(ram::frames(bytes, range));
             }
         }
         Ok(Box::pin(Relay {
