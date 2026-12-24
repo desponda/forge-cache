@@ -1,3 +1,4 @@
+use crate::metrics::BatchReads;
 use forge_service::store::{
     Store,
     inventory::{Kind, Snapshot},
@@ -35,6 +36,7 @@ impl Session {
 
 struct Dashboard {
     host: String,
+    metrics: Arc<BatchReads>,
     nonce: u64,
     sequence: AtomicU64,
     store: Arc<RwLock<Store>>,
@@ -140,6 +142,10 @@ impl Dashboard {
                 "text/javascript",
                 Bytes::from_static(include_bytes!("../ui/app.js")),
             )),
+            "/metrics" => Ok((
+                "text/plain; version=0.0.4; charset=utf-8",
+                self.metrics.render().into(),
+            )),
             "/api/inventory" => {
                 let cursor = match req.uri().query() {
                     None => None,
@@ -179,7 +185,7 @@ impl Dashboard {
     }
 }
 
-pub async fn serve(listener: TcpListener, store: Arc<RwLock<Store>>) {
+pub async fn serve(listener: TcpListener, store: Arc<RwLock<Store>>, metrics: Arc<BatchReads>) {
     let state = Arc::new(Dashboard {
         host: match listener.local_addr().unwrap() {
             addr if addr.port() == 80 => addr.ip().to_string(),
@@ -188,6 +194,7 @@ pub async fn serve(listener: TcpListener, store: Arc<RwLock<Store>>) {
         nonce: RandomState::new().hash_one("inventory"),
         sequence: AtomicU64::new(0),
         store,
+        metrics,
         active: Mutex::new(None),
     });
     let slots = Arc::new(Semaphore::new(4));

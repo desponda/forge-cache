@@ -164,6 +164,25 @@ async function checkActions(ac, deadline, restarted) {
   assert.equal(result.exitCode, 0);
 }
 
+async function checkMetrics(base, calls, failed, hits, misses, errors, bytes) {
+  const url = 'http://' + base + '/metrics';
+  const res = await fetch(url, {signal: AbortSignal.timeout(5000)});
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /^text\/plain; version=0\.0\.4/);
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  const text = await res.text();
+  assert.ok(text.endsWith('\n'));
+  const samples = text.trim().split('\n').filter(line => !line.startsWith('#'));
+  assert.deepEqual(samples.sort(), [
+    `forge_cache_batch_read_blobs_calls_total{outcome="ok"} ${calls}`,
+    `forge_cache_batch_read_blobs_calls_total{outcome="error"} ${failed}`,
+    `forge_cache_batch_read_blobs_items_total{outcome="hit"} ${hits}`,
+    `forge_cache_batch_read_blobs_items_total{outcome="miss"} ${misses}`,
+    `forge_cache_batch_read_blobs_items_total{outcome="error"} ${errors}`,
+    `forge_cache_batch_read_blobs_verified_bytes_total ${bytes}`
+  ].sort());
+}
+
 async function inventory(base, update) {
   const get = path => fetch('http://' + base + path, {signal: AbortSignal.timeout(5000)});
   const home = await get('/');
@@ -191,6 +210,8 @@ async function inventory(base, update) {
   assert.equal(first.totals.actions, 1);
   assert.equal(first.totals.objects, 35);
   await update({requests:[extra]});
+  // Scrapes must not replace the open inventory cursor.
+  await checkMetrics(base, 2, 2, 5, 3, 1, limit + a.data.length + b.data.length);
   const suffix = '?cursor=' + first.nextCursor;
   const last = await page(suffix);
   assert.equal(last.snapshot, first.snapshot);
@@ -237,6 +258,7 @@ async function check(address, restarted, dashboard) {
     }
   }
   try {
+    if (restarted) await checkMetrics(dashboard, 0, 0, 0, 0, 0, 0);
     const { cacheCapabilities } = await promisify(caps.getCapabilities.bind(caps))({}, deadline());
     assert.deepEqual(cacheCapabilities.digestFunctions, [1]);
     assert.equal(cacheCapabilities.actionCacheUpdateCapabilities.updateEnabled, true);
@@ -270,7 +292,17 @@ async function check(address, restarted, dashboard) {
     ]);
     await batch(false, [[y, OK], [x, OK]]);
     await checkExtra(connect, deadline, restarted);
-    if (restarted) await inventory(dashboard, update);
+    if (restarted) {
+      await assert.rejects(read({instanceName: 'other', digests: [a.digest]}), {code: INVALID_ARGUMENT});
+      await assert.rejects(read({digests: [x.digest, y.digest, extra.digest]}), {code: INVALID_ARGUMENT});
+      const metrics = 'http://' + dashboard + '/metrics';
+      assert.equal((await fetch(metrics, {method: 'POST', signal: AbortSignal.timeout(5000)})).status, 405);
+      assert.equal((await fetch(metrics, {
+        headers: {origin: 'https://example.invalid'}, signal: AbortSignal.timeout(5000)
+      })).status, 403);
+      await inventory(dashboard, update);
+      await checkMetrics(dashboard, 2, 2, 5, 3, 1, limit + a.data.length + b.data.length);
+    }
   } finally {
     cas.close();
     caps.close();

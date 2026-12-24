@@ -50,7 +50,7 @@ Run separate clean output bases with disk caching disabled. Change a leaf input,
 | --- | --- | --- |
 | Transport identity | Loopback only | Test TLS identities, expiry, rotation and rejected peers before exposing a listener beyond loopback. |
 | Permissions | Trusted writers | Enforce separate CAS read, presence and write privileges and separate action read and write privileges. Deny untrusted action publication and test redaction. |
-| Metrics | Offline measurements | Reconcile per-method outcomes, bypasses, queue pressure, sync time, write categories and origin load under concurrency. Bound labels and measure collection overhead. |
+| Metrics | [Opt-in BatchReadBlobs counters only](decisions/0004-rust-reapi.md#local-batch-read-metrics) | Reconcile per-method outcomes, bypasses, queue pressure, sync time, write categories and origin load under concurrency. Bound labels and measure collection overhead. |
 | Tracing | No export | Correlate sampled requests across frontend, storage and maintenance. Test exporter failure, bounded queues and privacy. |
 | Kubernetes | [One local replica](../deploy/helm/forge-cache/README.md) | Exercise persistent volume reattachment, resource pressure, readiness, upgrades and rollback on a real cluster. |
 
