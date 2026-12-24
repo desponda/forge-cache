@@ -12,7 +12,7 @@ fn partial_write_requires_recovery() {
     // Set a 1 KiB file limit in a child only. Ignore SIGXFSZ so pwrite returns EFBIG.
     if std::env::var_os("FORGE_LIMIT_CHILD").is_none() {
         for mode in ["single", "batch"] {
-            let status = std::process::Command::new("bash")
+            let output = std::process::Command::new("bash")
             .args([
                 "-c",
                 r#"trap '' XFSZ; ulimit -f 1 && exec "$1" --exact partial_write_requires_recovery"#,
@@ -20,9 +20,9 @@ fn partial_write_requires_recovery() {
             ])
             .arg(std::env::current_exe().unwrap())
             .env("FORGE_LIMIT_CHILD", mode)
-            .status()
+            .output()
             .unwrap();
-            assert!(status.success());
+            assert!(output.status.success(), "{output:?}");
         }
         return;
     }
