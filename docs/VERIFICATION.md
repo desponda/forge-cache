@@ -49,3 +49,22 @@ Each phase records process CPU microseconds, endpoint RSS in bytes and Linux [pr
 On a clean Linux checkout with Node 24, Python 3, Rust 1.89+, a C compiler and procfs, install dependencies with `npm ci --ignore-scripts`. Run `python3 scripts/http_pair.py > /tmp/forge-http.json`. Set TMPDIR to select the filesystem. The runner builds the locked release, alternates five pairs of fresh stores and checks every response. It binds both implementations to loopback on ephemeral ports.
 
 Each 64 MiB store gets 16 warmup PUT/GET pairs, then 128 distinct 60 KiB PUTs each followed by an immediate GET. This tests low occupancy and warm reads. The client includes TCP connection setup in latency. GET validation falls outside request latency but inside elapsed time. Server CPU covers the measured loop. Peak process RSS includes startup. Node also starts an idle gRPC listener. Both use SQLite WAL/FULL. Rust separately syncs segments and limits physical segment length. Node limits live unique payload. Do not extrapolate to eviction, concurrent load or equal device writes.
+
+## Rust REAPI service
+
+On Linux with Rust 1.89 or newer, run from the repository root.
+
+    cd native/service
+    cargo test --locked
+    cargo clippy --locked --all-targets -- -D warnings
+    cargo build --locked --release
+    cargo tree --locked --edges normal
+    cd ../..
+    npm ci --ignore-scripts
+    node scripts/native-grpc.mjs native/service/target/release/forge-service
+
+The final two commands provide the independent Node 24 test client. Only the Rust binary is needed to serve requests. For manual checks use an empty private directory and an available local port.
+
+    native/service/target/release/forge-service "$(mktemp -d)" 9092
+
+Use the same directory on restart. A fresh directory starts a new cache. See [decision 0004](decisions/0004-rust-reapi.md) for supported methods and persistence guarantees.

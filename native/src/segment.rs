@@ -121,11 +121,13 @@ impl Segment {
         Ok(start)
     }
 
+    #[cfg(feature = "reference")]
     pub(crate) fn has_readers(&self) -> bool {
         Arc::strong_count(&self.file) > 1
     }
 
     // Only for the owning CAS after verifying its index under a writer fence.
+    #[cfg(feature = "reference")]
     pub(crate) fn discard_unpublished_tail(&mut self, end: u64) -> io::Result<u64> {
         if self.failed {
             return Err(Error::other("segment requires recovery"));
@@ -180,6 +182,7 @@ pub struct SegmentReader {
 impl SegmentReader {
     // Only the CAS index can authorize an extent beyond the original snapshot.
     // The writer syncs all bytes before committing new immutable locations.
+    #[cfg(feature = "reference")]
     pub(crate) fn read_committed(&self, loc: &Location) -> io::Result<Vec<u8>> {
         if loc
             .offset

@@ -1,0 +1,23 @@
+# 4. Run REAPI directly on the Rust store
+
+The production candidate is a single Rust process. It uses the pinned [REAPI definitions](../../proto/README.md), tonic HTTP/2, Prost messages and Tokio for asynchronous transport. Protox and tonic-prost-build generate bindings at build time. This avoids a system protoc dependency. The existing Node server remains an independent wire oracle and supports builds needing the broader API. Its gRPC handler cannot measure native CAS performance.
+
+## Storage
+
+Use [redb 2.6.4](https://docs.rs/redb/2.6.4/redb/) as the first transactional binary index. Reuse the native CDC splitter and raw segment implementation without the reference Cargo feature. This keeps SQL, Node and the previous metadata format out of the service. A custom hash table and journal could reduce overhead but would require independent recovery and publication protocols. Revisit this choice after measuring index growth, host writes, mixed-load latency and restart time.
+
+Use a fresh private local directory. One writer owns payload.v1.seg and index.v1.redb. Never reuse files from a different store or substitute a stale index. Each object maps to its length and ordered SHA-256 chunk keys. Each unique chunk maps to an offset and length. A successful admission verifies the submitted object and shared chunks, syncs new segment data, then commits the manifest, locations and usage with [Immediate durability](https://docs.rs/redb/2.6.4/redb/enum.Durability.html). The disk must honor flushes. A batch has independent item outcomes. A timeout can leave some objects committed.
+
+GET checks the requested size before reading payload, verifies the chunks and complete object, and never updates recency. FindMissingBlobs checks metadata only. The empty object is implicit. The service checks the recorded end on open. Unpublished tails stay charged. Incomplete creation, stale indexes and damaged files need operator investigation. Preserve both files together. There is no automatic repair or eviction. A full cache refuses new admissions.
+
+## Scope and limits
+
+- Linux, IPv4 loopback, trusted local clients only. No authentication, TLS, replication or external service exposure.
+- Default instance, SHA-256, identity encoding. GetCapabilities, FindMissingBlobs, BatchReadBlobs and BatchUpdateBlobs. No action cache, ByteStream, directory traversal, HTTP or inventory yet. Unsupported RPCs return UNIMPLEMENTED.
+- Maximum 3 MiB total declared bytes per batch, 4,096 items and 4 MiB incoming gRPC messages. The protocol specifies INVALID_ARGUMENT for excess batch bytes. The Node reference historically returns RESOURCE_EXHAUSTED. Item failures remain independent.
+- Sixteen simultaneous TCP connections, eight streams per connection, eight admitted storage operations and a 30-second RPC timeout. Storage work runs off the async executor. Concurrent readers share the store. An exclusive write holds the lock through sync. These limits do not constitute a process RSS guarantee or protect against untrusted peers.
+- FORGE_MAX_BYTES defaults to 1 GiB of segment length. FORGE_MAX_OBJECTS and FORGE_MAX_PARTS default to 65,536 and 262,144. The index uses a 16 MiB cache target. Its files and temporary space are additional. Measure real space and CPU under churn before sizing a deployment.
+
+## Verification
+
+Run the [native service checks](../VERIFICATION.md#rust-reapi-service). The wire client verifies returned bytes against independently constructed requests across a process restart. Storage tests include corruption, truncation, quota rejection and abandoned tail data. A thread-local system call check covers synchronous writes during reads when procfs is available. These checks cannot prove power-loss safety, NVMe endurance or scale-out.

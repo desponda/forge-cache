@@ -9,3 +9,4 @@ bazel-*/
 *.tar.gz*
 
 /native/target/
+/native/service/target/

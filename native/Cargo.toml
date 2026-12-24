@@ -5,7 +5,32 @@ edition = "2024"
 rust-version = "1.89"
 publish = false
 
+[features]
+default = ["reference"]
+reference = ["dep:rusqlite", "dep:httparse"]
+
+[[bin]]
+name = "forge-cas"
+path = "src/bin/forge-cas.rs"
+required-features = ["reference"]
+
 [dependencies]
 sha2 = "0.10.9"
-rusqlite = { version = "0.37", features = ["bundled"] }
-httparse = "1.10.1"
+rusqlite = { version = "0.37", features = ["bundled"], optional = true }
+httparse = { version = "1.10.1", optional = true }
+
+[[test]]
+name = "cas"
+required-features = ["reference"]
+
+[[test]]
+name = "cas_exit"
+required-features = ["reference"]
+
+[[example]]
+name = "index_compare"
+required-features = ["reference"]
+
+[[example]]
+name = "admission"
+required-features = ["reference"]
