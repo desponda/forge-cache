@@ -2,6 +2,8 @@
 //! Mutable action keys have one fenced local authority per configuration.
 mod actions;
 mod cas;
+mod debt_wire;
+mod edge_repair;
 mod estimate;
 mod growth;
 mod health;
@@ -55,6 +57,7 @@ type Ports = [u16; 3];
 struct Cluster {
     shards: Arc<Vec<[Frontend; 3]>>,
     actions: Authority,
+    debt: Option<Arc<edge_repair::Endpoint>>,
     tolerate_one: bool,
     early_fallback: bool,
     local_verify: bool,
@@ -219,6 +222,12 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         3 => false,
         _ => return Err("expected two or three mirror acknowledgements".into()),
     };
+    let edge_repair = match crate::limit("FORGE_EDGE_REPAIR", 0)? {
+        0 => false,
+        1 if tolerate_one => true,
+        1 => return Err("edge repair requires FORGE_MIRROR_ACKS=2".into()),
+        _ => return Err("FORGE_EDGE_REPAIR must be 0 or 1".into()),
+    };
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let address = listener.local_addr()?;
     let root = Path::new(dir);
@@ -265,9 +274,9 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
             (ports, membership, guard, address.port())
         }
         Role::Edge(authority) => {
-            if tolerate_one || authority == 0 || authority == address.port() {
+            if (tolerate_one && !edge_repair) || authority == 0 || authority == address.port() {
                 return Err(
-                    "edge requires strict acknowledgements and a separate action authority".into(),
+                    "edge requires strict acknowledgements unless edge repair is enabled, and a separate action authority".into(),
                 );
             }
             let guard = members::lock(root, true)?;
@@ -284,6 +293,8 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     let peers = membership.connect(&ports)?;
     let pin = action_pin(root, &ports, &membership, authority_port)?;
     let (notify, failed) = tokio::sync::oneshot::channel();
+    let mut server = None;
+    let mut debt = None;
     let (actions, recover, admission) = match role {
         Role::Authority(_) => {
             let mut store = crate::open_local_store(dir)?;
@@ -291,6 +302,11 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
             store.on_commit_failure(move || {
                 let _ = notify.send(());
             });
+            if edge_repair {
+                let endpoint = edge_repair::Endpoint::new(pin.clone())?;
+                let socket = endpoint.bind()?;
+                server = Some((endpoint, socket));
+            }
             let recover = tolerate_one || !store.pending_repairs(None)?.is_empty();
             let admission =
                 crate::incoming::AdmissionLayer::default().with_action_pin(Some(pin.parse()?));
@@ -298,6 +314,11 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         }
         Role::Edge(_) => {
             repair_status::confirm(root, &pin).await?;
+            if edge_repair {
+                let endpoint = edge_repair::Endpoint::new(pin.clone())?;
+                endpoint.send(debt_wire::Request::Probe).await?;
+                debt = Some(Arc::new(endpoint));
+            }
             // Share the router's unary/body budget, including cancelled action RPCs.
             let authority = Frontend {
                 owner: connect_owner(authority_port)?,
@@ -312,6 +333,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         }
     };
     let router = Cluster {
+        debt,
         tolerate_one,
         early_fallback,
         local_verify,
@@ -347,6 +369,10 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         println!("{address}");
     }
     tokio::select! {
+        result = edge_repair::serve(server, router.clone()) => {
+            result?;
+            Err("edge repair listener stopped".into())
+        }
         _=router.recover(), if recover => Err("repair worker stopped".into()),
         result = crate::serve(shutdown, listener, router.clone(), admission,None) => result,
         Ok(()) = failed => Err("uncertain action commit, restart required".into()),

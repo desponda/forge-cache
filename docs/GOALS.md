@@ -4,6 +4,8 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+[Degraded local edges](EDGE.md#degraded-writes-during-owner-restarts) share the authoritative repair queue. Measure competing edges, queue saturation and recovery time during sustained writes. Removing the single action and repair authority still requires replicated metadata.
+
 [Owner-local verification](VERIFY_LOAD.md) targets action validation traffic. Before wider rollout measure concurrent actions on persistent volumes, small-object CPU cost, recovery during rolling upgrades and an authenticated multi-host design. The local identity header cannot establish trust across hosts.
 
 [Streaming router checks](ROUTER_MEMORY.md) cut memory for cold slices and action validation. Full owner responses still cross the transport. Measure that cost and the small warm latency regression separately.

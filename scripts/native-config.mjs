@@ -62,6 +62,10 @@ try {
   for (const args of [['frontend', '1', '0'], ['cluster-edge', scratch, '0', '1']]) {
     rejected(args, { FORGE_LOCAL_VERIFY: '1' }, 'local verification requires an owner or cluster authority');
   }
+  for (const args of [['cluster', scratch, '0', '1,2,3'], ['cluster-edge', scratch, '0', '1']]) {
+    rejected(args, { FORGE_EDGE_REPAIR: '1' }, 'edge repair requires FORGE_MIRROR_ACKS=2');
+    rejected(args, { FORGE_EDGE_REPAIR: '2' }, 'FORGE_EDGE_REPAIR must be 0 or 1');
+  }
   const routerDir = path.join(scratch, 'invalid-router');
   rejected(['cluster', routerDir, '0', '1,2,3'], { FORGE_MIN_FREE_BYTES: '1' },
     'FORGE_MIN_FREE_BYTES is unsupported on cluster routers');

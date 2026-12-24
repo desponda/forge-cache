@@ -443,17 +443,7 @@ impl ByteStream for Cluster {
         if replies.iter().any(Option::is_none) {
             // Two owner commits can outlive a cancelled request whose
             // repair transaction never committed. A query is read-only.
-            let pending = self
-                .local_actions()?
-                .run(move |store| {
-                    store
-                        .read()
-                        .map_err(|_| Status::internal("action store unavailable"))?
-                        .repair_pending(key, size)
-                        .map_err(crate::storage_error)
-                })
-                .await?
-                .into_inner();
+            let pending = self.repair_pending(key, size).await?;
             if !pending {
                 return Err(Status::not_found("retry upload to confirm replication"));
             }
