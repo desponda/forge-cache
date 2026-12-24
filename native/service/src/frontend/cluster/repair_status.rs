@@ -48,6 +48,7 @@ pub(super) fn start(
     base: &[Ports],
     membership: &Members,
     router: &Cluster,
+    action_pin: String,
 ) -> Result<(), Box<dyn Error>> {
     let generation = membership.generation;
     let fingerprint = fingerprint(membership, base)?;
@@ -57,7 +58,9 @@ pub(super) fn start(
     tokio::spawn(async move {
         loop {
             let error = match listener {
-                Ok(bound) => serve(bound, uid, generation, &fingerprint, &router).await,
+                Ok(bound) => {
+                    serve(bound, uid, generation, &fingerprint, &router, &action_pin).await
+                }
                 Err(error) => error,
             };
             eprintln!("repair status listener unavailable, retrying ({error})");
@@ -80,6 +83,7 @@ async fn serve(
     generation: u64,
     fingerprint: &str,
     router: &Cluster,
+    action_pin: &str,
 ) -> io::Error {
     let mut next_sample = Instant::now();
     loop {
@@ -90,7 +94,7 @@ async fn serve(
         if !stream.peer_cred().is_ok_and(|peer| peer.uid() == uid) {
             continue;
         }
-        let report = if Instant::now() < next_sample {
+        let mut report = if Instant::now() < next_sample {
             json!({ "error": "repair status busy" })
         } else {
             next_sample = Instant::now() + SAMPLE_INTERVAL;
@@ -106,6 +110,8 @@ async fn serve(
                 Err(_) => json!({ "error": "repair status worker failed" }),
             }
         };
+        // The local identity handshake is independent of repair sampling.
+        report["action_pin"] = json!(action_pin);
         let bytes = report.to_string();
         let _ = timeout(DEADLINE, stream.write_all(bytes.as_bytes())).await;
     }
@@ -116,7 +122,8 @@ fn with_authority<T>(
     read: impl FnOnce(&Store) -> io::Result<T>,
 ) -> Result<T, &'static str> {
     let store = router
-        .actions
+        .local_actions()
+        .map_err(|_| "expected local authority")?
         .store
         .try_read()
         .map_err(|_| "action store busy or unavailable")?;
@@ -182,8 +189,33 @@ async fn fetch_report(
     generation: u64,
     expected_fingerprint: &str,
 ) -> Result<Value, Box<dyn Error>> {
+    let mut reply = envelope(root).await?;
+    if let Some(error) = reply["error"].as_str() {
+        return Err(error.to_owned().into());
+    }
+    let mismatch = "repair status revision differs from committed membership";
+    if reply["membership_fingerprint"].as_str() != Some(expected_fingerprint) {
+        return Err(mismatch.into());
+    }
+    // The binding travels on the private socket. Preserve the public JSON schema.
+    let report = reply.get_mut("report").map(Value::take).ok_or(mismatch)?;
+    let reported_generation = report["generation"].as_str().and_then(|s| s.parse().ok());
+    if report["version"] != VERSION || reported_generation != Some(generation) {
+        return Err(mismatch.into());
+    }
+    Ok(report)
+}
+
+pub(super) async fn confirm(root: &Path, expected: &str) -> Result<(), Box<dyn Error>> {
+    if envelope(root).await?["action_pin"].as_str() != Some(expected) {
+        return Err("action authority differs from edge placement or port".into());
+    }
+    Ok(())
+}
+
+async fn envelope(root: &Path) -> Result<Value, Box<dyn Error>> {
     let (addr, uid) = endpoint(root)?;
-    let mut reply = timeout(DEADLINE, async {
+    let reply = timeout(DEADLINE, async {
         let socket = UnixStream::connect_addr(&addr).await.map_err(|e| {
             io::Error::new(
                 e.kind(),
@@ -204,20 +236,7 @@ async fn fetch_report(
         Ok(serde_json::from_slice::<Value>(&bytes)?)
     })
     .await??;
-    if let Some(error) = reply["error"].as_str() {
-        return Err(error.to_owned().into());
-    }
-    let mismatch = "repair status revision differs from committed membership";
-    if reply["membership_fingerprint"].as_str() != Some(expected_fingerprint) {
-        return Err(mismatch.into());
-    }
-    // The binding travels on the private socket. Preserve the public JSON schema.
-    let report = reply.get_mut("report").map(Value::take).ok_or(mismatch)?;
-    let reported_generation = report["generation"].as_str().and_then(|s| s.parse().ok());
-    if report["version"] != VERSION || reported_generation != Some(generation) {
-        return Err(mismatch.into());
-    }
-    Ok(report)
+    Ok(reply)
 }
 
 #[cfg(test)]

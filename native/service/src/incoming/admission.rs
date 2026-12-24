@@ -1,5 +1,5 @@
 use http_body_util::BodyExt;
-use hyper::{Request, Response};
+use hyper::{Request, Response, header::HeaderValue};
 use prost::bytes::Bytes;
 use std::{
     pin::Pin,
@@ -10,9 +10,13 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Status, body::Body};
 use tower::{Layer, Service};
 
+const GET_ACTION: &str = "/build.bazel.remote.execution.v2.ActionCache/GetActionResult";
+const UPDATE_ACTION: &str = "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult";
+
 #[derive(Clone)]
 pub(crate) struct AdmissionLayer {
-    replica: Option<hyper::header::HeaderValue>,
+    replica: Option<HeaderValue>,
+    action_pin: Option<HeaderValue>,
     unary: Arc<Semaphore>,
     reads: Arc<Semaphore>,
 }
@@ -24,12 +28,18 @@ impl Default for AdmissionLayer {
 }
 
 impl AdmissionLayer {
-    pub(crate) fn new(replica: Option<hyper::header::HeaderValue>) -> Self {
+    pub(crate) fn new(replica: Option<HeaderValue>) -> Self {
         Self {
             replica,
+            action_pin: None,
             unary: Arc::new(Semaphore::new(8)),
             reads: Arc::new(Semaphore::new(8)),
         }
+    }
+
+    pub(crate) fn with_action_pin(mut self, pin: Option<HeaderValue>) -> Self {
+        self.action_pin = pin;
+        self
     }
 }
 
@@ -65,13 +75,20 @@ where
     }
 
     fn call(&mut self, mut request: Request<Body>) -> Self::Future {
-        // Reject accidental forwarding loops and stores that can evict
-        // outputs while a cluster action is being published.
+        // Reject the wrong owner or action authority before acquiring capacity
+        // or dispatching the request. Direct clients may omit the header.
         let mut requested = request.headers().get_all(super::REPLICA).iter();
-        if let Some(id) = requested.next()
-            && (Some(id) != self.limits.replica.as_ref() || requested.next().is_some())
-        {
-            return Box::pin(async { Ok(Status::unavailable("wrong storage member").into_http()) });
+        if let Some(id) = requested.next() {
+            let replica = self.limits.replica.as_ref();
+            let expected = match request.uri().path() {
+                GET_ACTION | UPDATE_ACTION => self.limits.action_pin.as_ref().or(replica),
+                _ => replica,
+            };
+            if Some(id) != expected || requested.next().is_some() {
+                return Box::pin(async {
+                    Ok(Status::unavailable("wrong storage member").into_http())
+                });
+            }
         }
         let peer = request.extensions_mut().remove::<super::drain::Peer>();
         if let Some(peer) = &peer {
@@ -131,5 +148,111 @@ struct QueuedData {
 impl AsRef<[u8]> for QueuedData {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::incoming::REPLICA;
+    use std::{cell::Cell, convert::Infallible, future::ready};
+    use tower::service_fn;
+
+    const CAPABILITIES: &str = "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities";
+    const CAS: &str = "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs";
+    const WRITE: &str = "/google.bytestream.ByteStream/Write";
+    const ACTION_PIN: &str = "action-authority";
+    const REPLICA_PIN: &str = "storage-owner";
+
+    async fn check(
+        layer: &AdmissionLayer,
+        path: &str,
+        pins: &[&'static str],
+        expected_status: Option<&str>,
+        advertised: Option<&str>,
+    ) {
+        let called = Cell::new(false);
+        let inner = service_fn(|_: Request<Body>| {
+            called.set(true);
+            ready(Ok::<_, Infallible>(Response::new(Body::empty())))
+        });
+        let mut admission = layer.layer(inner);
+        let mut request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        for &pin in pins {
+            request
+                .headers_mut()
+                .append(REPLICA, HeaderValue::from_static(pin));
+        }
+        let response = admission.call(request).await.unwrap();
+        assert_eq!(called.get(), expected_status.is_none(), "{path} {pins:?}");
+        let header = |name| {
+            response
+                .headers()
+                .get(name)
+                .map(|value| value.to_str().unwrap())
+        };
+        assert_eq!(header("grpc-status"), expected_status, "{path} {pins:?}");
+        assert_eq!(header(REPLICA), advertised, "{path} {pins:?}");
+    }
+
+    #[tokio::test]
+    async fn only_exact_action_routes_accept_the_authority_pin() {
+        let layer =
+            AdmissionLayer::default().with_action_pin(Some(HeaderValue::from_static(ACTION_PIN)));
+        for path in [GET_ACTION, UPDATE_ACTION] {
+            check(&layer, path, &[], None, None).await;
+            check(&layer, path, &[ACTION_PIN], None, None).await;
+            for rejected in [
+                &[REPLICA_PIN][..],
+                &[ACTION_PIN, ACTION_PIN],
+                &[ACTION_PIN, REPLICA_PIN],
+                &[REPLICA_PIN, ACTION_PIN],
+                &["action-authority,action-authority"],
+            ] {
+                check(&layer, path, rejected, Some("14"), None).await;
+            }
+        }
+        for path in [
+            CAS,
+            CAPABILITIES,
+            WRITE,
+            "/build.bazel.remote.execution.v2.ActionCache/GetActionResult/",
+            "/other.ActionCache/UpdateActionResult",
+        ] {
+            check(&layer, path, &[ACTION_PIN], Some("14"), None).await;
+            check(&layer, path, &[], None, None).await;
+        }
+
+        let _held = layer.unary.clone().try_acquire_many_owned(8).unwrap();
+        check(&layer, GET_ACTION, &[REPLICA_PIN], Some("14"), None).await;
+        check(&layer, GET_ACTION, &[ACTION_PIN], Some("8"), None).await;
+    }
+
+    #[tokio::test]
+    async fn replica_headers_keep_their_storage_semantics_and_advertisement() {
+        let owner =
+            AdmissionLayer::new(Some(HeaderValue::from_static(REPLICA_PIN))).with_action_pin(None);
+        for path in [CAS, WRITE, GET_ACTION, UPDATE_ACTION] {
+            check(&owner, path, &[REPLICA_PIN], None, None).await;
+            check(&owner, path, &[], None, None).await;
+            check(&owner, path, &[REPLICA_PIN, REPLICA_PIN], Some("14"), None).await;
+            check(&owner, path, &[ACTION_PIN], Some("14"), None).await;
+        }
+        check(&owner, CAPABILITIES, &[], None, Some(REPLICA_PIN)).await;
+        check(
+            &owner,
+            CAPABILITIES,
+            &[REPLICA_PIN],
+            None,
+            Some(REPLICA_PIN),
+        )
+        .await;
+
+        let both = owner.with_action_pin(Some(HeaderValue::from_static(ACTION_PIN)));
+        check(&both, CAPABILITIES, &[], None, Some(REPLICA_PIN)).await;
+        check(&both, CAS, &[REPLICA_PIN], None, None).await;
+        check(&both, CAS, &[ACTION_PIN], Some("14"), None).await;
+        check(&both, GET_ACTION, &[ACTION_PIN], None, None).await;
+        check(&both, UPDATE_ACTION, &[REPLICA_PIN], Some("14"), None).await;
     }
 }
