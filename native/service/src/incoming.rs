@@ -8,7 +8,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_stream::{Stream, StreamExt};
 use tonic::transport::server::{Connected, TcpIncoming};
 
+mod drain;
+
 pub(crate) struct Connection {
+    peer: drain::Peer,
+    _shutdown: Arc<std::net::TcpStream>,
+    watchdog: tokio::task::JoinHandle<()>,
     socket: TcpStream,
     _permit: OwnedSemaphorePermit,
 }
@@ -26,18 +31,39 @@ pub(crate) fn bounded(listener: TcpListener) -> impl Stream<Item = io::Result<Co
             return None;
         }
         let permit = Arc::clone(&slots).try_acquire_owned().ok()?;
-        Some(socket.set_nodelay(true).map(|()| Connection {
-            socket,
-            _permit: permit,
-        }))
+        Some(Connection::new(socket, permit))
     })
 }
 
+impl Connection {
+    fn new(socket: TcpStream, permit: OwnedSemaphorePermit) -> io::Result<Self> {
+        socket.set_nodelay(true)?;
+        let peer = drain::Peer::new(socket.connect_info());
+        let socket = socket.into_std()?;
+        let shutdown = Arc::new(socket.try_clone()?);
+        let socket = TcpStream::from_std(socket)?;
+        let watchdog = tokio::spawn(peer.clone().watch(Arc::downgrade(&shutdown)));
+        Ok(Self {
+            peer,
+            socket,
+            _shutdown: shutdown,
+            watchdog,
+            _permit: permit,
+        })
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.watchdog.abort();
+    }
+}
+
 impl Connected for Connection {
-    type ConnectInfo = <TcpStream as Connected>::ConnectInfo;
+    type ConnectInfo = drain::Peer;
 
     fn connect_info(&self) -> Self::ConnectInfo {
-        self.socket.connect_info()
+        self.peer.clone()
     }
 }
 
@@ -184,7 +210,7 @@ mod tests {
                 let conn = incoming.next().await.unwrap().unwrap();
                 assert!(conn.socket.nodelay().unwrap());
                 assert_eq!(
-                    conn.connect_info().remote_addr(),
+                    conn.connect_info().address.remote_addr(),
                     Some(client.local_addr().unwrap())
                 );
                 live.push((client, conn));
@@ -200,7 +226,7 @@ mod tests {
             let next = TcpStream::connect(address).await.unwrap();
             let conn = incoming.next().await.unwrap().unwrap();
             assert_eq!(
-                conn.connect_info().remote_addr(),
+                conn.connect_info().address.remote_addr(),
                 Some(next.local_addr().unwrap())
             );
         })
