@@ -238,9 +238,9 @@ impl Fixture {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", &format!("{module}::quota_child")])
             .env_clear()
-            .env("FORGE_GROWTH_TEST_ROOT", &self.dir.0)
+            .env("FORGE_TEST_GROWTH_ROOT", &self.dir.0)
             .env("FORGE_MAX_BYTES", limit.to_string())
-            .env("FORGE_GROWTH_EXPECT_FULL", expect_full.to_string())
+            .env("FORGE_TEST_GROWTH_EXPECT_FULL", expect_full.to_string())
             .stdin(Stdio::null())
             .spawn()
             .unwrap();
@@ -365,10 +365,10 @@ fn destination_quota_refusal_keeps_partially_written_targets_unpublished() {
 #[test]
 #[ignore = "invoked with an isolated store quota by the stopped-growth tests"]
 fn quota_child() {
-    let root = std::env::var_os("FORGE_GROWTH_TEST_ROOT").expect("missing quota fixture root");
+    let root = std::env::var_os("FORGE_TEST_GROWTH_ROOT").expect("missing quota fixture root");
     let root = Path::new(&root);
     let result = stopped_growth(root, &triple(root, "stage"), true);
-    match std::env::var("FORGE_GROWTH_EXPECT_FULL").unwrap().as_str() {
+    match std::env::var("FORGE_TEST_GROWTH_EXPECT_FULL").unwrap().as_str() {
         "true" => error_kind(result, ErrorKind::StorageFull),
         "false" => {
             let (generation, stats) = result.unwrap();

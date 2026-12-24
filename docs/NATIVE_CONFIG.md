@@ -47,6 +47,7 @@ The frontend rejects `FORGE_INVENTORY_PORT`, `FORGE_PREFILL_SOURCE`, `FORGE_TRAC
 | --- | --- | --- | --- |
 | `FORGE_CLUSTER_READ_FALLBACK` | `0` | `0` or `1` | Cluster ByteStream reads only. After 200 ms without a first frame, try other replicas before retrying the primary. |
 | `FORGE_MIRROR_ACKS` | `3` | `2` or `3` | Cluster router only; ignored by owner and frontend. `2` allows one owner per shard to be unavailable for a write and records a durable repair obligation. Other values fail startup. |
+| `FORGE_PREFILL_DEFER` | `0` | `0` or `1` | The prefill command can defer one unavailable source per group per invocation. Review deferred counts and repeat a strict sweep after recovery. |
 | `FORGE_PREFILL_MIB_PER_SECOND` | `64` | `1`–`4096` MiB/s | `prefill` command only; controls paced transfer. It is not read by a running owner, frontend or router. |
 | `FORGE_SCRUB_PARALLEL` | `0` (serial) | `0` or `1` | `scrub` command only. `1` reads one digest across three replicas concurrently when their payload buffers fit within 16 MiB. Larger digests use serial reads. |
 
@@ -94,6 +95,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
     { "name": "FORGE_SHARE_READS", "role": "frontend", "default": "0", "accepted": "0 or 1", "restrictions": "cluster router rejects it", "source": "native/service/src/frontend.rs", "rejections": [{ "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
     { "name": "FORGE_CLUSTER_READ_FALLBACK", "role": "cluster router", "default": "0", "accepted": "0 or 1", "restrictions": "ByteStream reads only", "source": "native/service/src/frontend/cluster.rs" },
     { "name": "FORGE_MIRROR_ACKS", "role": "cluster router", "default": "3", "accepted": "2 or 3", "restrictions": "other values fail startup", "source": "native/service/src/frontend/cluster.rs" },
+    { "name": "FORGE_PREFILL_DEFER", "role": "prefill command", "default": "0", "accepted": "0 or 1", "restrictions": "one unavailable source per group per invocation", "source": "native/service/src/frontend/cluster/prefill.rs" },
     { "name": "FORGE_PREFILL_MIB_PER_SECOND", "role": "prefill command", "default": "64", "accepted": "1-4096 MiB/s", "restrictions": "not read by running services", "source": "native/service/src/frontend/cluster/prefill.rs" },
     { "name": "FORGE_SCRUB_PARALLEL", "role": "scrub command", "default": "0 (serial)", "accepted": "0 or 1", "restrictions": "at most 16 MiB of client payload buffers; larger digests use serial reads", "source": "native/service/src/frontend/cluster/scrub.rs" }
   ]

@@ -415,14 +415,16 @@ async function run() {
   const enroll = () => promisify(execFile)(binary, ['enroll', join(root, 'actions')],
     { env: { PATH: process.env.PATH }, timeout: 15000 });
   await assert.rejects(enroll(), { code: 1 });
+  const accepted = readFileSync(membership);
   writeFileSync(membership, Buffer.alloc(8));
   await rejectConfig('actions', shards);
   await assert.rejects(enroll(), { code: 1 });
-  // Simulate a stopped legacy action store. Ordinary startup cannot bind
-  // arbitrary listeners to pre-existing actions without explicit enrollment.
+  // A recorded action authority cannot be enrolled a second time.
   rmSync(membership);
   await rejectConfig('actions', shards);
-  await enroll();
+  await assert.rejects(enroll(), error => error.code === 1 &&
+    error.stderr.includes('missing previously accepted membership'));
+  writeFileSync(membership, accepted, { flag: 'wx' });
   const marker = join(root, 'actions', 'placement.v1');
   const original = readFileSync(marker);
   const damaged = Buffer.from(original);
