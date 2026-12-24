@@ -258,3 +258,39 @@ fn sustained_churn_keeps_a_hot_reader_and_a_cold_action_output() {
     let audit = db.audit(None).unwrap();
     assert_eq!((audit.end, audit.parts, audit.actions), (8 * 4096, 8, 1));
 }
+
+#[test]
+fn failed_victim_read_fences_mutations_even_before_commit() {
+    use std::{fs::OpenOptions, os::unix::fs::FileExt};
+    let dir = cas_dir::Dir::new();
+    let open = || {
+        Store::open(&dir.0, 8192, 16, 16)
+            .unwrap()
+            .into_retaining(|_| Ok(vec![]), SecondChance)
+            .unwrap()
+    };
+    let mut db = open();
+    let [a, b, c] = [1, 2, 3].map(block);
+    put(&mut db, &a, Stored, 0, 0);
+    put(&mut db, &b, Stored, 0, 0);
+    let segment = OpenOptions::new()
+        .write(true)
+        .open(dir.0.join("payload.v1.seg"))
+        .unwrap();
+    segment.write_all_at(&[0], 0).unwrap();
+    assert!(db.put(key(&c), &c).is_err());
+    // Restore the fixture. The index is still valid, but the offered key
+    // has left the queue and the wrapper must refuse every mutation.
+    segment.write_all_at(&a, 0).unwrap();
+    assert!(db.store().get(key(&a), 4096).unwrap().unwrap() == a);
+    assert!(db.put(key(&c), &c).is_err());
+    assert!(db.put_action(key(b"action"), 6, &[]).is_err());
+    assert!(db.store().get_action(key(b"action"), 6).unwrap().is_none());
+    drop(db);
+    let mut db = open();
+    db.put_action(key(b"action"), 6, &[]).unwrap();
+    assert!(matches!(
+        db.put(key(&c), &c).unwrap().placement,
+        Gap(_) | Tail(_)
+    ));
+}
