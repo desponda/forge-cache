@@ -480,4 +480,5 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[path = "tests.rs"]
 mod tests;
