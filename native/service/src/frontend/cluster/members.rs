@@ -279,6 +279,205 @@ pub(crate) async fn enroll(dir: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cas_dir::Dir;
+
+    const BASE: [Ports; 1] = [[9101, 9102, 9103]];
+    const EXPANDED: [Ports; 2] = [BASE[0], [9201, 9202, 9203]];
+
+    fn initial_members() -> Members {
+        Members {
+            ids: vec![[1; 32], [2; 32], [3; 32]],
+            generation: 1,
+            added: vec![],
+        }
+    }
+
+    fn grown_members() -> Members {
+        Members {
+            ids: (1..=6).map(|n| [n; 32]).collect(),
+            generation: 2,
+            added: vec![(EXPANDED[1], 1)],
+        }
+    }
+
+    #[test]
+    fn committed_membership_rejects_every_truncation_despite_complete_staging_file() {
+        let dir = Dir::new();
+        let committed = dir.0.join(FILE);
+        let pending = dir.0.join("members.pending");
+        for members in [initial_members(), grown_members()] {
+            let complete = members.encode(&BASE).unwrap();
+            fs::write(&pending, &complete).unwrap();
+            for cut in 0..complete.len() {
+                fs::write(&committed, &complete[..cut]).unwrap();
+                assert!(
+                    Members::load(&dir.0, &BASE).is_err()
+                        && Members::snapshot(&dir.0, &BASE).is_err(),
+                    "generation {}, cut {cut}/{}",
+                    members.generation,
+                    complete.len()
+                );
+            }
+            fs::remove_file(&committed).unwrap();
+            assert!(Members::load(&dir.0, &BASE).is_err());
+            assert!(Members::snapshot(&dir.0, &BASE).is_err());
+            assert_eq!(fs::read(&pending).unwrap(), complete);
+            fs::write(&committed, &complete).unwrap();
+            assert_eq!(Members::load(&dir.0, &BASE).unwrap().ids, members.ids);
+        }
+    }
+
+    #[tokio::test]
+    async fn growth_sync_errors_reopen_the_complete_generation_at_the_rename_boundary() {
+        let old = initial_members();
+        let grown = grown_members();
+        let old_bytes = old.encode(&BASE).unwrap();
+        let grown_bytes = grown.encode(&BASE).unwrap();
+        for fail_on_directory in [false, true] {
+            for sync_before_error in [false, true] {
+                let dir = Dir::new();
+                let committed = dir.0.join(FILE);
+                let pending = dir.0.join("members.pending");
+                super::super::bind_layout(&dir.0, &BASE).unwrap();
+                {
+                    let _guard = lock(&dir.0, false).unwrap();
+                    old.publish(&dir.0, &BASE).unwrap();
+                    fs::write(&pending, &grown_bytes[..17]).unwrap();
+                    let result = grown.publish_with(&dir.0, &BASE, |file| {
+                        if file.metadata()?.is_dir() != fail_on_directory {
+                            return file.sync_all();
+                        }
+                        if sync_before_error {
+                            file.sync_all()?;
+                        }
+                        Err(std::io::Error::other("injected growth sync failure"))
+                    });
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        "injected growth sync failure"
+                    );
+                }
+
+                let (expected, expected_bytes, requested) = if fail_on_directory {
+                    assert!(!pending.exists());
+                    (&grown, &grown_bytes, EXPANDED.as_slice())
+                } else {
+                    assert_eq!(fs::read(&pending).unwrap(), grown_bytes);
+                    (&old, &old_bytes, BASE.as_slice())
+                };
+                assert_eq!(&fs::read(&committed).unwrap(), expected_bytes);
+                let _guard = lock(&dir.0, false).unwrap();
+                let base = read_layout(dir.0.to_str().unwrap()).unwrap();
+                let reopened = bootstrap(&dir.0, &base, requested).await.unwrap();
+                assert_eq!(reopened.generation, expected.generation);
+                assert_eq!(reopened.ids, expected.ids);
+                assert_eq!(reopened.ports(&base).unwrap(), requested);
+                let history = reopened.placements(&base).unwrap();
+                assert_eq!(history.len(), requested.len());
+                assert_eq!(history.last().unwrap().weights(), vec![1; requested.len()]);
+                if !fail_on_directory {
+                    grown.publish(&dir.0, &BASE).unwrap();
+                    assert_eq!(fs::read(&committed).unwrap(), grown_bytes);
+                    assert!(!pending.exists());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn restarted_member_pin_rejects_the_retired_identity_on_the_same_port() {
+        use hyper::{Request, Response};
+        use std::convert::Infallible;
+        use tonic::body::Body;
+        use tower::{Layer, ServiceExt, service_fn};
+
+        let dir = Dir::new();
+        let mut members = grown_members();
+        let stale = members.ids[4];
+        let replacement = [7; 32];
+        {
+            super::super::bind_layout(&dir.0, &BASE).unwrap();
+            let _guard = lock(&dir.0, false).unwrap();
+            members.publish(&dir.0, &BASE).unwrap();
+            members.ids[4] = replacement;
+            members.generation = 3;
+            members.publish(&dir.0, &BASE).unwrap();
+        }
+        let _guard = lock(&dir.0, false).unwrap();
+        let reopened = bootstrap(&dir.0, &BASE, &EXPANDED).await.unwrap();
+        assert_eq!(reopened.generation, 3);
+        assert_eq!(reopened.ids, members.ids);
+        assert_eq!(reopened.ports(&BASE).unwrap(), EXPANDED);
+        let peers = reopened.connect(&BASE).unwrap();
+        let pin = peers[1][1].replica.clone().unwrap();
+        assert_eq!(pin, incoming::member_header(&replacement));
+
+        for (owner_id, accepted) in [(stale, false), (replacement, true)] {
+            let owner = incoming::AdmissionLayer::new(Some(incoming::member_header(&owner_id)))
+                .layer(service_fn(|_: Request<Body>| async {
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .header("fixture-dispatched", "yes")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                }));
+            let request = Request::builder()
+                .uri("/google.bytestream.ByteStream/Read")
+                .header(incoming::REPLICA, &pin)
+                .body(Body::empty())
+                .unwrap();
+            let response = owner.oneshot(request).await.unwrap();
+            assert_eq!(
+                response.headers().contains_key("fixture-dispatched"),
+                accepted
+            );
+            if !accepted {
+                assert_eq!(response.headers()["grpc-status"], "14");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_pre_append_backup_restores_old_routing_on_restart() {
+        let dir = Dir::new();
+        let old = initial_members();
+        let grown = grown_members();
+        super::super::bind_layout(&dir.0, &BASE).unwrap();
+        let committed = dir.0.join(FILE);
+        let backup;
+        let mut moved = [0; 32];
+        {
+            let _guard = lock(&dir.0, false).unwrap();
+            old.publish(&dir.0, &BASE).unwrap();
+            backup = fs::read(&committed).unwrap();
+            grown.publish(&dir.0, &BASE).unwrap();
+            let active = bootstrap(&dir.0, &BASE, &EXPANDED).await.unwrap();
+            let history = active.placements(&BASE).unwrap();
+            assert_eq!(active.generation, 2);
+            assert_eq!(active.ports(&BASE).unwrap(), EXPANDED);
+            let buckets = history[1].buckets();
+            assert_eq!(buckets.iter().filter(|&&group| group == 1).count(), 32_768);
+            let moved_bucket = buckets.iter().position(|&group| group == 1).unwrap();
+            moved[..2].copy_from_slice(&(moved_bucket as u16).to_le_bytes());
+            assert_eq!(history[1].route(&moved), 1);
+        }
+        // Model restoration of an intact old authority while the appended
+        // generation is no longer held in memory. This is a known limitation.
+        {
+            let _guard = lock(&dir.0, false).unwrap();
+            fs::write(&committed, backup).unwrap();
+        }
+        let _guard = lock(&dir.0, false).unwrap();
+        let reopened = bootstrap(&dir.0, &BASE, &BASE).await.unwrap();
+        assert_eq!(reopened.generation, 1);
+        assert_eq!(reopened.ids, old.ids);
+        assert_eq!(reopened.ports(&BASE).unwrap(), BASE);
+        assert_ne!(reopened.ports(&BASE).unwrap(), EXPANDED);
+        let history = reopened.placements(&BASE).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].route(&moved), 0);
+    }
 
     #[test]
     fn membership_format_and_map_checksums_are_stable() {
