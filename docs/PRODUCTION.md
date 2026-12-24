@@ -24,7 +24,7 @@ Forge Cache is a Linux content-addressed storage service for build infrastructur
 | Gate | Required evidence |
 | --- | --- |
 | Integrity | Independent model and fault tests for truncation, bit flips, stale replicas, crash boundaries and concurrent eviction. Zero wrong successful reads and zero lost acknowledged leased blobs within the declared fault model. |
-| NVMe efficiency | Compared with a pinned Buildbarn baseline on the same trace and hardware. Report host bytes written per new payload byte, CPU per GiB, resident memory, physical occupancy, hit rate and p50/p95/p99 by object size. Zero read-triggered payload refresh bytes. |
+| NVMe efficiency | Compared with a pinned external cache baseline on the same trace and hardware. Report host bytes written per new payload byte, CPU per GiB, resident memory, physical occupancy, hit rate and p50/p95/p99 by object size. Zero read-triggered payload refresh bytes. |
 | Scale out | Test 3, 6 and 12 equivalent nodes with a load generator that has measured spare capacity. At fixed latency and error budgets target at least 80% of linear throughput growth from 3 nodes. Publish per-shard skew and the first saturation point. |
 | Recovery | Inject host loss, network partition, slow disk, full volume and interrupted rebalance. Measure detection, degraded throughput, time to restore redundancy and bytes moved. Verify previously acknowledged objects independently. |
 | Sustained load | Run a 72-hour trace under churn, including upgrade and rollback, while sampling queue depth, memory, device writes, errors and latency. Set numerical workload-specific latency, error and recovery budgets before testing. Publish any breaches. |
