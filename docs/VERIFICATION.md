@@ -92,9 +92,11 @@ Every acknowledged upload must survive. The eight valid items in a single interr
 
 ## Index sync failures
 
-Run `cargo test --locked --lib failed_` in `native/service` on Linux. A test backend wraps redb’s file backend and returns an error immediately before or after a selected real sync. The twelve cases cover batch publication, action replacement and both eviction phases after one-phase and two-phase commits. An error before sync leaves writes in the OS page cache. An error after the final sync tests a lost acknowledgement. Neither simulates power loss.
+Run `cargo test --locked --lib failed_` in `native/service` on Linux. A test backend wraps redb’s file backend and returns an error immediately before or after a selected real sync. The original twelve cases cover batch publication, action replacement and both eviction phases after one-phase and two-phase commits. An error before sync leaves writes in the OS page cache. An error after the final sync tests a lost acknowledgement. Neither simulates power loss.
 
 The handle must reject new index operations, including trimming. Before reopening, check that the physical suffix remains intact. Reopen, verify the complete recovered revision, audit the payload and action references, then trim twice. The second trim must reclaim zero bytes.
+
+The same command also exercises four compaction failures. Inject an error immediately before or after each of the two index syncs while moving two distinct 4 KiB chunks. Both the source and destination bytes must survive the error. Require either the complete original layout or the complete relocated layout on reopen. Losing the acknowledgement after the final sync must retain the relocated layout. Trim, retry compaction if needed, refill to capacity and reopen to check retained bytes and the action result.
 
 Run `cargo test --locked tail_` in `native/service` for [selected tail reclamation](decisions/0005-offline-eviction.md#reclaiming-a-selected-tail-in-an-open-store). Verify shared chunks, duplicate references, action replacement, insufficient recovery, corruption and a pinned page across refill. Errors before and after each eviction sync must preserve the physical suffix until reopening. Audit after recovery and repeat the eviction.
 
