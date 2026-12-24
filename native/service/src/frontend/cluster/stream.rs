@@ -202,7 +202,7 @@ impl Cluster {
     }
 
     // Reuse one charged buffer. Never splice a failed replica's prefix into
-    // another read, and never return a range until the full digest is known.
+    // another read. Authenticate the whole response against the selected plan.
     async fn fetch_verified(
         &self,
         plan: &Plan,
