@@ -61,6 +61,8 @@ fn action_usage(usage: &impl ReadableTable<u8, (u64, u64)>) -> io::Result<(u64, 
 
 mod debt;
 mod member;
+#[cfg(test)]
+mod range_tests;
 mod retention;
 mod retention_metrics;
 pub use debt::{RepairCount, RepairReader, RepairSnapshot};
@@ -636,6 +638,19 @@ impl Store {
     }
 
     pub fn get(&self, key: Key, size: u64) -> io::Result<Option<Vec<u8>>> {
+        self.get_range(key, size, 0..size as usize)
+    }
+
+    /// A cold manifest must authenticate the whole object before serving a slice.
+    pub fn get_range(
+        &self,
+        key: Key,
+        size: u64,
+        range: std::ops::Range<usize>,
+    ) -> io::Result<Option<Vec<u8>>> {
+        if range.start > range.end || range.end as u64 > size {
+            return Err(Error::new(ErrorKind::InvalidInput, "invalid blob range"));
+        }
         if size == 0 {
             return Ok((key == digest(&[])).then(Vec::new));
         }
@@ -660,7 +675,7 @@ impl Store {
         if keys.len() > (bytes as usize).div_ceil(16 * 1024) {
             return Err(corrupt());
         }
-        let mut locations = Vec::new();
+        let mut locations = Vec::with_capacity(keys.len());
         for hash in keys {
             let (offset, len) = chunks
                 .get(hash)
@@ -673,30 +688,66 @@ impl Store {
                 digest: *hash,
             };
             if keys.len() == 1 && *hash == key && len == bytes {
-                return self.payload.read(&loc).map(Some);
+                return self
+                    .payload
+                    .read(&loc)
+                    .map(|data| Some(trim_range(data, range)));
             }
             locations.push(loc);
         }
-        let data = self.payload.read_many(&locations, bytes as usize)?;
-        // Every chunk was just verified. An unchanged ordered list of chunk
-        // digests implies the same bytes as the previous whole-object check.
-        let proof: Key = Sha256::new()
+        // Lengths determine which chunks cover a range. Bind them even
+        // when the ordered hashes match and total length is unchanged.
+        let mut proof = Sha256::new()
             .chain_update(key)
             .chain_update(bytes.to_le_bytes())
-            .chain_update(manifest)
-            .finalize()
-            .into();
+            .chain_update(manifest);
+        for loc in &locations {
+            proof.update(loc.len.to_le_bytes());
+        }
+        let proof: Key = proof.finalize().into();
         let slot =
             &self.verified[usize::from(u16::from_le_bytes([key[0], key[1]])) % self.verified.len()];
         let hit = *slot.lock().map_err(|_| corrupt())? == Some(proof);
+        let size = bytes as usize;
+        if hit && range != (0..size) {
+            self.payload.validate_manifest(&locations, size)?;
+            if range.is_empty() {
+                return Ok(Some(Vec::new()));
+            }
+            let mut base = 0;
+            let mut touched = locations.as_slice();
+            while base + touched[0].len as usize <= range.start {
+                base += touched[0].len as usize;
+                touched = &touched[1..];
+            }
+            let mut end = base;
+            let mut count = 0;
+            while end < range.end {
+                end += touched[count].len as usize;
+                count += 1;
+            }
+            let data = self.payload.read_many(&touched[..count], end - base)?;
+            return Ok(Some(trim_range(data, range.start - base..range.end - base)));
+        }
+        let data = self.payload.read_many(&locations, size)?;
         if !hit {
             if digest(&data) != key {
                 return Err(corrupt());
             }
             *slot.lock().map_err(|_| corrupt())? = Some(proof);
         }
-        Ok(Some(data))
+        Ok(Some(trim_range(data, range)))
     }
+}
+
+// Keep the original allocation under the transfer permit, even on cold reads.
+fn trim_range(mut data: Vec<u8>, range: std::ops::Range<usize>) -> Vec<u8> {
+    let len = range.len();
+    if range.start != 0 {
+        data.copy_within(range, 0);
+    }
+    data.truncate(len);
+    data
 }
 
 #[cfg(test)]

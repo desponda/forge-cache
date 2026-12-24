@@ -2,6 +2,7 @@
 //! A caller must opt in before any automatic victim selection is possible.
 use super::*;
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,7 +106,24 @@ impl RetainingStore {
     }
 
     pub fn get(&self, key: Key, size: u64) -> io::Result<Option<Vec<u8>>> {
-        let data = self.store.get(key, size)?;
+        self.record_read(key, size, self.store.get(key, size)?)
+    }
+
+    pub fn get_range(
+        &self,
+        key: Key,
+        size: u64,
+        range: Range<usize>,
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.record_read(key, size, self.store.get_range(key, size, range)?)
+    }
+
+    fn record_read(
+        &self,
+        key: Key,
+        size: u64,
+        data: Option<Vec<u8>>,
+    ) -> io::Result<Option<Vec<u8>>> {
         if self.policy == RetentionPolicy::SecondChance && size != 0 && data.is_some() {
             // Popularity conveys no payload or publication state.
             let bit = self.visited.get(&key).ok_or_else(corrupt)?;
@@ -294,6 +312,39 @@ impl RetainingStore {
 mod tests {
     use super::*;
     use crate::store::cas_dir::Dir;
+
+    #[test]
+    fn range_hits_record_the_resident_blob_only_under_second_chance() {
+        let data = b"resident";
+        let key = digest(data);
+        let size = data.len() as u64;
+        for policy in [RetentionPolicy::Fifo, RetentionPolicy::SecondChance] {
+            let dir = Dir::new();
+            let mut store = Store::open(&dir.0, 4096, 4, 8).unwrap();
+            store.put(key, data).unwrap();
+            let db = store.into_retaining(|_| unreachable!(), policy).unwrap();
+            let visited = db.visited.get(&key).unwrap();
+            assert_eq!(db.get_range(key, size + 1, 1..3).unwrap(), None);
+            assert!(!visited.load(Ordering::Relaxed));
+            assert_eq!(db.get_range(digest(b""), 0, 0..0).unwrap(), Some(vec![]));
+            assert_eq!(
+                db.get_range(key, size, 1..3).unwrap().as_deref(),
+                Some(&data[1..3])
+            );
+            assert_eq!(
+                visited.swap(false, Ordering::Relaxed),
+                policy == RetentionPolicy::SecondChance
+            );
+            assert_eq!(
+                db.get_range(key, size, data.len()..data.len()).unwrap(),
+                Some(vec![])
+            );
+            assert_eq!(
+                visited.load(Ordering::Relaxed),
+                policy == RetentionPolicy::SecondChance
+            );
+        }
+    }
 
     #[test]
     fn retention_startup_notifies_once_after_a_successful_audit() {
