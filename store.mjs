@@ -100,7 +100,7 @@ export class Store {
         result.set(data,offset);
         offset += data.length;
       }
-      if (offset !== row.bytes || digest(result)!==row.hash) throw Error('Corrupt cache entry');
+      if ((kind === 'cas' && row.hash !== key) || offset !== row.bytes || digest(result)!==row.hash) throw Error('Corrupt cache entry');
       return result;
     });
   }

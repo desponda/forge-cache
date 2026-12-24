@@ -61,3 +61,13 @@ test('corrupt content is never returned',t=>{
   fault.close();
   assert.throws(()=>db.get('cas',key),/Corrupt/);
 });
+
+test('a corrupt CAS index cannot redirect a read to another valid object',t=>{
+  const {db,file}=fixture(t);
+  const bytes=Buffer.from('valid'), wrong=digest('wrong');
+  db.put('cas',digest(bytes),bytes);
+  const fault=new DatabaseSync(file);
+  fault.prepare('UPDATE objects SET key=?').run(wrong);
+  fault.close();
+  assert.throws(()=>db.get('cas',wrong),/Corrupt/);
+});
