@@ -1,0 +1,60 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "definitions": {
+    "resourceList": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cpu": {"type": ["number", "string"]},
+        "memory": {"type": ["number", "string"]},
+        "ephemeral-storage": {"type": ["number", "string"]}
+      }
+    }
+  },
+  "required": ["image", "cache", "storage", "resources", "nodeSelector", "tolerations"],
+  "properties": {
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ref", "pullPolicy", "pullSecrets"],
+      "properties": {
+        "ref": {"type": "string", "pattern": "^[^\\s]+$"},
+        "pullPolicy": {"enum": ["Never", "IfNotPresent", "Always"]},
+        "pullSecrets": {"type": "array", "items": {"type": "string", "minLength": 1}}
+      }
+    },
+    "cache": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["maxMiB", "maxObjects", "maxParts"],
+      "properties": {
+        "maxMiB": {"type": "integer", "minimum": 1, "maximum": 8589934591},
+        "maxObjects": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "maxParts": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
+      }
+    },
+    "storage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["size", "className", "existingClaim"],
+      "properties": {
+        "size": {"type": "string", "pattern": "^[1-9][0-9]{0,9}(Mi|Gi|Ti)$"},
+        "className": {"type": "string"},
+        "existingClaim": {"type": "string"}
+      }
+    },
+    "resources": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"requests": {"$ref": "#/definitions/resourceList"}, "limits": {"$ref": "#/definitions/resourceList"}}
+    },
+    "nodeSelector": {
+      "type": "object",
+      "properties": {"kubernetes.io/os": {"enum": ["linux"]}},
+      "additionalProperties": {"type": "string"}
+    },
+    "tolerations": {"type": "array", "items": {"type": "object"}}
+  }
+}

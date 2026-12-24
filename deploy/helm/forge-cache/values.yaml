@@ -1,0 +1,27 @@
+# Load this locally built image on the node, or set a registry reference and IfNotPresent.
+image:
+  ref: forge-cache:dev
+  pullPolicy: Never
+  pullSecrets: []
+
+# Live payload only. Leave space on disk for SQLite, WAL and temporary files.
+cache:
+  maxMiB: 1024
+  maxObjects: 65536
+  maxParts: 262144
+
+storage:
+  size: 8Gi
+  className: ""        # Empty selects the cluster default.
+  existingClaim: ""    # Overrides size and className. Must have one owner.
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 512Mi
+  limits:
+    memory: 2Gi
+
+# Linux is always selected. Add labels for dedicated storage nodes.
+nodeSelector: {}
+tolerations: []
