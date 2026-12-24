@@ -2,6 +2,7 @@
 !native/Cargo.toml
 !native/src/lib.rs
 !native/src/segment.rs
+!native/src/segment/*.rs
 !native/src/bin/forge-cas.rs
 !native/examples/admission.rs
 !native/examples/index_compare.rs

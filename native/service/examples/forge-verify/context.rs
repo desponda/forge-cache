@@ -15,11 +15,17 @@ const DOCKERFILE: &str = "deploy/Dockerfile";
 const MANIFEST: &str = "native/service/Cargo.toml";
 const CONTROL_FILE_LIMIT: u64 = 64 * 1024;
 const COPY_LIMIT: u64 = 256 * 1024 * 1024;
-const REQUIRED_PREFIXES: [&str; 3] = ["native/service/src/", "native/service/protocol/", "proto/"];
-const REQUIRED_FILES: [&str; 14] = [
+const REQUIRED_PREFIXES: [&str; 4] = [
+    "native/src/segment/",
+    "native/service/src/",
+    "native/service/protocol/",
+    "proto/",
+];
+const REQUIRED_FILES: [&str; 15] = [
     "native/Cargo.toml",
     "native/src/lib.rs",
     "native/src/segment.rs",
+    "native/src/segment/stream.rs",
     MANIFEST,
     "native/service/Cargo.lock",
     "native/service/build.rs",

@@ -11,6 +11,7 @@ from pathlib import Path
 
 
 REQUIRED_PREFIXES = (
+    "native/src/segment/",
     "native/service/src/",
     "native/service/protocol/",
     "proto/",
@@ -19,6 +20,7 @@ REQUIRED_FILES = (
     "native/Cargo.toml",
     "native/src/lib.rs",
     "native/src/segment.rs",
+    "native/src/segment/stream.rs",
     "native/service/Cargo.toml",
     "native/service/Cargo.lock",
     "native/service/build.rs",
