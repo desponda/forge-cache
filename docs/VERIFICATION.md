@@ -715,6 +715,19 @@ Use the [cold-wave fixture](RAM_COALESCING.md), [paired owner-call workload](RAM
 
 Run the [restart matrix](RESTART_COST.md), [overlapping outages](STAGGER.md), [repair restart](REPAIR_RESUMPTION.md), [blocked queue comparison](REPAIR_FAIRNESS.md), [interrupted retry](RECLAIM_RESUME.md), [scrub contention](SCRUB_LOAD.md), [inventory expiry](CAPACITY.md) and [closed-output checks](MAINTENANCE_FENCES.md). The checkpoint fixture requires the debug build. Use release for timings.
 
+## Rust-only verification
+
+Run from the repository root on Linux with the locked dependencies cached.
+
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --test wire_contract --test process_lifecycle --test inventory_expiry --test slow_replica
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --test inventory_expiry -- --ignored
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --example bazel-evidence --example ram-load --example forge-verify --example image-contract --example dependency-check
+    cargo run --offline --locked --manifest-path native/service/Cargo.toml --example dependency-check -- native/service/Cargo.toml
+
+The [inventory](INVENTORY_EXPIRY.md) and [slow replica](RUST_SLOW_REPLICA.md) checks use real time. Follow the [wire contract](WIRE_CONTRACT.md), [child lifecycle](RUST_PROCESS_HARNESS.md), [RAM workload](RAM_LOAD_RUST.md), [build context](TOOLING.md) and [Bazel replay](../native/service/examples/bazel-evidence/README.md) guides for detailed results and external tool requirements.
+
+Linux CI runs the [weighted-growth evidence tests](../native/service/examples/bazel-evidence/GROWTH.md), the [image contract mocks](../native/service/examples/image-contract/README.md), and the [dependency graph guard](../native/service/examples/dependency-check/README.md). The live Bazel growth replay and existing image checks continue to run. The Ubuntu job allows 25 minutes after the 10-minute limit cut off the Bazel replay. The Windows job retains 10 minutes.
+
 ## Retention fence transport race
 
 When a victim fails verification the owner drops its server immediately. The client may see a status or an HTTP/2 NO_ERROR reset without status trailers. In the latter case the retention fixture recognizes only the exact grpc-js reset diagnostic. It still requires process exit code 1 within five seconds, the retention fence diagnostic, unchanged segment contents and the original object after restoration and reopen. A generic INTERNAL error fails the fixture.

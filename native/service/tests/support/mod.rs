@@ -1,0 +1,418 @@
+#![forbid(unsafe_code)]
+
+//! Supervise direct forge-service children on Linux. The supervisor owns the
+//! child until it has reaped it, even when the test's wait deadline expires.
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use std::{
+    collections::VecDeque,
+    fs::{self, DirBuilder},
+    io::{self, Read},
+    net::{Ipv4Addr, SocketAddrV4},
+    os::{
+        fd::AsFd,
+        unix::fs::{DirBuilderExt, PermissionsExt},
+    },
+    path::{Component, Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[path = "../../../tests/support/cas_dir.rs"]
+mod cas_dir;
+use cas_dir::Dir;
+
+const POLL: Duration = Duration::from_millis(5);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
+const LOG_BYTES: usize = 8192;
+const READY_BYTES: usize = 128;
+const DRAIN_READS: usize = 4;
+const EXIT_DRAIN_READS: usize = 256;
+
+/// The supervisor retains the fixture directory until its child exits.
+pub struct TestRoot(Arc<Dir>);
+
+impl TestRoot {
+    pub fn new() -> io::Result<Self> {
+        let dir = Dir::new();
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700))?;
+        Ok(Self(Arc::new(dir)))
+    }
+
+    pub fn store(&self, name: &str) -> io::Result<PathBuf> {
+        let mut parts = Path::new(name).components();
+        if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a store name",
+            ));
+        }
+        let path = self.0.0.join(name);
+        DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(path)
+    }
+
+    pub fn owner(&self, dir: &Path, port: u16) -> Command {
+        let mut command = service_command();
+        command.arg(dir).arg(port.to_string());
+        command
+    }
+
+    pub fn router(&self, dir: &Path, port: u16, groups: &[[u16; 3]]) -> Command {
+        let mut command = service_command();
+        command.arg("cluster").arg(dir).arg(port.to_string());
+        for [a, b, c] in groups {
+            command.arg(format!("{a},{b},{c}"));
+        }
+        command
+    }
+
+    pub fn start(&self, mut command: Command, timeout: Duration) -> Result<Service, StartError> {
+        command
+            .current_dir(&self.0.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (control, signals) = mpsc::channel();
+        let (events, reports) = mpsc::channel();
+        let root = Arc::clone(&self.0);
+        // Spawn the supervisor first. Failure to allocate a thread cannot
+        // leave an unsupervised child process.
+        thread::Builder::new()
+            .name("forge-fixture-child".into())
+            .spawn(move || {
+                let _root = root;
+                let result = supervise(command, signals, &events);
+                let _ = events.send(Event::Exited(result));
+            })
+            .map_err(StartError::from)?;
+        let mut process = Process {
+            control,
+            reports,
+            finished: false,
+            kill_requested: false,
+        };
+        let error = match process.reports.recv_timeout(timeout) {
+            Ok(Event::Ready(Ok(ready))) => return Ok(Service { ready, process }),
+            Ok(Event::Ready(Err(error))) => error,
+            Ok(Event::Exited(result)) => {
+                process.finished = true;
+                return match result {
+                    Ok(exit) => Err(StartError {
+                        error: io::Error::other("process exited before readiness"),
+                        exit: Some(exit),
+                        cleanup_error: None,
+                    }),
+                    Err(error) => Err(StartError::from(error)),
+                };
+            }
+            Err(error) => wait_error(error, "readiness"),
+        };
+        let cleanup = process.stop(Signal::Kill, CLEANUP_TIMEOUT);
+        let (exit, cleanup_error) = match cleanup {
+            Ok(exit) => (Some(exit), None),
+            Err(error) => (None, Some(error)),
+        };
+        Err(StartError {
+            error,
+            exit,
+            cleanup_error,
+        })
+    }
+}
+
+fn service_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
+    command
+        .env_clear()
+        .env("FORGE_MAX_BYTES", (16 << 20).to_string())
+        .env("FORGE_MAX_OBJECTS", "1024")
+        .env("FORGE_MAX_PARTS", "4096");
+    command
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Readiness {
+    pub address: SocketAddrV4,
+    pub inventory: Option<SocketAddrV4>,
+}
+
+impl Readiness {
+    fn parse(line: &[u8]) -> io::Result<Self> {
+        fn endpoint(value: &str) -> io::Result<SocketAddrV4> {
+            let address = value.parse::<SocketAddrV4>().map_err(io::Error::other)?;
+            if *address.ip() != Ipv4Addr::LOCALHOST || address.port() == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected a bound IPv4 loopback address",
+                ));
+            }
+            Ok(address)
+        }
+        let line = std::str::from_utf8(line).map_err(io::Error::other)?;
+        let (address, inventory) = line
+            .split_once(" inventory=")
+            .map_or((line, None), |(address, inventory)| {
+                (address, Some(inventory))
+            });
+        Ok(Self {
+            address: endpoint(address)?,
+            inventory: inventory.map(endpoint).transpose()?,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct Exit {
+    pub status: ExitStatus,
+    /// Bounded byte tails, decoded lossily for diagnostics.
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug)]
+pub struct StartError {
+    pub error: io::Error,
+    pub exit: Option<Exit>,
+    pub cleanup_error: Option<io::Error>,
+}
+
+impl From<io::Error> for StartError {
+    fn from(error: io::Error) -> Self {
+        Self {
+            error,
+            exit: None,
+            cleanup_error: None,
+        }
+    }
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{}", self.error)?;
+        if let Some(exit) = &self.exit {
+            write!(
+                out,
+                " ({})\nstdout: {}\nstderr: {}",
+                exit.status, exit.stdout, exit.stderr
+            )?;
+        }
+        if let Some(error) = &self.cleanup_error {
+            write!(out, "\ncleanup: {error}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for StartError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+pub struct Service {
+    pub ready: Readiness,
+    process: Process,
+}
+
+impl Service {
+    /// Send SIGTERM and return the real exit status. A timeout leaves the
+    /// service supervised so the caller can observe it again or force a kill.
+    pub fn terminate(&mut self, timeout: Duration) -> io::Result<Exit> {
+        self.process.stop(Signal::Terminate, timeout)
+    }
+
+    pub fn crash(&mut self, timeout: Duration) -> io::Result<Exit> {
+        self.process.stop(Signal::Kill, timeout)
+    }
+}
+
+enum Event {
+    Ready(io::Result<Readiness>),
+    Exited(io::Result<Exit>),
+}
+
+#[derive(Clone, Copy)]
+enum Signal {
+    Terminate,
+    Kill,
+}
+
+struct Process {
+    control: Sender<Signal>,
+    reports: Receiver<Event>,
+    finished: bool,
+    kill_requested: bool,
+}
+
+impl Process {
+    fn stop(&mut self, signal: Signal, timeout: Duration) -> io::Result<Exit> {
+        if self.finished {
+            return Err(io::Error::other("exit has already been collected"));
+        }
+        // A disconnected control channel may mean the exit is already queued.
+        self.kill_requested |= matches!(signal, Signal::Kill);
+        let _ = self.control.send(signal);
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self
+                .reports
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(Event::Ready(_)) => {}
+                Ok(Event::Exited(result)) => {
+                    self.finished = true;
+                    return result;
+                }
+                Err(error) => return Err(wait_error(error, "exit")),
+            }
+        }
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if !self.finished && !self.kill_requested {
+            let _ = self.stop(Signal::Kill, CLEANUP_TIMEOUT);
+        }
+    }
+}
+
+fn wait_error(error: RecvTimeoutError, phase: &str) -> io::Error {
+    match error {
+        RecvTimeoutError::Timeout => {
+            io::Error::new(io::ErrorKind::TimedOut, format!("{phase} timed out"))
+        }
+        RecvTimeoutError::Disconnected => {
+            io::Error::other(format!("supervisor closed before {phase}"))
+        }
+    }
+}
+
+// Only the supervisor can reap. An exited but unreaped direct child cannot
+// have its PID reused while /bin/kill is sending SIGTERM.
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn supervise(
+    mut command: Command,
+    signals: Receiver<Signal>,
+    events: &Sender<Event>,
+) -> io::Result<Exit> {
+    let mut guard = ChildGuard(Some(command.spawn()?));
+    let child = guard.0.as_mut().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    nonblocking(&stdout)?;
+    nonblocking(&stderr)?;
+    let mut announcement = Some(Vec::new());
+    let mut out_tail = VecDeque::new();
+    let mut err_tail = VecDeque::new();
+    let status = loop {
+        let mut ready = None;
+        drain(&mut stdout, &mut out_tail, DRAIN_READS, |bytes| {
+            if let Some(line) = &mut announcement {
+                let newline = bytes.iter().position(|&byte| byte == b'\n');
+                let end = newline.unwrap_or(bytes.len());
+                if line.len() + end > READY_BYTES {
+                    ready = Some(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "readiness line too long",
+                    )));
+                } else {
+                    line.extend_from_slice(&bytes[..end]);
+                    if newline.is_some() {
+                        ready = Some(Readiness::parse(line));
+                    }
+                }
+                if ready.is_some() {
+                    announcement = None;
+                }
+            }
+        })?;
+        drain(&mut stderr, &mut err_tail, DRAIN_READS, |_| {})?;
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if let Some(ready) = ready {
+            let _ = events.send(Event::Ready(ready));
+        }
+        match signals.recv_timeout(POLL) {
+            Ok(Signal::Terminate) => {
+                let status = Command::new("/bin/kill")
+                    .args(["-TERM", &child.id().to_string()])
+                    .env_clear()
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()?;
+                if !status.success() && child.try_wait()?.is_none() {
+                    return Err(io::Error::other("could not send SIGTERM"));
+                }
+            }
+            Ok(Signal::Kill) | Err(RecvTimeoutError::Disconnected) => {
+                if let Err(error) = child.kill() {
+                    if let Some(status) = child.try_wait()? {
+                        break status;
+                    }
+                    return Err(error);
+                }
+                break child.wait()?;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    };
+    guard.0 = None;
+    // Read pending output without waiting for pipe EOF from any inheritor.
+    drain(&mut stdout, &mut out_tail, EXIT_DRAIN_READS, |_| {})?;
+    drain(&mut stderr, &mut err_tail, EXIT_DRAIN_READS, |_| {})?;
+    Ok(Exit {
+        status,
+        stdout: String::from_utf8_lossy(out_tail.make_contiguous()).into_owned(),
+        stderr: String::from_utf8_lossy(err_tail.make_contiguous()).into_owned(),
+    })
+}
+
+fn nonblocking(stream: &impl AsFd) -> io::Result<()> {
+    let flags = fcntl_getfl(stream)?;
+    fcntl_setfl(stream, flags | OFlags::NONBLOCK)?;
+    Ok(())
+}
+
+fn drain(
+    stream: &mut impl Read,
+    tail: &mut VecDeque<u8>,
+    reads: usize,
+    mut visit: impl FnMut(&[u8]),
+) -> io::Result<()> {
+    let mut buffer = [0; 4096];
+    // Bound each drain so a noisy child cannot starve the other pipe or
+    // delay delivery of a termination request.
+    for _ in 0..reads {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(length) => {
+                let bytes = &buffer[..length];
+                visit(bytes);
+                tail.extend(bytes);
+                tail.drain(..tail.len().saturating_sub(LOG_BYTES));
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
