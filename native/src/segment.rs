@@ -153,6 +153,38 @@ impl Segment {
         read_verified(&self.file, self.end, loc)
     }
 
+    /// Read adjacent immutable chunks directly into one object buffer.
+    pub fn read_many(&self, locations: &[Location], size: usize) -> io::Result<Vec<u8>> {
+        let invalid = || Error::new(ErrorKind::InvalidData, "invalid manifest");
+        if !(1..=16 << 20).contains(&size) {
+            return Err(invalid());
+        }
+        let mut total = 0;
+        for loc in locations {
+            validate_range(self.end, loc)?;
+            total += loc.len as usize;
+            if total > size {
+                return Err(invalid());
+            }
+        }
+        if total != size {
+            return Err(invalid());
+        }
+        let mut data = vec![0; size];
+        let mut cursor = 0;
+        for run in locations.chunk_by(|a, b| a.offset + u64::from(a.len) == b.offset) {
+            let len: usize = run.iter().map(|loc| loc.len as usize).sum();
+            self.file
+                .read_exact_at(&mut data[cursor..cursor + len], run[0].offset)?;
+            for loc in run {
+                let next = cursor + loc.len as usize;
+                verify_chunk(&data[cursor..next], loc)?;
+                cursor = next;
+            }
+        }
+        Ok(data)
+    }
+
     /// The shared file description keeps the writer lock until the last reader drops.
     pub fn reader(&self) -> io::Result<SegmentReader> {
         if self.failed {
@@ -199,7 +231,7 @@ impl SegmentReader {
     }
 }
 
-fn read_verified(file: &File, limit: u64, loc: &Location) -> io::Result<Vec<u8>> {
+fn validate_range(limit: u64, loc: &Location) -> io::Result<()> {
     let len = loc.len as usize;
     if !(1..=MAX).contains(&len)
         || loc
@@ -209,11 +241,21 @@ fn read_verified(file: &File, limit: u64, loc: &Location) -> io::Result<Vec<u8>>
     {
         return Err(Error::new(ErrorKind::InvalidData, "invalid chunk range"));
     }
-    let mut data = vec![0; len];
-    file.read_exact_at(&mut data, loc.offset)?;
-    if Sha256::digest(&data)[..] != loc.digest {
+    Ok(())
+}
+
+fn verify_chunk(data: &[u8], loc: &Location) -> io::Result<()> {
+    if Sha256::digest(data)[..] != loc.digest {
         return Err(Error::new(ErrorKind::InvalidData, "chunk digest mismatch"));
     }
+    Ok(())
+}
+
+fn read_verified(file: &File, limit: u64, loc: &Location) -> io::Result<Vec<u8>> {
+    validate_range(limit, loc)?;
+    let mut data = vec![0; loc.len as usize];
+    file.read_exact_at(&mut data, loc.offset)?;
+    verify_chunk(&data, loc)?;
     Ok(data)
 }
 
@@ -228,4 +270,85 @@ fn delayed_creator_observes_writes_by_an_earlier_lock_holder() {
     std::fs::remove_file(path).unwrap();
     assert_eq!(creator.append(b"end").unwrap().offset, 5);
     assert_eq!(creator.read(&first).unwrap(), b"first");
+}
+#[cfg(test)]
+mod read_many_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn segment(bytes: &[u8]) -> Segment {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "forge-many-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = Segment::create(&path, bytes.len() as u64).unwrap();
+        std::fs::remove_file(path).unwrap();
+        for chunk in bytes.chunks(MAX) {
+            file.append(chunk).unwrap();
+        }
+        file
+    }
+
+    fn loc(offset: u64, bytes: &[u8]) -> Location {
+        Location {
+            offset,
+            len: bytes.len() as u32,
+            digest: Sha256::digest(bytes).into(),
+        }
+    }
+
+    #[test]
+    fn runs_preserve_order_repeats_and_per_chunk_integrity() {
+        let file = segment(b"abCDEfghi");
+        let a = loc(0, b"ab");
+        let b = loc(2, b"CDE");
+        let c = loc(5, b"fghi");
+        let mixed = [
+            c.clone(),
+            a.clone(),
+            a.clone(),
+            c.clone(),
+            a.clone(),
+            b.clone(),
+        ];
+        assert_eq!(file.read_many(&mixed, 17).unwrap(), b"fghiababfghiabCDE");
+        let mut run = [a, b, c];
+        assert_eq!(file.read_many(&run, 9).unwrap(), b"abCDEfghi");
+        run[1].digest[0] ^= 1;
+        assert!(file.read_many(&run, 9).is_err());
+        run[1].digest[0] ^= 1;
+        file.file.set_len(8).unwrap();
+        assert!(file.read_many(&run, 9).is_err());
+    }
+
+    #[test]
+    fn invalid_size_and_ranges_fail_closed() {
+        let file = segment(b"abcd");
+        let first = loc(0, b"ab");
+        let valid = [first.clone(), loc(2, b"cd")];
+        assert!(file.read_many(&[], 0).is_err());
+        for size in [0, 3, 5, usize::MAX] {
+            assert!(file.read_many(&valid, size).is_err());
+        }
+        for bad in [loc(2, b""), loc(3, b"cd"), loc(u64::MAX, b"cd")] {
+            let size = 2 + bad.len as usize;
+            assert!(file.read_many(&[first.clone(), bad], size).is_err());
+        }
+    }
+
+    #[test]
+    fn chunk_and_object_limits_apply_even_with_matching_hashes() {
+        let bytes = vec![31; MAX + 1];
+        let file = segment(&bytes);
+        assert!(file.read_many(&[loc(0, &bytes)], bytes.len()).is_err());
+        let mut repeated = vec![loc(0, &bytes[..MAX]); 64];
+        let limit = 16 << 20;
+        let exact = file.read_many(&repeated, limit).unwrap();
+        assert_eq!(exact.len(), limit);
+        assert!(exact.iter().all(|&byte| byte == 31));
+        repeated.push(loc(MAX as u64, &bytes[MAX..]));
+        assert!(file.read_many(&repeated, limit + 1).is_err());
+    }
 }
