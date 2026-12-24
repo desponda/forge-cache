@@ -1,0 +1,205 @@
+// One trusted loopback owner and two independent, long-lived frontends.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
+import grpc from '@grpc/grpc-js';
+import { blob, digest } from './lib/native-store.mjs';
+import loader from '@grpc/proto-loader';
+import { fileURLToPath } from 'node:url';
+
+assert.equal(process.argv.length, 3, 'Usage: node scripts/native-frontend.mjs PATH_TO_BINARY');
+const defs = loader.loadSync(['build/bazel/remote/execution/v2/remote_execution.proto','google/bytestream/bytestream.proto'], {
+  includeDirs: [fileURLToPath(new URL('../proto/', import.meta.url))], longs: String, defaults: true
+});
+const services = grpc.loadPackageDefinition(defs);
+const { Capabilities, ContentAddressableStorage, ActionCache } = services.build.bazel.remote.execution.v2;
+const { ByteStream } = services.google.bytestream;
+
+const binary = resolve(process.argv[2]);
+const { OK, INVALID_ARGUMENT, NOT_FOUND, FAILED_PRECONDITION, UNAVAILABLE } = grpc.status;
+const deadline = () => ({ deadline: Date.now() + 5000 });
+const children = new Set();
+const root = mkdtempSync(join(tmpdir(), 'forge-frontends-'));
+const kill = () => { for (const child of children) child.kill('SIGKILL'); };
+for (const event of ['exit', 'SIGTERM', 'SIGINT']) process.on(event, kill);
+
+async function start(cwd, ...args) {
+  const child = spawn(binary, args, { cwd, env: { PATH: process.env.PATH }, stdio: ['ignore', 'pipe', 'inherit'] });
+  children.add(child);
+  const closed = new Promise(done => child.once('close', () => { children.delete(child); done(); }));
+  const lines = createInterface({ input: child.stdout });
+  const signal = AbortSignal.timeout(10000);
+  const [address] = await Promise.race([
+    once(lines, 'line', { signal }),
+    once(child, 'exit', { signal }).then(() => { throw Error('server exited before listening'); })
+  ]);
+  lines.close();
+  assert.match(address, /^127\.0\.0\.1:[1-9]\d{0,4}$/);
+  const port = address.split(':')[1];
+  assert.ok(Number(port) <= 65535);
+  const clients = [];
+  const connect = Service => {
+    const c = new Service(address, grpc.credentials.createInsecure(), { 'grpc.enable_retries': 0 });
+    clients.push(c);
+    return c;
+  };
+  const rpc = (client, method) => body => promisify(client[method].bind(client))(body, deadline());
+  const cas = connect(ContentAddressableStorage), ac = connect(ActionCache);
+  return {
+    port, bs: connect(ByteStream), caps: rpc(connect(Capabilities), 'getCapabilities'),
+    put: rpc(cas, 'batchUpdateBlobs'), read: rpc(cas, 'batchReadBlobs'),
+    missing: rpc(cas, 'findMissingBlobs'), get: rpc(ac, 'getActionResult'), update: rpc(ac, 'updateActionResult'),
+    async stop() {
+      for (const client of clients) client.close();
+      assert.ok(children.has(child), 'unexpected server exit');
+      child.kill('SIGTERM');
+      const timer = setTimeout(() => child.kill('SIGKILL'), 3000);
+      try { await closed; } finally { clearTimeout(timer); }
+      assert.ok(child.signalCode === 'SIGTERM' || child.exitCode === 0);
+    }
+  };
+}
+
+const small = blob(Buffer.from('stored'));
+const absent = blob(Buffer.from('absent'));
+const large = blob(Buffer.concat([Buffer.alloc(65536, 1), Buffer.alloc(65536, 2), Buffer.from('end')]));
+const resource = d => 'blobs/' + d.hash + '/' + d.sizeBytes;
+const action = { actionDigest: digest(Buffer.from('action')) };
+const result = { outputFiles: [{ path: 'out', digest: large.digest }] };
+
+async function write(bs, item, trailing) {
+  const resourceName = 'uploads/' + randomUUID() + '/' + resource(item.digest);
+  const reply = await new Promise((resolve, reject) => {
+    const stream = bs.write(deadline(), (err, response) => err ? reject(err) : resolve(response));
+    stream.write({ resourceName, data: item.data.subarray(0, 1) });
+    stream.write({ writeOffset: 1, data: item.data.subarray(1), finishWrite: true });
+    if (trailing) stream.write({ writeOffset: item.data.length, finishWrite: true });
+    stream.end();
+  });
+  assert.equal(reply.committedSize, item.digest.sizeBytes);
+}
+
+async function range(bs) {
+  const parts = [];
+  const request = { resourceName: resource(large.digest), readOffset: 65534, readLimit: 65539 };
+  for await (const frame of bs.read(request, deadline())) parts.push(frame.data);
+  assert.ok(Buffer.concat(parts).equals(large.data.subarray(65534, 131073)));
+}
+
+async function verify(server, capabilities) {
+  assert.deepEqual(await server.caps({}), capabilities);
+  const digests = [small.digest, absent.digest, large.digest];
+  assert.deepEqual((await server.missing({ blobDigests: digests })).missingBlobDigests, [absent.digest]);
+  const { responses } = await server.read({ digests });
+  assert.deepEqual(responses.map(r => r.digest), digests);
+  assert.deepEqual(responses.map(r => r.status?.code ?? OK), [OK, NOT_FOUND, OK]);
+  assert.deepEqual(responses.map(r => r.data), [small.data, Buffer.alloc(0), large.data]);
+  await range(server.bs);
+  const hit = await server.get(action);
+  assert.equal(hit.outputFiles.length, 1);
+  assert.equal(hit.outputFiles[0].path, 'out');
+  assert.deepEqual(hit.outputFiles[0].digest, large.digest);
+}
+
+// An adversarial owner makes truncated streams and early success observable.
+async function checkRelay(work) {
+  const stub = new grpc.Server();
+  let reads = 0, writes = 0, failRead;
+  const received = Promise.withResolvers();
+  stub.addService(ByteStream.service, {
+    read(call) {
+      reads++;
+      failRead = () => call.emit('error', { code: grpc.status.ABORTED, details: 'owner stopped' });
+      call.write({ data: small.data.subarray(0, 2) });
+      if (reads === 1) call.end();
+    },
+    write(call, reply) {
+      writes++;
+      call.resume();
+      call.on('end', () => {
+        if (writes === 1) reply(null, { committedSize: '1' });
+        else received.resolve(() => reply(null, { committedSize: small.digest.sizeBytes }));
+      });
+    }
+  });
+  try {
+    const port = await promisify(stub.bindAsync.bind(stub))('127.0.0.1:0', grpc.ServerCredentials.createInsecure());
+    const front = await start(work, 'frontend', String(port), '0');
+    const read = () => front.bs.read({ resourceName: resource(small.digest) }, deadline());
+    await assert.rejects(async () => {
+      for await (const frame of read()) assert.ok(frame.data.length);
+    }, { code: grpc.status.DATA_LOSS });
+    const stream = read()[Symbol.asyncIterator]();
+    assert.deepEqual((await stream.next()).value.data, small.data.subarray(0, 2));
+    failRead();
+    await assert.rejects(stream.next(), { code: grpc.status.ABORTED });
+    await assert.rejects(write(front.bs, small), { code: grpc.status.DATA_LOSS });
+    const pending = write(front.bs, small);
+    const early = pending.then(() => assert.fail('frontend completed before owner acknowledgement'));
+    const acknowledge = await Promise.race([received.promise, early]);
+    await Promise.race([delay(50), early]);
+    acknowledge();
+    await pending;
+    assert.deepEqual([reads, writes], [2, 2]);
+    await front.stop();
+  } finally {
+    stub.forceShutdown();
+  }
+}
+
+try {
+  const dir = mkdtempSync(join(root, 'owner-'));
+  const work = mkdtempSync(join(root, 'stateless-'));
+  const owner = await start(dir, dir, '0');
+  const a = await start(work, 'frontend', owner.port, '0');
+  const b = await start(work, 'frontend', owner.port, '0');
+  assert.equal(new Set([owner.port, a.port, b.port]).size, 3);
+  const capabilities = await owner.caps({});
+  for (const server of [owner, a, b]) {
+    const { responses } = await server.put({ requests: [small, { digest: absent.digest, data: small.data }] });
+    assert.deepEqual(responses.map(r => r.status?.code ?? OK), [OK, INVALID_ARGUMENT]);
+    assert.deepEqual(responses.map(r => r.digest), [small.digest, absent.digest]);
+    await assert.rejects(write(server.bs, absent, true), { code: INVALID_ARGUMENT });
+    await assert.rejects(server.update({ ...action, actionResult: result }), { code: FAILED_PRECONDITION });
+  }
+  await write(a.bs, large, false);
+  await b.update({ ...action, actionResult: result });
+  for (const server of [owner, a, b]) await verify(server, capabilities);
+  await owner.stop();
+  for (const server of [a, b]) {
+    await assert.rejects(server.read({ digests: [small.digest] }), { code: UNAVAILABLE });
+    await assert.rejects(server.update({ ...action, actionResult: {} }), { code: UNAVAILABLE });
+  }
+  const reopened = await start(dir, dir, owner.port);
+  for (const server of [a, b]) {
+    // Retry only the read probe while the transport reconnects.
+    const until = Date.now() + 10000;
+    for (;;) {
+      try { await server.missing({ blobDigests: [small.digest] }); break; }
+      catch (e) {
+        if (e.code !== UNAVAILABLE || Date.now() >= until) throw e;
+        await delay(100);
+      }
+    }
+    await verify(server, capabilities);
+  }
+  await verify(reopened, capabilities);
+  await a.stop();
+  await b.stop();
+  await reopened.stop();
+  await checkRelay(work);
+  assert.deepEqual(readdirSync(work), []);
+  console.log('Two loopback frontends passed direct owner checks, loss and recovery');
+} finally {
+  const closed = [...children].map(child => new Promise(done => child.once('close', done)));
+  kill();
+  await Promise.all(closed);
+  rmSync(root, { recursive: true, force: true });
+}

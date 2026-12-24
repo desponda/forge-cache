@@ -54,6 +54,7 @@ impl<U: Message + Default + 'static> Decoder for BatchDecoder<U> {
 #[derive(Clone, Copy)]
 enum Schema {
     CasBatch,
+    BatchReply,
     GetAction,
     UpdateAction,
     Result,
@@ -73,12 +74,17 @@ pub(crate) fn preflight<U: 'static>(wire: &[u8]) -> Result<(), Status> {
         Schema::Result
     } else if [
         TypeId::of::<api::FindMissingBlobsRequest>(),
+        TypeId::of::<api::FindMissingBlobsResponse>(),
         TypeId::of::<api::BatchReadBlobsRequest>(),
         TypeId::of::<api::BatchUpdateBlobsRequest>(),
     ]
     .contains(&ty)
     {
         Schema::CasBatch
+    } else if ty == TypeId::of::<api::BatchReadBlobsResponse>()
+        || ty == TypeId::of::<api::BatchUpdateBlobsResponse>()
+    {
+        Schema::BatchReply
     } else {
         return Ok(());
     };
@@ -101,7 +107,8 @@ fn scan(schema: Schema, mut wire: &[u8], remaining: &mut usize) -> Result<(), St
             .ok_or_else(|| Status::internal("truncated protobuf field"))?;
         wire = rest;
         let (repeated, child) = match (schema, tag) {
-            (Schema::CasBatch, 2)
+            (Schema::BatchReply, 1)
+            | (Schema::CasBatch, 2)
             | (Schema::GetAction, 5)
             | (Schema::Result, 3)
             | (Schema::Properties, 1)
@@ -129,6 +136,20 @@ fn scan(schema: Schema, mut wire: &[u8], remaining: &mut usize) -> Result<(), St
 mod tests {
     use super::*;
     use tonic::Code;
+
+    #[test]
+    fn owner_replies_obey_the_same_item_limit_before_allocation() {
+        let mut wire = [0x0a, 0].repeat(ITEMS);
+        preflight::<api::BatchReadBlobsResponse>(&wire).unwrap();
+        wire.extend([0x0a, 0]);
+        for result in [
+            preflight::<api::BatchReadBlobsResponse>(&wire),
+            preflight::<api::BatchUpdateBlobsResponse>(&wire),
+            preflight::<api::FindMissingBlobsResponse>(&[0x12, 0].repeat(ITEMS + 1)),
+        ] {
+            assert_eq!(result.unwrap_err().code(), Code::ResourceExhausted);
+        }
+    }
 
     #[test]
     fn empty_entries_count_against_each_cas_limit() {

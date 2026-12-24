@@ -10,6 +10,7 @@ mod actions;
 mod bytestream;
 mod codec;
 mod flights;
+mod frontend;
 mod incoming;
 mod inventory;
 mod metrics;
@@ -262,10 +263,8 @@ impl ContentAddressableStorage for Cache {
     }
 }
 
-struct Versions;
-
 #[tonic::async_trait]
-impl Capabilities for Versions {
+impl Capabilities for Cache {
     async fn get_capabilities(
         &self,
         request: Request<api::GetCapabilitiesRequest>,
@@ -328,6 +327,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return probe::check((std::net::Ipv4Addr::LOCALHOST, 9092).into()).await;
     }
     match args.as_slice() {
+        [_, cmd, owner, port] if cmd == "frontend" => {
+            return frontend::run(owner.parse()?, port.parse()?).await;
+        }
         [_, cmd, op, dir] if cmd == "maintenance" && op == "compact" => {
             let (moved, reclaimed) = existing_store(dir)?.compact()?;
             println!("moved_bytes={moved} reclaimed_bytes={reclaimed}");
@@ -373,7 +375,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
     let [_, dir, port] = args.as_slice() else {
-        return Err("usage: forge-service DIR PORT | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
+        return Err("usage: forge-service DIR PORT | frontend OWNER_PORT PORT | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
     };
     let port: u16 = port.parse()?;
     let inventory_port = std::env::var_os("FORGE_INVENTORY_PORT");
@@ -415,7 +417,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         println!("{address}");
     }
-    let server = Server::builder()
+    let server = serve(listener, cache);
+    // A listening socket would keep passing TCP readiness on an unusable index.
+    tokio::select! {
+        result = server => Ok(result?),
+        Ok(()) = failure => Err("uncertain index commit, restart required".into()),
+    }
+}
+
+async fn serve<T>(listener: TcpListener, cache: T) -> Result<(), tonic::transport::Error>
+where
+    T: ContentAddressableStorage
+        + Capabilities
+        + api::action_cache_server::ActionCache
+        + wire::google::bytestream::byte_stream_server::ByteStream
+        + Clone,
+{
+    Server::builder()
         .max_concurrent_streams(8)
         // A blocked upload must not consume the receive credit of another stream.
         .initial_stream_window_size(128 * 1024)
@@ -429,16 +447,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             api::action_cache_server::ActionCacheServer::new(cache.clone())
                 .max_decoding_message_size(2 << 20),
         )
-        .add_service(CapabilitiesServer::new(Versions))
+        .add_service(CapabilitiesServer::new(cache.clone()))
         .add_service(
             ContentAddressableStorageServer::new(cache)
                 .max_decoding_message_size(4 << 20)
                 .max_encoding_message_size(8 << 20),
         )
-        .serve_with_incoming(incoming::bounded(listener));
-    // A listening socket would keep passing TCP readiness on an unusable index.
-    tokio::select! {
-        result = server => Ok(result?),
-        Ok(()) = failure => Err("uncertain index commit, restart required".into()),
-    }
+        .serve_with_incoming(incoming::bounded(listener))
+        .await
 }
