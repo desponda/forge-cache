@@ -31,7 +31,7 @@ Forge Cache is a Linux content-addressed storage service for build infrastructur
 | Petabyte claim | Exercise at least 1 PB of distinct stored payload, excluding replicas, under a real mixed workload. Verify inventory, node replacement, online expansion and recovery. Label smaller runs and simulations by actual scale. |
 | Distribution | Owner-approved license, third-party notices, supported protocol matrix, compatibility fixtures, migration procedure, operator runbook and vulnerability reporting process. |
 
-These are design targets. Record each tested revision, deployment profile, hardware, traces and limitations. A gate without evidence remains open.
+The owner must review these gates before issuing a production release. Existing tag CI packages source after tests and does not enforce licensing or certify production readiness. Do not create release tags autonomously. Record each tested revision, deployment profile, hardware, traces and limitations. A gate without evidence remains open.
 
 ## Capacity planning
 
