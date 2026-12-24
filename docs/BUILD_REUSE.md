@@ -31,6 +31,8 @@ The model records logical bytes, bytes unique by whole SHA-256 digest, bytes uni
 
 `rust-artifact-affinity-v1` replays the same chunks and whole digests through a second policy. It takes the lexicographically smallest full chunk digest, interprets it as a big-endian integer and uses its remainder modulo eight to place the entire artifact. The low three bits of the last byte give that remainder. At one group both policies equal the global baseline. At eight, a shared chunk can improve reuse if both objects choose the same group, while a changed minimum can put nearly identical artifacts in separate groups.
 
+The compiler report calls this policy `min_chunk_digest`. The synthetic corpus report calls its first-byte reduction `min-chunk`. Both select a minimum over full digests before taking a remainder. They can place objects with different minima together in different combinations, so the same input could have different stored bytes and group load under the two policies. See the [policy comparison](AFFINITY.md#policy-and-workload-scope).
+
 The `placement` lines list stored bytes and distinct whole objects per group in group order, including empty groups. Peaks show the absolute load on the busiest group by each measure. One artifact always needs one group under either policy. `build_fanout` counts the distinct groups needed to read the library and executable together in one step. `series_fanout` counts the groups used over all steps of the corresponding ledger. These counts exclude metadata and replication.
 
 ## Local evidence

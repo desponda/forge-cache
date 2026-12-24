@@ -6,6 +6,19 @@ Compare three placement policies on [synthetic build corpus v1](CDC_CORPUS.md) u
 - **Min chunk.** Find the lexicographically smallest full chunk digest in the object, then use its first byte modulo group count for the whole object. An empty object uses its whole-object digest.
 - **Per chunk.** Route each chunk by its own first digest byte modulo group count. All copies of the same chunk map to one group. This gives the maximum reuse available from these fixed chunk boundaries in one deduplication domain.
 
+## Policy and workload scope
+
+The corpus and compiler experiments select the same minimum for a given nonempty chunk list. Both use the first byte of the whole-object digest for the baseline. They reduce the selected chunk digest differently.
+
+| Experiment | Report policy | Group selection after choosing the minimum full digest | Group counts |
+| --- | --- | --- | --- |
+| [Synthetic corpus](../native/examples/affinity.rs) | `min-chunk` | First digest byte modulo the group count | 1, 2, 4, 8 |
+| [Compiler artifacts](BUILD_REUSE.md) | `min_chunk_digest` | Full big-endian digest modulo eight, equivalent to its last byte modulo eight | 8, with a global one-group reference |
+
+At eight groups, a minimum digest starting with `02` and ending with `05` goes to group 2 in the corpus and group 5 in the compiler experiment. Objects sharing the same minimum stay together in both models. Different minima can collide in different combinations, changing reuse and skew even on identical inputs. The corpus measures per-object payload fanout across 128 distinct synthetic objects per workload. The compiler experiment also counts groups across build pairs and across generations. Compare byte and skew results within each experiment using its recorded policy and inputs.
+
+## Reproduce
+
 Run from the repository root with the locked dependencies cached.
 
 ```sh
