@@ -10,6 +10,8 @@ The arguments after the action directory are the generation, group, row limit (1
 
 ## Results and retry
 
+A copy outside the current placement is historical only if this group previously owned that digest. An unexpected placement aborts the page without a cursor. Check volume identities and the write path before retrying. Scrub never deletes an unexpected copy.
+
 A complete page exits successfully and prints one version-1 JSON object, including when it finds damaged or missing copies. Check `findings` to determine whether intervention is needed.
 
 | Field | Meaning |

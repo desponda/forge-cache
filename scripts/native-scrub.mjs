@@ -183,7 +183,10 @@ try {
   await assert.rejects(scrub(2, 0, 128, cursor), scrubError(/invalid scrub cursor/));
   await assert.rejects(scrub(1, 0, 128, cursor), scrubError(/scrub generation changed/));
   flip(payload, first); // The old corrupt bytes are historical and must be skipped.
-  for (const [i, dir] of [...dirs, ...targets].entries()) await start(dir, String([...ports, ...newPorts][i]));
+  const expanded = [];
+  for (const [i, dir] of [...dirs, ...targets].entries()) {
+    expanded.push(await start(dir, String([...ports, ...newPorts][i])));
+  }
   const oldHead = await scrub(2, 0, 1);
   assert.match(oldHead.next_cursor, /^[0-9a-f]{64}:[0-9a-f]{64}$/);
   expectReport(oldHead, { generation: '2', scanned: 1, checked: 0, replicas: ports.map(port => replica(port, 0)),
@@ -193,6 +196,9 @@ try {
     logicalBytes: damaged.data.length, replicas: ports.map(port => replica(port, 1)) });
   expectReport(await scrub(2, 1, 128), { generation: '2', group: 1, scanned: 2,
     logicalBytes: first.data.length + last.data.length, replicas: newPorts.map(port => replica(port, 2)) });
+  // This digest stayed in group zero. Group one has never owned it.
+  await put(expanded[3], [damaged]);
+  await assert.rejects(scrub(2, 1, 128), scrubError(/scrub found unexpected placement in group 1/));
   console.log('Verified read-only scrub findings, exclusive cursors, historical skips, transport refusal and retry');
 } finally {
   await Promise.allSettled([...active.values()].map(stop => stop()));

@@ -69,10 +69,6 @@ pub(super) async fn replica_page(
         }
         .into());
     }
-    let placement = members
-        .placements(&base)?
-        .pop()
-        .ok_or("missing placement")?;
     let ports = *members.ports(&base)?.get(group).ok_or(match walk {
         ReplicaWalk::Reconcile => "unknown reconciliation group",
         ReplicaWalk::Scrub => "unknown scrub group",
@@ -118,6 +114,17 @@ pub(super) async fn replica_page(
         }
         error
     })?;
+    // Only a previous assignment can justify skipping a non-current copy.
+    // Reconstruct history after encoding the cursor scope and connecting peers.
+    let history = members.placements(&base)?;
+    let placement = history.last().ok_or("missing placement")?;
+    if matches!(walk, ReplicaWalk::Scrub)
+        && rows
+            .iter()
+            .any(|(key, _)| !history.iter().any(|map| map.route(key) == group))
+    {
+        return Err(format!("scrub found unexpected placement in group {group}").into());
+    }
     Ok(WalkPage {
         _placement: guard,
         peers,
