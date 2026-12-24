@@ -2,6 +2,7 @@
 //! A stopped, exhaustive reconciliation is the only publication path.
 use super::{
     Frontend, Placement, Ports,
+    availability::transient,
     growth::Batch,
     layout,
     members::{Members, lock},
@@ -190,10 +191,6 @@ enum Source {
     Deferred,
 }
 
-fn deferrable(error: &tonic::Status) -> bool {
-    super::availability::transient(error) && error.message() != "wrong storage member"
-}
-
 struct CopyJob {
     targets: Vec<Store>,
     current: Placement,
@@ -219,12 +216,7 @@ impl CopyJob {
         let outcome = match result {
             Ok(Some(key)) => Source::Resume(key),
             Ok(None) => Source::Complete,
-            Err(error)
-                if defer
-                    && error
-                        .downcast_ref::<tonic::Status>()
-                        .is_some_and(deferrable) =>
-            {
+            Err(error) if defer && error.downcast_ref::<tonic::Status>().is_some_and(transient) => {
                 Source::Deferred
             }
             Err(error) => return Err(error),
@@ -423,8 +415,8 @@ mod tests {
     #[test]
     fn prefill_never_defers_identity_or_integrity_failures() {
         use tonic::Status;
-        assert!(deferrable(&Status::unavailable("owner unavailable")));
-        assert!(deferrable(&Status::deadline_exceeded("owner timed out")));
+        assert!(transient(&Status::unavailable("owner unavailable")));
+        assert!(transient(&Status::deadline_exceeded("owner timed out")));
         for error in [
             Status::unavailable("wrong storage member"),
             Status::data_loss("invalid frame"),
@@ -432,7 +424,7 @@ mod tests {
             Status::unimplemented("migration disabled"),
             Status::resource_exhausted("busy"),
         ] {
-            assert!(!deferrable(&error));
+            assert!(!transient(&error));
         }
     }
 

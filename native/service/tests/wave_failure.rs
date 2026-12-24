@@ -62,6 +62,7 @@ enum Operation {
 enum Reply {
     Valid,
     Short,
+    WrongMember,
     Unavailable,
     Deadline,
     DataLoss,
@@ -72,6 +73,7 @@ impl Reply {
         match self {
             Self::Valid => Ok(SIZE),
             Self::Short => Ok(SIZE - 1),
+            Self::WrongMember => Err(Status::unavailable("wrong storage member")),
             Self::Unavailable => Err(Status::unavailable("scripted unavailable member")),
             Self::Deadline => Err(Status::deadline_exceeded("scripted member deadline")),
             Self::DataLoss => Err(Status::data_loss("scripted corrupt member")),
@@ -386,6 +388,13 @@ async fn two_valid_replies_cannot_hide_a_malformed_third() {
 #[tokio::test]
 async fn failure_order_cannot_hide_data_loss_or_allow_two_transients() {
     let mut fixture = Fixture::start(2, true).await;
+    for operation in [Operation::Upload, Operation::Lookup] {
+        let [a, b, wrong] = fixture.wave(operation, [0, 1, 2]).await;
+        a.reply(Reply::Valid);
+        b.reply(Reply::Valid);
+        wrong.reply(Reply::WrongMember);
+        fixture.rejected(Code::Unavailable).await;
+    }
     // The fatal response is last for an upload and first for a lookup.
     let [transient, valid, corrupt] = fixture.wave(Operation::Upload, [0, 1, 2]).await;
     transient.reply(Reply::Unavailable);

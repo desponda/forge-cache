@@ -374,9 +374,11 @@ impl Fixture {
     }
 
     async fn finish(mut self) {
-        let exit = self
-            .router
-            .terminate(CLEANUP_LIMIT)
+        drop(self.client);
+        // Let the async runtime process HTTP/2 shutdown while the supervisor waits.
+        let exit = tokio::task::spawn_blocking(move || self.router.terminate(CLEANUP_LIMIT))
+            .await
+            .expect("join router cleanup")
             .expect("terminate and reap fixture router");
         assert!(exit.status.success(), "{exit:?}");
         timeout(CLEANUP_LIMIT, self.servers.shutdown())

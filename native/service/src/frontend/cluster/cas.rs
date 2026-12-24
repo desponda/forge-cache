@@ -107,8 +107,8 @@ impl ContentAddressableStorage for Cluster {
                 ..Default::default()
             };
             let replies = self
-                .mirror_wave(group, WaveKind::Lookup, async move |_, peer| {
-                    let mut client = peer.cas()?;
+                .mirror_wave(group, WaveKind::Lookup, async move |channel| {
+                    let mut client = channel.into_cas();
                     let reply =
                         forward_until(client.find_missing_blobs(query.clone()), deadline()).await?;
                     // A malformed reply is a fatal wave outcome, even when

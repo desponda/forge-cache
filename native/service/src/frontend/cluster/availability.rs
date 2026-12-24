@@ -9,6 +9,7 @@ type Item = ([u8; 32], u64);
 
 pub(super) fn transient(error: &Status) -> bool {
     matches!(error.code(), Code::Unavailable | Code::DeadlineExceeded)
+        && error.message() != "wrong storage member"
 }
 
 // One transient failure defers only that group and only for this page.

@@ -368,7 +368,10 @@ fn quota_child() {
     let root = std::env::var_os("FORGE_TEST_GROWTH_ROOT").expect("missing quota fixture root");
     let root = Path::new(&root);
     let result = stopped_growth(root, &triple(root, "stage"), true);
-    match std::env::var("FORGE_TEST_GROWTH_EXPECT_FULL").unwrap().as_str() {
+    match std::env::var("FORGE_TEST_GROWTH_EXPECT_FULL")
+        .unwrap()
+        .as_str()
+    {
         "true" => error_kind(result, ErrorKind::StorageFull),
         "false" => {
             let (generation, stats) = result.unwrap();

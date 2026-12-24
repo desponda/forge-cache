@@ -53,6 +53,8 @@ try {
 
   rejected(['cluster', path.join(scratch, 'bad-budget'), '0', '1,2,3'],
     { FORGE_CLUSTER_READ_FALLBACK: '2' }, 'FORGE_CLUSTER_READ_FALLBACK must be 0 or 1');
+  rejected(['cluster', path.join(scratch, 'bad-parallel'), '0', '1,2,3'],
+    { FORGE_CLUSTER_PARALLEL: '2' }, 'FORGE_CLUSTER_PARALLEL must be 0 or 1');
   const routerDir = path.join(scratch, 'invalid-router');
   rejected(['cluster', routerDir, '0', '1,2,3'], { FORGE_MIN_FREE_BYTES: '1' },
     'FORGE_MIN_FREE_BYTES is unsupported on cluster routers');

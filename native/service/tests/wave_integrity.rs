@@ -152,8 +152,8 @@ fn start_router(
     command.env("FORGE_INVENTORY_PORT", "0");
     if tolerate {
         command.env("FORGE_MIRROR_ACKS", "2");
-        command.env("FORGE_CLUSTER_PARALLEL", "1");
     }
+    command.env("FORGE_CLUSTER_PARALLEL", "1");
     root.start(command, START).expect("start router")
 }
 
@@ -223,7 +223,7 @@ async fn exercise() {
     let task = tokio::spawn(async move { held.write(request).await });
     timeout(RPC, rx)
         .await
-        .expect("server consumed incomplete frame")
+        .expect("client produced incomplete frame")
         .unwrap();
     for owner in &owners {
         assert!(!has(owner.ready.address, &partial_digest, partial).await);
@@ -281,7 +281,13 @@ async fn exercise() {
 
     strict.crash(RPC).expect("stop strict router");
     tolerant.crash(RPC).expect("stop tolerant router");
-    for owner in &mut owners {
-        owner.crash(RPC).expect("stop owner");
-    }
+    // Let the runtime drain direct gRPC connections during owner shutdown.
+    tokio::task::spawn_blocking(move || {
+        for owner in &mut owners {
+            let exit = owner.terminate(RPC).expect("stop owner");
+            assert!(exit.status.success());
+        }
+    })
+    .await
+    .unwrap();
 }

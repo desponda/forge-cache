@@ -142,8 +142,7 @@ impl Frontend {
     }
 
     fn cas(&self) -> Result<ContentAddressableStorageClient<RequestChannel>, Status> {
-        Ok(ContentAddressableStorageClient::new(self.unary_channel()?)
-            .max_decoding_message_size(8 << 20))
+        Ok(self.unary_channel()?.into_cas())
     }
 }
 
@@ -153,6 +152,12 @@ struct RequestChannel {
     replica: Option<hyper::header::HeaderValue>,
     channel: Channel,
     permit: Arc<OwnedSemaphorePermit>,
+}
+
+impl RequestChannel {
+    fn into_cas(self) -> ContentAddressableStorageClient<Self> {
+        ContentAddressableStorageClient::new(self).max_decoding_message_size(8 << 20)
+    }
 }
 
 type HttpRequest = hyper::Request<tonic::body::Body>;

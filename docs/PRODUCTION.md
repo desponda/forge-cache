@@ -6,6 +6,8 @@ The [static cluster experiment](decisions/0007-sharded-mirrors.md) checks proces
 
 ## Data contract
 
+A wrong storage member response fails the mirrored operation even in two-ack mode. Before enabling [parallel calls](REPLICA_BOUNDS.md) by default, demonstrate bounded transport memory through cancellation and owner retirement, durable repair convergence after interruption, and stable tail latency with concurrent clients across groups.
+
 1. Verify the digest and byte count before publishing a blob. A successful read must return the requested content. Verify ranges against trusted chunk metadata. Corruption, missing replicas and stale locations must never produce a successful wrong response.
 2. Separate immutable chunks, ordered manifests and mutable action results. Publish an action only after its output closure is available. Pin that closure during a read. Missing or unverifiable outputs produce a safe miss. Cache eviction can remove unleased data. Forge is not the sole copy of durable user data.
 3. Define the write acknowledgement point for every durability mode. For the first replicated profile, commit payloads on three distinct hosts before acknowledging the manifest through a metadata quorum. Retain read availability after one host failure for acknowledged, unexpired data. If placement cannot be satisfied, reject new writes with a retryable error. Never silently reduce durability.
