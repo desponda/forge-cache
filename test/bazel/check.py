@@ -1,0 +1,113 @@
+"""Linux, Bazel 7.6.1 on PATH. Run python3 check.py PATH_TO_FORGE_SERVICE."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+APPS = {"admin", "shop", "isolated"}
+
+
+def records(path):
+    text = path.read_text()
+    decoder = json.JSONDecoder()
+    offset = 0
+    while offset < len(text):
+        if text[offset].isspace():
+            offset += 1
+            continue
+        row, offset = decoder.raw_decode(text, offset)
+        yield row
+
+
+def build(root, addr, phase, misses, index=False):
+    workspace = root / "fixture"
+    log = root / (phase + ".json")
+    command = [
+        "bazel", "--ignore_all_rc_files", "--batch",
+        f"--output_user_root={root / 'user'}", f"--output_base={root / phase}",
+        "build", "--noenable_bzlmod", "--repository_disable_download",
+        "--noshow_progress", "--color=no", f"--jobs={args.jobs}",
+        "--noexperimental_remote_cache_async", f"--remote_cache=grpc://{addr}",
+        f"--execution_log_json_file={log}", "--remote_download_outputs=all",
+    ]
+    if args.jobs == 1:
+        command.append("--remote_max_connections=1")
+    if index:
+        command.append("--output_groups=+source_index")
+    subprocess.run(command + ["//:all"], cwd=workspace, check=True, timeout=90)
+    expected = {f"{app}.bundle" for app in APPS}
+    if index:
+        expected.update(f"{app}.sources" for app in APPS)
+    seen = set()
+    for row in records(log):
+        if row.get("mnemonic") not in ("BundleJS", "SourceIndex"):
+            continue
+        [path] = row["listedOutputs"]
+        name = Path(path).name
+        assert name in expected and name not in seen, (phase, name)
+        seen.add(name)
+        hit = row.get("runner") == "remote cache hit"
+        assert row["cacheHit"] == hit
+        if not hit:
+            assert row["runner"] in {"linux-sandbox", "processwrapper-sandbox", "local"}
+        assert hit == (name not in misses), (phase, name, row.get("runner"))
+    assert seen == expected, (phase, seen, expected)
+    for app in APPS:
+        prefix = b"" if app == "isolated" else (workspace / "shared.js").read_bytes()
+        data = prefix + (workspace / (app + ".js")).read_bytes()
+        out = workspace / "bazel-bin"
+        assert (out / (app + ".bundle")).read_bytes() == data
+        size = out / (app + ".sources")
+        if index:
+            assert size.read_bytes() == f"{len(data)}\n".encode()
+        else:
+            assert not size.exists()
+    print(f"{phase}: {len(seen) - len(misses)} remote hits, {len(misses)} executions", flush=True)
+
+
+def run(root, binary):
+    workspace = root / "fixture"
+    workspace.mkdir()
+    for name in ("BUILD.bazel", "bundle.bzl"):
+        shutil.copyfile(HERE / name, workspace / name)
+    (workspace / "WORKSPACE").write_text('workspace(name = "bundle_fixture")\n')
+    for name in sorted(APPS | {"shared"}):
+        (workspace / (name + ".js")).write_text(f"// {name} version one\n")
+    store = root / "store"
+    store.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FORGE_")}
+    with subprocess.Popen([binary, store, "0"], cwd=root, env=env, stdout=subprocess.PIPE) as server:
+        try:
+            if not select.select([server.stdout], [], [], 10)[0]:
+                raise TimeoutError("cache failed to start")
+            addr = server.stdout.readline().decode().strip()
+            assert re.fullmatch(r"127\.0\.0\.1:[1-9][0-9]{0,4}", addr), addr
+            build(root, addr, "cold", {app + ".bundle" for app in APPS})
+            build(root, addr, "warm", set())
+            build(root, addr, "extended", {app + ".sources" for app in APPS}, True)
+            build(root, addr, "extended-warm", set(), True)
+            (workspace / "admin.js").write_text("// admin v2\n")
+            build(root, addr, "leaf", {"admin.bundle", "admin.sources"}, True)
+            (workspace / "shared.js").write_text("// shared changed\n")
+            build(root, addr, "shared", {"admin.bundle", "shop.bundle", "admin.sources", "shop.sources"}, True)
+            assert server.poll() is None
+        finally:
+            server.kill()
+            server.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--jobs", type=int, choices=[1, 3], default=3)
+    args = parser.parse_args()
+    if not __debug__:
+        parser.error("Python assertions must be enabled")
+    with tempfile.TemporaryDirectory(prefix="forge-bundle-") as tmp:
+        run(Path(tmp).resolve(), args.binary.resolve(strict=True))

@@ -32,6 +32,7 @@ const ITEMS: usize = 4096;
 #[derive(Clone)]
 struct Cache {
     transfers: Arc<Semaphore>,
+    transfer_waiters: Arc<Semaphore>,
     store: Arc<RwLock<Store>>,
     slots: Arc<Semaphore>,
     updates: Arc<updates::Queue>,
@@ -324,6 +325,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let cache = Cache {
         transfers: Arc::new(Semaphore::new(4)),
+        transfer_waiters: Arc::new(Semaphore::new(16)),
         store: Arc::new(RwLock::new(store)),
         slots: Arc::new(Semaphore::new(8)),
         updates: Arc::default(),
