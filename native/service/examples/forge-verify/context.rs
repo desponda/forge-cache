@@ -2,7 +2,7 @@ use crate::{Options, process::run};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
-    fs::{self, DirBuilder, File},
+    fs::{self, DirBuilder, File, FileTimes},
     io::{self, Read},
     path::{Path, PathBuf},
     process::Command,
@@ -39,23 +39,36 @@ const STAGE_COPY: [&str; 3] = [
     "/usr/local/bin/forge-service",
 ];
 
-pub fn verify(options: Options) -> Result<(), String> {
-    let isolated = Scratch::new().map_err(|error| format!("create scratch checkout: {error}"))?;
-    let report = check(&options, &isolated.0);
-    if let Some((copied, target)) = isolated.finish(report)? {
-        println!(
-            "offline build-context check passed: {copied} tracked COPY inputs; Rust target={target}"
-        );
-        println!(
-            "Cargo metadata and cargo check --offline --locked passed in an isolated temporary tree"
-        );
-    } else {
-        println!("service Docker build context includes all tracked production inputs");
-    }
-    Ok(())
+enum Report {
+    Static,
+    Rejected(String),
+    Compiled { copied: usize, target: String },
 }
 
-fn check(options: &Options, isolated: &Path) -> Result<Option<(usize, String)>, String> {
+pub fn verify(options: Options) -> Result<bool, String> {
+    let isolated = Scratch::new().map_err(|error| format!("create scratch checkout: {error}"))?;
+    let report = check(&options, &isolated.0);
+    match isolated.finish(report)? {
+        Report::Compiled { copied, target } => {
+            println!(
+                "offline build-context check passed: {copied} tracked COPY inputs; Rust target={target}"
+            );
+            println!(
+                "Cargo metadata and cargo check --offline --locked passed in an isolated temporary tree"
+            );
+        }
+        Report::Static => {
+            println!("service Docker build context includes all tracked production inputs");
+        }
+        Report::Rejected(problems) => {
+            println!("{problems}");
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn check(options: &Options, isolated: &Path) -> Result<Report, String> {
     let root = fs::canonicalize(&options.root)
         .map_err(|error| format!("open checkout {}: {error}", options.root.display()))?;
     let tracked_bytes = run(
@@ -75,15 +88,29 @@ fn check(options: &Options, isolated: &Path) -> Result<Option<(usize, String)>, 
             .unwrap_or_else(|| Path::new(IGNORE_FILE)),
     );
     let rules = parse_rules(&read_control_file(&ignore)?)?;
-    check_required(&tracked, &rules)?;
+    if let Err(problems) = check_required(&tracked, &rules) {
+        return if options.check_only {
+            Ok(Report::Rejected(problems))
+        } else {
+            Err(problems)
+        };
+    }
     if options.check_only {
-        return Ok(None);
+        return Ok(Report::Static);
     }
 
     check_copy_layout(&read_control_file(&root.join(DOCKERFILE))?)?;
     let copied = reconstruct(&root, isolated, &tracked, &rules)?;
     let target = compile(isolated, options)?;
-    Ok(Some((copied, target)))
+    Ok(Report::Compiled { copied, target })
+}
+
+fn control_lines(text: &str) -> impl Iterator<Item = &str> {
+    // Match the line boundaries used by the Python baseline's splitlines().
+    text.split([
+        '\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}',
+    ])
+    .map(str::trim)
 }
 
 fn read_control_file(path: &Path) -> Result<String, String> {
@@ -106,6 +133,7 @@ enum Atom {
     Any,
     Star,
     GlobStar,
+    GlobDirectories,
 }
 
 struct Rule {
@@ -115,7 +143,7 @@ struct Rule {
 
 fn parse_rules(text: &str) -> Result<Vec<Rule>, String> {
     let mut rules = Vec::new();
-    for line in text.lines().map(str::trim) {
+    for line in control_lines(text) {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -128,7 +156,13 @@ fn parse_rules(text: &str) -> Result<Vec<Rule>, String> {
         let mut atoms = Vec::new();
         while let Some(ch) = chars.next() {
             atoms.push(match ch {
-                '*' if chars.next_if_eq(&'*').is_some() => Atom::GlobStar,
+                '*' if chars.next_if_eq(&'*').is_some() => {
+                    if chars.next_if_eq(&'/').is_some() {
+                        Atom::GlobDirectories
+                    } else {
+                        Atom::GlobStar
+                    }
+                }
                 '*' => Atom::Star,
                 '?' => Atom::Any,
                 '[' | ']' | '{' | '}' | '\\' => {
@@ -157,6 +191,18 @@ fn matches(atoms: &[Atom], path: &str) -> bool {
                         _ => ch != '\n',
                     };
                     reaches[index + 1] |= accepts && reaches[index];
+                }
+            }
+            Atom::GlobDirectories => {
+                // '**/' can leave a prefix unchanged or consume through a slash.
+                let mut started = false;
+                for (index, &ch) in chars.iter().enumerate() {
+                    started |= reaches[index];
+                    if ch == '/' {
+                        reaches[index + 1] |= started;
+                    } else if ch == '\n' {
+                        started = false;
+                    }
                 }
             }
             Atom::Any | Atom::Literal(_) => {
@@ -268,9 +314,11 @@ fn docker_words(line: &str) -> Result<Vec<String>, String> {
 
 fn check_copy_layout(text: &str) -> Result<(), String> {
     let mut context = Vec::new();
-    let mut stage = Vec::new();
+    let mut stage_copies = Vec::new();
+    let mut stage = 0;
+    let mut build_run = false;
     let mut pending = String::new();
-    for line in text.lines().map(str::trim) {
+    for line in control_lines(text) {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -283,16 +331,48 @@ fn check_copy_layout(text: &str) -> Result<(), String> {
         let words = docker_words(&pending)?;
         let mut words = words.into_iter();
         if let Some(instruction) = words.next() {
+            if instruction.eq_ignore_ascii_case("from") {
+                stage += 1;
+                if stage == 1 {
+                    let args: Vec<_> = words.collect();
+                    if args.len() < 3
+                        || !args[args.len() - 2].eq_ignore_ascii_case("as")
+                        || !args[args.len() - 1].eq_ignore_ascii_case("build")
+                    {
+                        return Err("the first Dockerfile stage must be named build".into());
+                    }
+                }
+                pending.clear();
+                continue;
+            }
             if instruction.eq_ignore_ascii_case("add") {
                 return Err(
                     "ADD is unsupported; build inputs must use the reviewed COPY layout".into(),
                 );
             }
+            if stage == 1 && instruction.eq_ignore_ascii_case("run") {
+                if context.len() != CONTEXT_COPIES.len() {
+                    return Err(
+                        "both context COPY inputs must precede RUN in the build stage".into(),
+                    );
+                }
+                build_run = true;
+            }
             if instruction.eq_ignore_ascii_case("copy") {
                 let args: Vec<_> = words.collect();
                 match args.len() {
-                    2 => context.push(args),
-                    3 if args[0].starts_with("--from=") => stage.push(args),
+                    2 => {
+                        if stage != 1 || build_run {
+                            return Err("context COPY must precede RUN in the build stage".into());
+                        }
+                        context.push(args);
+                    }
+                    3 if args[0].starts_with("--from=") => {
+                        if stage != 2 {
+                            return Err("stage COPY must be in the final stage".into());
+                        }
+                        stage_copies.push(args);
+                    }
                     _ => return Err(format!("unsupported COPY syntax: {pending}")),
                 }
             }
@@ -301,6 +381,9 @@ fn check_copy_layout(text: &str) -> Result<(), String> {
     }
     if !pending.is_empty() {
         return Err("Dockerfile ends with an incomplete continuation".into());
+    }
+    if stage != 2 || !build_run {
+        return Err("expected a build stage with RUN and a final runtime stage".into());
     }
     let context_matches = context
         .iter()
@@ -311,9 +394,9 @@ fn check_copy_layout(text: &str) -> Result<(), String> {
             "context COPY layout changed: expected {CONTEXT_COPIES:?}, got {context:?}"
         ));
     }
-    if stage.len() != 1 || stage[0] != STAGE_COPY {
+    if stage_copies.len() != 1 || stage_copies[0] != STAGE_COPY {
         return Err(format!(
-            "stage COPY layout changed: expected {STAGE_COPY:?}, got {stage:?}"
+            "stage COPY layout changed: expected {STAGE_COPY:?}, got {stage_copies:?}"
         ));
     }
     Ok(())
@@ -396,6 +479,11 @@ fn copy_input(
             "tracked inputs exceed the 256 MiB copy limit",
         ));
     }
+    output.set_times(
+        FileTimes::new()
+            .set_accessed(entry.accessed()?)
+            .set_modified(entry.modified()?),
+    )?;
     output.set_permissions(entry.permissions())?;
     Ok(copied)
 }
@@ -413,7 +501,7 @@ fn rust_command(program: impl AsRef<std::ffi::OsStr>, directory: &Path) -> Comma
 fn select_target(
     explicit: Option<&str>,
     mut tool: impl FnMut(&str, &[&str]) -> Result<String, String>,
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
     let host = match explicit {
         Some(_) => None,
         None => {
@@ -424,7 +512,7 @@ fn select_target(
                 .filter(|host| !host.is_empty())
                 .ok_or("rustc -vV did not report the host target")?;
             if host.contains("-linux-") {
-                return Ok(host.to_owned());
+                return Ok((host.to_owned(), false));
             }
             Some(host.to_owned())
         }
@@ -436,7 +524,7 @@ fn select_target(
     };
     let targets = tool("rustup", &["target", "list", "--installed"])?;
     if targets.lines().any(|installed| installed == target) {
-        return Ok(target);
+        return Ok((target, true));
     }
     let reason = format!("{target:?} is not installed locally; no target will be downloaded");
     match host {
@@ -446,7 +534,7 @@ fn select_target(
 }
 
 fn compile(directory: &Path, options: &Options) -> Result<String, String> {
-    let target = select_target(options.target.as_deref(), |program, args| {
+    let (target, pass_target_flag) = select_target(options.target.as_deref(), |program, args| {
         let output = run(
             rust_command(program, directory).args(args),
             Duration::from_secs(10),
@@ -487,21 +575,15 @@ fn compile(directory: &Path, options: &Options) -> Result<String, String> {
     if !has_service {
         return Err("Cargo metadata did not resolve the forge-service package".into());
     }
-    run(
-        cargo()
-            .args([
-                "check",
-                "--offline",
-                "--locked",
-                "--bin",
-                "forge-service",
-                "--target",
-                &target,
-            ])
-            .arg("--manifest-path")
-            .arg(manifest),
-        options.timeout,
-    )?;
+    let mut check = cargo();
+    check
+        .args(["check", "--offline", "--locked", "--manifest-path"])
+        .arg(manifest)
+        .args(["--bin", "forge-service"]);
+    if pass_target_flag {
+        check.args(["--target", &target]);
+    }
+    run(&mut check, options.timeout)?;
     Ok(target)
 }
 

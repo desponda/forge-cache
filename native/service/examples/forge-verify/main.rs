@@ -36,13 +36,18 @@ impl Options {
             check_only: false,
         };
         while let Some(arg) = args.next() {
-            let flag = arg.to_str().ok_or("option is not valid UTF-8")?;
+            let arg = arg.to_str().ok_or("option is not valid UTF-8")?;
+            let (flag, inline) = match arg.split_once('=') {
+                Some((flag, value)) => (flag, Some(value)),
+                None => (arg, None),
+            };
             match flag {
-                "--help" | "-h" => return Ok(None),
-                "--check-only" => options.check_only = true,
+                "--help" | "-h" if inline.is_none() => return Ok(None),
+                "--check-only" if inline.is_none() => options.check_only = true,
                 "--root" | "--ignore" | "--cargo" | "--target" | "--timeout" => {
-                    let value = args
-                        .next()
+                    let value = inline
+                        .map(OsString::from)
+                        .or_else(|| args.next())
                         .ok_or_else(|| format!("{flag} requires a value"))?;
                     match flag {
                         "--root" => options.root = value.into(),
@@ -90,10 +95,16 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let check_only = options.check_only;
     match context::verify(options) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(error) if check_only => {
+            eprintln!("service context check: {error}");
+            ExitCode::from(2)
+        }
         Err(error) => {
-            eprintln!("context check failed: {error}");
+            eprintln!("offline build-context check failed: {error}");
             ExitCode::FAILURE
         }
     }

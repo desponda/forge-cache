@@ -56,6 +56,14 @@ fn fixture() -> (Scratch, BTreeSet<&'static str>, BTreeSet<&'static str>) {
 fn copies_only_tracked_allowlisted_inputs_with_exact_contents() {
     let (checkout, tracked, expected) = fixture();
     let destination = Scratch::new().unwrap();
+    let timestamp = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    let input = "native/service/ui/app.js";
+    File::options()
+        .write(true)
+        .open(checkout.0.join(input))
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(timestamp))
+        .unwrap();
     let rules = parse_rules(IGNORE).unwrap();
     check_required(&tracked, &rules).unwrap();
     check_copy_layout(DOCKER).unwrap();
@@ -69,6 +77,13 @@ fn copies_only_tracked_allowlisted_inputs_with_exact_contents() {
     }
     assert!(!destination.0.join("proto/untracked.proto").exists());
     assert!(!destination.0.join("native/service/ignored.tmp").exists());
+    assert_eq!(
+        fs::metadata(destination.0.join(input))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        timestamp,
+    );
 }
 
 #[test]
@@ -120,12 +135,25 @@ fn matching_is_anchored_and_the_last_path_or_ancestor_rule_wins() {
 
     let rules = parse_rules("**\n!native/**/*.rs").unwrap();
     assert!(included("native/a/b/entry.rs", &rules));
-    assert!(!included("native/entry.rs", &rules));
+    assert!(included("native/entry.rs", &rules));
     assert!(!included("native/dir/entry.rs.tmp", &rules));
 
     for invalid in ["proto/[a-z]", "proto/{x,y}", "proto/\\x", "!/"] {
         assert!(parse_rules(invalid).is_err(), "{invalid}");
     }
+}
+
+#[test]
+fn directory_globstar_excludes_top_level_and_nested_inputs() {
+    let rules = parse_rules(&format!("{IGNORE}\nnative/service/src/**/main.rs\n")).unwrap();
+    let mut tracked = BTreeSet::from(REQUIRED_FILES);
+    tracked.insert("native/service/src/nested/deep/main.rs");
+    tracked.insert("native/service/src/not-main.rs");
+    tracked.insert("native/service/src/nested/main.rs.keep.rs");
+    assert_eq!(
+        check_required(&tracked, &rules).unwrap_err(),
+        "excluded required Docker build inputs:\n  native/service/src/main.rs\n  native/service/src/nested/deep/main.rs"
+    );
 }
 
 #[test]
@@ -135,6 +163,18 @@ fn accepts_reviewed_copy_layout_with_quoting_and_continuation() {
         "copy 'proto/' \\\n# comment\nproto/ # comment",
     ))
     .unwrap();
+}
+
+#[test]
+fn accepts_carriage_return_control_files() {
+    let ignore = format!("{IGNORE}\nproto/google/bytestream/\n").replace('\n', "\r");
+    let rules = parse_rules(&ignore).unwrap();
+    assert!(!included(
+        "proto/google/bytestream/bytestream.proto",
+        &rules
+    ));
+    assert!(included("proto/google/rpc/status.proto", &rules));
+    check_copy_layout(&DOCKER.replace('\n', "\r")).unwrap();
 }
 
 #[test]
@@ -169,6 +209,33 @@ fn rejects_copy_layout_changes_and_malformed_instructions() {
             check_copy_layout(&file).unwrap_err().contains(expected),
             "{file}"
         );
+    }
+}
+
+#[test]
+fn rejects_copies_outside_their_reviewed_stages_or_after_the_build() {
+    let reversed = DOCKER.replace(
+        "COPY proto/ proto/\nRUN cargo build",
+        "RUN cargo build\nCOPY proto/ proto/",
+    );
+    let runtime_proto = DOCKER.replace(
+        "COPY proto/ proto/\nRUN cargo build\nFROM debian:local",
+        "RUN cargo build\nFROM debian:local\nCOPY proto/ proto/",
+    );
+    let early_stage_copy = DOCKER.replace(
+        "FROM debian:local\nCOPY --from=build /forge-service /usr/local/bin/forge-service",
+        "COPY --from=build /forge-service /usr/local/bin/forge-service\nFROM debian:local",
+    );
+    let extra_stage = format!("{DOCKER}FROM debian:another\n");
+    let different_build_stage = DOCKER.replace("AS build", "AS different");
+    for file in [
+        reversed,
+        runtime_proto,
+        early_stage_copy,
+        extra_stage,
+        different_build_stage,
+    ] {
+        assert!(check_copy_layout(&file).is_err(), "{file}");
     }
 }
 
@@ -250,13 +317,16 @@ fn linux_host_needs_no_target_lookup_and_cross_targets_must_be_installed() {
             Ok(format!("host: {linux}\n"))
         })
         .unwrap(),
-        linux
+        (linux.into(), false)
     );
     assert_eq!(
         resolve(None, mac, &format!("{mac}\r\n{linux}\r\n")).unwrap(),
-        linux
+        (linux.into(), true)
     );
-    assert_eq!(resolve(Some(linux), mac, linux).unwrap(), linux);
+    assert_eq!(
+        resolve(Some(linux), mac, linux).unwrap(),
+        (linux.into(), true)
+    );
     assert!(
         resolve(Some(linux), mac, mac)
             .unwrap_err()
