@@ -36,7 +36,7 @@ The quick profile and eight unit tests passed in a private ARM64 Linux 7.3.9 VM 
 
 ## Integrated paired trials
 
-On ARM64 Linux 7.3.9, four vCPUs, tmpfs, Rust 1.101.0, run the default command with `--isolated-loopback`. The integrated service build used the production changes in this PR over `9b8bce6` (release SHA-256 `b65edea34707aa3f453707a3992e885f3fd60aaabd88f6a954884506d9cb69c4`). All ten trials verified their actions, missing-output rejection and replica contents. Each cell shows median (minimum–maximum) across five trials per mode. RX and ticks cover 16 requests per phase.
+On ARM64 Linux 7.3.9, four vCPUs, tmpfs, Rust 1.101.0, run the default command with `--isolated-loopback`. The first integrated service build at `3fc2a3d`, before stricter receipt framing, ran over `9b8bce6` (release SHA-256 `b65edea34707aa3f453707a3992e885f3fd60aaabd88f6a954884506d9cb69c4`). All ten trials verified their actions, missing-output rejection and replica contents. Each cell shows median (minimum–maximum) across five trials per mode. RX and ticks cover 16 requests per phase.
 
 | Phase | RX bytes | p50 ms | p95 ms | Authority ticks | Sum of owner ticks |
 | --- | ---: | ---: | ---: | ---: | ---: |

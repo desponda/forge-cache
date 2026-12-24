@@ -13,3 +13,7 @@ Publication still checks all required replicas and persists repair obligations w
 ## Evaluation
 
 [Paired trials](../VERIFY_LOAD.md) track interface traffic, CPU placement and latency separately. This shifts work onto the owners. Keep the mode optional pending concurrent and persistent-storage trials.
+
+## Receipt framing
+
+The generated unary client drained a conflicting second message and merged terminal metadata over the initial headers. The wire fixture reproduced an incorrect strict publication. Decode the unary method as a stream under one deadline. Require a single matching initial member pin, exactly one matching entry, clean end of stream and a single successful terminal status without a second identity. Test both acknowledgement policies.

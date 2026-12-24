@@ -43,31 +43,64 @@ pub(super) async fn read_peer(
 // The trusted owner performs a fresh whole-object verification. A compact
 // receipt is valid for this one dependency only. Never use it for blob data.
 async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, Status> {
-    use crate::wire::forge::migration::v1::{
-        Entry, content_verifier_client::ContentVerifierClient,
-    };
+    use crate::incoming::REPLICA;
+    use crate::wire::forge::migration::v1::Entry;
     let expected = peer
         .replica
         .as_ref()
         .ok_or_else(|| Status::failed_precondition("verification requires a pinned owner"))?;
-    let mut client = ContentVerifierClient::new(peer.unary_channel()?)
+    let mut client = tonic::client::Grpc::new(peer.unary_channel()?)
         .max_decoding_message_size(64)
         .max_encoding_message_size(64);
     let request = Entry {
         digest: plan.key.to_vec(),
         size: plan.size as u64,
     };
-    let reply =
-        crate::frontend::owner_reply(client.verify(request), Instant::now() + PEER_TIMEOUT).await?;
-    let values = reply.metadata().get_all(crate::incoming::REPLICA);
-    let mut ids = values.iter();
-    if ids.next().map(|v| v.as_bytes()) != Some(expected.as_bytes())
-        || ids.next().is_some()
-        || reply.get_ref().digest != plan.key
-        || reply.get_ref().size != plan.size as u64
-    {
-        return Err(Status::data_loss("invalid owner verification receipt"));
-    }
+    // A unary decoder drains extra messages and merges headers with trailers.
+    // Read the same RPC as a stream so neither can mask a malformed receipt.
+    let check = async {
+        client
+            .ready()
+            .await
+            .map_err(|_| Status::unavailable("owner unavailable"))?;
+        let reply = client
+            .server_streaming(
+                Request::new(request),
+                hyper::http::uri::PathAndQuery::from_static(
+                    "/forge.migration.v1.ContentVerifier/Verify",
+                ),
+                tonic_prost::ProstCodec::<Entry, Entry>::default(),
+            )
+            .await?;
+        let invalid = || Status::data_loss("invalid owner verification receipt");
+        let pins = reply.metadata().get_all(REPLICA);
+        let mut ids = pins.iter();
+        if reply.metadata().contains_key("grpc-status")
+            || ids.next().map(|v| v.as_encoded_bytes()) != Some(expected.as_bytes())
+            || ids.next().is_some()
+        {
+            return Err(invalid());
+        }
+        let mut body = reply.into_inner();
+        let entry = body.message().await?.ok_or_else(invalid)?;
+        if entry.digest != plan.key
+            || entry.size != plan.size as u64
+            || body.message().await?.is_some()
+        {
+            return Err(invalid());
+        }
+        let trailers = body.trailers().await?.ok_or_else(invalid)?;
+        let statuses = trailers.get_all("grpc-status");
+        let mut statuses = statuses.iter();
+        if trailers.contains_key(REPLICA)
+            || statuses.next().map(|v| v.as_encoded_bytes()) != Some(b"0".as_slice())
+            || statuses.next().is_some()
+        {
+            return Err(invalid());
+        }
+        Ok(Response::new(()))
+    };
+    forward_until(check, Instant::now() + PEER_TIMEOUT).await?;
     Ok(ReadAttempt::Verified)
 }
 
