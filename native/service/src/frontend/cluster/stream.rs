@@ -122,12 +122,11 @@ impl Cluster {
         }
         let mut bytes = Vec::with_capacity(size as usize);
         let mut skipped = false;
-        for peer in self.peers(&key) {
-            if let Err(error) = read_peer(peer, key, size, &mut bytes).await {
-                if self.tolerate_one
-                    && !skipped
-                    && (error.code() == Code::NotFound || super::availability::transient(&error))
-                {
+        let group = self.shard(&key);
+        for (member, peer) in self.shards[group].iter().enumerate() {
+            let read = read_peer(peer, key, size, &mut bytes);
+            if let Err(error) = self.mirror(group, member, &mut skipped, read).await {
+                if self.tolerate_one && !skipped && error.code() == Code::NotFound {
                     skipped = true;
                 } else {
                     return Err(error);
@@ -151,9 +150,7 @@ impl Cluster {
             match read_peer(peer, key, size, &mut bytes).await {
                 Ok(_) => return Ok(bytes),
                 Err(error) => {
-                    if super::availability::transient(&error) {
-                        self.rotation.unavailable(group, member);
-                    }
+                    self.observe_failure(group, member, &error);
                     if error.code() != Code::NotFound && failure.code() != Code::DataLoss {
                         failure = error;
                     }
@@ -209,8 +206,15 @@ impl ByteStream for Cluster {
         });
         // A failed send may leave earlier copies committed. Never replay it.
         let mut skipped = false;
-        for peer in self.peers(&key) {
-            self.accept(write_peer(peer, name.clone(), &payload).await, &mut skipped)?;
+        let group = self.shard(&key);
+        for (member, peer) in self.shards[group].iter().enumerate() {
+            self.mirror(
+                group,
+                member,
+                &mut skipped,
+                write_peer(peer, name.clone(), &payload),
+            )
+            .await?;
         }
         if skipped {
             self.record(vec![(key, committed_size as u64)]).await?;
@@ -225,12 +229,13 @@ impl ByteStream for Cluster {
         let request = request.into_inner();
         let (key, size) = resource(&request.resource_name, true)?;
         let mut skipped = false;
-        for peer in self.peers(&key) {
+        let group = self.shard(&key);
+        for (member, peer) in self.shards[group].iter().enumerate() {
             let mut client =
                 ByteStreamClient::new(peer.unary_channel()?).max_decoding_message_size(128);
             let call = client.query_write_status(request.clone());
-            let result = forward_until(call, Instant::now() + PEER_TIMEOUT).await;
-            let Some(response) = self.accept(result, &mut skipped)? else {
+            let result = forward_until(call, Instant::now() + PEER_TIMEOUT);
+            let Some(response) = self.mirror(group, member, &mut skipped, result).await? else {
                 continue;
             };
             let reply = response.into_inner();

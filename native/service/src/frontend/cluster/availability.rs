@@ -12,20 +12,38 @@ pub(super) fn transient(error: &Status) -> bool {
 }
 
 impl Cluster {
-    // Exactly three calls per group. Never count a missing or malformed
-    // success, overload or a reported integrity failure as an acknowledgement.
-    pub(super) fn accept<T>(
+    // An omitted call consumes the same allowance as a failed call.
+    // Always contact the other two, even if their hints are also set.
+    pub(super) async fn mirror<T>(
         &self,
-        result: Result<T, Status>,
+        group: usize,
+        member: usize,
         skipped: &mut bool,
+        call: impl Future<Output = Result<T, Status>>,
     ) -> Result<Option<T>, Status> {
-        match result {
+        if self.tolerate_one && !*skipped && self.rotation.cooling(group, member) {
+            *skipped = true;
+            return Ok(None);
+        }
+        match call.await {
             Ok(reply) => Ok(Some(reply)),
-            Err(error) if self.tolerate_one && !*skipped && transient(&error) => {
-                *skipped = true;
-                Ok(None)
+            Err(error) => {
+                self.observe_failure(group, member, &error);
+                if self.tolerate_one && !*skipped && transient(&error) {
+                    *skipped = true;
+                    Ok(None)
+                } else {
+                    Err(error)
+                }
             }
-            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn observe_failure(&self, group: usize, member: usize, error: &Status) {
+        match error.code() {
+            Code::DeadlineExceeded => self.rotation.timed_out(group, member),
+            Code::Unavailable => self.rotation.unavailable(group, member),
+            _ => {}
         }
     }
 
