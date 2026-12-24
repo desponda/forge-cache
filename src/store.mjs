@@ -21,19 +21,25 @@ export function* split(data) {
   }
 }
 
-const capacityError = () => Object.assign(RangeError('Payload quota exceeded'),{code:'QUOTA'});
+const capacityError = () => Object.assign(RangeError('Cache quota exceeded'),{code:'QUOTA'});
 
 export class Store {
   #db;
   #queries = new Map();
   #maxBytes;
+  #maxObjects;
+  #maxParts;
   #mode;
   #recent = new Map();
   #admitting=false;
   #writes = {payloadBytes:0, refreshBytes:0, mutations:0};
-  constructor(path, {maxBytes=1024**3, mode='cdc'}={}) {
+  constructor(path, {maxBytes=1024**3, maxObjects=65536, maxParts=262144, mode='cdc'}={}) {
     if (!Number.isSafeInteger(maxBytes) || maxBytes<0) throw RangeError('Invalid payload budget');
     if (!['cdc','whole'].includes(mode)) throw Error('Invalid storage mode');
+    if (!Number.isSafeInteger(maxObjects) || maxObjects<0) throw RangeError('Invalid object budget');
+    if (!Number.isSafeInteger(maxParts) || maxParts<0) throw RangeError('Invalid part budget');
+    this.#maxObjects=maxObjects;
+    this.#maxParts=maxParts;
     this.#maxBytes=maxBytes;
     this.#mode=mode;
     this.#db = new DatabaseSync(path);
@@ -57,9 +63,9 @@ export class Store {
       INSERT OR IGNORE INTO policy VALUES(1,0,0);
       INSERT OR IGNORE INTO counters VALUES(1,0,0);
     `);
-    if (this.#live()>maxBytes) {
+    if (!this.#fits(this.#usage())) {
       this.close();
-      throw RangeError('Existing live payload exceeds budget');
+      throw RangeError('Existing cache exceeds budget');
     }
     // Observe actual payload statements, including rolled-back attempts.
     this.#db.function('observe_write', bytes=>{
@@ -80,25 +86,33 @@ export class Store {
     this.#recent.set(id,true);
     if (this.#recent.size>4096) this.#recent.delete(this.#recent.keys().next().value);
   }
-  #live() {
-    return this.#sql('SELECT coalesce(sum(length(data)),0) AS bytes FROM chunks').get().bytes;
+  #usage() {
+    return this.#sql(`SELECT
+      (SELECT count(*) FROM objects) AS objects,
+      (SELECT count(*) FROM parts) AS parts,
+      coalesce(sum(length(data)),0) AS bytes FROM chunks`).get();
+  }
+  #fits(usage) {
+    return usage.bytes<=this.#maxBytes && usage.objects<=this.#maxObjects && usage.parts<=this.#maxParts;
   }
   #trim(id,kind) {
     const victims=new Set();
     let invalidations=0;
-    let live=this.#live();
-    if (live<=this.#maxBytes) return victims;
+    const usage=this.#usage();
+    if (this.#fits(usage)) return victims;
     const rank=new Map([...this.#recent.keys()].map((id,i)=>[id,i]));
     const rows=this.#sql('SELECT id,kind FROM objects WHERE id<>? ORDER BY id').all(id);
     rows.sort((a,b)=>(rank.get(a.id)??-1)-(rank.get(b.id)??-1));
     const remove=row=>{
-      const parts=this.#sql('SELECT DISTINCT chunk FROM parts WHERE obj=?').all(row.id);
+      const parts=this.#sql('SELECT chunk,count(*) AS refs FROM parts WHERE obj=? GROUP BY chunk').all(row.id);
       this.#sql('DELETE FROM objects WHERE id=?').run(row.id);
-      for (const {chunk} of parts) {
+      usage.objects--;
+      for (const {chunk,refs} of parts) {
+        usage.parts-=refs;
         const freed=this.#sql(`DELETE FROM chunks WHERE id=?
           AND NOT EXISTS(SELECT 1 FROM parts WHERE chunk=?)
           RETURNING length(data) AS bytes`).get(chunk,chunk);
-        if (freed) live-=freed.bytes;
+        if (freed) usage.bytes-=freed.bytes;
       }
       victims.add(row.id);
     };
@@ -116,9 +130,9 @@ export class Store {
           }
         }
       }
-      if (live<=this.#maxBytes) break;
+      if (this.#fits(usage)) break;
     }
-    if (this.#live()>this.#maxBytes) throw capacityError();
+    if (!this.#fits(this.#usage())) throw capacityError();
     this.#sql('UPDATE policy SET evictions=evictions+?,invalidations=invalidations+?')
       .run(victims.size,invalidations);
     return victims;
@@ -144,7 +158,7 @@ export class Store {
     if (kind === 'cas' && key !== hash)
       throw Object.assign(new Error('Digest mismatch'),{code:'DIGEST'});
     if (!['cas','ac'].includes(kind) || !/^[a-f0-9]{64}$/.test(key)) throw Error('Invalid key');
-    if (data.length>this.#maxBytes) throw capacityError();
+    if (this.#maxObjects===0 || data.length>this.#maxBytes) throw capacityError();
     const change=this.#transaction(()=>{
       const old = this.#sql('SELECT id,hash FROM objects WHERE kind=? AND key=?').get(kind,key);
       if (old?.hash === hash) return {id:old.id};
@@ -156,6 +170,7 @@ export class Store {
       let seq=0, added=0;
       const parts=this.#mode==='whole' && data.length ? [data] : split(data);
       for (const part of parts) {
+        if (seq>=this.#maxParts) throw capacityError();
         const chunk = part.length === data.length ? hash : digest(part);
         if (!this.#sql('SELECT 1 FROM chunks WHERE id=?').get(chunk)) {
           this.#sql('INSERT INTO chunks VALUES(?,?)').run(chunk,part);
@@ -205,6 +220,8 @@ export class Store {
       const {chunks,uniqueBytes}=this.#sql('SELECT count(*) AS chunks,coalesce(sum(length(data)),0) AS uniqueBytes FROM chunks').get();
       const {records}=this.#sql("SELECT sum(payload) AS records FROM dbstat WHERE name<>'sqlite_schema'").get();
       return {chunks,uniqueBytes,metadataBytes:records-uniqueBytes,logical,
+        maxObjects:this.#maxObjects, maxParts:this.#maxParts,
+        partCount:objects.reduce((n,o)=>n+o.parts,0),
         maxBytes:this.#maxBytes, sharedBytes:logical-uniqueBytes,
         provenance:'unknown', ...this.#sql('SELECT evictions,invalidations FROM policy').get(),
         ...this.#sql('SELECT revision,inserted FROM counters').get(),
