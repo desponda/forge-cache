@@ -9,10 +9,12 @@ import loader from '@grpc/proto-loader';
 
 const [port, pid, ticks] = process.argv.slice(2, 5).map(Number);
 const sequence = process.argv[5];
-assert.ok(process.argv.length === 6 && ['1,16', '16,1', '0'].includes(sequence)
+const concurrent = /^lanes=[0148]$/.test(sequence);
+const lanes = concurrent ? Number(sequence.slice(6)) : 0;
+assert.ok(process.argv.length === 6 && (concurrent || ['1,16', '16,1', '0'].includes(sequence))
   && [port, pid, ticks].every(n => Number.isSafeInteger(n) && n > 0) && port <= 65535,
-'Usage: node tools/admit.mjs PORT SERVER_PID CLK_TCK 1,16|16,1|0');
-const order = sequence.split(',').map(Number);
+'Usage: node tools/admit.mjs PORT SERVER_PID CLK_TCK 1,16|16,1|0|lanes=N');
+const order = concurrent ? [1] : sequence.split(',').map(Number);
 const tickMs = 1000 / ticks;
 const definitions = loader.loadSync('build/bazel/remote/execution/v2/remote_execution.proto', {
   includeDirs: [fileURLToPath(new URL('../proto/', import.meta.url))], longs: String, defaults: true
@@ -21,7 +23,7 @@ const { ContentAddressableStorage } = grpc.loadPackageDefinition(definitions).bu
 const seed = 42, bytes = 60 * 1024;
 const sha = data => createHash('sha256').update(data).digest('hex');
 let state = seed;
-const blobs = Array.from({ length: 144 + 16 * 136 }, () => {
+const blobs = Array.from({ length: concurrent ? 576 : 144 + 16 * 136 }, () => {
   const data = Buffer.alloc(bytes);
   for (let i = 0; i < bytes; i++) {
     state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
@@ -73,18 +75,32 @@ async function rpc(items, put) {
 }
 
 async function measure(width, put) {
-  const source = put ? groups.get(width) : blobs.slice(0, 64);
-  const warm = put ? (width === 16 ? 8 : 16) : 32;
-  const n = put ? 128 : 512;
+  const source = concurrent ? blobs : put ? groups.get(width) : blobs.slice(0, 64);
+  const warm = concurrent ? 64 : put ? (width === 16 ? 8 : 16) : 32;
+  const n = concurrent || !put ? 512 : 128;
   const run = i => {
     const pos = i * width % source.length;
     return rpc(source.slice(pos, pos + width), put);
   };
-  for (let i = 0; i < warm; i++) await run(i);
-  const samples = [];
+  // One channel, one outstanding singleton per lane, fixed input partition.
+  async function phase(offset, count) {
+    const times = new Array(count);
+    await Promise.all(Array.from({ length: lanes }, async (_, lane) => {
+      for (let i = lane; i < count; i += lanes) times[i] = await run(offset + i);
+    }));
+    return times;
+  }
+  if (concurrent) await phase(0, warm);
+  else for (let i = 0; i < warm; i++) await run(i);
+  let samples = [];
   const before = server(), cpu = process.cpuUsage(), start = performance.now();
-  for (let i = 0; i < n; i++) samples.push(await run(warm + i));
+  if (concurrent) samples = await phase(warm, n);
+  else for (let i = 0; i < n; i++) samples.push(await run(warm + i));
   const elapsedMs = performance.now() - start, client = process.cpuUsage(cpu), after = server();
+  const extra = concurrent ? {
+    samplesMs: samples.map(ms => Number(ms.toFixed(6))),
+    serverCpuUsPerPut: 1000 * (after.user - before.user + after.sys - before.sys) * tickMs / n
+  } : {};
   samples.sort((a, b) => a - b);
   const q = p => Number(samples[Math.ceil(n * p) - 1].toFixed(4));
   return {
@@ -93,21 +109,23 @@ async function measure(width, put) {
     p50Ms: q(0.50), p95Ms: q(0.95), p99Ms: q(0.99),
     userMs: (after.user - before.user) * tickMs, systemMs: (after.sys - before.sys) * tickMs,
     clientCpuMs: (client.user + client.system) / 1000,
-    rssBeforeKiB: before.rss, rssAfterKiB: after.rss, lifetimePeakKiB: after.peak
+    rssBeforeKiB: before.rss, rssAfterKiB: after.rss, lifetimePeakKiB: after.peak, ...extra
   };
 }
 
 try {
   const cells = [];
-  if (sequence === '0') {
+  if (sequence === '0' || sequence === 'lanes=0') {
     // Verify every object after a fresh process reopens the same store.
     for (let i = 0; i < blobs.length; i += 16) await rpc(blobs.slice(i, i + 16), false);
+  } else if (concurrent) {
+    cells.push(await measure(1, true));
   } else {
     for (const width of order) cells.push(await measure(width, true));
     cells.push(await measure(1, false));
   }
   console.log(JSON.stringify({ seed, bytes, blobs: blobs.length, node: process.version,
-    order, tickMs, requestHash, cells }));
+    ...(concurrent ? { lanes } : { order }), tickMs, requestHash, cells }));
 } finally {
   cas.close();
 }
