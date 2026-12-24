@@ -1,0 +1,108 @@
+{{- if contains "." .Release.Name -}}
+  {{- fail "Use a release name without dots for the headless Service" -}}
+{{- end -}}
+{{- if not .Values.storage.existingClaim -}}
+  {{- $size := .Values.storage.size -}}
+  {{- $units := dict "Mi" 1 "Gi" 1024 "Ti" 1048576 -}}
+  {{- $capacity := mul (regexFind "^[0-9]+" $size) (get $units (regexFind "..$" $size)) -}}
+  {{- if ge (int64 .Values.cache.maxMiB) $capacity -}}
+    {{- fail "cache.maxMiB must leave free space in storage.size for SQLite metadata and WAL" -}}
+  {{- end -}}
+{{- end -}}
+{{- $name := printf "forge-%s" .Release.Name -}}
+{{- $labels := dict "app.kubernetes.io/name" "forge-cache" "app.kubernetes.io/instance" .Release.Name -}}
+# Governing headless Service for StatefulSet identity. Neither listener binds the pod IP.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels: {{ $labels | toJson }}
+spec:
+  clusterIP: None
+  selector: {{ $labels | toJson }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels: {{ $labels | toJson }}
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  selector:
+    matchLabels: {{ $labels | toJson }}
+  template:
+    metadata:
+      labels: {{ $labels | toJson }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector: {{ merge (dict "kubernetes.io/os" "linux") .Values.nodeSelector | toJson }}
+      {{- with .Values.tolerations }}
+      tolerations: {{ . | toJson }}
+      {{- end }}
+      {{- with .Values.image.pullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cache
+          image: {{ .Values.image.ref | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          env:
+            - name: FORGE_MAX_BYTES
+              value: {{ mul .Values.cache.maxMiB 1048576 | quote }}
+            - name: FORGE_MAX_OBJECTS
+              value: {{ int64 .Values.cache.maxObjects | quote }}
+            - name: FORGE_MAX_PARTS
+              value: {{ int64 .Values.cache.maxParts | quote }}
+          readinessProbe:
+            exec:
+              command:
+                - node
+                - -e
+                - |
+                  for (const port of [9091, 9092]) {
+                    const socket = require('node:net').connect(port, '127.0.0.1', () => socket.destroy());
+                    socket.on('error', () => process.exit(1));
+                  }
+            timeoutSeconds: 5
+            periodSeconds: 15
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      {{- if .Values.storage.existingClaim }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ .Values.storage.existingClaim | quote }}
+      {{- else }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.storage.className }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.storage.size | quote }}
+      {{- end }}

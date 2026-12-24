@@ -27,6 +27,11 @@ jobs:
           package-manager-cache: false
       - run: npm ci --ignore-scripts
       - run: node --test
+      - name: Render the Kubernetes chart offline
+        if: runner.os == 'Linux'
+        run: |
+          helm version
+          /usr/bin/python3 scripts/check-chart.py
       - name: Native storage compatibility
         if: runner.os == 'Linux'
         working-directory: native
