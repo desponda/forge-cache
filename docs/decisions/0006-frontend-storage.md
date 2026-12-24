@@ -19,7 +19,7 @@ A Kubernetes Service can balance equivalent frontends. Balancing independent sto
 
 Run `forge-service DIR 9092` and, in another process, `forge-service frontend 9092 9093`. Point Bazel at `grpc://127.0.0.1:9093`. Use the same build for both processes. Configure inventory and storage limits only on the owner. A listening frontend connects lazily and can start while the owner is down.
 
-The frontend admits four unary calls to the owner and four ByteStream transfers. Up to 16 transfers may wait for two seconds. One shared channel has eight queue slots and a two-second connect timeout. Owner calls time out after 25 seconds. For streaming reads the relay checks the deadline and remaining range on each poll. A stalled consumer may retain a permit until polling resumes or the stream drops. Uploads buffer up to 16 MiB each through clean EOF before sending 64 KiB frames and checking the committed size. There is no application retry.
+The frontend admits four unary calls to the owner and four ByteStream transfers. Up to 16 transfers may wait for two seconds. One shared channel has eight queue slots and a two-second connect timeout. Owner calls time out after 25 seconds. For streaming reads the relay checks the deadline and remaining range on each poll. A stalled consumer may retain a permit until polling resumes or the stream drops. Uploads buffer up to 16 MiB each through clean EOF before sending 64 KiB frames and checking the committed size. The frontend never retries writes.
 
 The frontend trusts the owner to verify content and forwards no caller credentials. It has no persistent state, retained hits, endpoint authentication or action leases. Use only on a trusted host. The [wire and Bazel checks](../VERIFICATION.md#rust-reapi-service) cover local forwarding and recovery. Cancelling four stalled reads releases all four transfer slots in the scripted owner test. Cancelled uploads, stalled downstream consumers and eviction races still need coverage.
 
@@ -28,6 +28,16 @@ The frontend trusts the owner to verify content and forwards no caller credentia
 Each frontend may cache any authorized shard's immutable bytes. Verify the complete digest and length before admission. Bound bytes, entries, in-flight fills, waiters and response buffers separately. Coalesce concurrent misses locally. A popular object can still cause one cold load per frontend. Measure skew and total origin traffic as frontend count increases.
 
 Authorize each caller before joining a fill or serving a hit. Never cache mutable action results, missing responses or inventory as authoritative state. Keep completed reads out of the serving path until tests establish eviction and revocation semantics, including stale routes, cancellation, corruption and backend loss. Preserve the local store's corruption checks. A cache hit must cause no persistent recency update or payload refresh.
+
+### Sharing singleton batch reads
+
+Enable with `FORGE_SHARE_READS=1` on a frontend. The default is off. The [burst comparison](../VERIFICATION.md#frontend-read-bursts) showed lower owner traffic on repeated keys and extra CPU on distinct keys.
+
+Before sending a singleton BatchReadBlobs request, yield once to runnable tasks. Requests already admitted for the same SHA-256 and size can then share one owner operation. Only the default instance, implicit or explicit SHA-256, no listed compressors and a valid digest within the batch limit qualify. The four unary permits bound participants. No timer delays an isolated read.
+
+Close registration before sending the RPC. A request arriving after dispatch must observe any intervening write or eviction through its own owner lookup. Joining an outstanding miss after a completed upload would violate that rule. If the initiator drops, a waiting caller may start a fresh lookup. A completed error reaches the existing callers only. A weak registration cannot retain a response when the last participant drops.
+
+Check one matching identity response and recompute SHA-256 over successful bytes before sharing. Followers use the same immutable data buffer, with independent gRPC encoding. Owner counters describe physical requests to the owner. No successful or negative response is retained for a future lookup.
 
 ## Interoperability
 

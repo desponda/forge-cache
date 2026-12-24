@@ -1,4 +1,5 @@
-//! Trusted loopback transport to one Forge owner. No local storage or retries.
+//! Trusted loopback transport to one Forge owner. No local storage or write retries.
+mod batch;
 mod stream;
 
 use crate::api::{
@@ -18,6 +19,7 @@ use tonic::{Code, Request, Response, Status, transport::Channel};
 struct Frontend {
     channel: Channel,
     unary: Arc<Semaphore>,
+    pending: Option<Arc<batch::Pending>>,
     transfers: Arc<Semaphore>,
     transfer_waiters: Arc<Semaphore>,
 }
@@ -49,6 +51,11 @@ pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
     let frontend = Frontend {
         channel,
         unary: Arc::new(Semaphore::new(4)),
+        pending: match crate::limit("FORGE_SHARE_READS", 0)? {
+            0 => None,
+            1 => Some(Arc::default()),
+            _ => return Err("FORGE_SHARE_READS must be 0 or 1".into()),
+        },
         transfers: Arc::new(Semaphore::new(4)),
         transfer_waiters: Arc::new(Semaphore::new(16)),
     };
@@ -123,7 +130,7 @@ impl ContentAddressableStorage for Frontend {
         request: Request<api::BatchReadBlobsRequest>,
     ) -> Result<Response<api::BatchReadBlobsResponse>, Status> {
         let _permit = self.unary_permit()?;
-        forward(self.cas().batch_read_blobs(request.into_inner())).await
+        self.read_batch(request.into_inner()).await
     }
 
     async fn batch_update_blobs(

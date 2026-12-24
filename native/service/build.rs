@@ -11,6 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_prost_build::configure()
         .build_client(true)
         .bytes(".google.bytestream.ReadResponse.data")
+        .bytes(".build.bazel.remote.execution.v2.BatchReadBlobsResponse.Response.data")
         .codec_path("crate::codec::BatchCodec")
         .generate_default_stubs(true)
         .include_file("api.rs")
