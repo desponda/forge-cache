@@ -114,3 +114,7 @@ An initial dedicated writer improved eight-lane throughput but reduced single-la
 | 8 | 439 → 740 | 15.80 → 8.86 | 31.83 → 17.99 | 52.41 → 29.43 | 1,143 → 713 |
 
 All 20,736 reopened objects matched. Single-lane throughput ranges overlap. The worst eight-lane trial regressed from 66.98 to 119.72 ms p99. Median peak server RSS at eight lanes increased from 8,838 to 9,544 KiB. Investigate tail variability under sustained contention before extrapolating to deployment hardware.
+
+## Short payload write
+
+On Linux run `node scripts/native-fsize.mjs native/service/target/debug/forge-service`. The test uses Bash and util-linux prlimit on a disposable child process. The configured file size limit permits a 3 MiB acknowledged prefix plus 393,216 bytes of an interrupted four-item upload. Check that the prefix survives, no interrupted item is visible, and the abandoned suffix remains charged until [offline trim](decisions/0005-offline-eviction.md). A repeated trim must reclaim zero. All retries must survive reopening. This injects EFBIG after a short write. It does not simulate a full disk or a failed index sync.
