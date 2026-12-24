@@ -210,6 +210,6 @@ mod tests {
 }
 
 mod admission;
-pub(crate) use admission::AdmissionLayer;
+pub(crate) use admission::{AdmissionLayer, charge_body};
 #[cfg(test)]
 mod admission_tests;

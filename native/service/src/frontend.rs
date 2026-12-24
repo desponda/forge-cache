@@ -72,16 +72,48 @@ impl Frontend {
         }
     }
 
-    fn unary_permit(&self) -> Result<OwnedSemaphorePermit, Status> {
-        self.unary
+    fn unary_channel(&self) -> Result<UnaryChannel, Status> {
+        let permit = self
+            .unary
             .clone()
             .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("frontend busy"))
+            .map_err(|_| Status::resource_exhausted("owner unary queue full"))?;
+        Ok(UnaryChannel {
+            channel: self.channel.clone(),
+            permit: Arc::new(permit),
+        })
     }
 
-    fn cas(&self) -> ContentAddressableStorageClient<Channel> {
-        ContentAddressableStorageClient::new(self.channel.clone())
-            .max_decoding_message_size(8 << 20)
+    fn cas(&self) -> Result<ContentAddressableStorageClient<UnaryChannel>, Status> {
+        Ok(ContentAddressableStorageClient::new(self.unary_channel()?)
+            .max_decoding_message_size(8 << 20))
+    }
+}
+
+// An early owner response can leave the HTTP/2 sender alive. Share one
+// permit between the generated client and all outstanding request bytes.
+struct UnaryChannel {
+    channel: Channel,
+    permit: Arc<OwnedSemaphorePermit>,
+}
+
+type HttpRequest = hyper::Request<tonic::body::Body>;
+
+impl tower::Service<HttpRequest> for UnaryChannel {
+    type Response = <Channel as tower::Service<HttpRequest>>::Response;
+    type Error = tonic::transport::Error;
+    type Future = <Channel as tower::Service<HttpRequest>>::Future;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.channel.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: HttpRequest) -> Self::Future {
+        self.channel
+            .call(request.map(|body| crate::incoming::charge_body(body, self.permit.clone())))
     }
 }
 
@@ -121,9 +153,8 @@ impl Capabilities for Frontend {
         &self,
         request: Request<api::GetCapabilitiesRequest>,
     ) -> Result<Response<api::ServerCapabilities>, Status> {
-        let _permit = self.unary_permit()?;
         forward(
-            CapabilitiesClient::new(self.channel.clone())
+            CapabilitiesClient::new(self.unary_channel()?)
                 .max_decoding_message_size(4096)
                 .get_capabilities(request.into_inner()),
         )
@@ -137,15 +168,13 @@ impl ContentAddressableStorage for Frontend {
         &self,
         request: Request<api::FindMissingBlobsRequest>,
     ) -> Result<Response<api::FindMissingBlobsResponse>, Status> {
-        let _permit = self.unary_permit()?;
-        forward(self.cas().find_missing_blobs(request.into_inner())).await
+        forward(self.cas()?.find_missing_blobs(request.into_inner())).await
     }
 
     async fn batch_read_blobs(
         &self,
         request: Request<api::BatchReadBlobsRequest>,
     ) -> Result<Response<api::BatchReadBlobsResponse>, Status> {
-        let _permit = self.unary_permit()?;
         self.read_batch(request.into_inner()).await
     }
 
@@ -153,8 +182,7 @@ impl ContentAddressableStorage for Frontend {
         &self,
         request: Request<api::BatchUpdateBlobsRequest>,
     ) -> Result<Response<api::BatchUpdateBlobsResponse>, Status> {
-        let _permit = self.unary_permit()?;
-        forward(self.cas().batch_update_blobs(request.into_inner())).await
+        forward(self.cas()?.batch_update_blobs(request.into_inner())).await
     }
 }
 
@@ -164,9 +192,8 @@ impl ActionCache for Frontend {
         &self,
         request: Request<api::GetActionResultRequest>,
     ) -> Result<Response<api::ActionResult>, Status> {
-        let _permit = self.unary_permit()?;
         forward(
-            ActionCacheClient::new(self.channel.clone()).get_action_result(request.into_inner()),
+            ActionCacheClient::new(self.unary_channel()?).get_action_result(request.into_inner()),
         )
         .await
     }
@@ -175,9 +202,9 @@ impl ActionCache for Frontend {
         &self,
         request: Request<api::UpdateActionResultRequest>,
     ) -> Result<Response<api::ActionResult>, Status> {
-        let _permit = self.unary_permit()?;
         forward(
-            ActionCacheClient::new(self.channel.clone()).update_action_result(request.into_inner()),
+            ActionCacheClient::new(self.unary_channel()?)
+                .update_action_result(request.into_inner()),
         )
         .await
     }
