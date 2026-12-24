@@ -7,7 +7,7 @@ use std::{
     fs::{self, DirBuilder, File},
     io::{self, ErrorKind, Read},
     net::{Ipv4Addr, SocketAddrV4},
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
@@ -30,7 +30,7 @@ const SHARED: &[&str] = &[
 
 pub(crate) fn run(owner: &Path, bazel: &Path, jobs: u8) -> Result<()> {
     let owner = executable(owner)?;
-    let bazel = executable(bazel)?;
+    let bazel = standalone_bazel(bazel)?;
     run_in(&env::temp_dir(), &owner, &bazel, jobs)
 }
 
@@ -57,16 +57,48 @@ fn executable(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub(crate) struct Scratch(PathBuf);
+fn standalone_bazel(path: &Path) -> Result<PathBuf> {
+    let executable = executable(path)?;
+    // A Bazelisk alias can download on --version. Require the installed
+    // standalone binary and refuse the usual launcher paths before spawn.
+    let launcher = [path, executable.as_path()]
+        .iter()
+        .filter_map(|path| path.file_name())
+        .any(|part| {
+            let name = part.to_string_lossy().to_ascii_lowercase();
+            name == "bazelisk" || name.starts_with("bazelisk-") || name == "bazelisk.exe"
+        });
+    if launcher || read_prefix(&executable, 2)? == b"#!" {
+        return Err(format!(
+            "{} is a launcher; pass the installed standalone Bazel binary",
+            path.display()
+        ));
+    }
+    Ok(executable)
+}
+
+pub(crate) struct Scratch {
+    path: PathBuf,
+    directory: File,
+}
 
 impl Scratch {
     pub(crate) fn new(parent: &Path) -> Result<Self> {
+        let parent = parent
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", parent.display()))?;
         static NEXT: AtomicU64 = AtomicU64::new(0);
         for _ in 0..64 {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = parent.join(format!("forge-bazel-evidence-{}-{id}", std::process::id()));
             match DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Ok(Self(path)),
+                Ok(()) => {
+                    let directory = File::open(&path).map_err(|e| {
+                        let _ = fs::remove_dir(&path);
+                        format!("{}: {e}", path.display())
+                    })?;
+                    return Ok(Self { path, directory });
+                }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(format!("{}: {e}", path.display())),
             }
@@ -78,23 +110,47 @@ impl Scratch {
     }
 
     pub(crate) fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 
     fn remove(self) -> Result<()> {
         self.clean()
-            .map_err(|e| format!("clean {}: {e}", self.0.display()))
+            .map_err(|e| format!("clean {}: {e}", self.path.display()))
     }
 
     fn clean(&self) -> io::Result<()> {
-        match fs::remove_dir_all(&self.0) {
+        if !self.still_owned()? {
+            return Ok(());
+        }
+        match fs::remove_dir_all(&self.path) {
             Err(error) if error.kind() == ErrorKind::PermissionDenied => {
                 // A killed Bazel sandbox can leave read-only directories in the private tree.
-                make_directories_removable(&self.0)?;
-                fs::remove_dir_all(&self.0)
+                if self.still_owned()? {
+                    make_directories_removable(&self.path)?;
+                    fs::remove_dir_all(&self.path)?;
+                }
+                Ok(())
             }
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
             result => result,
+        }
+    }
+
+    fn still_owned(&self) -> io::Result<bool> {
+        // Keep the original inode pinned until cleanup. The canonical parent
+        // and private scratch are trusted local paths, quiescent after shutdown.
+        let original = self.directory.metadata()?;
+        match fs::symlink_metadata(&self.path) {
+            Ok(current)
+                if current.is_dir()
+                    && current.dev() == original.dev()
+                    && current.ino() == original.ino() =>
+            {
+                Ok(true)
+            }
+            Ok(_) => Err(io::Error::other("scratch directory was replaced")),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
         }
     }
 }
@@ -144,18 +200,24 @@ fn run_scenario(root: &Path, owner: &Path, bazel: &Path, jobs: u8) -> Result<()>
     evidence::create_fixture(root)?;
 
     let version_log = root.join("bazel-version.log");
+    let version_errors = root.join("bazel-version.stderr");
     let mut version = command(bazel, root);
     version.arg("--version");
-    Process::start(version, "Bazel version check", &version_log, None)?.finish(
-        STARTUP_TIMEOUT,
+    Process::start(
+        version,
+        "Bazel version check",
         &version_log,
-        || Ok(()),
-    )?;
+        Some(&version_errors),
+    )?
+    .finish(STARTUP_TIMEOUT, || Ok(()))?;
     let actual = read_prefix(&version_log, 64)?;
     if actual.strip_suffix(b"\n") != Some(b"bazel 7.6.1") {
-        return Err(format!(
-            "expected Bazel 7.6.1, got {:?}",
-            String::from_utf8_lossy(&actual)
+        return Err(process::with_log(
+            format!(
+                "expected Bazel 7.6.1, got {:?}",
+                String::from_utf8_lossy(&actual)
+            ),
+            &version_errors,
         ));
     }
 
@@ -170,18 +232,14 @@ fn run_scenario(root: &Path, owner: &Path, bazel: &Path, jobs: u8) -> Result<()>
         Some(&owner_log),
     )?;
     let result = (|| {
-        let address = wait_for_address(&mut owner, &owner_stdout, &owner_log, STARTUP_TIMEOUT)?;
+        let address = wait_for_address(&mut owner, &owner_stdout, STARTUP_TIMEOUT)?;
         let replay = Replay {
             root,
             bazel,
             address,
             jobs,
         };
-        let mut check_owner = || {
-            owner.require_running()?;
-            process::check_log_limit(&owner_log)?;
-            process::check_log_limit(&owner_stdout)
-        };
+        let mut check_owner = || owner.require_running();
         replay.build("cold", false, BUNDLES, &mut check_owner)?;
         replay.build("warm", false, &[], &mut check_owner)?;
         replay.build("extended", true, INDEXES, &mut check_owner)?;
@@ -208,16 +266,10 @@ fn read_prefix(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-fn wait_for_address(
-    owner: &mut Process,
-    stdout: &Path,
-    stderr: &Path,
-    timeout: Duration,
-) -> Result<SocketAddrV4> {
+fn wait_for_address(owner: &mut Process, stdout: &Path, timeout: Duration) -> Result<SocketAddrV4> {
     let deadline = Instant::now() + timeout;
     loop {
         owner.require_running()?;
-        process::check_log_limit(stderr)?;
         let bytes = read_prefix(stdout, ADDRESS_LIMIT + 1)?;
         if bytes.len() as u64 > ADDRESS_LIMIT || bytes.contains(&b'\n') {
             return parse_address(&bytes);
@@ -297,11 +349,7 @@ impl Replay<'_> {
         command.arg("//:all");
 
         let name = format!("{phase} Bazel build");
-        Process::start(command, &name, &output, None)?.finish(
-            BUILD_TIMEOUT,
-            &output,
-            check_owner,
-        )?;
+        Process::start(command, &name, &output, None)?.finish(BUILD_TIMEOUT, check_owner)?;
         let misses: Vec<_> = misses.iter().map(|miss| (*miss).to_owned()).collect();
         let report = evidence::verify(self.root, phase, index, &misses)
             .map_err(|e| process::with_log(format!("{phase}: {e}"), &output))?;

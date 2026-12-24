@@ -169,7 +169,7 @@ fn partial_startup_and_build_timeout_are_bounded() {
     let stderr = temp.path().join("errors");
     let mut child = Process::start(Command::new(owner), "owner", &stdout, Some(&stderr)).unwrap();
     let timeout = Duration::from_millis(150);
-    let error = wait_for_address(&mut child, &stdout, &stderr, timeout).unwrap_err();
+    let error = wait_for_address(&mut child, &stdout, timeout).unwrap_err();
     assert!(error.contains("startup timed out"), "{error}");
     child.stop().unwrap();
     assert!(child.poll().unwrap().is_some());
@@ -184,7 +184,7 @@ fn partial_startup_and_build_timeout_are_bounded() {
     command.current_dir(temp.path());
     let mut build = Process::start(command, "slow build", &log, None).unwrap();
     let error = build
-        .finish(Duration::from_millis(500), &log, || Ok(()))
+        .finish(Duration::from_millis(500), || Ok(()))
         .unwrap_err();
     assert!(error.contains("timed out"), "{error}");
     assert!(error.contains("slow build"), "{error}");
@@ -229,4 +229,113 @@ fn cleanup_recovers_read_only_directories_without_following_symlinks() {
     scratch.remove().unwrap();
     assert!(!path.exists());
     assert_eq!(fs::read_to_string(sentinel).unwrap(), "untouched");
+}
+
+#[test]
+fn version_stdout_is_independent_of_stderr() {
+    let temp = Scratch::new(&env::temp_dir()).unwrap();
+    let owner = script(temp.path(), "owner", OWNER);
+    let bazel = script(
+        temp.path(),
+        "bazel with spaces",
+        &BAZEL.replace(
+            "printf 'bazel 7.6.1",
+            "printf 'startup diagnostic\\n' >&2\n    printf 'bazel 7.6.1",
+        ),
+    );
+    let parent = temp.path().join("scratch parent with spaces");
+    fs::create_dir(&parent).unwrap();
+    let root = Scratch::new(&parent).unwrap();
+    run_scenario(root.path(), &owner, &bazel, 1).unwrap();
+}
+
+#[test]
+fn cleanup_refuses_a_replaced_scratch_root() {
+    let parent = Scratch::new(&env::temp_dir()).unwrap();
+    let scratch = Scratch::new(parent.path()).unwrap();
+    let path = scratch.path().to_owned();
+    fs::rename(&path, parent.path().join("original")).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("sentinel"), "untouched").unwrap();
+
+    let error = scratch.remove().unwrap_err();
+    assert!(error.contains("scratch directory was replaced"), "{error}");
+    assert_eq!(
+        fs::read_to_string(path.join("sentinel")).unwrap(),
+        "untouched"
+    );
+}
+
+#[test]
+fn launchers_are_refused_and_cached_standalone_paths_can_contain_spaces() {
+    let root = Scratch::new(&env::temp_dir()).unwrap();
+    let launcher = script(root.path(), "launcher", "exit 99");
+    assert!(
+        standalone_bazel(&launcher)
+            .unwrap_err()
+            .contains("standalone")
+    );
+
+    let bazelisk = root.path().join("bazelisk-linux-arm64");
+    fs::copy("/bin/sh", &bazelisk).unwrap();
+    let alias = root.path().join("bazel");
+    symlink(&bazelisk, &alias).unwrap();
+    assert!(standalone_bazel(&alias).unwrap_err().contains("standalone"));
+
+    let cache = root.path().join("bazelisk/downloads/with spaces");
+    fs::create_dir_all(&cache).unwrap();
+    let standalone = cache.join("bazel-7.6.1");
+    fs::copy("/bin/sh", &standalone).unwrap();
+    fs::remove_file(&alias).unwrap();
+    symlink(&standalone, &alias).unwrap();
+    assert_eq!(standalone_bazel(&alias).unwrap(), standalone);
+}
+
+#[test]
+fn stdout_and_stderr_have_independent_hard_capture_limits() {
+    let root = Scratch::new(&env::temp_dir()).unwrap();
+    let program = script(
+        root.path(),
+        "noisy",
+        r#"
+printf 'bounded stdout\n'
+exec dd if=/dev/zero bs=1024 count=2048 >&2
+"#,
+    );
+    let stdout = root.path().join("stdout");
+    let stderr = root.path().join("stderr");
+    let mut process =
+        Process::start(Command::new(program), "noisy", &stdout, Some(&stderr)).unwrap();
+    let error = process
+        .finish(Duration::from_secs(5), || Ok(()))
+        .unwrap_err();
+    assert!(
+        error.contains("capture exceeded 1048576 bytes"),
+        "{error:.200}"
+    );
+    assert_eq!(fs::metadata(&stderr).unwrap().len(), 1024 * 1024);
+    assert_eq!(fs::read_to_string(&stdout).unwrap(), "bounded stdout\n");
+    assert!(process.poll().unwrap().is_some());
+}
+
+#[test]
+fn deadline_kills_a_descendant_after_its_leader_exits() {
+    let root = Scratch::new(&env::temp_dir()).unwrap();
+    let program = script(
+        root.path(),
+        "orphan",
+        "(printf 'descendant online\\n'; sleep 1; : > survivor) & exit 0",
+    );
+    let mut command = Command::new(program);
+    command.current_dir(root.path());
+    let log = root.path().join("log");
+    let mut process = Process::start(command, "orphan", &log, None).unwrap();
+    let error = process
+        .finish(Duration::from_millis(500), || Ok(()))
+        .unwrap_err();
+    assert!(error.contains("timed out"), "{error}");
+    assert!(error.contains("descendant online"), "{error}");
+    assert!(process.poll().unwrap().unwrap().success());
+    std::thread::sleep(Duration::from_millis(1050));
+    assert!(!root.path().join("survivor").exists());
 }
