@@ -13,10 +13,18 @@ GET checks the requested size before reading payload, verifies the chunks and co
 ## Scope and limits
 
 - Linux, IPv4 loopback, trusted local clients only. No authentication, TLS, replication or external service exposure.
-- Default instance, SHA-256, identity encoding. GetCapabilities, FindMissingBlobs, BatchReadBlobs and BatchUpdateBlobs. No action cache, ByteStream, directory traversal, HTTP or inventory yet. Unsupported RPCs return UNIMPLEMENTED.
+- Default instance, SHA-256, identity encoding. GetCapabilities, FindMissingBlobs, BatchReadBlobs and BatchUpdateBlobs. ByteStream and ActionCache support file outputs within the limits below. No directory traversal, HTTP or inventory yet. Unsupported RPCs return UNIMPLEMENTED.
 - Maximum 3 MiB total declared bytes per batch, 4,096 items and 4 MiB incoming gRPC messages. The protocol specifies INVALID_ARGUMENT for excess batch bytes. The Node reference historically returns RESOURCE_EXHAUSTED. Item failures remain independent.
 - Sixteen simultaneous TCP connections, eight streams per connection, eight admitted storage operations and a 30-second RPC timeout. Storage work runs off the async executor. Concurrent readers share the store. An exclusive write holds the lock through sync. These limits do not constitute a process RSS guarantee or protect against untrusted peers.
-- FORGE_MAX_BYTES defaults to 1 GiB of segment length. FORGE_MAX_OBJECTS and FORGE_MAX_PARTS default to 65,536 and 262,144. The index uses a 16 MiB cache target. Its files and temporary space are additional. Measure real space and CPU under churn before sizing a deployment.
+- FORGE_MAX_BYTES defaults to 1 GiB of segment length plus live encoded action bytes. FORGE_MAX_OBJECTS and FORGE_MAX_PARTS default to 65,536 and 262,144. The index uses a 16 MiB cache target. Its files and temporary space are additional. Measure real space and CPU under churn before sizing a deployment.
+
+## Large blobs and action results
+
+Use the pinned [ByteStream schema](../../proto/google/bytestream/bytestream.proto). Four transfers may be in flight. Each upload begins at offset zero, uses at most 16,384 frames and buffers at most 16 MiB of payload. A complete upload needs a final frame and a clean end of stream. QueryWriteStatus reports committed blobs. Interrupted uploads must restart. Reads verify the full object before returning any 64 KiB slices, including for ranges. This keeps corrupt data out of partially successful responses at the cost of full reads.
+
+Action results live inline in redb. SHA-256 binds the serialized bytes to the action digest and declared size. Replacing an action releases its previous logical size in the same transaction. An append-only CAS-backed action log would strand bytes on every replacement. Each entry consumes one object slot and one part slot. Allow at most 1 MiB per result, 4,096 repeated entries across the supported result fields and 64 MiB of distinct file and log dependencies to verify. Directory results and inline output bytes are unsupported. Verify dependencies under the write lock before publication and the read lock before serving. A failed replacement retains the previous value.
+
+Opening the previous CAS-only format is supported. Do not downgrade a store with actions to a CAS-only binary. It cannot account for action quotas. The storage format remains experimental.
 
 ## Verification
 

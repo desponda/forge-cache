@@ -49,28 +49,77 @@ impl<U: Message + Default + 'static> Decoder for BatchDecoder<U> {
     }
 }
 
-// Two bytes can encode an empty repeated message. Limit top-level entries
-// before Prost expands them into a vector. Other RPCs have unrelated schemas.
-fn preflight<U: 'static>(mut wire: &[u8]) -> Result<(), Status> {
-    if ![
+// An empty message costs only two wire bytes. Charge repeated entries before
+// Prost allocates them, sharing one budget across merged singular messages.
+#[derive(Clone, Copy)]
+enum Schema {
+    CasBatch,
+    GetAction,
+    UpdateAction,
+    Result,
+    File,
+    Symlink,
+    Properties,
+    Metadata,
+}
+
+pub(crate) fn preflight<U: 'static>(wire: &[u8]) -> Result<(), Status> {
+    let ty = TypeId::of::<U>();
+    let schema = if ty == TypeId::of::<api::GetActionResultRequest>() {
+        Schema::GetAction
+    } else if ty == TypeId::of::<api::UpdateActionResultRequest>() {
+        Schema::UpdateAction
+    } else if ty == TypeId::of::<api::ActionResult>() {
+        Schema::Result
+    } else if [
         TypeId::of::<api::FindMissingBlobsRequest>(),
         TypeId::of::<api::BatchReadBlobsRequest>(),
         TypeId::of::<api::BatchUpdateBlobsRequest>(),
     ]
-    .contains(&TypeId::of::<U>())
+    .contains(&ty)
     {
+        Schema::CasBatch
+    } else {
         return Ok(());
-    }
+    };
+    let mut remaining = ITEMS;
+    scan(schema, wire, &mut remaining)
+}
+
+// Only descend through known REAPI message fields. The schema below is acyclic.
+fn scan(schema: Schema, mut wire: &[u8], remaining: &mut usize) -> Result<(), Status> {
     let malformed = |_: prost::DecodeError| Status::internal("invalid protobuf frame");
-    let mut count = 0;
     while !wire.is_empty() {
         let (tag, kind) = decode_key(&mut wire).map_err(malformed)?;
-        skip_field(kind, tag, &mut wire, DecodeContext::default()).map_err(malformed)?;
-        if tag == 2 && kind == WireType::LengthDelimited {
-            count += 1;
-            if count > ITEMS {
-                return Err(Status::resource_exhausted("too many entries"));
-            }
+        if kind != WireType::LengthDelimited {
+            skip_field(kind, tag, &mut wire, DecodeContext::default()).map_err(malformed)?;
+            continue;
+        }
+        let len = prost::decode_length_delimiter(&mut wire).map_err(malformed)?;
+        let (value, rest) = wire
+            .split_at_checked(len)
+            .ok_or_else(|| Status::internal("truncated protobuf field"))?;
+        wire = rest;
+        let (repeated, child) = match (schema, tag) {
+            (Schema::CasBatch, 2)
+            | (Schema::GetAction, 5)
+            | (Schema::Result, 3)
+            | (Schema::Properties, 1)
+            | (Schema::Metadata, 11) => (true, None),
+            (Schema::UpdateAction, 3) => (false, Some(Schema::Result)),
+            (Schema::Result, 2) => (true, Some(Schema::File)),
+            (Schema::Result, 10..=12) => (true, Some(Schema::Symlink)),
+            (Schema::Result, 9) => (false, Some(Schema::Metadata)),
+            (Schema::File, 7) | (Schema::Symlink, 4) => (false, Some(Schema::Properties)),
+            _ => continue,
+        };
+        if repeated {
+            *remaining = remaining
+                .checked_sub(1)
+                .ok_or_else(|| Status::resource_exhausted("too many entries"))?;
+        }
+        if let Some(child) = child {
+            scan(child, value, remaining)?;
         }
     }
     Ok(())
@@ -121,5 +170,59 @@ mod tests {
             let result = preflight::<api::BatchReadBlobsRequest>(wire);
             assert_eq!(result.unwrap_err().code(), Code::Internal);
         }
+    }
+
+    // All tags used by these fixtures fit in a one-byte protobuf field key.
+    fn field(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![tag << 3 | 2];
+        prost::encode_length_delimiter(value.len(), &mut bytes).unwrap();
+        bytes.extend_from_slice(value);
+        bytes
+    }
+
+    #[test]
+    fn inline_paths_have_a_separate_request_limit() {
+        let mut wire = field(5, b"x").repeat(ITEMS);
+        wire.extend(field(7, &wire));
+        preflight::<api::GetActionResultRequest>(&wire).unwrap();
+        wire.extend(field(5, b""));
+        assert_eq!(
+            preflight::<api::GetActionResultRequest>(&wire)
+                .unwrap_err()
+                .code(),
+            Code::ResourceExhausted
+        );
+    }
+
+    #[test]
+    fn merged_action_results_share_one_nested_budget() {
+        // OutputDirectory entries leave room for an output and one property.
+        let prefix = field(3, &field(3, &[]).repeat(ITEMS - 2));
+        for (output, properties) in [(2, 7), (10, 4), (11, 4), (12, 4)] {
+            let property = field(properties, &field(1, &[]));
+            let mut wire = prefix.clone();
+            wire.extend(field(3, &field(output, &property)));
+            preflight::<api::UpdateActionResultRequest>(&wire).unwrap();
+            // Execution metadata is singular, but its auxiliary_metadata is repeated.
+            wire.extend(field(3, &field(9, &field(11, &[]))));
+            assert_eq!(
+                preflight::<api::UpdateActionResultRequest>(&wire)
+                    .unwrap_err()
+                    .code(),
+                Code::ResourceExhausted
+            );
+        }
+    }
+
+    #[test]
+    fn opaque_output_bytes_are_not_protobuf_submessages() {
+        let raw = field(2, &[]).repeat(ITEMS + 1);
+        let mut result = field(5, &raw);
+        result.extend(field(2, &field(5, &raw)));
+        result.extend(field(9, &field(11, &field(2, &raw))));
+        result.extend(field(15, &raw));
+        let wire = field(3, &result);
+        preflight::<api::UpdateActionResultRequest>(&wire).unwrap();
+        api::UpdateActionResultRequest::decode(wire.as_slice()).unwrap();
     }
 }

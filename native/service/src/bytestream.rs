@@ -1,0 +1,168 @@
+use crate::wire::google::bytestream::{
+    QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse, WriteRequest,
+    WriteResponse, byte_stream_server::ByteStream,
+};
+use crate::{Cache, api, parse, storage_error};
+use forge_service::store::OBJECT_LIMIT;
+use prost::bytes::Bytes;
+use tonic::{Request, Response, Status, Streaming, codegen::BoxStream};
+
+fn resource(name: &str, upload: bool) -> Result<([u8; 32], u64), Status> {
+    if name.len() > 4096 {
+        return Err(Status::resource_exhausted("resource name too long"));
+    }
+    let bad = || Status::invalid_argument("expected an identity blob in the default instance");
+    let mut parts = name.split('/');
+    if upload && (parts.next() != Some("uploads") || parts.next().is_none_or(str::is_empty)) {
+        return Err(bad());
+    }
+    if parts.next() != Some("blobs") {
+        return Err(bad());
+    }
+    let hash = parts.next().ok_or_else(bad)?;
+    let length = parts.next().ok_or_else(bad)?;
+    if hash.len() != 64
+        || !length.bytes().all(|b| b.is_ascii_digit())
+        || (!upload && parts.next().is_some())
+    {
+        return Err(bad());
+    }
+    parse(&api::Digest {
+        hash: hash.to_owned(),
+        size_bytes: length.parse().map_err(|_| bad())?,
+    })
+}
+
+#[tonic::async_trait]
+impl ByteStream for Cache {
+    async fn read(
+        &self,
+        request: Request<ReadRequest>,
+    ) -> Result<Response<BoxStream<ReadResponse>>, Status> {
+        let r = request.into_inner();
+        let (key, size) = resource(&r.resource_name, false)?;
+        if r.read_offset < 0 || r.read_offset as u64 > size {
+            return Err(Status::out_of_range("offset outside blob"));
+        }
+        if r.read_limit < 0 {
+            return Err(Status::invalid_argument("negative read limit"));
+        }
+        let permit = self
+            .transfers
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("transfer capacity exhausted"))?;
+        let (data, permit) = self
+            .run(move |store| {
+                let db = store
+                    .read()
+                    .map_err(|_| Status::internal("store unavailable"))?;
+                let data = db
+                    .get(key, size)
+                    .map_err(storage_error)?
+                    .ok_or_else(|| Status::not_found("missing blob"))?;
+                Ok((data, permit))
+            })
+            .await?
+            .into_inner();
+        // Verify the complete blob before returning any bytes, even for a range.
+        let start = r.read_offset as usize;
+        let end = if r.read_limit == 0 {
+            data.len()
+        } else {
+            (r.read_offset.saturating_add(r.read_limit) as u64).min(size) as usize
+        };
+        let mut data = Bytes::from(data).slice(start..end);
+        let stream = tokio_stream::iter(std::iter::from_fn(move || {
+            let _hold = &permit;
+            if data.is_empty() {
+                return None;
+            }
+            Some(Ok(ReadResponse {
+                data: data.split_to(data.len().min(65536)),
+            }))
+        }));
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn write(
+        &self,
+        request: Request<Streaming<WriteRequest>>,
+    ) -> Result<Response<WriteResponse>, Status> {
+        let permit = self
+            .transfers
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("transfer capacity exhausted"))?;
+        let mut input = request.into_inner();
+        let mut frame = input
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("empty stream"))?;
+        let name = std::mem::take(&mut frame.resource_name);
+        let (key, size) = resource(&name, true)?;
+        if size > OBJECT_LIMIT as u64 {
+            return Err(Status::resource_exhausted("blob exceeds 16 MiB"));
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
+        let mut frames = 0;
+        loop {
+            frames += 1;
+            if frames > 16384 || frame.resource_name.len() > 4096 {
+                return Err(Status::resource_exhausted("upload frame limit exceeded"));
+            }
+            if !frame.resource_name.is_empty() && frame.resource_name != name {
+                return Err(Status::invalid_argument("upload resource changed"));
+            }
+            if frame.write_offset != bytes.len() as i64 {
+                return Err(Status::out_of_range("unexpected write offset"));
+            }
+            if frame.data.len() > size as usize - bytes.len() {
+                return Err(Status::invalid_argument("excess upload data"));
+            }
+            bytes.extend_from_slice(&frame.data);
+            if frame.finish_write {
+                if bytes.len() as u64 != size || input.message().await?.is_some() {
+                    return Err(Status::invalid_argument("incorrect upload termination"));
+                }
+                break;
+            }
+            frame = input
+                .message()
+                .await?
+                .ok_or_else(|| Status::invalid_argument("unfinished upload"))?;
+        }
+        self.run(move |store| {
+            let _hold = permit;
+            store
+                .write()
+                .map_err(|_| Status::internal("store unavailable"))?
+                .put(key, &bytes)
+                .map_err(storage_error)?;
+            Ok(WriteResponse {
+                committed_size: size as i64,
+            })
+        })
+        .await
+    }
+
+    async fn query_write_status(
+        &self,
+        request: Request<QueryWriteStatusRequest>,
+    ) -> Result<Response<QueryWriteStatusResponse>, Status> {
+        let (key, size) = resource(&request.get_ref().resource_name, true)?;
+        self.run(move |store| {
+            let db = store
+                .read()
+                .map_err(|_| Status::internal("store unavailable"))?;
+            if !db.contains(key, size).map_err(storage_error)? {
+                return Err(Status::not_found("no committed upload"));
+            }
+            Ok(QueryWriteStatusResponse {
+                committed_size: size as i64,
+                complete: true,
+            })
+        })
+        .await
+    }
+}

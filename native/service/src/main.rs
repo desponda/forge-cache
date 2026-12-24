@@ -6,6 +6,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+mod actions;
+mod bytestream;
 mod codec;
 mod incoming;
 use tonic::{Request, Response, Status, transport::Server};
@@ -25,7 +27,9 @@ use wire::google::rpc;
 const BATCH: u64 = 3 * 1024 * 1024;
 const ITEMS: usize = 4096;
 
+#[derive(Clone)]
 struct Cache {
+    transfers: Arc<Semaphore>,
     store: Arc<RwLock<Store>>,
     slots: Arc<Semaphore>,
 }
@@ -233,6 +237,9 @@ impl Capabilities for Versions {
             }),
             cache_capabilities: Some(api::CacheCapabilities {
                 digest_functions: vec![1],
+                action_cache_update_capabilities: Some(api::ActionCacheUpdateCapabilities {
+                    update_enabled: true,
+                }),
                 max_batch_total_size_bytes: BATCH as i64,
                 ..Default::default()
             }),
@@ -265,6 +272,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     println!("{}", listener.local_addr()?);
     let cache = Cache {
+        transfers: Arc::new(Semaphore::new(4)),
         store: Arc::new(RwLock::new(store)),
         slots: Arc::new(Semaphore::new(8)),
     };
@@ -272,6 +280,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .max_concurrent_streams(8)
         .concurrency_limit_per_connection(8)
         .timeout(Duration::from_secs(30))
+        .add_service(
+            wire::google::bytestream::byte_stream_server::ByteStreamServer::new(cache.clone()),
+        )
+        .add_service(
+            api::action_cache_server::ActionCacheServer::new(cache.clone())
+                .max_decoding_message_size(2 << 20),
+        )
         .add_service(CapabilitiesServer::new(Versions))
         .add_service(
             ContentAddressableStorageServer::new(cache)

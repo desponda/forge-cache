@@ -1,7 +1,7 @@
 // Independent REAPI wire checks. Only the test client uses Node.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -14,11 +14,13 @@ import loader from '@grpc/proto-loader';
 
 assert.equal(process.argv.length, 3, 'Usage: node scripts/native-grpc.mjs PATH_TO_BINARY');
 const binary = resolve(process.argv[2]);
-const defs = loader.loadSync('build/bazel/remote/execution/v2/remote_execution.proto', {
+const defs = loader.loadSync(['build/bazel/remote/execution/v2/remote_execution.proto','google/bytestream/bytestream.proto'], {
   includeDirs: [fileURLToPath(new URL('../proto/', import.meta.url))], longs: String, defaults: true
 });
-const { Capabilities, ContentAddressableStorage } =
-  grpc.loadPackageDefinition(defs).build.bazel.remote.execution.v2;
+const services = grpc.loadPackageDefinition(defs);
+const { Capabilities, ContentAddressableStorage, ActionCache } = services.build.bazel.remote.execution.v2;
+const { ByteStream } = services.google.bytestream;
+
 const { OK, INVALID_ARGUMENT, NOT_FOUND, RESOURCE_EXHAUSTED } = grpc.status;
 const limit = 3 * 1024 ** 2;
 const digest = data => ({
@@ -35,6 +37,115 @@ const compressed = { ...blob(Buffer.from('compressed')), compressor: 1 };
 const x = blob(Buffer.alloc(limit / 2, 13));
 const y = blob(Buffer.alloc(limit / 2, 29));
 const extra = blob(Buffer.from('!'));
+
+const streamed = blob(Buffer.concat([x.data, y.data, a.data]));
+const pathFor = d => 'blobs/' + key(d);
+const uploadFor = d => 'uploads/' + randomUUID() + '/' + pathFor(d);
+const uploadName = uploadFor(streamed.digest);
+const pending = uploadFor(missing.digest);
+
+async function checkExtra(connect, deadline, restarted) {
+  const bs = connect(ByteStream), ac = connect(ActionCache);
+  try {
+    await checkStream(bs, deadline, restarted);
+    await checkActions(ac, deadline, restarted);
+  } finally {
+    bs.close();
+    ac.close();
+  }
+}
+
+async function checkStream(bs, deadline, restarted) {
+  const { CANCELLED, OUT_OF_RANGE } = grpc.status;
+  const query = resourceName => promisify(bs.queryWriteStatus.bind(bs))({ resourceName }, deadline());
+  const path = pathFor(streamed.digest);
+  async function read(resourceName, readOffset = 0, readLimit = 0) {
+    const parts = [];
+    for await (const part of bs.read({ resourceName, readOffset, readLimit }, deadline())) {
+      parts.push(part.data);
+    }
+    return Buffer.concat(parts);
+  }
+  function write(frames, cancel = false) {
+    return new Promise((resolve, reject) => {
+      const stream = bs.write(deadline(), (err, reply) => err ? reject(err) : resolve(reply));
+      for (const frame of frames) stream.write(frame);
+      if (cancel) setTimeout(() => stream.cancel(), 50);
+      else stream.end();
+    });
+  }
+  if (!restarted) {
+    await assert.rejects(query(uploadName), { code: NOT_FOUND });
+    await assert.rejects(read(path), { code: NOT_FOUND });
+    await assert.rejects(read('blobs/bad/1'), { code: INVALID_ARGUMENT });
+    await assert.rejects(query(path), { code: INVALID_ARGUMENT });
+    const first = { resourceName: pending, data: missing.data.subarray(0, 1) };
+    const last = { writeOffset: 1, data: missing.data.subarray(1), finishWrite: true };
+    const complete = { resourceName: pending, data: missing.data, finishWrite: true };
+    for (const frames of [
+      [{ ...complete, resourceName: pathFor(missing.digest) }],
+      [first, { ...last, resourceName: uploadFor(missing.digest) }],
+      [{ ...complete, data: a.data }], // Correct size, incorrect digest.
+      [first], [{ ...first, finishWrite: true }],
+      [{ ...complete, data: b.data }], // Longer than declared.
+      [complete, { writeOffset: 3, finishWrite: true }]
+    ]) await assert.rejects(write(frames), { code: INVALID_ARGUMENT });
+    await assert.rejects(write([first, { ...last, writeOffset: 2 }]), { code: OUT_OF_RANGE });
+    await assert.rejects(write([first], true), { code: CANCELLED });
+    await assert.rejects(write([{...complete, resourceName: pending + '/' + 'x'.repeat(4096)}]),
+      { code: RESOURCE_EXHAUSTED });
+    const tooLarge = uploadFor({ ...missing.digest, sizeBytes: '16777217' });
+    await assert.rejects(write([{ ...complete, resourceName: tooLarge }]), { code: RESOURCE_EXHAUSTED });
+    const frames = [], width = 256 * 1024;
+    for (let offset = 0; offset < streamed.data.length; offset += width) {
+      frames.push({ resourceName: offset ? '' : uploadName, writeOffset: offset,
+        data: streamed.data.subarray(offset, offset + width), finishWrite: offset + width >= streamed.data.length });
+    }
+    assert.equal((await write(frames)).committedSize, streamed.digest.sizeBytes);
+  }
+  await assert.rejects(query(pending), { code: NOT_FOUND });
+  await assert.rejects(read(pathFor(missing.digest)), { code: NOT_FOUND });
+  const state = await query(uploadName);
+  assert.equal(state.complete, true);
+  assert.equal(state.committedSize, streamed.digest.sizeBytes);
+  const size = streamed.data.length;
+  for (const [offset, length] of [[0, 0], [65533, 262151], [size - 9, 40], [12345, 0], [size, 0]]) {
+    const data = await read(path, offset, length);
+    assert.ok(data.equals(streamed.data.subarray(offset, length ? offset + length : undefined)), 'wrong range');
+  }
+  await assert.rejects(read(path, -1), { code: OUT_OF_RANGE });
+  await assert.rejects(read(path, size + 1), { code: OUT_OF_RANGE });
+  await assert.rejects(read(path, 0, -1), { code: INVALID_ARGUMENT });
+}
+
+async function checkActions(ac, deadline, restarted) {
+  const request = { actionDigest: digest(Buffer.from('compile')), digestFunction: 1 };
+  const get = () => promisify(ac.getActionResult.bind(ac))(request, deadline());
+  const put = actionResult => promisify(ac.updateActionResult.bind(ac))({ ...request, actionResult }, deadline());
+  const files = item => [{ path: 'lib.o', digest: item.digest }];
+  if (!restarted) {
+    await assert.rejects(get(), { code: NOT_FOUND });
+    await put({ outputFiles: files(a) });
+    for (const value of [
+      { outputFiles: files(missing) }, { stdoutDigest: missing.digest }, { stderrDigest: missing.digest },
+      { outputDirectories: [{ path: 'out', treeDigest: a.digest }] }
+    ]) {
+      await assert.rejects(put(value), {
+        code: value.outputDirectories ? grpc.status.UNIMPLEMENTED : grpc.status.FAILED_PRECONDITION
+      });
+      assert.deepEqual((await get()).outputFiles[0].digest, a.digest);
+    }
+    await put({ outputFiles: files(a) });
+    assert.deepEqual((await get()).outputFiles[0].digest, a.digest);
+    await put({ outputFiles: files(streamed), stdoutDigest: b.digest });
+  }
+  const result = await get();
+  assert.equal(result.outputFiles.length, 1);
+  assert.equal(result.outputFiles[0].path, 'lib.o');
+  assert.deepEqual(result.outputFiles[0].digest, streamed.digest);
+  assert.deepEqual(result.stdoutDigest, b.digest);
+  assert.equal(result.exitCode, 0);
+}
 
 async function check(address, restarted) {
   const connect = Service => new Service(address, grpc.credentials.createInsecure(),
@@ -69,6 +180,7 @@ async function check(address, restarted) {
   try {
     const { cacheCapabilities } = await promisify(caps.getCapabilities.bind(caps))({}, deadline());
     assert.deepEqual(cacheCapabilities.digestFunctions, [1]);
+    assert.equal(cacheCapabilities.actionCacheUpdateCapabilities.updateEnabled, true);
     assert.equal(cacheCapabilities.maxBatchTotalSizeBytes, String(limit));
     if (!restarted) {
       await batch(false, [[a, NOT_FOUND], [empty, OK]]);
@@ -98,6 +210,7 @@ async function check(address, restarted) {
       [{ digest: wrongSize }, NOT_FOUND], [{ digest: { hash: 'invalid', sizeBytes: '1' } }, INVALID_ARGUMENT]
     ]);
     await batch(false, [[y, OK], [x, OK]]);
+    await checkExtra(connect, deadline, restarted);
   } finally {
     cas.close();
     caps.close();

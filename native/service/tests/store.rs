@@ -167,3 +167,84 @@ fn unindexed_tail_stays_invisible_and_charged_on_restart() {
     assert_eq!(fs::read(path).unwrap(), b"abctailz");
     verify(&db, b"abc");
 }
+
+#[test]
+fn action_overwrite_charges_only_live_bytes_and_preserves_cas() {
+    let dir = Dir::new();
+    let key = sha(b"action");
+    let open = || Store::open(&dir.0, 8, 2, 2).unwrap();
+    let mut db = open();
+    db.put(sha(b"cas"), b"cas").unwrap();
+    assert_eq!(db.get_action(key, 6).unwrap(), None);
+    db.put_action(key, 6, b"first").unwrap();
+    assert_eq!(db.get_action(key, 7).unwrap(), None);
+    assert_eq!(
+        db.put_action(key, 7, b"").unwrap_err().kind(),
+        ErrorKind::StorageFull
+    );
+    assert_eq!(
+        db.put_action(key, 6, b"longer").unwrap_err().kind(),
+        ErrorKind::StorageFull
+    );
+    assert_eq!(db.get_action(key, 6).unwrap().unwrap(), b"first");
+    db.put_action(key, 6, b"next").unwrap();
+    drop(db);
+    for (bytes, objects, parts) in [(6, 2, 2), (8, 1, 2), (8, 2, 1)] {
+        assert!(Store::open(&dir.0, bytes, objects, parts).is_err());
+    }
+    let db = open();
+    assert_eq!(db.get_action(key, 6).unwrap().unwrap(), b"next");
+    verify(&db, b"cas");
+}
+
+#[test]
+fn inline_actions_share_every_quota_with_later_cas_puts() {
+    for (bytes, objects, parts) in [(4, 2, 2), (32, 1, 2), (32, 2, 1)] {
+        let dir = Dir::new();
+        let mut db = Store::open(&dir.0, bytes, objects, parts).unwrap();
+        let key = sha(b"x");
+        db.put_action(key, 1, b"1234").unwrap();
+        assert_eq!(
+            db.put(sha(b"x"), b"x").unwrap_err().kind(),
+            ErrorKind::StorageFull
+        );
+        assert_eq!(
+            db.put_action(key, 1, &vec![0; 1_048_577])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(db.get_action(key, 1).unwrap().unwrap(), b"1234");
+        assert_eq!(fs::metadata(dir.0.join("payload.v1.seg")).unwrap().len(), 0);
+    }
+}
+
+#[test]
+fn action_integrity_binds_the_complete_key() {
+    let dir = Dir::new();
+    let mut db = dir.open();
+    let key = sha(b"action");
+    db.put_action(key, 6, b"first").unwrap();
+    db.put_action(key, 7, b"next").unwrap();
+    let before = write_calls();
+    assert_eq!(db.get_action(key, 7).unwrap().unwrap(), b"next");
+    assert_eq!(write_calls(), before);
+    drop(db);
+    let index = redb::Database::open(dir.0.join("index.v1.redb")).unwrap();
+    let tx = index.begin_write().unwrap();
+    {
+        use redb::{ReadableTable, TableDefinition};
+        type Key = [u8; 32];
+        let schema: TableDefinition<(&Key, u64), (&Key, &[u8])> = TableDefinition::new("actions");
+        let mut actions = tx.open_table(schema).unwrap();
+        let hash = *actions.get((&key, 6)).unwrap().unwrap().value().0;
+        actions
+            .insert((&key, 7), (&hash, b"first".as_slice()))
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    drop(index);
+    let db = dir.open();
+    assert!(db.get_action(key, 7).is_err());
+    assert_eq!(db.get_action(key, 6).unwrap().unwrap(), b"first");
+}
