@@ -17,7 +17,7 @@ These are objectives. Use the [production gates](PRODUCTION.md) to evaluate them
 
 ## Active work
 
-The [Rust service](decisions/0004-rust-reapi.md) supports trusted, local Bazel builds over gRPC. [Offline maintenance](decisions/0005-offline-eviction.md) can evict selected blobs, invalidate dependent actions and reclaim space. Uploads exceeding the remaining quotas fail. Keep the offline ownership audit out of the request path.
+The [Rust service](decisions/0004-rust-reapi.md) supports trusted, local Bazel builds over gRPC. [Offline maintenance](decisions/0005-offline-eviction.md) can preview shared ownership and action invalidations, evict selected blobs and reclaim space. Uploads exceeding the remaining quotas fail. Keep the offline ownership audit out of the request path.
 
 Start with bounded ownership tracking and reclamation. In parallel, test hot-key bursts, improve inspection under write load and extend clean Bazel replays. A local prototype or successful smoke test leaves the corresponding production gate open.
 

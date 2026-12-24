@@ -6,8 +6,20 @@ An immutable segment can be full even after objects lose their last reference. F
 
 Stop the server. Use only an authoritative, private store with its original index and segment together. Never use a restored stale index, even if the files appear internally consistent. Keep a backup before destructive maintenance. Set the same capacity environment variables as the server. From a release build on Linux use
 
+    forge-service maintenance preview DIR SHA256
     forge-service maintenance evict DIR SHA256
     forge-service maintenance trim DIR
+
+Preview runs the same offline audit as eviction. It leaves manifests, actions and segment bytes in place. Like other maintenance commands, opening the index can trigger database recovery. A missing digest reports `found=0`. For a present digest, read the fields as follows.
+
+| Field | Meaning |
+| --- | --- |
+| `parts` | Ordered references in this manifest, including repeats |
+| `exclusive_chunks`, `exclusive_bytes` | Distinct chunks that would lose their last owner and the sum of their lengths |
+| `invalidations`, `action_bytes` | Affected action results and their total encoded length |
+| `reclaimable_bytes` | Expected segment truncation, including any unpublished tail and gaps above the last surviving chunk |
+
+An interior chunk can be exclusive yet free no space at the end of the segment. Action bytes count toward the logical quota. Removing them need not shrink the index file. Preview never authorizes a later mutation. Eviction repeats the audit under exclusive ownership.
 
 Eviction removes one blob and every action that references it through an output file, stdout or stderr. An absent digest, including the implicit empty object, changes nothing. The printed byte count covers segment truncation only. A deleted object may free no physical bytes if another object shares all its chunks or a later extent remains live.
 
@@ -27,7 +39,7 @@ An append-only layout strands interior gaps. The bounded compaction command belo
 
 ## Verification
 
-Run the Rust service tests and `node scripts/native-evict.mjs native/service/target/debug/forge-service`. The ownership test covers all 3,125 five-position layouts of holes, retained chunks, single or repeated victim references and repeated shared references. The wire test exercises exclusive ownership, repeat eviction, shared data, three dependent actions and one unrelated action. Re-uploading the victim must never restore invalidated actions.
+Run the Rust service tests and `node scripts/native-evict.mjs native/service/target/debug/forge-service`. The ownership test covers all 3,125 five-position layouts of holes, retained chunks, single or repeated victim references and repeated shared references. The wire test checks preview and eviction under exclusive ownership, a shared chunk, three dependent actions and one unrelated action. It reopens the store after preview and compares predicted with actual truncation, including a six-byte unpublished suffix. Re-uploading the victim must never restore invalidated actions.
 
 ## Bounded offline compaction
 

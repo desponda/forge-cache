@@ -610,3 +610,68 @@ fn batch_offsets_skip_rejected_and_reused_parts_across_groups() {
             .unwrap()
     );
 }
+
+#[test]
+fn preview_distinguishes_exclusive_chunks_from_truncation() {
+    let dir = Dir::new();
+    let mut store = Store::open(&dir.0, 2 << 20, 8, 16).unwrap();
+    let shared = vec![7; 262144];
+    let private = vec![8; 262144];
+    let data = [shared.as_slice(), &private, &private].concat();
+    let key = digest(&data);
+    store.put(digest(&shared), &shared).unwrap();
+    store.put(digest(b"gap"), b"gap").unwrap();
+    store.put(key, &data).unwrap();
+    store.put_action(key, 1, b"drop").unwrap();
+    store.put_action(key, 2, b"keep").unwrap();
+    let decode = |bytes: &[u8]| match bytes {
+        b"drop" => Ok(vec![(key, 786432); 2]),
+        b"keep" => Ok(vec![(digest(&shared), 262144)]),
+        _ => Err(corrupt()),
+    };
+    let gap = store
+        .preview_eviction(digest(b"gap"), decode)
+        .unwrap()
+        .unwrap();
+    assert_eq!((gap.exclusive_bytes, gap.reclaimable_bytes), (3, 0));
+    assert_eq!(store.evict(digest(b"gap"), decode).unwrap(), Some((0, 0)));
+    store.payload.append(b"tail").unwrap();
+    let expected = EvictionPreview {
+        parts: 3,
+        exclusive_chunks: 1,
+        exclusive_bytes: 262144,
+        invalidations: 1,
+        action_bytes: 4,
+        reclaimable_bytes: 262144 + 3 + 4,
+    };
+    for _ in 0..2 {
+        assert_eq!(store.preview_eviction(key, decode).unwrap(), Some(expected));
+    }
+    assert!(
+        store
+            .preview_eviction(digest(b""), decode)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.payload.len(), 524288 + 3 + 4);
+    assert_eq!(store.get_action(key, 1).unwrap().unwrap(), b"drop");
+    assert_eq!(store.get(key, data.len() as u64).unwrap().unwrap(), data);
+    // A later admission pins the old suffix. Eviction must recompute the plan.
+    store.put(digest(b"later"), b"later").unwrap();
+    assert_eq!(store.evict(key, decode).unwrap(), Some((1, 0)));
+    assert!(store.preview_eviction(key, decode).unwrap().is_none());
+    assert_eq!(store.get_action(key, 2).unwrap().unwrap(), b"keep");
+}
+
+#[test]
+fn preview_requires_a_complete_dependency_audit_even_on_miss() {
+    let dir = Dir::new();
+    let mut store = Store::open(&dir.0, 1024, 2, 2).unwrap();
+    store.put_action([7; 32], 1, b"bad").unwrap();
+    let missing = digest(b"missing");
+    let err = store
+        .preview_eviction(missing, |_| Ok(vec![(missing, 7)]))
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    assert_eq!(store.get_action([7; 32], 1).unwrap().unwrap(), b"bad");
+}

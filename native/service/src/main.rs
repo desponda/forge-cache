@@ -314,12 +314,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("reclaimed_bytes={reclaimed}");
             return Ok(());
         }
-        [_, cmd, op, dir, hash] if cmd == "maintenance" && op == "evict" => {
+        [_, cmd, op, dir, hash]
+            if cmd == "maintenance" && matches!(op.as_str(), "preview" | "evict") =>
+        {
             let (key, _) = parse(&api::Digest {
                 hash: hash.clone(),
                 size_bytes: 0,
             })?;
-            match existing_store(dir)?.evict(key, actions::stored_dependencies)? {
+            let mut store = existing_store(dir)?;
+            if op == "preview" {
+                match store.preview_eviction(key, actions::stored_dependencies)? {
+                    None => println!("found=0"),
+                    Some(plan) => println!(
+                        concat!(
+                            "found=1 parts={} exclusive_chunks={} exclusive_bytes={} ",
+                            "invalidations={} action_bytes={} reclaimable_bytes={}"
+                        ),
+                        plan.parts,
+                        plan.exclusive_chunks,
+                        plan.exclusive_bytes,
+                        plan.invalidations,
+                        plan.action_bytes,
+                        plan.reclaimable_bytes,
+                    ),
+                }
+                return Ok(());
+            }
+            match store.evict(key, actions::stored_dependencies)? {
                 Some((invalidations, reclaimed)) => println!(
                     "evicted=1 invalidations={} reclaimed_bytes={}",
                     invalidations, reclaimed
@@ -331,7 +352,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
     let [_, dir, port] = args.as_slice() else {
-        return Err("usage: forge-service DIR PORT | check | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
+        return Err("usage: forge-service DIR PORT | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
     };
     let port: u16 = port.parse()?;
     let store = open_store(dir)?;

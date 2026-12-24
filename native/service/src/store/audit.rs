@@ -223,6 +223,29 @@ impl Store {
     }
 }
 
+/// Offline estimate from a fresh audit. No authority to delete or truncate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvictionPreview {
+    /// Ordered manifest references, including repeats.
+    pub parts: u64,
+    pub exclusive_chunks: u64,
+    /// Distinct chunks losing their final reference, including interior extents.
+    pub exclusive_bytes: u64,
+    pub invalidations: u64,
+    /// Encoded action results removed from the logical quota.
+    pub action_bytes: u64,
+    /// Segment truncation, including exposed gaps and any unpublished suffix.
+    pub reclaimable_bytes: u64,
+}
+
+struct EvictionPlan {
+    victim: Victim,
+    doomed: Vec<(Key, u64)>,
+    action_bytes: u64,
+    remaining_parts: u64,
+    remaining_actions: (u64, u64),
+}
+
 #[derive(Debug)]
 struct Eviction {
     pub invalidations: u64,
@@ -251,13 +274,43 @@ impl Store {
         Ok(Some((e.invalidations, reclaimed)))
     }
 
-    fn evict_metadata(
-        &mut self,
+    /// Read-only, with the same offline ownership and dependency contract as [Self::evict].
+    pub fn preview_eviction(
+        &self,
+        key: Key,
+        dependencies: impl FnMut(&[u8]) -> io::Result<Vec<(Key, u64)>>,
+    ) -> io::Result<Option<EvictionPreview>> {
+        let Some(plan) = self.plan_eviction(key, dependencies)? else {
+            return Ok(None);
+        };
+        let snapshot = self.db.begin_read().map_err(Error::other)?;
+        let chunks = snapshot.open_table(CHUNKS).map_err(Error::other)?;
+        let mut exclusive_bytes = 0;
+        for hash in &plan.victim.exclusive {
+            let (_, len) = chunks
+                .get(hash)
+                .map_err(Error::other)?
+                .ok_or_else(corrupt)?
+                .value();
+            exclusive_bytes += u64::from(len);
+        }
+        Ok(Some(EvictionPreview {
+            parts: plan.victim.parts,
+            exclusive_chunks: plan.victim.exclusive.len() as u64,
+            exclusive_bytes,
+            invalidations: plan.doomed.len() as u64,
+            action_bytes: plan.action_bytes,
+            reclaimable_bytes: self.payload.len() - plan.victim.remaining_end,
+        }))
+    }
+
+    // The private redb handle and segment lock exclude cooperating writers
+    // throughout planning and the caller's subsequent reads or commit.
+    fn plan_eviction(
+        &self,
         key: Key,
         mut dependencies: impl FnMut(&[u8]) -> io::Result<Vec<(Key, u64)>>,
-    ) -> io::Result<Option<Eviction>> {
-        // Exclusive Store ownership spans both transactions. The private redb handle
-        // and segment lock exclude cooperating writers throughout.
+    ) -> io::Result<Option<EvictionPlan>> {
         let mut doomed = Vec::new();
         let mut bytes = 0u64;
         let mut budget = MAX_ROWS;
@@ -289,12 +342,27 @@ impl Store {
             }
             Ok(())
         })?;
-        drop(objects);
-        drop(snapshot);
-        let Some(victim) = report.victim else {
+        Ok(report.victim.map(|victim| EvictionPlan {
+            remaining_parts: report.parts - victim.parts,
+            remaining_actions: (
+                report.actions - doomed.len() as u64,
+                report.action_bytes - bytes,
+            ),
+            victim,
+            doomed,
+            action_bytes: bytes,
+        }))
+    }
+
+    fn evict_metadata(
+        &mut self,
+        key: Key,
+        dependencies: impl FnMut(&[u8]) -> io::Result<Vec<(Key, u64)>>,
+    ) -> io::Result<Option<Eviction>> {
+        let Some(plan) = self.plan_eviction(key, dependencies)? else {
             return Ok(None);
         };
-        let invalidations = doomed.len() as u64;
+        let invalidations = plan.doomed.len() as u64;
         let mut tx = self.db.begin_write().map_err(Error::other)?;
         tx.set_durability(Durability::Immediate);
         tx.set_two_phase_commit(true);
@@ -305,7 +373,7 @@ impl Store {
                 .map_err(Error::other)?
                 .ok_or_else(corrupt)?;
             let mut chunks = tx.open_table(CHUNKS).map_err(Error::other)?;
-            for hash in victim.exclusive {
+            for hash in plan.victim.exclusive {
                 chunks
                     .remove(&hash)
                     .map_err(Error::other)?
@@ -313,28 +381,25 @@ impl Store {
             }
             let mut usage = tx.open_table(USAGE).map_err(Error::other)?;
             usage
-                .insert(0, (report.parts - victim.parts, victim.remaining_end))
+                .insert(0, (plan.remaining_parts, plan.victim.remaining_end))
                 .map_err(Error::other)?;
             if invalidations != 0 {
                 let mut actions = tx.open_table(ACTIONS).map_err(Error::other)?;
-                for (action, size) in doomed {
+                for (action, size) in plan.doomed {
                     actions
                         .remove((&action, size))
                         .map_err(Error::other)?
                         .ok_or_else(corrupt)?;
                 }
                 usage
-                    .insert(
-                        1,
-                        (report.actions - invalidations, report.action_bytes - bytes),
-                    )
+                    .insert(1, plan.remaining_actions)
                     .map_err(Error::other)?;
             }
         }
         tx.commit().map_err(Error::other)?;
         Ok(Some(Eviction {
             invalidations,
-            remaining_end: victim.remaining_end,
+            remaining_end: plan.victim.remaining_end,
         }))
     }
 }
