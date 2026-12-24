@@ -28,7 +28,8 @@ export async function withStore(limits, run) {
   const binary = resolve(process.argv[2]);
   const env = { ...process.env, ...limits };
   const dir = mkdtempSync(join(tmpdir(), 'forge-store-'));
-  const serve = (work, wrapper = []) => runServer([...wrapper, binary, dir, '0'], dir, env, work);
+  const serve = (work, wrapper = [], failure) =>
+    runServer([...wrapper, binary, dir, '0'], dir, env, work, failure);
   async function maintenance(operation, ...args) {
     const { stdout } = await promisify(execFile)(binary, ['maintenance', operation, dir, ...args],
       { cwd: dir, env, timeout: 10000, killSignal: 'SIGKILL' });
@@ -41,9 +42,12 @@ export async function withStore(limits, run) {
   }
 }
 
-async function runServer([program, ...args], dir, env, work) {
-  const child = spawn(program, args, { cwd: dir, env, stdio: ['ignore', 'pipe', 'inherit'] });
+async function runServer([program, ...args], dir, env, work, failure) {
+  const child = spawn(program, args, { cwd: dir, env, stdio: ['ignore', 'pipe', failure ? 'pipe' : 'inherit'] });
+  let stderr = '';
+  child.stderr?.on('data', chunk => { stderr = (stderr + chunk).slice(-4096); });
   const exited = once(child, 'exit');
+  const onceClosed = failure ? once(child, 'close') : null;
   const lines = createInterface({ input: child.stdout });
   const stop = () => { if (child.pid) child.kill('SIGKILL'); };
   for (const event of ['exit', 'SIGTERM', 'SIGINT']) process.on(event, stop);
@@ -83,7 +87,17 @@ async function runServer([program, ...args], dir, env, work) {
         assert.ok(response.data.equals(hit ? files[i].data : Buffer.alloc(0)));
       }
     }
-    await work({ put, verify, get: rpc(ac, 'getActionResult'), update: rpc(ac, 'updateActionResult') });
+    await work({ pid: child.pid, put, verify, get: rpc(ac, 'getActionResult'), update: rpc(ac, 'updateActionResult') });
+    if (failure) {
+      const [code, signal] = await Promise.race([
+        onceClosed,
+        once(AbortSignal.timeout(5000), 'abort').then(() => { throw Error('server stayed up after commit error'); })
+      ]);
+      assert.equal(signal, null);
+      assert.equal(code, 1);
+      assert.match(stderr, failure);
+      return;
+    }
     assert.equal(child.exitCode, null);
     assert.equal(child.signalCode, null);
   } finally {

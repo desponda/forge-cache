@@ -69,6 +69,7 @@ pub struct Ownership {
 pub struct Store {
     db: Database,
     uncertain: bool,
+    on_commit_failure: Option<Box<dyn FnOnce() + Send + Sync>>,
     payload: Segment,
     verified: Box<[Mutex<Option<Key>>]>,
     max_bytes: u64,
@@ -88,9 +89,20 @@ impl Store {
         Ok(&self.db)
     }
 
+    /// Register a nonblocking signal for the first uncertain commit. The
+    /// callback runs under exclusive ownership, even if the caller disconnected.
+    pub fn on_commit_failure(&mut self, signal: impl FnOnce() + Send + Sync + 'static) {
+        self.on_commit_failure = Some(Box::new(signal));
+    }
+
     fn commit(&mut self, tx: redb::WriteTransaction) -> io::Result<()> {
         self.uncertain = true;
-        tx.commit().map_err(Error::other)?;
+        if let Err(error) = tx.commit() {
+            if let Some(signal) = self.on_commit_failure.take() {
+                signal();
+            }
+            return Err(Error::other(error));
+        }
         self.uncertain = false;
         Ok(())
     }
@@ -185,6 +197,7 @@ impl Store {
         Ok(Self {
             db,
             uncertain: false,
+            on_commit_failure: None,
             payload,
             max_bytes,
             max_objects,

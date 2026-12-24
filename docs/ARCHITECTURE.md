@@ -36,7 +36,7 @@ The Rust [segment](../native/src/segment.rs) has a byte cap and an exclusive adv
 
 A segment reader holds the lock and captures the end at creation. Its public read verifies ranges within that boundary. The SQLite fixture can also resolve later extents through committed manifests and a fresh file-length check. Reclamation refuses to run while readers exist.
 
-An [index commit error](VERIFICATION.md#index-sync-failures) makes the published revision uncertain. The store rejects new index transactions until reopened. Cached metadata from the old revision could otherwise authorize truncation of newly published bytes. Existing pinned inventory pages describe their original revision. Reopen before inspecting the current state or retrying maintenance.
+An [index commit error](VERIFICATION.md#index-sync-failures) makes the published revision uncertain. The store rejects new index transactions until reopened. Cached metadata from the old revision could otherwise authorize truncation of newly published bytes. Existing pinned inventory pages describe their original revision. The Rust server exits with an error on the first uncertain commit so a supervisor can restart it. Active RPCs may disconnect. Reopen before inspecting the current state or retrying maintenance.
 
 A payload write or sync failure blocks further writes on that handle. Reopen and reconcile committed locations before resuming. Opening the segment alone cannot detect lost data. Keep the authoritative index and segment together.
 
