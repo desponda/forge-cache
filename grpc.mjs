@@ -1,18 +1,7 @@
 import grpc from '@grpc/grpc-js';
-import loader from '@grpc/proto-loader';
-import { fileURLToPath } from 'node:url';
 import { digest } from './store.mjs';
-
-const root = fileURLToPath(new URL('./proto/', import.meta.url));
-const prefix = 'build.bazel.remote.execution.v2';
-const definitions = loader.loadSync([
-  'build/bazel/remote/execution/v2/remote_execution.proto',
-  'google/bytestream/bytestream.proto'
-], { includeDirs:[root], longs:String, defaults:true });
-const services = grpc.loadPackageDefinition(definitions);
-export const api = services.build.bazel.remote.execution.v2;
-export const bytestream = services.google.bytestream;
-const result = definitions[prefix+'.ActionResult'];
+import { api, bytestream, result, availableAction } from './actions.mjs';
+export { api, bytestream };
 const S = grpc.status;
 const batchLimit = 3 * 1024 ** 2;
 const maxBlob = 128 * 1024 ** 2;
@@ -22,6 +11,7 @@ function check(ok, message, code=S.INVALID_ARGUMENT) {
   if (!ok) throw Object.assign(Error(message),{code});
 }
 function error(e) {
+  if (e.code === 'QUOTA') return {code:S.RESOURCE_EXHAUSTED,message:e.message};
   if (e.code === 'DIGEST') return {code:S.INVALID_ARGUMENT,message:'Digest mismatch'};
   return Number.isInteger(e.code) ? e : {code:S.INTERNAL,message:'Cache operation failed'};
 }
@@ -82,15 +72,11 @@ export async function startGrpc(store,port=9092) {
   server.addService(api.ActionCache.service,{
     getActionResult:unary(r=>{
       size(r.actionDigest);
-      const value=store.get('ac',r.actionDigest.hash);
-      check(value,'Unknown action',S.NOT_FOUND);
-      const action=result.deserialize(value);
-      // Directory closure verification is not implemented. A miss is safe.
-      check(!action.outputDirectories.length,'Directory result requires verification',S.NOT_FOUND);
-      const outputs=action.outputFiles.map(file=>file.digest);
-      if (action.stdoutDigest) outputs.push(action.stdoutDigest);
-      if (action.stderrDigest) outputs.push(action.stderrDigest);
-      check(outputs.every(d=>d && present(d)),'Incomplete action result',S.NOT_FOUND);
+      let action;
+      store.get('ac',r.actionDigest.hash,{
+        validate:bytes=>{ action=availableAction(store,bytes); return !!action; }
+      });
+      check(action,'Incomplete action result',S.NOT_FOUND);
       return action;
     }),
     updateActionResult:unary(r=>{
