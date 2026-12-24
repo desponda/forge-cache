@@ -149,6 +149,7 @@ pub(crate) fn rebuild(dir: &str, port: u16, sources: [&str; 2], dest: &str) -> R
         .generation
         .checked_add(1)
         .ok_or("generation exhausted")?;
+    drop(history);
     members.publish(root, &base)?;
     println!("generation={} rebuilt={copied}", members.generation);
     Ok(())

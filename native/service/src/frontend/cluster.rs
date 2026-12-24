@@ -134,7 +134,7 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
     };
     bind_layout(root, &ports)?;
     let guard = members::lock(root, false)?;
-    let membership = members::bootstrap(root, &ports).await?;
+    let membership = members::bootstrap(root, &ports, &requested).await?;
     if membership.ports(&ports)? != requested {
         return Err("cluster groups differ from committed membership".into());
     }

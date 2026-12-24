@@ -235,8 +235,13 @@ impl Members {
     }
 }
 
-pub(super) async fn bootstrap(dir: &Path, ports: &[Ports]) -> Result<Members> {
+pub(super) async fn bootstrap(dir: &Path, ports: &[Ports], requested: &[Ports]) -> Result<Members> {
     if !dir.join(FILE).try_exists()? {
+        // A failed first discovery may have persisted just the base map.
+        // Reject stale arguments before binding any owner identities.
+        if ports != requested {
+            return Err("initial cluster placement changed".into());
+        }
         if dir.join("index.v1.redb").try_exists()? || dir.join("payload.v1.seg").try_exists()? {
             return Err(
                 "missing membership on an existing cluster, inspect before enrollment".into(),

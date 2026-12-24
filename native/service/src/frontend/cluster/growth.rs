@@ -215,6 +215,7 @@ pub(crate) fn grow(dir: &str, weight: u16, triple: &str, paths: &[String]) -> Re
         check_actions(&actions, target, old / 3, &history)?;
         sync_target(Path::new(path))?;
     }
+    drop(history);
     members.publish(root, &base)?;
     println!(
         "generation={} scanned_entries={} moved_objects={} logical_bytes={} copies=3",

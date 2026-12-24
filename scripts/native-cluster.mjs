@@ -355,6 +355,10 @@ async function run() {
   const clone = await start('clone');
   await rejectConfig('duplicate', [[ports[0], clone.port, ports[2]].join(',')]);
   await clone.stop();
+  // Failed first discovery left only a base layout. A rejected retry must
+  // never enroll identities for a different configuration.
+  await rejectConfig('actions', [...shards].reverse());
+  assert.throws(() => readFileSync(join(root, 'actions', 'members.v1')), { code: 'ENOENT' });
   let cluster = await start('actions', '0', shards);
 
   // A router must reject recursive forwarding and owners allowed to evict.
