@@ -109,6 +109,19 @@ impl Store {
             Err(e) if e.kind() == ErrorKind::StorageFull => {}
             Err(e) => return Err(e),
         }
+        self.replace_after_refusal(key, data, candidates, join)
+    }
+
+    // Requires a per-item capacity refusal for these bytes, with no
+    // intervening mutation and no untried gap. Demand must still verify
+    // every reused chunk because append admission can stop at a prefix.
+    pub(in crate::store) fn replace_after_refusal(
+        &mut self,
+        key: Key,
+        data: &[u8],
+        candidates: impl IntoIterator<Item = Key>,
+        join: bool,
+    ) -> io::Result<Placement> {
         let Some(demand) = self.replacement_demand(data)? else {
             return Ok(Placement::Full);
         };

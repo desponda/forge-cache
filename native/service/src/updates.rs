@@ -80,7 +80,13 @@ impl Queue {
             let first = queue.pop_front().ok_or_else(unavailable)?;
             let mut jobs = vec![first];
             if let [(_, bytes)] = jobs[0].items.as_slice() {
-                let mut remaining = BATCH as usize - bytes.len();
+                // A client batch remains indivisible. Only limit optional
+                // grouping of independent calls, never the first request.
+                let budget = match &*db {
+                    Backend::Standard(_) => BATCH,
+                    Backend::Retaining(db, _) => BATCH.min(db.grouping_budget()),
+                };
+                let mut remaining = (budget as usize).saturating_sub(bytes.len());
                 while let Some(job) = queue.front() {
                     let [(_, data)] = job.items.as_slice() else {
                         break;
@@ -304,6 +310,151 @@ mod tests {
         for id in 1..=5 {
             let (key, data) = block(id);
             assert!(db.get(key, 4096).unwrap() == matches!(id, 1 | 3).then_some(data));
+        }
+    }
+
+    #[test]
+    fn cold_retaining_owner_still_drains_a_singleton_group() {
+        let dir = crate::cas_dir::Dir::new();
+        let db = RwLock::new(
+            Backend::retaining(
+                Store::open(&dir.0, 8192, 8, 8).unwrap(),
+                forge_service::store::RetentionPolicy::Fifo,
+                std::sync::Arc::default(),
+            )
+            .unwrap(),
+        );
+        let q = Queue::default();
+        let (_a, mut first) = enqueue(&q, vec![item(1)]);
+        let (_b, mut second) = enqueue(&q, vec![item(2)]);
+        assert!(q.wait(&db, &mut first).unwrap()[0].is_ok());
+        // No second caller drove the queue. Both replies must already be available.
+        assert!(second.try_recv().unwrap().unwrap()[0].is_ok());
+        assert!(q.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pressure_still_groups_requests_that_fit_the_remaining_tail() {
+        let dir = crate::cas_dir::Dir::new();
+        let mut owner = Backend::retaining(
+            Store::open(&dir.0, 4098, 8, 8).unwrap(),
+            forge_service::store::RetentionPolicy::Fifo,
+            std::sync::Arc::default(),
+        )
+        .unwrap();
+        let bytes = [1; 4096];
+        owner.put(Sha256::digest(bytes).into(), &bytes).unwrap();
+        let large = [2; 8192];
+        let error = owner.put(Sha256::digest(large).into(), &large).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+
+        let db = RwLock::new(owner);
+        let q = Queue::default();
+        let (_a, mut first) = enqueue(&q, vec![item(1)]);
+        let (_b, mut second) = enqueue(&q, vec![item(2)]);
+        let (_c, mut third) = enqueue(&q, vec![item(3)]);
+        assert!(q.wait(&db, &mut first).unwrap()[0].is_ok());
+        assert!(second.try_recv().unwrap().unwrap()[0].is_ok());
+        assert_eq!(q.0.lock().unwrap().len(), 1);
+        assert!(q.wait(&db, &mut third).unwrap()[0].is_ok());
+    }
+
+    #[test]
+    fn pressure_isolates_four_queued_writes_and_skips_cancelled_work() {
+        let block = |id| {
+            let bytes = vec![id; 4096];
+            (Sha256::digest(&bytes).into(), bytes)
+        };
+        // Cold head releases a gap. Seven hot heads expose the tail.
+        // An oversized ninth block instead rejects and rotates four victims.
+        for (hot, size, survivors) in [
+            (0, 4096, [6, 7, 8, 9]),
+            (7, 4096, [5, 6, 7, 9]),
+            (0, 8192, [1, 2, 3, 4]),
+        ] {
+            let dir = crate::cas_dir::Dir::new();
+            let mut owner = Backend::retaining(
+                Store::open(&dir.0, 8 * 4096, 16, 16).unwrap(),
+                forge_service::store::RetentionPolicy::SecondChance,
+                std::sync::Arc::default(),
+            )
+            .unwrap();
+            for id in 1..=8 {
+                let (key, data) = block(id);
+                owner.put(key, &data).unwrap();
+                if id <= hot {
+                    assert_eq!(owner.get(key, 4096).unwrap(), Some(data));
+                }
+            }
+            let db = RwLock::new(owner);
+            let q = Queue::default();
+            let bytes = vec![9; size];
+            let key = Sha256::digest(&bytes).into();
+            let (_alive, mut trigger) = enqueue(&q, vec![(key, bytes)]);
+            let result = q.wait(&db, &mut trigger).unwrap().remove(0);
+            if size == 4096 {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
+                assert!(!db.read().unwrap().contains(key, size as u64).unwrap());
+            }
+
+            let (cancel, mut dropped) = enqueue(&q, vec![block(14)]);
+            drop(cancel);
+            let mut callers: Vec<_> = (10..=13).map(|id| enqueue(&q, vec![block(id)])).collect();
+            for (i, (_, answer)) in callers.iter_mut().enumerate() {
+                let result = q.wait(&db, answer).unwrap();
+                assert_eq!(result.len(), 1);
+                assert!(result[0].is_ok());
+                assert_eq!(q.0.lock().unwrap().len(), 3 - i);
+            }
+            assert_eq!(
+                q.wait(&db, &mut dropped).unwrap_err().code(),
+                Code::Cancelled
+            );
+            let db = db.read().unwrap();
+            for id in 1..=14 {
+                let (key, data) = block(id);
+                let present = survivors.contains(&id) || (10..=13).contains(&id);
+                assert!(db.get(key, 4096).unwrap() == present.then_some(data));
+            }
+            assert_eq!(db.audit(None).unwrap().parts, 8);
+        }
+    }
+
+    #[test]
+    fn pressured_multi_item_rpc_keeps_successes_and_only_retries_once() {
+        let dir = crate::cas_dir::Dir::new();
+        let mut owner = Backend::retaining(
+            Store::open(&dir.0, 8192, 8, 8).unwrap(),
+            forge_service::store::RetentionPolicy::Fifo,
+            std::sync::Arc::default(),
+        )
+        .unwrap();
+        let block = |id| {
+            let bytes = vec![id; 4096];
+            (Sha256::digest(&bytes).into(), bytes)
+        };
+        for id in 1..=3 {
+            let (key, data) = block(id);
+            owner.put(key, &data).unwrap();
+        }
+        let db = RwLock::new(owner);
+        let q = Queue::default();
+        // Item 2 is oldest, but its duplicate succeeds on the first pass.
+        // Item 4 can replace 3. Item 5 has no second replacement budget.
+        let (_alive, mut answer) = enqueue(&q, vec![block(4), block(2), block(5)]);
+        let results = q.wait(&db, &mut answer).unwrap();
+        assert_eq!(results.len(), 3);
+        assert!(results[0].is_ok() && results[1].is_ok());
+        assert_eq!(
+            results[2].as_ref().unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        let db = db.read().unwrap();
+        for id in 1..=5 {
+            let (key, data) = block(id);
+            assert!(db.get(key, 4096).unwrap() == matches!(id, 2 | 4).then_some(data));
         }
     }
 }

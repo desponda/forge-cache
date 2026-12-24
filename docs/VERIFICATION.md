@@ -473,3 +473,47 @@ Six trials on four ARM64 Linux virtual CPUs, 4 GiB RAM, tmpfs, Rust release buil
 | 4 | Second chance | 285.3 | 71.3 | 13.83 | 16.51 | 18.36 | 8,822 |
 
 The four-reader p99 ranged from 17.35 to 19.32 ms for FIFO and 17.47 to 24.17 ms for second chance. Each writer and each one-reader run recorded only 64 samples, below the 100-sample reporting threshold for tails. The small differences in throughput do not establish a policy advantage. The pinned object never leaves, so this measures progress under churn and excludes hit-rate changes. The client waits for a gRPC response between writes, unlike the continuous library writer. This setup leaves lock fairness under pipelined uploads, sustained memory pressure and NVMe behavior open.
+
+### Concurrent retention pressure v1
+
+Use Node 24 after npm ci and a Linux release binary. Run the same script against both binaries. Build A from 83f4313 and B with the queue change. Run two trials per invocation in A B B A A B B A order.
+
+    node scripts/retention-pressure.mjs native/service/target/release/forge-service 2 > trial.jsonl
+
+One channel sends 32 waves of four concurrent singleton BatchUpdateBlobs RPCs to a FIFO owner. Each 512 KiB blob shares a 256 KiB prefix and adds a private block. Seed eight blobs and pin the first with an 81-byte action. Alternate a full nine-block store and a 137-block append control, each with extra space for the action. Time only the waves, including client serialization and reply checks. Save all 128 outcomes and durations per trial. Check counters, exact bytes, misses, the pinned action and FIFO survivors by wave before reopening. Repeat the content checks after reopening and require identical survivors.
+
+Linux ARM64, four vCPUs, 4 GiB, tmpfs, musl release. Medians over eight trials per cell. Latencies are nearest-rank percentiles per trial across all replies, including refusals.
+
+| Mode | Build | Accepted in every trial | Successful writes/s | Wave sequence ms | p95 ms | p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Full | A | 64/128 | 68.2 | 938 | 31.11 | 31.52 |
+| Full | B | 128/128 | 85.1 | 1,504 | 48.00 | 49.50 |
+| Append | A | 128/128 | 381.3 | 336 | 12.45 | 13.13 |
+| Append | B | 128/128 | 382.6 | 335 | 12.15 | 13.02 |
+
+Under pressure, successful throughput rose about 25% while processing the fixed request count took 60% longer. Trial p99 ranged from 31.23 to 33.79 ms before and 48.43 to 52.71 ms after. The baseline completed half the requests with refusals. These are different mixes of work. Scheduling can change how many calls share the first flush. The append rates overlap. Short loopback runs cannot predict sustained tails, durable disk costs or other capacity limits.
+
+#### Three-build comparison
+
+A second experiment adds C, the [singleton optimization](decisions/0005-offline-eviction.md#reusing-a-singleton-refusal). Use A as above, B from 11cbc5b and C from bc636be. A subsequent scheduling fix accounts for a refused sibling when a retry fills an existing gap. This fixture starts without gaps and uses singletons. Keep the client and checker from C for all runs. With the three release binaries in the current directory named A, B and C, start with a new results directory.
+
+    mkdir results
+    for build in A B C C B A B C A A C B C A B B A C; do
+        node scripts/retention-pressure.mjs "./$build" 2 >> "results/$build.jsonl" || exit 1
+    done
+    for build in A B C; do
+        node scripts/retention-pressure-check.mjs < "results/$build.jsonl" || exit 1
+    done
+
+The checker reconstructs wave membership, tail placements and inspections, validates the samples and reports ranges and medians for each build. It flags fewer than five pairs and fewer than 100 successful samples per run. Files must contain complete runs, up to 64 pairs and 1 MiB per build. As above, use all replies for these percentiles. A has too few successes per pressure run to compare successful-only tails.
+
+| Mode | Build | Accepted in every trial | Successful writes/s | Wave sequence ms | p95 ms | p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Full | A | 64/128 | 68.0 | 942 | 31.35 | 31.79 |
+| Full | B | 128/128 | 84.9 | 1,508 | 48.04 | 49.50 |
+| Full | C | 128/128 | 106.2 | 1,205 | 38.56 | 39.81 |
+| Append | A | 128/128 | 380.3 | 337 | 12.42 | 12.78 |
+| Append | B | 128/128 | 379.1 | 338 | 12.49 | 12.83 |
+| Append | C | 128/128 | 380.1 | 337 | 12.40 | 12.94 |
+
+Twelve trials per cell on the same VM. At capacity C completed 25% more successful writes per second than B with identical admissions and inspection counts. Its p99 ranged from 39.35 to 49.79 ms. Relative to A, C delivered 56% more successful writes per second but took 28% longer to answer all requests. The original grouping tradeoff remains visible. Append median throughput differed by less than 1% across builds.
