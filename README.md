@@ -15,6 +15,16 @@ Use `bazel build --remote_cache=grpc://127.0.0.1:9092 //...` for trusted builds.
 
 To inspect a local store, start the Rust server with `FORGE_INVENTORY_PORT=9093` and open http://127.0.0.1:9093/ on the same host. The read-only dashboard lists CAS digests and action results. [Inventory limits](docs/decisions/0004-rust-reapi.md#local-inventory) describe the snapshot lifetime and storage cost. Optional [ownership queries](docs/decisions/0005-offline-eviction.md#live-ownership-inspection) show which bytes belong exclusively to a blob and require a full audit at startup. Leave the dashboard disabled on shared hosts.
 
+### Optional local frontend
+
+To try separate processes, keep the storage server running on port 9092. Start a frontend from the same build in another terminal.
+
+    native/service/target/release/forge-service frontend 9092 9094
+
+Use `--remote_cache=grpc://127.0.0.1:9094` with Bazel. Multiple frontends can use the same owner. Only the owner opens the data directory. This mode is for trusted loopback clients. The [Helm chart](deploy/helm/forge-cache/README.md) still runs a single combined server.
+
+For workloads with concurrent requests for the same blob, set `FORGE_SHARE_READS=1` on the frontend. It can combine overlapping single-item BatchReadBlobs requests before sending them to storage. It keeps no completed responses. Sharing is off by default. Check the [burst measurements](docs/VERIFICATION.md#sharing-off-and-on-in-the-same-release-build) before enabling it.
+
 ## Node reference server
 
 The reference implementation also serves the HTTP cache and inventory dashboard. Use Node.js 24.22.3 or newer in the 24.x line. Run these commands from the checkout.
