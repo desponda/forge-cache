@@ -232,12 +232,12 @@ impl CopyJob {
                 {
                     continue;
                 }
-                let now = tokio::time::Instant::now();
-                let start = self.pace.schedule(now, entry.size);
-                if start > now {
-                    tokio::time::sleep_until(start).await;
-                }
                 let mut data = Vec::with_capacity(entry.size as usize);
+                if self.pace.next > tokio::time::Instant::now() {
+                    tokio::time::sleep_until(self.pace.next).await;
+                }
+                // A delayed wakeup cannot earn a second immediate dispatch.
+                self.pace.schedule(tokio::time::Instant::now(), entry.size);
                 read_peer(peer, key, entry.size, &mut data).await?;
                 batch.push(&mut self.targets, key, data)?;
                 self.bytes += entry.size;
@@ -344,6 +344,20 @@ mod tests {
         let later = now + Duration::from_secs(2);
         assert_eq!(pace.schedule(later, 16 << 20), later);
         assert_eq!(pace.schedule(later, 1), later + Duration::from_millis(250));
+    }
+
+    #[test]
+    fn a_late_wakeup_charges_actual_dispatch_time() {
+        let now = tokio::time::Instant::now();
+        let mut pace = Pacer {
+            next: now,
+            rate: 64 << 20,
+        };
+        pace.schedule(now, 16 << 20);
+        assert_eq!(pace.next, now + Duration::from_millis(250));
+        let wake = now + Duration::from_millis(600);
+        pace.schedule(wake, 16 << 20);
+        assert_eq!(pace.next, wake + Duration::from_millis(250));
     }
 
     #[test]
