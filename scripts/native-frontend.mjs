@@ -167,6 +167,74 @@ async function checkStalledReaders(work, proxy) {
   await owner.stop();
 }
 
+// Rejected response ends before the transport has sent the upload body.
+async function checkEarlyRejection(work) {
+  const owner = http2.createServer({ settings: { initialWindowSize: 0 } });
+  const sessions = new Set(), reads = [], writes = [];
+  let received = 0;
+  owner.on('session', s => {
+    sessions.add(s);
+    s.once('close', () => sessions.delete(s));
+  });
+  function reply(s) {
+    const bytes = ByteStream.service.Read.responseSerialize({ data: small.data });
+    const prefix = Buffer.alloc(5);
+    prefix.writeUInt32BE(bytes.length, 1);
+    s.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+    s.once('wantTrailers', () => s.sendTrailers({ 'grpc-status': '0' }));
+    s.end(Buffer.concat([prefix, bytes]));
+  }
+  owner.on('stream', (s, headers) => {
+    s.on('error', () => {}); // Peer may reset a rejected upload.
+    if (headers[':path'] === ByteStream.service.Write.path) {
+      writes.push(s);
+      s.on('data', data => { received += data.length; });
+      s.respond({ ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '8',
+        'grpc-message': writes.length > 4 ? 'owner resumed' : 'owner busy' }, { endStream: true });
+      return;
+    }
+    assert.equal(headers[':path'], ByteStream.service.Read.path);
+    reads.push(s);
+    if (reads.length === 1 || reads.length > 5) reply(s);
+    if (reads.length === 5) reads.slice(1).forEach(reply);
+  });
+  try {
+    owner.listen(0, '127.0.0.1');
+    await once(owner, 'listening', { signal: AbortSignal.timeout(3000) });
+    const front = await start(work, 'frontend', String(owner.address().port), '0');
+    async function read() {
+      const parts = [];
+      for await (const r of front.bs.read({ resourceName: resource(small.digest) }, deadline())) parts.push(r.data);
+      assert.deepEqual(Buffer.concat(parts), small.data);
+    }
+    // Let the transport observe SETTINGS before uploads.
+    await read();
+    await Promise.all(Array.from({ length: 4 }, () =>
+      assert.rejects(write(front.bs, large), { code: grpc.status.RESOURCE_EXHAUSTED, details: 'owner busy' })));
+    assert.equal(writes.length, 4);
+    await Promise.all(Array.from({ length: 4 }, read));
+    assert.equal(reads.length, 5);
+    assert.ok(writes.every(s => !s.closed));
+    await assert.rejects(write(front.bs, large), {
+      code: grpc.status.RESOURCE_EXHAUSTED, details: 'owner upload queue full'
+    });
+    assert.equal(writes.length, 4);
+    await Promise.all(writes.map(s => {
+      const closed = once(s, 'close', { signal: AbortSignal.timeout(3000) });
+      s.close(http2.constants.NGHTTP2_CANCEL);
+      return closed;
+    }));
+    await read(); // Round trip after the resets.
+    await assert.rejects(write(front.bs, large), { code: grpc.status.RESOURCE_EXHAUSTED, details: 'owner resumed' });
+    assert.equal(writes.length, 5);
+    assert.equal(received, 0);
+    await front.stop();
+  } finally {
+    for (const session of sessions) session.destroy();
+    owner.close();
+  }
+}
+
 async function checkBatchGuard(work) {
   const stub = new grpc.Server();
   const malformed = [
@@ -369,6 +437,7 @@ try {
   await a.stop();
   await b.stop();
   await reopened.stop();
+  await checkEarlyRejection(work);
   await checkRelay(work);
   await checkCancellation(work);
   await checkBatchGuard(work);
