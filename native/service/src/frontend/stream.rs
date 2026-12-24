@@ -20,15 +20,10 @@ struct Upload {
 
 // A response can finish before HTTP/2 accepts the request body. Only the
 // handler owns the upload between polls. Bound queued bodies independently.
-fn frames(
-    mut name: String,
-    upload: &Arc<Upload>,
-    slot: OwnedSemaphorePermit,
-) -> impl Iterator<Item = WriteRequest> + use<> {
+fn frames(mut name: String, upload: &Arc<Upload>) -> impl Iterator<Item = WriteRequest> + use<> {
     let len = upload.bytes.len();
     let source = Arc::downgrade(upload);
     (0..len.max(1)).step_by(FRAME).map_while(move |start| {
-        let _hold = &slot;
         let upload = source.upgrade()?;
         let end = (start + FRAME).min(len);
         Some(WriteRequest {
@@ -105,8 +100,11 @@ impl ByteStream for Frontend {
             bytes,
             _transfer: permit,
         });
-        let body = tokio_stream::iter(frames(name, &payload, slot));
-        let mut client = ByteStreamClient::new(self.channel.clone());
+        // Charge the body and every encoded DATA slice, including a final
+        // frame that may outlive the source iterator.
+        let channel = self.dispatch(slot)?;
+        let body = tokio_stream::iter(frames(name, &payload));
+        let mut client = ByteStreamClient::new(channel);
         let response = forward(client.write(body)).await?;
         if response.get_ref().committed_size != payload.bytes.len() as i64 {
             return Err(Status::data_loss("unexpected owner acknowledgement"));
@@ -136,27 +134,44 @@ mod tests {
     #[test]
     fn queued_body_cannot_pin_or_resume_an_abandoned_upload() {
         let active = Arc::new(tokio::sync::Semaphore::new(1));
-        let bodies = Arc::new(tokio::sync::Semaphore::new(1));
         for started in [false, true] {
             let payload = Arc::new(Upload {
                 bytes: vec![0; FRAME + 1],
                 _transfer: active.clone().try_acquire_owned().unwrap(),
             });
-            let mut body = frames(
-                "name".into(),
-                &payload,
-                bodies.clone().try_acquire_owned().unwrap(),
-            );
+            let mut body = frames("name".into(), &payload);
             if started {
                 assert!(!body.next().unwrap().finish_write);
             }
             drop(payload);
             assert_eq!(active.available_permits(), 1);
-            assert_eq!(bodies.available_permits(), 0);
             assert!(body.next().is_none());
-            drop(body);
-            assert_eq!(bodies.available_permits(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn upload_slot_follows_encoded_bytes_after_source_drop() {
+        use http_body_util::{BodyExt, Full};
+        use prost::bytes::Bytes;
+        let bodies = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::new(bodies.clone().try_acquire_owned().unwrap());
+        let data = Bytes::from_static(b"last upload frame");
+        let body = tonic::body::Body::new(Full::new(data));
+        let mut outbound = crate::incoming::charge_body(body, permit);
+        assert_eq!(bodies.available_permits(), 0);
+        let frame = outbound
+            .frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        let last = frame.slice(1..);
+        drop(frame);
+        drop(outbound);
+        assert_eq!(bodies.available_permits(), 0);
+        drop(last);
+        assert_eq!(bodies.available_permits(), 1);
     }
 
     #[test]
@@ -169,7 +184,7 @@ mod tests {
                 bytes: data.clone(),
                 _transfer: permit(),
             });
-            for frame in frames("name".into(), &payload, permit()) {
+            for frame in frames("name".into(), &payload) {
                 assert!(!finished);
                 assert_eq!(frame.resource_name, if offset == 0 { "name" } else { "" });
                 assert_eq!(frame.write_offset, offset as i64);

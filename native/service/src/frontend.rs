@@ -1,5 +1,6 @@
 //! Trusted loopback transport to one Forge owner. No local storage or write retries.
 mod batch;
+mod owner;
 mod stream;
 
 use crate::api::{
@@ -17,7 +18,7 @@ use tonic::{Code, Request, Response, Status, transport::Channel};
 
 #[derive(Clone)]
 struct Frontend {
-    channel: Channel,
+    owner: Arc<owner::Owner>,
     unary: Arc<Semaphore>,
     pending: Option<Arc<batch::Pending>>,
     transfers: Arc<Semaphore>,
@@ -46,25 +47,24 @@ pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
     if address.port() == owner {
         return Err("frontend cannot route to itself".into());
     }
-    let channel = Channel::from_shared(format!("http://127.0.0.1:{owner}"))?
+    let endpoint = Channel::from_shared(format!("http://127.0.0.1:{owner}"))?
         .buffer_size(8)
-        .connect_timeout(Duration::from_secs(2))
-        .connect_lazy();
+        .connect_timeout(Duration::from_secs(2));
     let share = match crate::limit("FORGE_SHARE_READS", 0)? {
         0 => false,
         1 => true,
         _ => return Err("FORGE_SHARE_READS must be 0 or 1".into()),
     };
-    let frontend = Frontend::new(channel, share);
+    let frontend = Frontend::new(owner::Owner::new(endpoint, owner), share);
     println!("{address}");
     crate::serve(listener, frontend).await?;
     Ok(())
 }
 
 impl Frontend {
-    fn new(channel: Channel, share: bool) -> Self {
+    fn new(owner: Arc<owner::Owner>, share: bool) -> Self {
         Self {
-            channel,
+            owner,
             unary: Arc::new(Semaphore::new(4)),
             pending: share.then(Arc::default),
             transfers: Arc::new(Semaphore::new(4)),
@@ -87,9 +87,14 @@ impl Frontend {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted(busy))?;
+        self.dispatch(permit)
+    }
+
+    fn dispatch(&self, permit: OwnedSemaphorePermit) -> Result<RequestChannel, Status> {
+        let permit = Arc::new(permit);
         Ok(RequestChannel {
-            channel: self.channel.clone(),
-            permit: Arc::new(permit),
+            channel: self.owner.channel(&permit)?,
+            permit,
         })
     }
 

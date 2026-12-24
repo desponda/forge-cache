@@ -8,13 +8,19 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_stream::{Stream, StreamExt};
 use tonic::transport::server::{Connected, TcpIncoming};
 
-mod drain;
+pub(crate) mod drain;
 
-pub(crate) struct Connection {
+pub(crate) type Connection = Transport<Inbound>;
+
+pub(crate) struct Transport<T> {
+    pub socket: TcpStream,
+    pub state: T,
+}
+
+pub(crate) struct Inbound {
     peer: drain::Peer,
     _shutdown: Arc<std::net::TcpStream>,
     watchdog: tokio::task::JoinHandle<()>,
-    socket: TcpStream,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -44,16 +50,18 @@ impl Connection {
         let socket = TcpStream::from_std(socket)?;
         let watchdog = tokio::spawn(peer.clone().watch(Arc::downgrade(&shutdown)));
         Ok(Self {
-            peer,
             socket,
-            _shutdown: shutdown,
-            watchdog,
-            _permit: permit,
+            state: Inbound {
+                peer,
+                _shutdown: shutdown,
+                watchdog,
+                _permit: permit,
+            },
         })
     }
 }
 
-impl Drop for Connection {
+impl Drop for Inbound {
     fn drop(&mut self) {
         self.watchdog.abort();
     }
@@ -63,11 +71,11 @@ impl Connected for Connection {
     type ConnectInfo = drain::Peer;
 
     fn connect_info(&self) -> Self::ConnectInfo {
-        self.peer.clone()
+        self.state.peer.clone()
     }
 }
 
-impl AsyncRead for Connection {
+impl<T: Unpin> AsyncRead for Transport<T> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -77,7 +85,7 @@ impl AsyncRead for Connection {
     }
 }
 
-impl AsyncWrite for Connection {
+impl<T: Unpin> AsyncWrite for Transport<T> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
