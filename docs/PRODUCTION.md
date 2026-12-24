@@ -57,3 +57,7 @@ Limit [reclamation](RECLAIM.md) to offline, small dedicated CAS stores with orig
 ## Retained content
 
 [Frontend RAM](FRONTEND_RAM.md) defaults off. Verified copies can outlive owner eviction or access changes. Restart each frontend to purge them. Include in-flight reads, encoded buffers and allocator overhead when sizing memory. Validate sustained RSS and mixed workloads independently.
+
+## Online inventory limits
+
+A [live sweep](RECONCILE.md) observes independent owner revisions. Test concurrent member loss, foreground pressure and restart on persistent devices. Keep concurrency under operator control until shared maintenance admission is available.

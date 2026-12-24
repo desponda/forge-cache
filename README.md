@@ -110,3 +110,5 @@ See [owner capacity](docs/CAPACITY.md), [live mirror diagnostics](docs/HEALTH.md
 After weighted expansion, [preview and reclaim historical manifests](docs/RECLAIM.md) offline.
 
 Enable [bounded frontend RAM caching](docs/FRONTEND_RAM.md) for frequently repeated reads on a single owner. Keep it disabled if owner eviction must immediately revoke access.
+
+Use [live reconciliation](docs/RECONCILE.md) to restore missing immutable copies while the router serves requests.

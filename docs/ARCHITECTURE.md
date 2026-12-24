@@ -61,3 +61,7 @@ The inventory captures admission charges and limits at the same revision. Treat 
 ## Verified frontend reads
 
 A [single-owner frontend](FRONTEND_RAM.md) can retain immutable full reads after size, SHA-256 and stream completion checks. Resident bytes and keys have separate ceilings. Four transfer permits bound concurrent fills and evicted payloads still pinned by readers. Visiting only occupied slots avoids walking thousands of empty entries under a small byte budget.
+
+## Live reconciliation
+
+[Reconciliation](RECONCILE.md) merges bounded, ordered inventory pages across the current triple. The exclusive cursor cannot cross an unseen key in a stable inventory. A changing group requires repeated passes. Historical rows never trigger writes. Recovery uses the same verified read, missing-only write and reread path as explicit repair.
