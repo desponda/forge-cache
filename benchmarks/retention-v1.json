@@ -1,0 +1,682 @@
+{
+  "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+  "ramBytes": 18882637824,
+  "filesystem": "overlayfs",
+  "buildbarn": "20261223T153852Z-0a23ec3",
+  "forge": "5ce02e71e3d8e830ab9ae3d5a1a920b9287469f2",
+  "dirty": false,
+  "kernel": "6.18.64",
+  "node": "v24.22.3",
+  "trials": [
+    {
+      "server": "forge",
+      "clientSeconds": 2.0840289250008937,
+      "serverPeakKiB": 88392,
+      "serverCpuSeconds": 1.25,
+      "getRefreshBytes": 0,
+      "version": 1,
+      "seed": 42,
+      "bytes": 61440,
+      "requestHash": "7ba5b09724e9f7c46d6dfdf1c1f9fc093baa60a16b1bd6cfcd142136de832602",
+      "phases": {
+        "warmPut": {
+          "n": 12,
+          "hits": 0,
+          "misses": 0,
+          "p50Ms": 6.0897,
+          "p95Ms": 59.1974,
+          "p99Ms": 59.1974,
+          "insufficient": true
+        },
+        "prime": {
+          "n": 2,
+          "hits": 2,
+          "misses": 0,
+          "p50Ms": 4.0033,
+          "p95Ms": 9.6334,
+          "p99Ms": 9.6334,
+          "insufficient": true
+        },
+        "coldPut": {
+          "n": 100,
+          "hits": 0,
+          "misses": 0,
+          "p50Ms": 3.465,
+          "p95Ms": 7.6399,
+          "p99Ms": 13.8798,
+          "insufficient": false
+        },
+        "hot": {
+          "n": 200,
+          "hits": 200,
+          "misses": 0,
+          "p50Ms": 2.0051,
+          "p95Ms": 5.9453,
+          "p99Ms": 11.4183,
+          "insufficient": false
+        },
+        "fresh": {
+          "n": 100,
+          "hits": 100,
+          "misses": 0,
+          "p50Ms": 1.898,
+          "p95Ms": 5.0091,
+          "p99Ms": 6.5025,
+          "insufficient": false
+        },
+        "scan": {
+          "n": 112,
+          "hits": 17,
+          "misses": 95,
+          "p50Ms": 1.0646,
+          "p95Ms": 5.8519,
+          "p99Ms": 15.7489,
+          "insufficient": false
+        }
+      }
+    },
+    {
+      "server": "buildbarn",
+      "clientSeconds": 1.517059488999621,
+      "serverPeakKiB": 84384,
+      "serverCpuSeconds": 0.65,
+      "getRefreshBytes": 2027982,
+      "version": 1,
+      "seed": 42,
+      "bytes": 61440,
+      "requestHash": "7ba5b09724e9f7c46d6dfdf1c1f9fc093baa60a16b1bd6cfcd142136de832602",
+      "phases": {
+        "warmPut": {
+          "n": 12,
+          "hits": 0,
+          "misses": 0,
+          "p50Ms": 2.9416,
+          "p95Ms": 46.9174,
+          "p99Ms": 46.9174,
+          "insufficient": true
+        },
+        "prime": {
+          "n": 2,
+          "hits": 2,
+          "misses": 0,
+          "p50Ms": 1.7923,
+          "p95Ms": 5.029,
+          "p99Ms": 5.029,
+          "insufficient": true
+        },
+        "coldPut": {
+          "n": 100,
+          "hits": 0,
+          "misses": 0,
+          "p50Ms": 1.6018,
+          "p95Ms": 4.6579,
+          "p99Ms": 8.029,
+          "insufficient": false
+        },
+        "hot": {
+          "n": 200,
+          "hits": 200,
+          "misses": 0,
+          "p50Ms": 1.5573,
+          "p95Ms": 6.2456,
+          "p99Ms": 12.9993,
+          "insufficient": false
+        },
+        "fresh": {
+          "n": 100,
+          "hits": 100,
+          "misses": 0,
+          "p50Ms": 1.5263,
+          "p95Ms": 3.2881,
+          "p99Ms": 5.0269,
+          "insufficient": false
+        },
+        "scan": {
+          "n": 112,
+          "hits": 15,
+          "misses": 97,
+          "p50Ms": 0.9246,
+          "p95Ms": 2.6624,
+          "p99Ms": 8.4584,
+          "insufficient": false
+        }
+      }
+    },
+    {
+      "server": "buildbarn",
+      "clientSeconds": 2.2558335469993835,
+      "serverPeakKiB": 96032,
+      "serverCpuSeconds": 0.99,
+      "getRefreshBytes": 2027982,
+      "version": 1,
+      "seed": 42,
+      "bytes": 61440,
+      "requestHash": "7ba5b09724e9f7c46d6dfdf1c1f9fc093baa60a16b1bd6cfcd142136de832602",
+      "phases": {
+        "warmPut": {
+          "n": 12,
+          "hits": 0,
+          "misses": 0,
+          "p50Ms": 7.7016,
+          "p95Ms": 97.2756,
+          "p99Ms": 97.2756,
+          "insufficient": true
+        },
+        "prime": {
+          "n": 2,
+          "hits": 2,
+          "misses": 0,
+          "p50Ms": 3.6059,
+          "p95Ms": 10.1921,
+          "p99Ms": 10.1921,
+          "insufficient": true
+        },
+        "coldPut": {
+          "n": 100,
+          "hits": 0,
+          "misses": 0,
+          "p50Ms": 2.2257,
+          "p95Ms": 7.2036,
+          "p99Ms": 10.6008,
+          "insufficient": false
+        },
+        "hot": {
+          "n": 200,
+          "hits": 200,
+          "misses": 0,
+          "p50Ms": 2.1741,
+          "p95Ms": 8.3923,
+          "p99Ms": 14.4973,
+          "insufficient": false
+        },
+        "fresh": {
+          "n": 100,
+          "hits": 100,
+          "misses": 0,
+          "p50Ms": 2.4273,
+          "p95Ms": 7.7761,
+          "p99Ms": 16.603,
+          "insufficient": false
+        },
+        "scan": {
+          "n": 112,
+          "hits": 15,
+          "misses": 97,
+          "p50Ms": 0.7348,
+          "p95Ms": 2.0129,
+          "p99Ms": 3.6231,
+          "insufficient": false
+        }
+      }
+    },
+    {
+      "server": "forge",
+      "clientSeconds": 2.162056835999465,
+      "serverPeakKiB": 86300,
+      "serverCpuSeconds": 1.22,
+      "getRefreshBytes": 0,
+      "version": 1,
+      "seed": 42,
+      "bytes": 61440,
+      "requestHash": "7ba5b09724e9f7c46d6dfdf1c1f9fc093baa60a16b1bd6cfcd142136de832602",
+      "phases": {
+        "warmPut": {
+          "n": 12,
+          "hits": 0,
+          "misses": 0,
+          "p50Ms": 4.4231,
+          "p95Ms": 128.6728,
+          "p99Ms": 128.6728,
+          "insufficient": true
+        },
+        "prime": {
+          "n": 2,
+          "hits": 2,
+          "misses": 0,
+          "p50Ms": 4.1944,
+          "p95Ms": 10.7631,
+          "p99Ms": 10.7631,
+          "insufficient": true
+        },
+        "coldPut": {
+          "n": 100,
+          "hits": 0,
+          "misses": 0,
+          "p50Ms": 3.3604,
+          "p95Ms": 9.1115,
+          "p99Ms": 22.6344,
+          "insufficient": false
+        },
+        "hot": {
+          "n": 200,
+          "hits": 200,
+          "misses": 0,
+          "p50Ms": 1.7334,
+          "p95Ms": 6.4307,
+          "p99Ms": 17.4394,
+          "insufficient": false
+        },
+        "fresh": {
+          "n": 100,
+          "hits": 100,
+          "misses": 0,
+          "p50Ms": 1.6499,
+          "p95Ms": 4.3023,
+          "p99Ms": 22.4989,
+          "insufficient": false
+        },
+        "scan": {
+          "n": 112,
+          "hits": 17,
+          "misses": 95,
+          "p50Ms": 1.054,
+          "p95Ms": 4.6687,
+          "p99Ms": 11.6272,
+          "insufficient": false
+        }
+      }
+    },
+    {
+      "server": "forge",
+      "clientSeconds": 1.7705067019996932,
+      "serverPeakKiB": 114448,
+      "serverCpuSeconds": 0.99,
+      "getRefreshBytes": 0,
+      "version": 1,
+      "seed": 42,
+      "bytes": 61440,
+      "requestHash": "7ba5b09724e9f7c46d6dfdf1c1f9fc093baa60a16b1bd6cfcd142136de832602",
+      "phases": {
+        "warmPut": {
+          "n": 12,
+          "hits": 0,
+          "misses": 0,
+          "p50Ms": 4.4533,
+          "p95Ms": 55.4118,
+          "p99Ms": 55.4118,
+          "insufficient": true
+        },
+        "prime": {
+          "n": 2,
+          "hits": 2,
+          "misses": 0,
+          "p50Ms": 2.79,
+          "p95Ms": 8.1655,
+          "p99Ms": 8.1655,
+          "insufficient": true
+        },
+        "coldPut": {
+          "n": 100,
+          "hits": 0,
+          "misses": 0,
+          "p50Ms": 3.2191,
+          "p95Ms": 6.6531,
+          "p99Ms": 9.262,
+          "insufficient": false
+        },
+        "hot": {
+          "n": 200,
+          "hits": 200,
+          "misses": 0,
+          "p50Ms": 1.8778,
+          "p95Ms": 4.0252,
+          "p99Ms": 6.6229,
+          "insufficient": false
+        },
+        "fresh": {
+          "n": 100,
+          "hits": 100,
+          "misses": 0,
+          "p50Ms": 1.7859,
+          "p95Ms": 3.6393,
+          "p99Ms": 5.2195,
+          "insufficient": false
+        },
+        "scan": {
+          "n": 112,
+          "hits": 17,
+          "misses": 95,
+          "p50Ms": 0.9914,
+          "p95Ms": 2.8934,
+          "p99Ms": 9.921,
+          "insufficient": false
+        }
+      }
+    },
+    {
+      "server": "buildbarn",
+      "clientSeconds": 1.3481442889997197,
+      "serverPeakKiB": 92580,
+      "serverCpuSeconds": 0.6,
+      "getRefreshBytes": 2027982,
+      "version": 1,
+      "seed": 42,
+      "bytes": 61440,
+      "requestHash": "7ba5b09724e9f7c46d6dfdf1c1f9fc093baa60a16b1bd6cfcd142136de832602",
+      "phases": {
+        "warmPut": {
+          "n": 12,
+          "hits": 0,
+          "misses": 0,
+          "p50Ms": 3.1215,
+          "p95Ms": 42.9932,
+          "p99Ms": 42.9932,
+          "insufficient": true
+        },
+        "prime": {
+          "n": 2,
+          "hits": 2,
+          "misses": 0,
+          "p50Ms": 1.7105,
+          "p95Ms": 3.7755,
+          "p99Ms": 3.7755,
+          "insufficient": true
+        },
+        "coldPut": {
+          "n": 100,
+          "hits": 0,
+          "misses": 0,
+          "p50Ms": 1.3674,
+          "p95Ms": 2.4163,
+          "p99Ms": 5.394,
+          "insufficient": false
+        },
+        "hot": {
+          "n": 200,
+          "hits": 200,
+          "misses": 0,
+          "p50Ms": 1.3676,
+          "p95Ms": 2.7424,
+          "p99Ms": 4.6903,
+          "insufficient": false
+        },
+        "fresh": {
+          "n": 100,
+          "hits": 100,
+          "misses": 0,
+          "p50Ms": 1.3521,
+          "p95Ms": 2.1391,
+          "p99Ms": 2.9198,
+          "insufficient": false
+        },
+        "scan": {
+          "n": 112,
+          "hits": 15,
+          "misses": 97,
+          "p50Ms": 0.7448,
+          "p95Ms": 2.8776,
+          "p99Ms": 4.3036,
+          "insufficient": false
+        }
+      }
+    },
+    {
+      "server": "buildbarn",
+      "clientSeconds": 1.4114733070000511,
+      "serverPeakKiB": 93840,
+      "serverCpuSeconds": 0.53,
+      "getRefreshBytes": 2027982,
+      "version": 1,
+      "seed": 42,
+      "bytes": 61440,
+      "requestHash": "7ba5b09724e9f7c46d6dfdf1c1f9fc093baa60a16b1bd6cfcd142136de832602",
+      "phases": {
+        "warmPut": {
+          "n": 12,
+          "hits": 0,
+          "misses": 0,
+          "p50Ms": 3.7801,
+          "p95Ms": 91.2496,
+          "p99Ms": 91.2496,
+          "insufficient": true
+        },
+        "prime": {
+          "n": 2,
+          "hits": 2,
+          "misses": 0,
+          "p50Ms": 1.5715,
+          "p95Ms": 5.6356,
+          "p99Ms": 5.6356,
+          "insufficient": true
+        },
+        "coldPut": {
+          "n": 100,
+          "hits": 0,
+          "misses": 0,
+          "p50Ms": 1.5822,
+          "p95Ms": 2.8688,
+          "p99Ms": 3.5301,
+          "insufficient": false
+        },
+        "hot": {
+          "n": 200,
+          "hits": 200,
+          "misses": 0,
+          "p50Ms": 1.5139,
+          "p95Ms": 3.184,
+          "p99Ms": 6.2081,
+          "insufficient": false
+        },
+        "fresh": {
+          "n": 100,
+          "hits": 100,
+          "misses": 0,
+          "p50Ms": 1.529,
+          "p95Ms": 3.0857,
+          "p99Ms": 5.5703,
+          "insufficient": false
+        },
+        "scan": {
+          "n": 112,
+          "hits": 15,
+          "misses": 97,
+          "p50Ms": 0.8017,
+          "p95Ms": 2.1714,
+          "p99Ms": 3.6425,
+          "insufficient": false
+        }
+      }
+    },
+    {
+      "server": "forge",
+      "clientSeconds": 1.7467345189998014,
+      "serverPeakKiB": 88884,
+      "serverCpuSeconds": 1.09,
+      "getRefreshBytes": 0,
+      "version": 1,
+      "seed": 42,
+      "bytes": 61440,
+      "requestHash": "7ba5b09724e9f7c46d6dfdf1c1f9fc093baa60a16b1bd6cfcd142136de832602",
+      "phases": {
+        "warmPut": {
+          "n": 12,
+          "hits": 0,
+          "misses": 0,
+          "p50Ms": 4.9941,
+          "p95Ms": 54.9914,
+          "p99Ms": 54.9914,
+          "insufficient": true
+        },
+        "prime": {
+          "n": 2,
+          "hits": 2,
+          "misses": 0,
+          "p50Ms": 2.4825,
+          "p95Ms": 8.2716,
+          "p99Ms": 8.2716,
+          "insufficient": true
+        },
+        "coldPut": {
+          "n": 100,
+          "hits": 0,
+          "misses": 0,
+          "p50Ms": 2.927,
+          "p95Ms": 5.4863,
+          "p99Ms": 7.0083,
+          "insufficient": false
+        },
+        "hot": {
+          "n": 200,
+          "hits": 200,
+          "misses": 0,
+          "p50Ms": 1.8107,
+          "p95Ms": 4.5289,
+          "p99Ms": 8.4104,
+          "insufficient": false
+        },
+        "fresh": {
+          "n": 100,
+          "hits": 100,
+          "misses": 0,
+          "p50Ms": 1.7027,
+          "p95Ms": 2.5661,
+          "p99Ms": 6.6112,
+          "insufficient": false
+        },
+        "scan": {
+          "n": 112,
+          "hits": 17,
+          "misses": 95,
+          "p50Ms": 1.0714,
+          "p95Ms": 3.5404,
+          "p99Ms": 15.2707,
+          "insufficient": false
+        }
+      }
+    },
+    {
+      "server": "forge",
+      "clientSeconds": 1.8306048610002108,
+      "serverPeakKiB": 88644,
+      "serverCpuSeconds": 1.15,
+      "getRefreshBytes": 0,
+      "version": 1,
+      "seed": 42,
+      "bytes": 61440,
+      "requestHash": "7ba5b09724e9f7c46d6dfdf1c1f9fc093baa60a16b1bd6cfcd142136de832602",
+      "phases": {
+        "warmPut": {
+          "n": 12,
+          "hits": 0,
+          "misses": 0,
+          "p50Ms": 4.4693,
+          "p95Ms": 50.9762,
+          "p99Ms": 50.9762,
+          "insufficient": true
+        },
+        "prime": {
+          "n": 2,
+          "hits": 2,
+          "misses": 0,
+          "p50Ms": 2.2083,
+          "p95Ms": 6.4952,
+          "p99Ms": 6.4952,
+          "insufficient": true
+        },
+        "coldPut": {
+          "n": 100,
+          "hits": 0,
+          "misses": 0,
+          "p50Ms": 3.1597,
+          "p95Ms": 10.5535,
+          "p99Ms": 17.0587,
+          "insufficient": false
+        },
+        "hot": {
+          "n": 200,
+          "hits": 200,
+          "misses": 0,
+          "p50Ms": 1.7782,
+          "p95Ms": 5.2006,
+          "p99Ms": 9.1857,
+          "insufficient": false
+        },
+        "fresh": {
+          "n": 100,
+          "hits": 100,
+          "misses": 0,
+          "p50Ms": 1.7361,
+          "p95Ms": 4.1004,
+          "p99Ms": 5.96,
+          "insufficient": false
+        },
+        "scan": {
+          "n": 112,
+          "hits": 17,
+          "misses": 95,
+          "p50Ms": 1.0041,
+          "p95Ms": 4.4141,
+          "p99Ms": 7.3141,
+          "insufficient": false
+        }
+      }
+    },
+    {
+      "server": "buildbarn",
+      "clientSeconds": 1.4536861420001514,
+      "serverPeakKiB": 91824,
+      "serverCpuSeconds": 0.5,
+      "getRefreshBytes": 2027982,
+      "version": 1,
+      "seed": 42,
+      "bytes": 61440,
+      "requestHash": "7ba5b09724e9f7c46d6dfdf1c1f9fc093baa60a16b1bd6cfcd142136de832602",
+      "phases": {
+        "warmPut": {
+          "n": 12,
+          "hits": 0,
+          "misses": 0,
+          "p50Ms": 3.6686,
+          "p95Ms": 46.0377,
+          "p99Ms": 46.0377,
+          "insufficient": true
+        },
+        "prime": {
+          "n": 2,
+          "hits": 2,
+          "misses": 0,
+          "p50Ms": 1.5071,
+          "p95Ms": 4.434,
+          "p99Ms": 4.434,
+          "insufficient": true
+        },
+        "coldPut": {
+          "n": 100,
+          "hits": 0,
+          "misses": 0,
+          "p50Ms": 1.3603,
+          "p95Ms": 2.2954,
+          "p99Ms": 5.7663,
+          "insufficient": false
+        },
+        "hot": {
+          "n": 200,
+          "hits": 200,
+          "misses": 0,
+          "p50Ms": 1.3775,
+          "p95Ms": 2.9033,
+          "p99Ms": 5.6167,
+          "insufficient": false
+        },
+        "fresh": {
+          "n": 100,
+          "hits": 100,
+          "misses": 0,
+          "p50Ms": 1.2817,
+          "p95Ms": 3.0257,
+          "p99Ms": 5.1486,
+          "insufficient": false
+        },
+        "scan": {
+          "n": 112,
+          "hits": 15,
+          "misses": 97,
+          "p50Ms": 0.5974,
+          "p95Ms": 1.8634,
+          "p99Ms": 3.1311,
+          "insufficient": false
+        }
+      }
+    }
+  ]
+}
