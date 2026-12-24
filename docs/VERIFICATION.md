@@ -43,3 +43,9 @@ Each phase records process CPU microseconds, endpoint RSS in bytes and Linux [pr
 - `wchar` counts bytes accepted by write-like calls and `syscw` counts calls. Both include unrelated process traffic.
 - `write_bytes` tracks bytes charged for writes to storage and `cancelled_write_bytes` tracks cancelled writeback separately. Neither measures NVMe host writes. Missing, unsafe or regressing counters yield null.
 - Linux `allocatedBytes` sums 512-byte blocks reported for the database, WAL and shared memory after the phase. Other platforms report null. This snapshot can miss temporary peaks and shared filesystem extents.
+
+## HTTP pair v1
+
+On a clean Linux checkout with Node 24, Python 3, Rust 1.89+, a C compiler and procfs, install dependencies with `npm ci --ignore-scripts`. Run `python3 scripts/http_pair.py > /tmp/forge-http.json`. Set TMPDIR to select the filesystem. The runner builds the locked release, alternates five pairs of fresh stores and checks every response. It binds both implementations to loopback on ephemeral ports.
+
+Each 64 MiB store gets 16 warmup PUT/GET pairs, then 128 distinct 60 KiB PUTs each followed by an immediate GET. This tests low occupancy and warm reads. The client includes TCP connection setup in latency. GET validation falls outside request latency but inside elapsed time. Server CPU covers the measured loop. Peak process RSS includes startup. Node also starts an idle gRPC listener. Both use SQLite WAL/FULL. Rust separately syncs segments and limits physical segment length. Node limits live unique payload. Do not extrapolate to eviction, concurrent load or equal device writes.

@@ -272,3 +272,43 @@ fn reclaim_verifies_all_committed_bytes_and_manifests_before_trimming() {
         assert_eq!(fs::read(dir.payload()).unwrap(), before);
     }
 }
+
+#[test]
+fn get_oracle_rejects_inconsistent_single_chunk_manifests() {
+    let key = sha(b"abc");
+    for sql in [
+        "INSERT INTO parts VALUES(?1,1,?1)",
+        "DELETE FROM parts WHERE object=?1",
+        "UPDATE parts SET seq=1 WHERE object=?1",
+        "DELETE FROM chunks WHERE digest=?1",
+        "UPDATE objects SET bytes=2 WHERE digest=?1",
+        "UPDATE chunks SET len=4 WHERE digest=?1",
+        "UPDATE parts SET chunk=(SELECT digest FROM chunks WHERE digest<>?1) WHERE object=?1",
+    ] {
+        let dir = Dir::new();
+        let mut db = Cas::open(&dir.0, 32, 4, 8).unwrap();
+        db.put(key, b"abc").unwrap();
+        db.put(sha(b"xyz"), b"xyz").unwrap();
+        assert_eq!(db.get(key).unwrap().unwrap(), b"abc");
+        // Inject after open so the startup audit cannot mask a faulty GET.
+        let raw = rusqlite::Connection::open(dir.0.join("index.db")).unwrap();
+        raw.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        assert_eq!(raw.execute(sql, [key]).unwrap(), 1);
+        drop(raw);
+        assert!(db.get(key).is_err(), "accepted damage: {sql}");
+        assert_eq!(db.get(sha(b"xyz")).unwrap().unwrap(), b"xyz");
+    }
+}
+
+#[test]
+fn get_oracle_repeated_parts_are_not_a_single_chunk_hit() {
+    let dir = Dir::new();
+    let mut db = Cas::open(&dir.0, 1 << 20, 4, 8).unwrap();
+    let repeated = vec![7; 524_288];
+    let block = &repeated[..262_144];
+    db.put(sha(block), block).unwrap();
+    db.put(sha(&repeated), &repeated).unwrap();
+    assert_eq!(dir.len(), 262_144);
+    assert_eq!(db.get(sha(&repeated)).unwrap().unwrap(), repeated);
+    assert_eq!(db.get(sha(block)).unwrap().unwrap(), block);
+}
