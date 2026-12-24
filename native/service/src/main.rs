@@ -10,6 +10,7 @@ mod actions;
 mod bytestream;
 mod codec;
 mod incoming;
+mod inventory;
 mod updates;
 use tonic::{Request, Response, Status, transport::Server};
 
@@ -321,13 +322,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let port: u16 = port.parse()?;
     let store = open_store(dir)?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-    println!("{}", listener.local_addr()?);
     let cache = Cache {
         transfers: Arc::new(Semaphore::new(4)),
         store: Arc::new(RwLock::new(store)),
         slots: Arc::new(Semaphore::new(8)),
         updates: Arc::default(),
     };
+    let address = listener.local_addr()?;
+    if let Some(value) = std::env::var_os("FORGE_INVENTORY_PORT") {
+        let port = value
+            .to_str()
+            .ok_or("invalid inventory port")?
+            .parse::<u16>()?;
+        let ui = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+        let dashboard = ui.local_addr()?;
+        tokio::spawn(inventory::serve(ui, cache.store.clone()));
+        println!("{address} inventory={dashboard}");
+    } else {
+        println!("{address}");
+    }
     Server::builder()
         .max_concurrent_streams(8)
         .concurrency_limit_per_connection(8)

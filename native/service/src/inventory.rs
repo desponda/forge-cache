@@ -1,0 +1,221 @@
+use forge_service::store::{
+    Store,
+    inventory::{Kind, Snapshot},
+};
+use http_body_util::Full;
+use hyper::{
+    Method, Request, Response, StatusCode as Code,
+    body::{Bytes, Incoming},
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
+use serde_json::json;
+use std::{
+    convert::Infallible,
+    hash::{BuildHasher, RandomState},
+    sync::atomic::{AtomicU64, Ordering},
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
+};
+use tokio::{net::TcpListener, sync::Semaphore};
+
+const TTL: Duration = Duration::from_secs(30);
+struct Session {
+    id: String,
+    page: usize,
+    expires: Instant,
+    snapshot: Snapshot,
+}
+impl Session {
+    fn cursor(&self) -> String {
+        format!("{}-{}", self.id, self.page)
+    }
+}
+
+struct Dashboard {
+    host: String,
+    nonce: u64,
+    sequence: AtomicU64,
+    store: Arc<RwLock<Store>>,
+    active: Mutex<Option<Session>>,
+}
+
+impl Dashboard {
+    fn page(&self, query: Option<String>) -> Result<String, Code> {
+        let mut active = self
+            .active
+            .try_lock()
+            .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+        let now = Instant::now();
+        let mut session = if let Some(cursor) = query {
+            let current = active.as_ref().ok_or(Code::GONE)?;
+            if now >= current.expires || cursor != current.cursor() {
+                return Err(Code::GONE);
+            }
+            active.take().unwrap()
+        } else {
+            let store = self
+                .store
+                .try_read()
+                .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+            *active = None;
+            let snapshot = store.inventory().map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
+            let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+            Session {
+                id: format!("{:016x}-{sequence:x}", self.nonce),
+                page: 0,
+                expires: now + TTL,
+                snapshot,
+            }
+        };
+        let page = session
+            .snapshot
+            .page(32)
+            .map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
+        session.page += 1;
+        let s = session.snapshot.summary();
+        let items: Vec<_> = page
+            .entries
+            .into_iter()
+            .map(|e| {
+                let action = e.kind == Kind::Action;
+                let hash = format!("{:x}", sha2::digest::Output::<sha2::Sha256>::from(e.digest));
+                json!({
+                    "kind": if action { "action" } else { "cas" },
+                    "hash": hash,
+                    "sizeBytes": e.bytes,
+                    "parts": (!action).then_some(e.parts),
+                    "actionSizeBytes": action.then(|| e.size.to_string())
+                })
+            })
+            .collect();
+        let result = json!({
+            "snapshot": session.id,
+            "nextCursor": page.more.then(|| session.cursor()),
+            "items": items,
+            "totals": {
+                "objects": s.objects,
+                "actions": s.actions,
+                "chunks": s.chunks,
+                "segmentBytes": s.committed_end,
+                "actionBytes": s.action_bytes
+            }
+        });
+        if page.more {
+            *active = Some(session);
+        }
+        Ok(result.to_string())
+    }
+
+    async fn route(self: Arc<Self>, req: Request<Incoming>) -> Result<(&'static str, Bytes), Code> {
+        if ["host", "origin", "sec-fetch-site"]
+            .iter()
+            .any(|name| req.headers().get_all(*name).iter().count() > 1)
+            || req.headers().get("host").and_then(|h| h.to_str().ok()) != Some(&self.host)
+            || req
+                .headers()
+                .get("sec-fetch-site")
+                .is_some_and(|v| v != "none" && v != "same-origin")
+            || req
+                .headers()
+                .get("origin")
+                .is_some_and(|v| v != format!("http://{}", self.host).as_str())
+        {
+            return Err(Code::FORBIDDEN);
+        }
+        if req.method() != Method::GET {
+            return Err(Code::METHOD_NOT_ALLOWED);
+        }
+        match req.uri().path() {
+            "/" => Ok((
+                "text/html; charset=utf-8",
+                Bytes::from_static(include_bytes!("../ui/index.html")),
+            )),
+            "/app.css" => Ok((
+                "text/css",
+                Bytes::from_static(include_bytes!("../ui/app.css")),
+            )),
+            "/app.js" => Ok((
+                "text/javascript",
+                Bytes::from_static(include_bytes!("../ui/app.js")),
+            )),
+            "/api/inventory" => {
+                let cursor = match req.uri().query() {
+                    None => None,
+                    Some(q) => Some(
+                        q.strip_prefix("cursor=")
+                            .ok_or(Code::BAD_REQUEST)?
+                            .to_owned(),
+                    ),
+                };
+                let data = tokio::task::spawn_blocking(move || self.page(cursor))
+                    .await
+                    .map_err(|_| Code::INTERNAL_SERVER_ERROR)??;
+                Ok(("application/json", data.into()))
+            }
+            _ => Err(Code::NOT_FOUND),
+        }
+    }
+    async fn handle(
+        self: Arc<Self>,
+        req: Request<Incoming>,
+    ) -> Result<Response<Full<Bytes>>, Infallible> {
+        let (code, mime, body) = match self.route(req).await {
+            Ok((mime, body)) => (Code::OK, mime, body),
+            Err(code) => (code, "text/plain", Bytes::new()),
+        };
+        Ok(Response::builder()
+            .status(code)
+            .header("content-type", mime)
+            .header("cache-control", "no-store")
+            .header("x-content-type-options", "nosniff")
+            .header(
+                "content-security-policy",
+                "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+            )
+            .body(Full::new(body))
+            .unwrap())
+    }
+}
+
+pub async fn serve(listener: TcpListener, store: Arc<RwLock<Store>>) {
+    let state = Arc::new(Dashboard {
+        host: match listener.local_addr().unwrap() {
+            addr if addr.port() == 80 => addr.ip().to_string(),
+            addr => addr.to_string(),
+        },
+        nonce: RandomState::new().hash_one("inventory"),
+        sequence: AtomicU64::new(0),
+        store,
+        active: Mutex::new(None),
+    });
+    let slots = Arc::new(Semaphore::new(4));
+    let mut sweep = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            _ = sweep.tick() => {
+                if let Ok(mut active) = state.active.try_lock() {
+                    active.take_if(|s|Instant::now() >= s.expires);
+                }
+            }
+            result = listener.accept() => {
+                let Ok((stream, _)) = result else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
+                let dashboard = state.clone();
+                tokio::spawn(async move {
+                    let _slot = slot;
+                    let service = service_fn(move |req| dashboard.clone().handle(req));
+                    let connection = http1::Builder::new()
+                        .keep_alive(false)
+                        .max_buf_size(8192)
+                        .serve_connection(TokioIo::new(stream), service);
+                    let _ = tokio::time::timeout(Duration::from_secs(5), connection).await;
+                });
+            }
+        }
+    }
+}
