@@ -32,6 +32,7 @@ const ITEMS: usize = 4096;
 #[derive(Clone)]
 struct Cache {
     transfers: Arc<Semaphore>,
+    transfer_waiters: Arc<Semaphore>,
     store: Arc<RwLock<Store>>,
     slots: Arc<Semaphore>,
     updates: Arc<updates::Queue>,
@@ -324,6 +325,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let cache = Cache {
         transfers: Arc::new(Semaphore::new(4)),
+        transfer_waiters: Arc::new(Semaphore::new(16)),
         store: Arc::new(RwLock::new(store)),
         slots: Arc::new(Semaphore::new(8)),
         updates: Arc::default(),
@@ -343,6 +345,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     Server::builder()
         .max_concurrent_streams(8)
+        // A blocked upload must not consume the receive credit of another stream.
+        .initial_stream_window_size(128 * 1024)
+        .initial_connection_window_size(1024 * 1024)
         .concurrency_limit_per_connection(8)
         .timeout(Duration::from_secs(30))
         .add_service(

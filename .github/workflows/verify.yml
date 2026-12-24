@@ -60,6 +60,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/bazel"
           PATH="$RUNNER_TEMP:$PATH" npm run smoke:linux
           PATH="$RUNNER_TEMP:$PATH" bash scripts/linux-smoke.sh native/service/target/debug/forge-service
+          PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/check.py native/service/target/debug/forge-service
       - run: npm run replay
       - run: npm run demo
       - run: npm run benchmark -- --ci

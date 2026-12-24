@@ -5,7 +5,26 @@ use crate::wire::google::bytestream::{
 use crate::{Cache, api, parse, storage_error};
 use forge_service::store::OBJECT_LIMIT;
 use prost::bytes::Bytes;
+use std::{sync::Arc, time::Duration};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Request, Response, Status, Streaming, codegen::BoxStream};
+
+// Queue before decoding upload frames or allocating a read buffer.
+// A cancelled wait releases its queue slot and leaves the FIFO.
+async fn transfer(
+    active: &Arc<Semaphore>,
+    waiting: &Semaphore,
+) -> Result<OwnedSemaphorePermit, Status> {
+    let busy = || Status::resource_exhausted("transfer capacity exhausted");
+    if let Ok(permit) = active.clone().try_acquire_owned() {
+        return Ok(permit);
+    }
+    let _queued = waiting.try_acquire().map_err(|_| busy())?;
+    tokio::time::timeout(Duration::from_secs(2), active.clone().acquire_owned())
+        .await
+        .map_err(|_| busy())?
+        .map_err(|_| busy())
+}
 
 fn resource(name: &str, upload: bool) -> Result<([u8; 32], u64), Status> {
     if name.len() > 4096 {
@@ -47,11 +66,7 @@ impl ByteStream for Cache {
         if r.read_limit < 0 {
             return Err(Status::invalid_argument("negative read limit"));
         }
-        let permit = self
-            .transfers
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("transfer capacity exhausted"))?;
+        let permit = transfer(&self.transfers, &self.transfer_waiters).await?;
         let (data, permit) = self
             .run(move |store| {
                 let db = store
@@ -89,11 +104,7 @@ impl ByteStream for Cache {
         &self,
         request: Request<Streaming<WriteRequest>>,
     ) -> Result<Response<WriteResponse>, Status> {
-        let permit = self
-            .transfers
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("transfer capacity exhausted"))?;
+        let permit = transfer(&self.transfers, &self.transfer_waiters).await?;
         let mut input = request.into_inner();
         let mut frame = input
             .message()
@@ -164,5 +175,36 @@ impl ByteStream for Cache {
             })
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn saturated_transfers_bound_and_release_waiters() {
+        let slots = Arc::new(Semaphore::new(1));
+        let waiting = Semaphore::new(1);
+        let active = transfer(&slots, &waiting).await.unwrap();
+        {
+            let pending = transfer(&slots, &waiting);
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                _ = &mut pending => panic!("busy request did not queue"),
+                _ = std::future::ready(()) => {}
+            }
+            assert_eq!(waiting.available_permits(), 0);
+            assert_eq!(
+                transfer(&slots, &waiting).await.unwrap_err().code(),
+                tonic::Code::ResourceExhausted
+            );
+        }
+        assert_eq!(waiting.available_permits(), 1);
+        let (next, ()) = tokio::join!(biased; transfer(&slots, &waiting), async { drop(active) });
+        drop(next.unwrap());
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(waiting.available_permits(), 1);
     }
 }

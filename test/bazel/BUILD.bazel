@@ -1,0 +1,5 @@
+load(":bundle.bzl", "bundle")
+
+bundle(name = "admin", srcs = ["shared.js", "admin.js"])
+bundle(name = "shop", srcs = ["shared.js", "shop.js"])
+bundle(name = "isolated", srcs = ["isolated.js"])

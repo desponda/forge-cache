@@ -71,6 +71,12 @@ Use the same directory on restart. A fresh directory starts a new cache. See [de
 
 With Bazel 7.6.1 on PATH, run `bash scripts/linux-smoke.sh native/service/target/release/forge-service`. Separate output bases exercise a 5 MiB cold build, a warm gRPC hit and an edited-input rebuild. Each pass checks exact bytes. The Node process in the fixture generates input data. The server runs entirely in Rust. Omit the binary argument to test both reference transports.
 
+### Parallel Bazel action reuse
+
+Run `python3 test/bazel/check.py native/service/target/debug/forge-service` with Bazel 7.6.1 on PATH on Linux. Use `--jobs=1` for the serialized control. The default uses three jobs. The fixture starts a fresh server, ignores Bazel configuration files, uses a new output base for every build and requests all output bytes. No disk cache is configured. Run without Python optimization so assertions remain enabled.
+
+The test checks execution logs and output bytes for three bundles. Two share an input. A separate output group adds three byte-count files. Expect zero of three remote hits cold, three of three warm, three of six on first requesting the group and six of six on repetition. Editing a leaf permits four of six hits. Editing the shared input permits two of six. A successful Bazel exit alone can hide failed uploads. Check the per-action results.
+
 ## Native process loss
 
 On Linux, run `node scripts/native-crash.mjs native/service/target/release/forge-service` with the same pinned client dependencies. Use a local filesystem with file notifications. Nine seeded trials kill a disposable server after a segment or index modification notification, or after the first response to competing singleton uploads. Each trial reopens the store, checks exact bytes and missing-blob responses, admits more objects, kills the server and verifies a second reopen.

@@ -102,6 +102,23 @@ async function checkStream(bs, deadline, restarted) {
         data: streamed.data.subarray(offset, offset + width), finishWrite: offset + width >= streamed.data.length });
     }
     assert.equal((await write(frames)).committedSize, streamed.digest.sizeBytes);
+
+    // Four queued writes must leave enough HTTP/2 receive credit for the
+    // active streams to send their final frame on this same connection.
+    const paused = [];
+    const active = Array.from({ length: 4 }, () => new Promise((resolve, reject) => {
+      const call = bs.write(deadline(), (err, reply) => err ? reject(err) : resolve(reply));
+      call.write({ resourceName: uploadFor(a.digest), data: a.data.subarray(0, 1) });
+      paused.push(call);
+    }));
+    const queued = Array.from({ length: 4 }, () =>
+      write([{ resourceName: uploadFor(x.digest), data: x.data, finishWrite: true }]));
+    setTimeout(() => {
+      for (const call of paused) call.end({ writeOffset: 1, data: a.data.subarray(1), finishWrite: true });
+    }, 200);
+    const done = await Promise.all([...active, ...queued]);
+    assert.deepEqual(done.map(r => r.committedSize),
+      [a,a,a,a,x,x,x,x].map(item => item.digest.sizeBytes));
   }
   await assert.rejects(query(pending), { code: NOT_FOUND });
   await assert.rejects(read(pathFor(missing.digest)), { code: NOT_FOUND });
