@@ -2,7 +2,11 @@
 //! Mutable action keys have one fenced local authority per configuration.
 mod actions;
 mod cas;
+mod growth;
 mod members;
+mod placement;
+pub(crate) use growth::{grow, inspect, plan};
+use placement::Placement;
 mod rebuild;
 mod repair;
 pub(crate) use members::enroll;
@@ -30,11 +34,12 @@ type Ports = [u16; 3];
 struct Cluster {
     shards: Arc<Vec<[Frontend; 3]>>,
     actions: Cache,
+    placement: Arc<Placement>,
 }
 
 fn layout(args: &[String], listener: u16) -> Result<Vec<Ports>, Box<dyn Error>> {
-    if !args.len().is_power_of_two() || args.len() > 8 {
-        return Err("expected 1, 2, 4 or 8 shard triples".into());
+    if args.is_empty() || args.len() > 8 {
+        return Err("expected one to eight shard triples".into());
     }
     let mut seen = HashSet::new();
     let mut shards = Vec::new();
@@ -119,11 +124,24 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
     }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let address = listener.local_addr()?;
-    let ports = layout(groups, address.port())?;
+    let requested = layout(groups, address.port())?;
     let root = Path::new(dir);
+    let ports = if root.join("placement.v1").try_exists()? {
+        read_layout(dir)?
+    } else {
+        Placement::initial(requested.len())?;
+        requested.clone()
+    };
     bind_layout(root, &ports)?;
     let guard = members::lock(root, false)?;
-    let membership = members::bootstrap(root, &ports).await?;
+    let membership = members::bootstrap(root, &ports, &requested).await?;
+    if membership.ports(&ports)? != requested {
+        return Err("cluster groups differ from committed membership".into());
+    }
+    let placement = membership
+        .placements(&ports)?
+        .pop()
+        .ok_or("missing placement")?;
     let mut store = crate::open_local_store(dir)?;
     let (notify, failed) = tokio::sync::oneshot::channel();
     store.on_commit_failure(move || {
@@ -134,6 +152,7 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
     let router = Cluster {
         shards: Arc::new(peers),
         actions: Cache::new(store),
+        placement: Arc::new(placement),
     };
     println!("{address}");
     tokio::select! {
@@ -176,8 +195,13 @@ pub(crate) async fn repair_one(
     let root = Path::new(dir);
     let _guard = members::lock(root, true)?;
     let ports = read_layout(dir)?;
-    let peers = members::Members::load(root, &ports)?.connect(&ports)?;
-    let members = &peers[shard_for(&key, ports.len())];
+    let membership = members::Members::load(root, &ports)?;
+    let placement = membership
+        .placements(&ports)?
+        .pop()
+        .ok_or("missing placement")?;
+    let peers = membership.connect(&ports)?;
+    let members = &peers[placement.route(&key)];
     Ok(repair::repair(members, key, size).await?)
 }
 
@@ -197,19 +221,16 @@ fn read_layout(dir: &str) -> Result<Vec<Ports>, Box<dyn Error>> {
         .map(|[a, b, c]| format!("{a},{b},{c}"))
         .collect();
     let validated = layout(&args, 0)?;
+    Placement::initial(validated.len())?;
     if text != manifest(&validated)? {
         return Err("invalid placement revision or checksum".into());
     }
     Ok(validated)
 }
 
-fn shard_for(key: &[u8; 32], groups: usize) -> usize {
-    usize::from(key[0]) % groups
-}
-
 impl Cluster {
     fn shard(&self, key: &[u8; 32]) -> usize {
-        shard_for(key, self.shards.len())
+        self.placement.route(key)
     }
 
     fn peers(&self, key: &[u8; 32]) -> &[Frontend] {

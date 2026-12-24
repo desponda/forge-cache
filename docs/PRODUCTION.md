@@ -2,7 +2,7 @@
 
 Forge Cache is a Linux content-addressed storage service for build infrastructure. Its target is sustained operation with at least one decimal petabyte of unique live payload across independent failure domains. This document defines release gates. The current implementation is **pre-production, single-host and restricted to trusted local use**.
 
-The [static cluster experiment](decisions/0007-sharded-mirrors.md) checks process loss on one host. The identity check detects accidental volume swaps on the same build. It cannot distinguish a byte-for-byte clone, authenticate peers or fence a restored historical configuration. Three local acknowledgements still share a failure domain. The production replication, scale and recovery gates below remain open.
+The [static cluster experiment](decisions/0007-sharded-mirrors.md) checks process loss on one host. The identity check detects accidental volume swaps on the same build. It cannot distinguish a byte-for-byte clone, authenticate peers or fence a restored historical configuration. Three local acknowledgements still share a failure domain. The [growth experiment](decisions/0008-weighted-growth.md) measures reassignment and checks offline transfer within one host. The production replication, scale and recovery gates below remain open.
 
 ## Data contract
 

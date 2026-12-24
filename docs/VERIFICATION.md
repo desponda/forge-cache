@@ -593,3 +593,31 @@ To replace the first member of the second triple in the README example, stop the
     "$service" rebuild "$ACTION_DIR" 9201 "$DIR_9202" "$DIR_9203" "$NEW_DIR"
 
 After success start the new directory on 9201 and restart the survivors and router on their original ports. Confirm a complete write and FindMissingBlobs on the affected shard and read known outputs directly from the new owner. A failed rebuild can leave a partial destination. Preserve it and both source stores, especially after an uncertain directory sync. On restart the router accepts only the selected identity. Check a three-member presence query against the recovered configuration before resuming traffic. Do not edit the map or reuse a partially built directory for another attempt.
+
+### Weighted growth
+
+On Linux, run the [sharded mirrors](#sharded-mirrors) fixture for the nine-owner case. It checks independent vectors for weights 1, 1, 2. Two old groups each release 16,384 of their 32,768 partitions. The fixture scans 14 source rows and copies four distinct objects totaling 19 logical bytes to each of three members. Two objects exist on only one source apiece. Verify placement directly on all nine endpoints, restart twice, rebuild one member of an original group and one member of the new group, and recheck actions.
+
+From native/service, run the deterministic movement comparison with the same Rust toolchain used for verification.
+
+    cargo test --locked synthetic_growth_v1 -- --nocapture
+
+Growth v1 generates 1,048,576 pairs of SplitMix64 values for uniform digest prefixes and independent sizes (90% 4 KiB, 9% 128 KiB and 1% 4 MiB). For two to three equal groups, the table reassigns 349,196 objects and 20,262,371,328 of 60,311,953,408 logical bytes. Recomputing first-byte modulo three reassigns 696,367 objects and 40,081,428,480 bytes. This measures assignments only. It excludes replication, deduplication, physical I/O, elapsed migration time and request latency. Test real skew before sizing disks.
+
+For an existing two-group deployment, preview a third group of weight two. The preview reads placement only and reports partition counts. Run it with the router up or stopped.
+
+    service=native/service/target/release/forge-service
+    "$service" plan-growth "$ACTION_DIR" 2
+
+Stop all processes using this cluster. Set each DIR variable to the actual private directory for the corresponding port. Use the same quota environment throughout. Reserve three new ports distinct from every existing port including the router. Create fresh directories on durable filesystems.
+
+    mkdir -m 700 "$DIR_9301" "$DIR_9302" "$DIR_9303"
+    "$service" grow "$ACTION_DIR" 2 9301,9302,9303 \
+      "$DIR_9101" "$DIR_9102" "$DIR_9103" "$DIR_9201" "$DIR_9202" "$DIR_9203" \
+      "$DIR_9301" "$DIR_9302" "$DIR_9303"
+
+After success start all nine owners on their assigned ports. Restart the router with the expanded list.
+
+    "$service" cluster "$ACTION_DIR" 9092 9101,9102,9103 9201,9202,9203 9301,9302,9303
+
+Check writes, presence and restored actions before resuming traffic. In case of failure keep all directories and inspect the committed generation, ports, weights and bucket counts with `"$service" inspect-cluster "$ACTION_DIR"`. The router rejects any port sequence inconsistent with the recovered membership. Never modify membership manually or reuse a nonempty destination. A pre-publication retry needs fresh directories. Preserve original data until the [migration limits](decisions/0008-weighted-growth.md) are understood.
