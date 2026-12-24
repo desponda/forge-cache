@@ -235,3 +235,24 @@ In six alternating pairs on a shared Linux host, the forwarding baseline and the
 | 1048576 | distinct | 128, 128, 128, 128, 128, 128 | 65.77 → 66.79 | 137.10 → 122.31 | 178.72 → 175.25 |
 
 Every payload matched. With different keys, combined owner and frontend CPU per cell rose by 14% at 4 KiB and 9% at 1 MiB in the median (Linux task scheduling runtime, excluding client CPU). With one repeated key, it fell by 33% and 44%. The 4 KiB repeated-key p99 ranged from 11.44 to 28.64 ms at baseline and 8.15 to 161.14 ms with sharing. Investigate hashing cost and scheduling under mixed workloads before changing the default.
+
+### Sharing off and on in the same release build
+
+The follow-up on [PR #60](https://github.com/desponda/forge-cache/pull/60) used one release binary for both settings (SHA-256 `83acbd00eff3ffdbacb226fb922c22fb5998cc0c97bc8de74c60bc309cc75461`). Six pairs alternated the order of `FORGE_SHARE_READS=0` and `1` on the frontend. Each trial started a fresh owner and frontend on Linux loopback. Node 24.22.3 sent the v1 bursts above over one channel, with four warmups and 32 timed four-way bursts per cell. All 6,144 timed responses matched their expected digests and bytes.
+
+Owner calls are listed in pair order. Each timing is the median [minimum–maximum] across six trials in milliseconds. Client percentiles use nearest rank over 128 RPCs per trial. CPU sums owner and frontend task scheduling time per trial, excluding the client. The separate measurement harness sampled Linux /proc task schedstat counters before and after each cell. The checked-in client reports RPC timings and storage counters only.
+
+| Size | Keys | Sharing | Owner calls | p50 | p95 | p99 | CPU |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 4 KiB | same | off | 128, 128, 128, 128, 128, 128 | 4.16 [3.99–5.08] | 8.11 [7.17–27.19] | 10.73 [7.70–60.54] | 84.32 [73.91–116.37] |
+| 4 KiB | same | on | 40, 47, 51, 42, 50, 47 | 4.13 [3.65–5.34] | 9.24 [6.84–32.47] | 11.17 [8.58–136.00] | 58.64 [40.33–82.46] |
+| 4 KiB | distinct | off | 128, 128, 128, 128, 128, 128 | 5.72 [5.07–6.02] | 17.18 [7.79–52.18] | 19.98 [9.01–103.54] | 100.93 [71.60–137.10] |
+| 4 KiB | distinct | on | 128, 128, 128, 128, 128, 128 | 4.41 [4.06–4.91] | 8.29 [7.23–11.68] | 11.86 [10.69–14.20] | 78.32 [71.51–108.15] |
+| 1 MiB | same | off | 128, 128, 128, 128, 128, 128 | 56.75 [49.72–61.52] | 100.68 [93.86–111.79] | 149.34 [130.79–251.20] | 1379.90 [1248.78–1572.04] |
+| 1 MiB | same | on | 40, 40, 40, 51, 50, 44 | 44.54 [42.00–53.72] | 76.58 [65.18–147.92] | 89.13 [83.32–203.13] | 767.66 [658.50–848.25] |
+| 1 MiB | distinct | off | 128, 128, 128, 128, 128, 128 | 58.37 [52.91–68.92] | 109.14 [93.74–215.28] | 174.99 [127.99–295.92] | 1573.75 [1342.50–1877.55] |
+| 1 MiB | distinct | on | 128, 128, 128, 128, 128, 128 | 53.62 [51.15–59.18] | 91.51 [81.13–108.79] | 124.53 [104.06–152.32] | 1609.74 [1463.99–1762.60] |
+
+Sharing reduced same-key owner calls from 768 to 277 at 4 KiB and to 265 at 1 MiB. At 4 KiB the same-key median p95 and p99 rose, and the slowest trial’s p99 reached 136 ms. At 1 MiB the same-key p95 median fell but its maximum rose from 111.79 to 147.92 ms. With distinct 1 MiB keys, median frontend CPU rose from 842.84 to 1,035.24 ms and combined CPU increased 2.3%.
+
+The host had shared CPU and no concurrent project builds. Short synchronized bursts over loopback make overlap and tail latency sensitive to scheduling. Distinct-key owner counts stayed constant despite timing changes. Keep sharing opt-in pending mixed-load trials.
