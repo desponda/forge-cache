@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     env,
+    ops::{Deref, DerefMut},
     sync::{RwLock, mpsc},
     thread,
     time::{Duration, Instant},
@@ -62,8 +63,8 @@ impl Fixture {
         }
     }
 
-    fn observe(&self, state: &RwLock<State>) -> usize {
-        let guard = state.read().unwrap();
+    fn observe(&self, state: &impl TrialLock) -> usize {
+        let guard = state.shared();
         let generation = guard.generation;
         let active = &self.tails[generation % 2];
         let retired = &self.tails[1 - generation % 2];
@@ -85,6 +86,38 @@ struct State {
     generation: usize,
 }
 
+// Both implementations use blocking calls on dedicated OS threads. Static
+// dispatch keeps the same critical section and timestamp boundaries.
+trait TrialLock: Sync + From<State> {
+    const NAME: &'static str;
+    fn shared(&self) -> impl Deref<Target = State> + '_;
+    fn exclusive(&self) -> impl DerefMut<Target = State> + '_;
+}
+
+impl TrialLock for RwLock<State> {
+    const NAME: &'static str = "std";
+
+    fn shared(&self) -> impl Deref<Target = State> + '_ {
+        self.read().unwrap()
+    }
+
+    fn exclusive(&self) -> impl DerefMut<Target = State> + '_ {
+        self.write().unwrap()
+    }
+}
+
+impl TrialLock for tokio::sync::RwLock<State> {
+    const NAME: &'static str = "tokio";
+
+    fn shared(&self) -> impl Deref<Target = State> + '_ {
+        self.blocking_read()
+    }
+
+    fn exclusive(&self) -> impl DerefMut<Target = State> + '_ {
+        self.blocking_write()
+    }
+}
+
 #[derive(Default)]
 struct Reads {
     old: u64,
@@ -93,7 +126,7 @@ struct Reads {
 }
 
 fn reader(
-    state: &RwLock<State>,
+    state: &impl TrialLock,
     fixture: &Fixture,
     ready: mpsc::SyncSender<()>,
     deadline: Instant,
@@ -127,7 +160,13 @@ fn distribution(samples: &[u64]) -> Value {
     json!({"samples":samples,"p50":q(50),"p95":q(95),"p99":q(99),"max":q(100)})
 }
 
-fn trial(fixture: &Fixture, round: usize, readers: usize, pause: Duration) {
+fn trial<L: TrialLock>(
+    fixture: &Fixture,
+    round: usize,
+    readers: usize,
+    pause: Duration,
+    paired: bool,
+) {
     let dir = cas_dir::Dir::new();
     let open = || Store::open(&dir.0, 2 * SIZE, 2, 2).unwrap();
     let mut db = open();
@@ -136,7 +175,7 @@ fn trial(fixture: &Fixture, round: usize, readers: usize, pause: Duration) {
     }
     db.enable_ownership_with_actions(|_| unreachable!())
         .unwrap();
-    let state = RwLock::new(State { db, generation: 0 });
+    let state = L::from(State { db, generation: 0 });
     assert_eq!(fixture.observe(&state), 0);
     let mut wait = Vec::with_capacity(CYCLES);
     let mut hold = Vec::with_capacity(CYCLES);
@@ -161,7 +200,7 @@ fn trial(fixture: &Fixture, round: usize, readers: usize, pause: Duration) {
             let old = &fixture.tails[(cycle - 1) % 2];
             let new = &fixture.tails[cycle % 2];
             let requested = Instant::now();
-            let mut guard = state.write().unwrap();
+            let mut guard = state.exclusive();
             let acquired = Instant::now();
             let freed = guard.db.evict_tail(old.key, SIZE).unwrap();
             assert_eq!(freed, Some(SIZE));
@@ -200,15 +239,16 @@ fn trial(fixture: &Fixture, round: usize, readers: usize, pause: Duration) {
     let reads: Vec<_> = counts.iter().map(|r| json!({
         "old":r.old, "new":r.new, "survivor":r.old + r.new, "generations":r.generations.count_ones()
     })).collect();
-    println!(
-        "{}",
-        json!({
-            "version":1, "pause_us":pause.as_micros() as u64, "round":round, "readers":readers, "cycles":CYCLES, "bytes":SIZE,
-            "timeout":timeout, "insufficient":insufficient, "elapsed_ns":elapsed.as_nanos() as u64,
-            "wait_ns":distribution(&wait), "hold_ns":distribution(&hold),
-            "reads":reads, "verified_reopen":true
-        })
-    );
+    let mut row = json!({
+        "version":if paired { 2 } else { 1 }, "pause_us":pause.as_micros() as u64, "round":round, "readers":readers, "cycles":CYCLES, "bytes":SIZE,
+        "timeout":timeout, "insufficient":insufficient, "elapsed_ns":elapsed.as_nanos() as u64,
+        "wait_ns":distribution(&wait), "hold_ns":distribution(&hold),
+        "reads":reads, "verified_reopen":true
+    });
+    if paired {
+        row["lock"] = json!(L::NAME);
+    }
+    println!("{row}");
 }
 
 fn main() {
@@ -219,10 +259,26 @@ fn main() {
         Some("paced") => Duration::from_millis(1),
         _ => panic!("expected continuous or paced"),
     };
+    let paired = match env::args().nth(3).as_deref() {
+        None => false,
+        Some("paired") => true,
+        _ => panic!("expected optional paired"),
+    };
     let fixture = Fixture::new();
     for (index, order) in ORDERS[..rounds].iter().enumerate() {
         for &readers in order {
-            trial(&fixture, index + 1, readers, pause);
+            let standard = || trial::<RwLock<State>>(&fixture, index + 1, readers, pause, paired);
+            let queued =
+                || trial::<tokio::sync::RwLock<State>>(&fixture, index + 1, readers, pause, true);
+            if !paired {
+                standard();
+            } else if index.is_multiple_of(2) {
+                standard();
+                queued();
+            } else {
+                queued();
+                standard();
+            }
         }
     }
 }

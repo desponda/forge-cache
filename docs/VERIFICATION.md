@@ -171,6 +171,31 @@ One local release run used Rust 1.101.0 for aarch64-unknown-linux-musl on Linux 
 
 No deadline expired. A single reader observed zero interior generations in every continuous trial. With four readers only rounds 1 and 5 qualified, with only 8–16 total interior snapshots per qualifying trial. An earlier continuous-only pilot also produced zero usable single-reader trials and two usable four-reader trials. Low measured wait can coincide with near-total reader exclusion. The paced runs demonstrate contention under a different arrival pattern. They do not resolve fairness or establish an NVMe service budget.
 
+### Paired lock comparison v2
+
+Run the same writer workload with the existing standard library lock and Tokio 1.55.0 blocking lock calls on dedicated threads. Each width runs the two implementations on fresh stores. Odd rounds run the standard lock first, even rounds reverse that order. Build the release example as above.
+
+    bin=native/service/target/release/examples/writer_wait
+    timeout 1200 "$bin" 6 continuous paired > continuous-pair.jsonl
+    timeout 1200 "$bin" 6 paced paired > paced-pair.jsonl
+    node scripts/writer-wait.mjs < continuous-pair.jsonl
+    node scripts/writer-wait.mjs < paced-pair.jsonl
+
+On the same ARM64 Linux VM configuration as v1, no trial timed out. The table includes every trial when counting snapshots, finding the range of distinct interior generations per reader and computing median elapsed time for 128 replacements. Only trials with sufficient coverage contribute to the median of per-trial writer wait p99. All times are milliseconds.
+
+| Profile | Readers | Lock | Snapshots | Generations per reader | Elapsed | Usable | Wait p99 |
+| --- | ---: | --- | ---: | --- | ---: | ---: | ---: |
+| Continuous | 1 | Standard | 0 | 0 | 196.0 | 0/6 | — |
+| Continuous | 1 | Tokio | 762 | 127 | 311.2 | 6/6 | 1.034 |
+| Continuous | 4 | Standard | 40 | 0–3 | 199.7 | 2/6 | 1.252 |
+| Continuous | 4 | Tokio | 3,048 | 127 | 381.6 | 6/6 | 2.220 |
+| Paced | 1 | Standard | 1,522 | 127 | 436.1 | 6/6 | 0.898 |
+| Paced | 1 | Tokio | 1,521 | 127 | 436.8 | 6/6 | 0.901 |
+| Paced | 4 | Standard | 4,243 | 127 | 479.1 | 6/6 | 1.655 |
+| Paced | 4 | Tokio | 4,221 | 127 | 471.2 | 6/6 | 1.711 |
+
+Without readers the continuous medians were 193.8 and 193.5 ms respectively. With four readers Tokio let each reader observe every interior generation while nearly doubling elapsed time for continuous writers. With paced writes both locks gave all readers full coverage. This experiment does not justify replacing the service lock. A candidate must preserve fail-closed behavior after writer panic and handle queued admission, cancellation and inventory snapshots. Measure both reader and writer latency on mixed real builds before choosing.
+
 ## Verified native reads
 
 Run `cargo run --locked --release --manifest-path native/service/Cargo.toml --example read_bench` on Linux. Workload v1 checks seed-42 fixtures against fixed digests, warms each size and compares every timed result byte for byte. Alternate the two release binaries six times on an otherwise idle host. For a base without the example, copy the same example into both checkouts. Report medians across trials. The procfs thread read count excludes the observation itself. It measures calls, not physical disk access.
@@ -332,3 +357,22 @@ A release build on ARM64 Linux with tmpfs matched the model for both policies. T
 | Second chance | 22 / 0 / 22 | 264 | 252 | 34 | 4 | 4 | 2 | 8 |
 
 Second chance saved four misses and invalidated four fewer actions. Its eight rotations brought total victim inspections to 42 versus 38 for FIFO. Neither policy retained the first hot pair through the scan. Both ended with the same eight residents. The trace has no shared chunks and uniform action fanout among the four library objects. Keep victim selection offline until tests cover shared ownership, concurrent readers and bounded writer stalls.
+
+### Shared retention v2
+
+Use the same release build and ordered requests as v1. Run both policies against fresh stores with the shared profile.
+
+    node scripts/retention-model.mjs native/service/target/release/examples/retention_bench shared
+
+The 4 MiB segment holds sixteen 256 KiB blocks. Each object starts with a prefix shared by IDs with the same remainder modulo four. Even IDs then have two private blocks, odd IDs one. Synthetic direct action counts for IDs 0 through 3 are 3, 1, 1 and 3. Reserve a further 256 bytes for those action results.
+
+After each eviction the model derives reachable blocks from surviving manifests. Losing the final owner of a prefix can increase the next reservation. The missing blocks must fit as a group at the tail or inside one audited gap. Count newly placed chunk bytes at each successful admission, including a reinserted chunk if its previous owners were all evicted. This excludes action and index writes. Device write amplification still requires hardware measurements.
+
+Two ARM64 Linux release runs on tmpfs matched the independent model exactly. The Rust replay checks chunk boundaries, indexed bytes, direct action invalidations and surviving manifests and dependencies after reopening.
+
+| Policy | Hits | Hit MiB | Logical admission MiB | New chunk MiB | Evictions | Invalidations | Peak hole MiB | Fragmented rejections |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| FIFO | 38 | 23.75 | 30 | 19.5 | 40 | 20 | 1.75 | 15 |
+| Second chance | 44 | 27.5 | 26.25 | 17 | 34 | 8 | 0.75 | 6 |
+
+The scan reversed part of the gain. Both policies missed all fourteen requests in that phase, but second chance placed 22 blocks versus 21 for FIFO. Across the trace it placed ten fewer blocks. This small deterministic experiment rebuilds ownership offline. It cannot predict foreground maintenance latency or savings on a real build trace.
