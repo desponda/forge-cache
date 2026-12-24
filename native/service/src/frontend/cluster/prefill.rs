@@ -489,3 +489,6 @@ mod tests {
         assert_eq!(resume(dir, id).unwrap(), (0, None));
     }
 }
+
+#[cfg(test)]
+mod progress_tests;

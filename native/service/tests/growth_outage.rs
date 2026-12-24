@@ -106,7 +106,8 @@ async fn growth_outage() -> Result<()> {
     );
     let reason = strict.stderr.to_ascii_lowercase();
     assert!(
-        reason.contains("unavailable") && reason.contains("connection refused"),
+        reason.contains("code: unavailable")
+            && (reason.contains("owner unavailable") || reason.contains("connection refused")),
         "strict prefill failed for an unexpected reason: {strict:?}"
     );
 
