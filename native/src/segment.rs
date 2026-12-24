@@ -4,6 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Error, ErrorKind};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::Arc;
 
 /// A trusted manifest must bind this location to the correct segment.
 #[derive(Clone, Debug)]
@@ -15,7 +16,7 @@ pub struct Location {
 
 /// Raw immutable chunks. Cooperating writers take an exclusive advisory lock.
 pub struct Segment {
-    file: File,
+    file: Arc<File>,
     max_bytes: u64,
     end: u64,
     failed: bool,
@@ -51,7 +52,7 @@ impl Segment {
         file.sync_all()?;
         File::open(parent)?.sync_all()?;
         Ok(Self {
-            file,
+            file: Arc::new(file),
             max_bytes,
             end,
             failed: false,
@@ -120,6 +121,10 @@ impl Segment {
         Ok(start)
     }
 
+    pub(crate) fn has_readers(&self) -> bool {
+        Arc::strong_count(&self.file) > 1
+    }
+
     // Only for the owning CAS after verifying its index under a writer fence.
     pub(crate) fn discard_unpublished_tail(&mut self, end: u64) -> io::Result<u64> {
         if self.failed {
@@ -146,13 +151,13 @@ impl Segment {
         read_verified(&self.file, self.end, loc)
     }
 
-    /// The cloned file description keeps the writer lock until the last reader drops.
+    /// The shared file description keeps the writer lock until the last reader drops.
     pub fn reader(&self) -> io::Result<SegmentReader> {
         if self.failed {
             return Err(Error::other("segment requires recovery"));
         }
         Ok(SegmentReader {
-            file: self.file.try_clone()?,
+            file: Arc::clone(&self.file),
             end: self.end,
         })
     }
@@ -168,11 +173,24 @@ fn location(offset: u64, data: &[u8]) -> Location {
 
 /// Reads are bounded by the segment length at snapshot creation.
 pub struct SegmentReader {
-    file: File,
+    file: Arc<File>,
     end: u64,
 }
 
 impl SegmentReader {
+    // Only the CAS index can authorize an extent beyond the original snapshot.
+    // The writer syncs all bytes before committing new immutable locations.
+    pub(crate) fn read_committed(&self, loc: &Location) -> io::Result<Vec<u8>> {
+        if loc
+            .offset
+            .checked_add(u64::from(loc.len))
+            .is_some_and(|end| end > self.end)
+        {
+            return read_verified(&self.file, self.file.metadata()?.len(), loc);
+        }
+        self.read(loc)
+    }
+
     pub fn read(&self, loc: &Location) -> io::Result<Vec<u8>> {
         read_verified(&self.file, self.end, loc)
     }

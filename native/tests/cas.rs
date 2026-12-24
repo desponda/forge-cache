@@ -312,3 +312,103 @@ fn get_oracle_repeated_parts_are_not_a_single_chunk_hit() {
     assert_eq!(db.get(sha(&repeated)).unwrap().unwrap(), repeated);
     assert_eq!(db.get(sha(block)).unwrap().unwrap(), block);
 }
+
+#[test]
+fn readers_see_commits_after_misses_and_verify_during_appends() {
+    let dir = Dir::new();
+    let mut db = Cas::open(&dir.0, 1 << 20, 64, 128).unwrap();
+    let hot = vec![7; 524_288];
+    db.put(sha(&hot), &hot).unwrap();
+    let inputs: Vec<_> = (0..24_u8).map(|n| vec![n; 8192]).collect();
+    let start = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        for reader in [db.reader().unwrap(), db.reader().unwrap()] {
+            let (start, inputs, hot) = (&start, &inputs, &hot);
+            jobs.push(scope.spawn(move || {
+                start.wait();
+                for bytes in inputs {
+                    assert_eq!(reader.get(sha(hot)).unwrap().as_ref(), Some(hot));
+                    if let Some(value) = reader.get(sha(bytes)).unwrap() {
+                        assert_eq!(&value, bytes);
+                    }
+                }
+                reader
+            }));
+        }
+        start.wait();
+        for bytes in &inputs {
+            db.put(sha(bytes), bytes).unwrap();
+        }
+        for (i, job) in jobs.into_iter().enumerate() {
+            let reader = job.join().unwrap();
+            for bytes in &inputs {
+                assert_eq!(reader.get(sha(bytes)).unwrap().as_ref(), Some(bytes));
+            }
+            let after = i.to_le_bytes();
+            let key = sha(&after);
+            assert_eq!(reader.get(key).unwrap(), None);
+            db.put(key, &after).unwrap();
+            assert_eq!(reader.get(key).unwrap().unwrap(), after);
+        }
+    });
+}
+
+#[test]
+fn readers_exclude_reclamation_and_hold_the_writer_lock() {
+    let dir = Dir::new();
+    let open = || Cas::open(&dir.0, 64, 8, 8);
+    let mut db = open().unwrap();
+    db.put(sha(b"keep"), b"keep").unwrap();
+    drop(db);
+    append_unpublished(&dir);
+    let mut db = open().unwrap();
+    let before = dir.len();
+    let first = db.reader().unwrap();
+    let last = db.reader().unwrap();
+    assert!(db.reclaim_tail().is_err());
+    drop(first);
+    assert!(db.reclaim_tail().is_err());
+    assert_eq!(dir.len(), before);
+    drop(db);
+    assert!(open().is_err());
+    assert_eq!(last.get(sha(b"keep")).unwrap().unwrap(), b"keep");
+    drop(last);
+    let mut db = open().unwrap();
+    drop(db.reader().unwrap());
+    assert_eq!(db.reclaim_tail().unwrap(), before - 4);
+    assert_eq!(dir.len(), 4);
+}
+
+#[test]
+fn warmed_reader_fails_closed_on_manifest_or_payload_damage() {
+    for damage_manifest in [true, false] {
+        let dir = Dir::new();
+        let mut db = Cas::open(&dir.0, 64, 8, 8).unwrap();
+        let key = sha(b"abc");
+        db.put(key, b"abc").unwrap();
+        db.put(sha(b"xyz"), b"xyz").unwrap();
+        let reader = db.reader().unwrap();
+        assert_eq!(reader.get(key).unwrap().unwrap(), b"abc");
+        if damage_manifest {
+            let raw = rusqlite::Connection::open(dir.0.join("index.db")).unwrap();
+            assert_eq!(
+                raw.execute(
+                    "UPDATE parts SET chunk=? WHERE object=?",
+                    [sha(b"xyz"), key]
+                )
+                .unwrap(),
+                1
+            );
+        } else {
+            OpenOptions::new()
+                .write(true)
+                .open(dir.payload())
+                .unwrap()
+                .write_all(b"z")
+                .unwrap();
+        }
+        assert!(reader.get(key).is_err());
+        assert_eq!(reader.get(sha(b"xyz")).unwrap().unwrap(), b"xyz");
+    }
+}

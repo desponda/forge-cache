@@ -13,10 +13,11 @@ fn main() -> std::io::Result<()> {
 
 #[cfg(target_os = "linux")]
 mod local {
-    use forge_storage::cas::Cas;
-    use std::io::{self, ErrorKind, Read, Write};
+    use forge_storage::cas::{Cas, CasReader};
+    use std::io::{self, ErrorKind, IoSlice, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::path::Path;
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     fn key(path: &str) -> Option<[u8; 32]> {
@@ -35,7 +36,11 @@ mod local {
         Some(digest)
     }
 
-    fn request(stream: &mut TcpStream, store: &mut Cas) -> Result<Vec<u8>, &'static str> {
+    fn request(
+        stream: &mut TcpStream,
+        reader: &CasReader,
+        writer: &Mutex<Cas>,
+    ) -> Result<Vec<u8>, &'static str> {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut read = |buf: &mut [u8]| {
             stream
@@ -87,7 +92,7 @@ mod local {
         }
         let internal = "500 Storage Error";
         match req.method {
-            Some("GET") if length.unwrap_or(0) == 0 && used == end => store
+            Some("GET") if length.unwrap_or(0) == 0 && used == end => reader
                 .get(digest)
                 .map_err(|_| internal)?
                 .ok_or("404 Not Found"),
@@ -109,11 +114,15 @@ mod local {
                     }
                     filled += n;
                 }
-                store.put(digest, &data).map_err(|err| match err.kind() {
-                    ErrorKind::InvalidInput => bad,
-                    ErrorKind::StorageFull => "507 Insufficient Storage",
-                    _ => internal,
-                })?;
+                writer
+                    .lock()
+                    .map_err(|_| internal)?
+                    .put(digest, &data)
+                    .map_err(|err| match err.kind() {
+                        ErrorKind::InvalidInput => bad,
+                        ErrorKind::StorageFull => "507 Insufficient Storage",
+                        _ => internal,
+                    })?;
                 Ok(Vec::new())
             }
             _ => Err(bad),
@@ -126,16 +135,15 @@ mod local {
             "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         );
-        for mut remaining in [header.as_bytes(), body] {
-            while !remaining.is_empty() {
-                client
-                    .set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
-                let n = client.write(remaining)?;
-                if n == 0 {
-                    return Err(ErrorKind::WriteZero.into());
-                }
-                remaining = &remaining[n..];
+        let mut slices = [IoSlice::new(header.as_bytes()), IoSlice::new(body)];
+        let mut remaining = &mut slices[..];
+        while !remaining.is_empty() {
+            client.set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))?;
+            let n = client.write_vectored(remaining)?;
+            if n == 0 {
+                return Err(ErrorKind::WriteZero.into());
             }
+            IoSlice::advance_slices(&mut remaining, n);
         }
         Ok(())
     }
@@ -156,17 +164,37 @@ mod local {
             return Ok(());
         }
         let port: u16 = args[2].parse().map_err(io::Error::other)?;
-        let mut store = open()?;
+        let store = open()?;
+        let readers = (0..2)
+            .map(|_| store.reader())
+            .collect::<io::Result<Vec<_>>>()?;
+        let writer = Mutex::new(store);
         let socket = TcpListener::bind(("127.0.0.1", port))?;
         println!("{}", socket.local_addr()?);
-        for client in socket.incoming() {
-            let mut client = client?;
-            let (status, body) = match request(&mut client, &mut store) {
-                Ok(data) => ("200 OK", data),
-                Err(status) => (status, Vec::new()),
-            };
-            let _ = respond(&mut client, status, &body);
-        }
+        // Accept directly on two workers. No unbounded request queue or per-client threads.
+        std::thread::scope(|scope| {
+            for reader in readers {
+                let writer = &writer;
+                let socket = &socket;
+                scope.spawn(move || {
+                    for client in socket.incoming() {
+                        let mut client = match client {
+                            Ok(client) => client,
+                            Err(error) => {
+                                eprintln!("accept failed: {error}");
+                                std::thread::sleep(Duration::from_millis(100));
+                                continue;
+                            }
+                        };
+                        let (status, body) = match request(&mut client, &reader, writer) {
+                            Ok(data) => ("200 OK", data),
+                            Err(status) => (status, Vec::new()),
+                        };
+                        let _ = respond(&mut client, status, &body);
+                    }
+                });
+            }
+        });
         Ok(())
     }
 }
