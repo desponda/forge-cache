@@ -45,7 +45,7 @@ GitHub Actions runs tests and replay on Linux and Windows, with both cache trans
 
 On Windows with Node 24.24.0 the seeded replay inserted an 8 MiB blob and a version prefixed with one byte. The second version added 141,529 bytes. The two manifests referenced 100 distinct chunks totaling 8,530,137 bytes for 16,777,217 logical bytes. A repeated upload left the revision at two. Database and WAL file contents matched before and after the read loop.
 
-This synthetic case exercises boundary recovery. It cannot establish NVMe endurance, representative build deduplication or superiority to Buildbarn. Use npm run --silent benchmark to compare whole blobs and CDC under pressure.
+This synthetic case exercises boundary recovery. It cannot establish NVMe endurance, representative build deduplication or competitive superiority. Use npm run --silent benchmark to compare whole blobs and CDC under pressure.
 
 ## Repository layout
 

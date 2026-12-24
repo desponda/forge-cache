@@ -19,7 +19,7 @@ These are objectives. Use the [production gates](PRODUCTION.md) to evaluate them
 
 1. [Benchmark v2](https://github.com/desponda/forge-cache/pull/8) separates fixed requests, repairs and close costs. All five pairs admitted 5,905,935 mixed bytes per run. Process write calls accepted 17,355,128 bytes in whole mode and 18,158,120 with CDC before close. Host writes remain unknown. The [audit](https://github.com/desponda/forge-cache/pull/7#issuecomment-8015255344) found unbounded metadata for empty objects and 95 action misses in 96 probes. The reference now caps objects and parts. Measure selective invalidation next.
 2. Start with [CDC v1 compatibility](decisions/0001-native-cdc.md). Evaluate a Linux NVMe-first native engine in Rust against the independent reference oracle. Document the decision and alternatives using measured results. Test bounded admission, metadata growth, shared-chunk eviction, action invalidation, concurrent access and recovery after interrupted writes. Specify acknowledgement, consistency and compatibility guarantees.
-3. Compare against pinned Buildbarn and other relevant caches such as SkyCache where reproducible. Match hardware, workload, durability and capacity. Publish weak cases, throughput, tail latency, resource use, host writes, deduplication, hit rates, recovery time and operator effort. Keep unsupported comparisons open.
+3. Measure each supported operation against pinned external baselines. Target lower latency and resource use per verified request. Match hardware, workload, durability and capacity. Record weak cases, throughput, tail latency, resource use, host writes, deduplication, hit rates, recovery time and operator effort. Keep unsupported comparisons open.
 
 Preserve zero read-triggered payload refresh writes, CDC, revision-consistent queryable inventory, standard REAPI and native build integration. The open-source distribution goal depends on owner license selection. Scaling across independent failure domains remains unproven.
 
@@ -44,7 +44,7 @@ M2 is next. M3 through M8 are planned.
 
 | Phase | Question to answer | Exit evidence |
 | --- | --- | --- |
-| M2 · Storage engine | Does a Linux-native layout reduce write amplification under pressure? | Compare the reference, candidate and Buildbarn on the same versioned trace, capacity and durability settings. Include allocator overhead, tail latency and host writes. |
+| M2 · Storage engine | Does a Linux-native layout reduce write amplification under pressure? | Compare the reference, candidate and a pinned external cache on the same versioned trace, capacity and durability settings. Include allocator overhead, tail latency and host writes. |
 | M3 · Interoperability | Which clients can use the cache unchanged? | Versioned REAPI capability matrix, real Bazel clients, ByteStream recovery, missing outputs and directory tests. |
 | M4 · Crash recovery, bounds and access | Can shared users trust the service after faults? | Authentication, tenant isolation, bounded admission, corruption handling, crash tests and recovery runbooks. |
 | M5 · Distributed CAS | Can storage grow without downtime? | Sharded metadata, verified placement, fault injection, inventory consistency, expansion and repair under load. |
