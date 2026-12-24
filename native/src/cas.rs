@@ -285,54 +285,46 @@ impl CasReader {
     }
 }
 
-// Published objects and parts are immutable. A size hit therefore binds the
-// subsequent parts query even when another object is committed between them.
 fn get_verified(
     db: &Connection,
     digest: [u8; 32],
     read: impl Fn(&Location) -> io::Result<Vec<u8>>,
 ) -> io::Result<Option<Vec<u8>>> {
-    let size: Option<usize> = db
-        .prepare_cached("SELECT bytes FROM objects WHERE digest=?")
-        .map_err(Error::other)?
-        .query_row([digest], |r| r.get(0))
-        .optional()
+    // One statement pins a manifest snapshot. LEFT JOIN preserves empty
+    // objects and exposes missing chunk locations as decoding errors.
+    let mut query = db
+        .prepare_cached(
+            "SELECT o.bytes,p.seq,c.offset,c.len,p.chunk FROM objects o
+             LEFT JOIN parts p ON p.object=o.digest
+             LEFT JOIN chunks c ON c.digest=p.chunk
+             WHERE o.digest=? ORDER BY p.seq",
+        )
         .map_err(Error::other)?;
-    let Some(size) = size else {
+    let mut rows = query.query([digest]).map_err(Error::other)?;
+    let Some(mut row) = rows.next().map_err(Error::other)? else {
         return Ok(None);
     };
+    let size: usize = row.get(0).map_err(Error::other)?;
     if size > OBJECT_LIMIT {
         return Err(corrupt());
     }
     let mut data = Vec::new();
-    let mut query = db
-        .prepare_cached(
-            "SELECT seq,offset,len,chunk FROM parts LEFT JOIN chunks ON chunk=digest
-             WHERE object=? ORDER BY seq",
-        )
-        .map_err(Error::other)?;
-    let mut rows = query
-        .query_map([digest], |r| {
-            Ok((
-                r.get::<_, usize>(0)?,
-                Location {
-                    offset: r.get(1)?,
-                    len: r.get(2)?,
-                    digest: r.get(3)?,
-                },
-            ))
-        })
-        .map_err(Error::other)?
-        .enumerate();
-    while let Some((expected, row)) = rows.next() {
-        let (seq, loc) = row.map_err(Error::other)?;
-        if seq != expected || loc.len as usize > size - data.len() {
+    for expected in 0usize.. {
+        let Some(seq) = row.get::<_, Option<usize>>(1).map_err(Error::other)? else {
+            break;
+        };
+        let loc = Location {
+            offset: row.get(2).map_err(Error::other)?,
+            len: row.get(3).map_err(Error::other)?,
+            digest: row.get(4).map_err(Error::other)?,
+        };
+        if seq != expected || loc.len == 0 || loc.len as usize > size - data.len() {
             return Err(corrupt());
         }
         if seq == 0 {
             // Segment::read verifies this same digest and returns exactly loc.len bytes.
             if loc.len as usize == size && loc.digest == digest {
-                if rows.next().is_some() {
+                if rows.next().map_err(Error::other)?.is_some() {
                     return Err(corrupt());
                 }
                 return read(&loc).map(Some);
@@ -340,6 +332,10 @@ fn get_verified(
             data.reserve_exact(size);
         }
         data.extend_from_slice(&read(&loc)?);
+        let Some(next) = rows.next().map_err(Error::other)? else {
+            break;
+        };
+        row = next;
     }
     if data.len() != size || Sha256::digest(&data)[..] != digest {
         return Err(corrupt());
