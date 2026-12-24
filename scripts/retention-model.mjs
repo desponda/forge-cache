@@ -1,4 +1,4 @@
-// Independent oracle for retention_bench v1–v3. Model physical blocks and
+// Independent oracle for retention_bench v1–v4. Model physical blocks and
 // logical request order without consulting store metadata or chunk digests.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -7,14 +7,15 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
-const tracked = process.argv[3] === 'tracked';
-const shared = tracked || process.argv[3] === 'shared';
-assert.equal(process.argv.length, shared ? 4 : 3,
-  'Usage: node scripts/retention-model.mjs PATH_TO_RETENTION_BENCH [shared|tracked]');
+const version = [undefined, 'shared', 'tracked', 'joined'].indexOf(process.argv[3]) + 1;
+const tracked = version >= 3;
+const shared = version >= 2;
+assert.ok(version && process.argv.length === (shared ? 4 : 3),
+  'Usage: node scripts/retention-model.mjs PATH_TO_RETENTION_BENCH [shared|tracked|joined]');
 const block = shared ? 256 * 1024 : 4096;
 const actions = shared ? [3, 1, 1, 3] : [1, 1, 1, 1];
 
-// Each v1 object occupies one or two private blocks. In v2 and v3 four prefix
+// Each v1 object occupies one or two private blocks. From v2 onward four prefix
 // blocks can have multiple owners. The private ranges are disjoint for IDs 0..39.
 function blocks(id) {
   const parts = [id + 16];
@@ -89,8 +90,12 @@ function model(policy) {
       return true;
     }
     if (trim || cursor.length >= need) return false;
-    // Only contiguous newly freed blocks qualify. Never bridge a prior hole.
-    const gap = largest(slots.map((part, i) => part !== null && after[i] === null));
+    // v4 may extend a newly freed run through the remembered cursor only.
+    // Neither a live block nor an untracked hole can connect two runs.
+    const gap = largest(slots.map((part, i) => {
+      const remembered = version === 4 && i >= cursor.start && i < cursor.start + cursor.length;
+      return after[i] === null && (part !== null || remembered);
+    }));
     if (gap.length < need) return false;
     cursor = gap;
     stats.gap++;
@@ -151,7 +156,7 @@ function model(policy) {
     return stats;
   });
   const residents = [...live.keys()].sort((a, b) => a - b);
-  return { version: tracked ? 3 : shared ? 2 : 1, policy, trace_sha256, phases, residents };
+  return { version, policy, trace_sha256, phases, residents };
 }
 
 for (const policy of ['fifo', 'second-chance']) {

@@ -1,4 +1,4 @@
-//! Offline retention v1/v2 and tracked replacement v3. Use a fresh private directory per policy.
+//! Offline retention v1/v2 and tracked replacement v3/v4. Use a fresh private directory per policy.
 //! Admitted bytes are logical. Trace segment pwrite64 separately for syscall bytes.
 use forge_service::store::{Placement, Store};
 use serde_json::{Value, json};
@@ -177,6 +177,7 @@ fn victim(queue: &mut Queue, counts: &mut Counts) -> u8 {
 // Drive candidate selection lazily so an ordinary admission never ages the queue.
 // Keep the last candidate pending until the store accepts it or requests another.
 fn admit_tracked(
+    joined: bool,
     db: &mut Store,
     id: u8,
     data: &[u8],
@@ -194,7 +195,11 @@ fn admit_tracked(
         counts.attempts += 1;
         layout.key(old)
     });
-    let result = db.put_with_reclamation(layout.key(id), data, candidates)?;
+    let result = if joined {
+        db.put_with_coalescing(layout.key(id), data, candidates)?
+    } else {
+        db.put_with_reclamation(layout.key(id), data, candidates)?
+    };
     match result {
         Placement::Stored => assert!(pending.is_none()),
         Placement::Full => {
@@ -220,13 +225,14 @@ fn admit_tracked(
 
 fn admit(
     layout: Layout,
-    tracked: bool,
+    version: u8,
     dir: &Path,
     mut db: Store,
     id: u8,
     queue: &mut Queue,
     counts: &mut Counts,
 ) -> io::Result<Store> {
+    let tracked = version >= 3;
     let data = layout.blob(id);
     let (slots, payload) = layout.capacity();
     let decoder = layout.decoder();
@@ -239,7 +245,7 @@ fn admit(
         assert_eq!(db.inventory()?.summary().indexed_bytes, Some(live));
         if tracked {
             let attempts = counts.attempts;
-            let stored = admit_tracked(&mut db, id, &data, queue, counts)?;
+            let stored = admit_tracked(version == 4, &mut db, id, &data, queue, counts)?;
             if fits && counts.attempts != attempts {
                 counts.fragmented_rejections += 1;
             }
@@ -323,15 +329,17 @@ fn verify(layout: Layout, mut db: Store, queue: &Queue) -> io::Result<Vec<u8>> {
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().collect();
-    let (policy, dir, layout, tracked) = match args.as_slice() {
-        [_, policy, dir] => (policy, dir, Layout::Unique, false),
-        [_, policy, dir, mode] if mode == "shared" => (policy, dir, Layout::Shared, false),
-        [_, policy, dir, mode] if mode == "tracked" => (policy, dir, Layout::Shared, true),
-        _ => panic!("expected fifo|second-chance DIR [shared|tracked]"),
+    let (policy, dir, layout, version) = match args.as_slice() {
+        [_, policy, dir] => (policy, dir, Layout::Unique, 1),
+        [_, policy, dir, mode] if mode == "shared" => (policy, dir, Layout::Shared, 2),
+        [_, policy, dir, mode] if mode == "tracked" => (policy, dir, Layout::Shared, 3),
+        [_, policy, dir, mode] if mode == "joined" => (policy, dir, Layout::Shared, 4),
+        _ => panic!("expected fifo|second-chance DIR [shared|tracked|joined]"),
     };
     assert!(matches!(policy.as_str(), "fifo" | "second-chance"));
     let dir = Path::new(dir);
     assert!(fs::read_dir(dir)?.next().is_none(), "expected empty DIR");
+    let tracked = version >= 3;
     let mut db = layout.open(dir)?;
     if tracked {
         db.enable_ownership_with_actions(layout.decoder())?;
@@ -352,7 +360,7 @@ fn main() -> io::Result<()> {
                 c.hits += 1;
                 c.hit_bytes += layout.size(id);
             } else {
-                db = admit(layout, tracked, dir, db, id, &mut queue, &mut c)?;
+                db = admit(layout, version, dir, db, id, &mut queue, &mut c)?;
             }
             let summary = *db.inventory()?.summary();
             let live = layout.live(&queue);
@@ -392,13 +400,6 @@ fn main() -> io::Result<()> {
     }
     drop(db);
     let residents = verify(layout, layout.open(dir)?, &queue)?;
-    let version = if tracked {
-        3
-    } else if layout == Layout::Shared {
-        2
-    } else {
-        1
-    };
     println!(
         "{}",
         json!({

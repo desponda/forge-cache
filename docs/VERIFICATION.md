@@ -398,3 +398,23 @@ ARM64 Linux release replay on tmpfs, 86 requests per policy.
 Both saw 20 fragmented rejections and 0.75 MiB peak holes. Second chance admitted three more objects during the changed phase without gaining hits. Lower placement bytes than v2 reflect skipped admissions as well as retention. This experiment cannot isolate the effect of action protection from the candidate and space limits. It measures neither writer latency nor device writes.
 
 The tests exercise the fourth and fifth candidate boundary, repeats, last-owner loss, metadata quotas and the 64-chunk limit. Interrupt index publication before and after sync following both kinds of removal. Verify the pinned prefix, surviving payload, recovered accounting and another replacement after reopening.
+
+### Joined retention v4
+
+Repeat the release build from [v3](#tracked-retention-v3). Change only the interior placement rule to [join adjacent free blocks](decisions/0005-offline-eviction.md#joining-adjacent-free-blocks).
+
+    cargo test --locked --manifest-path native/service/Cargo.toml --test coalesced
+    cargo test --locked --manifest-path native/service/Cargo.toml --lib interrupted_join
+    cargo test --locked --manifest-path native/service/Cargo.toml --lib cursor_and_exclusive_runs
+    node scripts/retention-model.mjs native/service/target/release/examples/retention_bench joined
+
+The independent model marks eligible blocks after simulated removal. It compares the longest contiguous sequence and the resulting policy counters through the same 86 requests. ARM64 Linux release replay on tmpfs produced these results.
+
+| Policy | Hits | Candidates | Tail removals | Gap removals | Bypasses | New chunk MiB | Invalidations |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| FIFO | 46 | 66 | 3 | 22 | 6 | 13 | 0 |
+| Second chance | 46 | 63 | 1 | 21 | 8 | 12 | 0 |
+
+Both gained eleven hits, all in the changed phase. Peak holes fell from 0.75 to 0.25 MiB and fragmented rejections fell from 20 to zero. FIFO placed 1.75 MiB more than its v3 control while second chance placed 0.75 MiB less. A single changed placement can alter later queue order. These gains depend on the particular layout and trace.
+
+Check both orientations, a central remembered interval, a shared intervening chunk, one-byte overflow and reuse of a remaining block. Compare all cursor positions against a six-block bitmap. Inject failures on each side of the two removal syncs and the refill publication sync. Reopen, check segment order and complete the replacement while preserving the pinned neighbor.

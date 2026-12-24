@@ -117,3 +117,11 @@ Recheck incoming shared chunks against the tracked extents and their bytes even 
 The caller controls candidate order and the cost of producing each key. The library verifies up to four 16 MiB victims serially under exclusive access. The incoming plan is bounded by 256 parts at the minimum chunk size. The store recomputes placement after removal, trading an extra verification pass for one publication path. Stop after one eviction, even on a refill error. `Full` removes nothing. A commit error can leave the victim absent and the replacement either complete or absent. Reopen and audit before retrying.
 
 The [tracked replay](../VERIFICATION.md#tracked-retention-v3) shows the cost of protecting all direct dependencies and retaining only one free interval. Neither queue policy recovered the hit count of the offline replay. Keep victim selection outside the service until fragmented placement and writer stalls are measured together.
+
+## Joining adjacent free blocks
+
+`Store::put_with_coalescing` uses the same bounded replacement protocol with one change to interior planning. Consider the union of the remembered cursor and whole blocks newly released by the selected victim. Extend either end only on exact adjacency. This can connect two exclusive runs of one victim through a known empty interval. Choose the largest continuous interval, preferring the lowest offset. A previously sufficient cursor would already have satisfied the original put or ruled out eviction for metadata pressure alone.
+
+Round each new run inward before testing adjacency. Never infer that intervening bytes are free, even when the total release is sufficient. This keeps partly used boundary blocks isolated. A tail release still clears the cursor. A successful interior removal installs just one interval after commit. Reopening reconstructs free space from the surviving index. The old cursor and all volatile owner state are invalid after an ambiguous commit.
+
+This needs constant extra state during planning and no additional reads or index records. [Replay v4](../VERIFICATION.md#joined-retention-v4) improved retention on one trace with the same four-candidate budget. Keep the original strict policy as a control. More cursors would complicate state updates and recovery. Revisit that option if varied traces show significant remaining fragmentation.
