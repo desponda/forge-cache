@@ -14,6 +14,7 @@ pub(crate) use growth::{grow, inspect, plan};
 pub(crate) use health::health;
 use placement::Placement;
 pub(crate) use prefill::prefill;
+mod ranges;
 mod rebuild;
 mod reclaim;
 mod reconcile;
@@ -54,6 +55,7 @@ struct Cluster {
     actions: Cache,
     tolerate_one: bool,
     early_fallback: bool,
+    proofs: Arc<ranges::Proofs>,
     rotation: Arc<rotation::Rotation>,
     placement: Arc<Placement>,
     metrics: Option<Arc<metrics::Metrics>>,
@@ -198,6 +200,7 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
     let router = Cluster {
         tolerate_one,
         early_fallback,
+        proofs: Arc::default(),
         rotation: Arc::new(rotation::Rotation::new(peers.len())),
         metrics: inventory
             .as_ref()

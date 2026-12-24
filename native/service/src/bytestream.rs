@@ -144,23 +144,34 @@ impl ByteStream for Cache {
         } = validate_read(&r)?;
         let permit = transfer(&self.transfers, &self.transfer_waiters).await?;
         let flights = self.flights.clone();
-        let (data, permit) = self
+        let (mut data, permit) = self
             .run(move |store| {
                 let db = store
                     .read()
                     .map_err(|_| Status::internal("store unavailable"))?;
-                let data = flights.read(key, size, || {
-                    db.get(key, size)
+                let missing = || Status::not_found("missing blob");
+                let data = if start == 0 && end == size {
+                    flights.read(key, size, || {
+                        db.get(key, size)
+                            .map_err(storage_error)?
+                            .map(Bytes::from)
+                            .ok_or_else(missing)
+                    })?
+                } else {
+                    // Range buffers never enter the whole-object flight table.
+                    flights.record_origin();
+                    if size > OBJECT_LIMIT as u64 {
+                        return Err(missing());
+                    }
+                    db.get_range(key, size, start as usize..end as usize)
                         .map_err(storage_error)?
                         .map(Bytes::from)
-                        .ok_or_else(|| Status::not_found("missing blob"))
-                })?;
+                        .ok_or_else(missing)?
+                };
                 Ok((data, permit))
             })
             .await?
             .into_inner();
-        // Verify the complete blob before returning any bytes, even for a range.
-        let mut data = data.slice(start as usize..end as usize);
         let stream = tokio_stream::iter(std::iter::from_fn(move || {
             if data.is_empty() {
                 return None;
@@ -218,6 +229,67 @@ impl ByteStream for Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Store, cas_dir::Dir};
+    use sha2::{Digest, Sha256};
+    use tokio_stream::StreamExt;
+
+    #[tokio::test]
+    async fn owner_range_bypasses_whole_flight_and_checks_eof_presence() {
+        let dir = Dir::new();
+        let mut store = Store::open(&dir.0, 4096, 4, 8).unwrap();
+        let data = b"resident";
+        let key = Sha256::digest(data).into();
+        store.put(key, data).unwrap();
+        let cache = Cache::new(store);
+        let name = format!("blobs/{:x}/{}", Sha256::digest(data), data.len());
+        let request = |offset, limit| {
+            Request::new(ReadRequest {
+                resource_name: name.clone(),
+                read_offset: offset,
+                read_limit: limit,
+            })
+        };
+
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let flights = cache.flights.clone();
+        let whole = tokio::task::spawn_blocking(move || {
+            flights.read(key, data.len() as u64, || {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(Bytes::from_static(data))
+            })
+        });
+        ready.await.unwrap();
+        let range = tokio::time::timeout(Duration::from_secs(2), cache.read(request(1, 2))).await;
+        release.send(()).unwrap();
+        assert_eq!(whole.await.unwrap().unwrap().as_ref(), data);
+        let mut range = range.unwrap().unwrap().into_inner();
+        assert_eq!(
+            range.next().await.unwrap().unwrap().data.as_ref(),
+            &data[1..3]
+        );
+        assert!(range.next().await.is_none());
+
+        let mut full = cache.read(request(0, 0)).await.unwrap().into_inner();
+        assert_eq!(full.next().await.unwrap().unwrap().data.as_ref(), data);
+        assert!(full.next().await.is_none());
+        let mut eof = cache
+            .read(request(data.len() as i64, 0))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(eof.next().await.is_none());
+        let missing = cache
+            .read(Request::new(ReadRequest {
+                resource_name: format!("blobs/{:x}/{}", Sha256::digest(b"missing!"), data.len()),
+                read_offset: data.len() as i64,
+                read_limit: 0,
+            }))
+            .await;
+        assert!(matches!(missing, Err(status) if status.code() == tonic::Code::NotFound));
+        assert_eq!(cache.flights.counts(), (5, 0));
+    }
 
     #[tokio::test]
     async fn saturated_transfers_bound_and_release_waiters() {
