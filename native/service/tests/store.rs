@@ -450,3 +450,97 @@ fn multi_group_append_preserves_repeated_and_shared_chunks_on_rejection() {
     verify(&db, &data);
     verify(&db, &shared);
 }
+
+#[test]
+fn occupancy_distinguishes_shared_bytes_holes_and_unpublished_tails() {
+    let dir = Dir::new();
+    let segment = dir.0.join("payload.v1.seg");
+    let open = || {
+        let mut db = Store::open(&dir.0, 262_201, 64, 128).unwrap();
+        assert_eq!(db.inventory().unwrap().summary().indexed_bytes, None);
+        db.enable_occupancy().unwrap();
+        db
+    };
+    let check = |db: &Store, count: u64, unique: u64, end: u64, holes: u64, physical: u64| {
+        let snapshot = db.inventory().unwrap();
+        let s = snapshot.summary();
+        assert_eq!((s.objects, s.chunks), (count, count));
+        assert_eq!(s.indexed_bytes, Some(unique));
+        assert_eq!(s.committed_end, end);
+        assert_eq!(end.checked_sub(unique), Some(holes));
+        assert_eq!(fs::metadata(&segment).unwrap().len(), physical);
+    };
+
+    // The 256 KiB constant block is shared. Only the 16-byte suffix is exclusive.
+    let retained = vec![7; 262_144];
+    let victim = [retained.as_slice(), b"exclusive suffix"].concat();
+    let fillers: Vec<_> = (0..32u8).map(|n| [n]).collect();
+    let mut db = open();
+    let mut items = vec![
+        (sha(&retained), retained.as_slice()),
+        (sha(&victim), &victim[..]),
+    ];
+    items.extend(fillers.iter().map(|b| (sha(b), b.as_slice())));
+    assert!(db.put_batch(&items).unwrap().iter().all(Result::is_ok));
+    db.put(sha(&victim), &victim).unwrap();
+    check(&db, 34, 262_192, 262_192, 0, 262_192);
+    assert_eq!(
+        db.evict(sha(&victim), |_| unreachable!()).unwrap(),
+        Some((0, 0))
+    );
+    check(&db, 33, 262_176, 262_192, 16, 262_192);
+    drop(db);
+
+    OpenOptions::new()
+        .append(true)
+        .open(&segment)
+        .unwrap()
+        .write_all(b"orphan")
+        .unwrap();
+    let mut db = open();
+    check(&db, 33, 262_176, 262_192, 16, 262_198);
+    let mut pinned = db.inventory().unwrap();
+    let before = *pinned.summary();
+    let first = pinned.page(32).unwrap();
+    assert!(first.more);
+    assert_eq!(first.entries.len(), 32);
+
+    // Three bytes remain. A successful append turns the orphan into an interior gap.
+    assert_eq!(
+        db.put(sha(b"four"), b"four").unwrap_err().kind(),
+        ErrorKind::StorageFull
+    );
+    check(&db, 33, 262_176, 262_192, 16, 262_198);
+    db.put(sha(b"new"), b"new").unwrap();
+    check(&db, 34, 262_179, 262_201, 22, 262_201);
+    let last = pinned.page(32).unwrap();
+    assert!(!last.more);
+    assert_eq!(last.entries.len(), 1);
+    assert_eq!(pinned.summary(), &before);
+    let keys: Vec<_> = first
+        .entries
+        .into_iter()
+        .chain(last.entries)
+        .map(|e| e.digest)
+        .collect();
+    let mut expected: Vec<_> = fillers.iter().map(|b| sha(b)).collect();
+    expected.push(sha(&retained));
+    expected.sort_unstable();
+    assert_eq!(keys, expected);
+    drop(pinned);
+    drop(db);
+
+    let mut db = open();
+    check(&db, 34, 262_179, 262_201, 22, 262_201);
+    verify(&db, b"new");
+    assert!(!db.contains(sha(b"four"), 4).unwrap());
+    assert_eq!(
+        db.evict(sha(b"new"), |_| unreachable!()).unwrap(),
+        Some((0, 9))
+    );
+    check(&db, 33, 262_176, 262_192, 16, 262_192);
+    verify(&db, &retained);
+    for b in &fillers {
+        verify(&db, b);
+    }
+}

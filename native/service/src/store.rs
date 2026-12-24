@@ -56,6 +56,7 @@ pub struct Store {
     max_bytes: u64,
     max_objects: u64,
     max_parts: u64,
+    indexed_bytes: Option<u64>,
 }
 
 impl Store {
@@ -152,6 +153,7 @@ impl Store {
             max_bytes,
             max_objects,
             max_parts,
+            indexed_bytes: None,
             verified: (0..4096).map(|_| Mutex::new(None)).collect(),
         })
     }
@@ -174,6 +176,7 @@ impl Store {
     }
 
     fn admit(&mut self, items: &[(Key, &[u8])]) -> io::Result<Vec<io::Result<()>>> {
+        let start_end = self.payload.len();
         let mut results = Vec::with_capacity(items.len());
         let mut tx = self.db.begin_write().map_err(Error::other)?;
         tx.set_durability(Durability::Immediate);
@@ -191,7 +194,7 @@ impl Store {
                 .map_err(Error::other)?
                 .ok_or_else(corrupt)?
                 .value();
-            let mut end = self.payload.len();
+            let mut end = start_end;
             let mut admitted = HashSet::new();
             let mut verified = HashSet::new();
             let mut missing = Vec::new();
@@ -278,11 +281,7 @@ impl Store {
             }
             // Batches total at most 3 MiB. Larger standalone objects fit
             // the segment's 4 MiB limit in groups of 16 maximum-size chunks.
-            let group_size = if end - self.payload.len() > 4 << 20 {
-                16
-            } else {
-                64
-            };
+            let group_size = if end - start_end > 4 << 20 { 16 } else { 64 };
             // Keep each digest paired with the immutable slice hashed above.
             let mut slices = Vec::with_capacity(group_size.min(missing.len()));
             for group in missing.chunks(group_size) {
@@ -306,7 +305,12 @@ impl Store {
                 .insert(0, (parts, committed_end))
                 .map_err(Error::other)?;
         }
+        // Existing unpublished bytes are already below start_end. An uncertain
+        // commit must leave the count unavailable until another scan.
+        let appended = self.payload.len() - start_end;
+        let indexed = self.indexed_bytes.take();
         tx.commit().map_err(Error::other)?;
+        self.indexed_bytes = indexed.and_then(|n| n.checked_add(appended));
         Ok(results)
     }
 

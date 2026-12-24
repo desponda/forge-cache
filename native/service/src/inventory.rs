@@ -93,6 +93,11 @@ impl Dashboard {
                 })
             })
             .collect();
+        let indexed = s.indexed_bytes.ok_or(Code::SERVICE_UNAVAILABLE)?;
+        let gaps = s
+            .committed_end
+            .checked_sub(indexed)
+            .ok_or(Code::INTERNAL_SERVER_ERROR)?;
         let result = json!({
             "snapshot": session.id,
             "nextCursor": page.more.then(|| session.cursor()),
@@ -102,6 +107,8 @@ impl Dashboard {
                 "actions": s.actions,
                 "chunks": s.chunks,
                 "segmentBytes": s.committed_end,
+                "indexedBytes": indexed,
+                "gapBytes": gaps,
                 "actionBytes": s.action_bytes
             }
         });

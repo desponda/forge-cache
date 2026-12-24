@@ -218,6 +218,9 @@ async function inventory(base, update) {
   assert.equal(first.items.length, 32);
   assert.equal(first.totals.actions, 1);
   assert.equal(first.totals.objects, 35);
+  assert.equal(first.totals.gapBytes, 0);
+  assert.equal(first.totals.indexedBytes, first.totals.segmentBytes);
+  assert.ok(first.totals.indexedBytes < streamed.data.length);
   await update({requests:[extra]});
   // Scrapes must not replace the open inventory cursor.
   await checkMetrics(base, 2, 2, 5, 3, 1, limit + a.data.length + b.data.length, 10);
@@ -233,7 +236,10 @@ async function inventory(base, update) {
   assert.equal(action.hash, digest(Buffer.from('compile')).hash);
   assert.equal(action.actionSizeBytes, '7');
   assert.equal((await get(path + suffix)).status, 410);
-  assert.equal((await page('')).totals.objects, 36);
+  const fresh = await page('');
+  assert.equal(fresh.totals.objects, 36);
+  assert.equal(fresh.totals.indexedBytes, first.totals.indexedBytes + extra.data.length);
+  assert.equal(fresh.totals.gapBytes, 0);
 }
 
 async function check(address, restarted, dashboard) {

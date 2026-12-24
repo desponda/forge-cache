@@ -3,7 +3,7 @@
 use super::{
     ACTION_LIMIT, ACTIONS, CHUNKS, Key, OBJECT_LIMIT, OBJECTS, Store, USAGE, action_usage, corrupt,
 };
-use redb::{ReadableTableMetadata, TableError};
+use redb::{ReadableTable, ReadableTableMetadata, TableError};
 use std::io::{self, Error, ErrorKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +32,8 @@ pub struct Summary {
     pub action_bytes: u64,
     /// Highest indexed end. May include interior holes and excludes unpublished tails.
     pub committed_end: u64,
+    /// Sum of distinct indexed chunk lengths, when accounting is enabled.
+    pub indexed_bytes: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,6 +49,41 @@ pub struct Snapshot {
 }
 
 impl Store {
+    /// One metadata pass. Does not verify ownership, disjointness or payloads.
+    pub fn enable_occupancy(&mut self) -> io::Result<()> {
+        self.indexed_bytes = None;
+        let tx = self.db.begin_read().map_err(Error::other)?;
+        let usage = tx.open_table(USAGE).map_err(Error::other)?;
+        let (parts, end) = usage
+            .get(0)
+            .map_err(Error::other)?
+            .ok_or_else(corrupt)?
+            .value();
+        let chunks = tx.open_table(CHUNKS).map_err(Error::other)?;
+        let mut left = chunks.len().map_err(Error::other)?;
+        if left > parts || parts > self.max_parts || end > self.payload.len() {
+            return Err(corrupt());
+        }
+        let mut total = 0u64;
+        let mut highest = 0;
+        for row in chunks.iter().map_err(Error::other)? {
+            left = left.checked_sub(1).ok_or_else(corrupt)?;
+            let (_, value) = row.map_err(Error::other)?;
+            let (offset, len) = value.value();
+            if !(1..=256 * 1024).contains(&len) {
+                return Err(corrupt());
+            }
+            let len = u64::from(len);
+            highest = highest.max(offset.checked_add(len).ok_or_else(corrupt)?);
+            total = total.checked_add(len).ok_or_else(corrupt)?;
+        }
+        if left != 0 || highest != end || total > end {
+            return Err(corrupt());
+        }
+        self.indexed_bytes = Some(total);
+        Ok(())
+    }
+
     /// The two owned ranges pin the same revision without borrowing the writer.
     pub fn inventory(&self) -> io::Result<Snapshot> {
         let tx = self.db.begin_read().map_err(Error::other)?;
@@ -73,6 +110,7 @@ impl Store {
             actions: count,
             action_bytes,
             committed_end,
+            indexed_bytes: self.indexed_bytes,
         };
         let action_count = actions
             .as_ref()
@@ -174,6 +212,28 @@ mod tests {
     use std::io::ErrorKind;
 
     #[test]
+    fn invalid_chunk_extents_disable_occupancy() {
+        let dir = Dir::new();
+        let mut db = Store::open(&dir.0, 1 << 20, 8, 16).unwrap();
+        let key = digest(b"abc");
+        db.put(key, b"abc").unwrap();
+        db.enable_occupancy().unwrap();
+        for location in [(0, 0), (0, 2), (1, 3), (u64::MAX, 3)] {
+            let tx = db.db.begin_write().unwrap();
+            tx.open_table(CHUNKS)
+                .unwrap()
+                .insert(&key, location)
+                .unwrap();
+            tx.commit().unwrap();
+            assert_eq!(
+                db.enable_occupancy().unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            assert_eq!(db.inventory().unwrap().summary().indexed_bytes, None);
+        }
+    }
+
+    #[test]
     fn pinned_metadata_survives_concurrent_changes_and_action_replacement() {
         let dir = Dir::new();
         let mut db = Store::open(&dir.0, 1 << 20, 8, 16).unwrap();
@@ -190,6 +250,7 @@ mod tests {
                 chunks: 1,
                 actions: 2,
                 action_bytes: 3,
+                indexed_bytes: None,
                 committed_end: 262144
             }
         );
@@ -243,6 +304,7 @@ mod tests {
                 chunks: 2,
                 actions: 3,
                 action_bytes: 11,
+                indexed_bytes: None,
                 committed_end: 262147
             }
         );

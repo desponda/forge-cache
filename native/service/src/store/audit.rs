@@ -363,6 +363,7 @@ impl Store {
             return Ok(None);
         };
         let invalidations = plan.doomed.len() as u64;
+        let mut removed = 0u64;
         let mut tx = self.db.begin_write().map_err(Error::other)?;
         tx.set_durability(Durability::Immediate);
         tx.set_two_phase_commit(true);
@@ -374,10 +375,12 @@ impl Store {
                 .ok_or_else(corrupt)?;
             let mut chunks = tx.open_table(CHUNKS).map_err(Error::other)?;
             for hash in plan.victim.exclusive {
-                chunks
+                let (_, len) = chunks
                     .remove(&hash)
                     .map_err(Error::other)?
-                    .ok_or_else(corrupt)?;
+                    .ok_or_else(corrupt)?
+                    .value();
+                removed += u64::from(len);
             }
             let mut usage = tx.open_table(USAGE).map_err(Error::other)?;
             usage
@@ -396,7 +399,9 @@ impl Store {
                     .map_err(Error::other)?;
             }
         }
+        let indexed = self.indexed_bytes.take();
         tx.commit().map_err(Error::other)?;
+        self.indexed_bytes = indexed.and_then(|n| n.checked_sub(removed));
         Ok(Some(Eviction {
             invalidations,
             remaining_end: plan.victim.remaining_end,

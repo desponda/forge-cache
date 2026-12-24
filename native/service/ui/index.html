@@ -38,6 +38,8 @@
       <div><dt>Segment extent</dt><dd id="segmentBytes">—</dd></div>
       <div><dt>Action data</dt><dd id="actionBytes">—</dd></div>
     </dl>
+    <p class="occupancy">Segment extent includes <strong id="indexedBytes">—</strong> of indexed chunks
+      and <strong id="gapBytes">—</strong> of gaps.</p>
     <section aria-labelledby="entries">
       <div class="bar toolbar">
         <h2 id="entries">Artifacts</h2>
@@ -57,7 +59,7 @@
         <button type="button" id="next" disabled>Next</button>
       </nav>
     </section>
-    <p id="legend">Stored value is the blob or encoded action result size. Action keys include the input digest size. Segment extent includes gaps up to the committed end. This metadata view does not verify payloads. Load new pages within 30 seconds of opening a snapshot. Navigation keeps the last 16 pages.</p>
+    <p id="legend">Stored value is the blob or encoded action result size. Action keys include the input digest size. Gaps exclude unpublished tails. Compaction may reclaim only part of this space. This metadata view does not verify payloads. Load new pages within 30 seconds of opening a snapshot. Navigation keeps the last 16 pages.</p>
     <div id="feedback" role="status"></div>
   </main>
   <template id="entry">

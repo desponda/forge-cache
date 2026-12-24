@@ -357,7 +357,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("usage: forge-service DIR PORT | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
     };
     let port: u16 = port.parse()?;
-    let store = open_store(dir)?;
+    let mut store = open_store(dir)?;
+    let inventory_port = std::env::var_os("FORGE_INVENTORY_PORT");
+    if inventory_port.is_some() {
+        store.enable_occupancy()?;
+    }
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let mut cache = Cache {
         flights: Arc::default(),
@@ -369,7 +373,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         metrics: None,
     };
     let address = listener.local_addr()?;
-    if let Some(value) = std::env::var_os("FORGE_INVENTORY_PORT") {
+    if let Some(value) = inventory_port {
         let port = value
             .to_str()
             .ok_or("invalid inventory port")?
