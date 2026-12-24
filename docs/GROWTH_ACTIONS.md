@@ -46,3 +46,18 @@ Release binaries built from service revision `83382b8c5916d4d32ceb31d59009c156d2
 | Full | Disjoint | 1,709.480, 1,674.130, 1,672.913, 1,664.215, 1,752.940 | 15,524–15,532 |
 
 Within each profile the process I/O counters matched across every trial. Small recorded 39,705,913 `rchar`, 22,496,424 `wchar`, 550 read calls and 439 write calls. Full recorded 480,763,193 `rchar`, 216,555,438 `wchar`, 7,430 read calls and 6,394 write calls. `read_bytes`, `write_bytes` and `cancelled_write_bytes` were all zero on the memory-backed filesystem. The I/O baseline establishes the cost of the current repeated verification workload and makes no speedup claim.
+
+## Single-scan comparison
+
+Offline growth scans the action index once after the destination inventory checks. Each moved dependency is verified against all three targets before its exact digest and size enter a set limited to 4,096 successful entries. When full, the set retains its existing entries and subsequent misses repeat all three reads. It expires before publication. Rebuild still checks the single replacement owner separately.
+
+The full paired run compared release revisions `b1c515d` and `d9f50d6` with Rust 1.101.0 on Linux ARM64 7.3.9, four virtual CPUs and tmpfs. All 20 trials verified 512 actions, 3,096 source copies and 3,072 destination copies apiece. Values appear in pair order within each row.
+
+| Dependencies | Build | Cutover trials (ms) | Median (ms) | Median rchar | Highest observed VmHWM (KiB) |
+| --- | --- | --- | ---: | ---: | ---: |
+| Shared | Prior | 1913.2, 1753.1, 3839.9, 1672.1, 1817.5 | 1817.5 | 480763193 | 15796 |
+| Shared | Single scan | 1345.0, 1303.8, 1633.4, 1335.5, 1310.3 | 1335.5 | 279829817 | 15648 |
+| Disjoint | Prior | 1692.2, 1689.5, 1697.3, 1695.5, 1720.4 | 1695.5 | 480763193 | 17828 |
+| Disjoint | Single scan | 1701.7, 1720.8, 1697.0, 1694.1, 1687.8 | 1697.0 | 480763193 | 15664 |
+
+Shared dependencies reduced median process reads by 41.8% and median cutover by 26.5%. The slowest prior trial remains unexplained. The disjoint control showed no read reduction and a 1.5 ms increase in median time. Median wchar stayed at 216,555,438 bytes throughout. This measures the stopped command on memory-backed storage. Client drain, process restarts and device traffic remain outside the timing.

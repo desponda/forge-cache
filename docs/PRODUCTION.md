@@ -6,6 +6,8 @@ The [static cluster experiment](decisions/0007-sharded-mirrors.md) checks proces
 
 ## Data contract
 
+Offline expansion must reject a missing, wrong-size or corrupt moved dependency on any destination before publishing membership. Measure [cutover work](GROWTH_ACTIONS.md) separately from serving latency and end-to-end interruption.
+
 A wrong storage member response fails the mirrored operation even in two-ack mode. Before enabling [parallel calls](REPLICA_BOUNDS.md) by default, demonstrate bounded transport memory through cancellation and owner retirement, durable repair convergence after interruption, and stable tail latency with concurrent clients across groups.
 
 1. Verify the digest and byte count before publishing a blob. A successful read must return the requested content. Verify ranges against trusted chunk metadata. Corruption, missing replicas and stale locations must never produce a successful wrong response.

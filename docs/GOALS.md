@@ -4,6 +4,8 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+[Single-pass growth verification](GROWTH_ACTIONS.md#single-scan-comparison) reduced cutover reads with shared dependencies. Distinct outputs still require full validation. Measure stopped time on persistent storage including drain and restart.
+
 [Parallel replica calls](WAVE_LOAD.md) improve single-client throughput on loopback. Keep them opt-in until concurrent tail latency, transport memory during stalls and recovery across multiple groups are measured. Shortening the stopped growth phase remains a priority.
 
 [Placement experiments](AFFINITY.md) show that whole-object routing can separate related chunks across owners. The minimum-chunk policy saves payload in the edit trace but increases peak load. Preserve the current routing contract while evaluating catalog cost and bounded skew.
