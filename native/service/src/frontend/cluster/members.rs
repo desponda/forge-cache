@@ -111,7 +111,7 @@ impl Members {
 
     // Keep the original file name so older binaries see and reject a grown
     // cluster. With no appends, emit the exact original v1 wire format.
-    fn encode(&self, base: &[Ports]) -> Result<Vec<u8>> {
+    pub(super) fn encode(&self, base: &[Ports]) -> Result<Vec<u8>> {
         self.validated_ports(base)?;
         let grown = !self.added.is_empty();
         let mut buf = if grown { GROWN } else { MAGIC }.to_vec();

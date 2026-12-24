@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+package forge.migration.v1;
+
+// Trusted loopback only. Each page observes a fresh index revision.
+// A final scan with all writers stopped is required before cutover.
+service Migration {
+  rpc ListCas(ListRequest) returns (ListResponse);
+}
+
+message ListRequest {
+  bytes after = 1; // Empty or exclusive SHA-256 cursor.
+}
+
+message Entry {
+  bytes digest = 1;
+  uint64 size = 2;
+}
+
+message ListResponse {
+  repeated Entry entries = 1;
+  bool more = 2;
+}

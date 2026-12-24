@@ -48,7 +48,47 @@ pub struct Snapshot {
     rows: Option<Box<dyn Iterator<Item = io::Result<Entry>> + Send>>,
 }
 
+fn cas_entry(key: Key, value: (u32, &[u8])) -> io::Result<Entry> {
+    let (size, manifest) = value;
+    if !(1..=OBJECT_LIMIT).contains(&(size as usize))
+        || manifest.is_empty()
+        || !manifest.len().is_multiple_of(32)
+        || manifest.len() / 32 > (size as usize).div_ceil(16 << 10)
+    {
+        return Err(corrupt());
+    }
+    Ok(Entry {
+        kind: Kind::Cas,
+        digest: key,
+        size: u64::from(size),
+        bytes: u64::from(size),
+        parts: (manifest.len() / 32) as u64,
+    })
+}
+
 impl Store {
+    /// Up to 128 CAS digests in ascending order, strictly after the supplied key.
+    /// Each call sees one fresh revision. The key may have disappeared, and
+    /// insertions at or before it require a new pass to discover.
+    pub fn cas_page_after(&self, after: Option<[u8; 32]>) -> io::Result<Page> {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let tx = self.index()?.begin_read().map_err(Error::other)?;
+        let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
+        let start = after.as_ref().map_or(Unbounded, Excluded);
+        let mut rows = objects
+            .range::<&Key>((start, Unbounded))
+            .map_err(Error::other)?;
+        let mut entries = Vec::with_capacity(128);
+        for row in rows.by_ref().take(128) {
+            let (key, value) = row.map_err(Error::other)?;
+            entries.push(cas_entry(*key.value(), value.value())?);
+        }
+        // Probe only for existence. Leave the next manifest for its own page.
+        let more = rows.next().transpose().map_err(Error::other)?.is_some();
+        Ok(Page { entries, more })
+    }
+
     /// One metadata pass. Does not verify ownership, disjointness or payloads.
     pub fn enable_occupancy(&mut self) -> io::Result<()> {
         self.indexed_bytes = None;
@@ -127,21 +167,7 @@ impl Store {
         }
         let blobs = objects.range::<&Key>(..).map_err(Error::other)?.map(|row| {
             let (key, value) = row.map_err(Error::other)?;
-            let (size, manifest) = value.value();
-            if !(1..=OBJECT_LIMIT).contains(&(size as usize))
-                || manifest.is_empty()
-                || !manifest.len().is_multiple_of(32)
-                || manifest.len() / 32 > (size as usize).div_ceil(16 << 10)
-            {
-                return Err(corrupt());
-            }
-            Ok(Entry {
-                kind: Kind::Cas,
-                digest: *key.value(),
-                size: u64::from(size),
-                bytes: u64::from(size),
-                parts: (manifest.len() / 32) as u64,
-            })
+            cas_entry(*key.value(), value.value())
         });
         let results = actions
             .map(|t| t.range::<(&Key, u64)>(..))
@@ -210,6 +236,88 @@ mod tests {
     use super::*;
     use crate::store::{OBJECTS, Store, cas_dir::Dir, digest};
     use std::io::ErrorKind;
+
+    #[test]
+    fn cas_pages_resume_exclusively_across_new_revisions() {
+        let dir = Dir::new();
+        let mut db = Store::open(&dir.0, 4096, 256, 256).unwrap();
+        let empty = Page {
+            entries: vec![],
+            more: false,
+        };
+        assert_eq!(db.cas_page_after(None).unwrap(), empty);
+        let data: Vec<_> = (0..131u8).map(|n| [n]).collect();
+        let mut items: Vec<_> = data.iter().map(|d| (digest(d), d.as_slice())).collect();
+        items.sort_unstable_by_key(|&(key, _)| key);
+        assert!(
+            db.put_batch(&items[1..129])
+                .unwrap()
+                .iter()
+                .all(Result::is_ok)
+        );
+        let put = |db: &mut Store, i: usize| db.put(items[i].0, items[i].1).unwrap();
+        put(&mut db, 128);
+        let first = db.cas_page_after(None).unwrap();
+        assert!(!first.more);
+        assert_eq!(
+            first.entries.iter().map(|e| e.digest).collect::<Vec<_>>(),
+            items[1..129].iter().map(|i| i.0).collect::<Vec<_>>()
+        );
+        let cursor = items[128].0;
+        assert_eq!(db.cas_page_after(Some(cursor)).unwrap(), empty);
+        put(&mut db, 130);
+        assert!(db.cas_page_after(None).unwrap().more);
+        assert_eq!(
+            db.cas_page_after(Some(cursor)).unwrap().entries[0].digest,
+            items[130].0
+        );
+
+        drop(db);
+        let mut db = Store::open(&dir.0, 4096, 256, 256).unwrap();
+        assert!(db.evict(cursor, |_| unreachable!()).unwrap().is_some());
+        put(&mut db, 0);
+        put(&mut db, 129);
+        db.put_action(items[130].0, 1, b"action").unwrap();
+        let last = db.cas_page_after(Some(cursor)).unwrap();
+        assert!(!last.more);
+        assert_eq!(
+            last.entries,
+            [129usize, 130].map(|i| Entry {
+                kind: Kind::Cas,
+                digest: items[i].0,
+                size: 1,
+                bytes: 1,
+                parts: 1
+            })
+        );
+        assert_eq!(
+            db.cas_page_after(None).unwrap().entries[0].digest,
+            items[0].0
+        );
+        assert_eq!(db.cas_page_after(Some([255; 32])).unwrap(), empty);
+    }
+
+    #[test]
+    fn cas_page_checks_only_returned_manifests() {
+        let dir = Dir::new();
+        let db = Store::open(&dir.0, 4096, 256, 256).unwrap();
+        let tx = db.db.begin_write().unwrap();
+        {
+            let mut objects = tx.open_table(OBJECTS).unwrap();
+            for n in 0..128u8 {
+                objects.insert(&[n; 32], (1, &[n; 32][..])).unwrap();
+            }
+            objects.insert(&[128; 32], (1, &b"x"[..])).unwrap();
+        }
+        tx.commit().unwrap();
+        let page = db.cas_page_after(None).unwrap();
+        assert!(page.more);
+        assert_eq!(page.entries.len(), 128);
+        assert_eq!(
+            db.cas_page_after(Some([127; 32])).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn invalid_chunk_extents_disable_occupancy() {
@@ -329,6 +437,10 @@ mod tests {
         );
         std::fs::write(dir.0.join("payload.v1.seg"), b"").unwrap();
         assert!(db.get(digest(b"abc"), 3).is_err());
+        assert_eq!(
+            db.cas_page_after(None).unwrap().entries[0].digest,
+            digest(b"abc")
+        );
         let mut page = db.inventory().unwrap();
         assert_eq!(page.page(1).unwrap().entries[0].digest, digest(b"abc"));
     }

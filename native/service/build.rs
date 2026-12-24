@@ -1,12 +1,14 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = "../../proto";
     println!("cargo:rerun-if-changed={root}");
+    println!("cargo:rerun-if-changed=protocol");
     let descriptors = protox::compile(
         [
+            "protocol/migration.proto".to_owned(),
             format!("{root}/google/bytestream/bytestream.proto"),
             format!("{root}/build/bazel/remote/execution/v2/remote_execution.proto"),
         ],
-        [root],
+        [root, "protocol"],
     )?;
     tonic_prost_build::configure()
         .build_client(true)
