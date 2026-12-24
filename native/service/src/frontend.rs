@@ -1,7 +1,8 @@
-//! Trusted loopback transport to one Forge owner. No local storage or write retries.
+//! Trusted loopback transport to one Forge owner, with optional volatile read reuse.
 mod batch;
 pub(super) mod cluster;
 mod owner;
+mod ram;
 mod stream;
 
 use crate::api::{
@@ -23,6 +24,7 @@ struct Frontend {
     owner: Arc<owner::Owner>,
     unary: Arc<Semaphore>,
     pending: Option<Arc<batch::Pending>>,
+    ram: Option<Arc<ram::Cache>>,
     transfers: Arc<Semaphore>,
     transfer_waiters: Arc<Semaphore>,
     upload_bodies: Arc<Semaphore>,
@@ -46,6 +48,7 @@ pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
             return Err(format!("{name} applies only to storage").into());
         }
     }
+    let ram = ram::Cache::configured(crate::limit("FORGE_FRONTEND_RAM_BYTES", 0)?)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let address = listener.local_addr()?;
     if address.port() == owner {
@@ -59,7 +62,8 @@ pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
         1 => true,
         _ => return Err("FORGE_SHARE_READS must be 0 or 1".into()),
     };
-    let frontend = Frontend::new(owner::Owner::new(endpoint, owner), share);
+    let mut frontend = Frontend::new(owner::Owner::new(endpoint, owner), share);
+    frontend.ram = ram;
     println!("{address}");
     crate::serve(listener, frontend, None, None).await?;
     Ok(())
@@ -72,6 +76,7 @@ impl Frontend {
             owner,
             unary: Arc::new(Semaphore::new(4)),
             pending: share.then(Arc::default),
+            ram: None,
             transfers: Arc::new(Semaphore::new(4)),
             transfer_waiters: Arc::new(Semaphore::new(16)),
             upload_bodies: Arc::new(Semaphore::new(4)),

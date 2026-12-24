@@ -1,5 +1,5 @@
-use super::{Frontend, OWNER_TIMEOUT, forward, forward_until};
-use crate::bytestream::{FRAME, timed, transfer, upload, validate_read};
+use super::{Frontend, OWNER_TIMEOUT, forward, forward_until, ram};
+use crate::bytestream::{FRAME, ReadRange, timed, transfer, upload, validate_read};
 use crate::wire::google::bytestream::{
     QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse, WriteRequest,
     WriteResponse, byte_stream_client::ByteStreamClient, byte_stream_server::ByteStream,
@@ -64,6 +64,46 @@ impl Stream for Relay {
     }
 }
 
+impl Frontend {
+    async fn read_frames(
+        &self,
+        request: ReadRequest,
+        range: &ReadRange,
+        deadline: Instant,
+    ) -> Result<BoxStream<ReadResponse>, Status> {
+        if let Some(cache) = &self.ram {
+            if let Some(bytes) = cache.get(range) {
+                return Ok(ram::frames(bytes, range));
+            }
+            if cache.can_fill(range) {
+                let input = self.owner_read(request, deadline).await?;
+                return Ok(ram::frames(
+                    cache.fill(input, range, deadline).await?,
+                    range,
+                ));
+            }
+        }
+        Ok(Box::pin(Relay {
+            input: self.owner_read(request, deadline).await?,
+            remaining: range.end - range.start,
+        }))
+    }
+
+    async fn owner_read(
+        &self,
+        request: ReadRequest,
+        deadline: Instant,
+    ) -> Result<Streaming<ReadResponse>, Status> {
+        // The owner can finish its reply before accepting this ReadRequest.
+        // Keep queued request bytes independent of the response transfer slot.
+        let channel = self.request_channel(&self.read_bodies, "owner read queue full")?;
+        let mut client = ByteStreamClient::new(channel).max_decoding_message_size(FRAME + 16);
+        Ok(forward_until(client.read(request), deadline)
+            .await?
+            .into_inner())
+    }
+}
+
 #[tonic::async_trait]
 impl ByteStream for Frontend {
     async fn read(
@@ -74,16 +114,8 @@ impl ByteStream for Frontend {
         let range = validate_read(&r)?;
         let permit = transfer(&self.transfers, &self.transfer_waiters).await?;
         let deadline = Instant::now() + OWNER_TIMEOUT;
-        // The owner can finish its reply before accepting this ReadRequest.
-        // Keep queued request bytes independent of the response transfer slot.
-        let channel = self.request_channel(&self.read_bodies, "owner read queue full")?;
-        let mut client = ByteStreamClient::new(channel).max_decoding_message_size(FRAME + 16);
-        let input = forward_until(client.read(r), deadline).await?.into_inner();
-        let stream = Relay {
-            input,
-            remaining: range.end - range.start,
-        };
-        Ok(Response::new(timed(Box::pin(stream), permit, deadline)))
+        let stream = self.read_frames(r, &range, deadline).await?;
+        Ok(Response::new(timed(stream, permit, deadline)))
     }
 
     async fn write(

@@ -1,0 +1,312 @@
+use crate::bytestream::{FRAME, ReadRange};
+use crate::wire::google::bytestream::ReadResponse;
+use prost::bytes::Bytes;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    sync::{Arc, Mutex},
+};
+use tokio::time::{Instant, timeout_at};
+use tonic::{Status, Streaming, codegen::BoxStream};
+
+const MAX_CAPACITY: u64 = 256 << 20;
+const MAX_OBJECT: u64 = 4 << 20;
+const SLOTS: usize = 4096;
+
+type Key = ([u8; 32], u64);
+
+struct Entry {
+    key: Key,
+    bytes: Bytes,
+    referenced: bool,
+}
+
+struct Clock {
+    slots: Vec<Option<Entry>>,
+    index: HashMap<Key, usize>,
+    vacant: Vec<usize>,
+    occupied: VecDeque<usize>,
+    used: usize,
+    capacity: usize,
+}
+
+pub(super) struct Cache(Mutex<Clock>);
+
+impl Cache {
+    pub(super) fn configured(capacity: u64) -> io::Result<Option<Arc<Self>>> {
+        match capacity {
+            0 => Ok(None),
+            1..=MAX_CAPACITY => Ok(Some(Arc::new(Self(Mutex::new(Clock::new(
+                capacity as usize,
+                SLOTS,
+            )))))),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "FORGE_FRONTEND_RAM_BYTES must be between 0 and 268435456",
+            )),
+        }
+    }
+
+    pub(super) fn get(&self, range: &ReadRange) -> Option<Bytes> {
+        self.0.lock().unwrap().get((range.key, range.size))
+    }
+
+    pub(super) fn can_fill(&self, range: &ReadRange) -> bool {
+        range.start == 0
+            && range.end == range.size
+            && range.size <= MAX_OBJECT
+            && range.size <= self.0.lock().unwrap().capacity as u64
+    }
+
+    pub(super) async fn fill(
+        &self,
+        mut input: Streaming<ReadResponse>,
+        range: &ReadRange,
+        deadline: Instant,
+    ) -> Result<Bytes, Status> {
+        let size = range.size as usize;
+        let mut bytes = Vec::with_capacity(size);
+        let mut hash = Sha256::new();
+        while let Some(frame) = timeout_at(deadline, input.message())
+            .await
+            .map_err(|_| Status::deadline_exceeded("read timed out"))??
+        {
+            if frame.data.is_empty()
+                || frame.data.len() > FRAME
+                || frame.data.len() > size - bytes.len()
+            {
+                return Err(Status::data_loss("invalid owner frame"));
+            }
+            hash.update(&frame.data);
+            bytes.extend_from_slice(&frame.data);
+            if Instant::now() >= deadline {
+                return Err(Status::deadline_exceeded("read timed out"));
+            }
+        }
+        if bytes.len() != size || <[u8; 32]>::from(hash.finalize()) != range.key {
+            return Err(Status::data_loss("owner blob failed verification"));
+        }
+        if Instant::now() >= deadline {
+            return Err(Status::deadline_exceeded("read timed out"));
+        }
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .insert((range.key, range.size), bytes.into()))
+    }
+}
+
+impl Clock {
+    fn new(capacity: usize, slots: usize) -> Self {
+        Self {
+            slots: std::iter::repeat_with(|| None).take(slots).collect(),
+            index: HashMap::with_capacity(slots),
+            vacant: (0..slots).rev().collect(),
+            occupied: VecDeque::with_capacity(slots),
+            used: 0,
+            capacity,
+        }
+    }
+
+    fn get(&mut self, key: Key) -> Option<Bytes> {
+        let entry = self.slots[*self.index.get(&key)?].as_mut().unwrap();
+        entry.referenced = true;
+        Some(entry.bytes.clone())
+    }
+
+    fn insert(&mut self, key: Key, bytes: Bytes) -> Bytes {
+        // Two overlapping fills may verify the same blob. Reuse the resident
+        // allocation without evicting anything to finish the second request.
+        if let Some(data) = self.get(key) {
+            return data;
+        }
+        while self.used + bytes.len() > self.capacity || self.vacant.is_empty() {
+            self.evict();
+        }
+        let slot = self.vacant.pop().unwrap();
+        self.used += bytes.len();
+        self.slots[slot] = Some(Entry {
+            key,
+            bytes: bytes.clone(),
+            referenced: false,
+        });
+        self.index.insert(key, slot);
+        self.occupied.push_back(slot);
+        bytes
+    }
+
+    fn evict(&mut self) {
+        loop {
+            // Scan only residents. Byte pressure can leave all but one
+            // slot vacant even when every insertion requires eviction.
+            let slot = self
+                .occupied
+                .pop_front()
+                .expect("eviction needs a resident");
+            let entry = self.slots[slot].as_mut().expect("resident slot");
+            if std::mem::take(&mut entry.referenced) {
+                self.occupied.push_back(slot);
+                continue;
+            }
+            self.used -= entry.bytes.len();
+            self.index.remove(&entry.key);
+            self.slots[slot] = None;
+            self.vacant.push(slot);
+            return;
+        }
+    }
+}
+
+pub(super) fn frames(bytes: Bytes, range: &ReadRange) -> BoxStream<ReadResponse> {
+    let mut bytes = bytes.slice(range.start as usize..range.end as usize);
+    Box::pin(tokio_stream::iter(std::iter::from_fn(move || {
+        (!bytes.is_empty()).then(|| {
+            Ok(ReadResponse {
+                data: bytes.split_to(bytes.len().min(FRAME)),
+            })
+        })
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn add(clock: &mut Clock, id: u32, bytes: &'static [u8]) -> Bytes {
+        clock.insert(key(id, bytes.len()), Bytes::from_static(bytes))
+    }
+
+    fn key(id: u32, size: usize) -> Key {
+        let mut hash = [0; 32];
+        hash[..4].copy_from_slice(&id.to_le_bytes());
+        (hash, size as u64)
+    }
+
+    #[test]
+    fn second_chance_preserves_a_hit_and_clears_its_reference() {
+        let mut clock = Clock::new(3, 3);
+        for id in 0..3 {
+            add(&mut clock, id, b"x");
+        }
+        assert!(clock.get(key(0, 1)).is_some());
+        add(&mut clock, 3, b"d");
+        assert!(!clock.index.contains_key(&key(1, 1)));
+        assert!(clock.index.contains_key(&key(0, 1)));
+        add(&mut clock, 4, b"e");
+        add(&mut clock, 5, b"f");
+        assert!(!clock.index.contains_key(&key(0, 1)));
+    }
+
+    #[test]
+    fn empty_entries_count_toward_the_key_ceiling() {
+        let mut clock = Clock::new(1, SLOTS);
+        for id in 0..=SLOTS as u32 {
+            add(&mut clock, id, b"");
+        }
+        assert_eq!(clock.used, 0);
+        assert_eq!(clock.index.len(), SLOTS);
+        assert!(clock.get(key(0, 0)).is_none());
+        assert!(clock.get(key(SLOTS as u32, 0)).is_some());
+    }
+
+    #[test]
+    fn byte_pressure_can_evict_multiple_entries_while_readers_hold_them() {
+        let mut clock = Clock::new(4, 4);
+        let pinned = add(&mut clock, 0, b"ab");
+        add(&mut clock, 1, b"cd");
+        let bytes = add(&mut clock, 2, b"efg");
+        assert_eq!(clock.used, 3);
+        assert_eq!(clock.index.len(), 1);
+        assert_eq!(pinned, b"ab"[..]);
+        assert!(clock.get(key(2, 2)).is_none());
+        let duplicate = clock.insert(key(2, 3), Bytes::copy_from_slice(b"efg"));
+        assert_eq!(duplicate.as_ptr(), bytes.as_ptr());
+    }
+
+    #[tokio::test]
+    async fn stalled_hits_release_distinct_evicted_allocations_at_deadline() {
+        use crate::bytestream::timed;
+        use std::time::Duration;
+        use tokio::sync::Semaphore;
+        use tokio_stream::StreamExt;
+
+        let size = FRAME + 1;
+        let mut clock = Clock::new(size, 1);
+        let permits = Arc::new(Semaphore::new(4));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut readers = Vec::new();
+        let mut owners = Vec::new();
+        for id in 0..4 {
+            let key = key(id, size);
+            let backing: Arc<[u8]> = vec![id as u8; size].into();
+            owners.push(Arc::downgrade(&backing));
+            clock.insert(key, Bytes::from_owner(backing));
+            let range = ReadRange {
+                key: key.0,
+                size: key.1,
+                start: 0,
+                end: key.1,
+            };
+            let mut reader = timed(
+                frames(clock.get(key).unwrap(), &range),
+                permits.clone().try_acquire_owned().unwrap(),
+                deadline,
+            );
+            let prefix = reader.next().await.unwrap().unwrap().data;
+            assert_eq!(prefix.len(), FRAME);
+            assert!(prefix.iter().all(|&byte| byte == id as u8));
+            readers.push(reader);
+        }
+        add(&mut clock, 4, b"replacement");
+        assert!(owners.iter().all(|owner| owner.upgrade().is_some()));
+        assert_eq!(permits.available_permits(), 0);
+
+        let _recovered = tokio::time::timeout(Duration::from_secs(4), permits.acquire_many(4))
+            .await
+            .expect("stalled readers retained transfer permits")
+            .unwrap();
+        assert!(owners.iter().all(|owner| owner.upgrade().is_none()));
+        for mut reader in readers {
+            assert_eq!(
+                reader.next().await.unwrap().unwrap_err().code(),
+                tonic::Code::DeadlineExceeded
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_turnover_keeps_only_residents_on_the_clock() {
+        let mut clock = Clock::new(1, SLOTS);
+        for id in 0..10000 {
+            add(&mut clock, id, b"x");
+            assert!(clock.get(key(id, 1)).is_some());
+            assert_eq!(clock.occupied.len(), 1);
+            assert_eq!(clock.vacant.len(), SLOTS - 1);
+        }
+    }
+
+    #[test]
+    fn only_complete_objects_within_both_byte_limits_can_fill() {
+        assert!(Cache::configured(0).unwrap().is_none());
+        assert!(Cache::configured(MAX_CAPACITY + 1).is_err());
+        let cache = Cache::configured(MAX_CAPACITY).unwrap().unwrap();
+        let mut range = ReadRange {
+            key: [0; 32],
+            size: MAX_OBJECT + 1,
+            start: 0,
+            end: MAX_OBJECT + 1,
+        };
+        assert!(!cache.can_fill(&range));
+        range.size -= 1;
+        range.end -= 1;
+        assert!(cache.can_fill(&range));
+        assert!(!Cache::configured(1).unwrap().unwrap().can_fill(&range));
+        range.start = 1;
+        assert!(!cache.can_fill(&range));
+        range.start = 0;
+        range.end -= 1;
+        assert!(!cache.can_fill(&range));
+    }
+}
