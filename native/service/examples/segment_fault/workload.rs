@@ -5,6 +5,9 @@ use std::{fs, path::Path};
 const KEEP: &[u8] = b"keep";
 const TAIL: &[u8] = b"tail";
 const NEW: &[u8] = b"new";
+const PAD: &[u8] = &[1; 4092];
+const OLD: &[u8] = &[2; 4096];
+const REPLACEMENT: &[u8] = &[3; 4096];
 const ACTION: &[u8] = b"action";
 
 fn key(data: &[u8]) -> [u8; 32] {
@@ -12,59 +15,104 @@ fn key(data: &[u8]) -> [u8; 32] {
 }
 
 fn open(dir: &Path) -> Store {
-    let mut db = Store::open(dir, 1024, 8, 16).unwrap();
+    let mut db = Store::open(dir, 9216, 8, 16).unwrap();
     // The fixture encodes a single referenced object as its literal bytes.
     db.enable_ownership_with_actions(|data| Ok(vec![(key(data), data.len() as u64)]))
         .unwrap();
     db
 }
 
+fn check_blob(db: &Store, data: &[u8], live: bool) {
+    let size = data.len() as u64;
+    assert_eq!(db.contains(key(data), size).unwrap(), live);
+    assert_eq!(
+        db.get(key(data), size).unwrap().as_deref(),
+        live.then_some(data)
+    );
+}
+
 fn check(db: &Store, tail: bool, new: bool) {
     for (data, live) in [(KEEP, true), (TAIL, tail), (NEW, new)] {
-        let size = data.len() as u64;
-        assert_eq!(db.contains(key(data), size).unwrap(), live);
-        assert_eq!(
-            db.get(key(data), size).unwrap().as_deref(),
-            live.then_some(data)
-        );
+        check_blob(db, data, live);
     }
     assert_eq!(db.get_action(key(ACTION), 6).unwrap().unwrap(), KEEP);
     assert!(db.get_action(key(b"late"), 4).unwrap().is_none());
 }
 
-pub fn seed(dir: &Path) {
+pub fn seed(dir: &Path, case: &str) {
     let mut db = open(dir);
     db.put(key(KEEP), KEEP).unwrap();
     db.put_action(key(ACTION), 6, KEEP).unwrap();
+    let gap = case.starts_with("gap-");
+    if gap {
+        // The old blob occupies the second whole block. Leave enough
+        // append capacity for the poison checks but not a replacement.
+        db.put(key(PAD), PAD).unwrap();
+        db.put(key(OLD), OLD).unwrap();
+    }
     db.put(key(TAIL), TAIL).unwrap();
+    if gap {
+        assert_eq!(
+            db.evict(key(OLD), |data| Ok(vec![(key(data), data.len() as u64)]))
+                .unwrap(),
+            Some((0, 0))
+        );
+    }
     check(&db, true, false);
 }
 
-pub fn exercise(dir: &Path, syscall: &str) {
+pub fn exercise(dir: &Path, case: &str) {
     let mut db = open(dir);
-    let error = match syscall {
+    let error = match case {
         "fdatasync" => db.put(key(NEW), NEW).unwrap_err(),
         "ftruncate" | "fsync" => db.evict_tail(key(TAIL), 4).unwrap_err(),
-        _ => panic!("unexpected syscall"),
+        "gap-pwrite64" | "gap-fsync" => db
+            .put_reusing_gap(key(REPLACEMENT), REPLACEMENT)
+            .unwrap_err(),
+        _ => panic!("unexpected case"),
     };
     assert_eq!(error.raw_os_error(), Some(5));
     assert!(db.put_action(key(b"late"), 4, KEEP).is_err());
     assert!(db.put(key(NEW), NEW).is_err());
     assert!(db.trim().is_err());
-    check(&db, syscall == "fdatasync", false);
+    if case.starts_with("gap-") {
+        assert!(db.put_reusing_gap(key(REPLACEMENT), REPLACEMENT).is_err());
+        check_gap(&db, false);
+    } else {
+        check(&db, case == "fdatasync", false);
+    }
 }
 
-pub fn verify(dir: &Path, syscall: &str) {
+pub fn verify(dir: &Path, case: &str) {
     // These are process-exit observations, not power-loss guarantees.
-    let physical: &[u8] = match syscall {
+    if case.starts_with("gap-") {
+        let path = dir.join("payload.v1.seg");
+        let middle = if case == "gap-pwrite64" {
+            OLD
+        } else {
+            REPLACEMENT
+        };
+        assert_eq!(fs::read(&path).unwrap(), [KEEP, PAD, middle, TAIL].concat());
+        let mut db = open(dir);
+        check_gap(&db, false);
+        db.put_reusing_gap(key(REPLACEMENT), REPLACEMENT).unwrap();
+        drop(db);
+        assert_eq!(
+            fs::read(path).unwrap(),
+            [KEEP, PAD, REPLACEMENT, TAIL].concat()
+        );
+        check_gap(&open(dir), true);
+        return;
+    }
+    let physical: &[u8] = match case {
         "fdatasync" => b"keeptailnew",
         "ftruncate" => b"keeptail",
         "fsync" => b"keep",
-        _ => panic!("unexpected syscall"),
+        _ => panic!("unexpected case"),
     };
     let path = dir.join("payload.v1.seg");
     assert_eq!(fs::read(&path).unwrap(), physical);
-    let append = syscall == "fdatasync";
+    let append = case == "fdatasync";
     let end = if append { 8 } else { 4 };
     let mut db = open(dir);
     check(&db, append, false);
@@ -92,4 +140,11 @@ pub fn verify(dir: &Path, syscall: &str) {
         db.ownership(key(KEEP)).unwrap().unwrap().dependent_actions,
         Some(1)
     );
+}
+
+fn check_gap(db: &Store, published: bool) {
+    check(db, true, false);
+    for (data, live) in [(PAD, true), (OLD, false), (REPLACEMENT, published)] {
+        check_blob(db, data, live);
+    }
 }
