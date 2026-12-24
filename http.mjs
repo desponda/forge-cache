@@ -1,6 +1,9 @@
+import { digest } from './store.mjs';
+import { availableAction } from './actions.mjs';
 import * as http from 'node:http';
 import { readFileSync } from 'node:fs';
 
+const emptyHash=digest(Buffer.alloc(0));
 const peers = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const localHost = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i;
 const route = /^\/(cas|ac)\/([a-f0-9]{64})$/;
@@ -34,7 +37,10 @@ export function createServer(store, { maxUpload = 128 * 1024 ** 2, budget = 2 * 
       if (!match) return send(404);
       const [, kind, key] = match;
       if (read) {
-        const data = store.get(kind, key);
+        if (kind==='cas' && key===emptyHash) return send(200,Buffer.alloc(0),'application/octet-stream');
+        const data = store.get(kind,key,kind==='ac' ? {
+          validate:bytes=>availableAction(store,bytes)
+        } : undefined);
         return data == null ? send(404) : send(200, data, 'application/octet-stream');
       }
       if (method !== 'PUT') {
@@ -62,6 +68,7 @@ export function createServer(store, { maxUpload = 128 * 1024 ** 2, budget = 2 * 
       }
     } catch (err) {
       if (req.destroyed && !req.complete) return;
+      if (err.code === 'QUOTA') return send(507, err.message);
       if (err.code === 'DIGEST') return send(400, 'Digest mismatch');
       console.error('Cache request failed', err);
       if (res.headersSent) res.destroy();

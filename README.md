@@ -15,7 +15,7 @@ Open http://127.0.0.1:9091/ for the inventory. In an existing Bazel workspace ru
 
     bazel build --remote_cache=grpc://127.0.0.1:9092 //...
 
-Keep this on loopback. Any local client can read entries and overwrite action results. Use trusted builds and a separate database per trust boundary. The current server has no storage quota or eviction. Stop the server before removing the database and its sidecars.
+Keep this on loopback. Any local client can read entries and overwrite action results. Use trusted builds and a separate database per trust boundary. The default live payload budget is 1 GiB. Set FORGE_MAX_BYTES to an integer byte count before startup. See [bounded storage and verification](docs/BOUNDED.md). Stop the server before removing the database and its sidecars.
 
 ## Validate locally
 
@@ -23,16 +23,18 @@ Keep this on loopback. Any local client can read entries and overwrite action re
 | --- | --- |
 | node --test | HTTP semantics, integrity, rollback, shared chunk lifetime, inventory and dashboard script |
 | bash linux-smoke.sh | Linux with Bazel 7.6.1 on PATH, 5 MiB artifact over both gRPC and HTTP |
+| node demo.mjs | Hot library, six cold artifacts, audited inventory and reopen |
+| node benchmark.mjs --ci | One paired trial. Omit --ci for five paired trials |
 | node replay.mjs | Seeded CDC example, duplicate upload, reopen, 64 verified reads and DB/WAL checksums |
 | node smoke.mjs -Bazel C:\tools\bazel.exe | Windows, PowerShell 7 and Bazel 7.6.1. Runs a real genrule twice with fresh output bases and verifies a remote hit and matching hashes |
 
-The smoke test starts its own ephemeral loopback cache. Its fixture disables Bzlmod and repository downloads. A random input makes the cold action distinct each run.
+The smoke test starts its own ephemeral loopback cache. Its fixture disables Bzlmod and repository downloads. Linux uses distinct seeded inputs per transport and checks an edited input after warm reuse.
 
 GitHub Actions runs tests and replay on Linux and Windows, with both cache transports tested on Linux and HTTP on Windows. Pushing a v-prefixed version tag publishes a source archive and checksum to GitHub Releases after verification. No service is deployed.
 
 ## Storage contract
 
-- http.mjs handles GET, HEAD and PUT for /cas/{sha256} and /ac/{sha256}. CAS checks the supplied digest before mutation. AC values are opaque and replaceable. The dashboard and HTTP cache share port 9091.
+- http.mjs handles GET, HEAD and PUT for /cas/{sha256} and /ac/{sha256}. CAS checks the supplied digest before mutation. AC writes replace prior values. Reads require a decodable ActionResult with verified outputs. The dashboard and HTTP cache share port 9091.
 - grpc.mjs implements a subset of REAPI v2 on port 9092. Capabilities, ActionCache, FindMissingBlobs, batch reads/writes and ByteStream use SHA-256 and the default instance. Uploads start at offset zero. Directory action results conservatively miss until output tree verification is available. No partial resume, GetTree, wire-level chunking, remote execution or TLS. Use --remote_cache only.
 - store.mjs uses a deterministic Gear hash with 16 KiB minimum and 256 KiB maximum chunks, except for the final tail. Each manifest orders SHA-256 chunk references. A SQLite transaction commits the manifest, new payloads, orphan cleanup and inventory revision together.
 - Reads reconstruct the object and verify its full digest. They never refresh payloads or persist popularity. HEAD currently pays the same reconstruction cost. SQLite owns physical placement.
@@ -43,7 +45,7 @@ GitHub Actions runs tests and replay on Linux and Windows, with both cache trans
 
 On Windows with Node 24.24.0 the seeded replay inserted an 8 MiB blob and a version prefixed with one byte. The second version added 141,529 bytes. The two manifests referenced 100 distinct chunks totaling 8,530,137 bytes for 16,777,217 logical bytes. A repeated upload left the revision at two. Database and WAL file contents matched before and after the read loop.
 
-This synthetic case exercises boundary recovery. It cannot establish NVMe endurance, representative build deduplication or superiority to Buildbarn. Next compare whole blobs and CDC on the same artifact trace, then test bounded eviction under sustained pressure with host write counters and p99 latency.
+This synthetic case exercises boundary recovery. It cannot establish NVMe endurance, representative build deduplication or superiority to Buildbarn. Use node benchmark.mjs to compare whole blobs and CDC under pressure.
 
 ## Engineering guide
 

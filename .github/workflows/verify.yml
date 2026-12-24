@@ -35,6 +35,8 @@ jobs:
           chmod +x "$RUNNER_TEMP/bazel"
           PATH="$RUNNER_TEMP:$PATH" bash linux-smoke.sh
       - run: node replay.mjs
+      - run: node demo.mjs
+      - run: node benchmark.mjs --ci
       - name: Verify cold and warm Bazel builds
         if: runner.os == 'Windows'
         shell: pwsh

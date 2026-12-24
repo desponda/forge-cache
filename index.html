@@ -49,9 +49,9 @@ async function refresh(){
     const s=await r.json();
     objects=s.objects;
     $('section').replaceChildren();
-    for(const [label,n] of [['Objects',objects.length],['Chunks',s.chunks],['Logical bytes',s.logical],['Unique payload bytes',s.uniqueBytes],['Bytes shared',s.logical-s.uniqueBytes]])
+    for(const [label,n] of [['Objects',objects.length],['Chunks',s.chunks],['Logical bytes',s.logical],['Unique payload bytes',s.uniqueBytes],['Bytes shared',s.sharedBytes],['Quota',s.maxBytes],['Evictions',s.evictions],['Metadata bytes',s.metadataBytes]])
       add(add($('section'),'article',label),'b',n.toLocaleString());
-    $('#status').textContent='Revision '+s.revision+' · fetched '+new Date().toLocaleTimeString();
+    $('#status').textContent='Revision '+s.revision+' · provenance '+s.provenance+' · fetched '+new Date().toLocaleTimeString();
     render();
   }catch{ $('#status').textContent='Refresh failed · snapshot stale'; }
   finally{ $('#refresh').disabled=false; }
