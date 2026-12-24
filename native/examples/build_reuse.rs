@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -148,56 +148,164 @@ fn compiler(
     args: &[OsString],
     capture: bool,
 ) -> io::Result<Vec<u8>> {
-    let remaining = deadline
-        .saturating_duration_since(Instant::now())
-        .min(COMPILER_LIMIT);
-    let ms = remaining.as_millis();
-    if ms == 0 {
-        return Err(io::Error::new(
-            ErrorKind::TimedOut,
-            "build reuse deadline expired",
-        ));
+    #[cfg(unix)]
+    {
+        let mut command = compiler_launcher("rustc");
+        command
+            .args(args)
+            .current_dir(dir)
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .env("SOURCE_DATE_EPOCH", "1")
+            .env("TMPDIR", dir.join("tmp"))
+            .env_remove("RUSTC_BOOTSTRAP");
+        let (status, stdout, stderr) = run_compiler_group(command, deadline)?;
+        if status != 0 {
+            return Err(io::Error::other(format!(
+                "bounded rustc {args:?} failed with exit status {status}: {}",
+                String::from_utf8_lossy(&stderr)
+            )));
+        }
+        if !stderr.is_empty() {
+            use std::io::Write;
+            io::stderr().write_all(&stderr)?;
+        }
+        Ok(if capture { stdout } else { Vec::new() })
     }
-    // The system timeout runs rustc and its linker in a process group.
-    // SIGKILL makes the deadline independent of compiler signal handling.
-    let mut command = Command::new("timeout");
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, deadline, args, capture);
+        Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "requires a Unix host",
+        ))
+    }
+}
+
+// Report the compiler exit code on the full-duplex control socket. The
+// launcher closes its output sockets, then holds the process group until Rust
+// kills it. A descendant retaining either output socket cannot hide behind a
+// successful compiler exit or cause a reaped process group ID to be reused.
+#[cfg(unix)]
+const COMPILER_LAUNCHER: &str = r#"
+"$@" </dev/null
+status=$?
+exec 1>&- 2>&-
+printf '%s\n' "$status" >&0
+IFS= read -r stop
+"#;
+
+#[cfg(unix)]
+fn compiler_launcher(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new("/bin/sh");
+    command.args(["-c", COMPILER_LAUNCHER, "forge-build-reuse", program]);
     command
-        .args([
-            "--signal=KILL",
-            &format!("{}.{:03}s", ms / 1000, ms % 1000),
-            "rustc",
-        ])
-        .args(args)
-        .current_dir(dir)
-        .env("LC_ALL", "C")
-        .env("TZ", "UTC")
-        .env("SOURCE_DATE_EPOCH", "1")
-        .env("TMPDIR", dir.join("tmp"))
-        .env_remove("RUSTC_BOOTSTRAP")
-        .stdin(Stdio::null())
-        .stdout(if capture {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        });
-    let mut child = command.spawn()?;
-    let mut output = Vec::new();
-    let read = if let Some(stdout) = child.stdout.take() {
-        stdout.take(8193).read_to_end(&mut output).map(|_| ())
-    } else {
-        Ok(())
-    };
-    let status = child.wait()?;
-    read?;
-    if !status.success() {
-        return Err(io::Error::other(format!(
-            "bounded rustc {args:?} failed: {status}"
-        )));
+}
+
+#[cfg(unix)]
+fn run_compiler_group(
+    mut command: std::process::Command,
+    deadline: Instant,
+) -> io::Result<(u8, Vec<u8>, Vec<u8>)> {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::{net::UnixStream, process::CommandExt};
+
+    const OUTPUT_LIMIT: usize = 8192;
+    const EXIT_LIMIT: usize = 4; // "255\n"
+    const SIGKILL: std::ffi::c_int = 9;
+    const ESRCH: std::ffi::c_int = 3;
+
+    fn read_ready(
+        socket: &mut UnixStream,
+        output: &mut Vec<u8>,
+        remaining: usize,
+    ) -> io::Result<bool> {
+        let mut buf = [0; 4096];
+        let limit = buf.len().min(remaining + 1);
+        match socket.read(&mut buf[..limit]) {
+            Ok(0) => Ok(true),
+            Ok(len) if len > remaining => Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "compiler output limit exceeded",
+            )),
+            Ok(len) => {
+                output.extend_from_slice(&buf[..len]);
+                Ok(false)
+            }
+            Err(error)
+                if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
-    if output.len() > 8192 {
-        return Err(io::Error::other("rustc version output exceeds 8 KiB"));
+
+    let deadline = deadline.min(Instant::now() + COMPILER_LIMIT);
+    let timed_out = || io::Error::new(ErrorKind::TimedOut, "build reuse deadline expired");
+    if Instant::now() >= deadline {
+        return Err(timed_out());
     }
-    Ok(output)
+    let (mut control, control_child) = UnixStream::pair()?;
+    let (mut out, out_child) = UnixStream::pair()?;
+    let (mut err, err_child) = UnixStream::pair()?;
+    for socket in [&control, &out, &err] {
+        socket.set_nonblocking(true)?;
+    }
+    let mut child = command
+        .process_group(0)
+        .stdin(OwnedFd::from(control_child))
+        .stdout(OwnedFd::from(out_child))
+        .stderr(OwnedFd::from(err_child))
+        .spawn()?;
+    // Drop the command's copies of the child sockets before checking EOF.
+    drop(command);
+
+    let result = (|| {
+        let (mut status, mut stdout, mut stderr) = (Vec::new(), Vec::new(), Vec::new());
+        while Instant::now() < deadline {
+            let remaining = EXIT_LIMIT - status.len();
+            let status_eof = read_ready(&mut control, &mut status, remaining)?;
+            let remaining = OUTPUT_LIMIT - stdout.len() - stderr.len();
+            let stdout_eof = read_ready(&mut out, &mut stdout, remaining)?;
+            let remaining = OUTPUT_LIMIT - stdout.len() - stderr.len();
+            let stderr_eof = read_ready(&mut err, &mut stderr, remaining)?;
+            if let Some(code) = status.strip_suffix(b"\n") {
+                let code = std::str::from_utf8(code)
+                    .ok()
+                    .and_then(|code| code.parse::<u8>().ok())
+                    .ok_or_else(|| io::Error::other("invalid compiler launcher status"))?;
+                if stdout_eof && stderr_eof && Instant::now() < deadline {
+                    return Ok((code, stdout, stderr));
+                }
+            } else if status_eof {
+                return Err(io::Error::other(
+                    "compiler launcher exited without a status",
+                ));
+            }
+            std::thread::sleep(
+                Duration::from_millis(2).min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+        Err(timed_out())
+    })();
+
+    unsafe extern "C" {
+        fn killpg(group: std::ffi::c_int, signal: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // SAFETY: The unreaped child PID identifies the group created above.
+    // SIGKILL also stops uncooperative linkers.
+    if unsafe { killpg(child.id() as std::ffi::c_int, SIGKILL) } != 0 {
+        let error = io::Error::last_os_error();
+        // ESRCH means the group already stopped, e.g. the launcher failed.
+        if error.raw_os_error() != Some(ESRCH) {
+            child.kill()?;
+            child.wait()?;
+            return Err(error);
+        }
+    }
+    child.wait()?;
+    result
 }
 
 fn compile(dir: &Path, deadline: Instant, debug: u8, executable: &str) -> io::Result<()> {
@@ -476,7 +584,7 @@ fn run() -> io::Result<()> {
     if !cfg!(unix) {
         return Err(io::Error::new(
             ErrorKind::Unsupported,
-            "requires a Unix host and timeout",
+            "requires a Unix host",
         ));
     }
     let scratch = Scratch::new()?;
@@ -573,7 +681,7 @@ fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args == ["--help"] {
         println!(
-            "Usage: build_reuse\nCompile the fixed Rust fixture with rustc and a system timeout on PATH."
+            "Usage: build_reuse\nCompile the fixed Rust fixture with rustc on PATH on a Unix host."
         );
         return ExitCode::SUCCESS;
     }
@@ -593,6 +701,76 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn run_shell(dir: &Path, script: &str, limit: Duration) -> io::Result<(u8, Vec<u8>, Vec<u8>)> {
+        let mut launcher = compiler_launcher("/bin/sh");
+        launcher.args(["-c", script]).current_dir(dir);
+        run_compiler_group(launcher, Instant::now() + limit)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_stdout_and_stderr_cannot_outlive_the_deadline() {
+        let scratch = Scratch::new().unwrap();
+        for script in [
+            "sleep 3 2>/dev/null & printf done > exited",
+            "sleep 3 >/dev/null & printf done > exited",
+        ] {
+            let marker = scratch.0.join("exited");
+            let start = Instant::now();
+            let error = run_shell(&scratch.0, script, Duration::from_millis(400)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::TimedOut);
+            assert_eq!(fs::read(&marker).unwrap(), b"done");
+            assert!(start.elapsed() < Duration::from_secs(2));
+            fs::remove_file(marker).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compiler_group_preserves_status_and_caps_combined_output() {
+        let scratch = Scratch::new().unwrap();
+        let limit = Duration::from_secs(3);
+        let (status, stdout, stderr) = run_shell(
+            &scratch.0,
+            "printf '%4096s' x; printf '%4096s' y >&2; exit 7",
+            limit,
+        )
+        .unwrap();
+        assert_eq!(status, 7);
+        assert_eq!(stdout.len(), 4096);
+        assert_eq!(stderr.len(), 4096);
+        assert!(stdout.ends_with(b"x"));
+        assert!(stderr.ends_with(b"y"));
+
+        let error = run_shell(
+            &scratch.0,
+            "printf '%4096s' x; (printf '%4097s' y >&2; sleep 3) &",
+            limit,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_compiler_stops_descendants_that_close_output() {
+        let scratch = Scratch::new().unwrap();
+        let script = r#"
+            (printf ready > started; sleep 1; printf survived > leaked) >/dev/null 2>&1 &
+            while [ ! -f started ]; do sleep 0.01; done
+            printf complete
+        "#;
+        let (status, stdout, stderr) =
+            run_shell(&scratch.0, script, Duration::from_secs(3)).unwrap();
+        assert_eq!(status, 0);
+        assert_eq!(stdout, b"complete");
+        assert!(stderr.is_empty());
+        assert_eq!(fs::read(scratch.0.join("started")).unwrap(), b"ready");
+        std::thread::sleep(Duration::from_millis(1250));
+        assert!(!scratch.0.join("leaked").exists());
+    }
 
     #[test]
     fn generated_steps_change_only_the_intended_file() {
