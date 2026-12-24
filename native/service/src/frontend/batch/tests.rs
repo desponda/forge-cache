@@ -128,7 +128,17 @@ async fn overlapping_handlers_dispatch_once_even_if_the_leader_drops() {
     owner.metrics = Some(metrics.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(crate::serve(listener, owner, None, None));
+    let server = tokio::spawn(async move {
+        crate::serve(
+            crate::shutdown::Shutdown::install().unwrap(),
+            listener,
+            owner,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    });
     let endpoint = Channel::from_shared(format!("http://{addr}")).unwrap();
     let channel = crate::frontend::owner::Owner::new(endpoint, addr.port());
     let frontend = Frontend::new(channel, true);

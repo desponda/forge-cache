@@ -4,6 +4,7 @@ use prost::bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
+    ffi::OsStr,
     io,
     sync::{Arc, Mutex},
 };
@@ -13,8 +14,59 @@ use tonic::{Status, Streaming, codegen::BoxStream};
 const MAX_CAPACITY: u64 = 256 << 20;
 const MAX_OBJECT: u64 = 4 << 20;
 const SLOTS: usize = 4096;
+const PROBATION_SLOTS: usize = 4096;
 
 type Key = ([u8; 32], u64);
+
+pub(super) enum Admission {
+    FirstHit,
+    SecondHit,
+}
+
+impl Admission {
+    pub(super) fn parse(setting: Option<&OsStr>) -> io::Result<Self> {
+        match setting.map(OsStr::to_str) {
+            None | Some(Some("first-hit")) => Ok(Self::FirstHit),
+            Some(Some("second-hit")) => Ok(Self::SecondHit),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "FORGE_FRONTEND_RAM_ADMISSION must be first-hit or second-hit",
+            )),
+        }
+    }
+}
+
+struct Probation {
+    slots: Vec<Option<Key>>,
+    index: HashMap<Key, usize>,
+    next: usize,
+}
+
+impl Probation {
+    fn new() -> Self {
+        Self {
+            slots: vec![None; PROBATION_SLOTS],
+            index: HashMap::with_capacity(PROBATION_SLOTS),
+            next: 0,
+        }
+    }
+
+    fn admit(&mut self, key: Key) -> bool {
+        if let Some(slot) = self.index.remove(&key) {
+            // Clear the old slot so wraparound cannot discard a newer
+            // observation of this key after resident eviction.
+            self.slots[slot] = None;
+            return true;
+        }
+        let slot = self.next;
+        if let Some(old) = self.slots[slot].replace(key) {
+            self.index.remove(&old);
+        }
+        self.index.insert(key, slot);
+        self.next = (slot + 1) % self.slots.len();
+        false
+    }
+}
 
 struct Entry {
     key: Key,
@@ -29,18 +81,22 @@ struct Clock {
     occupied: VecDeque<usize>,
     used: usize,
     capacity: usize,
+    probation: Option<Probation>,
 }
 
 pub(super) struct Cache(Mutex<Clock>);
 
 impl Cache {
-    pub(super) fn configured(capacity: u64) -> io::Result<Option<Arc<Self>>> {
+    pub(super) fn configured(capacity: u64, admission: Admission) -> io::Result<Option<Arc<Self>>> {
         match capacity {
             0 => Ok(None),
-            1..=MAX_CAPACITY => Ok(Some(Arc::new(Self(Mutex::new(Clock::new(
-                capacity as usize,
-                SLOTS,
-            )))))),
+            1..=MAX_CAPACITY => {
+                let mut clock = Clock::new(capacity as usize, SLOTS);
+                if matches!(admission, Admission::SecondHit) {
+                    clock.probation = Some(Probation::new());
+                }
+                Ok(Some(Arc::new(Self(Mutex::new(clock)))))
+            }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "FORGE_FRONTEND_RAM_BYTES must be between 0 and 268435456",
@@ -90,6 +146,7 @@ impl Cache {
         if Instant::now() >= deadline {
             return Err(Status::deadline_exceeded("read timed out"));
         }
+        // Observe a key only after verification and successful owner EOF.
         Ok(self
             .0
             .lock()
@@ -107,6 +164,7 @@ impl Clock {
             occupied: VecDeque::with_capacity(slots),
             used: 0,
             capacity,
+            probation: None,
         }
     }
 
@@ -121,6 +179,13 @@ impl Clock {
         // allocation without evicting anything to finish the second request.
         if let Some(data) = self.get(key) {
             return data;
+        }
+        if self
+            .probation
+            .as_mut()
+            .is_some_and(|probation| !probation.admit(key))
+        {
+            return bytes;
         }
         while self.used + bytes.len() > self.capacity || self.vacant.is_empty() {
             self.evict();
@@ -289,9 +354,15 @@ mod tests {
 
     #[test]
     fn only_complete_objects_within_both_byte_limits_can_fill() {
-        assert!(Cache::configured(0).unwrap().is_none());
-        assert!(Cache::configured(MAX_CAPACITY + 1).is_err());
-        let cache = Cache::configured(MAX_CAPACITY).unwrap().unwrap();
+        assert!(
+            Cache::configured(0, Admission::SecondHit)
+                .unwrap()
+                .is_none()
+        );
+        assert!(Cache::configured(MAX_CAPACITY + 1, Admission::FirstHit).is_err());
+        let cache = Cache::configured(MAX_CAPACITY, Admission::FirstHit)
+            .unwrap()
+            .unwrap();
         let mut range = ReadRange {
             key: [0; 32],
             size: MAX_OBJECT + 1,
@@ -302,11 +373,67 @@ mod tests {
         range.size -= 1;
         range.end -= 1;
         assert!(cache.can_fill(&range));
-        assert!(!Cache::configured(1).unwrap().unwrap().can_fill(&range));
+        assert!(
+            !Cache::configured(1, Admission::FirstHit)
+                .unwrap()
+                .unwrap()
+                .can_fill(&range)
+        );
         range.start = 1;
         assert!(!cache.can_fill(&range));
         range.start = 0;
         range.end -= 1;
         assert!(!cache.can_fill(&range));
+    }
+
+    #[test]
+    fn probation_bounds_recent_observations_and_matches_digest_and_size() {
+        let mut probation = Probation::new();
+        for id in 0..=PROBATION_SLOTS as u32 {
+            assert!(!probation.admit(key(id, 1)));
+        }
+        assert_eq!(probation.index.len(), PROBATION_SLOTS);
+        assert!(!probation.admit(key(0, 1)));
+        assert!(!probation.admit(key(2, 2)));
+        // The insertion at the old slot for key 2 removed the size-1
+        // observation. The size-2 observation is independently eligible.
+        assert!(probation.admit(key(2, 2)));
+        assert!(!probation.admit(key(2, 1)));
+    }
+
+    #[test]
+    fn promoted_slot_cannot_expire_a_new_observation_of_the_same_key() {
+        let mut probation = Probation::new();
+        let candidate = key(0, 1);
+        assert!(!probation.admit(candidate));
+        assert!(probation.admit(candidate));
+        assert!(!probation.admit(candidate));
+        for id in 1..PROBATION_SLOTS as u32 {
+            assert!(!probation.admit(key(id, 1)));
+        }
+        // The last observation wrapped into the original slot (zero).
+        assert!(probation.admit(candidate));
+    }
+
+    #[test]
+    fn second_hit_uses_the_resident_clock_and_requires_requalification_after_eviction() {
+        let cache = Cache::configured(1, Admission::SecondHit).unwrap().unwrap();
+        let clock = &mut *cache.0.lock().unwrap();
+        assert_eq!(add(clock, 0, b"a"), b"a"[..]);
+        assert!(clock.get(key(0, 1)).is_none());
+        add(clock, 0, b"a");
+        assert!(clock.get(key(0, 1)).is_some());
+        add(clock, 1, b"b");
+        assert!(clock.get(key(1, 1)).is_none());
+        assert!(clock.get(key(0, 1)).is_some());
+        add(clock, 1, b"b");
+        assert!(clock.get(key(0, 1)).is_none());
+        assert!(clock.get(key(1, 1)).is_some());
+        add(clock, 0, b"a");
+        assert!(clock.get(key(0, 1)).is_none());
+        assert!(clock.get(key(1, 1)).is_some());
+        add(clock, 0, b"a");
+        assert!(clock.get(key(0, 1)).is_some());
+        assert!(clock.get(key(1, 1)).is_none());
     }
 }

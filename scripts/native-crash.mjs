@@ -100,7 +100,7 @@ async function run(dir, work) {
       process.off('SIGINT', stop);
     }
   }
-  assert.equal(child.signalCode, killed ? 'SIGKILL' : 'SIGTERM');
+  assert.deepEqual([child.exitCode, child.signalCode], killed ? [null, 'SIGKILL'] : [0, null]);
 }
 
 async function trial(dir, seed, cut) {

@@ -28,14 +28,14 @@ inventory:
 - Retention defaults to `off`. `fifo` and `second-chance` opt into experimental bounded replacement of unpinned CAS objects. A replacement can evict a prior blob before the new put commits. Both policies protect direct action outputs. A cache dominated by pinned outputs can still refuse writes. FIFO and popularity state are rebuilt on restart. Enable either policy only when the workload can tolerate misses. [Native retention behavior and limits](decisions/0005-offline-eviction.md#opt-in-owner-retention)
 - Retention and explicit ownership tracking both require `maxParts` of at most 262,144 and audit the store before listening. Action fanout and total dependency caps still apply. A serving store can exceed those audit bounds. If the new policy fails to start, restore the previous settings and preserve the store. [Ownership and dependency limits](decisions/0005-offline-eviction.md#live-ownership-inspection)
 
-Treat the claim template as immutable for an installed StatefulSet. Follow the CSI driver's PVC expansion procedure for an existing volume. Verify the realized claim capacity before increasing `cache.maxMiB`. A change to the StorageClass, generated access mode, claim template, or a switch between generated and supplied storage should use a separately planned release and dedicated claim. Carry forward the complete known-good store only after stopping the old owner and verifying the volume handoff.
+Treat the claim template and existing claim name as fixed for the lifetime of a release. Follow the CSI driver's PVC expansion procedure for an existing volume. Verify the realized capacity before increasing `cache.maxMiB`. The chart still checks the original generated template request. Plan a separate release and dedicated claim for a different StorageClass, claim template or existing claim name. Carry forward the complete known-good store only after stopping the old owner and verifying the volume handoff.
 
 ## Reopening a volume
 
 1. Identify the intended claim and bound PV. Confirm the previous owner has stopped and the volume has detached where applicable. For release `build`, the generated claim is `data-forge-build-0`. The chart requests `Retain` on both StatefulSet deletion and scale-down. Reinstalling the same release can reopen the retained claim. A supplied claim is managed independently. Record claim identity, storage class, access mode and capacity before uninstall or reattachment.
 2. Keep `payload.v1.seg` and `index.v1.redb` together. Keep sufficient volume space, the last working quotas, and write access for UID/GID 1000. Use a fresh volume for an intentional cold cache or when moving from the Node format. Avoid copying a live store or mixing files from different revisions.
-3. Set `storage.requireExistingStore: true` when the rollout must reopen an already initialized volume. A read-only init container checks for both readable regular files and refuses symlinks, empty volumes and incomplete pairs. The same image must provide `/bin/sh`, as the repository image does. The native service still validates and locks the store when it opens it. Verify claim identity yourself because two different valid stores can have the same file names.
-4. Verify the seeded cache after reopening using a known artifact and action. Prefer a clean output base in a deterministic Bazel project and verify both a remote cache hit and the expected output bytes.
+3. Set `storage.requireExistingStore: true` when the rollout must reopen an already initialized volume. A read-only init container checks for two readable regular files and a nonempty index. A valid new store can have an empty segment. The same image must provide `/bin/sh`, as the repository image does. The native service still validates and locks the store when it opens it. Verify claim identity yourself because two different valid stores can have the same file names.
+4. Verify a known action and its exact output bytes before resuming client traffic. Use the [synthetic restore check](#verify-restored-data) to exercise both parts of this contract.
 
 Keep the old owner stopped during maintenance. In particular, avoid force-deleting a pod whose node is unreachable. Establish that the writer is dead and the volume fenced before replacement. [Kubernetes StatefulSet pod identity and force deletion](https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/)
 
@@ -54,16 +54,67 @@ The loopback inventory listener contains artifact and ownership metadata. Use a 
 
 ## Rollout and failure recovery
 
-Render and review a full values file before rollout. For upgrades from chart 0.2, carry forward the values you intend to preserve and use the new chart defaults for new settings. With a single owner, any pod-template change interrupts in-flight requests and the tunnel. Choose a downtime window and reconnect after the replacement is Ready.
+Schedule downtime for a single owner. Keep clients disconnected while making changes and checking recovered content. Record the current deployed revision from `helm history`, the image digest, the expected claim and bound PV, and their UIDs where available. Use a known-good snapshot of the stopped store for a data rollback. A Helm rollback restores the pod template and settings.
+
+### Preflight both revisions
+
+Prepare `owner.yaml` with the full intended settings and a pinned image. For upgrades from an older chart, carry forward the existing overrides you intend to preserve. Set `known_good_revision` to the recorded working Helm revision. Save the following outputs in a private, fresh directory.
 
 ```bash
+set -euo pipefail
 release=build
 namespace=default
 chart=deploy/helm/forge-cache
 kube_version=1.29.0 # Use the target cluster version.
-helm template "$release" "$chart" -n "$namespace" --kube-version "$kube_version" -f owner.yaml
-helm upgrade "$release" "$chart" -n "$namespace" --reset-values -f owner.yaml
+evidence=$(mktemp -d)
+values=(-f owner.yaml --set storage.requireExistingStore=true)
+
+helm get manifest "$release" -n "$namespace" --revision "$known_good_revision" > "$evidence/known-good.yaml"
+for state in true false; do
+  helm template "$release" "$chart" -n "$namespace" --is-upgrade --kube-version "$kube_version" \
+    "${values[@]}" --set "lifecycle.maintenance=$state" > "$evidence/maintenance-$state.yaml"
+  python3 deploy/helm/check-owner-storage.py "$evidence/known-good.yaml" "$evidence/maintenance-$state.yaml"
+done
+```
+
+The offline preflight compares the generated claim template or supplied claim name and rejects an unsafe generated claim retention policy. Use manifests for the same release and namespace, especially older charts that omit namespace from their manifest. Compare the output with the live claim binding before proceeding. Helm's offline renderer has no view of current bindings.
+
+### Stop, inspect and resume
+
+The chart sets `lifecycle.terminationGracePeriodSeconds` to 45 by default and accepts 35 through 300. It runs `forge-service` directly as PID 1 so an image with native SIGTERM handling can drain gRPC for up to 30 seconds. The grace period leaves time for that drain and is a Kubernetes upper bound before forced termination. Synchronous storage work can delay readiness or process exit beyond the transport deadline. A pending SIGTERM is checked after startup work before announcing service. Repeated SIGTERM does not reset the deadline. Older images may stop without draining. Treat interrupted writes as uncertain and verify their outcomes before retrying.
+
+Set `lifecycle.maintenance=true` to request zero replicas. Once the old pod has terminated, no Forge pod is Ready or serving the claim. Leave startup and readiness probes enabled for the resumed owner. Never attach a maintenance process until the old pod is gone and the volume is fenced or detached as required by the driver.
+
+```bash
+pod="forge-${release}-0"
+claim="data-forge-${release}-0" # Substitute storage.existingClaim for a supplied volume.
+claim_binding() {
+  kubectl -n "$namespace" get pvc "$claim" -o jsonpath='{.status.phase}{" "}{.metadata.uid}{" "}{.spec.volumeName}'
+}
+binding=$(claim_binding)
+[[ $binding =~ ^Bound\ [^[:space:]]+\ [^[:space:]]+$ ]]
+
+helm upgrade "$release" "$chart" -n "$namespace" --reset-values "${values[@]}" --set lifecycle.maintenance=true
+old_pod=$(kubectl -n "$namespace" get pod "$pod" --ignore-not-found -o name)
+if [[ -n $old_pod ]]; then
+  kubectl -n "$namespace" wait --for=delete "$old_pod" --timeout=5m
+fi
+[[ $(kubectl -n "$namespace" get statefulset "forge-$release" -o jsonpath='{.spec.replicas}') == 0 ]]
+remaining_pod=$(kubectl -n "$namespace" get pod "$pod" --ignore-not-found -o name)
+[[ -z $remaining_pod ]]
+[[ $(claim_binding) == "$binding" ]]
+```
+
+At this point, inspect or snapshot the stopped volume with the prescribed driver procedure. Keep the payload and index from the same stopped revision. If restoring a snapshot, validate it on a dedicated volume in a separate release with `storage.requireExistingStore=true`. Record and verify that release's own claim binding.
+
+When the original claim is ready, resume the owner with the preflighted values.
+
+```bash
+[[ $(claim_binding) == "$binding" ]]
+helm upgrade "$release" "$chart" -n "$namespace" --reset-values "${values[@]}" --set lifecycle.maintenance=false
 kubectl -n "$namespace" rollout status "statefulset/forge-$release" --timeout=5m
+[[ $(claim_binding) == "$binding" ]]
+kubectl -n "$namespace" exec "$pod" -c cache -- forge-service check
 ```
 
 Readiness runs `forge-service check` every 15 seconds. The command gives a loopback FindMissingBlobs call two seconds including connection setup. A valid hit or miss proves the gRPC metadata path answered. Readiness can fail under saturation and can pass while writes are fenced after a segment I/O error. There is no liveness probe. To set a startup deadline, choose `probes.startupFailureThreshold` from 1 to 720 with five-second probe intervals. Size the window above measured worst-case reopen and audit time. If the deadline is too short, Kubernetes can repeatedly restart an otherwise recoverable owner. The default 0 leaves startup probing disabled.
@@ -89,10 +140,56 @@ kubectl -n "$namespace" logs "$pod" -c cache --previous
 | `uncertain index commit` or `retention state unavailable` | Preserve both files and inspect storage health and prior logs. The owner exits and the supervisor reopens the store. Check recovered presence and bytes before retrying writes. Escalate repeated failures before changing storage. |
 | Readiness passes but writes fail | Compare client errors and physical free space with logical byte, object and part limits. Capacity refusal can persist when outputs are pinned. After a segment I/O error, fix the device or free space outside the store, then restart the owner and audit any charged unpublished tail through [offline maintenance](decisions/0005-offline-eviction.md). |
 
-To roll back a bad pod template, set `revision` to the known-good revision from `helm history` and run `helm rollback "$release" "$revision" -n "$namespace"`. If the StatefulSet waits on the failed pod after reverting, verify the controller's template was restored and that the affected pod belongs to the failed revision. Delete that pod normally so the StatefulSet recreates it from the good template. Keep the volume dedicated to the single owner throughout. Cache entries already evicted by retention remain absent after rollback. [Kubernetes StatefulSet rollback behavior](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#forced-rollback)
+### Roll back a failed revision
+
+Confirm that the known-good image can reopen the store format on disk. If an upgrade migrated its format or made its provenance unclear, keep the release stopped and validate a separate restore using the paired snapshot.
+
+For a compatible rollback, set `failed_revision` from `helm history` and compare its recorded manifest against the saved rollback target. The rollback to a serving revision resumes the owner. Keep clients disconnected until the binding and content checks pass.
+
+```bash
+helm get manifest "$release" -n "$namespace" --revision "$failed_revision" > "$evidence/failed.yaml"
+python3 deploy/helm/check-owner-storage.py "$evidence/failed.yaml" "$evidence/known-good.yaml"
+[[ $(claim_binding) == "$binding" ]]
+helm rollback "$release" "$known_good_revision" -n "$namespace"
+kubectl -n "$namespace" rollout status "statefulset/forge-$release" --timeout=5m
+[[ $(claim_binding) == "$binding" ]]
+```
+
+If the StatefulSet still waits on the failed pod, inspect the controller's desired revision and the pod's `controller-revision-hash`. Verify that the template was restored and the pod belongs to the failed revision before deleting that pod normally and repeating the rollout check. Keep the volume dedicated to the single owner. Cache entries already evicted by retention remain absent after rollback. [Kubernetes StatefulSet rollback behavior](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#forced-rollback)
+
+### Verify restored data
+
+On a disposable cache, use a pinned Bazel 7.6.1 installation and a synthetic copy action. Open a port-forward to the ready pod in a separate terminal as in the [chart quick start](../deploy/helm/forge-cache/README.md#local-quick-start). Set up this workspace and seed it before the rollout. Keep the shell and workspace for both checks.
+
+```bash
+set -euo pipefail
+fixture=$(mktemp -d)
+printf '%s\n' 'workspace(name = "restore_drill")' > "$fixture/WORKSPACE"
+printf '%s\n' 'genrule(name = "copy", srcs = ["in"], outs = ["out"], cmd = "cp $< $@")' > "$fixture/BUILD"
+printf '%s\n' 'Forge cache synthetic restore drill v1' > "$fixture/in"
+
+replay() (
+  cd "$fixture"
+  phase=$1
+  upload=$2
+  bazel --ignore_all_rc_files --batch --output_user_root="$fixture/user" \
+    --output_base="$(mktemp -d "$fixture/output-$phase.XXXXXX")" build \
+    --noenable_bzlmod --repository_disable_download --color=no --noshow_progress \
+    --disk_cache= --remote_download_outputs=all --noexperimental_remote_cache_async \
+    --remote_cache=grpc://127.0.0.1:9092 --remote_upload_local_results="$upload" //:copy \
+    2>&1 | tee "$fixture/$phase.log"
+  cmp in bazel-bin/out
+)
+
+replay seed true
+replay before false
+grep -Eq '(^|[^0-9])1 remote cache hit\b' "$fixture/before.log"
+```
+
+Reopen the loopback port-forward after each owner replacement. Run `replay upgraded false` and require `grep -Eq '(^|[^0-9])1 remote cache hit\b' "$fixture/upgraded.log"`. After rollback or a separate snapshot restore, repeat with `replay restored false` and check `"$fixture/restored.log"` for the same hit. Each replay uses a fresh output base and compares bytes. With uploads disabled, a fallback local build cannot repopulate the cache and is rejected by the hit check.
 
 ## Verification
 
-Run `python3 scripts/check-chart.py` from the repository root with Helm and PyYAML installed. It lints and renders without a cluster, verifies both claim forms, checks supported inventory and retention combinations and their refusals, and runs the rendered init command against disposable store-file fixtures.
+Run `python3 scripts/check-chart.py` from the repository root with Helm and PyYAML installed. It lints and renders without a cluster, verifies both claim forms and maintenance state, exercises storage preflight through stop, resume and rollback manifests, and runs the rendered restore check against disposable store-file fixtures.
 
-Before depending on a storage driver, exercise the release on a disposable Kubernetes cluster. Seed known CAS bytes and a valid action, restart on the same claim, verify the expected hit and bytes, and exercise bad quota and retention rollbacks. Check service unavailability during replacement, reprobe time, claim retention on uninstall and recovery after reattachment. Where using `ReadWriteOncePod`, verify the driver refuses a competing test pod for the claim. Record the image revision, driver, volume type, configured quotas and elapsed recovery. Offline rendering supplies evidence for manifest and config behavior. Driver behavior, real volume exhaustion and sustained workload operation require separate verification.
+Before depending on a storage driver, run the restore drill on a disposable Kubernetes cluster. Exercise good and bad quota rollouts, an in-flight RPC during termination, claim retention on uninstall and recovery after reattachment. Where using `ReadWriteOncePod`, verify the driver refuses a competing test pod for the claim. Record image revisions, driver, volume type, quotas, signal-to-exit time and time to a verified hit. The offline checks cover manifest behavior and store-file refusal. Kubernetes shutdown timing, CSI behavior and sustained workload operation require separate verification.

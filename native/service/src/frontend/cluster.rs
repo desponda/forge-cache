@@ -129,6 +129,7 @@ fn bind_layout_with(
 }
 
 pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), Box<dyn Error>> {
+    let mut shutdown = crate::shutdown::Shutdown::install()?;
     for key in [
         "FORGE_RETENTION",
         "FORGE_TRACK_OWNERS",
@@ -183,10 +184,13 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
         eprintln!("repair status listener unavailable ({error})");
     }
     drop(guard);
+    if shutdown.requested().await {
+        return Ok(());
+    }
     println!("{address}");
     tokio::select! {
         _=router.recover(), if recover => Err("repair worker stopped".into()),
-        result = crate::serve(listener, router.clone(), None,None) => Ok(result?),
+        result = crate::serve(shutdown, listener, router.clone(), None,None) => result,
         Ok(()) = failed => Err("uncertain action commit, restart required".into()),
     }
 }
