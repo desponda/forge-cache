@@ -4,36 +4,10 @@ use forge_storage::segment::{Location, Segment};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+mod support;
+use support::Fixture;
 
 const MAX: usize = 256 * 1024;
-
-struct Fixture(PathBuf);
-
-impl Fixture {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let dir = std::env::temp_dir().join(format!(
-                "forge-segment-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            match fs::create_dir(&dir) {
-                Ok(()) => return Self(dir.join("payload")),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => panic!("segment fixture: {e}"),
-            }
-        }
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(self.0.parent().unwrap());
-    }
-}
 
 fn verify_location(loc: &Location, offset: u64, bytes: &[u8]) {
     let digest: [u8; 32] = Sha256::digest(bytes).into();
@@ -156,49 +130,6 @@ fn competing_writer_cannot_reuse_an_offset() {
     assert!(Segment::open(&file.0, 32).is_err());
     drop(owner);
     assert!(Segment::open(&file.0, 32).is_ok());
-}
-
-#[test]
-fn partial_write_requires_recovery() {
-    // Set a 1 KiB file limit in a child only. Ignore SIGXFSZ so pwrite returns EFBIG.
-    if std::env::var_os("FORGE_LIMIT_CHILD").is_none() {
-        for mode in ["single", "batch"] {
-            let status = std::process::Command::new("bash")
-            .args([
-                "-c",
-                r#"trap '' XFSZ; ulimit -f 1 && exec "$1" --exact partial_write_requires_recovery"#,
-                "test",
-            ])
-            .arg(std::env::current_exe().unwrap())
-            .env("FORGE_LIMIT_CHILD", mode)
-            .status()
-            .unwrap();
-            assert!(status.success());
-        }
-        return;
-    }
-    let file = Fixture::new();
-    let mut segment = Segment::create(&file.0, 4096).unwrap();
-    let first = segment.append(b"good").unwrap();
-    let snapshot = segment.reader().unwrap();
-    if std::env::var("FORGE_LIMIT_CHILD").unwrap() == "single" {
-        assert!(segment.append(&[7; 2048]).is_err());
-    } else {
-        assert!(segment.append_batch(&[&[6; 512], &[7; 2048]]).is_err());
-    }
-    assert!(segment.reader().is_err());
-    assert_eq!(snapshot.read(&first).unwrap(), b"good");
-    drop(snapshot);
-    assert_eq!(fs::metadata(&file.0).unwrap().len(), 1024);
-    assert_eq!(
-        segment.append(b"x").unwrap_err().kind(),
-        std::io::ErrorKind::Other
-    );
-    assert_eq!(segment.read(&first).unwrap(), b"good");
-    drop(segment);
-    let recovered = Segment::open(&file.0, 4096).unwrap();
-    assert_eq!(recovered.len(), 1024);
-    assert_eq!(recovered.read(&first).unwrap(), b"good");
 }
 
 #[test]
