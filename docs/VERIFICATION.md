@@ -269,3 +269,27 @@ Owner calls are listed in pair order. Each timing is the median [minimum–maxim
 Sharing reduced same-key owner calls from 768 to 277 at 4 KiB and to 265 at 1 MiB. At 4 KiB the same-key median p95 and p99 rose, and the slowest trial’s p99 reached 136 ms. At 1 MiB the same-key p95 median fell but its maximum rose from 111.79 to 147.92 ms. With distinct 1 MiB keys, median frontend CPU rose from 842.84 to 1,035.24 ms and combined CPU increased 2.3%.
 
 The host had shared CPU and no concurrent project builds. Short synchronized bursts over loopback make overlap and tail latency sensitive to scheduling. Distinct-key owner counts stayed constant despite timing changes. Keep sharing opt-in pending mixed-load trials.
+
+## Retention replay v1
+
+Run on Linux from the repository root. The example uses private disposable stores and the service library. It never starts a server.
+
+    cd native/service
+    cargo build --locked --release --example retention_bench
+    cd ../..
+    node scripts/retention-model.mjs native/service/target/release/examples/retention_bench
+
+The replay compares FIFO and second chance over the same 86 requests. A hit sets one volatile bit in second chance. When choosing a victim, clear a set bit and move that entry to the back. Stop at the first clear bit. New entries start cold. At most twelve entries fit and at most thirteen inspections select one victim. Both policies use offline eviction. Timings would include maintenance work that cannot run on the service request path.
+
+Each ID produces one unique aligned blob, 8 KiB for even IDs and 4 KiB for odd IDs. Reserve 48 KiB for payload and 128 bytes for four synthetic direct action results. Reinstall the corresponding action on admission of IDs 0 through 3. First reuse IDs 0 and 1 between cold requests, then scan twelve new objects and revisit that pair. Finally shift demand to IDs 2 and 3. Carry both placement and policy state across phases.
+
+Count hits only after verifying the bytes. Admitted bytes measure logical miss traffic. They exclude metadata, device amplification and sync cost. Peak hole bytes measure unused interior space after completed requests. A fragmented rejection counts an unsuccessful placement with enough total free payload bytes. One request can require several eviction attempts. Compare these counters with the independent block model and verify the final store after reopening.
+
+A release build on ARM64 Linux with tmpfs matched the model for both policies. The SHA-256 of the request IDs as raw bytes was `45a66c1562c118516ce64cc32004e2ef6c6a6172510fa9fc13d1bf678252083e`.
+
+| Policy | Hits by phase | Hit KiB | Admitted KiB | Evictions | Invalidations | Peak hole KiB | Fragmented rejections | Rotations |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| FIFO | 20 / 0 / 20 | 240 | 276 | 38 | 8 | 8 | 3 | 0 |
+| Second chance | 22 / 0 / 22 | 264 | 252 | 34 | 4 | 4 | 2 | 8 |
+
+Second chance saved four misses and invalidated four fewer actions. Its eight rotations brought total victim inspections to 42 versus 38 for FIFO. Neither policy retained the first hot pair through the scan. Both ended with the same eight residents. The trace has no shared chunks and uniform action fanout among the four library objects. Keep victim selection offline until tests cover shared ownership, concurrent readers and bounded writer stalls.
