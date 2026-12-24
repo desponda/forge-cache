@@ -1,5 +1,5 @@
 use super::{Frontend, forward};
-use crate::bytestream::{transfer, upload, validate_read};
+use crate::bytestream::{timed, transfer, upload, validate_read};
 use crate::wire::google::bytestream::{
     QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse, WriteRequest,
     WriteResponse, byte_stream_client::ByteStreamClient, byte_stream_server::ByteStream,
@@ -10,7 +10,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::{sync::OwnedSemaphorePermit, time::Sleep};
+use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming, codegen::BoxStream};
 
@@ -31,7 +31,6 @@ fn frames(mut name: String, bytes: Vec<u8>) -> impl Iterator<Item = WriteRequest
 struct Relay {
     input: Streaming<ReadResponse>,
     remaining: u64,
-    deadline: Pin<Box<Sleep>>,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -39,9 +38,6 @@ impl Stream for Relay {
     type Item = Result<ReadResponse, Status>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if self.deadline.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Some(Err(Status::deadline_exceeded("owner read timed out"))));
-        }
         match Pin::new(&mut self.input).poll_next(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 let len = frame.data.len() as u64;
@@ -72,16 +68,16 @@ impl ByteStream for Frontend {
             remaining = remaining.min(r.read_limit as u64);
         }
         let permit = transfer(&self.transfers, &self.transfer_waiters).await?;
-        let deadline = Box::pin(tokio::time::sleep(Duration::from_secs(25)));
+        let deadline = Instant::now() + Duration::from_secs(25);
         let mut client =
             ByteStreamClient::new(self.channel.clone()).max_decoding_message_size(FRAME + 16);
         let input = forward(client.read(r)).await?.into_inner();
-        Ok(Response::new(Box::pin(Relay {
+        let stream = Relay {
             input,
             remaining,
-            deadline,
             _permit: permit,
-        })))
+        };
+        Ok(Response::new(timed(Box::pin(stream), deadline)))
     }
 
     async fn write(
