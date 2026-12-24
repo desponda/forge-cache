@@ -2,7 +2,7 @@ use crate::{ITEMS, api};
 use prost::{
     Message,
     bytes::Buf,
-    encoding::{DecodeContext, WireType, decode_key, skip_field},
+    encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field},
 };
 use std::any::TypeId;
 use tonic::{
@@ -54,6 +54,7 @@ impl<U: Message + Default + 'static> Decoder for BatchDecoder<U> {
 #[derive(Clone, Copy)]
 enum Schema {
     CasBatch,
+    BatchRead,
     BatchReply,
     GetAction,
     UpdateAction,
@@ -72,10 +73,11 @@ pub(crate) fn preflight<U: 'static>(wire: &[u8]) -> Result<(), Status> {
         Schema::UpdateAction
     } else if ty == TypeId::of::<api::ActionResult>() {
         Schema::Result
+    } else if ty == TypeId::of::<api::BatchReadBlobsRequest>() {
+        Schema::BatchRead
     } else if [
         TypeId::of::<api::FindMissingBlobsRequest>(),
         TypeId::of::<api::FindMissingBlobsResponse>(),
-        TypeId::of::<api::BatchReadBlobsRequest>(),
         TypeId::of::<api::BatchUpdateBlobsRequest>(),
     ]
     .contains(&ty)
@@ -92,12 +94,38 @@ pub(crate) fn preflight<U: 'static>(wire: &[u8]) -> Result<(), Status> {
     scan(schema, wire, &mut remaining)
 }
 
+fn charge(remaining: &mut usize) -> Result<(), Status> {
+    *remaining = remaining
+        .checked_sub(1)
+        .ok_or_else(|| Status::resource_exhausted("too many entries"))?;
+    Ok(())
+}
+
+// Keep packed enum parsing out of the loop over ordinary digest entries.
+#[inline(never)]
+fn charge_packed(mut packed: &[u8], remaining: &mut usize) -> Result<(), Status> {
+    while !packed.is_empty() {
+        decode_varint(&mut packed).map_err(|_| Status::internal("invalid protobuf frame"))?;
+        charge(remaining)?;
+    }
+    Ok(())
+}
+
 // Only descend through known REAPI message fields. The schema below is acyclic.
 fn scan(schema: Schema, mut wire: &[u8], remaining: &mut usize) -> Result<(), Status> {
     let malformed = |_: prost::DecodeError| Status::internal("invalid protobuf frame");
+    // BatchReadBlobs has one top-level enum list. Packed and unpacked values
+    // can interleave, and neither should reduce the allowed digest count.
+    let mut compressors = ITEMS;
     while !wire.is_empty() {
         let (tag, kind) = decode_key(&mut wire).map_err(malformed)?;
         if kind != WireType::LengthDelimited {
+            if matches!(
+                (schema, tag, kind),
+                (Schema::BatchRead, 3, WireType::Varint)
+            ) {
+                charge(&mut compressors)?;
+            }
             skip_field(kind, tag, &mut wire, DecodeContext::default()).map_err(malformed)?;
             continue;
         }
@@ -107,7 +135,12 @@ fn scan(schema: Schema, mut wire: &[u8], remaining: &mut usize) -> Result<(), St
             .ok_or_else(|| Status::internal("truncated protobuf field"))?;
         wire = rest;
         let (repeated, child) = match (schema, tag) {
+            (Schema::BatchRead, 3) => {
+                charge_packed(value, &mut compressors)?;
+                continue;
+            }
             (Schema::BatchReply, 1)
+            | (Schema::BatchRead, 2)
             | (Schema::CasBatch, 2)
             | (Schema::GetAction, 5)
             | (Schema::Result, 3)
@@ -121,9 +154,7 @@ fn scan(schema: Schema, mut wire: &[u8], remaining: &mut usize) -> Result<(), St
             _ => continue,
         };
         if repeated {
-            *remaining = remaining
-                .checked_sub(1)
-                .ok_or_else(|| Status::resource_exhausted("too many entries"))?;
+            charge(remaining)?;
         }
         if let Some(child) = child {
             scan(child, value, remaining)?;
@@ -199,6 +230,38 @@ mod tests {
         prost::encode_length_delimiter(value.len(), &mut bytes).unwrap();
         bytes.extend_from_slice(value);
         bytes
+    }
+
+    #[test]
+    fn compressors_share_a_limit_across_encodings_separate_from_digests() {
+        let check = preflight::<api::BatchReadBlobsRequest>;
+        let mut wire = field(2, &[]).repeat(ITEMS);
+        wire.extend(field(3, &vec![0; ITEMS - 3]));
+        wire.extend([0x18, 0x80, 1]); // Unpacked unknown enum value 128.
+        wire.extend(field(3, &[]));
+        wire.extend(field(3, &[1, 0xac, 2]));
+        wire.extend(field(7, &vec![0; ITEMS + 1])); // Unknown field.
+        check(&wire).unwrap();
+        let decoded = api::BatchReadBlobsRequest::decode(wire.as_slice()).unwrap();
+        assert_eq!(decoded.digests.len(), ITEMS);
+        assert_eq!(&decoded.acceptable_compressors[ITEMS - 3..], &[128, 1, 300]);
+        for extra in [field(3, &[0]), vec![0x18, 0]] {
+            let mut over = wire.clone();
+            over.extend(extra);
+            assert_eq!(check(&over).unwrap_err().code(), Code::ResourceExhausted);
+        }
+    }
+
+    #[test]
+    fn malformed_compressor_varints_cannot_cross_field_boundaries() {
+        for wire in [
+            vec![0x18, 0x80],
+            vec![0x1a, 1, 0x80, 0x18, 0],
+            field(3, &[0xff; 10]),
+        ] {
+            let result = preflight::<api::BatchReadBlobsRequest>(&wire);
+            assert_eq!(result.unwrap_err().code(), Code::Internal);
+        }
     }
 
     #[test]

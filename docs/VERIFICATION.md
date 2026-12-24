@@ -66,6 +66,8 @@ On Linux with Rust 1.89 or newer, run from the repository root. Leave the invent
 
 Run `cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service publication_requires_clean_request_eof` to check the generated BatchUpdateBlobs and ByteStream Write routes. After a complete message, inject CANCELLED or UNAVAILABLE into the request body. Both must leave the blob absent. A clean end must publish the exact bytes.
 
+Run `cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service compressor` to check that one batch read can carry 4,096 digests and 4,096 compressor preferences together. Packed and unpacked preferences share a count limit. The next preference must fail before allocation. A truncated enum must fail within its own field.
+
 For the optional frontend, run the following from the repository root with Bazel 7.6.1 on PATH.
 
     node scripts/native-frontend.mjs native/service/target/release/forge-service
