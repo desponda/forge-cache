@@ -4,7 +4,7 @@
 #[path = "../../tests/support/cas_dir.rs"]
 mod cas_dir;
 
-#[allow(dead_code)]
+#[allow(dead_code, clippy::doc_lazy_continuation)] // Upstream protobuf comments.
 mod wire {
     tonic::include_proto!("api");
 }
