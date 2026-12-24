@@ -420,3 +420,18 @@ The independent model marks eligible blocks after simulated removal. It selects 
 Both gained eleven hits, all in the changed phase. Peak holes fell from 0.75 to 0.25 MiB and fragmented rejections fell from 20 to zero. FIFO placed 1.75 MiB more than its v3 control while second chance placed 0.75 MiB less. A single changed placement can alter later queue order. These gains depend on the particular layout and trace.
 
 Check both orientations, a central remembered interval, a shared intervening chunk, one-byte overflow and reuse of a remaining block. Compare all cursor positions against a six-block bitmap. Inject failures on each side of the two removal syncs and the refill publication sync. Reopen, check segment order and complete the replacement while preserving the pinned neighbor.
+
+### Volatile retention v5
+
+Run the Linux tests and build the release benchmark as in [v3](#tracked-retention-v3).
+
+    cargo test --locked --manifest-path native/service/Cargo.toml --test retention
+    cargo test --locked --manifest-path native/service/Cargo.toml --lib failed_clock_refill
+    cargo test --locked --manifest-path native/service/Cargo.toml --test store second_chance_marks
+    node scripts/retention-model.mjs native/service/target/release/examples/retention_bench volatile
+
+The [library policy](decisions/0005-offline-eviction.md#volatile-victim-selection) owns victim selection and popularity. The benchmark mirrors membership for its byte accounting and checks each admission against the eight-inspection and four-candidate limits. The separate model chooses the oldest timestamp and charges every inspection, including hot rotations.
+
+On ARM64 Linux tmpfs the 86-request release replay matched every v4 phase counter and final resident ID. FIFO made 66 attempts with no rotations and placed 13 MiB. Second chance made 63 attempts, rotated 14 times and placed 12 MiB. Both delivered 46 hits. This trace does not establish a hit-rate benefit for the scan cap. A separate fixture marks eight residents hot and observes a bypass after exactly eight rotations. Seven hot residents allow a cold selection on the eighth inspection.
+
+The hot-read fixture compares the entire index and segment before and after 32 reads and checks thread write calls where procfs exposes them. Two synchronized readers check the hot object and latest arrival across 64 replacements in an eight-block store. Check the pinned action and absent victim after each replacement, then reopen and audit. Separate tests exercise concurrent marks, duplicate admissions, protected candidates, digest order after restart and an interrupted refill. The synchronized test checks visibility and retention. It does not measure reader progress during continuous writes.

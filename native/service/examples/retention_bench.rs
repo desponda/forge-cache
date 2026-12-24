@@ -1,6 +1,6 @@
-//! Offline retention v1/v2 and tracked replacement v3/v4. Use a fresh private directory per policy.
+//! Offline v1/v2, tracked v3/v4 and volatile retention v5. Use a fresh private directory per policy.
 //! Admitted bytes are logical. Trace segment pwrite64 separately for syscall bytes.
-use forge_service::store::{Placement, Store};
+use forge_service::store::{Placement, RetainingStore, RetentionPolicy, RetentionResult, Store};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, env, fs, io, path::Path, sync::LazyLock};
@@ -14,6 +14,20 @@ const BLOCK: u64 = 256 << 10;
 enum Layout {
     Unique,
     Shared,
+}
+
+enum Replay {
+    Manual(Store),
+    Volatile(RetainingStore),
+}
+
+impl Replay {
+    fn store(&self) -> &Store {
+        match self {
+            Self::Manual(db) => db,
+            Self::Volatile(db) => db.store(),
+        }
+    }
 }
 
 fn trace() -> [(&'static str, Vec<u8>); 3] {
@@ -200,6 +214,18 @@ fn admit_tracked(
     } else {
         db.put_with_reclamation(layout.key(id), data, candidates)?
     };
+    record_placement(db, result, pending, id, queue, counts)
+}
+
+fn record_placement(
+    db: &Store,
+    result: Placement,
+    pending: Option<u8>,
+    id: u8,
+    queue: &mut Queue,
+    counts: &mut Counts,
+) -> io::Result<bool> {
+    let layout = Layout::Shared;
     match result {
         Placement::Stored => assert!(pending.is_none()),
         Placement::Full => {
@@ -223,6 +249,72 @@ fn admit_tracked(
     Ok(true)
 }
 
+fn admit_volatile(
+    db: &mut RetainingStore,
+    id: u8,
+    queue: &mut Queue,
+    counts: &mut Counts,
+) -> io::Result<()> {
+    let layout = Layout::Shared;
+    let fits = layout.live(queue) + layout.missing(queue, id) <= layout.capacity().1;
+    let RetentionResult {
+        placement,
+        attempts,
+        rotations,
+    } = db.put(layout.key(id), &layout.blob(id))?;
+    assert!(attempts <= 4.min(queue.len() as u64));
+    assert!(rotations <= 8 - attempts);
+    counts.attempts += attempts;
+    counts.rotations += rotations;
+    // A full pass over hot entries can consume the budget before a cold attempt.
+    if fits && !matches!(placement, Placement::Stored) {
+        counts.fragmented_rejections += 1;
+    }
+    // In v5 the queue only mirrors membership. The library chooses the
+    // victim and owns all popularity updates and rotations.
+    let removed = match placement {
+        Placement::Tail(key) | Placement::Gap(key) => {
+            assert!(attempts > 0);
+            let pos = queue
+                .iter()
+                .position(|&(k, _)| layout.key(k) == key)
+                .expect("resident victim");
+            Some(queue.swap_remove_back(pos).unwrap().0)
+        }
+        Placement::Stored => {
+            assert_eq!((attempts, rotations), (0, 0));
+            None
+        }
+        Placement::Full => None,
+    };
+    if record_placement(db.store(), placement, removed, id, queue, counts)? {
+        for i in 0..layout.fanout(id) {
+            db.put_action(action(id, i), 1, &[id; 32])?;
+        }
+        record_admission(layout, db.store(), id, queue, counts)?;
+    }
+    Ok(())
+}
+
+fn record_admission(
+    layout: Layout,
+    db: &Store,
+    id: u8,
+    queue: &mut Queue,
+    counts: &mut Counts,
+) -> io::Result<()> {
+    let missing = layout.missing(queue, id);
+    assert_eq!(
+        db.inventory()?.summary().indexed_bytes,
+        Some(layout.live(queue) + missing)
+    );
+    assert!(queue.len() < layout.capacity().0);
+    queue.push_back((id, false));
+    counts.admitted_bytes += layout.size(id);
+    counts.new_chunk_bytes += missing;
+    Ok(())
+}
+
 fn admit(
     layout: Layout,
     version: u8,
@@ -234,7 +326,7 @@ fn admit(
 ) -> io::Result<Store> {
     let tracked = version >= 3;
     let data = layout.blob(id);
-    let (slots, payload) = layout.capacity();
+    let (_, payload) = layout.capacity();
     let decoder = layout.decoder();
     for _ in 0..=queue.len() {
         if !tracked {
@@ -273,18 +365,10 @@ fn admit(
             counts.invalidations += invalidated;
             continue;
         }
-        let missing = layout.missing(queue, id);
-        assert_eq!(
-            db.inventory()?.summary().indexed_bytes,
-            Some(layout.live(queue) + missing)
-        );
         for i in 0..layout.fanout(id) {
             db.put_action(action(id, i), 1, &[id; 32])?;
         }
-        assert!(queue.len() < slots);
-        queue.push_back((id, false));
-        counts.admitted_bytes += layout.size(id);
-        counts.new_chunk_bytes += missing;
+        record_admission(layout, &db, id, queue, counts)?;
         return Ok(db);
     }
     unreachable!()
@@ -334,16 +418,27 @@ fn main() -> io::Result<()> {
         [_, policy, dir, mode] if mode == "shared" => (policy, dir, Layout::Shared, 2),
         [_, policy, dir, mode] if mode == "tracked" => (policy, dir, Layout::Shared, 3),
         [_, policy, dir, mode] if mode == "joined" => (policy, dir, Layout::Shared, 4),
-        _ => panic!("expected fifo|second-chance DIR [shared|tracked|joined]"),
+        [_, policy, dir, mode] if mode == "volatile" => (policy, dir, Layout::Shared, 5),
+        _ => panic!("expected fifo|second-chance DIR [shared|tracked|joined|volatile]"),
     };
     assert!(matches!(policy.as_str(), "fifo" | "second-chance"));
     let dir = Path::new(dir);
     assert!(fs::read_dir(dir)?.next().is_none(), "expected empty DIR");
     let tracked = version >= 3;
     let mut db = layout.open(dir)?;
-    if tracked {
-        db.enable_ownership_with_actions(layout.decoder())?;
-    }
+    let mut replay = if version == 5 {
+        let retention = if policy == "fifo" {
+            RetentionPolicy::Fifo
+        } else {
+            RetentionPolicy::SecondChance
+        };
+        Replay::Volatile(db.into_retaining(layout.decoder(), retention)?)
+    } else {
+        if tracked {
+            db.enable_ownership_with_actions(layout.decoder())?;
+        }
+        Replay::Manual(db)
+    };
     let mut queue = Queue::with_capacity(layout.capacity().0);
     let mut digest = Sha256::new();
     let mut phases: Vec<Value> = Vec::new();
@@ -351,18 +446,28 @@ fn main() -> io::Result<()> {
         digest.update(&requests);
         let mut c = Counts::default();
         for &id in &requests {
-            let found = db.get(layout.key(id), layout.size(id))?;
+            let found = match &replay {
+                Replay::Manual(db) => db.get(layout.key(id), layout.size(id))?,
+                Replay::Volatile(db) => db.get(layout.key(id), layout.size(id))?,
+            };
             let entry = queue.iter_mut().find(|(k, _)| *k == id);
             assert_eq!(found.is_some(), entry.is_some());
             if let Some((_, visited)) = entry {
                 assert!(found.unwrap() == layout.blob(id), "blob {id}");
-                *visited = policy == "second-chance";
+                *visited = version != 5 && policy == "second-chance";
                 c.hits += 1;
                 c.hit_bytes += layout.size(id);
             } else {
-                db = admit(layout, version, dir, db, id, &mut queue, &mut c)?;
+                match replay {
+                    Replay::Manual(db) => {
+                        replay = Replay::Manual(admit(
+                            layout, version, dir, db, id, &mut queue, &mut c,
+                        )?);
+                    }
+                    Replay::Volatile(ref mut db) => admit_volatile(db, id, &mut queue, &mut c)?,
+                }
             }
-            let summary = *db.inventory()?.summary();
+            let summary = *replay.store().inventory()?.summary();
             let live = layout.live(&queue);
             assert_eq!(summary.indexed_bytes, Some(live));
             assert_eq!(summary.objects, queue.len() as u64);
@@ -398,7 +503,7 @@ fn main() -> io::Result<()> {
         }
         phases.push(report);
     }
-    drop(db);
+    drop(replay);
     let residents = verify(layout, layout.open(dir)?, &queue)?;
     println!(
         "{}",

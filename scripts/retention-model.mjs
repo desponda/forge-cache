@@ -1,4 +1,4 @@
-// Independent oracle for retention_bench v1–v4. Model physical blocks and
+// Independent oracle for retention_bench v1–v5. Model physical blocks and
 // logical request order without consulting store metadata or chunk digests.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -7,11 +7,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
-const version = [undefined, 'shared', 'tracked', 'joined'].indexOf(process.argv[3]) + 1;
+const version = [undefined, 'shared', 'tracked', 'joined', 'volatile'].indexOf(process.argv[3]) + 1;
 const tracked = version >= 3;
 const shared = version >= 2;
 assert.ok(version && process.argv.length === (shared ? 4 : 3),
-  'Usage: node scripts/retention-model.mjs PATH_TO_RETENTION_BENCH [shared|tracked|joined]');
+  'Usage: node scripts/retention-model.mjs PATH_TO_RETENTION_BENCH [shared|tracked|joined|volatile]');
 const block = shared ? 256 * 1024 : 4096;
 const actions = shared ? [3, 1, 1, 3] : [1, 1, 1, 1];
 
@@ -93,7 +93,7 @@ function model(policy) {
     // v4 may extend a newly freed run through the remembered cursor only.
     // Neither a live block nor an untracked hole can connect two runs.
     const gap = largest(slots.map((part, i) => {
-      const remembered = version === 4 && i >= cursor.start && i < cursor.start + cursor.length;
+      const remembered = version >= 4 && i >= cursor.start && i < cursor.start + cursor.length;
       return after[i] === null && (part !== null || remembered);
     }));
     if (gap.length < need) return false;
@@ -105,9 +105,13 @@ function model(policy) {
   function admit(manifest, stats) {
     if (place(manifest, stats)) return true;
     const limit = tracked ? Math.min(4, live.size) : live.size;
-    for (let i = 0; i < limit; i++) {
+    // v5 caps every queue inspection, including a second chance on a hot key.
+    let inspections = 0;
+    candidates: for (let i = 0; i < limit; i++) {
       let victim = oldest();
-      while (live.get(victim).visited) {
+      for (;;) {
+        if (version === 5 && ++inspections > 8) break candidates;
+        if (!live.get(victim).visited) break;
         live.set(victim, { stamp: clock++, visited: false });
         stats.rotations++;
         victim = oldest();

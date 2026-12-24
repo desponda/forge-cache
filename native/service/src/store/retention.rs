@@ -1,0 +1,162 @@
+//! Volatile read popularity for an exclusively owned, audited store.
+//! A caller must opt in before any automatic victim selection is possible.
+use super::*;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetentionPolicy {
+    Fifo,
+    SecondChance,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RetentionResult {
+    pub placement: Placement,
+    pub attempts: u64,
+    pub rotations: u64,
+}
+
+/// A bounded queue containing every nonempty CAS object exactly once.
+/// Only the writer changes membership. Readers can set one volatile bit.
+pub struct RetainingStore {
+    store: Store,
+    policy: RetentionPolicy,
+    queue: VecDeque<Key>,
+    visited: BTreeMap<Key, AtomicBool>,
+    reopen: bool,
+}
+
+impl Store {
+    /// Audit ownership with the trusted action decoder. Start all objects
+    /// cold in digest order. No access history is persisted across restarts.
+    pub fn into_retaining(
+        mut self,
+        decode: Decode,
+        policy: RetentionPolicy,
+    ) -> io::Result<RetainingStore> {
+        self.enable_ownership_with_actions(decode)?;
+        // Every resident consumes a part. The audit caps max_parts at 262144.
+        // Allocate once to keep queue growth out of the writer's critical path.
+        let mut queue = VecDeque::with_capacity(self.max_objects.min(self.max_parts) as usize);
+        let mut visited = BTreeMap::new();
+        {
+            let snapshot = self.index()?.begin_read().map_err(Error::other)?;
+            let objects = snapshot.open_table(OBJECTS).map_err(Error::other)?;
+            for row in objects.iter().map_err(Error::other)? {
+                let (key, _) = row.map_err(Error::other)?;
+                let key = *key.value();
+                queue.push_back(key);
+                visited.insert(key, AtomicBool::new(false));
+            }
+        }
+        Ok(RetainingStore {
+            store: self,
+            policy,
+            queue,
+            visited,
+            reopen: false,
+        })
+    }
+}
+
+impl RetainingStore {
+    /// Inspect metadata or perform a read that does not contribute to popularity.
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    pub fn get(&self, key: Key, size: u64) -> io::Result<Option<Vec<u8>>> {
+        let data = self.store.get(key, size)?;
+        if self.policy == RetentionPolicy::SecondChance && size != 0 && data.is_some() {
+            // Popularity conveys no payload or publication state.
+            let bit = self.visited.get(&key).ok_or_else(corrupt)?;
+            if !bit.load(Ordering::Relaxed) {
+                bit.store(true, Ordering::Relaxed);
+            }
+        }
+        Ok(data)
+    }
+
+    fn ensure_ready(&self) -> io::Result<()> {
+        if self.reopen {
+            return Err(Error::other("reopen after a failed replacement"));
+        }
+        Ok(())
+    }
+
+    pub fn put_action(&mut self, key: Key, size: u64, data: &[u8]) -> io::Result<()> {
+        self.ensure_ready()?;
+        self.store.put_action(key, size, data)
+    }
+
+    /// Inspect at most eight entries, offering at most four cold candidates.
+    /// On Full the queue may advance, but the persisted store is unchanged.
+    /// A replacement error requires reopening because removal may have committed.
+    pub fn put(&mut self, key: Key, data: &[u8]) -> io::Result<RetentionResult> {
+        self.ensure_ready()?;
+        let mut pending = None;
+        let mut rotations = 0;
+        let mut attempts = 0;
+        let limit = self.queue.len().min(4) as u64;
+        let candidates = std::iter::from_fn(|| {
+            if let Some(old) = pending.take() {
+                self.queue.push_back(old);
+            }
+            while attempts < limit && attempts + rotations < 8 {
+                let old = self.queue.pop_front()?;
+                let bit = self
+                    .visited
+                    .get_mut(&old)
+                    .expect("queued key has a popularity bit")
+                    .get_mut();
+                if std::mem::take(bit) {
+                    self.queue.push_back(old);
+                    rotations += 1;
+                    continue;
+                }
+                attempts += 1;
+                pending = Some(old);
+                return Some(old);
+            }
+            None
+        });
+        let placement = match self.store.put_with_coalescing(key, data, candidates) {
+            Ok(result) => result,
+            Err(error) => {
+                // No later mutation can rely on a queue whose last candidate
+                // may have disappeared in a separate transaction.
+                self.reopen = pending.is_some();
+                return Err(error);
+            }
+        };
+        match placement {
+            Placement::Tail(old) | Placement::Gap(old) => {
+                debug_assert_eq!(pending, Some(old));
+                self.visited.remove(&old);
+            }
+            Placement::Full => {
+                if let Some(old) = pending {
+                    self.queue.push_back(old);
+                }
+                return Ok(RetentionResult {
+                    placement,
+                    attempts,
+                    rotations,
+                });
+            }
+            Placement::Stored => {}
+        }
+        if !data.is_empty()
+            && let std::collections::btree_map::Entry::Vacant(entry) = self.visited.entry(key)
+        {
+            self.queue.push_back(key);
+            entry.insert(AtomicBool::new(false));
+        }
+        Ok(RetentionResult {
+            placement,
+            attempts,
+            rotations,
+        })
+    }
+}
