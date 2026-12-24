@@ -57,7 +57,7 @@ Apply a full set of overrides with `helm install build-rust deploy/helm/forge-ca
 
 ## Lifecycle
 
-- Every 15 seconds the readiness probe runs `forge-service check` inside the pod. It checks TCP connectivity to the loopback listener. It cannot certify RPC health or storage integrity. No liveness restart is configured.
+- Every 15 seconds the readiness probe runs `forge-service check` inside the pod. It gives a loopback REAPI FindMissingBlobs call two seconds to complete, including connection setup. Both a hit and a miss pass. Persistent storage-worker saturation can make the pod unready. The probe reads the index without reading payload or recording recency. It cannot certify payload integrity, available capacity or durable writes. No liveness restart is configured.
 - If an index commit returns an error, the server exits with code 1. Check pod logs for `uncertain index commit`. Clients may lose in-flight calls. Investigate persistent storage errors before relying on a restarted pod.
 - The service accepts blobs up to 16 MiB and action results up to 1 MiB. Writes can fail at capacity. Monitor disk space and cache errors. There is no automatic eviction.
 - Changing pod settings restarts the single writer. Expect downtime and reconnect the tunnel. Reducing budgets below existing usage prevents startup. Restore the previous values if that happens.
