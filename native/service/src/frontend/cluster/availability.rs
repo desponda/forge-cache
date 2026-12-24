@@ -22,6 +22,9 @@ impl Cluster {
         call: impl Future<Output = Result<T, Status>>,
     ) -> Result<Option<T>, Status> {
         if self.tolerate_one && !*skipped && self.rotation.cooling(group, member) {
+            if let Some(metrics) = self.mirror_metrics(group) {
+                metrics.peers[member].skipped_calls.add(1);
+            }
             *skipped = true;
             return Ok(None);
         }
@@ -41,7 +44,12 @@ impl Cluster {
 
     pub(super) fn observe_failure(&self, group: usize, member: usize, error: &Status) {
         match error.code() {
-            Code::DeadlineExceeded => self.rotation.timed_out(group, member),
+            Code::DeadlineExceeded => {
+                self.rotation.timed_out(group, member);
+                if let Some(metrics) = self.mirror_metrics(group) {
+                    metrics.peers[member].deadline_failures.add(1);
+                }
+            }
             Code::Unavailable => self.rotation.unavailable(group, member),
             _ => {}
         }
@@ -139,8 +147,16 @@ impl Cluster {
                     continue;
                 }
                 match self.reconcile((key, size)).await {
-                    Ok(()) => finished = finished.saturating_add(1),
+                    Ok(()) => {
+                        finished = finished.saturating_add(1);
+                        if let Some(metrics) = self.mirror_metrics(group) {
+                            metrics.repair_completions.add(1);
+                        }
+                    }
                     Err(error) => {
+                        if let Some(metrics) = self.mirror_metrics(group) {
+                            metrics.repair_failures.add(1);
+                        }
                         let now = tokio::time::Instant::now();
                         if last_warning
                             .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30))

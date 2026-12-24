@@ -81,3 +81,9 @@ An optional [second-hit policy](RAM_ADMISSION.md) remembers up to 4,096 digest a
 ## Live operator views
 
 [Repair status](REPAIR_STATUS.md) uses a local Unix socket and a bounded snapshot of the active authority. [Growth estimates](ESTIMATE.md) reuse the ordered three-owner inventory merge and placement history. File allocation and available filesystem bytes are sampled separately from revision-bound logical quota. An optional [owner reserve](SPACE.md) checks space before new writes.
+
+## Replica inspection and offline batching
+
+[Scrub](SCRUB.md) shares the bounded union walk with reconciliation. Its separate cursor prevents a read-only pass from advancing a repair job. It requires a reachable inventory on every member and verifies payloads without publishing repairs. [Batch reclamation](RECLAIM_BATCH.md) holds the offline locks across at most 16 pages and 64 victims. It reuses one audited reference map, commits each removal separately and drops locks before writing the report. A lost report requires retry from the original input cursor.
+
+[Mirror](MIRROR_METRICS.md) and [frontend](RAM_METRICS.md) counters share one loopback HTTP implementation with four connections per listener, fixed series and a 16 KiB response ceiling. A router must leave all configured member ports available during restarts.

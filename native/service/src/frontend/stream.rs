@@ -76,7 +76,7 @@ impl Frontend {
                 return Ok(ram::frames(bytes, range));
             }
             if cache.can_fill(range) {
-                let input = self.owner_read(request, deadline).await?;
+                let input = self.owner_read(request, deadline);
                 return Ok(ram::frames(
                     cache.fill(input, range, deadline).await?,
                     range,

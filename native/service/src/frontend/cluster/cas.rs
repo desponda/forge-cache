@@ -146,6 +146,7 @@ impl ContentAddressableStorage for Cluster {
         // One bounded sub-batch at a time. A failed RPC can leave earlier
         // replicas committed. A tolerated outage still needs durable repair.
         let mut debt = Vec::new();
+        let mut degraded = [0; 8];
         for (group, (peers, mut positions)) in self.shards.iter().zip(groups).enumerate() {
             let mut skipped = false;
             for (member, peer) in peers.iter().enumerate() {
@@ -178,12 +179,20 @@ impl ContentAddressableStorage for Cluster {
                 positions.retain(|&i| responses[i].status.is_none());
             }
             if skipped {
+                degraded[group] = positions.len() as u64;
                 for i in positions {
                     debt.push(parse(responses[i].digest.as_ref().ok_or_else(malformed)?)?);
                 }
             }
         }
         self.record(debt).await?;
+        for (group, count) in degraded.into_iter().enumerate() {
+            if count != 0
+                && let Some(metrics) = self.mirror_metrics(group)
+            {
+                metrics.degraded_write_items.add(count);
+            }
+        }
         Ok(Response::new(api::BatchUpdateBlobsResponse { responses }))
     }
 
@@ -216,6 +225,12 @@ impl ContentAddressableStorage for Cluster {
                     digests: positions.iter().map(|&i| r.digests[i].clone()).collect(),
                     ..Default::default()
                 };
+                let metrics = self
+                    .mirror_metrics(group)
+                    .map(|metrics| &metrics.peers[member]);
+                if let Some(metrics) = metrics {
+                    metrics.read_attempts.add(1);
+                }
                 let result = forward_until(peer.cas()?.batch_read_blobs(query), deadline()).await;
                 let mut replies = match result {
                     Ok(reply) => {
@@ -243,7 +258,15 @@ impl ContentAddressableStorage for Cluster {
                         outcomes[i] = next;
                     }
                 }
+                let attempted = positions.len();
                 positions.retain(|&i| outcomes[i].is_err());
+                if let Some(metrics) = metrics
+                    && attempted != positions.len()
+                {
+                    metrics
+                        .read_selected_items
+                        .add((attempted - positions.len()) as u64);
+                }
             }
         }
         let responses = r

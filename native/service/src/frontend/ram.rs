@@ -1,3 +1,4 @@
+use super::ram_metrics::{Counts, Snapshot};
 use crate::bytestream::{FRAME, ReadRange};
 use crate::wire::google::bytestream::ReadResponse;
 use prost::bytes::Bytes;
@@ -81,17 +82,38 @@ struct Clock {
     occupied: VecDeque<usize>,
     used: usize,
     capacity: usize,
+    counts: Option<Counts>,
     probation: Option<Probation>,
 }
 
 pub(super) struct Cache(Mutex<Clock>);
 
+struct FillAttempt<'a>(Option<&'a Cache>);
+
+impl Drop for FillAttempt<'_> {
+    fn drop(&mut self) {
+        // An eligible read that drops before recording its verified result
+        // includes cancellation while dispatching or reading from the owner.
+        if let Some(cache) = self.0
+            && let Ok(mut clock) = cache.0.lock()
+            && let Some(counts) = &mut clock.counts
+        {
+            counts.failures = counts.failures.saturating_add(1);
+        }
+    }
+}
+
 impl Cache {
-    pub(super) fn configured(capacity: u64, admission: Admission) -> io::Result<Option<Arc<Self>>> {
+    pub(super) fn configured(
+        capacity: u64,
+        admission: Admission,
+        observed: bool,
+    ) -> io::Result<Option<Arc<Self>>> {
         match capacity {
             0 => Ok(None),
             1..=MAX_CAPACITY => {
                 let mut clock = Clock::new(capacity as usize, SLOTS);
+                clock.counts = observed.then(Counts::default);
                 if matches!(admission, Admission::SecondHit) {
                     clock.probation = Some(Probation::new());
                 }
@@ -105,7 +127,26 @@ impl Cache {
     }
 
     pub(super) fn get(&self, range: &ReadRange) -> Option<Bytes> {
-        self.0.lock().unwrap().get((range.key, range.size))
+        let mut clock = self.0.lock().unwrap();
+        let result = clock.get((range.key, range.size));
+        if let Some(counts) = &mut clock.counts {
+            let counter = if result.is_some() {
+                &mut counts.hits
+            } else {
+                &mut counts.misses
+            };
+            *counter = counter.saturating_add(1);
+        }
+        result
+    }
+
+    pub(super) fn snapshot(&self) -> Option<Snapshot> {
+        let clock = self.0.try_lock().ok()?;
+        Some(Snapshot {
+            resident_bytes: clock.used,
+            resident_keys: clock.index.len(),
+            counts: clock.counts.unwrap_or_default(),
+        })
     }
 
     pub(super) fn can_fill(&self, range: &ReadRange) -> bool {
@@ -117,10 +158,12 @@ impl Cache {
 
     pub(super) async fn fill(
         &self,
-        mut input: Streaming<ReadResponse>,
+        input: impl Future<Output = Result<Streaming<ReadResponse>, Status>>,
         range: &ReadRange,
         deadline: Instant,
     ) -> Result<Bytes, Status> {
+        let mut attempt = FillAttempt(Some(self));
+        let mut input = input.await?;
         let size = range.size as usize;
         let mut bytes = Vec::with_capacity(size);
         let mut hash = Sha256::new();
@@ -146,12 +189,13 @@ impl Cache {
         if Instant::now() >= deadline {
             return Err(Status::deadline_exceeded("read timed out"));
         }
-        // Observe a key only after verification and successful owner EOF.
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
-            .insert((range.key, range.size), bytes.into()))
+        let mut clock = self.0.lock().unwrap();
+        // Verification counts even when second-hit records only a probation marker.
+        if let Some(counts) = &mut clock.counts {
+            counts.verified_fills = counts.verified_fills.saturating_add(1);
+        }
+        attempt.0 = None;
+        Ok(clock.insert((range.key, range.size), bytes.into()))
     }
 }
 
@@ -164,6 +208,7 @@ impl Clock {
             occupied: VecDeque::with_capacity(slots),
             used: 0,
             capacity,
+            counts: None,
             probation: None,
         }
     }
@@ -219,6 +264,9 @@ impl Clock {
             self.index.remove(&entry.key);
             self.slots[slot] = None;
             self.vacant.push(slot);
+            if let Some(counts) = &mut self.counts {
+                counts.evictions = counts.evictions.saturating_add(1);
+            }
             return;
         }
     }
@@ -279,6 +327,7 @@ mod tests {
     #[test]
     fn byte_pressure_can_evict_multiple_entries_while_readers_hold_them() {
         let mut clock = Clock::new(4, 4);
+        clock.counts = Some(Counts::default());
         let pinned = add(&mut clock, 0, b"ab");
         add(&mut clock, 1, b"cd");
         let bytes = add(&mut clock, 2, b"efg");
@@ -288,6 +337,23 @@ mod tests {
         assert!(clock.get(key(2, 2)).is_none());
         let duplicate = clock.insert(key(2, 3), Bytes::copy_from_slice(b"efg"));
         assert_eq!(duplicate.as_ptr(), bytes.as_ptr());
+        assert_eq!(clock.counts.unwrap().evictions, 2);
+    }
+
+    #[test]
+    fn metrics_snapshot_skips_a_busy_clock() {
+        let cache = Cache::configured(1, Admission::FirstHit, true)
+            .unwrap()
+            .unwrap();
+        let busy = cache.0.lock().unwrap();
+        let mut output = String::new();
+        assert_eq!(
+            super::super::ram_metrics::render(Some(&cache), &mut output),
+            Err(hyper::StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert!(output.is_empty());
+        drop(busy);
+        assert_eq!(cache.snapshot().unwrap().resident_keys, 0);
     }
 
     #[tokio::test]
@@ -355,12 +421,12 @@ mod tests {
     #[test]
     fn only_complete_objects_within_both_byte_limits_can_fill() {
         assert!(
-            Cache::configured(0, Admission::SecondHit)
+            Cache::configured(0, Admission::SecondHit, true)
                 .unwrap()
                 .is_none()
         );
-        assert!(Cache::configured(MAX_CAPACITY + 1, Admission::FirstHit).is_err());
-        let cache = Cache::configured(MAX_CAPACITY, Admission::FirstHit)
+        assert!(Cache::configured(MAX_CAPACITY + 1, Admission::FirstHit, false).is_err());
+        let cache = Cache::configured(MAX_CAPACITY, Admission::FirstHit, false)
             .unwrap()
             .unwrap();
         let mut range = ReadRange {
@@ -374,7 +440,7 @@ mod tests {
         range.end -= 1;
         assert!(cache.can_fill(&range));
         assert!(
-            !Cache::configured(1, Admission::FirstHit)
+            !Cache::configured(1, Admission::FirstHit, false)
                 .unwrap()
                 .unwrap()
                 .can_fill(&range)
@@ -417,7 +483,9 @@ mod tests {
 
     #[test]
     fn second_hit_uses_the_resident_clock_and_requires_requalification_after_eviction() {
-        let cache = Cache::configured(1, Admission::SecondHit).unwrap().unwrap();
+        let cache = Cache::configured(1, Admission::SecondHit, false)
+            .unwrap()
+            .unwrap();
         let clock = &mut *cache.0.lock().unwrap();
         assert_eq!(add(clock, 0, b"a"), b"a"[..]);
         assert!(clock.get(key(0, 1)).is_none());

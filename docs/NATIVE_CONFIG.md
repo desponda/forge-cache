@@ -1,0 +1,93 @@
+# Native service configuration
+
+This reference covers environment variables read by the native Rust service and its maintenance commands in this tree. Unset values use the defaults shown. Numeric values are unsigned decimal integers unless a smaller accepted range is shown. Invalid values fail startup or command execution. The gRPC service and optional HTTP listeners bind to loopback.
+
+## Storage owner and router action store
+
+The owner opens its local CAS store. A cluster router opens a local action store and uses the three quotas below. Offline owner and cluster maintenance use the same quotas when opening stores. A frontend has no local store and rejects these quota variables if set.
+
+| Variable | Default | Accepted values | Scope and restrictions |
+| --- | --- | --- | --- |
+| `FORGE_MAX_BYTES` | 1 GiB (`1073741824`) | Unsigned byte count | Owner store or router action store. Includes segment length and live action bytes. Frontend rejects it. |
+| `FORGE_MAX_OBJECTS` | `65536` | Unsigned count | Owner store or router action store. Frontend rejects it. |
+| `FORGE_MAX_PARTS` | `262144` | Unsigned count | Owner store or router action store. Frontend rejects it. Keep at or below `262144` when using bounded offline reclaim or ownership tracking. |
+| `FORGE_MIN_FREE_BYTES` | `0` (disabled) | Unsigned byte count | Storage owner only. Before a foreground write, sampled filesystem availability must cover this floor plus the write's estimated payload or action bytes. Refuses writes if filesystem availability cannot be measured. Reads and explicit maintenance remain available. Frontend and cluster router reject it. |
+
+Keep configured quotas at their original values when reopening an existing store. Lowering them below charged usage can prevent it from opening.
+
+`FORGE_MIN_FREE_BYTES` is a runtime brake against filling the filesystem. It does not reserve blocks in advance. The Helm chart's `storage.minFreeMiB` sets this variable in MiB when positive. Its separate `storage.reserveMiB` is a render-time gap between `cache.maxMiB` and the generated persistent volume claim; it does not guarantee physical free space. With an externally supplied claim, measure capacity and filesystem overhead directly.
+
+## Owner-only settings
+
+| Variable | Default | Accepted values | Scope and restrictions |
+| --- | --- | --- | --- |
+| `FORGE_INVENTORY_PORT` | Unset (dashboard disabled) | Port `0`–`65535`; `0` asks the OS for a port | Storage owner or cluster router. Binds an HTTP listener to loopback. On the owner it enables dashboard and inventory APIs; on the router it enables mirror metrics at `/metrics`. Frontend rejects it. |
+| `FORGE_TRACK_OWNERS` | `0` | `0` or `1` | Standard owner only. `1` requires `FORGE_INVENTORY_PORT` and enables the full startup ownership audit. Frontend and cluster router reject it. |
+| `FORGE_RETENTION` | Unset (`off`) | `off`, `fifo`, `second-chance` | Standard owner only. FIFO or second chance enables startup ownership validation and bounded automatic CAS eviction. Frontend and cluster router reject it, including `off`. |
+| `FORGE_PREFILL_SOURCE` | `0` | `0` or `1` | Standard owner only. Set `1` on source owners for the live `prefill` command. It is invalid with retention enabled. Frontend and cluster router reject it. |
+
+Setting only owner `FORGE_INVENTORY_PORT` enables basic occupancy inventory. `FORGE_TRACK_OWNERS=1` adds audited ownership data and action dependency inspection. The dashboard contains artifact and ownership metadata; expose it only through a trusted local tunnel.
+
+## Frontend settings
+
+| Variable | Default | Accepted values | Scope and restrictions |
+| --- | --- | --- | --- |
+| `FORGE_FRONTEND_RAM_BYTES` | `0` (disabled) | `0`–`268435456` bytes | Frontend only; ignored by owner and router. Bounds the optional volatile read cache. It does not change owner storage quotas or durability. |
+| `FORGE_FRONTEND_RAM_ADMISSION` | `first-hit` | `first-hit`, `second-hit` | Frontend only; ignored by owner and router. Selects admission for the optional RAM cache. The value is validated even when the byte budget is zero. |
+| `FORGE_FRONTEND_METRICS_PORT` | Unset (disabled) | Port `0`–`65535`; `0` asks the OS for a port | Frontend only. Binds loopback HTTP metrics at `/metrics`; cannot bind the owner port. |
+| `FORGE_SHARE_READS` | `0` | `0` or `1` | Frontend only. Enables sharing concurrent singleton batch reads before owner dispatch. Cluster router rejects it; the storage owner does not use it. |
+
+The frontend rejects `FORGE_INVENTORY_PORT`, `FORGE_PREFILL_SOURCE`, `FORGE_TRACK_OWNERS`, `FORGE_RETENTION`, `FORGE_MAX_BYTES`, `FORGE_MAX_PARTS`, `FORGE_MAX_OBJECTS` and `FORGE_MIN_FREE_BYTES` whenever present. Keep storage and frontend settings in separate process environments.
+
+## Cluster router and maintenance command
+
+| Variable | Default | Accepted values | Scope and restrictions |
+| --- | --- | --- | --- |
+| `FORGE_MIRROR_ACKS` | `3` | `2` or `3` | Cluster router only; ignored by owner and frontend. `2` allows one owner per shard to be unavailable for a write and records a durable repair obligation. Other values fail startup. |
+| `FORGE_PREFILL_MIB_PER_SECOND` | `64` | `1`–`4096` MiB/s | `prefill` command only; controls paced transfer. It is not read by a running owner, frontend or router. |
+
+The cluster router rejects `FORGE_RETENTION`, `FORGE_TRACK_OWNERS`, `FORGE_SHARE_READS`, `FORGE_PREFILL_SOURCE` and `FORGE_MIN_FREE_BYTES` whenever present. It accepts `FORGE_MAX_*` for its local action store, `FORGE_MIRROR_ACKS` for mirror writes, and `FORGE_INVENTORY_PORT` for mirror metrics.
+
+## Check the reference and CLI contract
+
+Run the dependency-free reference checker from the repository root:
+
+```sh
+node scripts/check-native-config.mjs
+```
+
+It discovers production `FORGE_` names in Rust source, requires each supported setting in this reference, checks declared role rejection text and checks that the usage text retains its listed maintenance commands. Synthetic drift cases cover a new undocumented setting, test hooks, benchmark-only source paths, role error changes and a missing usage command.
+
+Run the binary-driven configuration fixture on Linux after building the native service:
+
+```sh
+node scripts/native-config.mjs target/release/forge-service
+```
+
+It checks missing-argument usage, malformed owner configuration and storage-only setting rejection by frontend and router processes. It uses temporary directories and loopback-only inputs.
+
+## Machine-readable inventory
+
+The JSON list below is the checker's inventory. Keep each entry's role, default, accepted values, restrictions, source read site and rejection strings aligned with the operator tables and native code.
+
+```json native-config-inventory
+{
+  "usageCommands": ["repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
+  "variables": [
+    { "name": "FORGE_MAX_BYTES", "role": "owner and cluster router local stores", "default": "1073741824 bytes", "accepted": "unsigned byte count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
+    { "name": "FORGE_MAX_OBJECTS", "role": "owner and cluster router local stores", "default": "65536", "accepted": "unsigned count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
+    { "name": "FORGE_MAX_PARTS", "role": "owner and cluster router local stores", "default": "262144", "accepted": "unsigned count", "restrictions": "frontend rejects it; reclaim and tracking require at most 262144", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
+    { "name": "FORGE_MIN_FREE_BYTES", "role": "storage owner", "default": "0 bytes (disabled)", "accepted": "unsigned byte count", "restrictions": "frontend and cluster router reject it; sampled free bytes must cover the floor and estimated write", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
+    { "name": "FORGE_INVENTORY_PORT", "role": "storage owner or cluster router", "default": "unset", "accepted": "port 0-65535", "restrictions": "frontend rejects it; router exposes mirror metrics", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
+    { "name": "FORGE_TRACK_OWNERS", "role": "standard storage owner", "default": "0", "accepted": "0 or 1", "restrictions": "1 requires FORGE_INVENTORY_PORT; frontend and router reject it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
+    { "name": "FORGE_RETENTION", "role": "standard storage owner", "default": "unset (off)", "accepted": "off, fifo or second-chance", "restrictions": "frontend and router reject it; prefill source must be disabled", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
+    { "name": "FORGE_PREFILL_SOURCE", "role": "standard storage owner", "default": "0", "accepted": "0 or 1", "restrictions": "1 is incompatible with retention; frontend and router reject it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
+    { "name": "FORGE_FRONTEND_RAM_BYTES", "role": "frontend", "default": "0", "accepted": "0-268435456 bytes", "restrictions": "volatile cache only", "source": "native/service/src/frontend.rs" },
+    { "name": "FORGE_FRONTEND_RAM_ADMISSION", "role": "frontend", "default": "first-hit", "accepted": "first-hit or second-hit", "restrictions": "validated while RAM is disabled", "source": "native/service/src/frontend.rs" },
+    { "name": "FORGE_FRONTEND_METRICS_PORT", "role": "frontend", "default": "unset", "accepted": "port 0-65535", "restrictions": "loopback /metrics; cannot equal owner port", "source": "native/service/src/frontend/ram_metrics.rs" },
+    { "name": "FORGE_SHARE_READS", "role": "frontend", "default": "0", "accepted": "0 or 1", "restrictions": "cluster router rejects it", "source": "native/service/src/frontend.rs", "rejections": [{ "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
+    { "name": "FORGE_MIRROR_ACKS", "role": "cluster router", "default": "3", "accepted": "2 or 3", "restrictions": "other values fail startup", "source": "native/service/src/frontend/cluster.rs" },
+    { "name": "FORGE_PREFILL_MIB_PER_SECOND", "role": "prefill command", "default": "64", "accepted": "1-4096 MiB/s", "restrictions": "not read by running services", "source": "native/service/src/frontend/cluster/prefill.rs" }
+  ]
+}
+```

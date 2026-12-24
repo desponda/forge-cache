@@ -6,6 +6,7 @@ mod estimate;
 mod growth;
 mod health;
 mod members;
+mod metrics;
 mod placement;
 mod prefill;
 pub(crate) use estimate::estimate;
@@ -18,11 +19,13 @@ mod reclaim;
 mod reconcile;
 mod repair;
 mod repair_status;
+mod scrub;
 mod union;
 pub(crate) use members::enroll;
 pub(crate) use rebuild::rebuild;
 pub(crate) use reconcile::reconcile;
 pub(crate) use repair_status::status as repair_status;
+pub(crate) use scrub::scrub;
 mod availability;
 mod rotation;
 pub(crate) use reclaim::reclaim;
@@ -52,6 +55,7 @@ struct Cluster {
     tolerate_one: bool,
     rotation: Arc<rotation::Rotation>,
     placement: Arc<Placement>,
+    metrics: Option<Arc<metrics::Metrics>>,
 }
 
 fn layout(args: &[String], listener: u16) -> Result<Vec<Ports>, Box<dyn Error>> {
@@ -134,7 +138,6 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
         "FORGE_RETENTION",
         "FORGE_TRACK_OWNERS",
         "FORGE_SHARE_READS",
-        "FORGE_INVENTORY_PORT",
         "FORGE_PREFILL_SOURCE",
         "FORGE_MIN_FREE_BYTES",
     ] {
@@ -150,6 +153,18 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let address = listener.local_addr()?;
     let requested = layout(groups, address.port())?;
+    let inventory = match std::env::var("FORGE_INVENTORY_PORT") {
+        Ok(value) => {
+            let metrics = TcpListener::bind((Ipv4Addr::LOCALHOST, value.parse::<u16>()?)).await?;
+            let bound = metrics.local_addr()?.port();
+            if requested.iter().flatten().any(|&owner| owner == bound) {
+                return Err("router metrics cannot bind an owner port".into());
+            }
+            Some(metrics)
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.into()),
+    };
     let root = Path::new(dir);
     let ports = if root.join("placement.v1").try_exists()? {
         read_layout(dir)?
@@ -177,6 +192,9 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
     let router = Cluster {
         tolerate_one,
         rotation: Arc::new(rotation::Rotation::new(peers.len())),
+        metrics: inventory
+            .as_ref()
+            .map(|_| Arc::new(metrics::Metrics::new(peers.len()))),
         shards: Arc::new(peers),
         actions: Cache::new(store),
         placement: Arc::new(placement),
@@ -188,7 +206,16 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
     if shutdown.requested().await {
         return Ok(());
     }
-    println!("{address}");
+    if let (Some(inventory), Some(metrics)) = (inventory, router.metrics.clone()) {
+        println!("{address} inventory={}", inventory.local_addr()?);
+        tokio::spawn(super::metrics_http::serve(inventory, move |out| {
+            metrics
+                .render(out)
+                .map_err(|_| hyper::StatusCode::INTERNAL_SERVER_ERROR)
+        }));
+    } else {
+        println!("{address}");
+    }
     tokio::select! {
         _=router.recover(), if recover => Err("repair worker stopped".into()),
         result = crate::serve(shutdown, listener, router.clone(), None,None) => result,

@@ -1,0 +1,74 @@
+# Native maintenance command contract
+
+These local commands use the Rust service binary from the same checkout. Keep the action directory and owner directories in membership order. Stop the router and every owner before offline maintenance, growth, replacement or reclaim. Keep loopback endpoints trusted and use synthetic disposable data for the contract checks.
+
+## Command examples
+
+```bash
+service=native/service/target/release/forge-service
+"$service" cluster-health "$ACTION_DIR"
+"$service" inspect-cluster "$ACTION_DIR"
+"$service" repair-status "$ACTION_DIR"
+"$service" plan-growth "$ACTION_DIR" 2
+"$service" estimate-growth "$ACTION_DIR" 2 0 32 start
+"$service" enroll "$LEGACY_ACTION_DIR"
+"$service" repair "$ACTION_DIR" "$SHA256" "$SIZE"
+"$service" rebuild "$ACTION_DIR" "$PORT" "$SOURCE_A" "$SOURCE_B" "$EMPTY_DIR"
+"$service" prefill "$ACTION_DIR" 2 "$P1,$P2,$P3" 128 "$NEW1" "$NEW2" "$NEW3"
+"$service" grow "$ACTION_DIR" 2 "$P1,$P2,$P3" "$OLD1" "$OLD2" "$OLD3" "$NEW1" "$NEW2" "$NEW3"
+"$service" reconcile "$ACTION_DIR" 2 0 32 start
+"$service" reclaim preview "$ACTION_DIR" 2 "$SOURCE_PORT" 8 start "$OWNER1" "$OWNER2" "$OWNER3" "$OWNER4" "$OWNER5" "$OWNER6"
+"$service" maintenance preview "$OWNER_DIR" "$SHA256"
+"$service" maintenance evict "$OWNER_DIR" "$SHA256"
+"$service" maintenance trim "$OWNER_DIR"
+"$service" maintenance compact "$OWNER_DIR"
+"$service" check
+```
+
+`reconcile` accepts 1–128 inventory rows and returns a cursor bound to group and membership. Repeat a successful page with its `next_cursor` until `done`; restart at `start` after a membership change. `reclaim` accepts 1–8 victims per page and requires every current owner directory in the exact membership order. Preview and apply both check current replicas. An apply can have committed earlier victims before a later error; preserve the failed page's input cursor for retry.
+
+`maintenance preview` is read-only with respect to cache entries. `evict` removes one manifest and invalidates dependent action results; repeating it is safe. `trim` reclaims only an audited unpublished suffix. `compact` moves verified live chunks into bounded interior gaps. Keep the owner stopped for all four maintenance operations and reopen it to verify retained content after an error.
+
+## Machine-checkable CLI inventory
+
+The checker reads this JSON inventory, confirms each usage clause still appears in the Rust CLI usage text, and checks listed fixture evidence in the repository. `minArgs` and `maxArgs` count tokens following `forge-service`; `null` means the command accepts a bounded or unbounded tail.
+
+```json maintenance-cli-inventory
+{
+  "usageSource": "native/service/src/main.rs",
+  "forms": [
+    { "id": "owner", "usage": "DIR PORT", "default": true, "prefix": [], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "scripts/native-reconcile.mjs", "text": "[dir, port]" }] },
+    { "id": "frontend", "usage": "frontend OWNER_PORT PORT", "prefix": ["frontend"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "scripts/native-ram.mjs", "text": "['frontend', String(port), '0']" }] },
+    { "id": "cluster", "usage": "cluster ACTION_DIR PORT P1,P2,P3 ...", "prefix": ["cluster"], "minArgs": 4, "maxArgs": null, "evidence": [{ "file": "scripts/native-health.mjs", "text": "['cluster', actions, 0," }] },
+    { "id": "cluster-health", "usage": "cluster-health ACTION_DIR", "prefix": ["cluster-health"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "scripts/native-health.mjs", "text": "command('cluster-health', code)" }] },
+    { "id": "repair-status", "usage": "repair-status ACTION_DIR", "prefix": ["repair-status"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "scripts/native-repair-status.mjs", "text": "['repair-status', actions]" }] },
+    { "id": "inspect-cluster", "usage": "inspect-cluster ACTION_DIR", "prefix": ["inspect-cluster"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "scripts/native-cluster.mjs", "text": "['inspect-cluster', join(root, name)]" }] },
+    { "id": "plan-growth", "usage": "plan-growth ACTION_DIR WEIGHT", "prefix": ["plan-growth"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "scripts/native-cluster.mjs", "text": "['plan-growth', join(root, name), '2']" }] },
+    { "id": "estimate-growth", "usage": "estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR", "prefix": ["estimate-growth"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "scripts/native-estimate.mjs", "text": "command('estimate-growth', dir, weight, group, max, cursor)" }] },
+    { "id": "prefill", "usage": "prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3", "prefix": ["prefill"], "minArgs": 8, "maxArgs": 8, "evidence": [{ "file": "scripts/native-cluster.mjs", "text": "transfer('prefill', 2," }] },
+    { "id": "growth", "usage": "grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3", "prefix": ["grow"], "aliases": ["finish-growth"], "minArgs": 10, "maxArgs": null, "evidence": [{ "file": "scripts/native-cluster.mjs", "text": "live ? 'finish-growth' : 'grow'" }] },
+    { "id": "scrub", "usage": "scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR", "prefix": ["scrub"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "scripts/native-scrub.mjs", "text": "command('scrub', action" }] },
+    { "id": "reconcile", "usage": "reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR", "prefix": ["reconcile"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "scripts/native-reconcile.mjs", "text": "'reconcile', directory, String(generation)" }] },
+    { "id": "reclaim", "usage": "reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS...", "prefix": ["reclaim"], "modes": ["preview", "apply"], "minArgs": 13, "maxArgs": null, "evidence": [{ "file": "scripts/native-reclaim.mjs", "text": "'reclaim', mode, actionDir" }] },
+    { "id": "reclaim-batch", "usage": "reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS...", "prefix": ["reclaim-batch"], "modes": ["preview", "apply"], "minArgs": 14, "maxArgs": null, "evidence": [{ "file": "scripts/native-reclaim-batch.mjs", "text": "'reclaim-batch', mode, actionDir" }] },
+    { "id": "enroll", "usage": "enroll ACTION_DIR", "prefix": ["enroll"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "scripts/native-cluster.mjs", "text": "['enroll', join(root, 'actions')]" }] },
+    { "id": "rebuild", "usage": "rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR", "prefix": ["rebuild"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "scripts/native-cluster.mjs", "text": "['rebuild', join(root, 'actions'), port" }] },
+    { "id": "repair", "usage": "repair ACTION_DIR SHA256 SIZE", "prefix": ["repair"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "scripts/native-cluster.mjs", "text": "['repair', join(root, 'actions')" }] },
+    { "id": "check", "usage": "check", "prefix": ["check"], "minArgs": 1, "maxArgs": 1, "evidence": [] },
+    { "id": "maintenance-preview", "usage": "maintenance preview DIR SHA256", "prefix": ["maintenance", "preview"], "minArgs": 4, "maxArgs": 4, "evidence": [] },
+    { "id": "maintenance-evict", "usage": "maintenance evict DIR SHA256", "prefix": ["maintenance", "evict"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "scripts/native-reclaim.mjs", "text": "['maintenance', 'evict', dirs[8]" }] },
+    { "id": "maintenance-trim", "usage": "maintenance trim DIR", "prefix": ["maintenance", "trim"], "minArgs": 3, "maxArgs": 3, "evidence": [] },
+    { "id": "maintenance-compact", "usage": "maintenance compact DIR", "prefix": ["maintenance", "compact"], "minArgs": 3, "maxArgs": 3, "evidence": [] }
+  ]
+}
+```
+
+## Check the documented contract
+
+Run the repository-local checker without building the service or contacting a cluster:
+
+```sh
+node scripts/check-maintenance-docs.mjs
+```
+
+It checks active operator guides (`README.md`, `HEALTH.md`, `OPERATIONS.md`, `RECLAIM.md`, `RECONCILE.md` and this file). Historical verification transcripts and decision records are excluded. The checker includes offline parser fault cases for stale forms, missing required arguments, broken local paths and accepted placeholders.

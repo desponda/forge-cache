@@ -702,3 +702,7 @@ Reproduce the [cluster and frontend trials](CLUSTER_LOAD.md) with the release ex
 ## Operator regression suite
 
 Follow the [CLI contracts](CLI.md), [capacity fixture](CAPACITY.md), [reserve checks](SPACE.md), [repair status](REPAIR_STATUS.md), [growth estimate](ESTIMATE.md), [outage matrix](MATRIX.md), [cluster pressure](CLUSTER_PRESSURE.md) and [Bazel replacement replay](BAZEL_REBUILD.md). For larger experiments run the [weighted placement oracle](GROWTH_SHAPE.md) and [reconciliation workload](RECONCILE_LOAD.md).
+
+## Maintenance and telemetry
+
+Run `node scripts/check-maintenance-docs.mjs`, `node scripts/check-native-config.mjs`, `python3 scripts/test-build-context.py` and, with the locked Linux dependencies already cached, `python3 scripts/check-build-context.py`. Run `python3 deploy/helm/test_check_owner_resources.py` with PyYAML. Follow the [CLI inventory](MAINTENANCE_COMMANDS.md), [configuration reference](NATIVE_CONFIG.md), [maintenance locks](MAINTENANCE_FENCES.md), [batch reclaim](RECLAIM_BATCH.md), [scrub](SCRUB.md), [mirror metrics](MIRROR_METRICS.md) and [RAM metrics](RAM_METRICS.md) guides for executable checks. Reproduce the [mixed admission](RAM_LOAD.md) and [allocation](ALLOCATION_LOAD.md) experiments with the release service.

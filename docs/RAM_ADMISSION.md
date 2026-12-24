@@ -12,6 +12,8 @@ The first eligible owner reply must pass the existing byte count, SHA-256 and su
 
 The probation ring holds at most 4,096 keys per frontend. A fresh first observation replaces the next ring slot, discarding its prior marker if present. A consumed marker leaves a vacant slot until that position comes around again. A forgotten key starts over. The ring and its index are allocated only with `second-hit` and a positive RAM budget. They hold metadata outside the configured payload budget. The payload byte budget, 4 MiB object limit, 4,096 resident-key limit, clock eviction and transfer admission remain in effect. Evicting a resident makes it qualify again. Restart clears residents and probation.
 
+The [optional metrics endpoint](RAM_METRICS.md) counts both verified owner replies as fills. Only publication to the resident index affects the resident gauges.
+
 This policy can protect a resident hot set while a scan reads other objects once. A working set that fits and quickly repeats takes an additional pass to warm. Scans that repeat within the probation window can still displace residents.
 
 ## Verification

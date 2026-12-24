@@ -36,3 +36,29 @@ Each phase reports attempted, verified and failed calls, counts by failure reaso
 RSS is sampled for the frontend, owner and client before and after each phase and during it at a target 25 ms interval on Linux. The report includes the number of samples and each process's before, observed maximum and after values in KiB. Linux server values come from procfs `VmRSS`. The fixture also runs on macOS for development, using `ps` at a target 100 ms interval. RSS includes allocator and transport state and can miss peaks between samples. The client also retains the corpus and handles all four channels on one event loop.
 
 Compare per-trial percentiles and observed RSS peaks in matching phases, with medians and ranges across pairs. The 128 samples per main phase give limited p99 resolution. The four post-pollution reads are a correctness probe. The fixture does not measure device I/O, a sustained memory plateau, client headroom, or latency under independently arriving traffic. Use a longer replay at realistic RAM budgets and mixed hot-key skew to assess those limits.
+
+## Mixed admission workload v2
+
+Use `--mixed-v2` to compare the default first-hit policy with opt-in [second-hit admission](RAM_ADMISSION.md). Both frontends have the same 1 MiB budget. Each trial starts a fresh owner and frontend and uses the same four hot keys and 128 one-time cold keys from v1. The v1 command, workload and output schema remain available.
+
+    node scripts/native-ram-load.mjs native/service/target/release/forge-service --mixed-v2
+    node scripts/native-ram-load.mjs native/service/target/release/forge-service 6 --mixed-v2 > ram-mixed-v2.jsonl
+
+The default runs one pair. Longer runs alternate first-hit then second-hit and second-hit then first-hit. The owner and frontend share the same loopback host. As in v1, each lane waits at a burst barrier, and request completion order within a burst can vary.
+
+| Phase | Verified reads | Schedule | First-hit owner calls | Second-hit owner calls |
+| --- | ---: | --- | ---: | ---: |
+| Hot warmup | 8 | Two serial sweeps of the four hot keys | 4 | 8 |
+| Cold prelude | 8 | Two four-client bursts of distinct one-time cold keys | 8 | 8 |
+| Mixed scan | 160 | 40 four-client bursts, each reading one rotating hot key and three new cold keys | 160 | 120 |
+| Post-scan probe | 4 | Serial hot sweep starting with the final hot key from the mixed scan | 3 | 0 |
+
+The two cold bursts clear the first-hit resident set before measurement of mixed traffic. Each hot key then has nine cold insertions in the three complete mixed bursts between its appearances. That exceeds the four-entry budget even if insertions complete in a different order within each burst. First-hit misses on every mixed request. Under second-hit, the warmed keys remain resident and no one-time cold key qualifies for admission. The final first-hit burst leaves its four keys resident, so the first post-scan probe hits and the other three miss. No burst repeats an exact key and no owner loads should join. The fixture checks the owner's direct process counters and verifies every returned byte.
+
+The JSON workload name is `native-ram-load-mixed-v2`. Each trial reports its admission setting, phase RSS samples, rates and latency percentiles. The mixed scan also reports 40 hot and 120 cold latency samples separately. Each traffic class's throughput uses the full phase interval. Inspect both groups because a warm-hit improvement can coexist with slower cold fills or a worse aggregate p99. The first phase records the four extra owner reads second-hit requires to warm up.
+
+Successful pairs include `secondHitMinusFirstHit` with signed deltas for owner calls, verified MiB/s, aggregate p99 and sampled peak frontend KiB. Keep all paired results, including regressions in either direction. Treat the small warmup and post-scan timings as diagnostics. Compare medians and ranges across runs before drawing latency or RSS conclusions. The workload represents a scan with no cold-key reuse and a hot set sized to the entire frontend budget. It leaves skewed object sizes, recurring scans, unpaced arrivals and sustained memory use open.
+
+### Linux observations
+
+The release build at `3a52af2` ran on Linux ARM64 7.3.9 with four virtual CPUs, 4 GB RAM, tmpfs and Node 24.24.0. Two alternating pairs with `2 --mixed-v2` each cost four additional owner reads during hot warmup under second-hit admission. They saved 40 reads during the mixed scan and three in the final hot phase. Mixed-scan p99 fell by 0.93 and 0.45 ms. Cold-prelude p99 moved in opposite directions, down 1.45 ms and up 1.94 ms. Two pairs cannot establish a general latency improvement.

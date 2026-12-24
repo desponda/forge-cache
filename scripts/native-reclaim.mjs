@@ -2,11 +2,12 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import grpc from '@grpc/grpc-js';
 import loader from '@grpc/proto-loader';
@@ -86,23 +87,34 @@ function summary(stdout) {
 }
 
 async function killAfterFirstRemoval(args, firstDigest) {
+  const checkpoint = join(root, 'reclaim-commit');
   const child = spawn(binary, args, {
-    env: { ...env, FORGE_TEST_RECLAIM_PAUSE: '1' },
-    stdio: ['pipe', 'pipe', 'inherit']
+    env: { ...env, FORGE_TEST_RECLAIM_PAUSE: checkpoint },
+    stdio: ['pipe', 'ignore', 'inherit']
   });
   const closed = once(child, 'close');
-  const lines = createInterface({ input: child.stdout });
+  const controller = new AbortController();
+  async function committed() {
+    const deadline = performance.now() + 10000;
+    while (performance.now() < deadline) {
+      if (existsSync(checkpoint)) {
+        const marker = readFileSync(checkpoint, 'utf8');
+        if (marker.endsWith('\n')) return marker.trimEnd();
+      }
+      await delay(10, undefined, { signal: controller.signal });
+    }
+    throw Error('reclaim did not reach the debug commit checkpoint');
+  }
   try {
-    const [checkpoint] = await Promise.race([
-      once(lines, 'line', { signal: AbortSignal.timeout(10000) }),
+    const marker = await Promise.race([
+      committed(),
       closed.then(() => { throw Error('reclaim exited before the debug commit checkpoint'); })
     ]);
-    assert.equal(checkpoint, `reclaim_committed=${firstDigest}`);
+    assert.equal(marker, `reclaim_committed=${firstDigest}`);
     assert.ok(child.kill('SIGKILL'));
     assert.deepEqual(await closed, [null, 'SIGKILL']);
   } finally {
-    lines.close();
-    child.stdout.destroy();
+    controller.abort();
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     await closed;
     child.stdin.destroy();

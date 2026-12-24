@@ -1,4 +1,4 @@
-// Paired single-owner frontend RAM workload, version 1.
+// Paired single-owner frontend RAM workloads.
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -14,9 +14,12 @@ import grpc from '@grpc/grpc-js';
 import loader from '@grpc/proto-loader';
 import { blob } from './lib/native-store.mjs';
 
-const [, , executable, pairsArg = '1'] = process.argv;
-assert.ok(executable && process.argv.length <= 4 && /^[1-8]$/.test(pairsArg),
-  'Usage: node scripts/native-ram-load.mjs PATH_TO_BINARY [PAIRS=1..8]');
+const [, , executable, ...options] = process.argv;
+const mixed = options.at(-1) === '--mixed-v2';
+if (mixed) options.pop();
+const [pairsArg = '1'] = options;
+assert.ok(executable && options.length <= 1 && /^[1-8]$/.test(pairsArg),
+  'Usage: node scripts/native-ram-load.mjs PATH_TO_BINARY [PAIRS=1..8] [--mixed-v2]');
 assert.ok(['linux', 'darwin'].includes(process.platform), 'RSS sampling requires Linux or macOS');
 const binary = resolve(executable);
 const pairs = Number(pairsArg);
@@ -57,17 +60,40 @@ function makeCorpus() {
 const hot = Array.from({ length: lanes }, (_, lane) => lane);
 const bursts = keys => Array.from({ length: waves }, (_, wave) => hot.map(lane => keys(wave, lane)));
 const serialHot = hot.map(key => [key]);
+const coldBursts = bursts((wave, lane) => lanes * (wave + 1) + lane);
 const phases = [
   { name: 'hot-repeated', bursts: bursts(wave => wave % lanes), ownerCallsEnabled: 0 },
   { name: 'hot-distinct', bursts: bursts((wave, lane) => (wave + lane) % lanes), ownerCallsEnabled: 0 },
-  { name: 'cold-distinct', bursts: bursts((wave, lane) => lanes * (wave + 1) + lane), ownerCallsEnabled: waves * lanes },
+  { name: 'cold-distinct', bursts: coldBursts, ownerCallsEnabled: waves * lanes },
   { name: 'post-pollution', bursts: serialHot, ownerCallsEnabled: lanes }
+];
+
+// Clear the first-hit residents with two full cold bursts before interleaving.
+// Between repeats of one hot key, three whole mixed bursts complete.
+// Their nine new cold keys exceed the four-object resident budget.
+const coldPrelude = 2;
+const mixedWaves = (waves - coldPrelude) * lanes / (lanes - 1);
+const mixedBursts = Array.from({ length: mixedWaves }, (_, wave) => {
+  let cold = (coldPrelude + 1) * lanes + wave * (lanes - 1);
+  const hotLane = (wave + Math.floor(wave / lanes)) % lanes;
+  return hot.map(lane => lane === hotLane ? wave % lanes : cold++);
+});
+const lastHot = (mixedWaves - 1) % lanes;
+const mixedPhases = [
+  { name: 'hot-warmup', bursts: [...serialHot, ...serialHot], firstHit: lanes, secondHit: 2 * lanes },
+  { name: 'cold-prelude', bursts: coldBursts.slice(0, coldPrelude),
+    firstHit: coldPrelude * lanes, secondHit: coldPrelude * lanes },
+  { name: 'mixed-scan', bursts: mixedBursts, firstHit: mixedWaves * lanes, secondHit: mixedWaves * (lanes - 1) },
+  // The final hot key is still resident under first-hit. Probe it before adding the other hot keys.
+  { name: 'post-scan', bursts: [[lastHot], ...serialHot.filter(([key]) => key !== lastHot)],
+    firstHit: lanes - 1, secondHit: 0 }
 ];
 const corpus = makeCorpus();
 assert.equal(new Set(corpus.map(item => item.digest.hash)).size, corpus.length);
-const workloadHash = createHash('sha256').update(JSON.stringify({
-  warmup: serialHot, phases, digests: corpus.map(item => item.digest)
-})).digest('hex');
+const digests = corpus.map(item => item.digest);
+const workloadHash = createHash('sha256').update(JSON.stringify(mixed ? {
+  capacityBytes: enabledBytes, phases: mixedPhases, digests
+} : { warmup: serialHot, phases, digests })).digest('hex');
 
 async function binaryHash() {
   const hash = createHash('sha256');
@@ -245,8 +271,9 @@ function summarize(outcomes, elapsedMs) {
   };
 }
 
-async function measure(owner, front, clients, phase, capacity) {
+async function measure(owner, front, clients, phase, expected, { allowJoins = false, splitTraffic = false } = {}) {
   const before = await counters(owner);
+  const keys = phase.bursts.flat();
   const result = await sampleRss(owner, front, async () => {
     const outcomes = [];
     const started = performance.now();
@@ -255,18 +282,26 @@ async function measure(owner, front, clients, phase, capacity) {
       outcomes.push(...replies);
       if (replies.some(reply => reply.error)) break;
     }
-    return summarize(outcomes, performance.now() - started);
+    const elapsedMs = performance.now() - started;
+    const summary = summarize(outcomes, elapsedMs);
+    if (splitTraffic) {
+      const hotOutcomes = [];
+      const coldOutcomes = [];
+      outcomes.forEach((outcome, i) => (keys[i] < lanes ? hotOutcomes : coldOutcomes).push(outcome));
+      summary.traffic = {};
+      if (hotOutcomes.length) summary.traffic.hot = summarize(hotOutcomes, elapsedMs);
+      if (coldOutcomes.length) summary.traffic.cold = summarize(coldOutcomes, elapsedMs);
+    }
+    return summary;
   });
   const ownerReads = counterDelta(before, await counters(owner));
-  const planned = phase.bursts.flat().length;
-  const expected = capacity ? phase.ownerCallsEnabled : planned;
-  // Only the repeated-key baseline can join an ongoing owner load.
-  const validJoins = ownerReads.joined === 0 || (capacity === 0 && phase.name === 'hot-repeated');
+  const planned = keys.length;
+  const validJoins = allowJoins || ownerReads.joined === 0;
   return { phase: phase.name, planned, ...result, ownerReads, expectedOwnerReads: expected,
     passed: result.verified === planned && ownerReads.total === expected && validJoins };
 }
 
-async function trial(root, capacity) {
+async function trial(root, capacity, admission) {
   const dir = await mkdtemp(join(root, 'store-'));
   try {
     return await withServer(dir, [dir, '0'], {
@@ -274,10 +309,12 @@ async function trial(root, capacity) {
     }, async owner => {
       await seedOwner(owner);
       return withServer(dir, ['frontend', owner.port, '0'], {
-        FORGE_FRONTEND_RAM_BYTES: String(capacity), FORGE_SHARE_READS: '0'
+        FORGE_FRONTEND_RAM_BYTES: String(capacity), FORGE_SHARE_READS: '0',
+        FORGE_FRONTEND_RAM_ADMISSION: admission
       }, async front => {
         const clients = hot.map(() => front.connect(ByteStream));
         await Promise.all(clients.map(client => promisify(client.waitForReady.bind(client))(Date.now() + callTimeoutMs)));
+        if (admission) return mixedTrial(owner, front, clients, capacity, admission);
         for (const [lane, key] of hot.entries()) {
           const result = await readBlob(clients[lane], key);
           assert.equal(result.error, null, 'warmup read failed');
@@ -286,7 +323,10 @@ async function trial(root, capacity) {
         assert.deepEqual(warmupOwnerReads, { origin: lanes, joined: 0, total: lanes }, 'warmup must start cold');
         const results = [];
         for (const phase of phases) {
-          const result = await measure(owner, front, clients, phase, capacity);
+          const expected = capacity ? phase.ownerCallsEnabled : phase.bursts.flat().length;
+          const result = await measure(owner, front, clients, phase, expected, {
+            allowJoins: capacity === 0 && phase.name === 'hot-repeated'
+          });
           results.push(result);
           if (!result.passed) break;
         }
@@ -298,6 +338,32 @@ async function trial(root, capacity) {
   }
 }
 
+async function mixedTrial(owner, front, clients, capacity, admission) {
+  const results = [];
+  for (const phase of mixedPhases) {
+    const expected = admission === 'first-hit' ? phase.firstHit : phase.secondHit;
+    const result = await measure(owner, front, clients, phase, expected, { splitTraffic: true });
+    results.push(result);
+    if (!result.passed) break;
+  }
+  return { admission, capacityBytes: capacity, phases: results, passed: results.every(result => result.passed) };
+}
+
+function mixedDeltas(trials) {
+  const first = trials.find(trial => trial.admission === 'first-hit');
+  const second = trials.find(trial => trial.admission === 'second-hit');
+  return second.phases.map((after, i) => {
+    const before = first.phases[i];
+    return {
+      phase: after.phase,
+      ownerReads: after.ownerReads.total - before.ownerReads.total,
+      verifiedMiBPerSecond: after.verifiedMiBPerSecond - before.verifiedMiBPerSecond,
+      p99Ms: after.latencyMs.p99 - before.latencyMs.p99,
+      frontendPeakKiB: after.rssKiB.peak.frontend - before.rssKiB.peak.frontend
+    };
+  });
+}
+
 const sha256 = await binaryHash();
 const root = await mkdtemp(join(tmpdir(), 'forge-ram-load-'));
 try {
@@ -306,13 +372,18 @@ try {
     logicalCpus: cpus().length, memoryBytes: totalmem(), fsType: (await statfs(root)).type
   };
   for (let pair = 1; pair <= pairs; pair++) {
-    const order = pair % 2 ? [0, enabledBytes] : [enabledBytes, 0];
+    const order = mixed ? ['first-hit', 'second-hit'] : [0, enabledBytes];
+    if (pair % 2 === 0) order.reverse();
     const trials = [];
-    for (const capacity of order) trials.push(await trial(root, capacity));
+    for (const mode of order) {
+      trials.push(await (mixed ? trial(root, enabledBytes, mode) : trial(root, mode)));
+    }
     const passed = trials.every(trial => trial.passed);
     console.log(JSON.stringify({
-      workload: 'native-ram-load-v1', pair, workloadHash, binarySha256: sha256, seed, objectBytes, lanes, waves,
-      ownerBytes, node: process.version, machine, rssSource, sampleIntervalMs, trials, passed
+      workload: mixed ? 'native-ram-load-mixed-v2' : 'native-ram-load-v1',
+      pair, workloadHash, binarySha256: sha256, seed, objectBytes, lanes, waves: mixed ? mixedWaves : waves,
+      ownerBytes, node: process.version, machine, rssSource, sampleIntervalMs, trials, passed,
+      ...(mixed && passed ? { secondHitMinusFirstHit: mixedDeltas(trials) } : {})
     }));
     if (!passed) {
       process.exitCode = 1;

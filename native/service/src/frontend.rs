@@ -1,8 +1,10 @@
 //! Trusted loopback transport to one Forge owner, with optional volatile read reuse.
 mod batch;
 pub(super) mod cluster;
+mod metrics_http;
 mod owner;
 mod ram;
+mod ram_metrics;
 mod stream;
 
 use crate::api::{
@@ -50,9 +52,14 @@ pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
             return Err(format!("{name} applies only to storage").into());
         }
     }
+    let metrics_port = ram_metrics::port()?;
     let admission =
         ram::Admission::parse(std::env::var_os("FORGE_FRONTEND_RAM_ADMISSION").as_deref())?;
-    let ram = ram::Cache::configured(crate::limit("FORGE_FRONTEND_RAM_BYTES", 0)?, admission)?;
+    let ram = ram::Cache::configured(
+        crate::limit("FORGE_FRONTEND_RAM_BYTES", 0)?,
+        admission,
+        metrics_port.is_some(),
+    )?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let address = listener.local_addr()?;
     if address.port() == owner {
@@ -67,13 +74,31 @@ pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
         _ => return Err("FORGE_SHARE_READS must be 0 or 1".into()),
     };
     let mut frontend = Frontend::new(owner::Owner::new(endpoint, owner), share);
-    frontend.ram = ram;
+    frontend.ram = ram.clone();
     if shutdown.requested().await {
         return Ok(());
     }
-    println!("{address}");
-    crate::serve(shutdown, listener, frontend, None, None).await?;
-    Ok(())
+    let service = crate::serve(shutdown, listener, frontend, None, None);
+    if let Some(port) = metrics_port {
+        if port == owner {
+            return Err("frontend metrics cannot bind the owner port".into());
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+        let metrics = listener.local_addr()?;
+        if metrics.port() == owner {
+            return Err("frontend metrics cannot bind the owner port".into());
+        }
+        println!("{address} metrics={metrics}");
+        tokio::select! {
+            result = service => result,
+            result = metrics_http::serve(listener, move |out| ram_metrics::render(ram.as_deref(), out)) => {
+                result.map_err(Into::into)
+            }
+        }
+    } else {
+        println!("{address}");
+        service.await
+    }
 }
 
 impl Frontend {

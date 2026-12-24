@@ -77,3 +77,7 @@ The transport drain deadline excludes blocking storage work and runtime teardown
 ## Space pressure and diagnostics
 
 A preflight sample cannot reserve physical blocks. Verify [explicit owner refusal](CLUSTER_PRESSURE.md), index growth and the [repair queue](REPAIR_STATUS.md) on the intended volumes. Keep the router action directory provisioned independently. A sampled growth estimate omits later inserts and cannot authorize removal.
+
+## Maintenance acceptance
+
+Verify [exclusive ownership](MAINTENANCE_FENCES.md) and replay the original reclamation cursor after a report failure. Measure lock occupancy, [index allocation through close and reopen](ALLOCATION_LOAD.md) and [volume headroom](SIZING.md) on representative storage. Short tmpfs runs cannot establish persistent volume cost or durability. Schedule independent scrub passes to detect payload damage that a membership probe cannot see.

@@ -22,6 +22,7 @@ storage:
   existingClaim: ""    # Overrides size and className. Must have one owner.
   accessMode: ReadWriteOnce   # ReadWriteOncePod requires a compatible CSI driver and Kubernetes 1.29+.
   reserveMiB: 1        # Minimum gap between the byte budget and the generated claim request.
+  minFreeMiB: 0        # Runtime free-space brake for new writes. Zero disables it.
   requireExistingStore: false  # Refuse to initialize an empty or incomplete volume.
 
 probes:

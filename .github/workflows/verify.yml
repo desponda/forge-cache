@@ -33,6 +33,10 @@ jobs:
           python3 scripts/check-service-context.py
           python3 scripts/check-service-image.py --self-test
           node scripts/check-doc-links.mjs
+          node scripts/check-maintenance-docs.mjs
+          node scripts/check-native-config.mjs
+          python3 scripts/test-build-context.py
+          /usr/bin/python3 deploy/helm/test_check_owner_resources.py
           helm version
           /usr/bin/python3 scripts/check-chart.py
       - name: Native storage compatibility
@@ -51,6 +55,13 @@ jobs:
           cargo test --locked --manifest-path ../Cargo.toml --no-default-features
           cargo test --locked
           cargo build --locked
+          python3 ../../scripts/check-build-context.py
+          node ../../scripts/native-config.mjs target/debug/forge-service
+          node ../../scripts/native-mirror-metrics.mjs target/debug/forge-service
+          node ../../scripts/native-ram-metrics.mjs target/debug/forge-service
+          node ../../scripts/native-scrub.mjs target/debug/forge-service
+          node ../../scripts/native-maintenance-fences.mjs target/debug/forge-service
+          node ../../scripts/native-reclaim-batch.mjs target/debug/forge-service
           node ../../scripts/native-grpc.mjs target/debug/forge-service
           node ../../scripts/native-shutdown.mjs target/debug/forge-service
           node ../../scripts/native-admission.mjs target/debug/forge-service
