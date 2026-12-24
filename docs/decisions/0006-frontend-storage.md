@@ -25,7 +25,7 @@ A storage owner can reject an upload before accepting its body. HTTP/2 can still
 
 Bound these bodies separately to four per frontend. Otherwise abandoned requests could accumulate after releasing their transfer slots. If four bodies remain blocked, new uploads receive RESOURCE_EXHAUSTED until the transport drops a body, for example after a stream reset or disconnect. Reads can still use all four transfer slots. This does not guarantee progress when the shared owner connection itself is saturated.
 
-The frontend trusts the owner to verify content and forwards no caller credentials. It has no persistent state, retained hits, endpoint authentication or action leases. Use only on a trusted host. The [wire and Bazel checks](../VERIFICATION.md#rust-reapi-service) cover local forwarding and recovery. Cancelling four stalled reads releases all four transfer slots in the scripted owner test. A zero-window test verifies that unrelated readers regain capacity while the stalled streams remain open. Cancelled uploads and eviction races still need coverage.
+The frontend trusts the owner to verify content and forwards no caller credentials. It has no persistent state, retained hits, endpoint authentication or action leases. Use only on a trusted host. The [wire and Bazel checks](../VERIFICATION.md#rust-reapi-service) cover local forwarding and recovery. Cancelling four stalled reads releases all four transfer slots in the scripted owner test. A zero-window test verifies that unrelated readers regain capacity while the stalled streams remain open. A client can finish sending the request before cancelling. A lost reply then leaves the outcome unknown. Use QueryWriteStatus for a blob. Races after dispatch and during eviction still need coverage.
 
 ## Hot objects
 

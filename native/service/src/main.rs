@@ -434,6 +434,9 @@ where
         + Clone,
 {
     Server::builder()
+        .layer(tower::util::MapRequestLayer::new(
+            incoming::preserve_request_errors,
+        ))
         .max_concurrent_streams(8)
         // A blocked upload must not consume the receive credit of another stream.
         .initial_stream_window_size(128 * 1024)

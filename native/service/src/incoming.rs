@@ -81,12 +81,96 @@ impl AsyncWrite for Connection {
     }
 }
 
+// Tonic 0.14 treats a cancelled request body as EOF for both unary and
+// streaming calls. Keep a reset after the last message from authorizing a write.
+pub(crate) fn preserve_request_errors(
+    request: hyper::Request<tonic::body::Body>,
+) -> hyper::Request<tonic::body::Body> {
+    use http_body_util::BodyExt;
+    request.map(|body| {
+        tonic::body::Body::new(body.map_err(|status| {
+            if status.code() == tonic::Code::Cancelled {
+                tonic::Status::aborted("request cancelled before end of stream")
+            } else {
+                status
+            }
+        }))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
     use tokio::io::AsyncReadExt;
     use tokio::time::{Duration, timeout};
+
+    #[tokio::test]
+    async fn publication_requires_clean_request_eof() {
+        use crate::wire::google::bytestream::{WriteRequest, byte_stream_server::ByteStreamServer};
+        use crate::{Cache, ContentAddressableStorageServer, Store, api, cas_dir};
+        use http_body_util::StreamBody;
+        use hyper::body::Frame;
+        use prost::{Message, bytes::Bytes};
+        use sha2::{Digest, Sha256};
+        use tonic::{Status, body::Body, service::Routes};
+        use tower::ServiceExt;
+
+        let key = Sha256::digest([42]);
+        let hash = format!("{key:x}");
+        let write = WriteRequest {
+            resource_name: format!("uploads/test/blobs/{hash}/1"),
+            finish_write: true,
+            data: vec![42],
+            ..Default::default()
+        };
+        let batch = api::BatchUpdateBlobsRequest {
+            requests: vec![api::batch_update_blobs_request::Request {
+                digest: Some(api::Digest {
+                    hash,
+                    size_bytes: 1,
+                }),
+                data: vec![42],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (path, message) in [
+            (
+                "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+                batch.encode_to_vec(),
+            ),
+            ("/google.bytestream.ByteStream/Write", write.encode_to_vec()),
+        ] {
+            let dir = cas_dir::Dir::new();
+            let cache = Cache::new(Store::open(&dir.0, 1024, 4, 4).unwrap());
+            let routes = Routes::new(ByteStreamServer::new(cache.clone()))
+                .add_service(ContentAddressableStorageServer::new(cache.clone()))
+                .map_request(super::preserve_request_errors);
+            let mut wire = vec![0];
+            wire.extend_from_slice(&(message.len() as u32).to_be_bytes());
+            wire.extend(message);
+            for error in [
+                Some(Status::cancelled("reset")),
+                Some(Status::unavailable("lost transport")),
+                None,
+            ] {
+                let expected = error.is_none().then(|| vec![42]);
+                let frames = std::iter::once(Ok(Frame::data(Bytes::copy_from_slice(&wire))))
+                    .chain(error.map(Err));
+                let request = hyper::Request::post(path)
+                    .header("content-type", "application/grpc")
+                    .body(Body::new(StreamBody::new(tokio_stream::iter(frames))))
+                    .unwrap();
+                routes.clone().oneshot(request).await.unwrap();
+                assert_eq!(
+                    cache.store.read().unwrap().get(key.into(), 1).unwrap(),
+                    expected,
+                    "{path}"
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn excess_socket_is_closed_then_capacity_recovers() {
