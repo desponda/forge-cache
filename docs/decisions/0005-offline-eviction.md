@@ -17,13 +17,17 @@ The trim command audits the index and removes only an unpublished suffix. Run it
 
 Under the exclusive segment lock, reconstruct each indexed object from freshly verified chunks. Check its full digest and CDC boundaries, reconcile quotas, check ownership and non-overlapping extents and verify action checksums. Eviction also decodes action dependencies and verifies their presence and size. Unknown tables cause refusal. Remove the victim, its exclusive locations and dependent actions in a single Immediate redb transaction with two-phase commit. Only after success shorten the payload to the highest retained end and sync the file. An interrupted trim may leave extra bytes charged to the quota. The next trim recomputes its target independently.
 
+The audit counts every manifest reference in one temporary ordered map keyed by the chunk’s 64-bit end offset. This replaces a 32-byte digest key per entry. Each digest must resolve through the chunk table. The audit checks reachability, nonempty chunks and non-overlapping ranges before relying on unique ends. A separate sorted range vector still supplies the compaction plan.
+
+For a victim, group its at most 1,024 references by end. Remove a chunk only when the victim accounts for every occurrence. Walk the ends from highest to lowest to find the last surviving byte range, skipping holes and removed chunks. Rebuilding this map offline avoids persistent reference updates on admission. It still requires a full audit.
+
 The audit caps parts plus action rows at 262,144. Eviction additionally bounds the total number of distinct dependencies counted separately within each action to 262,144. Larger graphs can be valid for serving and still exceed this maintenance budget. Refusal leaves the data in place. A full audit can read up to 64 GiB of logical chunks at the reference cap. Runtime is unsuitable for the foreground upload path.
 
 An append-only layout strands interior gaps. The bounded compaction command below handles some of these gaps. Automatic eviction, online reclamation, disk exhaustion and device failure tests remain open.
 
 ## Verification
 
-Run the Rust service tests and `node scripts/native-evict.mjs native/service/target/debug/forge-service`. The wire test exercises exclusive ownership, repeat eviction, shared data, three dependent actions and one unrelated action. Re-uploading the victim must never restore invalidated actions.
+Run the Rust service tests and `node scripts/native-evict.mjs native/service/target/debug/forge-service`. The ownership test covers all 3,125 five-position layouts of holes, retained chunks, single or repeated victim references and repeated shared references. The wire test exercises exclusive ownership, repeat eviction, shared data, three dependent actions and one unrelated action. Re-uploading the victim must never restore invalidated actions.
 
 ## Bounded offline compaction
 
