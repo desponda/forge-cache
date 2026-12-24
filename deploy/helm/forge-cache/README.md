@@ -56,6 +56,7 @@ Apply a full set of overrides with `helm install build-rust deploy/helm/forge-ca
 ## Lifecycle
 
 - Every 15 seconds the readiness probe runs `forge-service check` inside the pod. It checks TCP connectivity to the loopback listener. It cannot certify RPC health or storage integrity. No liveness restart is configured.
+- If an index commit returns an error, the server exits with code 1. Check pod logs for `uncertain index commit`. Clients may lose in-flight calls. Investigate persistent storage errors before relying on a restarted pod.
 - The service accepts blobs up to 16 MiB and action results up to 1 MiB. Writes can fail at capacity. Monitor disk space and cache errors. There is no automatic eviction.
 - Changing pod settings restarts the single writer. Expect downtime and reconnect the tunnel. Reducing budgets below existing usage prevents startup. Restore the previous values if that happens.
 - Treat the claim template as immutable. For expansion follow your CSI driver's PVC procedure. For a new storage class or a switch to an existing claim use a new release and independent volume. Never scale the StatefulSet or mount its database in a second writer.

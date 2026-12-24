@@ -688,6 +688,8 @@ enum Mutation {
 
 fn uncertain_commit(op: Mutation, nth: usize, previous_two_phase: bool) {
     use failed_sync::{Timing, inject};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     // Each encoded byte names one CAS output, including repeated references.
     fn decode(data: &[u8]) -> io::Result<Vec<(Key, u64)>> {
@@ -703,8 +705,18 @@ fn uncertain_commit(op: Mutation, nth: usize, previous_two_phase: bool) {
         db.put(a, b"a").unwrap();
         db.put(b, b"b").unwrap();
         db.put_action(action, 1, b"a").unwrap();
-        db.put_action(action, 2, b"b").unwrap();
         let fault = inject(&mut db, &dir.0);
+        let signals = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&signals);
+        db.on_commit_failure(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        db.put_action(action, 2, b"b").unwrap();
+        assert_eq!(
+            db.put(c, b"d").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(signals.load(Ordering::SeqCst), 0);
         db.enable_ownership_with_actions(decode).unwrap();
         assert_eq!(db.ownership(b).unwrap().unwrap().dependent_actions, Some(1));
 
@@ -720,6 +732,7 @@ fn uncertain_commit(op: Mutation, nth: usize, previous_two_phase: bool) {
             Mutation::Evict => assert!(db.evict(b, decode).is_err()),
         }
         assert!(fault.fired());
+        assert_eq!(signals.load(Ordering::SeqCst), 1);
         assert!(db.trim().is_err(), "trim trusted an uncertain revision");
         assert!(db.get(a, 1).is_err(), "read trusted an uncertain revision");
         assert!(db.contains(b, 1).is_err());
@@ -733,6 +746,7 @@ fn uncertain_commit(op: Mutation, nth: usize, previous_two_phase: bool) {
             assert!(db.indexed_bytes.is_none());
         }
         drop(db);
+        assert_eq!(signals.load(Ordering::SeqCst), 1);
 
         // Never truncate on an uncertain deletion, even if the commit survived.
         let physical: &[u8] = if matches!(op, Mutation::Publish) {

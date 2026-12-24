@@ -1,5 +1,6 @@
 // Linux EFBIG injection. Only the disposable server has its file size limited.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import grpc from '@grpc/grpc-js';
@@ -67,3 +68,23 @@ await withStore(limits, async ({ dir, serve, maintenance }) => {
   });
 });
 console.log('Short payload write, unpublished tail accounting, trim and retry passed');
+
+// Restrict only the running child after the previous revision is acknowledged.
+// Inline action replacement writes the index without touching the segment.
+await withStore(limits, async ({ serve }) => {
+  const request = { actionDigest: marker.digest };
+  const result = exitCode => ({ ...request, actionResult: { exitCode, stdoutDigest: prefix.digest } });
+  await serve(async ({ pid, put, update }) => {
+    await put([prefix]);
+    await update(result(1));
+    execFileSync('prlimit', ['--pid', String(pid), '--fsize=0:0']);
+    await assert.rejects(update(result(2)), err =>
+      [INTERNAL, grpc.status.UNAVAILABLE, grpc.status.CANCELLED].includes(err.code));
+  }, ['bash', '-c', 'trap "" XFSZ; exec "$@"', 'index'], /uncertain index commit, restart required/);
+  await serve(async ({ verify, get, update }) => {
+    await verify([prefix]);
+    assert.equal((await get(request)).exitCode, 1);
+    assert.equal((await update(result(2))).exitCode, 2);
+  });
+});
+console.log('Index writeback failure, server exit and retry passed');

@@ -373,6 +373,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else if inventory_port.is_some() {
         store.enable_occupancy()?;
     }
+    let (failed, failure) = tokio::sync::oneshot::channel();
+    store.on_commit_failure(move || {
+        let _ = failed.send(());
+    });
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
     let mut cache = Cache {
         flights: Arc::default(),
@@ -403,7 +407,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         println!("{address}");
     }
-    Server::builder()
+    let server = Server::builder()
         .max_concurrent_streams(8)
         // A blocked upload must not consume the receive credit of another stream.
         .initial_stream_window_size(128 * 1024)
@@ -423,7 +427,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .max_decoding_message_size(4 << 20)
                 .max_encoding_message_size(8 << 20),
         )
-        .serve_with_incoming(incoming::bounded(listener))
-        .await?;
-    Ok(())
+        .serve_with_incoming(incoming::bounded(listener));
+    // A listening socket would keep passing TCP readiness on an unusable index.
+    tokio::select! {
+        result = server => Ok(result?),
+        Ok(()) = failure => Err("uncertain index commit, restart required".into()),
+    }
 }
