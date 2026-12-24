@@ -10,6 +10,7 @@ mod actions;
 mod bytestream;
 mod codec;
 mod incoming;
+mod updates;
 use tonic::{Request, Response, Status, transport::Server};
 
 #[allow(clippy::doc_lazy_continuation)] // Upstream protobuf comments.
@@ -32,6 +33,7 @@ struct Cache {
     transfers: Arc<Semaphore>,
     store: Arc<RwLock<Store>>,
     slots: Arc<Semaphore>,
+    updates: Arc<updates::Queue>,
 }
 
 impl Cache {
@@ -184,21 +186,22 @@ impl ContentAddressableStorage for Cache {
         let r = request.into_inner();
         scope(&r.instance_name, r.digest_function, r.requests.len())?;
         batch(r.requests.iter().filter_map(|item| item.digest.as_ref()))?;
+        let updates = self.updates.clone();
         // Cancellation can prevent admission until the durable group starts.
         let (cancelled, _guard) = tokio::sync::oneshot::channel::<()>();
         self.run(move |db| {
             let mut responses = Vec::with_capacity(r.requests.len());
             let mut positions = Vec::new();
             let mut items = Vec::new();
-            for (index, item) in r.requests.iter().enumerate() {
-                let d = item.digest.clone().unwrap_or_default();
+            for (index, item) in r.requests.into_iter().enumerate() {
+                let d = item.digest.unwrap_or_default();
                 let result = parse(&d).and_then(|(key, n)| {
                     if item.compressor != 0 || n != item.data.len() as u64 {
                         return Err(Status::invalid_argument(
                             "expected uncompressed blob of declared size",
                         ));
                     }
-                    items.push((key, item.data.as_slice()));
+                    items.push((key, item.data));
                     positions.push(index);
                     Ok(())
                 });
@@ -208,16 +211,7 @@ impl ContentAddressableStorage for Cache {
                 });
             }
             if !items.is_empty() {
-                let mut db = db
-                    .write()
-                    .map_err(|_| Status::internal("store unavailable"))?;
-                if cancelled.is_closed() {
-                    return Err(Status::cancelled("client disconnected"));
-                }
-                let outcomes = db.put_batch(&items).map_err(storage_error)?;
-                if outcomes.len() != positions.len() {
-                    return Err(Status::internal("incomplete batch result"));
-                }
+                let outcomes = updates.submit(db, items, cancelled)?;
                 for (position, result) in positions.into_iter().zip(outcomes) {
                     responses[position].status = status(result.err().map(storage_error));
                 }
@@ -327,6 +321,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         transfers: Arc::new(Semaphore::new(4)),
         store: Arc::new(RwLock::new(store)),
         slots: Arc::new(Semaphore::new(8)),
+        updates: Arc::default(),
     };
     Server::builder()
         .max_concurrent_streams(8)
