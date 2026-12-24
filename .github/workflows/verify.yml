@@ -51,6 +51,7 @@ jobs:
           node ../../scripts/native-grpc.mjs target/debug/forge-service
           node ../../scripts/native-admission.mjs target/debug/forge-service
           node ../../scripts/native-frontend.mjs target/debug/forge-service
+          node ../../scripts/native-cluster.mjs target/debug/forge-service
           node ../../scripts/native-crash.mjs target/debug/forge-service
           node ../../scripts/native-evict.mjs target/debug/forge-service
           node ../../scripts/native-retention.mjs target/debug/forge-service
@@ -69,6 +70,7 @@ jobs:
           PATH="$RUNNER_TEMP:$PATH" npm run smoke:linux
           PATH="$RUNNER_TEMP:$PATH" bash scripts/linux-smoke.sh native/service/target/debug/forge-service
           PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/check.py native/service/target/debug/forge-service
+          PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/check.py native/service/target/debug/forge-service --cluster
       - run: npm run replay
       - run: npm run demo
       - run: npm run benchmark -- --ci

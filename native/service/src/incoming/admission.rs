@@ -12,13 +12,21 @@ use tower::{Layer, Service};
 
 #[derive(Clone)]
 pub(crate) struct AdmissionLayer {
+    replica: bool,
     unary: Arc<Semaphore>,
     reads: Arc<Semaphore>,
 }
 
 impl Default for AdmissionLayer {
     fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl AdmissionLayer {
+    pub(crate) fn new(replica: bool) -> Self {
         Self {
+            replica,
             unary: Arc::new(Semaphore::new(8)),
             reads: Arc::new(Semaphore::new(8)),
         }
@@ -57,6 +65,16 @@ where
     }
 
     fn call(&mut self, mut request: Request<Body>) -> Self::Future {
+        // Reject accidental forwarding loops and stores that can evict
+        // outputs while a cluster action is being published.
+        if !self.limits.replica && request.headers().contains_key(super::REPLICA) {
+            return Box::pin(async {
+                Ok(
+                    Status::failed_precondition("expected a non-retaining storage owner")
+                        .into_http(),
+                )
+            });
+        }
         let peer = request.extensions_mut().remove::<super::drain::Peer>();
         if let Some(peer) = &peer {
             request.extensions_mut().insert(peer.address.clone());

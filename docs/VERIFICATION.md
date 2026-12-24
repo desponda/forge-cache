@@ -557,3 +557,20 @@ All pairs passed the checkers. Across eight four-reader trials per build, A acce
 | 4 | B | 102.2 | 41.19 | 102.2 |
 
 Four append controls per build gave median rates of 382.1 and 378.9 writes/s, with ranges of 378.9–390.8 and 366.6–383.2. Four controls are insufficient for a throughput conclusion. The full-store controls without readers or queue scrapes between seed and upload admitted all requests. This workload exercises distinct missing blobs. A near-full store receiving duplicates or heavily shared uploads can lose grouping opportunities and needs separate measurement.
+
+### Sharded mirrors
+
+On Linux, install Node 24 dependencies with npm ci and use Bazel 7.6.1. From the repository root run the following checks with fresh disposable directories created by the fixtures.
+
+    cargo test --locked --manifest-path native/service/Cargo.toml
+    cargo build --locked --manifest-path native/service/Cargo.toml
+    node scripts/native-cluster.mjs native/service/target/debug/forge-service
+    python3 test/bazel/check.py native/service/target/debug/forge-service --cluster
+
+The wire test runs two shards with three owner processes each. It checks placement directly on every member, batch ordering, duplicates, invalid items, cross-shard actions, partial commits and ByteStream ranges. Stop a member before a write and again after earlier members can commit. A degraded read must return verified bytes and a failed action update must leave the old result available. Restart on the original ports, exercise an immutable retry and verify persistence after router restart. Corrupt stopped disposable replicas one at a time. Check fallback, refusal to repair corruption, and no successful frames when every copy is damaged. The Bazel fixture uses separate output bases for cold, warm, output group and edited-input builds.
+
+For manual recovery of a known missing immutable blob on the [static layout](decisions/0007-sharded-mirrors.md), keep all owners running and use the existing action directory, exact lowercase SHA-256 and decimal size.
+
+    forge-service repair "$ACTION_DIR" "$HASH" "$SIZE"
+
+The count reports verified repairs. A second run on three healthy copies prints `repaired=0`. The tool checks the placement file independently. Investigate a mismatched layout, unavailable peer or corrupt payload before repeating. Never remove the placement file to force a new layout.

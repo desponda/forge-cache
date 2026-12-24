@@ -1,5 +1,6 @@
-"""Linux, Bazel 7.6.1 on PATH. Run python3 check.py PATH_TO_FORGE_SERVICE."""
+"""Linux, Bazel 7.6.1 on PATH. Run python3 check.py PATH_TO_FORGE_SERVICE [--cluster]."""
 import argparse
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import select
 import shutil
 import subprocess
 import tempfile
+import time
 
 HERE = Path(__file__).resolve().parent
 APPS = {"admin", "shop", "isolated"}
@@ -71,6 +73,31 @@ def build(root, addr, phase, misses, index=False):
     print(f"{phase}: {len(seen) - len(misses)} remote hits, {len(misses)} executions", flush=True)
 
 
+def stop(server):
+    try:
+        server.kill()
+        server.wait(timeout=5)
+    finally:
+        server.stdout.close()
+
+
+def address(server):
+    # A partial line must not turn a startup timeout into a blocking readline.
+    deadline = time.monotonic() + 10
+    line = bytearray()
+    while not line.endswith(b"\n"):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([server.stdout], [], [], remaining)[0]:
+            raise TimeoutError("cache failed to start")
+        data = os.read(server.stdout.fileno(), 32)
+        if not data or len(line) + len(data) > 32:
+            raise RuntimeError("invalid cache startup output")
+        line.extend(data)
+    addr = line.decode("ascii").strip()
+    assert re.fullmatch(r"127\.0\.0\.1:[1-9][0-9]{0,4}", addr), addr
+    return addr
+
+
 def run(root, binary):
     workspace = root / "fixture"
     workspace.mkdir()
@@ -79,33 +106,40 @@ def run(root, binary):
     (workspace / "WORKSPACE").write_text('workspace(name = "bundle_fixture")\n')
     for name in sorted(APPS | {"shared"}):
         (workspace / (name + ".js")).write_text(f"// {name} version one\n")
-    store = root / "store"
-    store.mkdir()
     env = {k: v for k, v in os.environ.items() if not k.startswith("FORGE_")}
-    with subprocess.Popen([binary, store, "0"], cwd=root, env=env, stdout=subprocess.PIPE) as server:
-        try:
-            if not select.select([server.stdout], [], [], 10)[0]:
-                raise TimeoutError("cache failed to start")
-            addr = server.stdout.readline().decode().strip()
-            assert re.fullmatch(r"127\.0\.0\.1:[1-9][0-9]{0,4}", addr), addr
-            build(root, addr, "cold", {app + ".bundle" for app in APPS})
-            build(root, addr, "warm", set())
-            build(root, addr, "extended", {app + ".sources" for app in APPS}, True)
-            build(root, addr, "extended-warm", set(), True)
-            (workspace / "admin.js").write_text("// admin v2\n")
-            build(root, addr, "leaf", {"admin.bundle", "admin.sources"}, True)
-            (workspace / "shared.js").write_text("// shared changed\n")
-            build(root, addr, "shared", {"admin.bundle", "shop.bundle", "admin.sources", "shop.sources"}, True)
-            assert server.poll() is None
-        finally:
-            server.kill()
-            server.wait(timeout=5)
+    servers = []
+    with ExitStack() as stack:
+        def start(name, shards=()):
+            store = root / name
+            store.mkdir()
+            command = [binary, "cluster", store, "0", *shards] if shards else [binary, store, "0"]
+            server = subprocess.Popen(command, cwd=root, env=env, stdout=subprocess.PIPE)
+            stack.callback(stop, server)
+            servers.append(server)
+            return address(server)
+
+        if args.cluster:
+            ports = [start(f"owner-{i}").split(":")[1] for i in range(6)]
+            addr = start("actions", [",".join(ports[:3]), ",".join(ports[3:])])
+        else:
+            addr = start("store")
+
+        build(root, addr, "cold", {app + ".bundle" for app in APPS})
+        build(root, addr, "warm", set())
+        build(root, addr, "extended", {app + ".sources" for app in APPS}, True)
+        build(root, addr, "extended-warm", set(), True)
+        (workspace / "admin.js").write_text("// admin v2\n")
+        build(root, addr, "leaf", {"admin.bundle", "admin.sources"}, True)
+        (workspace / "shared.js").write_text("// shared changed\n")
+        build(root, addr, "shared", {"admin.bundle", "shop.bundle", "admin.sources", "shop.sources"}, True)
+        assert all(server.poll() is None for server in servers)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--jobs", type=int, choices=[1, 3], default=3)
+    parser.add_argument("--cluster", action="store_true", help="use two shards with three owners each")
     args = parser.parse_args()
     if not __debug__:
         parser.error("Python assertions must be enabled")

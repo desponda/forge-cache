@@ -8,7 +8,7 @@ use prost::Message;
 use std::collections::HashSet;
 use tonic::{Request, Response, Status};
 
-fn action_key(digest: Option<&api::Digest>) -> Result<([u8; 32], u64), Status> {
+pub(crate) fn action_key(digest: Option<&api::Digest>) -> Result<([u8; 32], u64), Status> {
     parse(digest.ok_or_else(|| Status::invalid_argument("missing action digest"))?)
 }
 
@@ -17,7 +17,7 @@ fn missing() -> Status {
 }
 
 // Bound the work of checking a hot action even when output references repeat.
-fn dependencies(result: &ActionResult) -> Result<HashSet<([u8; 32], u64)>, Status> {
+pub(crate) fn dependencies(result: &ActionResult) -> Result<HashSet<([u8; 32], u64)>, Status> {
     if !result.output_directories.is_empty() || result.output_files.len() > ITEMS {
         return Err(missing());
     }
@@ -101,20 +101,7 @@ impl ActionCache for Cache {
         let result = r
             .action_result
             .ok_or_else(|| Status::invalid_argument("missing action result"))?;
-        if !result.output_directories.is_empty() {
-            return Err(Status::unimplemented(
-                "directory output verification unavailable",
-            ));
-        }
-        if result.encoded_len() > ACTION_LIMIT || result.output_files.len() > ITEMS {
-            return Err(Status::resource_exhausted("action result exceeds limits"));
-        }
-        if !result.stdout_raw.is_empty()
-            || !result.stderr_raw.is_empty()
-            || result.output_files.iter().any(|f| !f.contents.is_empty())
-        {
-            return Err(Status::invalid_argument("upload output bytes to CAS"));
-        }
+        validate_result(&result)?;
         self.run(move |store| {
             let bytes = result.encode_to_vec();
             let mut db = store
@@ -132,4 +119,22 @@ impl ActionCache for Cache {
         })
         .await
     }
+}
+
+pub(crate) fn validate_result(result: &ActionResult) -> Result<(), Status> {
+    if !result.output_directories.is_empty() {
+        return Err(Status::unimplemented(
+            "directory output verification unavailable",
+        ));
+    }
+    if result.encoded_len() > ACTION_LIMIT || result.output_files.len() > ITEMS {
+        return Err(Status::resource_exhausted("action result exceeds limits"));
+    }
+    if !result.stdout_raw.is_empty()
+        || !result.stderr_raw.is_empty()
+        || result.output_files.iter().any(|f| !f.contents.is_empty())
+    {
+        return Err(Status::invalid_argument("upload output bytes to CAS"));
+    }
+    Ok(())
 }

@@ -1,0 +1,286 @@
+use super::Cluster;
+use crate::{
+    ContentAddressableStorage,
+    api::{
+        self, batch_read_blobs_response::Response as ReadItem,
+        batch_update_blobs_response::Response as WriteItem,
+    },
+    batch,
+    frontend::forward_until,
+    parse, scope, status,
+};
+use prost::bytes::Bytes;
+use sha2::{Digest, Sha256};
+use std::{collections::HashSet, time::Duration};
+use tokio::time::Instant;
+use tonic::{Code, Request, Response, Status};
+
+fn deadline() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
+fn malformed() -> Status {
+    Status::data_loss("inconsistent replica response")
+}
+
+fn failure(code: Code) -> Option<crate::rpc::Status> {
+    status(Some(Status::new(code, "replica operation failed")))
+}
+
+fn code(result: Option<&crate::rpc::Status>) -> Code {
+    result.map_or(Code::Ok, |s| Code::from_i32(s.code))
+}
+
+fn verify_read(expected: &api::Digest, item: ReadItem) -> Result<Bytes, Code> {
+    if item.digest.as_ref() != Some(expected) || item.compressor != 0 {
+        return Err(Code::DataLoss);
+    }
+    let outcome = code(item.status.as_ref());
+    if outcome != Code::Ok {
+        return Err(if item.data.is_empty() {
+            outcome
+        } else {
+            Code::DataLoss
+        });
+    }
+    let (key, size) = parse(expected).map_err(|_| Code::DataLoss)?;
+    if size != item.data.len() as u64 || <[u8; 32]>::from(Sha256::digest(&item.data)) != key {
+        return Err(Code::DataLoss);
+    }
+    Ok(item.data)
+}
+
+impl Cluster {
+    fn groups(&self) -> Vec<Vec<usize>> {
+        vec![Vec::new(); self.shards.len()]
+    }
+}
+
+#[tonic::async_trait]
+impl ContentAddressableStorage for Cluster {
+    async fn find_missing_blobs(
+        &self,
+        request: Request<api::FindMissingBlobsRequest>,
+    ) -> Result<Response<api::FindMissingBlobsResponse>, Status> {
+        let r = request.into_inner();
+        scope(&r.instance_name, r.digest_function, r.blob_digests.len())?;
+        let keys = r
+            .blob_digests
+            .iter()
+            .map(parse)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut groups = self.groups();
+        for (i, (key, _)) in keys.iter().enumerate() {
+            groups[self.shard(key)].push(i);
+        }
+        // A partial write must remain visible as missing, so that a client
+        // can safely resubmit the immutable bytes to the complete set.
+        let mut missing = HashSet::new();
+        for (peers, positions) in self.shards.iter().zip(groups) {
+            if positions.is_empty() {
+                continue;
+            }
+            let requested: HashSet<_> = positions.iter().map(|&i| keys[i]).collect();
+            for peer in peers {
+                let query = api::FindMissingBlobsRequest {
+                    digest_function: 1,
+                    blob_digests: positions
+                        .iter()
+                        .map(|&i| r.blob_digests[i].clone())
+                        .collect(),
+                    ..Default::default()
+                };
+                let result = forward_until(peer.cas()?.find_missing_blobs(query), deadline())
+                    .await?
+                    .into_inner();
+                for digest in result.missing_blob_digests {
+                    let key = parse(&digest).map_err(|_| malformed())?;
+                    if !requested.contains(&key) {
+                        return Err(malformed());
+                    }
+                    missing.insert(key);
+                }
+            }
+        }
+        let missing_blob_digests = r
+            .blob_digests
+            .into_iter()
+            .zip(keys)
+            .filter_map(|(d, k)| missing.contains(&k).then_some(d))
+            .collect();
+        Ok(Response::new(api::FindMissingBlobsResponse {
+            missing_blob_digests,
+        }))
+    }
+
+    async fn batch_update_blobs(
+        &self,
+        request: Request<api::BatchUpdateBlobsRequest>,
+    ) -> Result<Response<api::BatchUpdateBlobsResponse>, Status> {
+        let r = request.into_inner();
+        scope(&r.instance_name, r.digest_function, r.requests.len())?;
+        batch(r.requests.iter().filter_map(|item| item.digest.as_ref()))?;
+        let mut groups = self.groups();
+        let mut responses = Vec::with_capacity(r.requests.len());
+        for (i, item) in r.requests.iter().enumerate() {
+            let digest = item.digest.clone().unwrap_or_default();
+            let outcome = match parse(&digest) {
+                Ok((key, size))
+                    if size == item.data.len() as u64
+                        && item.compressor == 0
+                        && <[u8; 32]>::from(Sha256::digest(&item.data)) == key =>
+                {
+                    groups[self.shard(&key)].push(i);
+                    None
+                }
+                _ => failure(Code::InvalidArgument),
+            };
+            responses.push(WriteItem {
+                digest: Some(digest),
+                status: outcome,
+            });
+        }
+        // One bounded sub-batch at a time. A failed RPC can leave earlier
+        // replicas committed. Only three matching successes produce OK.
+        for (peers, mut positions) in self.shards.iter().zip(groups) {
+            for peer in peers {
+                if positions.is_empty() {
+                    break;
+                }
+                let query = api::BatchUpdateBlobsRequest {
+                    digest_function: 1,
+                    requests: positions.iter().map(|&i| r.requests[i].clone()).collect(),
+                    ..Default::default()
+                };
+                let result = forward_until(peer.cas()?.batch_update_blobs(query), deadline())
+                    .await?
+                    .into_inner();
+                if result.responses.len() != positions.len() {
+                    return Err(malformed());
+                }
+                for (&i, item) in positions.iter().zip(result.responses) {
+                    if item.digest != responses[i].digest {
+                        return Err(malformed());
+                    }
+                    let c = code(item.status.as_ref());
+                    if c != Code::Ok {
+                        responses[i].status = failure(c);
+                    }
+                }
+                positions.retain(|&i| responses[i].status.is_none());
+            }
+        }
+        Ok(Response::new(api::BatchUpdateBlobsResponse { responses }))
+    }
+
+    async fn batch_read_blobs(
+        &self,
+        request: Request<api::BatchReadBlobsRequest>,
+    ) -> Result<Response<api::BatchReadBlobsResponse>, Status> {
+        let r = request.into_inner();
+        scope(&r.instance_name, r.digest_function, r.digests.len())?;
+        batch(r.digests.iter())?;
+        let mut groups = self.groups();
+        let mut outcomes = vec![Err(Code::NotFound); r.digests.len()];
+        for (i, d) in r.digests.iter().enumerate() {
+            match parse(d) {
+                Ok((key, _)) => groups[self.shard(&key)].push(i),
+                Err(error) => outcomes[i] = Err(error.code()),
+            }
+        }
+        for (peers, mut positions) in self.shards.iter().zip(groups) {
+            for peer in peers {
+                if positions.is_empty() {
+                    break;
+                }
+                let query = api::BatchReadBlobsRequest {
+                    digest_function: 1,
+                    digests: positions.iter().map(|&i| r.digests[i].clone()).collect(),
+                    ..Default::default()
+                };
+                let result = forward_until(peer.cas()?.batch_read_blobs(query), deadline()).await;
+                let mut replies = match result {
+                    Ok(reply) => {
+                        let items = reply.into_inner().responses;
+                        if items.len() == positions.len() {
+                            Ok(items.into_iter())
+                        } else {
+                            Err(Code::DataLoss)
+                        }
+                    }
+                    Err(error) => Err(error.code()),
+                };
+                for &i in &positions {
+                    let next = match &mut replies {
+                        Ok(items) => verify_read(&r.digests[i], items.next().unwrap()),
+                        Err(c) => Err(*c),
+                    };
+                    // Never downgrade a detected integrity failure to a miss.
+                    if next.is_ok()
+                        || (next != Err(Code::NotFound) && outcomes[i] != Err(Code::DataLoss))
+                    {
+                        outcomes[i] = next;
+                    }
+                }
+                positions.retain(|&i| outcomes[i].is_err());
+            }
+        }
+        let responses = r
+            .digests
+            .into_iter()
+            .zip(outcomes)
+            .map(|(digest, outcome)| {
+                let (data, status) = match outcome {
+                    Ok(bytes) => (bytes, None),
+                    Err(c) => (Bytes::new(), failure(c)),
+                };
+                ReadItem {
+                    digest: Some(digest),
+                    data,
+                    compressor: 0,
+                    status,
+                }
+            })
+            .collect();
+        Ok(Response::new(api::BatchReadBlobsResponse { responses }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_ok_status_never_substitutes_for_content_and_identity() {
+        let digest = api::Digest {
+            hash: format!("{:x}", Sha256::digest(b"good")),
+            size_bytes: 4,
+        };
+        let valid = ReadItem {
+            digest: Some(digest.clone()),
+            data: Bytes::from_static(b"good"),
+            ..Default::default()
+        };
+        assert_eq!(verify_read(&digest, valid.clone()).unwrap(), "good");
+        for bad in [
+            ReadItem {
+                data: Bytes::from_static(b"bad!"),
+                ..valid.clone()
+            },
+            ReadItem {
+                digest: None,
+                ..valid.clone()
+            },
+            ReadItem {
+                compressor: 1,
+                ..valid.clone()
+            },
+            ReadItem {
+                status: failure(Code::NotFound),
+                ..valid.clone()
+            },
+        ] {
+            assert_eq!(verify_read(&digest, bad), Err(Code::DataLoss));
+        }
+    }
+}

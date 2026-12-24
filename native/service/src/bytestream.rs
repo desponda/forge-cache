@@ -29,7 +29,7 @@ pub(crate) async fn transfer(
         .map_err(|_| busy())
 }
 
-fn resource(name: &str, upload: bool) -> Result<([u8; 32], u64), Status> {
+pub(crate) fn resource(name: &str, upload: bool) -> Result<([u8; 32], u64), Status> {
     if name.len() > 4096 {
         return Err(Status::resource_exhausted("resource name too long"));
     }
@@ -58,8 +58,8 @@ fn resource(name: &str, upload: bool) -> Result<([u8; 32], u64), Status> {
 pub(crate) const FRAME: usize = 64 * 1024;
 
 pub(crate) struct ReadRange {
-    key: [u8; 32],
-    size: u64,
+    pub(crate) key: [u8; 32],
+    pub(crate) size: u64,
     pub start: u64,
     pub end: u64,
 }

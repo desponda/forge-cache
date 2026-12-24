@@ -1,0 +1,265 @@
+//! Static, trusted loopback deployment. Only immutable CAS is mirrored.
+//! Mutable action keys have one fenced local authority per configuration.
+mod actions;
+mod cas;
+mod repair;
+mod stream;
+
+use super::{Capabilities, Frontend, api, owner};
+use crate::{Cache, scope};
+use std::{
+    collections::HashSet,
+    error::Error,
+    fs::{self, File},
+    io::{self, Read, Seek, Write},
+    net::Ipv4Addr,
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::net::TcpListener;
+use tonic::{Request, Response, Status, transport::Channel};
+
+type Ports = [u16; 3];
+
+#[derive(Clone)]
+struct Cluster {
+    shards: Arc<Vec<[Frontend; 3]>>,
+    actions: Cache,
+}
+
+fn layout(args: &[String], listener: u16) -> Result<Vec<Ports>, Box<dyn Error>> {
+    if !args.len().is_power_of_two() || args.len() > 8 {
+        return Err("expected 1, 2, 4 or 8 shard triples".into());
+    }
+    let mut seen = HashSet::new();
+    let mut shards = Vec::new();
+    for arg in args {
+        let mut peers = [0; 3];
+        let mut fields = arg.split(',');
+        for port in &mut peers {
+            *port = fields
+                .next()
+                .ok_or("expected three replica ports")?
+                .parse()?;
+            if *port == 0 || *port == listener || !seen.insert(*port) {
+                return Err(
+                    "replica ports must be distinct, nonzero and external to the router".into(),
+                );
+            }
+        }
+        if fields.next().is_some() {
+            return Err("expected exactly three replica ports".into());
+        }
+        shards.push(peers);
+    }
+    Ok(shards)
+}
+
+fn manifest(shards: &[Ports]) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let body = format!("forge-static-v1\n{}\n", serde_json::to_string(shards)?);
+    Ok(format!("{body}{:x}\n", Sha256::digest(body.as_bytes())))
+}
+
+// Never silently remap a live action namespace. Creation is exclusive and
+// an incomplete manifest fails closed. The action store locks its segment.
+fn bind_layout(dir: &Path, shards: &[Ports]) -> io::Result<()> {
+    bind_layout_with(dir, shards, File::sync_all)
+}
+
+fn bind_layout_with(
+    dir: &Path,
+    shards: &[Ports],
+    sync: impl Fn(&File) -> io::Result<()>,
+) -> io::Result<()> {
+    let path = dir.join("placement.v1");
+    let expected = manifest(shards)?;
+    let file = if path.try_exists()? {
+        if !path.symlink_metadata()?.is_file() {
+            return Err(io::Error::other("invalid cluster placement file"));
+        }
+        File::open(&path)?
+    } else {
+        if fs::read_dir(dir)?.next().is_some() {
+            return Err(io::Error::other("expected a fresh cluster directory"));
+        }
+        let mut file = File::create_new(&path)?;
+        file.write_all(expected.as_bytes())?;
+        file.rewind()?;
+        file
+    };
+    let mut bytes = Vec::new();
+    (&file)
+        .take(expected.len() as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes != expected.as_bytes() {
+        return Err(io::Error::other("cluster placement changed or incomplete"));
+    }
+    // A crashed creator can leave matching bytes visible in the page
+    // cache without having synced either the file or its directory.
+    sync(&file)?;
+    sync(&File::open(dir)?)
+}
+
+pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), Box<dyn Error>> {
+    for key in [
+        "FORGE_RETENTION",
+        "FORGE_TRACK_OWNERS",
+        "FORGE_SHARE_READS",
+        "FORGE_INVENTORY_PORT",
+    ] {
+        if std::env::var_os(key).is_some() {
+            return Err(format!("{key} is unsupported on cluster routers").into());
+        }
+    }
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+    let address = listener.local_addr()?;
+    let ports = layout(groups, address.port())?;
+    bind_layout(Path::new(dir), &ports)?;
+    let mut store = crate::open_local_store(dir)?;
+    let (notify, failed) = tokio::sync::oneshot::channel();
+    store.on_commit_failure(move || {
+        let _ = notify.send(());
+    });
+    let peers = connect(ports)?;
+    let router = Cluster {
+        shards: Arc::new(peers),
+        actions: Cache::new(store),
+    };
+    println!("{address}");
+    tokio::select! {
+        result = crate::serve(listener, router, false) => Ok(result?),
+        Ok(()) = failed => Err("uncertain action commit, restart required".into()),
+    }
+}
+
+fn connect(ports: Vec<Ports>) -> Result<Vec<[Frontend; 3]>, Box<dyn Error>> {
+    let mut peers = Vec::new();
+    let mut pools: Option<Frontend> = None;
+    for group in ports {
+        let mut triple = Vec::new();
+        for port in group {
+            let endpoint = Channel::from_shared(format!("http://127.0.0.1:{port}"))?
+                .buffer_size(8)
+                .connect_timeout(Duration::from_secs(2));
+            let owner = owner::Owner::new(endpoint, port);
+            // Every destination shares the same body and transfer budgets.
+            let mut peer = match &pools {
+                None => Frontend::new(owner, false),
+                Some(first) => Frontend {
+                    owner,
+                    ..first.clone()
+                },
+            };
+            peer.replica = true;
+            pools.get_or_insert_with(|| peer.clone());
+            triple.push(peer);
+        }
+        peers.push(triple.try_into().map_err(|_| "incomplete replica set")?);
+    }
+    Ok(peers)
+}
+
+pub(crate) async fn repair_one(
+    dir: &str,
+    key: [u8; 32],
+    size: u64,
+) -> Result<usize, Box<dyn Error>> {
+    let path = Path::new(dir).join("placement.v1");
+    if !path.symlink_metadata()?.is_file() {
+        return Err("expected a cluster placement file".into());
+    }
+    let mut text = String::new();
+    File::open(&path)?.take(1025).read_to_string(&mut text)?;
+    if text.len() > 1024 {
+        return Err("invalid placement length".into());
+    }
+    let ports: Vec<Ports> = serde_json::from_str(text.lines().nth(1).ok_or("missing layout")?)?;
+    let args: Vec<_> = ports
+        .iter()
+        .map(|[a, b, c]| format!("{a},{b},{c}"))
+        .collect();
+    let validated = layout(&args, 0)?;
+    if text != manifest(&validated)? {
+        return Err("invalid placement revision or checksum".into());
+    }
+    let group = validated[shard_for(&key, validated.len())];
+    let members = connect(vec![group])?;
+    Ok(repair::repair(&members[0], key, size).await?)
+}
+
+fn shard_for(key: &[u8; 32], groups: usize) -> usize {
+    usize::from(key[0]) % groups
+}
+
+impl Cluster {
+    fn shard(&self, key: &[u8; 32]) -> usize {
+        shard_for(key, self.shards.len())
+    }
+
+    fn peers(&self, key: &[u8; 32]) -> &[Frontend] {
+        &self.shards[self.shard(key)]
+    }
+
+    fn transport(&self) -> &Frontend {
+        &self.shards[0][0]
+    }
+}
+
+#[tonic::async_trait]
+impl Capabilities for Cluster {
+    async fn get_capabilities(
+        &self,
+        request: Request<api::GetCapabilitiesRequest>,
+    ) -> Result<Response<api::ServerCapabilities>, Status> {
+        scope(&request.get_ref().instance_name, 0, 0)?;
+        Ok(Response::new(crate::capabilities()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn interrupted_creation_requires_both_syncs_even_for_matching_bytes() {
+        use std::cell::Cell;
+        for fail_at in [1, 2] {
+            let dir = crate::cas_dir::Dir::new();
+            let ports = [[1, 2, 3]];
+            for _ in 0..2 {
+                let calls = Cell::new(0);
+                let result = bind_layout_with(&dir.0, &ports, |file| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(file.metadata()?.is_dir(), calls.get() == 2);
+                    if calls.get() == fail_at {
+                        return Err(io::Error::other("injected sync error"));
+                    }
+                    file.sync_all()
+                });
+                assert!(result.is_err());
+                assert_eq!(calls.get(), fail_at);
+            }
+            bind_layout(&dir.0, &ports).unwrap();
+        }
+    }
+
+    #[test]
+    fn topology_requires_complete_disjoint_mirrors_and_stable_order() {
+        for invalid in ["1,2", "1,2,3,4", "0,2,3", "1,1,3", "1,2,7"] {
+            assert!(layout(&[invalid.into()], 7).is_err());
+        }
+        let valid = ["1,2,3".into(), "4,5,6".into()];
+        let ports = layout(&valid, 7).unwrap();
+        assert!(layout(&[valid[0].clone(), valid[0].clone()], 7).is_err());
+        assert!(layout(&[], 7).is_err());
+        let dir = crate::cas_dir::Dir::new();
+        bind_layout(&dir.0, &ports).unwrap();
+        bind_layout(&dir.0, &ports).unwrap();
+        let mut changed = ports;
+        changed.reverse();
+        assert!(bind_layout(&dir.0, &changed).is_err());
+        fs::write(dir.0.join("placement.v1"), b"forge-static-v1").unwrap();
+        assert!(bind_layout(&dir.0, &changed).is_err());
+    }
+}

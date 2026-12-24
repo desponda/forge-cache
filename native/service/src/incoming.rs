@@ -247,3 +247,6 @@ mod admission;
 pub(crate) use admission::{AdmissionLayer, charge_body};
 #[cfg(test)]
 mod admission_tests;
+
+// Trusted loopback role check, never an authorization credential.
+pub(crate) const REPLICA: &str = "x-forge-static-replica-v1";
