@@ -348,7 +348,7 @@ fn replace_byte(path: &Path, offset: u64, expected: u8, replacement: u8) {
     file.sync_data().unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_action_checks_reverify_warm_owner_bytes_and_recover_after_restart() {
     timeout(Duration::from_secs(90), async {
         let mut cluster = Cluster::new(true);
@@ -520,7 +520,7 @@ impl ContentVerifier for MalformedVerifier {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_verification_success_cannot_replace_an_action_even_in_two_ack_mode() {
     timeout(Duration::from_secs(90), async {
         let mut cluster = Cluster::new(true);
@@ -591,7 +591,7 @@ async fn malformed_verification_success_cannot_replace_an_action_even_in_two_ack
     .expect("malformed verifier fixture deadline");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn verifier_default_and_mixed_owner_versions_preserve_action_and_cas_contracts() {
     timeout(Duration::from_secs(90), async {
         let mut cluster = Cluster::new(false);

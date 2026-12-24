@@ -4,6 +4,8 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+[Owner-local verification](VERIFY_LOAD.md) targets action validation traffic. Before wider rollout measure concurrent actions on persistent volumes, small-object CPU cost, recovery during rolling upgrades and an authenticated multi-host design. The local identity header cannot establish trust across hosts.
+
 [Streaming router checks](ROUTER_MEMORY.md) cut memory for cold slices and action validation. Full owner responses still cross the transport. Measure that cost and the small warm latency regression separately.
 
 [Cold partial reads](COLD_RSS.md) release the large owner allocation and [repeated chunks](REPEAT_EXTENT.md) need fewer reads. Measure router retention during authenticated reads and action checks next.

@@ -33,3 +33,16 @@ Use all measured pairs to report medians and ranges. A same-binary trial with th
 ## Local smoke evidence
 
 The quick profile and eight unit tests passed in a private ARM64 Linux 7.3.9 VM on tmpfs. The smoke used release service revision `112b6b2b3f31e0cefe3b840fee2af2987c1ca741`, which predates owner-local verification. Both trials therefore exercised streaming. Each verified four publications, four lookups, the missing-output refusal and six owner copies. The loopback-only sampler reported about 202 MB RX for publication and 67.4 MB RX for lookup in each trial. This establishes fixture and counter behavior. A release binary with the owner and authority changes is required to measure the opt-in effect.
+
+## Integrated paired trials
+
+On ARM64 Linux 7.3.9, four vCPUs, tmpfs, Rust 1.101.0, run the default command with `--isolated-loopback`. The integrated service build used the production changes in this PR over `9b8bce6` (release SHA-256 `b65edea34707aa3f453707a3992e885f3fd60aaabd88f6a954884506d9cb69c4`). All ten trials verified their actions, missing-output rejection and replica contents. Each cell shows median (minimum–maximum) across five trials per mode. RX and ticks cover 16 requests per phase.
+
+| Phase | RX bytes | p50 ms | p95 ms | Authority ticks | Sum of owner ticks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Publish streamed | 809558079 (809531870–809578488) | 171.31 (170.35–172.24) | 174.23 (172.93–176.42) | 157 (156–157) | 165 (162–166) |
+| Publish local | 58502 (58306–58814) | 160.30 (159.58–161.20) | 170.29 (163.27–206.12) | 0 (0–0) | 257 (256–268) |
+| Lookup streamed | 269881928 (269878548–269886010) | 57.37 (56.64–57.90) | 58.26 (57.09–73.89) | 52 (52–54) | 55 (53–58) |
+| Lookup local | 24651 (24507–24755) | 53.46 (53.34–53.73) | 57.19 (55.17–60.75) | 0 (0–1) | 86 (84–88) |
+
+The traffic reduction did not remove payload reads. Owner CPU increased by about 56% in each phase. Zero ticks reflects sampling resolution. Worst observed publication latency rose from 176.42 to 206.12 ms. Keep the mode opt-in and test saturated owners with unrelated reads before changing defaults.

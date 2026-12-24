@@ -13,6 +13,8 @@ flowchart TD
 
 ## Static cluster mode
 
+The authority can [ask trusted owners to verify action dependencies](decisions/0011-owner-verification.md) in place. Each successful check covers one exact digest and length for one operation. The authority still owns mutable action state. Data reads continue to verify received bytes.
+
 A [streaming router](ROUTER_MEMORY.md) hashes the full cold response while retaining the requested interval and up to 256 block digests. Each replica attempt starts fresh. Only clean EOF with exact length and digest publishes a proof. Action dependency checks consume the complete stream with zero retained output bytes.
 
 [Cluster edges](EDGE.md) share the placement lock through shutdown. A same-UID local status socket confirms an enrolled authority at startup. Action RPCs carry a pin binding directory device and inode, port, base placement, generation and ordered membership. Existing edges require all three CAS writes and keep no repair ledger. A stopped authority prevents action service and new edge starts.

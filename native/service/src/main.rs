@@ -15,6 +15,7 @@ mod flights;
 mod frontend;
 mod incoming;
 mod inventory;
+mod local_verify;
 mod metrics;
 mod migration;
 mod probe;
@@ -522,6 +523,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("FORGE_TRACK_OWNERS must be 0 or 1".into()),
     };
     let policy = backend::policy(std::env::var_os("FORGE_RETENTION").as_deref())?;
+    let local_verify = local_verification()?;
+    if local_verify && policy.is_some() {
+        return Err("local verification requires a standard owner".into());
+    }
     let prefill = match limit("FORGE_PREFILL_SOURCE", 0)? {
         0 => false,
         1 if policy.is_none() => true,
@@ -606,13 +611,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         startup.emit();
         println!("{address}");
     }
-    let catalog = prefill.then(|| migration::Catalog::new(cache.clone()));
+    let services = OwnerServices {
+        catalog: prefill.then(|| migration::Catalog::new(cache.clone())),
+        verifier: replica
+            .as_ref()
+            .filter(|_| local_verify)
+            .map(|id| local_verify::Verifier::new(cache.clone(), id.clone())),
+    };
     let server = serve(
         shutdown,
         listener,
         cache,
         incoming::AdmissionLayer::new(replica),
-        catalog,
+        Some(services),
     );
     // A listening socket would keep passing TCP readiness on an unusable index.
     tokio::select! {
@@ -622,12 +633,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+fn local_verification() -> Result<bool, Box<dyn std::error::Error>> {
+    match limit("FORGE_LOCAL_VERIFY", 0)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err("FORGE_LOCAL_VERIFY must be 0 or 1".into()),
+    }
+}
+
+#[derive(Default)]
+struct OwnerServices {
+    catalog: Option<migration::Catalog>,
+    verifier: Option<local_verify::Verifier>,
+}
+
 async fn serve<T>(
     shutdown: shutdown::Shutdown,
     listener: TcpListener,
     cache: T,
     admission: incoming::AdmissionLayer,
-    catalog: Option<migration::Catalog>,
+    owner: Option<OwnerServices>,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
     T: ContentAddressableStorage
@@ -636,6 +661,7 @@ where
         + wire::google::bytestream::byte_stream_server::ByteStream
         + Clone,
 {
+    let OwnerServices { catalog, verifier } = owner.unwrap_or_default();
     let routes = Server::builder()
         .layer(admission)
         .layer(tower::util::MapRequestLayer::new(
@@ -654,6 +680,11 @@ where
             api::action_cache_server::ActionCacheServer::new(cache.clone())
                 .max_decoding_message_size(2 << 20),
         )
+        .add_optional_service(verifier.map(|service| {
+            wire::forge::migration::v1::content_verifier_server::ContentVerifierServer::new(service)
+                .max_decoding_message_size(64)
+                .max_encoding_message_size(64)
+        }))
         .add_optional_service(catalog.map(|service| {
             wire::forge::migration::v1::migration_server::MigrationServer::new(service)
                 .max_decoding_message_size(64)

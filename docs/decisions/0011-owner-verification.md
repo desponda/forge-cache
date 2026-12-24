@@ -1,0 +1,15 @@
+# Verify action outputs where they are stored
+
+## Decision
+
+Keep streamed verification as the default. On trusted loopback, set `FORGE_LOCAL_VERIFY=1` on every standard owner first, then on the cluster authority. Leave it unset on edges, forwarding frontends and retaining stores. Reverse the rollout order to disable. An old owner can still serve data but lacks the private verification method. A strict publication requiring that owner will fail. A lookup may try another replica.
+
+A cache hit needs evidence that outputs still exist intact. Streaming complete outputs through the authority spends bandwidth to discard them. A presence query cannot detect corruption. Reusing a previous result could hide a subsequent change. Instead, each owner performs a fresh full store check under a shared read lock and the existing blocking worker limit. Cancellation does not release the worker early. This acquires no lease beyond the check.
+
+The authority sends a pinned unary request with a 64-byte message limit in each direction under the existing transfer and outbound budgets. It accepts one matching member header and the exact digest and length. The header catches accidental misrouting. A dishonest peer could echo the request, so this protocol requires trusted processes. Never treat the reply as proof of received blob bytes.
+
+Publication still checks all required replicas and persists repair obligations with a degraded update. A malformed success is a hard failure. There is no automatic streaming downgrade. A lookup needs one valid replica per dependency. Public ByteStream reads, CAS writes and migration are unchanged.
+
+## Evaluation
+
+[Paired trials](../VERIFY_LOAD.md) track interface traffic, CPU placement and latency separately. This shifts work onto the owners. Keep the mode optional pending concurrent and persistent-storage trials.

@@ -40,6 +40,37 @@ pub(super) async fn read_peer(
     Ok(())
 }
 
+// The trusted owner performs a fresh whole-object verification. A compact
+// receipt is valid for this one dependency only. Never use it for blob data.
+async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, Status> {
+    use crate::wire::forge::migration::v1::{
+        Entry, content_verifier_client::ContentVerifierClient,
+    };
+    let expected = peer
+        .replica
+        .as_ref()
+        .ok_or_else(|| Status::failed_precondition("verification requires a pinned owner"))?;
+    let mut client = ContentVerifierClient::new(peer.unary_channel()?)
+        .max_decoding_message_size(64)
+        .max_encoding_message_size(64);
+    let request = Entry {
+        digest: plan.key.to_vec(),
+        size: plan.size as u64,
+    };
+    let reply =
+        crate::frontend::owner_reply(client.verify(request), Instant::now() + PEER_TIMEOUT).await?;
+    let values = reply.metadata().get_all(crate::incoming::REPLICA);
+    let mut ids = values.iter();
+    if ids.next().map(|v| v.as_bytes()) != Some(expected.as_bytes())
+        || ids.next().is_some()
+        || reply.get_ref().digest != plan.key
+        || reply.get_ref().size != plan.size as u64
+    {
+        return Err(Status::data_loss("invalid owner verification receipt"));
+    }
+    Ok(ReadAttempt::Verified)
+}
+
 async fn read_attempt(
     peer: &Frontend,
     plan: &Plan,
@@ -185,7 +216,11 @@ impl Cluster {
         if let Some(metrics) = self.mirror_metrics(group) {
             metrics.peers[member].read_attempts.add(1);
         }
-        read_attempt(&self.shards[group][member], plan, bytes, first_budget).await
+        let peer = &self.shards[group][member];
+        if plan.at_owner {
+            return verify_at_owner(peer, plan).await;
+        }
+        read_attempt(peer, plan, bytes, first_budget).await
     }
 
     async fn stream_permit(&self) -> Result<OwnedSemaphorePermit, Status> {
@@ -203,7 +238,7 @@ impl Cluster {
         if size > OBJECT_LIMIT as u64 {
             return Err(Status::not_found("blob exceeds owner limit"));
         }
-        let plan = Plan::verify_only(key, size);
+        let plan = Plan::verify_only(key, size, self.local_verify);
         if !publish {
             self.fetch_verified(&plan, None).await?;
             return Ok(false);

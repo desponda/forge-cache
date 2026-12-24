@@ -24,6 +24,7 @@ pub(super) struct Plan {
     pub offset: usize,
     pub length: usize,
     proof: Option<Arc<Proof>>,
+    pub at_owner: bool,
     // Interval relative to the owner response, independent of wire length.
     pub retain: std::ops::Range<usize>,
     populate: Option<Arc<Proofs>>,
@@ -59,6 +60,7 @@ impl Proofs {
             offset,
             length: end - offset,
             proof: Some(proof),
+            at_owner: false,
             retain: 0..end - offset,
             populate: None,
         }
@@ -121,9 +123,10 @@ impl Blocks {
 }
 
 impl Plan {
-    pub fn verify_only(key: Key, size: u64) -> Self {
+    pub fn verify_only(key: Key, size: u64, at_owner: bool) -> Self {
         Self {
             retain: 0..0,
+            at_owner,
             ..Self::whole(key, size)
         }
     }
@@ -153,6 +156,7 @@ impl Plan {
             offset: 0,
             length: size,
             proof: None,
+            at_owner: false,
             retain: 0..size,
             populate: None,
         }

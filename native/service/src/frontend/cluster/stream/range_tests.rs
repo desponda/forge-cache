@@ -302,7 +302,7 @@ async fn cold_capture_keeps_only_the_slice_and_never_seeds_from_a_failed_tail() 
 #[tokio::test]
 async fn action_check_retains_no_payload_and_rejects_same_length_corruption() {
     let mut data = vec![31; FRAME * 17 + 5];
-    let plan = Plan::verify_only(Sha256::digest(&data).into(), data.len() as u64);
+    let plan = Plan::verify_only(Sha256::digest(&data).into(), data.len() as u64, false);
     let mut bytes = Vec::new();
     collect(tokio_stream::iter(framed(&data)), &plan, &mut bytes)
         .await

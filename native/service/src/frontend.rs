@@ -52,6 +52,9 @@ pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
             return Err(format!("{name} applies only to storage").into());
         }
     }
+    if crate::local_verification()? {
+        return Err("local verification requires an owner or cluster authority".into());
+    }
     let metrics_port = ram_metrics::port()?;
     let admission =
         ram::Admission::parse(std::env::var_os("FORGE_FRONTEND_RAM_ADMISSION").as_deref())?;
@@ -216,6 +219,16 @@ async fn forward_until<T>(
     call: impl Future<Output = Result<Response<T>, Status>>,
     deadline: tokio::time::Instant,
 ) -> Result<Response<T>, Status> {
+    let response = owner_reply(call, deadline).await?;
+    Ok(Response::new(response.into_inner()))
+}
+
+// Internal callers may need the pinned owner's metadata for validation.
+// Never forward that metadata to the public client.
+async fn owner_reply<T>(
+    call: impl Future<Output = Result<Response<T>, Status>>,
+    deadline: tokio::time::Instant,
+) -> Result<Response<T>, Status> {
     match tokio::time::timeout_at(deadline, call).await {
         Err(_) => Err(Status::deadline_exceeded("owner timed out")),
         Ok(Err(e))
@@ -227,8 +240,7 @@ async fn forward_until<T>(
         {
             Err(Status::unavailable("owner unavailable"))
         }
-        Ok(Err(e)) => Err(e),
-        Ok(Ok(response)) => Ok(Response::new(response.into_inner())),
+        Ok(result) => result,
     }
 }
 

@@ -6,6 +6,8 @@ The [static cluster experiment](decisions/0007-sharded-mirrors.md) checks proces
 
 ## Data contract
 
+Treat [owner verification](decisions/0011-owner-verification.md) as a trusted loopback optimization. Require authenticated, fenced membership and independent failure domains for remote deployment. Account for hashing and read load at each owner and measure cancellation, backpressure and outage recovery under sustained traffic.
+
 Require [router range verification](ROUTER_MEMORY.md) to cover terminal errors, short final blocks and cancellation after the last data frame. An incomplete attempt must leave no proof or downstream output.
 
 Bound verification scratch and retained output independently. [Cold verification](COLD_RSS.md) must reject corrupt chunks outside a returned slice. An offline payload check must revalidate data after a warm proof.

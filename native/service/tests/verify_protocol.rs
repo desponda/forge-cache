@@ -400,7 +400,7 @@ impl Fixture {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn strict_authority_deduplicates_checks_and_refuses_a_degraded_update() {
     let fixture = Fixture::start(3).await;
     let original = action(0);
@@ -443,7 +443,7 @@ async fn strict_authority_deduplicates_checks_and_refuses_a_degraded_update() {
     fixture.finish(&original, false).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_and_unsupported_verifiers_never_replace_an_action_or_record_debt() {
     let fixture = Fixture::start(2).await;
     let original = action(0);
@@ -495,7 +495,7 @@ async fn malformed_and_unsupported_verifiers_never_replace_an_action_or_record_d
     fixture.finish(&original, false).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_ack_authority_persists_one_debt_for_the_repeated_dependency() {
     let fixture = Fixture::start(2).await;
     fixture.reply_as([Reply::Valid, Reply::Valid, Reply::Unavailable]);
