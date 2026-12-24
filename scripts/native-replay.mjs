@@ -4,6 +4,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -30,18 +31,49 @@ async function withServer(test) {
     ]);
     assert.match(address,/^127\.0\.0\.1:[1-9]\d{0,4}$/);
     assert.ok(Number(address.split(':')[1]) <= 65535);
-    await test(async (hash,body) => {
+    await test(async (hash,body,timeout=10000) => {
       const response = await fetch('http://'+address+'/cas/'+hash,{
         method:body === undefined ? 'GET' : 'PUT', body,
-        redirect:'error', signal:AbortSignal.timeout(10000)
+        redirect:'error', signal:AbortSignal.timeout(timeout)
       });
       return {status:response.status, data:Buffer.from(await response.arrayBuffer())};
-    });
+    },address);
   } finally {
     lines.close();
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
     const timer = setTimeout(() => child.kill('SIGKILL'),2000);
     try { await closed; } finally { clearTimeout(timer); }
+  }
+}
+
+async function checkConcurrentRequests(request,address,hot) {
+  const stalled = connect(Number(address.split(':')[1]),'127.0.0.1');
+  let failure;
+  stalled.on('error',error => { failure = error; });
+  try {
+    const signal = AbortSignal.timeout(8000);
+    await once(stalled,'connect',{signal});
+    const partial = Buffer.from('abc');
+    stalled.write('PUT /cas/'+sha(partial)+' HTTP/1.1\r\nHost: '+address+'\r\nContent-Length: 3\r\n\r\na');
+    const cold = Buffer.alloc(524288,7);
+    const [hit,put] = await Promise.all([
+      request(sha(hot),undefined,3000),request(sha(cold),cold,3000)
+    ]);
+    assert.equal(hit.status,200);
+    assert.deepEqual(hit.data,hot);
+    assert.equal(put.status,200);
+    assert.deepEqual((await request(sha(cold),undefined,3000)).data,cold);
+    assert.ifError(failure);
+    let reply = '';
+    stalled.setEncoding('ascii');
+    stalled.on('data',part => { reply += part; });
+    const ended = once(stalled,'end',{signal});
+    stalled.write('bc');
+    await ended;
+    assert.match(reply,/^HTTP\/1\.1 200 /);
+    assert.deepEqual((await request(sha(partial))).data,partial);
+  } finally {
+    stalled.destroy();
   }
 }
 
@@ -56,12 +88,13 @@ try {
   const hash = sha(object);
   const missing = sha('absent');
   rmSync(join(root,'answer.o'));
-  await withServer(async request => {
+  await withServer(async (request,address) => {
     assert.equal((await request(missing)).status,404);
     for (let i=0; i<2; i++) {
       const {status} = await request(hash,object);
       assert.ok([200,204].includes(status),'PUT returned '+status);
     }
+    await checkConcurrentRequests(request,address,object);
     const bad = await request(missing,object);
     assert.ok([400,422].includes(bad.status),'digest mismatch returned '+bad.status);
     assert.equal((await request(missing)).status,404);

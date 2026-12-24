@@ -1,11 +1,13 @@
-use crate::segment::{Location, Segment};
+use crate::segment::{Location, Segment, SegmentReader};
 use crate::{MAX, split};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Error, ErrorKind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const OBJECT_LIMIT: usize = 16 * 1024 * 1024;
 const GROUP_SIZE: usize = 4 * 1024 * 1024 / MAX;
@@ -41,6 +43,7 @@ fn counts(db: &Connection) -> io::Result<(u64, u64)> {
 pub struct Cas {
     db: Connection,
     payload: Segment,
+    index: PathBuf,
     max_bytes: u64,
     max_objects: u64,
     max_parts: u64,
@@ -49,7 +52,7 @@ pub struct Cas {
 impl Cas {
     pub fn open(dir: &Path, max_bytes: u64, max_objects: u64, max_parts: u64) -> io::Result<Self> {
         let seg = dir.join("payload.seg");
-        let index = dir.join("index.db");
+        let index = std::path::absolute(dir.join("index.db"))?;
         let fresh = !index.try_exists()?;
         let payload = match (fresh, seg.try_exists()?) {
             (true, false) => Segment::create(&seg, max_bytes)?,
@@ -61,7 +64,7 @@ impl Cas {
             }
             _ => return Err(corrupt()),
         };
-        let db = Connection::open(index).map_err(Error::other)?;
+        let db = Connection::open(&index).map_err(Error::other)?;
         let mode: String = db
             .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
             .map_err(Error::other)?;
@@ -100,6 +103,7 @@ impl Cas {
         Ok(Self {
             db,
             payload,
+            index,
             max_bytes,
             max_objects,
             max_parts,
@@ -109,6 +113,13 @@ impl Cas {
     /// Explicit maintenance. Verify every manifest and retain all bytes through
     /// the last indexed chunk, including any gaps left by failed admissions.
     pub fn reclaim_tail(&mut self) -> io::Result<u64> {
+        // An exclusive borrow prevents new handles until maintenance returns.
+        if self.payload.has_readers() {
+            return Err(Error::new(
+                ErrorKind::WouldBlock,
+                "CAS readers still active",
+            ));
+        }
         // Keep concurrent metadata writers out while get() uses this connection.
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)
             .map_err(Error::other)?;
@@ -150,7 +161,6 @@ impl Cas {
                 self.get(key.map_err(Error::other)?)?.ok_or_else(corrupt)?;
             }
         }
-        // Cas owns the locked segment exclusively and never lends out snapshots.
         let reclaimed = self.payload.discard_unpublished_tail(end)?;
         tx.rollback().map_err(Error::other)?;
         Ok(reclaimed)
@@ -247,61 +257,92 @@ impl Cas {
         tx.commit().map_err(Error::other)
     }
 
-    pub fn get(&self, digest: [u8; 32]) -> io::Result<Option<Vec<u8>>> {
-        let size: Option<usize> = self
-            .db
-            .prepare_cached("SELECT bytes FROM objects WHERE digest=?")
-            .map_err(Error::other)?
-            .query_row([digest], |r| r.get(0))
-            .optional()
+    /// Create one read-only connection per worker. Drop all handles before reclamation.
+    pub fn reader(&self) -> io::Result<CasReader> {
+        let payload = self.payload.reader()?;
+        let db = Connection::open_with_flags(&self.index, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(Error::other)?;
-        let Some(size) = size else {
-            return Ok(None);
-        };
-        if size > OBJECT_LIMIT {
-            return Err(corrupt());
-        }
-        let mut data = Vec::new();
-        let mut query = self
-            .db
-            .prepare_cached(
-                "SELECT seq,offset,len,chunk FROM parts LEFT JOIN chunks ON chunk=digest
-             WHERE object=? ORDER BY seq",
-            )
+        db.execute_batch("PRAGMA query_only=ON;")
             .map_err(Error::other)?;
-        let mut rows = query
-            .query_map([digest], |r| {
-                Ok((
-                    r.get::<_, usize>(0)?,
-                    Location {
-                        offset: r.get(1)?,
-                        len: r.get(2)?,
-                        digest: r.get(3)?,
-                    },
-                ))
-            })
-            .map_err(Error::other)?
-            .enumerate();
-        while let Some((expected, row)) = rows.next() {
-            let (seq, loc) = row.map_err(Error::other)?;
-            if seq != expected || loc.len as usize > size - data.len() {
-                return Err(corrupt());
-            }
-            if seq == 0 {
-                // Segment::read verifies this same digest and returns exactly loc.len bytes.
-                if loc.len as usize == size && loc.digest == digest {
-                    if rows.next().is_some() {
-                        return Err(corrupt());
-                    }
-                    return self.payload.read(&loc).map(Some);
-                }
-                data.reserve_exact(size);
-            }
-            data.extend_from_slice(&self.payload.read(&loc)?);
-        }
-        if data.len() != size || Sha256::digest(&data)[..] != digest {
-            return Err(corrupt());
-        }
-        Ok(Some(data))
+        Ok(CasReader { db, payload })
     }
+
+    pub fn get(&self, digest: [u8; 32]) -> io::Result<Option<Vec<u8>>> {
+        get_verified(&self.db, digest, |loc| self.payload.read(loc))
+    }
+}
+
+/// A movable read handle. Each lookup sees preceding commits. The payload
+/// stays locked even if the writer closes before this handle.
+pub struct CasReader {
+    db: Connection,
+    payload: SegmentReader,
+}
+
+impl CasReader {
+    pub fn get(&self, digest: [u8; 32]) -> io::Result<Option<Vec<u8>>> {
+        get_verified(&self.db, digest, |loc| self.payload.read_committed(loc))
+    }
+}
+
+// Published objects and parts are immutable. A size hit therefore binds the
+// subsequent parts query even when another object is committed between them.
+fn get_verified(
+    db: &Connection,
+    digest: [u8; 32],
+    read: impl Fn(&Location) -> io::Result<Vec<u8>>,
+) -> io::Result<Option<Vec<u8>>> {
+    let size: Option<usize> = db
+        .prepare_cached("SELECT bytes FROM objects WHERE digest=?")
+        .map_err(Error::other)?
+        .query_row([digest], |r| r.get(0))
+        .optional()
+        .map_err(Error::other)?;
+    let Some(size) = size else {
+        return Ok(None);
+    };
+    if size > OBJECT_LIMIT {
+        return Err(corrupt());
+    }
+    let mut data = Vec::new();
+    let mut query = db
+        .prepare_cached(
+            "SELECT seq,offset,len,chunk FROM parts LEFT JOIN chunks ON chunk=digest
+             WHERE object=? ORDER BY seq",
+        )
+        .map_err(Error::other)?;
+    let mut rows = query
+        .query_map([digest], |r| {
+            Ok((
+                r.get::<_, usize>(0)?,
+                Location {
+                    offset: r.get(1)?,
+                    len: r.get(2)?,
+                    digest: r.get(3)?,
+                },
+            ))
+        })
+        .map_err(Error::other)?
+        .enumerate();
+    while let Some((expected, row)) = rows.next() {
+        let (seq, loc) = row.map_err(Error::other)?;
+        if seq != expected || loc.len as usize > size - data.len() {
+            return Err(corrupt());
+        }
+        if seq == 0 {
+            // Segment::read verifies this same digest and returns exactly loc.len bytes.
+            if loc.len as usize == size && loc.digest == digest {
+                if rows.next().is_some() {
+                    return Err(corrupt());
+                }
+                return read(&loc).map(Some);
+            }
+            data.reserve_exact(size);
+        }
+        data.extend_from_slice(&read(&loc)?);
+    }
+    if data.len() != size || Sha256::digest(&data)[..] != digest {
+        return Err(corrupt());
+    }
+    Ok(Some(data))
 }
