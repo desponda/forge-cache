@@ -50,6 +50,7 @@ jobs:
           cargo build --locked
           node ../../scripts/native-grpc.mjs target/debug/forge-service
           node ../../scripts/native-crash.mjs target/debug/forge-service
+          node ../../scripts/native-evict.mjs target/debug/forge-service
       - name: Linux Bazel gRPC and HTTP replay
         if: runner.os == 'Linux'
         run: |

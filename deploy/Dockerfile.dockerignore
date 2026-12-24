@@ -11,4 +11,5 @@
 !native/service/Cargo.lock
 !native/service/build.rs
 !native/service/src/*.rs
+!native/service/src/store/*.rs
 !proto/**
