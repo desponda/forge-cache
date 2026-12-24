@@ -302,6 +302,7 @@ try {
 
   phase = 'recovery';
   report.timesMs.restart = elapsed();
+  report.timesMs.stoppedDuration = report.timesMs.restart - report.timesMs.stopped;
   const recoveryDeadline = report.timesMs.restart + RECOVERY_MS;
   owners[RETURNING] = await cluster.start('owner-' + RETURNING, port);
   report.timesMs.listening = elapsed();

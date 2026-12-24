@@ -7,7 +7,7 @@ cargo build --locked --release --manifest-path native/service/Cargo.toml
 node scripts/native-repair-load.mjs native/service/target/release/forge-service > repair-load.jsonl
 ```
 
-The optional second argument selects a stopped interval of 1,000–6,000 ms. The default is 4,000 ms, preceded by 1,250 ms of all-owner traffic. Compare runs with matching outage lengths and build profiles. See the [rolling restart fixture](VERIFICATION.md#rolling-owner-restarts) for strict-mode comparison and repeated member loss.
+The optional second argument selects an acknowledgement window of 1,000–6,000 ms. The owner stays down for the survivor checks after the cohort freezes. `timesMs.stoppedDuration` includes those checks. The default window is 4,000 ms, preceded by 1,250 ms of all-owner traffic. Compare runs with matching outage lengths and build profiles. See the [rolling restart fixture](VERIFICATION.md#rolling-owner-restarts) for strict-mode comparison and repeated member loss.
 
 ## Workload
 

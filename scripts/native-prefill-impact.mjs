@@ -199,6 +199,7 @@ async function foreground(read, evidence = () => null) {
   return {
     elapsedNs, successes: samples.length, errors: Object.values(errorsByCode).reduce((a, b) => a + b, 0),
     errorsByCode, successesPerSecond: samples.length * 1e9 / elapsedNs, latency: distribution(samples),
+    lateErrors: values.reduce((sum, lane) => sum + lane.lateErrors, 0),
     insufficientLatencySamples: samples.length < 100,
     byLane: values.map(lane => ({ attempts: lane.attempts, successes: lane.samples.length,
       lateSuccesses: lane.lateSuccesses, lateErrors: lane.lateErrors })),
@@ -249,7 +250,7 @@ try {
   const baseline = await foreground(read);
   const first = transfer('prefill', [String(budget)]);
   // The command can fail while the foreground sampler is still draining.
-  const drained = first.result.catch(() => {});
+  const drained = first.result.then(() => null, error => error);
   const segment = join(targets[0], 'payload.v1.seg');
   function copying() {
     assert.ok(first.child.pid && first.child.exitCode === null && first.child.signalCode === null &&
@@ -266,10 +267,14 @@ try {
     during = await foreground(read, copying);
     assert.ok(during.segmentLengthAtStart > 0 && during.segmentLengthAtEnd > during.segmentLengthAtStart,
       'foreground window did not bracket destination growth');
-  } finally {
-    // Drain the child even when an overlap or integrity assertion fails.
-    if (!during) kill(first.child);
-    await drained;
+  } catch (error) {
+    // Preserve the command's exit status and stderr if it failed before
+    // the measurement. A cleanup kill must not mask the original failure.
+    const earlyExit = first.child.exitCode !== null || first.child.signalCode !== null;
+    if (!earlyExit) kill(first.child);
+    const failure = await drained;
+    if (earlyExit && failure) throw new AggregateError([error, failure], 'prefill failed during measurement');
+    throw error;
   }
   const firstPass = checkPrefill(await first.result, budget, true);
 

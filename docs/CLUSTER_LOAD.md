@@ -39,7 +39,7 @@ The healthy four-client p95 increased by about 6%. In the first three pairs it r
 The remaining experiments used the same ARM64 Linux VM configuration with a release build of `5852c68`, whose tree matched `3a680b7`. Each uses a separate disposable cluster. Treat the single runs as smoke evidence.
 
 - [Foreground reads during prefill](PREFILL_IMPACT.md) completed 7,669 requests before prefill and 7,630 during it with zero errors in two-second windows. The four lanes measured 3,834 and 3,816 reads/s respectively. The migration ran at a configured 2 MiB/s logical rate. The fixture verified 520 payloads after cutover. Repeat with independent storage devices and higher transfer rates before choosing a production limit.
-- [Repair lag](REPAIR_LOAD.md) tracked 152 writes acknowledged during a four-second owner outage. Direct observation first found none of those copies missing about 3.45 seconds after the restart request. The final check verified all 330 acknowledged objects on each of three owners. The probe interval limits the timing precision.
+- [Repair lag](REPAIR_LOAD.md) tracked 152 writes acknowledged within a four-second window. Including survivor checks, the interval from confirmed process exit to restart request was 4,005 ms. Direct observation first found none of those copies missing about 3.45 seconds after the restart request. The final check verified all 330 acknowledged objects on each of three owners. The probe interval limits the timing precision.
 
 ## Single-owner frontend memory
 
@@ -51,4 +51,4 @@ The [RAM workload](RAM_LOAD.md) ran six alternating pairs with a 1 MiB resident 
 | Distinct hot keys | 128 / 0 | 1,384 / 2,375 | 5.22 / 4.18 |
 | Distinct cold keys | 128 / 128 | 1,197 / 939 | 5.70 / 6.71 |
 
-The cold scan displaced the full hot set. All four post-scan probes went to the owner in both configurations. The highest sampled frontend RSS was 5,972 KiB disabled and 7,288 KiB enabled. Sampling can miss peaks. The cold-read regression and displaced hot keys motivate testing a second-hit admission policy before changing defaults.
+With caching enabled the cold scan displaced the full hot set. All four post-scan probes went to the owner in both configurations. The highest sampled frontend RSS was 5,972 KiB disabled and 7,288 KiB enabled. Sampling can miss peaks. The cold-read regression and displaced hot keys motivate testing a second-hit admission policy before changing defaults.

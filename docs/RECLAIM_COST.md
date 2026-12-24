@@ -29,20 +29,9 @@ Each JSONL row contains one completed pair, the executed order, binary SHA-256, 
 - `space` reports segment and index file lengths and allocated bytes at each phase, using filesystem block counts in 512-byte units. It includes the combined allocation delta for the measured owner. A negative allocation delta is a reduction in blocks charged to those files. These observations can vary with filesystem allocation and caching. Segment length recovered is independently checked against the CLI counters. Neither file lengths nor allocated block counts measure device writes or the exclusive blocks a filesystem can immediately reuse.
 - `verified` contains exact owner inventories before apply and after compaction, the source inventory after apply, and the action checked after restart.
 
-## Local verification
+## Linux smoke result
 
-Four pairs used the release build of `3a680b7474826950bd58ff02d0cb3e201614b08c` on Apple M6, 12 visible CPUs, 24 GiB RAM, APFS and Node 24.24.0. The temporary macOS build enabled the Unix segment module. The benchmark and service behavior under measurement otherwise used the specified commit. This run verifies the experiment and exposes an index allocation cost to check on Linux.
-
-| Pair | Budget order | Apply time at 1 (ms) | Apply time at 8 (ms) | Net source allocation at 1 (bytes) | Net source allocation at 8 (bytes) |
-| --- | --- | ---: | ---: | ---: | ---: |
-| 1 | 1, 8 | 3,812.1 | 675.8 | −98,304 | +987,136 |
-| 2 | 8, 1 | 4,534.5 | 915.0 | −65,536 | +987,136 |
-| 3 | 1, 8 | 4,638.8 | 778.1 | −98,304 | +987,136 |
-| 4 | 8, 1 | 2,927.2 | 717.0 | −65,536 | +937,984 |
-
-Apply times sum child process elapsed time. Each trial needed 17 invocations at budget one and three at budget eight, including one trailing scan with zero victims. The post-apply no-victim control took 85.2 to 198.9 ms across all trials. Both budgets recovered 65,536 bytes of segment length in every trial. The index allocated another 1,052,672 bytes during apply in every budget-eight trial and held that allocation through compaction. The budget-one index allocation stayed constant. Allocation changes for the segment and index combined are shown in the table. Both budgets produced identical verified inventories and preserved the shared chunk and action.
-
-On Linux, rerun on the intended storage class and compare the allocation after reopening and after further mutations. The remaining question is how long redb retains the extra index space and how this cost changes as stores approach their ownership audit limit. These measurements cover a small warm-cache workload and one source owner. They do not establish Linux maintenance times, device write cost, crash durability or production-scale capacity.
+One ARM64 Linux release pair at `3a680b7` on memory-backed storage took 1,355 ms across 17 child invocations at budget one and 297 ms across three invocations at budget eight. Both recovered 65,536 bytes of segment length. Combined allocated bytes for the source index and segment fell by 57,344 at budget one and grew by 995,328 at budget eight. Verify index allocation over repeated runs on a persistent device before choosing a budget. A shorter maintenance command can consume more space.
 
 ## Separate fixed command costs for small objects
 
@@ -67,16 +56,3 @@ The CLI may decode up to 128 rows before stopping at its victim budget. Matching
 The controls run in alternating order, followed by preview and apply. Repeated opens and verification can warm the filesystem cache. These are matched warm-run estimates. Empty apply includes command startup, configuration and placement validation, index and segment opens, an empty inventory check and process exit. Preview minus a scan control includes source audit, current-replica reads, per-victim ownership queries and output costs. Apply minus preview includes differences in mutation and read-path work, and any order effects. The deltas cannot isolate audit, fsync or process startup individually. Negative observations should be retained.
 
 The small profile adds `controls` per victim-bearing page with raw `emptyMs`, `scanMs`, `fetchMs`, `fetchedRows`, `previewMs` and control order. The existing page `elapsedMs` is apply time. `reclamation.childWallMs` sums only apply and trailing scan invocations. In this profile `reclamation.wallMs` includes the interleaved controls and previews. The post-apply no-victim control reads the first 128 surviving rows. With the same number of victims and the two budgets, the modeled source audit performs 3,976 versus 504 object verifications, equivalent to 16,285,696 versus 2,064,384 logical input bytes. Interleaved previews perform their own audits outside those counts.
-
-### Small-object results
-
-Three pairs used the same temporary macOS release binary, APFS host and Node version as the shared-chunk profile. Candidate-page medians are pooled by budget. The last two columns take the median of paired differences within each page.
-
-| Budget | Victim pages | Empty (ms) | Visited match (ms) | Fetched match (ms) | Preview (ms) | Apply (ms) | Preview minus fetched (ms) | Apply minus preview (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 48 | 101.9 | 104.8 | 100.9 | 110.3 | 125.9 | 7.0 | 15.0 |
-| 8 | 6 | 119.2 | 119.3 | 101.5 | 99.2 | 178.2 | 8.4 | 76.0 |
-
-Victim pages visited 1 to 14 rows at budget one and 25 to 46 at budget eight. All prefetched 128 rows. Empty commands ranged from 78.9 to 161.7 ms across both budgets. Apply totals in pair order were 2,553.5, 2,038.3 and 2,130.1 ms at budget one, and 584.0, 686.7 and 512.6 ms at budget eight. Those totals include two trailing scan-only pages per pass.
-
-Most of the preview time was already present in the empty or scan-only command. For these 256 small objects, fixed command setup outweighed the additional preview work. The apply increment rose with eight removals per page. Changing budgets amortizes repeated command setup as well as the full audit, so the apply totals alone would overstate the evidence for audit cost. Matched raw deltas vary in sign, and the budget-eight sample has only six candidate pages. The conclusions apply to this host and small warm workload. The balance can shift with store count, source size, cache state and filesystem sync cost. Linux storage-class measurements are still needed.
