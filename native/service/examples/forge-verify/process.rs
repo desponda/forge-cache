@@ -9,6 +9,14 @@ const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 pub fn run(command: &mut Command, timeout: Duration) -> Result<Vec<u8>, String> {
+    run_with_limit(command, timeout, OUTPUT_LIMIT)
+}
+
+pub fn run_with_limit(
+    command: &mut Command,
+    timeout: Duration,
+    output_limit: usize,
+) -> Result<Vec<u8>, String> {
     let program = command.get_program().to_string_lossy().into_owned();
     command
         .stdin(Stdio::null())
@@ -19,8 +27,8 @@ pub fn run(command: &mut Command, timeout: Duration) -> Result<Vec<u8>, String> 
     let mut child = command
         .spawn()
         .map_err(|error| format!("start {program}: {error}"))?;
-    let stdout = capture(child.stdout.take().expect("piped stdout"));
-    let stderr = capture(child.stderr.take().expect("piped stderr"));
+    let stdout = capture(child.stdout.take().expect("piped stdout"), output_limit);
+    let stderr = capture(child.stderr.take().expect("piped stderr"), output_limit);
 
     let outcome = collect(&mut child, stdout, stderr, timeout);
     if outcome.is_err() {
@@ -47,12 +55,19 @@ pub fn run(command: &mut Command, timeout: Duration) -> Result<Vec<u8>, String> 
 
 type Reader = JoinHandle<io::Result<Vec<u8>>>;
 
-fn capture(pipe: impl Read + Send + 'static) -> Reader {
+fn capture(pipe: impl Read + Send + 'static, limit: usize) -> Reader {
     thread::spawn(move || {
         let mut bytes = Vec::new();
-        pipe.take(OUTPUT_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > OUTPUT_LIMIT {
-            return Err(io::Error::other("command exceeded the 16 MiB output limit"));
+        pipe.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
+            let label = if limit.is_multiple_of(1024 * 1024) {
+                format!("{} MiB", limit / (1024 * 1024))
+            } else {
+                format!("{limit} byte")
+            };
+            return Err(io::Error::other(format!(
+                "command exceeded the {label} output limit"
+            )));
         }
         Ok(bytes)
     })

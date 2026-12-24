@@ -1,6 +1,6 @@
 # Native service dependency guard
 
-`dependency-check` runs the locked, offline Cargo feature tree for `forge-service`. It fails when the active service graph contains `forge-storage` default or `reference` features, a SQLite-named package (`rusqlite`, `libsqlite3-sys`, or another crate name containing `sqlite`), or a direct normal/build dependency outside the checked package list. It also requires the expected `forge-storage` path dependency to be present. Review and update that list only with an intentional service graph change.
+`dependency-check` runs the locked, offline Cargo feature tree for `forge-service`. It fails when the active service graph contains `forge-storage` default or `reference` features or a package name containing `sqlite`. The direct normal and build dependency sets must each match their reviewed lists, and the normal `forge-storage` edge must resolve to the canonical `native/Cargo.toml` beside the service package.
 
 Run the graph check and its tests from the repository root on Linux with the locked dependencies cached.
 
@@ -13,4 +13,4 @@ The harness also invokes real Cargo on temporary path-dependency fixtures. It ch
 
 Linux CI runs the fixtures and checks the committed graph. Both commands need `cargo` on `PATH`. The offline, locked tree check fails on a cache miss or lockfile mismatch.
 
-The guard checks the active normal and build dependency feature graph for `x86_64-unknown-linux-gnu`, the current production Linux target, plus the exact direct normal/build package set. Each Cargo invocation is offline and locked, has a 30-second timeout, and caps captured output at 4 MiB. It does not pin transitive package versions or the `forge-storage` graph when built as its own package. Keep the direct package set current through a reviewed change whenever production dependencies intentionally change.
+The guard checks the active normal and build dependency feature graph for `x86_64-unknown-linux-gnu`, the current production Linux target. Each Cargo invocation is offline and locked, with a 30-second command and capture deadline and a 4 MiB limit per output stream. Linux and macOS terminate the command group on failure, including descendants that retain the capture pipes. Keep the direct package sets current through a reviewed change whenever production dependencies intentionally change.

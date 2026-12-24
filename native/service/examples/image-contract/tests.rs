@@ -25,6 +25,10 @@ struct FakeDocker {
     probe_error: &'static str,
     corrupt_marker: bool,
     fail_create: bool,
+    create_output: &'static str,
+    pending_owned: bool,
+    fail_container_remove: bool,
+    fail_volume_remove: bool,
     timeout_ready: bool,
     marker: Mutex<String>,
     stopped: Mutex<bool>,
@@ -46,6 +50,10 @@ impl FakeDocker {
             probe_error: "touch: Read-only file system",
             corrupt_marker: false,
             fail_create: false,
+            create_output: CONTAINER_ID,
+            pending_owned: true,
+            fail_container_remove: false,
+            fail_volume_remove: false,
             timeout_ready: false,
             marker: Mutex::new(String::new()),
             stopped: Mutex::new(false),
@@ -120,6 +128,12 @@ impl Docker for FakeDocker {
                     "",
                 )
             }
+            ["volume", "rm", _] if self.fail_volume_remove => {
+                Self::output(1, "", "simulated volume removal failure")
+            }
+            ["rm", "--force", _] if self.fail_container_remove => {
+                Err("simulated container removal timeout".into())
+            }
             ["volume", "rm", _]
             | ["rm", "--force", _]
             | ["start", _]
@@ -134,18 +148,24 @@ impl Docker for FakeDocker {
                 if self.fail_create {
                     Err("simulated Docker timeout".into())
                 } else {
-                    Self::output(0, CONTAINER_ID, "")
+                    Self::output(0, self.create_output, "")
                 }
             }
             ["inspect", id] if *id == CONTAINER_ID || id.starts_with("forge-image-smoke-") => {
                 let running = !*self.stopped.lock().unwrap();
                 let state = format!(r#"{{"Running":{running},"OOMKilled":false,"ExitCode":0}}"#);
+                let owner = self.owner.lock().unwrap();
+                let label = if *id == CONTAINER_ID || self.pending_owned {
+                    owner.as_str()
+                } else {
+                    "unrelated"
+                };
                 Self::output(
                     0,
                     format!(
                         r#"[{{"Id":"{CONTAINER_ID}","Config":{{"Labels":{{"{}":"{}"}}}},"HostConfig":{{"ReadonlyRootfs":{},"NetworkMode":"{}"}},"State":{state}}}]"#,
                         super::VOLUME_LABEL,
-                        self.owner.lock().unwrap(),
+                        label,
                         self.readonly,
                         self.network
                     ),
@@ -358,13 +378,67 @@ fn rootfs_probe_accepts_only_read_only_filesystem_failure() {
 fn relabelled_volume_is_never_removed() {
     let mut fake = FakeDocker::good();
     fake.relabel = true;
-    check_runtime(&fake, "cache:local", timeouts()).unwrap();
+    let error = check_runtime(&fake, "cache:local", timeouts()).unwrap_err();
+    assert!(error.contains("cleanup skipped unowned or relabeled volume"));
     assert!(
         !fake
             .events()
             .iter()
             .any(|args| args.starts_with(&["volume".into(), "rm".into()]))
     );
+}
+
+#[test]
+fn invalid_create_output_is_never_a_cleanup_target() {
+    for create_output in ["unrelated-container", "--all", &CONTAINER_ID[..12]] {
+        for pending_owned in [true, false] {
+            let mut fake = FakeDocker::good();
+            fake.create_output = create_output;
+            fake.pending_owned = pending_owned;
+            let error = check_runtime(&fake, "cache:local", timeouts()).unwrap_err();
+            assert!(error.contains("full immutable container ID"));
+
+            let calls = fake.events();
+            let create = calls.iter().find(|args| args[0] == "create").unwrap();
+            let name = &create[create.iter().position(|arg| arg == "--name").unwrap() + 1];
+            assert!(calls.iter().any(|args| args == &["inspect", name.as_str()]));
+            assert!(
+                !calls
+                    .iter()
+                    .any(|args| args.iter().any(|arg| arg == create_output))
+            );
+            let discarded: Vec<_> = calls.iter().filter(|args| args[0] == "rm").collect();
+            if pending_owned {
+                assert_eq!(discarded.len(), 1);
+                assert_eq!(discarded[0], &["rm", "--force", CONTAINER_ID]);
+            } else {
+                assert!(discarded.is_empty());
+                assert!(error.contains("unowned pending container"));
+            }
+        }
+    }
+}
+
+#[test]
+fn cleanup_failures_are_reported_after_both_removals_are_attempted() {
+    for corrupt_marker in [false, true] {
+        let mut fake = FakeDocker::good();
+        fake.corrupt_marker = corrupt_marker;
+        fake.fail_container_remove = true;
+        fake.fail_volume_remove = true;
+        let error = check_runtime(&fake, "cache:local", timeouts()).unwrap_err();
+        assert_eq!(
+            error.starts_with("named volume marker did not survive"),
+            corrupt_marker
+        );
+        assert!(error.contains("simulated container removal timeout"));
+        assert!(error.contains("simulated volume removal failure"));
+        assert!(
+            fake.events()
+                .iter()
+                .any(|args| args.starts_with(&["volume".into(), "rm".into()]))
+        );
+    }
 }
 
 #[test]

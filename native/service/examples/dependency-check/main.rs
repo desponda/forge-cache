@@ -2,17 +2,19 @@ use std::env;
 use std::ffi::OsString;
 #[cfg(test)]
 use std::fs;
-use std::io::{self, Read};
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
+
+// The build-context wrapper uses its default capture limit.
+#[allow(dead_code)]
+#[path = "../forge-verify/process.rs"]
+mod process;
 
 const DEFAULT_MANIFEST: &str = "native/service/Cargo.toml";
 const MAX_GRAPH_BYTES: usize = 4 * 1024 * 1024;
-const FORBIDDEN: &[&str] = &["rusqlite", "libsqlite3-sys", "sqlite3", "sqlite"];
 const EXPECTED_NORMAL: &[&str] = &[
     "forge-storage",
     "http-body-util",
@@ -32,24 +34,41 @@ const EXPECTED_NORMAL: &[&str] = &[
 ];
 const EXPECTED_BUILD: &[&str] = &["protox", "tonic-prost-build"];
 
+fn tree_line(line: &str) -> &str {
+    line.trim_start_matches(|ch: char| !ch.is_ascii_alphanumeric())
+}
+
+type Package<'a> = (&'a str, &'a str);
+
+fn package(line: &str) -> Option<Package<'_>> {
+    let (name, rest) = tree_line(line).split_once(' ')?;
+    let (version, source) = rest.split_once(' ').unwrap_or((rest, ""));
+    version
+        .strip_prefix('v')?
+        .chars()
+        .next()?
+        .is_ascii_digit()
+        .then_some((name, source))
+}
+
 fn forbidden_findings(tree: &str) -> Vec<String> {
-    let lower = tree.to_ascii_lowercase();
     let mut findings = Vec::new();
-    if lower.contains("forge-storage feature \"reference\"") {
-        findings.push("forge-storage reference feature is active".to_owned());
-    }
-    if lower.contains("forge-storage feature \"default\"") {
-        findings.push("forge-storage default features are active".to_owned());
-    }
     for line in tree.lines() {
-        let lower = line.to_ascii_lowercase();
-        if FORBIDDEN.iter().any(|name| lower.contains(name)) {
-            let package = line
-                .trim_start_matches(|ch: char| !ch.is_ascii_alphanumeric())
-                .split_whitespace()
-                .next()
-                .unwrap_or("SQLite-related dependency");
-            findings.push(format!("SQLite-related package is active: {package}"));
+        let line = tree_line(line);
+        for feature in ["reference", "default"] {
+            if line.starts_with(&format!("forge-storage feature \"{feature}\"")) {
+                let suffix = if feature == "default" {
+                    "features are"
+                } else {
+                    "feature is"
+                };
+                findings.push(format!("forge-storage {feature} {suffix} active"));
+            }
+        }
+        if let Some((name, _)) = package(line)
+            && name.to_ascii_lowercase().contains("sqlite")
+        {
+            findings.push(format!("SQLite-related package is active: {name}"));
         }
     }
     findings.sort();
@@ -59,7 +78,10 @@ fn forbidden_findings(tree: &str) -> Vec<String> {
 
 fn inspect_tree(tree: &str) -> Result<(), Vec<String>> {
     let mut findings = forbidden_findings(tree);
-    if !tree.lines().any(|line| line.contains("forge-storage v")) {
+    if !tree
+        .lines()
+        .any(|line| matches!(package(line), Some(("forge-storage", _))))
+    {
         findings.push(
             "forge-service graph does not contain the expected forge-storage path dependency"
                 .to_owned(),
@@ -76,63 +98,8 @@ fn cargo_path() -> OsString {
     env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"))
 }
 
-fn run_bounded(command: &mut Command) -> io::Result<Output> {
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stdout = child.stdout.take().expect("piped child stdout");
-    let stderr = child.stderr.take().expect("piped child stderr");
-    let stdout_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout
-            .take((MAX_GRAPH_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes)
-    });
-    let stderr_reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stderr
-            .take((MAX_GRAPH_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes)
-    });
-    let start = Instant::now();
-    let mut timed_out = false;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if start.elapsed() >= Duration::from_secs(30) {
-            timed_out = true;
-            let _ = child.kill();
-            break child.wait()?;
-        }
-        thread::sleep(Duration::from_millis(25));
-    };
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| io::Error::other("stdout reader panicked"))??;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| io::Error::other("stderr reader panicked"))??;
-    if stdout.len() > MAX_GRAPH_BYTES || stderr.len() > MAX_GRAPH_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Cargo dependency output exceeded 4 MiB",
-        ));
-    }
-    if timed_out {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "Cargo command exceeded 30 seconds",
-        ));
-    }
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
+fn run_bounded(command: &mut Command) -> Result<Vec<u8>, String> {
+    process::run_with_limit(command, Duration::from_secs(30), MAX_GRAPH_BYTES)
 }
 
 fn cargo_tree(manifest: &Path) -> Result<String, String> {
@@ -158,85 +125,91 @@ fn cargo_output(manifest: &Path, extra: &[&str]) -> Result<String, String> {
                 "forge-service",
             ])
             .args(extra),
-    )
-    .map_err(|_| "could not execute Cargo".to_owned())?;
-    if !output.status.success() {
-        return Err(format!(
-            "Cargo dependency graph failed with status {}",
-            output.status
-        ));
-    }
-    String::from_utf8(output.stdout).map_err(|_| "Cargo dependency graph was not UTF-8".to_owned())
+    )?;
+    String::from_utf8(output).map_err(|_| "Cargo dependency graph was not UTF-8".to_owned())
 }
 
-fn direct_packages(tree: &str) -> (Vec<String>, Vec<String>) {
+fn direct_packages(tree: &str) -> (Vec<Package<'_>>, Vec<Package<'_>>) {
     let mut build = false;
     let mut normal_packages = Vec::new();
     let mut build_packages = Vec::new();
-    for line in tree.lines() {
+    for line in tree.lines().skip(1) {
         if line.trim() == "[build-dependencies]" {
             build = true;
-            continue;
-        }
-        let trimmed = line.trim_start_matches(|ch: char| !ch.is_ascii_alphanumeric());
-        let Some(package) = trimmed.split_whitespace().next() else {
-            continue;
-        };
-        if package == "forge-service" || package.starts_with('[') {
-            continue;
-        }
-        let list = if build {
-            &mut build_packages
-        } else {
-            &mut normal_packages
-        };
-        if !list.iter().any(|known| known == package) {
-            list.push(package.to_owned());
+        } else if let Some(entry) = package(line) {
+            if build {
+                build_packages.push(entry);
+            } else {
+                normal_packages.push(entry);
+            }
         }
     }
-    normal_packages.sort();
-    build_packages.sort();
     (normal_packages, build_packages)
 }
 
-fn check_direct_dependencies(tree: &str) -> Result<(), Vec<String>> {
+fn direct_findings(tree: &str, storage: &Path) -> Vec<String> {
     let (normal, build) = direct_packages(tree);
     let mut findings = Vec::new();
-    for package in EXPECTED_NORMAL {
-        if !normal.iter().any(|found| found == package) {
-            findings.push(format!(
-                "expected direct service dependency is missing: {package}"
-            ));
+    for (kind, expected, packages) in [
+        ("normal", EXPECTED_NORMAL, normal.as_slice()),
+        ("build", EXPECTED_BUILD, build.as_slice()),
+    ] {
+        for name in expected {
+            if !packages.iter().any(|(found, _)| found == name) {
+                findings.push(format!(
+                    "expected direct service dependency is missing ({kind}): {name}"
+                ));
+            }
+        }
+        for (name, source) in packages {
+            if !expected.contains(name) {
+                findings.push(format!(
+                    "unreviewed direct service dependency is active ({kind}): {name}"
+                ));
+            }
+            if *name == "forge-storage"
+                && !package_manifest(source).is_some_and(|path| path == storage)
+            {
+                findings.push(format!(
+                    "expected forge-storage path dependency at {}",
+                    storage.display()
+                ));
+            }
         }
     }
-    for package in EXPECTED_BUILD {
-        if !build.iter().any(|found| found == package) {
-            findings.push(format!(
-                "expected service build dependency is missing: {package}"
-            ));
-        }
+    findings
+}
+
+fn package_manifest(source: &str) -> Option<std::path::PathBuf> {
+    let source = source.strip_suffix(" (*)").unwrap_or(source);
+    let folder = source.strip_prefix('(')?.strip_suffix(')')?;
+    let folder = Path::new(folder);
+    if !folder.is_absolute() {
+        return None;
     }
-    for package in normal.iter().chain(build.iter()) {
-        if !EXPECTED_NORMAL.contains(&package.as_str())
-            && !EXPECTED_BUILD.contains(&package.as_str())
-        {
-            findings.push(format!(
-                "unreviewed direct service dependency is active: {package}"
-            ));
-        }
-    }
-    if findings.is_empty() {
-        Ok(())
-    } else {
-        Err(findings)
-    }
+    folder.join("Cargo.toml").canonicalize().ok()
 }
 
 fn check_manifest(manifest: &Path) -> Result<(), String> {
-    let tree = cargo_tree(manifest)?;
+    let manifest = manifest
+        .canonicalize()
+        .map_err(|error| format!("resolve service manifest: {error}"))?;
+    let storage = manifest
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("service manifest has no storage parent")?
+        .join("Cargo.toml")
+        .canonicalize()
+        .map_err(|error| format!("resolve native storage manifest: {error}"))?;
+    let tree = cargo_tree(&manifest)?;
     inspect_tree(&tree).map_err(|findings| findings.join("\n"))?;
-    let direct = cargo_direct_tree(manifest)?;
-    check_direct_dependencies(&direct).map_err(|findings| findings.join("\n"))
+    let direct = cargo_direct_tree(&manifest)?;
+    let findings = direct_findings(&direct, &storage);
+    if findings.is_empty() {
+        Ok(())
+    } else {
+        Err(findings.join("\n"))
+    }
 }
 
 fn main() {
@@ -344,16 +317,12 @@ mod tests {
             );
         }
         let manifest = base.join("service/Cargo.toml");
-        let lock = run_bounded(
+        run_bounded(
             Command::new(cargo_path())
                 .args(["generate-lockfile", "--offline", "--manifest-path"])
                 .arg(&manifest),
         )
         .expect("run offline lockfile generation");
-        assert!(
-            lock.status.success(),
-            "offline fixture lock generation failed"
-        );
         (scratch, manifest)
     }
 
@@ -374,12 +343,76 @@ mod tests {
     #[test]
     fn direct_graph_oracle_rejects_an_unreviewed_dependency() {
         let tree = "forge-service v0.1.0\n├── forge-storage v0.1.0\n├── unreviewed v1.0.0\n[build-dependencies]\n├── protox v0.9.0\n└── tonic-prost-build v0.14.0\n";
-        let findings = check_direct_dependencies(tree)
-            .expect_err("unexpected direct dependency must be blocked");
+        let findings = direct_findings(tree, Path::new("/native/Cargo.toml"));
         assert!(
             findings
                 .iter()
                 .any(|item| item.contains("unreviewed direct service dependency"))
+        );
+    }
+
+    #[test]
+    fn direct_graph_refuses_a_build_dependency_also_used_as_a_normal_dependency() {
+        let tree =
+            "forge-service v0.1.0\n└── protox v0.9.0\n[build-dependencies]\n└── protox v0.9.0\n";
+        let findings = direct_findings(tree, Path::new("/native/Cargo.toml"));
+        assert!(
+            findings
+                .iter()
+                .any(|item| item.contains("active (normal): protox"))
+        );
+        assert!(
+            !findings
+                .iter()
+                .any(|item| item.contains("active (build): protox"))
+        );
+    }
+
+    #[test]
+    fn direct_graph_requires_the_exact_local_storage_manifest() {
+        let scratch = Scratch::new();
+        let native = scratch.path().join("native (fixture)");
+        let manifest = native.join("Cargo.toml");
+        put(&manifest, "");
+        let expected = manifest.canonicalize().unwrap();
+        let source = format!(" ({})", native.display());
+        for (suffix, valid) in [
+            (source.trim_start(), true),
+            ("", false),
+            ("(/different/native)", false),
+        ] {
+            let tree = format!("forge-service v0.1.0\n└── forge-storage v0.1.0 {suffix}\n");
+            let findings = direct_findings(&tree, &expected);
+            assert_eq!(
+                !findings
+                    .iter()
+                    .any(|item| item.contains("expected forge-storage path")),
+                valid
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_tokens_in_checkout_paths_are_not_package_names() {
+        let tree = "forge-service v0.1.0 (/tmp/sqlite - reference/forge-storage feature \"default\")\n└── forge-storage v0.1.0 (/tmp/sqlite-reference)\n";
+        assert!(inspect_tree(tree).is_ok());
+        assert!(inspect_tree(&format!("{tree}└── custom-sqlite-adapter v0.1.0\n")).is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn deadline_covers_descendants_holding_pipes_after_cargo_exits() {
+        let start = std::time::Instant::now();
+        let error = process::run_with_limit(
+            Command::new("sh").args(["-c", "sleep 5 & exit 0"]),
+            Duration::from_millis(100),
+            MAX_GRAPH_BYTES,
+        )
+        .unwrap_err();
+        assert!(error.contains("command exceeded 100ms"), "{error}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "pipe capture outlived deadline"
         );
     }
 
@@ -425,8 +458,7 @@ mod tests {
     fn real_cargo_fixture_rejects_an_unreviewed_direct_dependency() {
         let (_scratch, manifest) = fixture(Some("unreviewed"), true, false);
         let tree = cargo_direct_tree(&manifest).expect("read real fixture direct dependency tree");
-        let findings = check_direct_dependencies(&tree)
-            .expect_err("fixture dependency is outside the production direct package set");
+        let findings = direct_findings(&tree, Path::new("/native/Cargo.toml"));
         assert!(
             findings
                 .iter()

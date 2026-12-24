@@ -35,4 +35,3 @@ The known-answer workload hash `57f4474d27628232f54c3d40d37dbb63f4c4ffa430cf4e59
 Each phase reconciles attempted requests with frontend hits and misses, direct owner RPCs with verified fills, and frontend joins with the initial miss count. A registration recheck can find a resident after the initial miss. The report distinguishes forwarded owner RPCs from owner-origin loads and owner-joined RPCs. A reduction in forwarded calls can exceed the reduction in origin loads because the owner also shares work. On Linux, shared-v3 records lifetime `VmHWM` for the three processes in addition to sampled RSS. Both measurements are null off Linux.
 
 The trial supervisor gives a stopped child up to three seconds to be reaped. On interruption or cleanup failure, the destructor polls for at most 250 ms per child. If either child is still unreaped, the trial directory is retained and its path is reported.
-

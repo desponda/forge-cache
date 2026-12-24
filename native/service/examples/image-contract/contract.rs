@@ -208,6 +208,32 @@ fn rootfs_is_readonly(docker: &impl Docker, container: &str) -> Result<(), Strin
     Ok(())
 }
 
+fn owned_pending_container(
+    docker: &impl Docker,
+    name: &str,
+    owner: &str,
+) -> Result<String, String> {
+    let record = inspect(docker, &["inspect", name], Duration::from_secs(5))?;
+    let row = record
+        .as_array()
+        .and_then(|rows| rows.first())
+        .ok_or("Docker returned no pending container record")?;
+    let id = row
+        .get("Id")
+        .and_then(Value::as_str)
+        .filter(|id| is_container_id(id))
+        .ok_or("Docker returned no full pending container ID")?;
+    if row
+        .pointer("/Config/Labels")
+        .and_then(|labels| labels.get(VOLUME_LABEL))
+        .and_then(Value::as_str)
+        != Some(owner)
+    {
+        return Err(format!("cleanup skipped unowned pending container {name}"));
+    }
+    Ok(id.to_owned())
+}
+
 fn cleanup(
     docker: &impl Docker,
     container: &str,
@@ -215,43 +241,53 @@ fn cleanup(
     volume: &str,
     owner: &str,
     volume_created: bool,
-) {
-    let mut id = container.to_owned();
-    if id.is_empty()
-        && !pending_name.is_empty()
-        && let Ok(record) = inspect(docker, &["inspect", pending_name], Duration::from_secs(5))
-        && let Some(row) = record.as_array().and_then(|rows| rows.first())
-    {
-        let record_id = row.get("Id").and_then(Value::as_str).unwrap_or_default();
-        let owns = is_container_id(record_id)
-            && row
-                .pointer("/Config/Labels")
-                .and_then(|value| value.get(VOLUME_LABEL))
-                .and_then(Value::as_str)
-                == Some(owner);
-        if owns {
-            id = record_id.to_owned();
+) -> Result<(), String> {
+    let mut errors = Vec::new();
+    let id = if is_container_id(container) {
+        Some(container.to_owned())
+    } else if !pending_name.is_empty() {
+        match owned_pending_container(docker, pending_name, owner) {
+            Ok(id) => Some(id),
+            Err(error) => {
+                errors.push(error);
+                None
+            }
         }
-    }
-    if !id.is_empty() {
-        let _ = docker.invoke(
+    } else {
+        None
+    };
+    if let Some(id) = id
+        && let Err(error) = docker::checked(
+            docker,
             &docker::words(&["rm", "--force", &id]),
             Duration::from_secs(10),
-        );
+        )
+    {
+        errors.push(error);
     }
     if volume_created {
         match labels(docker, volume, Duration::from_secs(10)) {
             Ok(found) if found.get(VOLUME_LABEL).and_then(Value::as_str) == Some(owner) => {
-                let _ = docker.invoke(
+                if let Err(error) = docker::checked(
+                    docker,
                     &docker::words(&["volume", "rm", volume]),
                     Duration::from_secs(10),
-                );
+                ) {
+                    errors.push(error);
+                }
             }
-            Ok(_) => eprintln!("cleanup skipped unowned or relabeled volume {volume}"),
-            Err(error) => {
-                eprintln!("cleanup could not verify volume ownership for {volume}: {error}")
-            }
+            Ok(_) => errors.push(format!(
+                "cleanup skipped unowned or relabeled volume {volume}"
+            )),
+            Err(error) => errors.push(format!(
+                "cleanup could not verify volume ownership for {volume}: {error}"
+            )),
         }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
     }
 }
 
@@ -288,7 +324,7 @@ pub fn check_runtime(
         }
         volume_created = true;
         pending_name = container_name.clone();
-        container_id = docker::checked(
+        let id = docker::checked(
             docker,
             &docker::words(&[
                 "create",
@@ -306,12 +342,10 @@ pub fn check_runtime(
             ]),
             COMMAND_TIMEOUT,
         )?;
-        if container_id.is_empty() {
-            return Err("docker create returned no immutable container ID".into());
-        }
-        if !is_container_id(&container_id) {
+        if !is_container_id(&id) {
             return Err("docker create did not return a full immutable container ID".into());
         }
+        container_id = id;
         pending_name.clear();
         docker::checked(
             docker,
@@ -422,7 +456,7 @@ pub fn check_runtime(
         );
         Ok(())
     })();
-    cleanup(
+    let cleanup_result = cleanup(
         docker,
         &container_id,
         &pending_name,
@@ -430,7 +464,13 @@ pub fn check_runtime(
         &owner,
         volume_created,
     );
-    result
+    match (result, cleanup_result) {
+        (Ok(()), Err(error)) => Err(format!("image contract cleanup failed\n{error}")),
+        (Err(primary), Err(error)) => {
+            Err(format!("{primary}\nImage contract cleanup failed\n{error}"))
+        }
+        (result, Ok(())) => result,
+    }
 }
 
 pub fn run(args: &[OsString]) -> Result<(), String> {
