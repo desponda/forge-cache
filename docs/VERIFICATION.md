@@ -74,7 +74,7 @@ For manual checks use an empty private directory and an available local port.
 
 Use the same directory on restart. A fresh directory starts a new cache. See [decision 0004](decisions/0004-rust-reapi.md) for supported methods and persistence guarantees.
 
-With Bazel 7.6.1 on PATH, run `bash scripts/linux-smoke.sh native/service/target/release/forge-service`. Separate output bases exercise a 5 MiB cold build, a warm gRPC hit and an edited-input rebuild. Each pass checks exact bytes. The Node process in the fixture generates input data. The server runs entirely in Rust. Omit the binary argument to test both reference transports.
+With Python 3 and Bazel 7.6.1 on PATH, run `bash scripts/linux-smoke.sh native/service/target/release/forge-service`. Separate output bases exercise a 5 MiB cold build, a warm gRPC hit and an edited-input rebuild. Each pass checks exact bytes. Python generates the deterministic input using only its standard library. The native smoke test runs without Node. Omit the binary argument to test both transports with the Node reference server.
 
 ### Parallel Bazel action reuse
 

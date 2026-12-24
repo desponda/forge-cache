@@ -35,9 +35,16 @@ for transport in "${transports[@]}"; do
   else
     url=$(grep -oE "$transport://127.0.0.1:[0-9]+" log)
   fi
-  node -e 'const b=Buffer.alloc(5242880); let s=Number(process.argv[1]);
-    for(let i=0;i<b.length;i++){s=(Math.imul(s,1664525)+1013904223)>>>0;b[i]=s>>>24}
-    process.stdout.write(b)' "$([[ $transport == grpc ]] && echo 42 || echo 43)" > in
+  python3 - "$transport" > in <<'PYTHON'
+import sys
+
+state = {"grpc": 42, "http": 43}[sys.argv[1]]
+data = bytearray(5 * 1024 * 1024)
+for i in range(len(data)):
+    state = (state * 1664525 + 1013904223) & 0xffffffff
+    data[i] = state >> 24
+sys.stdout.buffer.write(data)
+PYTHON
   for pass in cold warm edited; do
     echo "$transport $pass"
     if [[ $pass == edited ]]; then printf 'edited' >> in; fi
