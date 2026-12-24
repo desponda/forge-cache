@@ -162,23 +162,33 @@ fn competing_writer_cannot_reuse_an_offset() {
 fn partial_write_requires_recovery() {
     // Set a 1 KiB file limit in a child only. Ignore SIGXFSZ so pwrite returns EFBIG.
     if std::env::var_os("FORGE_LIMIT_CHILD").is_none() {
-        let status = std::process::Command::new("bash")
+        for mode in ["single", "batch"] {
+            let status = std::process::Command::new("bash")
             .args([
                 "-c",
                 r#"trap '' XFSZ; ulimit -f 1 && exec "$1" --exact partial_write_requires_recovery"#,
                 "test",
             ])
             .arg(std::env::current_exe().unwrap())
-            .env("FORGE_LIMIT_CHILD", "1")
+            .env("FORGE_LIMIT_CHILD", mode)
             .status()
             .unwrap();
-        assert!(status.success());
+            assert!(status.success());
+        }
         return;
     }
     let file = Fixture::new();
     let mut segment = Segment::create(&file.0, 4096).unwrap();
     let first = segment.append(b"good").unwrap();
-    assert!(segment.append(&[7; 2048]).is_err());
+    let snapshot = segment.reader().unwrap();
+    if std::env::var("FORGE_LIMIT_CHILD").unwrap() == "single" {
+        assert!(segment.append(&[7; 2048]).is_err());
+    } else {
+        assert!(segment.append_batch(&[&[6; 512], &[7; 2048]]).is_err());
+    }
+    assert!(segment.reader().is_err());
+    assert_eq!(snapshot.read(&first).unwrap(), b"good");
+    drop(snapshot);
     assert_eq!(fs::metadata(&file.0).unwrap().len(), 1024);
     assert_eq!(
         segment.append(b"x").unwrap_err().kind(),
@@ -189,4 +199,100 @@ fn partial_write_requires_recovery() {
     let recovered = Segment::open(&file.0, 4096).unwrap();
     assert_eq!(recovered.len(), 1024);
     assert_eq!(recovered.read(&first).unwrap(), b"good");
+}
+
+#[test]
+fn batch_rejections_preserve_the_tail_and_allow_retry() {
+    let file = Fixture::new();
+    let mut writer = Segment::create(&file.0, 8).unwrap();
+    let first = writer.append(b"abc").unwrap();
+    let oversized = vec![7; MAX + 1];
+    for bad in [
+        &[][..],
+        &[b"ok".as_slice(), b""][..],
+        &[b"x".as_slice(), oversized.as_slice()][..],
+        &[b"123".as_slice(), b"456"][..],
+    ] {
+        assert!(writer.append_batch(bad).is_err());
+        assert_eq!(writer.len(), 3);
+        assert_eq!(fs::read(&file.0).unwrap(), b"abc");
+    }
+    let locations = writer.append_batch(&[b"ab", b"cde"]).unwrap();
+    assert_eq!(locations.len(), 2);
+    verify_location(&locations[0], 3, b"ab");
+    verify_location(&locations[1], 5, b"cde");
+    drop(writer);
+    let recovered = Segment::open(&file.0, 8).unwrap();
+    assert_eq!(recovered.read(&first).unwrap(), b"abc");
+    assert_eq!(recovered.read(&locations[0]).unwrap(), b"ab");
+    assert_eq!(recovered.read(&locations[1]).unwrap(), b"cde");
+}
+
+#[test]
+fn batch_count_and_bytes_are_independent_limits() {
+    let file = Fixture::new();
+    let mut writer = Segment::create(&file.0, 8 * 1024 * 1024).unwrap();
+    let one = b"x".as_slice();
+    let block = vec![42; MAX];
+    let mut chunks = vec![block.as_slice(); 16];
+    chunks.push(one);
+    assert!(writer.append_batch(&[one; 65]).is_err());
+    assert!(writer.append_batch(&chunks).is_err());
+    assert!(writer.append_batch(&[one, &vec![0; MAX + 1]]).is_err());
+    assert!(writer.is_empty());
+    assert_eq!(fs::metadata(&file.0).unwrap().len(), 0);
+    let small = writer.append_batch(&[one; 64]).unwrap();
+    assert_eq!(small.len(), 64);
+    for (i, loc) in small.iter().enumerate() {
+        verify_location(loc, i as u64, one);
+    }
+    let large = writer.append_batch(&chunks[..16]).unwrap();
+    assert_eq!(large.len(), 16);
+    for (i, loc) in large.iter().enumerate() {
+        verify_location(loc, (64 + i * MAX) as u64, &block);
+        assert_eq!(writer.read(loc).unwrap(), block);
+    }
+    assert_eq!(writer.len(), 64 + 4 * 1024 * 1024);
+}
+
+#[test]
+fn snapshot_readers_verify_frozen_ranges_and_hold_the_lock() {
+    let file = Fixture::new();
+    let mut writer = Segment::create(&file.0, 32).unwrap();
+    let first = writer.append(b"old").unwrap();
+    let snapshot = writer.reader().unwrap();
+    let barrier = std::sync::Barrier::new(3);
+    let next = std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..64 {
+                    assert_eq!(snapshot.read(&first).unwrap(), b"old");
+                }
+            });
+        }
+        barrier.wait();
+        writer.append_batch(&[b"new", b"tail"]).unwrap()
+    });
+    let fresh = writer.reader().unwrap();
+    drop(writer);
+    assert!(Segment::open(&file.0, 32).is_err());
+    assert!(snapshot.read(&next[0]).is_err());
+    let crossing = Location {
+        offset: 2,
+        len: 2,
+        digest: Sha256::digest(b"dn").into(),
+    };
+    assert!(snapshot.read(&crossing).is_err());
+    assert_eq!(fresh.read(&next[0]).unwrap(), b"new");
+    assert_eq!(fresh.read(&next[1]).unwrap(), b"tail");
+    drop(fresh);
+    assert!(Segment::open(&file.0, 32).is_err());
+    assert_eq!(snapshot.read(&first).unwrap(), b"old");
+    let mut forged = first.clone();
+    forged.digest[0] ^= 1;
+    assert!(snapshot.read(&forged).is_err());
+    drop(snapshot);
+    let reopened = Segment::open(&file.0, 32).unwrap();
+    assert_eq!(reopened.len(), 10);
 }
