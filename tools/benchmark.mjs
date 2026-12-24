@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { result, availableAction } from '../src/actions.mjs';
 import { Store, digest } from '../src/store.mjs';
+import { sample, delta } from './metrics.mjs';
 import { audit } from './audit.mjs';
 
 const ci = process.argv.includes('--ci');
@@ -64,21 +65,26 @@ function snapshot(db, file) {
   const inventory = db.inventory();
   assert.ok(inventory.uniqueBytes <= inventory.maxBytes);
   audit(file, inventory);
-  const sizes = [file, file+'-wal', file+'-shm'].map(path => statSync(path).size);
-  return {inventory, writes:db.writes(), sizes};
+  const files = [file, file+'-wal', file+'-shm'].map(path => statSync(path));
+  const allocatedBytes = process.platform === 'linux'
+    ? files.reduce((sum, file) => sum + file.blocks * 512, 0) : null;
+  return {inventory, writes:db.writes(), sizes:files.map(f => f.size), allocatedBytes};
 }
 
 function phase(db, file, run) {
   const before = snapshot(db, file);
   const reads = [], puts = [];
   const probes = {cas:{hits:0, misses:0}, ac:{hits:0, misses:0}};
+  const requests = createHash('sha256');
   const operations = createHash('sha256');
   let inputBytes = 0;
-  function put({kind,key,data}) {
+  function put({kind,key,data}, repair = false) {
     const start = performance.now();
     db.put(kind,key,data);
     puts.push(performance.now()-start);
-    operations.update(JSON.stringify(['put',kind,key,kind === 'cas' ? key : digest(data)]));
+    const op = JSON.stringify(['put',kind,key,kind === 'cas' ? key : digest(data)]);
+    operations.update(op);
+    if (!repair) requests.update(op);
     inputBytes += data.length;
   }
   function get({kind,key,data}) {
@@ -86,6 +92,7 @@ function phase(db, file, run) {
     const value = db.get(kind,key);
     if (kind === 'ac' && value !== null) assert.ok(availableAction(db,value), 'stale action');
     reads.push(performance.now()-start);
+    requests.update(JSON.stringify(['get',kind,key]));
     operations.update(JSON.stringify(['get',kind,key,value !== null]));
     if (value === null) {
       probes[kind].misses++;
@@ -95,10 +102,12 @@ function phase(db, file, run) {
     probes[kind].hits++;
     return true;
   }
+  const initial = sample();
   const start = performance.now();
-  run(put,get);
+  run(blob => put(blob),get,blob => put(blob,true));
   const ms = performance.now()-start;
-  const {inventory, writes, sizes} = snapshot(db, file);
+  const resources = delta(initial, sample());
+  const {inventory, writes, sizes, allocatedBytes} = snapshot(db, file);
   const {logical, uniqueBytes, chunks, evictions} = inventory;
   const admitted = inventory.inserted - before.inventory.inserted;
   const payloadBytes = writes.payloadBytes - before.writes.payloadBytes;
@@ -111,6 +120,7 @@ function phase(db, file, run) {
   }
   const [dbBytes, walBytes, shmBytes] = sizes;
   return {
+    resources, allocatedBytes, requestHash:requests.digest('hex'),
     operationHash:operations.digest('hex'),
     ms:+ms.toFixed(3), readMs:latency(reads), putMs:latency(puts), ...probes,
     logical, uniqueBytes, chunks, savings:logical ? 1-uniqueBytes/logical : null,
@@ -122,7 +132,7 @@ function phase(db, file, run) {
 }
 
 function trial(mode, round, trace) {
-  const result = {mode, round};
+  const result = {mode, round, close:{}};
   for (const name of ['known', 'unrelated', 'pressure']) {
     const file = join(root, 'cache.db');
     const maxBytes = name === 'pressure' ? cap : 24*MiB;
@@ -156,18 +166,18 @@ function trial(mode, round, trace) {
       assert.deepEqual(db.writes(),initial);
       assert.deepEqual(checksum(),hashes);
       let rebuilds = 0, repairs = 0;
-      result.mixed = phase(db,file,(put,get) => {
+      result.mixed = phase(db,file,(put,get,repair) => {
         for (const cold of pressure.slice(16)) {
           put(cold);
           const hit = get(action);
           for (const blob of hot) {
             if (get(blob)) continue;
             assert.ok(!hit || blob !== hot[0], 'stale action');
-            put(blob);
+            repair(blob);
             rebuilds++;
           }
           if (!hit) {
-            put(action);
+            repair(action);
             repairs++;
           }
         }
@@ -177,7 +187,9 @@ function trial(mode, round, trace) {
       assert.ok(repairs > 0);
       assert.equal(result.mixed.invalidations, repairs);
     } finally {
+      const beforeClose = sample();
       db.close();
+      result.close[name] = delta(beforeClose, sample());
       rmSync(file);
     }
   }
@@ -223,16 +235,22 @@ try {
     const order = round%2 ? ['whole','cdc'] : ['cdc','whole'];
     for (const mode of order) trials.push(trial(mode,round,trace));
   }
+  // Seed 42, 96 cold puts each followed by an action and two hot probes.
+  assert.equal(trials[0].mixed.requestHash, 'd84e01c8508428436e0e4540ff91fbf011dca354215eadefe689b1f3f994bfae');
   // Repairs are response-driven. Compare ordered operations and outcomes before pooling any timings.
   // Both modes must see the same misses on this deliberately incompressible trace.
-  for (const {mixed} of trials) {
+  for (const trial of trials) {
+    for (const name of ['known','unrelated','warm','readOnly','mixed']) {
+      assert.equal(trial[name].requestHash, trials[0][name].requestHash);
+    }
+    const {mixed} = trial;
     assert.equal(mixed.operationHash, trials[0].mixed.operationHash);
     assert.deepEqual(mixed.cas, trials[0].mixed.cas);
     assert.deepEqual(mixed.ac, trials[0].mixed.ac);
     assert.equal(mixed.inputBytes, trials[0].mixed.inputBytes);
   }
   console.log(JSON.stringify({
-    version:1, seed, environment, pressureCap:cap, otherCap:24*MiB,
+    version:2, seed, environment, pressureCap:cap, otherCap:24*MiB,
     warmup:'16 x 60 KiB plus 1 AC, then 64 read cycles before pressure. Other cases start empty.',
     trials, summary:summarize(trials)
   }));

@@ -33,3 +33,13 @@ Record Git SHA, dirty state, workload version, commands, seed, OS, CPU, RAM, fil
 | Host writes | Isolated device counter delta with named counter and units. Report unavailable on shared hardware without attribution. |
 
 Report insert, metadata, journal and maintenance writes separately where observable. Never sum overlapping layers. Explain how measurements are collected and what they omit. A noisy timing regression triggers investigation. Integrity violations, dangling references, quota violations and read refresh writes fail the run.
+
+## Benchmark v2
+
+Run `node tools/benchmark.mjs > /tmp/forge.json` on Linux from a clean checkout. Add `--ci` for one pair. Compare phases with matching `requestHash`, the SHA-256 of concatenated compact JSON arrays for fixed requests. Each put includes the operation, kind, key and content digest. Each get includes the operation, kind and key. The mixed phase pins 384 requests independently of any cache misses. The separate `operationHash` includes repair puts and get outcomes. Phase time includes both hashes, validation and repairs. Avoid pooling v1 and v2 timings.
+
+Each phase records process CPU microseconds, endpoint RSS in bytes and Linux [process I/O](https://man7.org/linux/man-pages/man5/proc_pid_io.5.html) around replay. These include harness work and sampling overhead. RSS endpoints can miss peaks. The `close` map measures each store close separately, including any final checkpoint. Setup, audits and cleanup fall outside both intervals.
+
+- `wchar` counts bytes accepted by write-like calls and `syscw` counts calls. Both include unrelated process traffic.
+- `write_bytes` tracks bytes charged for writes to storage and `cancelled_write_bytes` tracks cancelled writeback separately. Neither measures NVMe host writes. Missing, unsafe or regressing counters yield null.
+- Linux `allocatedBytes` sums 512-byte blocks reported for the database, WAL and shared memory after the phase. Other platforms report null. This snapshot can miss temporary peaks and shared filesystem extents.
