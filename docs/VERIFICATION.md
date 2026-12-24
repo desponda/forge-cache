@@ -161,4 +161,14 @@ All 20,736 reopened objects matched. Single-lane throughput ranges overlap. The 
 
 ## Short payload write
 
-On Linux run `node scripts/native-fsize.mjs native/service/target/debug/forge-service`. The test uses Bash and util-linux prlimit on a disposable child process. The configured file size limit permits a 3 MiB acknowledged prefix plus 393,216 bytes of an interrupted four-item upload. Check that the prefix survives, no interrupted item is visible, and the abandoned suffix remains charged until [offline trim](decisions/0005-offline-eviction.md). A repeated trim must reclaim zero. All retries must survive reopening. This injects EFBIG after a short write. The same command also checks server shutdown after index writeback fails. It uses `prlimit` on a disposable running child after an acknowledged action update. A zero file size limit blocks replacement of the inline action without writing the segment. Require a failed RPC, the restart diagnostic and exit code 1 within five seconds of the RPC error. Reopen without the limit, verify the original action and output, then retry. These cases do not simulate a full disk or a failed index sync.
+On Linux run `node scripts/native-fsize.mjs native/service/target/debug/forge-service`. The test uses Bash and util-linux prlimit on a disposable child process. The configured file size limit permits a 3 MiB acknowledged prefix plus 393,216 bytes of an interrupted four-item upload. Check that the prefix survives, no interrupted item is visible, and the abandoned suffix remains charged until [offline trim](decisions/0005-offline-eviction.md). A repeated trim must reclaim zero. All retries must survive reopening. This injects EFBIG after a short write. Even a new manifest reusing only acknowledged chunks must fail until reopen. The same command also checks server shutdown after index writeback fails. It uses `prlimit` on a disposable running child after an acknowledged action update. A zero file size limit blocks replacement of the inline action without writing the segment. Require a failed RPC, the restart diagnostic and exit code 1 within five seconds of the RPC error. Reopen without the limit, verify the original action and output, then retry. These cases do not simulate a full disk or a failed index sync.
+
+## Segment I/O errors
+
+Run on Linux with a trusted private temporary directory and permission to trace child processes. Tested with strace 6.13.
+
+```sh
+cargo run --locked --manifest-path native/service/Cargo.toml --example segment_fault
+```
+
+Each child receives one EIO on the payload file. A failed append sync (`fdatasync`) leaves three unpublished bytes. A failed `ftruncate` after eviction leaves four unindexed bytes. A failed `fsync` after truncation leaves no suffix visible on process exit. Both eviction cases must retain the committed deletion. The test checks the trace, rejects further writes and maintenance, verifies retained data and its dependent action, then reopens, audits, trims and retries. These outcomes describe process exit with an injected syscall failure. Power loss and actual device writeback errors remain untested.

@@ -14,6 +14,7 @@ const block = 256 * 1024;
 const prefix = blob(Buffer.concat(Array.from({ length: 12 }, (_, i) => Buffer.alloc(block, i + 1))));
 const pending = Array.from({ length: 4 }, (_, i) => blob(Buffer.alloc(block, i + 13)));
 const marker = blob(Buffer.from('probe'));
+const shared = blob(prefix.data.subarray(0, block));
 const partial = Buffer.concat([prefix.data, pending[0].data, pending[1].data.subarray(0, block / 2)]);
 const limits = {
   FORGE_MAX_BYTES: String(16 * block + 1024),
@@ -28,7 +29,7 @@ await withStore(limits, async ({ dir, serve, maintenance }) => {
   const payload = () => readFileSync(join(dir, 'payload.v1.seg'));
   async function beforeTrim(verify) {
     await verify([prefix]);
-    await verify([], [...pending, marker]);
+    await verify([], [...pending, marker, shared]);
     assert.ok(payload().equals(partial));
   }
 
@@ -37,6 +38,8 @@ await withStore(limits, async ({ dir, serve, maintenance }) => {
     await verify([prefix]);
     assert.ok(payload().equals(prefix.data));
     await assert.rejects(put(pending), { code: INTERNAL });
+    // This manifest needs no new segment writes. It must still be rejected.
+    await assert.rejects(put([shared]), { code: INTERNAL });
     await assert.rejects(put([marker]), { code: INTERNAL });
     await beforeTrim(verify);
   }, wrapper);
@@ -56,14 +59,15 @@ await withStore(limits, async ({ dir, serve, maintenance }) => {
   }
   await serve(async ({ put, verify }) => {
     await verify([prefix]);
-    await verify([], [...pending, marker]);
+    await verify([], [...pending, marker, shared]);
+    await put([shared]);
     await put(pending);
     await verify(pending);
     await verify([prefix]);
   });
   await serve(async ({ verify }) => {
     await verify([prefix]);
-    await verify(pending, [marker]);
+    await verify([...pending, shared], [marker]);
     assert.ok(payload().equals(Buffer.concat([prefix, ...pending].map(item => item.data))));
   });
 });

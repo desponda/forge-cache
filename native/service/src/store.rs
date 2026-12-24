@@ -227,6 +227,7 @@ impl Store {
     }
 
     fn admit(&mut self, items: &[(Key, &[u8])]) -> io::Result<Vec<io::Result<()>>> {
+        self.payload.ensure_writable()?;
         let start_end = self.payload.len();
         let mut added = Vec::new();
         let mut results = Vec::with_capacity(items.len());
@@ -400,6 +401,7 @@ impl Store {
     /// Stores the encoded result inline. Each entry costs one object and one
     /// reference, including empty results. The adapter verifies the output closure.
     pub fn put_action(&mut self, key: Key, size: u64, data: &[u8]) -> io::Result<()> {
+        self.payload.ensure_writable()?;
         if data.len() > ACTION_LIMIT {
             return Err(Error::new(ErrorKind::InvalidInput, "action exceeds 1 MiB"));
         }
