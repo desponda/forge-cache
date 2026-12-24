@@ -68,6 +68,7 @@ pub struct Ownership {
 
 pub struct Store {
     db: Database,
+    uncertain: bool,
     payload: Segment,
     verified: Box<[Mutex<Option<Key>>]>,
     max_bytes: u64,
@@ -78,6 +79,22 @@ pub struct Store {
 }
 
 impl Store {
+    // After a failed flush redb may still serve cached pages from the old
+    // revision, even when reopening would recover the new one.
+    fn index(&self) -> io::Result<&Database> {
+        if self.uncertain {
+            return Err(Error::other("uncertain index commit, reopen the store"));
+        }
+        Ok(&self.db)
+    }
+
+    fn commit(&mut self, tx: redb::WriteTransaction) -> io::Result<()> {
+        self.uncertain = true;
+        tx.commit().map_err(Error::other)?;
+        self.uncertain = false;
+        Ok(())
+    }
+
     pub fn open(dir: &Path, max_bytes: u64, max_objects: u64, max_parts: u64) -> io::Result<Self> {
         for name in [
             "index.db",
@@ -167,6 +184,7 @@ impl Store {
         };
         Ok(Self {
             db,
+            uncertain: false,
             payload,
             max_bytes,
             max_objects,
@@ -198,7 +216,7 @@ impl Store {
         let start_end = self.payload.len();
         let mut added = Vec::new();
         let mut results = Vec::with_capacity(items.len());
-        let mut tx = self.db.begin_write().map_err(Error::other)?;
+        let mut tx = self.index()?.begin_write().map_err(Error::other)?;
         tx.set_durability(Durability::Immediate);
         {
             let mut objects = tx.open_table(OBJECTS).map_err(Error::other)?;
@@ -352,7 +370,7 @@ impl Store {
         let appended = self.payload.len() - start_end;
         let indexed = self.indexed_bytes.take();
         let mut owners = self.owners.take();
-        tx.commit().map_err(Error::other)?;
+        self.commit(tx)?;
         self.indexed_bytes = indexed.and_then(|n| n.checked_add(appended));
         if let Some(state) = &mut owners {
             // The enabled store's entire part budget fits in u32.
@@ -375,7 +393,7 @@ impl Store {
         if old.as_deref() == Some(data) {
             return Ok(());
         }
-        let mut tx = self.db.begin_write().map_err(Error::other)?;
+        let mut tx = self.index()?.begin_write().map_err(Error::other)?;
         tx.set_durability(Durability::Immediate);
         let change = if let Some(index) = self.owners.as_ref().and_then(|s| s.actions.as_ref()) {
             let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
@@ -419,7 +437,7 @@ impl Store {
             usage.insert(1, (count, bytes)).map_err(Error::other)?;
         }
         let mut owners = self.owners.take();
-        tx.commit().map_err(Error::other)?;
+        self.commit(tx)?;
         if let Some(change) = change {
             let index = owners
                 .as_mut()
@@ -432,7 +450,7 @@ impl Store {
     }
 
     pub fn get_action(&self, key: Key, size: u64) -> io::Result<Option<Vec<u8>>> {
-        let tx = self.db.begin_read().map_err(Error::other)?;
+        let tx = self.index()?.begin_read().map_err(Error::other)?;
         let table = match tx.open_table(ACTIONS) {
             Ok(table) => table,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
@@ -456,7 +474,7 @@ impl Store {
         if size > OBJECT_LIMIT as u64 {
             return Ok(false);
         }
-        let tx = self.db.begin_read().map_err(Error::other)?;
+        let tx = self.index()?.begin_read().map_err(Error::other)?;
         let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
         Ok(objects
             .get(&key)
@@ -471,7 +489,7 @@ impl Store {
         if size > OBJECT_LIMIT as u64 {
             return Ok(None);
         }
-        let tx = self.db.begin_read().map_err(Error::other)?;
+        let tx = self.index()?.begin_read().map_err(Error::other)?;
         let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
         let Some(object) = objects.get(&key).map_err(Error::other)? else {
             return Ok(None);
