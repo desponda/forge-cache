@@ -21,6 +21,8 @@ flowchart TD
 
 ## Capacity and recovery
 
+Both server roles [admit requests before protobuf decoding](decisions/0004-rust-reapi.md#transport-admission). Eight unary calls and eight ByteStream reads can hold response buffers independently per process. An exhausted pool returns RESOURCE_EXHAUSTED. ByteStream writes use transfer admission before polling upload messages.
+
 The byte budget covers segment length plus live encoded action bytes. Separate limits bound objects and ordered references. Each action consumes a slot in both limits. Writes that need more than the remaining budget fail. Allow additional space for the index, pinned revisions and temporary files.
 
 Stop the service before [offline maintenance](decisions/0005-offline-eviction.md). Eviction removes a selected manifest, its last-owner chunks and dependent actions together. Trimming removes only an audited unpublished suffix. Bounded compaction can move live tail chunks into sufficiently large interior gaps. Optional [live reference counts](decisions/0005-offline-eviction.md#live-ownership-inspection) describe one blob at a time, including which bytes are exclusive and how many action results refer to it. The Rust library can [reclaim a selected tail](decisions/0005-offline-eviction.md#reclaiming-a-selected-tail-in-an-open-store) under exclusive ownership. An explicit library call can also [reuse an audited gap](decisions/0005-offline-eviction.md#direct-gap-reuse) for up to 64 new chunks totaling at most 4 MiB in one upload without moving live data. The service still rejects writes at capacity.

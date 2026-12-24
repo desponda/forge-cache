@@ -25,6 +25,14 @@ For multi-chunk objects, also verify the complete digest on a cold read. Remembe
 - Sixteen simultaneous gRPC connections, eight streams per connection, eight admitted storage operations and a 30-second RPC timeout through response headers. A separate 30-second deadline starts when the owner prepares a ByteStream response body. It releases the verified payload and permit if the transport stops polling. Slow readers must finish within that interval or retry. Storage work runs off the async executor. Concurrent readers share the store. An exclusive write holds the lock through sync. These limits do not constitute a process RSS guarantee or protect against untrusted peers.
 - FORGE_MAX_BYTES defaults to 1 GiB of segment length plus live encoded action bytes. FORGE_MAX_OBJECTS and FORGE_MAX_PARTS default to 65,536 and 262,144. The index uses a 16 MiB cache target. Its files and temporary space are additional. Measure real space and CPU under churn before sizing a deployment.
 
+## Transport admission
+
+Tonic 0.14.11 limits concurrency per connection through response headers. Sixteen connections could start 128 decoders, and a handler semaphore alone misses both decoding and queued responses. Share eight slots across unary routes to match owner worker capacity. Use a separate eight for ByteStream Read so stalled streams leave unary calls available. The [transport fixture](../VERIFICATION.md#rust-reapi-service) exercises both roles. These initial limits need tuning against mixed Bazel traffic.
+
+Hold a slot through dispatch and the response body. A DATA frame can outlive the body, so each frame shares the slot via bytes 1.12.2 owner-backed storage. Slices and clones keep the charge without another payload copy. This accounts for retained application buffers. Transport copies, kernel buffers, detached storage work and outbound frontend requests have separate lifetimes.
+
+A zero-window peer can hold a slot until reset or disconnect even after the ByteStream source watchdog releases its transfer permit. Eight such responses can deny that class of service. Keep this limited to trusted loopback clients pending a transport drain deadline. Dropping the charge on a timer while the transport still owns the bytes would allow new allocations behind stalled responses.
+
 ## Large blobs and action results
 
 Tonic 0.14.11 can report a cancelled request body as EOF after a complete message. Its unary decoder and streaming decoder share this behavior. Both roles use a Tower request layer to translate body cancellation to ABORTED before decoding. This keeps the rule independent of RPC paths and adds no payload buffer. Recheck the [publication test](../VERIFICATION.md#rust-reapi-service) without the layer when upgrading Tonic.
