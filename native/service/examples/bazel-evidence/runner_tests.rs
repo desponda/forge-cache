@@ -2,6 +2,7 @@ use super::*;
 use std::os::unix::fs::symlink;
 
 fn script(root: &Path, name: &str, body: &str) -> PathBuf {
+    let _guard = process::FIXTURE_EXEC.lock().unwrap();
     let path = root.join(name);
     fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
