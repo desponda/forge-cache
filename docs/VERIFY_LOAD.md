@@ -1,0 +1,35 @@
+# Owner-local action validation load
+
+`verify-load-v1` compares streamed action dependency checks with `FORGE_LOCAL_VERIFY=1` using the same release service executable. Each trial creates three fresh standard owners and a fresh cluster authority on IPv4 loopback. Both modes use strict three-ack publication. The opt-in is applied to the owners and authority. The baseline leaves it unset. Use a service revision that implements the opt-in on both roles. The report records the binary SHA-256 and requested mode.
+
+## Reproduce
+
+Run from the repository root on Linux with `/proc` and pinned Rust dependencies cached. Set `TMPDIR` to select the trial filesystem. Allow at least 48 MiB for seeded replica payloads plus indexes and process overhead.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml --example verify-load
+cargo build --offline --locked --release --manifest-path native/service/Cargo.toml --bin forge-service --example verify-load
+native/service/target/release/examples/verify-load native/service/target/release/forge-service > /tmp/verify-load.jsonl
+```
+
+The default runs five alternating pairs with 16 measured publications and 16 measured lookups per trial. `--quick` runs one pair with four of each. One client issues one request at a time. The driver uses an eight-second RPC deadline, 40 seconds per trial and 240 seconds per run. Record the source revision, dirty state, toolchain, filesystem, and workload version when comparing results.
+
+## Fixture
+
+The parent seeds the same two 8 MiB deterministic SHA-256 objects into every owner before startup. Every distinct action points its executable output file and stdout at one object and its stderr at the other. This yields three references and two distinct dependencies per action. In a healthy streamed trial that entails 48 MiB of owner payload for successful publication across the triple and 16 MiB for a successful lookup. Actual process or interface counters include protocol and store overhead.
+
+The client warms one separately keyed action, publishes the fixed workload, then looks up every action. Both RPCs must return the exact action result, including output digests, paths, flags and exit code. After measurement a missing-output publication must fail with `FAILED_PRECONDITION`, and the attempted action key must remain absent. After reaping the processes, the driver checks both payloads byte for byte on every owner. The benchmark uses the existing public ActionCache RPCs and does not call the private verifier directly.
+
+## Measurements
+
+Each JSONL trial records publication and lookup counts, status-code errors, elapsed time, successful operation rates, and nearest-rank p50, p95 and p99 over verified calls. With 4 or 16 samples per phase, p99 is the maximum. Setup, warmup, the missing-output probe, shutdown and replica checks fall outside these timings. The warmup has a separate resource delta.
+
+Before and after each phase the driver reads CPU ticks from `/proc/<pid>/stat`, I/O counters from `/proc/<pid>/io`, and RSS and lifetime high water from `/proc/<pid>/status` for the authority and each owner. CPU ticks are kernel `USER_HZ` units. RSS reports the endpoint snapshots. Lifetime high water is cumulative within the trial and can include startup or earlier phases. The driver records logical read and write syscall bytes and calls separately from kernel storage-byte accounting. These counters exclude the client process and cannot attribute device traffic.
+
+`--isolated-loopback` optionally reports RX and TX bytes and packets from `/proc/net/dev`. Use it only in a dedicated network namespace or a private VM with no unrelated loopback traffic. The driver requires `lo` to be the only interface. If that check fails, procfs lacks the counters, or a phase delta cannot be calculated, the loopback field is `null`. Without the flag, it is always `null`. The counts include local protocol framing, acknowledgements and client traffic. Compare one direction across modes, since the same loopback packet can contribute to both RX and TX.
+
+Use all measured pairs to report medians and ranges. A same-binary trial with the setting ignored cannot establish a comparison. This workload covers healthy strict publication and lookup with large repeated dependencies. Multi-host traffic, concurrent actions, degraded acknowledgements and persistent-storage behavior remain outside the profile.
+
+## Local smoke evidence
+
+The quick profile and eight unit tests passed in a private ARM64 Linux 7.3.9 VM on tmpfs. The smoke used release service revision `112b6b2b3f31e0cefe3b840fee2af2987c1ca741`, which predates owner-local verification. Both trials therefore exercised streaming. Each verified four publications, four lookups, the missing-output refusal and six owner copies. The loopback-only sampler reported about 202 MB RX for publication and 67.4 MB RX for lookup in each trial. This establishes fixture and counter behavior. A release binary with the owner and authority changes is required to measure the opt-in effect.
