@@ -23,6 +23,7 @@ struct Frontend {
     transfers: Arc<Semaphore>,
     transfer_waiters: Arc<Semaphore>,
     upload_bodies: Arc<Semaphore>,
+    read_bodies: Arc<Semaphore>,
 }
 
 pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
@@ -69,22 +70,30 @@ impl Frontend {
             transfers: Arc::new(Semaphore::new(4)),
             transfer_waiters: Arc::new(Semaphore::new(16)),
             upload_bodies: Arc::new(Semaphore::new(4)),
+            read_bodies: Arc::new(Semaphore::new(8)),
         }
     }
 
-    fn unary_channel(&self) -> Result<UnaryChannel, Status> {
-        let permit = self
-            .unary
+    fn unary_channel(&self) -> Result<RequestChannel, Status> {
+        self.request_channel(&self.unary, "owner unary queue full")
+    }
+
+    fn request_channel(
+        &self,
+        pool: &Arc<Semaphore>,
+        busy: &'static str,
+    ) -> Result<RequestChannel, Status> {
+        let permit = pool
             .clone()
             .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("owner unary queue full"))?;
-        Ok(UnaryChannel {
+            .map_err(|_| Status::resource_exhausted(busy))?;
+        Ok(RequestChannel {
             channel: self.channel.clone(),
             permit: Arc::new(permit),
         })
     }
 
-    fn cas(&self) -> Result<ContentAddressableStorageClient<UnaryChannel>, Status> {
+    fn cas(&self) -> Result<ContentAddressableStorageClient<RequestChannel>, Status> {
         Ok(ContentAddressableStorageClient::new(self.unary_channel()?)
             .max_decoding_message_size(8 << 20))
     }
@@ -92,14 +101,14 @@ impl Frontend {
 
 // An early owner response can leave the HTTP/2 sender alive. Share one
 // permit between the generated client and all outstanding request bytes.
-struct UnaryChannel {
+struct RequestChannel {
     channel: Channel,
     permit: Arc<OwnedSemaphorePermit>,
 }
 
 type HttpRequest = hyper::Request<tonic::body::Body>;
 
-impl tower::Service<HttpRequest> for UnaryChannel {
+impl tower::Service<HttpRequest> for RequestChannel {
     type Response = <Channel as tower::Service<HttpRequest>>::Response;
     type Error = tonic::transport::Error;
     type Future = <Channel as tower::Service<HttpRequest>>::Future;

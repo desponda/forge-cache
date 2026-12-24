@@ -197,6 +197,8 @@ async function checkEarlyRejection(work) {
     }
     assert.equal(headers[':path'], ByteStream.service.Read.path);
     reads.push(s);
+    // The first request can race the initial zero-window SETTINGS.
+    if (reads.length > 1) s.on('data', data => { received += data.length; });
     if (reads.length === 1 || reads.length > 5) reply(s);
     if (reads.length === 5) reads.slice(1).forEach(reply);
   });
@@ -227,7 +229,18 @@ async function checkEarlyRejection(work) {
         s.close(http2.constants.NGHTTP2_CANCEL);
         return closed;
       }));
-      await read(); // Round trip after the resets.
+      // Local close can precede the frontend processing RST_STREAM.
+      // Only retry its local capacity error, which never reaches the owner.
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await read();
+          return;
+        } catch (error) {
+          if (attempt >= 50 || error.code !== grpc.status.RESOURCE_EXHAUSTED ||
+              error.details !== 'owner read queue full') throw error;
+          await delay(20);
+        }
+      }
     }
     await reset(writes);
     await assert.rejects(write(front.bs, large), { code: grpc.status.RESOURCE_EXHAUSTED, details: 'owner resumed' });
@@ -246,6 +259,19 @@ async function checkEarlyRejection(work) {
     await reset(batches);
     await assert.rejects(put(), { code: grpc.status.RESOURCE_EXHAUSTED, details: 'owner resumed' });
     assert.equal(batches.length, 5);
+
+    // Completed reads can also leave their request bodies waiting for credit.
+    // Reset the warm-up streams first. The round trip in reset counts as one.
+    const prior = reads.length;
+    await reset(reads.filter(s => !s.closed));
+    for (let i = 1; i < 8; i++) await read();
+    const retained = reads.slice(prior);
+    assert.equal(retained.length, 8);
+    assert.ok(retained.every(s => !s.closed));
+    await assert.rejects(read(), { code: grpc.status.RESOURCE_EXHAUSTED, details: 'owner read queue full' });
+    assert.equal(reads.length, prior + 8);
+    await reset(retained);
+    assert.equal(reads.length, prior + 9);
     assert.equal(received, 0);
     await front.stop();
   } finally {
