@@ -39,6 +39,14 @@ pub(super) struct Members {
 }
 
 impl Members {
+    // The action database is held exclusively for the lifetime of a router
+    // or an offline mutation. A restored members.v1 alone cannot move it back.
+    pub(super) fn accept(&self, base: &[Ports], store: &mut crate::Store) -> Result<()> {
+        let fingerprint = Sha256::digest(self.encode(base)?).into();
+        store.accept_placement(self.generation, fingerprint)?;
+        Ok(())
+    }
+
     async fn discover(ports: &[Ports]) -> Result<Self> {
         let mut ids = Vec::new();
         for group in connect(ports.to_vec())? {
@@ -271,8 +279,13 @@ pub(crate) async fn enroll(dir: &str) -> Result<()> {
     {
         return Err("expected a legacy action directory without membership".into());
     }
-    let _actions = crate::open_local_store(dir)?;
-    Members::discover(&ports).await?.publish(root, &ports)?;
+    let mut actions = crate::open_local_store(dir)?;
+    if actions.placement_receipt()?.is_some() {
+        return Err("missing previously accepted membership".into());
+    }
+    let discovered = Members::discover(&ports).await?;
+    discovered.publish(root, &ports)?;
+    discovered.accept(&ports, &mut actions)?;
     Ok(())
 }
 
