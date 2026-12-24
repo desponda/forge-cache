@@ -101,14 +101,16 @@ mod tests {
 
         // A consumer can stop polling after a prefix or even before the first frame.
         let mut pending = timed(Box::pin(tokio_stream::pending()), deadline);
+        // Semaphore recovery must not supply the wakeup for the silent stream.
+        let silent = tokio::spawn(async move { pending.next().await });
         let (slots_result, wake) = timeout(Duration::from_secs(4), async {
-            tokio::join!(slots.acquire_many(4), pending.next())
+            tokio::join!(slots.acquire_many(4), silent)
         })
         .await
         .expect("stalled readers pinned slots or failed to wake");
         let _permits = slots_result.unwrap();
         assert_eq!(
-            wake.unwrap().unwrap_err().code(),
+            wake.unwrap().unwrap().unwrap_err().code(),
             tonic::Code::DeadlineExceeded
         );
         assert!(weak.upgrade().is_none());
