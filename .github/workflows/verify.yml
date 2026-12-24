@@ -56,6 +56,7 @@ jobs:
           echo "ac6249d1192aea9feaf49dfee2ab50c38cee2454b00cf29bbec985a11795c025  $RUNNER_TEMP/bazel" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/bazel"
           PATH="$RUNNER_TEMP:$PATH" npm run smoke:linux
+          PATH="$RUNNER_TEMP:$PATH" bash scripts/linux-smoke.sh native/service/target/debug/forge-service
       - run: npm run replay
       - run: npm run demo
       - run: npm run benchmark -- --ci

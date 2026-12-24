@@ -10,11 +10,13 @@ use std::io::{self, Error, ErrorKind};
 use std::path::Path;
 
 type Key = [u8; 32];
-const OBJECT_LIMIT: usize = 16 << 20;
+pub const OBJECT_LIMIT: usize = 16 << 20;
 // Logical length followed by ordered 32-byte chunk keys, including repeats.
 const OBJECTS: TableDefinition<&Key, (u32, &[u8])> = TableDefinition::new("objects");
 const CHUNKS: TableDefinition<&Key, (u64, u32)> = TableDefinition::new("chunks");
-// Singleton: part count and high-water mark of committed payload.
+pub const ACTION_LIMIT: usize = 1 << 20;
+const ACTIONS: TableDefinition<(&Key, u64), (&Key, &[u8])> = TableDefinition::new("actions");
+// Key 0: CAS part count and committed payload end. Key 1: action count and live bytes.
 const USAGE: TableDefinition<u8, (u64, u64)> = TableDefinition::new("usage");
 
 fn full() -> Error {
@@ -27,6 +29,23 @@ fn corrupt() -> Error {
 
 fn digest(data: &[u8]) -> Key {
     Sha256::digest(data).into()
+}
+
+fn action_digest(key: Key, size: u64, data: &[u8]) -> Key {
+    Sha256::new()
+        .chain_update(b"forge-action-v1\0")
+        .chain_update(key)
+        .chain_update(size.to_be_bytes())
+        .chain_update(data)
+        .finalize()
+        .into()
+}
+
+fn action_usage(usage: &impl ReadableTable<u8, (u64, u64)>) -> io::Result<(u64, u64)> {
+    Ok(usage
+        .get(1)
+        .map_err(Error::other)?
+        .map_or((0, 0), |v| v.value()))
 }
 
 pub struct Store {
@@ -77,9 +96,17 @@ impl Store {
                 let payload = Segment::open(&seg, max_bytes)?;
                 let db = builder.open(index).map_err(Error::other)?;
                 let tx = db.begin_read().map_err(Error::other)?;
-                let (parts, end) = tx
-                    .open_table(USAGE)
-                    .map_err(Error::other)?
+                let usage = tx.open_table(USAGE).map_err(Error::other)?;
+                let (actions, action_bytes) = action_usage(&usage)?;
+                let count = match tx.open_table(ACTIONS) {
+                    Ok(table) => table.len().map_err(Error::other)?,
+                    Err(redb::TableError::TableDoesNotExist(_)) => 0,
+                    Err(e) => return Err(Error::other(e)),
+                };
+                if count != actions {
+                    return Err(corrupt());
+                }
+                let (parts, end) = usage
                     .get(0)
                     .map_err(Error::other)?
                     .ok_or_else(corrupt)?
@@ -94,7 +121,10 @@ impl Store {
                     .map_err(Error::other)?
                     .len()
                     .map_err(Error::other)?;
-                if objects > max_objects || parts > max_parts {
+                if objects.checked_add(actions).is_none_or(|n| n > max_objects)
+                    || parts.checked_add(actions).is_none_or(|n| n > max_parts)
+                    || action_bytes > max_bytes - payload.len()
+                {
                     return Err(full());
                 }
                 if end > payload.len() || chunks > parts || objects > parts {
@@ -129,7 +159,8 @@ impl Store {
             let mut objects = tx.open_table(OBJECTS).map_err(Error::other)?;
             let mut usage = tx.open_table(USAGE).map_err(Error::other)?;
             let mut chunks = tx.open_table(CHUNKS).map_err(Error::other)?;
-            if objects.len().map_err(Error::other)? >= self.max_objects {
+            let (actions, action_bytes) = action_usage(&usage)?;
+            if objects.len().map_err(Error::other)? >= self.max_objects.saturating_sub(actions) {
                 return Err(full());
             }
             let (mut parts, committed_end) = usage
@@ -142,7 +173,7 @@ impl Store {
             let mut seen = HashSet::new();
             let mut missing = Vec::new();
             for part in split(data) {
-                if parts >= self.max_parts {
+                if parts >= self.max_parts.saturating_sub(actions) {
                     return Err(full());
                 }
                 parts += 1;
@@ -168,7 +199,7 @@ impl Store {
                 } else {
                     end = end
                         .checked_add(part.len() as u64)
-                        .filter(|&n| n <= self.max_bytes)
+                        .filter(|&n| n <= self.max_bytes.saturating_sub(action_bytes))
                         .ok_or_else(full)?;
                     missing.push(part);
                 }
@@ -200,6 +231,74 @@ impl Store {
                 .map_err(Error::other)?;
         }
         tx.commit().map_err(Error::other)
+    }
+
+    /// Stores the encoded result inline. Each entry costs one object and one
+    /// reference, including empty results. The adapter verifies the output closure.
+    pub fn put_action(&mut self, key: Key, size: u64, data: &[u8]) -> io::Result<()> {
+        if data.len() > ACTION_LIMIT {
+            return Err(Error::new(ErrorKind::InvalidInput, "action exceeds 1 MiB"));
+        }
+        // Exclusive ownership makes this verified read stable until commit.
+        let old = self.get_action(key, size)?;
+        if old.as_deref() == Some(data) {
+            return Ok(());
+        }
+        let mut tx = self.db.begin_write().map_err(Error::other)?;
+        tx.set_durability(Durability::Immediate);
+        {
+            let mut usage = tx.open_table(USAGE).map_err(Error::other)?;
+            let (count, bytes) = action_usage(&usage)?;
+            let count = count
+                .checked_add(u64::from(old.is_none()))
+                .ok_or_else(full)?;
+            let bytes = bytes
+                .checked_sub(old.as_ref().map_or(0, |v| v.len() as u64))
+                .ok_or_else(corrupt)?
+                .checked_add(data.len() as u64)
+                .ok_or_else(full)?;
+            let objects = tx
+                .open_table(OBJECTS)
+                .map_err(Error::other)?
+                .len()
+                .map_err(Error::other)?;
+            let parts = usage
+                .get(0)
+                .map_err(Error::other)?
+                .ok_or_else(corrupt)?
+                .value()
+                .0;
+            if count > self.max_objects.saturating_sub(objects)
+                || count > self.max_parts.saturating_sub(parts)
+                || bytes > self.max_bytes.saturating_sub(self.payload.len())
+            {
+                return Err(full());
+            }
+            let hash = action_digest(key, size, data);
+            tx.open_table(ACTIONS)
+                .map_err(Error::other)?
+                .insert((&key, size), (&hash, data))
+                .map_err(Error::other)?;
+            usage.insert(1, (count, bytes)).map_err(Error::other)?;
+        }
+        tx.commit().map_err(Error::other)
+    }
+
+    pub fn get_action(&self, key: Key, size: u64) -> io::Result<Option<Vec<u8>>> {
+        let tx = self.db.begin_read().map_err(Error::other)?;
+        let table = match tx.open_table(ACTIONS) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(e) => return Err(Error::other(e)),
+        };
+        let Some(value) = table.get((&key, size)).map_err(Error::other)? else {
+            return Ok(None);
+        };
+        let (hash, data) = value.value();
+        if data.len() > ACTION_LIMIT || action_digest(key, size, data) != *hash {
+            return Err(corrupt());
+        }
+        Ok(Some(data.to_vec()))
     }
 
     /// Metadata presence only. A successful get separately verifies content.

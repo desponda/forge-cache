@@ -6,12 +6,12 @@ Forge Cache is a Linux-first content-addressed storage service for build infrast
 
 ## Rust service
 
-The [native service](docs/decisions/0004-rust-reapi.md) runs REAPI batch CAS requests directly in Rust with a redb index and CDC segments. On Linux use a fresh, private directory.
+The [native service](docs/decisions/0004-rust-reapi.md) serves Bazel gRPC requests directly in Rust with a redb index and CDC segments. On Linux use a fresh, private directory.
 
     cargo build --locked --release --manifest-path native/service/Cargo.toml
     native/service/target/release/forge-service "$(mktemp -d)" 9092
 
-The service supports capabilities, missing-blob queries and uncompressed batch uploads and downloads. It binds to loopback. [Verification](docs/VERIFICATION.md#rust-reapi-service) covers restart, corruption and request limits. Full Bazel builds still require the reference server for ActionCache and ByteStream. The two servers use different data directories and cannot share a port.
+Use `bazel build --remote_cache=grpc://127.0.0.1:9092 //...` for trusted builds. The Rust server supports batch CAS, ByteStream and ActionCache for file outputs. [Verification](docs/VERIFICATION.md#rust-reapi-service) covers cold builds, remote hits, edited inputs and restart. Blobs are limited to 16 MiB. Directory outputs, HTTP, inventory and automatic eviction remain open. Keep the two servers on distinct ports and in separate directories.
 
 ## Run the Node reference
 

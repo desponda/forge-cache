@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if (( $# > 1 )); then
+  echo "usage: $0 [path-to-forge-service]" >&2
+  exit 2
+fi
 root=$(mktemp -d)
 pid=
 cleanup() {
@@ -7,18 +11,30 @@ cleanup() {
   rm -rf -- "$root"
 }
 trap cleanup EXIT
-node "$(dirname "$0")/../src/server.mjs" "$root/cache.db" 0 0 > "$root/log" &
+if [[ $# == 1 ]]; then
+  mkdir "$root/store"
+  "$1" "$root/store" 0 > "$root/log" &
+  transports=(grpc)
+else
+  node "$(dirname "$0")/../src/server.mjs" "$root/cache.db" 0 0 > "$root/log" &
+  transports=(grpc http)
+fi
 pid=$!
 cd "$root"
 for i in {1..100}; do
+  if [[ $# == 1 ]] && grep -Eq '^127\.0\.0\.1:[0-9]+$' log; then break; fi
   if grep -q 'grpc://' log && grep -q 'http://' log; then break; fi
   sleep .1
 done
 cat log
 echo 'workspace(name="smoke")' > WORKSPACE
 echo 'genrule(name="copy",srcs=["in"],outs=["out"],cmd="cp $< $@")' > BUILD
-for transport in grpc http; do
-  url=$(grep -oE "$transport://127.0.0.1:[0-9]+" log)
+for transport in "${transports[@]}"; do
+  if [[ $# == 1 ]]; then
+    url="grpc://$(cat log)"
+  else
+    url=$(grep -oE "$transport://127.0.0.1:[0-9]+" log)
+  fi
   node -e 'const b=Buffer.alloc(5242880); let s=Number(process.argv[1]);
     for(let i=0;i<b.length;i++){s=(Math.imul(s,1664525)+1013904223)>>>0;b[i]=s>>>24}
     process.stdout.write(b)' "$([[ $transport == grpc ]] && echo 42 || echo 43)" > in
