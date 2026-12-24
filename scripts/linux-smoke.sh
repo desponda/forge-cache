@@ -1,19 +1,33 @@
 #!/usr/bin/env bash
 set -euo pipefail
-if (( $# > 1 )); then
-  echo "usage: $0 [path-to-forge-service]" >&2
+if (( $# > 2 )) || [[ $# == 2 && $2 != --frontend ]]; then
+  echo "usage: $0 [path-to-forge-service [--frontend]]" >&2
   exit 2
 fi
 root=$(mktemp -d)
 pid=
+owner=
 cleanup() {
   if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" || true; fi
+  if [[ -n "$owner" ]]; then kill "$owner" 2>/dev/null || true; wait "$owner" || true; fi
   rm -rf -- "$root"
 }
 trap cleanup EXIT
-if [[ $# == 1 ]]; then
+if [[ $# -ge 1 ]]; then
   mkdir "$root/store"
-  "$1" "$root/store" 0 > "$root/log" &
+  if [[ $# == 2 ]]; then
+    "$1" "$root/store" 0 > "$root/owner" &
+    owner=$!
+    for i in {1..100}; do
+      if grep -Eq '^127\.0\.0\.1:[0-9]+$' "$root/owner"; then break; fi
+      sleep .1
+    done
+    address=$(cat "$root/owner")
+    [[ $address == 127.0.0.1:* ]]
+    "$1" frontend "${address##*:}" 0 > "$root/log" &
+  else
+    "$1" "$root/store" 0 > "$root/log" &
+  fi
   transports=(grpc)
 else
   node "$(dirname "$0")/../src/server.mjs" "$root/cache.db" 0 0 > "$root/log" &
@@ -22,7 +36,7 @@ fi
 pid=$!
 cd "$root"
 for i in {1..100}; do
-  if [[ $# == 1 ]] && grep -Eq '^127\.0\.0\.1:[0-9]+$' log; then break; fi
+  if [[ $# -ge 1 ]] && grep -Eq '^127\.0\.0\.1:[0-9]+$' log; then break; fi
   if grep -q 'grpc://' log && grep -q 'http://' log; then break; fi
   sleep .1
 done
@@ -30,7 +44,7 @@ cat log
 echo 'workspace(name="smoke")' > WORKSPACE
 echo 'genrule(name="copy",srcs=["in"],outs=["out"],cmd="cp $< $@")' > BUILD
 for transport in "${transports[@]}"; do
-  if [[ $# == 1 ]]; then
+  if [[ $# -ge 1 ]]; then
     url="grpc://$(cat log)"
   else
     url=$(grep -oE "$transport://127.0.0.1:[0-9]+" log)

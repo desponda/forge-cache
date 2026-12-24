@@ -1,6 +1,6 @@
 # Architecture
 
-The [Rust service](decisions/0004-rust-reapi.md) runs on one Linux host for trusted local clients. Bazel uses gRPC on loopback. The optional HTTP dashboard exposes metadata only. Keep each store in a private directory. See [production requirements](PRODUCTION.md) for the proposed shard layout, replication rules and release gates. The [role decision](decisions/0006-frontend-storage.md) describes how combined and split deployments will share one product.
+The [Rust service](decisions/0004-rust-reapi.md) runs on one Linux host for trusted local clients. Bazel uses gRPC on loopback, either directly or through a stateless frontend connected to one local storage owner. Both roles use the same binary. The frontend opens no store and forwards every request, including presence checks. The optional HTTP dashboard exposes metadata only. Keep each store in a private directory. See [production requirements](PRODUCTION.md) for the proposed shard layout, replication rules and release gates. The [role decision](decisions/0006-frontend-storage.md) describes how combined and split deployments will share one product.
 
 ```mermaid
 flowchart TD

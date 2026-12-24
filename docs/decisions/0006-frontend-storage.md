@@ -15,6 +15,14 @@ Start with multiple frontends and one storage owner in a single trust domain. Us
 
 A Kubernetes Service can balance equivalent frontends. Balancing independent stores that way would send reads to nodes that have never seen the data. Add storage replicas only with versioned shard placement, fencing, verified transfer and the [replication contract](../PRODUCTION.md). Scaling frontend replicas alone adds neither durability nor storage capacity.
 
+## Loopback prototype
+
+Run `forge-service DIR 9092` and, in another process, `forge-service frontend 9092 9093`. Point Bazel at `grpc://127.0.0.1:9093`. Use the same build for both processes. Configure inventory and storage limits only on the owner. A listening frontend connects lazily and can start while the owner is down.
+
+The frontend admits four unary calls to the owner and four ByteStream transfers. Up to 16 transfers may wait for two seconds. One shared channel has eight queue slots and a two-second connect timeout. Owner calls time out after 25 seconds. For streaming reads the relay checks the deadline and remaining range on each poll. A stalled consumer may retain a permit until polling resumes or the stream drops. Uploads buffer up to 16 MiB each through clean EOF before sending 64 KiB frames and checking the committed size. There is no application retry.
+
+The frontend trusts the owner to verify content and forwards no caller credentials. It has no persistent state, retained hits, endpoint authentication or action leases. Use only on a trusted host. The [wire and Bazel checks](../VERIFICATION.md#rust-reapi-service) cover local forwarding and recovery. Cancellation under pressure and eviction races remain open.
+
 ## Hot objects
 
 Each frontend may cache any authorized shard's immutable bytes. Verify the complete digest and length before admission. Bound bytes, entries, in-flight fills, waiters and response buffers separately. Coalesce concurrent misses locally. A popular object can still cause one cold load per frontend. Measure skew and total origin traffic as frontend count increases.

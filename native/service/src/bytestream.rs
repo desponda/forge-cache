@@ -11,7 +11,7 @@ use tonic::{Request, Response, Status, Streaming, codegen::BoxStream};
 
 // Queue before decoding upload frames or allocating a read buffer.
 // A cancelled wait releases its queue slot and leaves the FIFO.
-async fn transfer(
+pub(crate) async fn transfer(
     active: &Arc<Semaphore>,
     waiting: &Semaphore,
 ) -> Result<OwnedSemaphorePermit, Status> {
@@ -52,6 +52,60 @@ fn resource(name: &str, upload: bool) -> Result<([u8; 32], u64), Status> {
     })
 }
 
+pub(crate) fn validate_read(r: &ReadRequest) -> Result<([u8; 32], u64), Status> {
+    let (key, size) = resource(&r.resource_name, false)?;
+    if r.read_offset < 0 || r.read_offset as u64 > size {
+        return Err(Status::out_of_range("offset outside blob"));
+    }
+    if r.read_limit < 0 {
+        return Err(Status::invalid_argument("negative read limit"));
+    }
+    Ok((key, size))
+}
+
+pub(crate) async fn upload(
+    mut input: Streaming<WriteRequest>,
+) -> Result<([u8; 32], String, Vec<u8>), Status> {
+    let mut frame = input
+        .message()
+        .await?
+        .ok_or_else(|| Status::invalid_argument("empty stream"))?;
+    let name = std::mem::take(&mut frame.resource_name);
+    let (key, size) = resource(&name, true)?;
+    if size > OBJECT_LIMIT as u64 {
+        return Err(Status::invalid_argument("blob exceeds 16 MiB"));
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    let mut frames = 0;
+    loop {
+        frames += 1;
+        if frames > 16384 || frame.resource_name.len() > 4096 {
+            return Err(Status::resource_exhausted("upload frame limit exceeded"));
+        }
+        if !frame.resource_name.is_empty() && frame.resource_name != name {
+            return Err(Status::invalid_argument("upload resource changed"));
+        }
+        if frame.write_offset != bytes.len() as i64 {
+            return Err(Status::out_of_range("unexpected write offset"));
+        }
+        if frame.data.len() > size as usize - bytes.len() {
+            return Err(Status::invalid_argument("excess upload data"));
+        }
+        bytes.extend_from_slice(&frame.data);
+        if frame.finish_write {
+            if bytes.len() as u64 != size || input.message().await?.is_some() {
+                return Err(Status::invalid_argument("incorrect upload termination"));
+            }
+            break;
+        }
+        frame = input
+            .message()
+            .await?
+            .ok_or_else(|| Status::invalid_argument("unfinished upload"))?;
+    }
+    Ok((key, name, bytes))
+}
+
 #[tonic::async_trait]
 impl ByteStream for Cache {
     async fn read(
@@ -59,13 +113,7 @@ impl ByteStream for Cache {
         request: Request<ReadRequest>,
     ) -> Result<Response<BoxStream<ReadResponse>>, Status> {
         let r = request.into_inner();
-        let (key, size) = resource(&r.resource_name, false)?;
-        if r.read_offset < 0 || r.read_offset as u64 > size {
-            return Err(Status::out_of_range("offset outside blob"));
-        }
-        if r.read_limit < 0 {
-            return Err(Status::invalid_argument("negative read limit"));
-        }
+        let (key, size) = validate_read(&r)?;
         let permit = transfer(&self.transfers, &self.transfer_waiters).await?;
         let flights = self.flights.clone();
         let (data, permit) = self
@@ -108,44 +156,8 @@ impl ByteStream for Cache {
         request: Request<Streaming<WriteRequest>>,
     ) -> Result<Response<WriteResponse>, Status> {
         let permit = transfer(&self.transfers, &self.transfer_waiters).await?;
-        let mut input = request.into_inner();
-        let mut frame = input
-            .message()
-            .await?
-            .ok_or_else(|| Status::invalid_argument("empty stream"))?;
-        let name = std::mem::take(&mut frame.resource_name);
-        let (key, size) = resource(&name, true)?;
-        if size > OBJECT_LIMIT as u64 {
-            return Err(Status::invalid_argument("blob exceeds 16 MiB"));
-        }
-        let mut bytes = Vec::with_capacity(size as usize);
-        let mut frames = 0;
-        loop {
-            frames += 1;
-            if frames > 16384 || frame.resource_name.len() > 4096 {
-                return Err(Status::resource_exhausted("upload frame limit exceeded"));
-            }
-            if !frame.resource_name.is_empty() && frame.resource_name != name {
-                return Err(Status::invalid_argument("upload resource changed"));
-            }
-            if frame.write_offset != bytes.len() as i64 {
-                return Err(Status::out_of_range("unexpected write offset"));
-            }
-            if frame.data.len() > size as usize - bytes.len() {
-                return Err(Status::invalid_argument("excess upload data"));
-            }
-            bytes.extend_from_slice(&frame.data);
-            if frame.finish_write {
-                if bytes.len() as u64 != size || input.message().await?.is_some() {
-                    return Err(Status::invalid_argument("incorrect upload termination"));
-                }
-                break;
-            }
-            frame = input
-                .message()
-                .await?
-                .ok_or_else(|| Status::invalid_argument("unfinished upload"))?;
-        }
+        let (key, _, bytes) = upload(request.into_inner()).await?;
+        let size = bytes.len();
         self.run(move |store| {
             let _hold = permit;
             store
