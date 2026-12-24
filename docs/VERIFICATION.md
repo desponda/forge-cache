@@ -632,6 +632,8 @@ Use the same initial layout and new directories as [weighted growth](#weighted-g
 
 Repeat with the same directories in order until budget_exhausted=false. The object budget accepts 1 through 65536. The optional rate accepts 1 through 4096 MiB/s and defaults to 64. A completed pass only means the cursors reached the end. Recent insertions may still need copying. Retry busy owners after the competing operation ends. If membership changes, use fresh destinations.
 
+During a rolling restart, optionally set `FORGE_PREFILL_DEFER=1` on the prefill command only. The default fails on the first error. The opt-in mode can leave one source per group for a later pass when that source is unavailable or times out. Read `deferred_sources` on every invocation, including the ones that exhaust their budgets. The allowance and count reset on each invocation. Track any deferred group and member from stderr. A pass with deferrals can miss keys present only on those members. After recovery, complete the cursor cycle and run a fresh strict sweep from the beginning. A successful prefill never authorizes changing placement.
+
 Stop the router and all owners, then reconcile the staged triple using the existing source directories in placement order.
 
     "$service" finish-growth "$ACTION_DIR" 2 9301,9302,9303 \
