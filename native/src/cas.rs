@@ -39,6 +39,12 @@ fn counts(db: &Connection) -> io::Result<(u64, u64)> {
     .map_err(Error::other)
 }
 
+struct Usage {
+    version: i64,
+    objects: u64,
+    parts: u64,
+}
+
 /// Single-owner CAS. The segment lock spans the lifetime of the index.
 pub struct Cas {
     db: Connection,
@@ -47,6 +53,7 @@ pub struct Cas {
     max_bytes: u64,
     max_objects: u64,
     max_parts: u64,
+    committed: Option<Usage>,
 }
 
 impl Cas {
@@ -107,6 +114,7 @@ impl Cas {
             max_bytes,
             max_objects,
             max_parts,
+            committed: None,
         })
     }
 
@@ -180,8 +188,26 @@ impl Cas {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(Error::other)?;
-        let (objects, parts) = counts(&tx)?;
-        if objects >= self.max_objects {
+        // BEGIN IMMEDIATE fences other writers. data_version changes for commits
+        // on other connections, not our own inserts.
+        let version: i64 = tx
+            .prepare_cached("PRAGMA data_version")
+            .map_err(Error::other)?
+            .query_row([], |row| row.get(0))
+            .map_err(Error::other)?;
+        let (objects, parts) = match &self.committed {
+            Some(usage) if usage.version == version => (usage.objects, usage.parts),
+            _ => {
+                let (objects, parts) = counts(&tx)?;
+                self.committed = Some(Usage {
+                    version,
+                    objects,
+                    parts,
+                });
+                (objects, parts)
+            }
+        };
+        if objects >= self.max_objects || parts > self.max_parts {
             return Err(full());
         }
         let mut manifest = Vec::new();
@@ -254,7 +280,15 @@ impl Cas {
                     .map_err(Error::other)?;
             }
         }
-        tx.commit().map_err(Error::other)
+        // A failed COMMIT may leave the outcome uncertain. Recount on retry.
+        self.committed = None;
+        tx.commit().map_err(Error::other)?;
+        self.committed = Some(Usage {
+            version,
+            objects: objects + 1,
+            parts: parts + manifest.len() as u64,
+        });
+        Ok(())
     }
 
     /// Create one read-only connection per worker. Drop all handles before reclamation.

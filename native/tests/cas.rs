@@ -437,3 +437,42 @@ fn warmed_reader_fails_closed_on_manifest_or_payload_damage() {
         assert_eq!(reader.get(sha(b"xyz")).unwrap().unwrap(), b"xyz");
     }
 }
+
+#[test]
+fn commit_failure_does_not_charge_manifest_quota() {
+    let dir = Dir::new();
+    let mut db = Cas::open(&dir.0, 4, 2, 2).unwrap();
+    let raw = rusqlite::Connection::open(dir.0.join("index.db")).unwrap();
+    raw.execute_batch(
+        "CREATE TABLE faults(id BLOB REFERENCES objects DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER inject AFTER INSERT ON objects WHEN NEW.bytes=2
+         BEGIN INSERT INTO faults VALUES(X'00'); END;",
+    )
+    .unwrap();
+    db.put(sha(b"a"), b"a").unwrap();
+    assert!(db.put(sha(b"xx"), b"xx").is_err());
+    assert_eq!(db.get(sha(b"xx")).unwrap(), None);
+    assert_eq!(dir.len(), 3);
+    db.put(sha(b"b"), b"b").unwrap();
+    full(&mut db, b"");
+    assert_eq!(dir.len(), 4);
+}
+
+#[test]
+fn recount_after_another_connection_commits() {
+    let dir = Dir::new();
+    let mut db = Cas::open(&dir.0, 64, 2, 2).unwrap();
+    db.put(sha(b"a"), b"a").unwrap();
+    let raw = rusqlite::Connection::open(dir.0.join("index.db")).unwrap();
+    raw.execute("INSERT INTO objects VALUES(?,0)", [sha(b"")])
+        .unwrap();
+    full(&mut db, b"b");
+    assert_eq!(dir.len(), 1);
+    raw.execute("DELETE FROM objects WHERE digest=?", [sha(b"")])
+        .unwrap();
+    db.put(sha(b"b"), b"b").unwrap();
+    db.put(sha(b"b"), b"b").unwrap();
+    full(&mut db, b"");
+    drop(db);
+    assert!(Cas::open(&dir.0, 64, 1, 2).is_err());
+}
