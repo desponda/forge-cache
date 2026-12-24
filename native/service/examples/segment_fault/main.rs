@@ -12,7 +12,12 @@ fn main() -> io::Result<()> {
         let case = case.to_str().unwrap();
         assert!(matches!(
             case,
-            "ftruncate" | "fsync" | "fdatasync" | "gap-pwrite64" | "gap-fsync"
+            "ftruncate"
+                | "fsync"
+                | "fdatasync"
+                | "gap-pwrite64"
+                | "gap-second-pwrite64"
+                | "gap-fsync"
         ));
         let dir = Path::new(".");
         assert_eq!(fs::read_to_string(dir.join("fault-case"))?, case);
@@ -27,9 +32,10 @@ fn main() -> io::Result<()> {
         ("ftruncate", 1),
         ("fsync", 2),
         ("gap-pwrite64", 1),
+        ("gap-second-pwrite64", 2),
         ("gap-fsync", 2),
     ] {
-        let syscall = case.strip_prefix("gap-").unwrap_or(case);
+        let syscall = case.rsplit('-').next().unwrap();
         let tmp = cas_dir::Dir::new();
         let dir = tmp.0.canonicalize()?;
         workload::seed(&dir, case);
