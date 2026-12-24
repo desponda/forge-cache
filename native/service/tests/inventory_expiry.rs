@@ -1,9 +1,7 @@
 #![cfg(target_os = "linux")]
 //! Cross-process inventory checks using real HTTP/1.1 requests to the owner.
-#[path = "../../tests/support/cas_dir.rs"]
-mod cas_dir;
-
-use cas_dir::Dir;
+#[allow(dead_code)] // Each integration target uses a subset of the shared harness.
+mod support;
 use forge_service::store::Store;
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Request as HttpRequest, body::Bytes, client::conn::http1};
@@ -12,18 +10,13 @@ use prost::Message;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    fs,
-    io::{self, BufRead, BufReader, Read},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    os::unix::{fs::PermissionsExt, process::ExitStatusExt},
-    process::{Child, Command, ExitStatus, Stdio},
-    sync::mpsc,
-    thread,
+    os::unix::process::ExitStatusExt,
+    path::Path,
     time::{Duration, Instant},
 };
+use support::{Service, TestRoot};
 use tokio::{
     net::TcpStream,
-    sync::oneshot,
     time::{sleep, sleep_until, timeout, timeout_at},
 };
 use tonic::{Request, client::Grpc, codegen::http::uri::PathAndQuery, transport::Endpoint};
@@ -35,80 +28,27 @@ const MAX_HTTP_BYTES: usize = 64 << 10;
 const LEASE: Duration = Duration::from_secs(30);
 const CURSOR_USE: Duration = Duration::from_secs(10);
 const SCHEDULING_ALLOWANCE: Duration = Duration::from_secs(8);
+const SIGKILL: i32 = 9;
 const SEEDED: u8 = 70;
 const NEW_BLOB: &[u8] = b"written while inventory is pinned";
 
-struct Owner {
-    child: Option<Child>,
-    grpc: SocketAddr,
-    http: SocketAddr,
+fn start_owner(root: &TestRoot, dir: &Path) -> Service {
+    let mut command = root.owner(dir, 0);
+    command.env("FORGE_INVENTORY_PORT", "0");
+    root.start(command, STARTUP_TIMEOUT)
+        .unwrap_or_else(|error| panic!("start inventory owner: {error}"))
 }
 
-fn loopback(text: &str) -> SocketAddr {
-    let address: SocketAddr = text.parse().expect("parse owner startup address");
-    assert_eq!(address.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
-    assert_ne!(address.port(), 0);
-    address
-}
-
-impl Owner {
-    async fn start(dir: &Dir) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_forge-service"))
-            .env_clear()
-            .env("FORGE_INVENTORY_PORT", "0")
-            .arg(&dir.0)
-            .arg("0")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("start inventory owner");
-        let unset = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-        let mut owner = Self {
-            child: Some(child),
-            grpc: unset,
-            http: unset,
-        };
-        let stdout = owner.child.as_mut().unwrap().stdout.take().unwrap();
-        let (send, line) = oneshot::channel();
-        thread::spawn(move || {
-            let mut line = String::new();
-            let result = BufReader::new(stdout.take(128))
-                .read_line(&mut line)
-                .map(|_| line);
-            let _ = send.send(result);
-        });
-        let line = timeout(STARTUP_TIMEOUT, line)
-            .await
-            .expect("inventory owner did not announce listeners")
-            .unwrap()
-            .unwrap();
-        let (grpc, http) = line
-            .strip_suffix('\n')
-            .and_then(|line| line.split_once(" inventory="))
-            .expect("owner startup must advertise both listeners");
-        owner.grpc = loopback(grpc);
-        owner.http = loopback(http);
-        owner
-    }
-
-    fn stop(&mut self) -> io::Result<ExitStatus> {
-        let mut child = self.child.take().expect("owner already stopped");
-        let _ = child.kill();
-        let (send, stopped) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = send.send(child.wait());
-        });
-        stopped.recv_timeout(IO_TIMEOUT).map_err(io::Error::other)?
-    }
-
+impl Service {
     async fn get(&self, path: &str) -> (u16, String) {
+        let address = self.ready.inventory.expect("owner inventory address");
         timeout(IO_TIMEOUT, async {
-            let socket = TcpStream::connect(self.http).await.unwrap();
+            let socket = TcpStream::connect(address).await.unwrap();
             let (mut sender, connection) = http1::handshake(TokioIo::new(socket)).await.unwrap();
             let response = async {
                 let request = HttpRequest::builder()
                     .uri(path)
-                    .header("host", self.http.to_string())
+                    .header("host", address.to_string())
                     .header("connection", "close")
                     .body(Empty::<Bytes>::new())
                     .unwrap();
@@ -149,7 +89,7 @@ impl Owner {
 
     async fn write_new_blob(&self) {
         timeout(IO_TIMEOUT, async {
-            let channel = Endpoint::from_shared(format!("http://{}", self.grpc))
+            let channel = Endpoint::from_shared(format!("http://{}", self.ready.address))
                 .unwrap()
                 .connect()
                 .await
@@ -181,14 +121,6 @@ impl Owner {
     }
 }
 
-impl Drop for Owner {
-    fn drop(&mut self) {
-        if self.child.is_some() {
-            let _ = self.stop();
-        }
-    }
-}
-
 // Only the ByteStream fields needed to make a real write while a cursor is
 // parked. Field numbers come from google/bytestream/bytestream.proto.
 #[derive(Clone, PartialEq, Message)]
@@ -207,9 +139,8 @@ struct WriteReply {
     committed_size: i64,
 }
 
-fn seed(dir: &Dir) -> Vec<String> {
-    fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut store = Store::open(&dir.0, 1 << 30, 65_536, 262_144).unwrap();
+fn seed(dir: &Path) -> Vec<String> {
+    let mut store = Store::open(dir, 16 << 20, 1024, 4096).unwrap();
     let payloads: Vec<_> = (0..SEEDED).map(|byte| [byte]).collect();
     let hashes: Vec<_> = payloads.iter().map(Sha256::digest).collect();
     let batch: Vec<_> = hashes
@@ -247,17 +178,34 @@ fn assert_rows(page: &Value, expected: &[String]) {
 }
 
 #[tokio::test]
-async fn parked_cursor_is_lost_on_owner_restart() {
-    let dir = Dir::new();
+async fn competing_requests_consume_a_cursor_once_and_restart_clears_the_pin() {
+    let root = TestRoot::new().unwrap();
+    let dir = root.store("owner").unwrap();
     let expected = seed(&dir);
-    let mut old = Owner::start(&dir).await;
+    let mut old = start_owner(&root, &dir);
     let first = old.json("/api/inventory").await;
     assert_rows(&first, &expected[..32]);
-    let stale = continuation(&first);
+    let cursor = continuation(&first);
     assert_eq!(old.idle_pins().await, 1);
-    assert_eq!(old.stop().unwrap().signal(), Some(9));
+    let (left, right) = tokio::join!(old.get(&cursor), old.get(&cursor));
+    let (winner, loser) = if left.0 == 200 {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    assert_eq!(winner.0, 200, "{winner:?}");
+    assert!(matches!(loser.0, 410 | 503), "{loser:?}");
+    assert_eq!(old.get(&cursor).await, (410, String::new()));
+    let second: Value = serde_json::from_str(&winner.1).unwrap();
+    assert_rows(&second, &expected[32..64]);
+    assert_eq!(second["snapshot"], first["snapshot"]);
+    assert_eq!(second["capacity"], first["capacity"]);
+    let stale = continuation(&second);
+    assert_eq!(old.idle_pins().await, 1);
+    let exit = old.crash(IO_TIMEOUT).unwrap();
+    assert_eq!(exit.status.signal(), Some(SIGKILL), "{exit:?}");
 
-    let owner = Owner::start(&dir).await;
+    let mut owner = start_owner(&root, &dir);
     assert_eq!(owner.idle_pins().await, 0);
     assert_eq!(owner.get(&stale).await, (410, String::new()));
     let fresh = owner.json("/api/inventory").await;
@@ -270,14 +218,17 @@ async fn parked_cursor_is_lost_on_owner_restart() {
     assert_rows(&last, &expected[64..]);
     assert!(last["nextCursor"].is_null());
     assert_eq!(owner.idle_pins().await, 0);
+    let exit = owner.terminate(IO_TIMEOUT).unwrap();
+    assert!(exit.status.success(), "{exit:?}");
 }
 
 #[tokio::test]
 #[ignore = "slow: waits for the real 30-second inventory deadline"]
 async fn idle_inventory_expires_without_a_followup_request() {
-    let dir = Dir::new();
+    let root = TestRoot::new().unwrap();
+    let dir = root.store("owner").unwrap();
     let expected = seed(&dir);
-    let owner = Owner::start(&dir).await;
+    let mut owner = start_owner(&root, &dir);
     let opened = Instant::now();
     let first = owner.json("/api/inventory").await;
     assert_rows(&first, &expected[..32]);
@@ -321,4 +272,6 @@ async fn idle_inventory_expires_without_a_followup_request() {
     let entry = &page["items"][position % 32];
     assert_eq!(entry["hash"], hash);
     assert_eq!(entry["sizeBytes"], NEW_BLOB.len());
+    let exit = owner.terminate(IO_TIMEOUT).unwrap();
+    assert!(exit.status.success(), "{exit:?}");
 }

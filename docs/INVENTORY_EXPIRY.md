@@ -1,12 +1,12 @@
 # Rust inventory expiry checks
 
-The integration test starts a real native owner with separate ephemeral IPv4 loopback listeners for gRPC and inventory HTTP. It seeds an isolated store with 70 known blobs, opens the inventory through HTTP, and compares the returned digests with the independently sorted fixture. No Node or Python setup is required.
+The integration test starts a real native owner with separate ephemeral IPv4 loopback listeners for gRPC and inventory HTTP. It seeds an isolated store with 70 known blobs, opens the inventory through HTTP, and compares the returned digests with the independently sorted fixture. The shared Rust process supervisor retains the temporary store until the child is reaped, including after an exit wait times out. No Node or Python setup is required.
 
-Run the restart regression on Linux with the locked Rust dependencies.
+Run the cursor competition and restart regression on Linux with the locked Rust dependencies.
 
     cargo test --locked --offline --manifest-path native/service/Cargo.toml --test inventory_expiry
 
-It stops an owner with a parked cursor, reopens the same store and requires HTTP 410 for that cursor. The reopened owner reports no idle pin and returns all seeded rows in a fresh snapshot. Reading the last page releases that snapshot.
+Two concurrent requests use the same cursor. Exactly one returns the next page on the original revision. The other gets HTTP 503 if the page worker is busy or HTTP 410 if the cursor was already consumed. Replaying that cursor after both requests finish returns HTTP 410. The test crashes the owner with the winning continuation parked, reopens the same store, and requires HTTP 410 for that continuation. The reopened owner reports no idle pin and returns all seeded rows in a fresh snapshot. Reading the last page releases that snapshot.
 
 Run the slow expiry check explicitly.
 
