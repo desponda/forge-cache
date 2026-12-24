@@ -272,27 +272,31 @@ impl Capabilities for Cache {
         request: Request<api::GetCapabilitiesRequest>,
     ) -> Result<Response<api::ServerCapabilities>, Status> {
         scope(&request.get_ref().instance_name, 0, 0)?;
-        Ok(Response::new(api::ServerCapabilities {
-            low_api_version: Some(SemVer {
-                major: 2,
-                ..Default::default()
-            }),
-            high_api_version: Some(SemVer {
-                major: 2,
-                minor: 2,
-                ..Default::default()
-            }),
-            cache_capabilities: Some(api::CacheCapabilities {
-                digest_functions: vec![1],
-                action_cache_update_capabilities: Some(api::ActionCacheUpdateCapabilities {
-                    update_enabled: true,
-                }),
-                max_batch_total_size_bytes: BATCH as i64,
-                max_cas_blob_size_bytes: forge_service::store::OBJECT_LIMIT as i64,
-                ..Default::default()
-            }),
+        Ok(Response::new(capabilities()))
+    }
+}
+
+fn capabilities() -> api::ServerCapabilities {
+    api::ServerCapabilities {
+        low_api_version: Some(SemVer {
+            major: 2,
             ..Default::default()
-        }))
+        }),
+        high_api_version: Some(SemVer {
+            major: 2,
+            minor: 2,
+            ..Default::default()
+        }),
+        cache_capabilities: Some(api::CacheCapabilities {
+            digest_functions: vec![1],
+            action_cache_update_capabilities: Some(api::ActionCacheUpdateCapabilities {
+                update_enabled: true,
+            }),
+            max_batch_total_size_bytes: BATCH as i64,
+            max_cas_blob_size_bytes: forge_service::store::OBJECT_LIMIT as i64,
+            ..Default::default()
+        }),
+        ..Default::default()
     }
 }
 
@@ -305,6 +309,13 @@ fn limit(key: &str, default: u64) -> Result<u64, Box<dyn std::error::Error>> {
 }
 
 fn open_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
+    if Path::new(dir).join("placement.v1").try_exists()? {
+        return Err("use cluster mode for an action directory".into());
+    }
+    open_local_store(dir)
+}
+
+fn open_local_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
     Ok(Store::open(
         Path::new(dir),
         limit("FORGE_MAX_BYTES", 1 << 30)?,
@@ -329,6 +340,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return probe::check((std::net::Ipv4Addr::LOCALHOST, 9092).into()).await;
     }
     match args.as_slice() {
+        [_, cmd, dir, hash, size] if cmd == "repair" => {
+            let count =
+                frontend::cluster::repair_one(dir, parse_hash(hash)?, size.parse()?).await?;
+            println!("repaired={count}");
+            return Ok(());
+        }
+        [_, cmd, dir, port, shards @ ..] if cmd == "cluster" => {
+            return frontend::cluster::run(dir, port.parse()?, shards).await;
+        }
         [_, cmd, owner, port] if cmd == "frontend" => {
             return frontend::run(owner.parse()?, port.parse()?).await;
         }
@@ -377,7 +397,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
     let [_, dir, port] = args.as_slice() else {
-        return Err("usage: forge-service DIR PORT | frontend OWNER_PORT PORT | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
+        return Err("usage: forge-service DIR PORT | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
     };
     let port: u16 = port.parse()?;
     let inventory_port = std::env::var_os("FORGE_INVENTORY_PORT");
@@ -434,7 +454,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         println!("{address}");
     }
-    let server = serve(listener, cache);
+    let server = serve(listener, cache, policy.is_none());
     // A listening socket would keep passing TCP readiness on an unusable index.
     tokio::select! {
         result = server => Ok(result?),
@@ -443,7 +463,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-async fn serve<T>(listener: TcpListener, cache: T) -> Result<(), tonic::transport::Error>
+async fn serve<T>(
+    listener: TcpListener,
+    cache: T,
+    replica: bool,
+) -> Result<(), tonic::transport::Error>
 where
     T: ContentAddressableStorage
         + Capabilities
@@ -452,7 +476,7 @@ where
         + Clone,
 {
     Server::builder()
-        .layer(incoming::AdmissionLayer::default())
+        .layer(incoming::AdmissionLayer::new(replica))
         .layer(tower::util::MapRequestLayer::new(
             incoming::preserve_request_errors,
         ))

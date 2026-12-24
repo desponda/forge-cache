@@ -15,6 +15,8 @@ Start with multiple frontends and one storage owner in a single trust domain. Us
 
 A Kubernetes Service can balance equivalent frontends. Balancing independent stores that way would send reads to nodes that have never seen the data. Add storage replicas only with versioned shard placement, fencing, verified transfer and the [replication contract](../PRODUCTION.md). Scaling frontend replicas alone adds neither durability nor storage capacity.
 
+The [static cluster experiment](0007-sharded-mirrors.md) extends this design for trusted local processes. It retains a single mutable action authority and requires complete replica verification at publication. Distributed fencing and availability remain open.
+
 ## Loopback prototype
 
 Run `forge-service DIR 9092` and, in another process, `forge-service frontend 9092 9093`. Point Bazel at `grpc://127.0.0.1:9093`. Use the same build for both processes. Configure inventory and storage limits only on the owner. A listening frontend connects lazily and can start while the owner is down.

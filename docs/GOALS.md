@@ -17,6 +17,8 @@ These are objectives. Use the [production gates](PRODUCTION.md) to evaluate them
 
 ## Active work
 
+The [static cluster](decisions/0007-sharded-mirrors.md) shards immutable blobs across local three-way mirrors and verifies cross-shard file outputs. The [six-owner fixture](VERIFICATION.md#sharded-mirrors) exercises partial commits, corruption and one-digest repair. Prioritize persistent member identities, placement epochs, replicated metadata and bounded recovery. Measure foreground impact, hot-shard skew and repair cost with independent failures. Keep network exposure restricted to loopback.
+
 The [Rust service](decisions/0004-rust-reapi.md) supports trusted, local Bazel builds over gRPC. [Offline maintenance](decisions/0005-offline-eviction.md) can preview shared ownership and action invalidations, evict selected blobs and reclaim space. At capacity the owner defaults to rejection and offers [experimental retention](decisions/0005-offline-eviction.md#opt-in-owner-retention). Keep the offline ownership audit out of the request path.
 
 The [tail reuse tests](decisions/0005-offline-eviction.md#verification) cover paused responses and repeated replacement under a write lock. The [first retention replay](VERIFICATION.md#retention-replay-v1) compares two policies with offline eviction. The [writer wait experiment](VERIFICATION.md#writer-wait-v1) found poor reader progress during continuous replacement. The [paired lock trial](VERIFICATION.md#paired-lock-comparison-v2) recovered reader progress at a cost to continuous writers. The [service churn trial](VERIFICATION.md#service-churn-v1) observed reader progress with one sequential writer and shared chunks. The [four-writer trial](VERIFICATION.md#concurrent-retention-pressure-v1) recovered missing admissions at higher latency. Skipping a repeated failed append reduced that latency. In [mixed load v1](VERIFICATION.md#mixed-load-v1), serialized admission consumed 93% of the interval with four readers. The [first-wave regression](VERIFICATION.md#first-wave-admission) now forces four queued writers behind a reader on a full store. Test moving immutable input verification outside the writer lock, retaining full on-disk checks. Measure overhead on duplicates and tiny blobs, real sync latency and sustained reader progress before changing lock policy. In parallel, test hot-key bursts, improve inspection under write load and extend clean Bazel replays. A local prototype or successful smoke test leaves the corresponding production gate open.
@@ -88,7 +90,7 @@ A reviewer should be able to replay a build that repeatedly reads a hot library 
 
 ## Roadmap from M2 onward
 
-M2 and the file-output portion of M3 are in progress. M4 has process-loss and short-write tests. The remaining M4 gates and M5 through M8 are open.
+M2 and the file-output portion of M3 are in progress. M4 has process-loss and short-write tests. M5 has a static single-host prototype. The remaining M4 and M5 gates and M6 through M8 are open.
 
 | Phase | Question to answer | Exit evidence |
 | --- | --- | --- |

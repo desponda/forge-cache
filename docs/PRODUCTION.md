@@ -2,6 +2,8 @@
 
 Forge Cache is a Linux content-addressed storage service for build infrastructure. Its target is sustained operation with at least one decimal petabyte of unique live payload across independent failure domains. This document defines release gates. The current implementation is **pre-production, single-host and restricted to trusted local use**.
 
+The [static cluster experiment](decisions/0007-sharded-mirrors.md) checks process loss on one host. Three local acknowledgements still share a failure domain. The production replication, scale and recovery gates below remain open.
+
 ## Data contract
 
 1. Verify the digest and byte count before publishing a blob. A successful read must return the requested content. Verify ranges against trusted chunk metadata. Corruption, missing replicas and stale locations must never produce a successful wrong response.

@@ -13,14 +13,17 @@ use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status, Streaming, codegen::BoxStream};
 
-struct Upload {
-    bytes: Vec<u8>,
-    _transfer: OwnedSemaphorePermit,
+pub(super) struct Upload {
+    pub(super) bytes: Vec<u8>,
+    pub(super) _transfer: OwnedSemaphorePermit,
 }
 
 // A response can finish before HTTP/2 accepts the request body. Only the
 // handler owns the upload between polls. Bound queued bodies independently.
-fn frames(mut name: String, upload: &Arc<Upload>) -> impl Iterator<Item = WriteRequest> + use<> {
+pub(super) fn frames(
+    mut name: String,
+    upload: &Arc<Upload>,
+) -> impl Iterator<Item = WriteRequest> + use<> {
     let len = upload.bytes.len();
     let source = Arc::downgrade(upload);
     (0..len.max(1)).step_by(FRAME).map_while(move |start| {

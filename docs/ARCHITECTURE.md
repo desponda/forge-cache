@@ -11,6 +11,10 @@ flowchart TD
   M --> I[Optional inventory dashboard]
 ```
 
+## Static cluster mode
+
+A [cluster router](decisions/0007-sharded-mirrors.md) can instead distribute immutable CAS traffic across up to eight groups of three local owners. Each digest selects one group. The router requires three write acknowledgements and can return any verified copy on reads. Its local action directory holds the placement map and mutable action results. Cross-shard publication checks every replica of each dependency. Replicas run without retention. Restart with the same directories and ports. See [failure and repair checks](VERIFICATION.md#sharded-mirrors).
+
 ## Publication and reads
 
 - **CAS.** Validate the instance, SHA-256 digest, size and request limits. Split each object into [Gear CDC chunks](decisions/0001-native-cdc.md) of 16 to 256 KiB, allowing a short final chunk. Preserve order and repeated references. Internal chunking leaves the whole-object identity unchanged.

@@ -27,6 +27,21 @@ Use `--remote_cache=grpc://127.0.0.1:9094` with Bazel. Multiple frontends can us
 
 For workloads with concurrent requests for the same blob, set `FORGE_SHARE_READS=1` on the frontend. It can combine overlapping single-item BatchReadBlobs requests before sending them to storage. It keeps no completed responses. Sharing is off by default. Check the [burst measurements](docs/VERIFICATION.md#sharing-off-and-on-in-the-same-release-build) before enabling it.
 
+### Experimental sharded cache
+
+Use six ordinary owners with separate private directories and no automatic retention. Start the following processes in separate terminals from the same checkout. Replace the sample port numbers consistently if needed.
+
+    native/service/target/release/forge-service "$(mktemp -d)" 9101
+    native/service/target/release/forge-service "$(mktemp -d)" 9102
+    native/service/target/release/forge-service "$(mktemp -d)" 9103
+    native/service/target/release/forge-service "$(mktemp -d)" 9201
+    native/service/target/release/forge-service "$(mktemp -d)" 9202
+    native/service/target/release/forge-service "$(mktemp -d)" 9203
+    ACTION_DIR="$(mktemp -d)"
+    native/service/target/release/forge-service cluster "$ACTION_DIR" 9092 9101,9102,9103 9201,9202,9203
+
+Point Bazel at `grpc://127.0.0.1:9092` with `--remote_cache`. Each digest maps to one triple. All three owners must acknowledge a write. Reads can use any verified copy. The router stores action results locally. Keep the original directories and ports across restarts. See [placement and limits](docs/decisions/0007-sharded-mirrors.md) and [failure and repair checks](docs/VERIFICATION.md#sharded-mirrors). This loopback experiment has one host and one action authority.
+
 ## Node reference server
 
 The reference implementation also serves the HTTP cache and inventory dashboard. Use Node.js 24.22.3 or newer in the 24.x line. Run these commands from the checkout.
