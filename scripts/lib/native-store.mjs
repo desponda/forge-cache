@@ -37,7 +37,9 @@ export async function withStore(limits, run) {
   }
   try {
     const frontend = (ownerPort, work) =>
-      runServer([binary, 'frontend', ownerPort, '0'], dir, { PATH: process.env.PATH }, work);
+      runServer([binary, 'frontend', ownerPort, '0'], dir, {
+        PATH: process.env.PATH, FORGE_SHARE_READS: process.env.FORGE_SHARE_READS
+      }, work);
     await run({ dir, serve, maintenance, frontend });
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -83,7 +83,7 @@ mod tests {
             Some(Status::invalid_argument("")),
         ] {
             batch.responses.push(Item {
-                data: vec![0; 3],
+                data: vec![0; 3].into(),
                 status: status(err),
                 ..Default::default()
             });

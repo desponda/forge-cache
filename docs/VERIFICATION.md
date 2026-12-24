@@ -212,8 +212,24 @@ The grouped placement fixture mixes one retained chunk, two new chunks and one r
 
 Run the v1 loopback workload after the [Rust service build](#rust-reapi-service) with storage overrides unset.
 
-    node tools/frontend-bursts.mjs native/service/target/release/forge-service
+    FORGE_SHARE_READS=0 node tools/frontend-bursts.mjs native/service/target/release/forge-service
+    FORGE_SHARE_READS=1 node tools/frontend-bursts.mjs native/service/target/release/forge-service
+
+Run `cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service frontend::batch` for deterministic overlap. The handler test polls both requests before dispatch and counts owner operations with and without leader cancellation. The frontend wire script also requires DATA_LOSS on malformed singleton replies with sharing enabled. A new read after dispatch must not inherit an older pending miss.
 
 Use the same script for each binary. Start at least six fresh pairs, alternating binary order. Collect one JSON line per process. The script starts one storage owner with metrics and one frontend. It uploads four deterministic blobs per size (seed 42) directly to the owner. A single gRPC client sends four simultaneous singleton BatchReadBlobs calls through the frontend, rotating the key between bursts. Compare four requests for one digest with four different digests. Each cell runs four warmup bursts and 32 measured bursts. Wait for all four responses and verify their bytes before the next burst.
 
-For each size and pattern, report successful owner calls, verified bytes and the median and range of each latency percentile across trials. RPC times end on response receipt. Cell elapsed time includes client verification. The 128 samples per cell give a noisy p99. Each distinct-key cell must reach the owner 128 times. The same-key count can range from 32 to 128 depending on overlap. Check that hits equal calls and bytes equal calls times object size. These counters cover origin traffic only. This synthetic workload does not measure disk writes or predict a real build's hit rate.
+For each size and pattern, report successful owner calls, verified bytes and the median and range of each latency percentile across trials. RPC times end when the client callback runs. Checking earlier replies on the same event loop can delay later callbacks. Cell elapsed time includes client verification. The 128 samples per cell give a noisy p99. Each distinct-key cell must reach the owner 128 times. The same-key count can range from 32 to 128 depending on overlap. Check that hits equal calls and bytes equal calls times object size. These counters cover origin traffic only. This synthetic workload does not measure disk writes or predict a real build's hit rate.
+
+### Why sharing defaults to off
+
+In six alternating pairs on a shared Linux host, the forwarding baseline and the prototype with sharing and immutable response buffers each served 3,072 measured reads. The prototype preceded the runtime switch. Trials used the v1 request pattern above, Node 24.22.3 and release builds. No project builds ran during these pairs. Each row gives six prototype owner call counts and the medians of per-trial client percentiles in milliseconds. Each baseline cell made 128 owner calls.
+
+| Bytes | Pattern | Prototype owner calls by trial | p50 baseline → prototype | p95 | p99 |
+| --- | --- | --- | --- | --- | --- |
+| 4096 | same | 43, 42, 42, 45, 41, 42 | 5.10 → 5.09 | 10.27 → 10.32 | 12.19 → 31.89 |
+| 4096 | distinct | 128, 128, 128, 128, 128, 128 | 5.40 → 5.36 | 10.18 → 12.06 | 19.16 → 17.01 |
+| 1048576 | same | 47, 45, 49, 42, 46, 42 | 59.17 → 54.36 | 102.63 → 101.90 | 161.08 → 127.73 |
+| 1048576 | distinct | 128, 128, 128, 128, 128, 128 | 65.77 → 66.79 | 137.10 → 122.31 | 178.72 → 175.25 |
+
+Every payload matched. With different keys, combined owner and frontend CPU per cell rose by 14% at 4 KiB and 9% at 1 MiB in the median (Linux task scheduling runtime, excluding client CPU). With one repeated key, it fell by 33% and 44%. The 4 KiB repeated-key p99 ranged from 11.44 to 28.64 ms at baseline and 8.15 to 161.14 ms with sharing. Investigate hashing cost and scheduling under mixed workloads before changing the default.

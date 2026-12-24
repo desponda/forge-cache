@@ -87,7 +87,7 @@ impl Cache {
                     };
                     api::batch_read_blobs_response::Response {
                         digest: Some(d),
-                        data,
+                        data: data.into(),
                         compressor: 0,
                         status: status(err),
                     }

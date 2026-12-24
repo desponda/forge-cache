@@ -31,7 +31,9 @@ const kill = () => { for (const child of children) child.kill('SIGKILL'); };
 for (const event of ['exit', 'SIGTERM', 'SIGINT']) process.on(event, kill);
 
 async function start(cwd, ...args) {
-  const child = spawn(binary, args, { cwd, env: { PATH: process.env.PATH }, stdio: ['ignore', 'pipe', 'inherit'] });
+  const env = { PATH: process.env.PATH };
+  if (args[0] === 'frontend') env.FORGE_SHARE_READS = '1';
+  const child = spawn(binary, args, { cwd, env, stdio: ['ignore', 'pipe', 'inherit'] });
   children.add(child);
   const closed = new Promise(done => child.once('close', () => { children.delete(child); done(); }));
   const lines = createInterface({ input: child.stdout });
@@ -111,6 +113,62 @@ async function verify(server, capabilities) {
   assert.equal(hit.outputFiles.length, 1);
   assert.equal(hit.outputFiles[0].path, 'out');
   assert.deepEqual(hit.outputFiles[0].digest, large.digest);
+}
+
+async function checkBatchGuard(work) {
+  const stub = new grpc.Server();
+  const malformed = [
+    [{ ...small, data: absent.data }], // Same length, wrong bytes.
+    [{ ...small, digest: absent.digest }],
+    [small, small],
+    [{ ...small, compressor: 1 }]
+  ];
+  const dispatched = Promise.withResolvers();
+  let calls = 0;
+  stub.addService(ContentAddressableStorage.service, {
+    batchReadBlobs(call, reply) {
+      const i = calls++;
+      if (i === malformed.length + 1) {
+        dispatched.resolve(() => reply(null, {
+          responses: [{ digest: small.digest, status: { code: NOT_FOUND } }]
+        }));
+      } else {
+        reply(null, { responses: malformed[i] ?? [small] });
+      }
+    }
+  });
+  try {
+    const port = await promisify(stub.bindAsync.bind(stub))('127.0.0.1:0', grpc.ServerCredentials.createInsecure());
+    const front = await start(work, 'frontend', String(port), '0');
+    const read = () => front.read({ digests: [small.digest] });
+    const hit = async () => {
+      const { responses } = await read();
+      assert.equal(responses.length, 1);
+      assert.deepEqual(responses[0].digest, small.digest);
+      assert.equal(responses[0].status?.code ?? OK, OK);
+      assert.deepEqual(responses[0].data, small.data);
+    };
+    for (let i = 0; i < malformed.length; i++) {
+      await assert.rejects(read(), { code: grpc.status.DATA_LOSS });
+    }
+    await hit();
+    // A new caller after dispatch must observe the owner's newer state.
+    const pending = read();
+    const release = await Promise.race([
+      dispatched.promise, pending.then(() => assert.fail('miss resolved before owner reply'))
+    ]);
+    await hit();
+    release();
+    const { responses } = await pending;
+    assert.equal(responses.length, 1);
+    assert.deepEqual(responses[0].digest, small.digest);
+    assert.equal(responses[0].status.code, NOT_FOUND);
+    assert.equal(responses[0].data.length, 0);
+    assert.equal(calls, malformed.length + 3);
+    await front.stop();
+  } finally {
+    stub.forceShutdown();
+  }
 }
 
 async function checkCancellation(work) {
@@ -261,6 +319,7 @@ try {
   await reopened.stop();
   await checkRelay(work);
   await checkCancellation(work);
+  await checkBatchGuard(work);
   assert.deepEqual(readdirSync(work), []);
   console.log('Two loopback frontends passed direct owner checks, loss and recovery');
 } finally {

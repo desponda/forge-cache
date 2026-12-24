@@ -66,5 +66,5 @@ async function checkBursts(owner, front, inventory) {
   for (const [i, set] of fixtures.entries()) {
     for (const same of i ? [false, true] : [true, false]) cells.push(await cell(set, same));
   }
-  console.log(JSON.stringify({ workload: 'frontend-bursts-v1', node: process.version, seed: 42, timeUnit: 'ms', cells }));
+  console.log(JSON.stringify({ shareReads: process.env.FORGE_SHARE_READS ?? '0', workload: 'frontend-bursts-v1', node: process.version, seed: 42, timeUnit: 'ms', cells }));
 }
