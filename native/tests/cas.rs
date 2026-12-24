@@ -274,12 +274,37 @@ fn reclaim_verifies_all_committed_bytes_and_manifests_before_trimming() {
 }
 
 #[test]
+fn get_distinguishes_absent_empty_and_dangling_parts() {
+    let dir = Dir::new();
+    let mut db = Cas::open(&dir.0, 64, 4, 8).unwrap();
+    let reader = db.reader().unwrap();
+    let empty = sha(b"");
+    assert_eq!(reader.get(empty).unwrap(), None);
+    db.put(empty, b"").unwrap();
+    assert_eq!(reader.get(empty).unwrap(), Some(Vec::new()));
+
+    // A missing chunk must not look like the null join row of a valid empty object.
+    let raw = rusqlite::Connection::open(dir.0.join("index.db")).unwrap();
+    raw.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    raw.execute(
+        "INSERT INTO parts VALUES(?1,0,?2)",
+        [empty, sha(b"missing")],
+    )
+    .unwrap();
+    assert!(reader.get(empty).is_err());
+    assert!(db.get(empty).is_err());
+    assert_eq!(reader.get(sha(b"missing")).unwrap(), None);
+}
+
+#[test]
 fn get_oracle_rejects_inconsistent_single_chunk_manifests() {
     let key = sha(b"abc");
     for sql in [
         "INSERT INTO parts VALUES(?1,1,?1)",
+        "INSERT INTO parts VALUES(?1,1,zeroblob(32))",
         "DELETE FROM parts WHERE object=?1",
         "UPDATE parts SET seq=1 WHERE object=?1",
+        "UPDATE parts SET seq=-1 WHERE object=?1",
         "DELETE FROM chunks WHERE digest=?1",
         "UPDATE objects SET bytes=2 WHERE digest=?1",
         "UPDATE chunks SET len=4 WHERE digest=?1",

@@ -24,3 +24,16 @@ For now retain a single writer and evaluate independent read connections. Bound 
 Choose two workers for the loopback fixture. Each owns a query-only SQLite connection. They share a locked segment and serialize PUTs after reading the body. The two-query GET relies on immutable, append-only publication. Before adding eviction, bind size and parts to one snapshot and pin reachable extents through verification.
 
 An exploratory test compared the serial server with two and four workers using vectored responses. It ran six rounds covering every ordering, with 32 warmups and 128 verified requests per cell, fresh TCP and one hot key per size. At eight clients the median 1 MiB GET rate was 387, 718 and 560 requests/s respectively on the shared runner. At one client the median 60 KiB rates were 2,760, 2,365 and 2,057. The smaller pool allowed progress during a stalled upload and had the better concurrent result here. Single-client throughput regressed. Test connection reuse and small-object scheduling before raising concurrency. These short trials do not establish production limits.
+
+## Read each manifest in one SQLite statement
+
+Use a single ordered query for object size, parts and locations. The object row distinguishes a miss from an empty object. A part without a chunk fails decoding. The statement gives a consistent metadata snapshot. It cannot protect payload bytes from reuse after the query completes. Keep the segment append-only while readers exist.
+
+On the same shared Linux host, run the release index_compare example pinned to CPU 2 in baseline, candidate, candidate, baseline order. Baseline is a5342be. Each build produced ten SQL trial means per size with the workload above. Median and range in microseconds were:
+
+| Bytes | Two statements | One statement |
+| ---: | ---: | ---: |
+| 4096 | 7.863 (7.613–8.954) | 6.577 (6.237–9.000) |
+| 61440 | 59.987 (58.521–84.551) | 57.707 (56.713–63.210) |
+
+The 4 KiB median fell by 16%. Ranges overlap. This measures warm in-process hits only. Miss cost, large working sets and concurrent churn remain open. For persistent HTTP, keep idle clients off storage workers and test progress with both workers occupied before enabling reuse.
