@@ -4,7 +4,16 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
-[Bounded payload storage](https://github.com/desponda/forge-cache/pull/5) landed at `6bd83c4` with 30 tests, cold, warm and edited Bazel builds on HTTP and gRPC, and five benchmark trials per storage mode. [Repository layout](https://github.com/desponda/forge-cache/pull/6) landed at `7f4a3f8`. Follow the [verification guide](VERIFICATION.md) for current commands. The single-host reference is for trusted use. Payload limits leave metadata, temporary space and physical allocation outside the quota.
+M0 verified Bazel HTTP and gRPC within the documented scope. M1 [bounded payload storage](https://github.com/desponda/forge-cache/pull/5) landed at `6bd83c4` with 30 tests, cold, warm and edited Bazel builds on HTTP and gRPC, and five benchmark trials per storage mode. M1.1 [repository layout](https://github.com/desponda/forge-cache/pull/6) landed at `7f4a3f8`. Follow the [verification guide](VERIFICATION.md) for current commands. The single-host reference is for trusted use. Payload limits leave metadata, temporary space and physical allocation outside the quota.
+
+## Engineering targets
+
+These are objectives. Use the [production gates](PRODUCTION.md) to evaluate them.
+
+- Zero incorrect successful reads, zero read-triggered payload writes and zero persistent recency updates on hits.
+- Lower NVMe write amplification than competitive baselines, effective deduplication across build generations and competitive p95 and p99 latency under sustained churn.
+- Explicit memory limits, deterministic recovery with measured duration and at least 80% linear scaling efficiency under fixed latency and error budgets.
+- Explain each artifact and write category through inventory and telemetry. Make installation and operation reproducible from a clean environment.
 
 ## M2 · Active backlog
 
@@ -29,13 +38,15 @@ A reviewer should be able to replay a build that repeatedly reads a hot library 
 - On Linux prove cold execution and warm remote reuse over both Bazel HTTP and gRPC with matching output bytes. Add a changed-input case that produces the new output. Rerun the existing test suite and CI.
 - Supply a readable PR with reproduction instructions, an independent review and resolved critical findings. Report any missing evidence explicitly. Merge through the review gates in AGENTS.md and verify main. Releases are separate.
 
-## Roadmap
+## Roadmap from M2 onward
+
+M2 is next. M3 through M8 are planned.
 
 | Phase | Question to answer | Exit evidence |
 | --- | --- | --- |
 | M2 · Storage engine | Does a Linux-native layout reduce write amplification under pressure? | Compare the reference, candidate and Buildbarn on the same versioned trace, capacity and durability settings. Include allocator overhead, tail latency and host writes. |
 | M3 · Interoperability | Which clients can use the cache unchanged? | Versioned REAPI capability matrix, real Bazel clients, ByteStream recovery, missing outputs and directory tests. |
-| M4 · Reliability and access | Can shared users trust the service after faults? | Authentication, tenant isolation, bounded admission, corruption handling, crash tests and recovery runbooks. |
+| M4 · Crash recovery, bounds and access | Can shared users trust the service after faults? | Authentication, tenant isolation, bounded admission, corruption handling, crash tests and recovery runbooks. |
 | M5 · Distributed CAS | Can storage grow without downtime? | Sharded metadata, verified placement, fault injection, inventory consistency, expansion and repair under load. |
 | M6 · Qualification | Which deployment profiles meet the release gates? | Hardware-backed endurance, scale-out, soak, upgrade, rollback and operator evidence. Publish verified limits. |
 | M7 · Native builds | Can an unmodified CMake project reuse safe compile results across clean checkouts? | Clang launcher, Ninja fixture, header and toolchain invalidation, local fallback on uncertain inputs. |

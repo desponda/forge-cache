@@ -10,20 +10,31 @@ For ongoing autonomous work, continue across milestones in dependency order unti
 
 Stay in the existing workspace and conversation. Limit repository work to desponda/forge-cache. Use only authorized public technical references and benchmark dependencies. Do not access organization repositories, create cloud sessions, choose a license, change security or billing settings, disclose credentials or publish releases.
 
+## Engineering roles
+
+Use up to four concurrent roles in this workspace. The principal engineer leads architecture, roadmap, integration and merge decisions. Assign focused work to the other three roles as needed.
+
+- Storage engineer owns allocation, CDC, eviction and recovery.
+- Verification engineer constructs independent correctness models, injects faults and challenges assumptions.
+- Performance engineer owns versioned benchmarks, profiling, competitive analysis and measured optimization.
+
 ## Work cycle
 
 1. Inspect branch, upstream changes, active PRs, existing tests and the scope of the current goal. Establish a passing baseline or record the precise pre-existing failure. Preserve other people's work.
-2. Write a failing example or measurable hypothesis before changing behavior. Prefer a narrow vertical slice with a working command over scaffolding several layers.
-3. Use focused subagents in parallel where beneficial. For substantial milestones use two where available. Give one an independent test oracle and adversarial fixtures. Give the other a disjoint implementation or benchmark task. Specify owned files, interfaces, evidence and stop conditions. Keep integration, design decisions and final review with the lead. Never delegate a second copy of the entire task.
+2. Reproduce bugs with a failing test before fixing them. For new behavior define independent expectations first. For optimization state a measurable hypothesis. Prefer a narrow vertical slice with a working command over scaffolding several layers.
+3. Use focused subagents in parallel where beneficial. For substantial milestones use at least two where available. Give one an independent test oracle and adversarial fixtures. Give the other a disjoint implementation or benchmark task. Specify owned files, interfaces, evidence and stop conditions. Keep integration, design decisions and final review with the lead. Never delegate a second copy of the entire task.
 4. Use fresh, short briefs and the smallest capable model available for mechanical work. Reserve deep reasoning for recovery, concurrency and measurement design. No nested delegation. Reuse a reviewer when helpful. Keep logs local and return failures, file locations and concise results.
 5. Inspect every diff, run the focused tests, then perform the full clean verification. Ask the independent reviewer to try to invalidate the result. Fix substantive findings and repeat. Avoid repeated full CI runs when a local reproducer suffices.
-6. Commit coherent slices. Push the assigned review branch and open or update its PR. Follow the merge gates below. Never force-push, tag, deploy, buy infrastructure, publish private traces or change access settings as part of autonomous development.
+6. Keep PRs small, coherent and reversible. Push the assigned review branch and open or update its PR. Follow the merge gates below. Never force-push, tag, deploy, buy infrastructure, publish private traces or change access settings as part of autonomous development.
 7. Continue through failures, review and cleanup without waiting for routine decisions. If blocked, finish independent work and record the failing command, evidence, remaining risk and exact action needed. Permission failure is not a passing check.
 
 ## Keep the implementation legible
 
 - Organize files by responsibility. Separate the reference oracle, native engine, protocol adapters, operational tools and tests. Keep protocol translation, storage policy, persistence and benchmarks independently testable. Give functions domain names and a single job. Explain invariants and unusual tradeoffs in comments.
 - Avoid speculative interfaces, unused toggles, placeholder implementations, generated prose, unrelated refactors and duplicate libraries. Preserve upstream schemas and attribution. Prefer simple idiomatic code. Justify dependencies with a specific need. Measure progress by verified behavior, never by code volume or PR count.
+- Inject relevant failures including interrupted writes, disk exhaustion, corruption and concurrent eviction. Verify recovery against independent expectations.
+- Compare performance with historical measurements on matching workload versions and configurations. Investigate regressions and retain negative results. Separate measured capabilities from future targets.
+- Remove obsolete paths and unnecessary complexity within scope. Leave changes easier to understand, operate and extend.
 - Correctness wins over speed. Never weaken an assertion to pass CI, hide variance, silently change workload, or report file checksums as device write counts.
 - Before handoff report the commit, tests, benchmark commands, baseline, results, limitations and outstanding review items. Leave the next unresolved production risk.
 
