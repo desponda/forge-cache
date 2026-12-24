@@ -81,6 +81,13 @@ pub struct StorageObservation {
     pub index: FileObservation,
 }
 
+impl StorageObservation {
+    /// The sum of the two file samples when both allocations are known.
+    pub fn total_allocated_bytes(&self) -> Option<u128> {
+        Some(u128::from(self.segment.allocated_bytes?) + u128::from(self.index.allocated_bytes?))
+    }
+}
+
 impl InventoryFiles {
     /// Observe the files and their backing filesystems outside the store lock.
     /// Each path lookup is independent of the redb revision.
@@ -695,6 +702,22 @@ mod tests {
         let mut page = db.inventory().unwrap();
         assert_eq!(page.summary().bytes_quota, quota(1024, 3));
         assert_eq!(page.page(1).unwrap().entries[0].digest, digest(b"abc"));
+    }
+
+    #[test]
+    fn allocated_total_requires_both_samples_and_preserves_the_full_sum() {
+        let mut files = StorageObservation {
+            segment: FileObservation::default(),
+            index: FileObservation::default(),
+        };
+        assert_eq!(files.total_allocated_bytes(), None);
+        files.segment.allocated_bytes = Some(0);
+        assert_eq!(files.total_allocated_bytes(), None);
+        files.index.allocated_bytes = Some(0);
+        assert_eq!(files.total_allocated_bytes(), Some(0));
+        files.segment.allocated_bytes = Some(u64::MAX - 511);
+        files.index.allocated_bytes = Some(u64::MAX - 511);
+        assert_eq!(files.total_allocated_bytes(), Some((1u128 << 65) - 1024));
     }
 
     #[test]

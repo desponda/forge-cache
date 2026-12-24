@@ -97,6 +97,7 @@ fn capacity(s: &Summary, files: StorageObservation) -> Result<Value, Code> {
         "observedStorage": {
             "segment": observed_storage(files.segment),
             "index": observed_storage(files.index),
+            "totalAllocatedBytes": files.total_allocated_bytes().map(|n| n.to_string()),
         },
     }))
 }
