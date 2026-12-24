@@ -527,7 +527,7 @@ After npm ci, use Node 24 and a Linux release binary on the [concurrent pressure
 
 The checker validates writer outcomes, survivor waves, FIFO costs, flush counts, clock bounds and paired order. It reports excluded pairs if a reader never completed a read between writer replies 1 and 128. Inspect those trials for stalls before interpreting rates. It flags fewer than five pairs or fewer than 100 latency samples and reports missing RSS. Limit each lane to 4,096 recorded reads and input to 12 pairs of 320 KiB per row.
 
-Six paired trials on Linux ARM64, four vCPUs, 4 GiB, tmpfs, musl release. Every trial admitted 128 uploads in 128 flushes. Every reader completed 31 reads between the first and last writer replies. No pair was excluded. Values below are medians of per-run results. Wait includes direct calls at zero.
+Six paired trials on Linux ARM64, four vCPUs, 4 GiB, tmpfs, musl release. Ten trials admitted 128 uploads in 128 flushes. Four-reader trials 2 and 5 admitted 125 each in 125 flushes and refused three uploads in the first wave. All four initial calls can queue behind readers before the owner has observed pressure. Write p99 includes refusals. Every reader completed 31 reads between the first and last writer replies. No pair was excluded. Values below are medians of per-run results. Wait includes direct calls at zero.
 
 | Readers | Writes/s | Write p99 ms | Reads/s | Read p99 ms | Wait ms/call | Service ms/flush | Service share | Peak KiB |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
