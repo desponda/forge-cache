@@ -91,3 +91,7 @@ An optional [second-hit policy](RAM_ADMISSION.md) remembers up to 4,096 digest a
 ## Read concurrency
 
 The optional [frontend coalescer](RAM_COALESCING.md) shares one verified full read across eligible callers and retains a transfer permit per reader. [Router fallback](READ_FALLBACK.md) bounds the first-frame wait without simultaneous peer reads. [Parallel scrub](SCRUB_LOAD.md) works one digest at a time and falls back to serial verification when three buffers exceed 16 MiB.
+
+## Repair progress and revision lifetime
+
+[Recovery](REPAIR_FAIRNESS.md) defers a transiently unavailable group within a page and rotates the first row on each sweep. This preserves one active job, the transfer budget and the original scan boundary. [Inventory pins](CAPACITY.md) expire at a fixed deadline even without a continuation. [Growth and replacement](MAINTENANCE_FENCES.md) release placement and store locks before writing reports.

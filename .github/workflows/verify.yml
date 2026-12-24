@@ -78,6 +78,9 @@ jobs:
           node ../../scripts/native-cluster-pressure.mjs target/debug/forge-service
           node ../../scripts/check-native-cli.mjs target/debug/forge-service
           node ../../scripts/native-cluster.mjs target/debug/forge-service
+          node ../../scripts/native-cluster.mjs target/debug/forge-service --closed-output
+          node ../../scripts/native-repair-resumption.mjs target/debug/forge-service
+          node ../../scripts/native-reclaim-resume.mjs target/debug/forge-service
           node ../../scripts/native-reclaim.mjs target/debug/forge-service
           node ../../scripts/native-reconcile.mjs target/debug/forge-service
           node ../../scripts/native-stall.mjs target/debug/forge-service

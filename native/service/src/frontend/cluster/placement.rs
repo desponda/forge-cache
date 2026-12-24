@@ -3,7 +3,7 @@
 use std::io;
 
 const BUCKETS: usize = 1 << 16;
-const MAX_GROUPS: usize = 8;
+pub(super) const MAX_GROUPS: usize = 8;
 
 pub(crate) struct Placement {
     weights: Vec<u16>,

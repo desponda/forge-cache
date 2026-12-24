@@ -4,15 +4,23 @@ use super::{
     Placement, layout,
     members::{Members, lock},
     prefill, read_layout,
-    rebuild::{check_actions, open_actions, scan, sync_target},
+    rebuild::{
+        check_actions, open_actions, scan, sync_target, write_committed_report, write_report,
+    },
 };
 use crate::{Store, existing_store, open_store};
 use forge_service::store::inventory::Kind;
-use std::{error::Error, fs, path::Path};
+use std::{error::Error, fmt::Write as _, fs, path::Path};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub(crate) fn inspect(dir: &str) -> Result<()> {
+    let report = inspection_report(dir)?;
+    write_report(format_args!("{report}"))?;
+    Ok(())
+}
+
+fn inspection_report(dir: &str) -> Result<String> {
     let root = Path::new(dir);
     let _guard = lock(root, true)?;
     let base = read_layout(dir)?;
@@ -21,7 +29,7 @@ pub(crate) fn inspect(dir: &str) -> Result<()> {
         .placements(&base)?
         .pop()
         .ok_or("missing placement")?;
-    println!("generation={}", members.generation);
+    let mut report = format!("generation={}\n", members.generation);
     for (i, (ports, weight)) in members
         .ports(&base)?
         .iter()
@@ -34,12 +42,21 @@ pub(crate) fn inspect(dir: &str) -> Result<()> {
             .iter()
             .filter(|&&v| usize::from(v) == i)
             .count();
-        println!("group={i} ports={a},{b},{c} weight={weight} buckets={count}");
+        writeln!(
+            report,
+            "group={i} ports={a},{b},{c} weight={weight} buckets={count}"
+        )?;
     }
-    Ok(())
+    Ok(report)
 }
 
 pub(crate) fn plan(dir: &str, weight: u16) -> Result<()> {
+    let report = plan_report(dir, weight)?;
+    write_report(format_args!("{report}"))?;
+    Ok(())
+}
+
+fn plan_report(dir: &str, weight: u16) -> Result<String> {
     let root = Path::new(dir);
     let _guard = lock(root, true)?;
     let base = read_layout(dir)?;
@@ -55,15 +72,14 @@ pub(crate) fn plan(dir: &str, weight: u16) -> Result<()> {
             count[usize::from(old)] += 1;
         }
     }
-    println!(
-        "generation={} weights={:?} moved_buckets={} total_buckets={} from_groups={:?}",
+    Ok(format!(
+        "generation={} weights={:?} moved_buckets={} total_buckets={} from_groups={:?}\n",
         members.generation,
         next.weights(),
         count.iter().sum::<usize>(),
         next.buckets().len(),
         count
-    );
-    Ok(())
+    ))
 }
 
 // Flush before a batch reaches either bound. Large objects use the
@@ -209,6 +225,25 @@ pub(crate) fn grow(
     paths: &[String],
     seeded: bool,
 ) -> Result<()> {
+    // Publication and all directory locks are finished before stdout opens.
+    let (generation, stats) = run_growth(dir, weight, triple, paths, seeded)?;
+    write_committed_report(
+        if seeded { "finish-growth" } else { "grow" },
+        generation,
+        format_args!(
+            "generation={generation} scanned_entries={} moved_objects={} logical_bytes={} copies=3 caught_up={}\n",
+            stats.scanned, stats.copied, stats.bytes, stats.caught_up
+        ),
+    )
+}
+
+fn run_growth(
+    dir: &str,
+    weight: u16,
+    triple: &str,
+    paths: &[String],
+    seeded: bool,
+) -> Result<(u64, Progress)> {
     let root = Path::new(dir);
     let _guard = lock(root, false)?;
     let base = read_layout(dir)?;
@@ -268,11 +303,7 @@ pub(crate) fn grow(
     }
     drop(history);
     members.publish(root, &base)?;
-    println!(
-        "generation={} scanned_entries={} moved_objects={} logical_bytes={} copies=3 caught_up={}",
-        members.generation, stats.scanned, stats.copied, stats.bytes, stats.caught_up
-    );
-    Ok(())
+    Ok((members.generation, stats))
 }
 
 #[cfg(test)]

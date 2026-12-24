@@ -710,3 +710,7 @@ Run `node scripts/check-maintenance-docs.mjs`, `node scripts/check-native-config
 ## Read concurrency experiments
 
 Use the [cold-wave fixture](RAM_COALESCING.md), [paired owner-call workload](RAM_LOAD.md), [stalled primary experiment](READ_FALLBACK.md) and [paired scrub sweep](SCRUB_LOAD.md). Run opposite orders and retain slower outcomes.
+
+## Process loss and background work
+
+Run the [restart matrix](RESTART_COST.md), [overlapping outages](STAGGER.md), [repair restart](REPAIR_RESUMPTION.md), [blocked queue comparison](REPAIR_FAIRNESS.md), [interrupted retry](RECLAIM_RESUME.md), [scrub contention](SCRUB_LOAD.md), [inventory expiry](CAPACITY.md) and [closed-output checks](MAINTENANCE_FENCES.md). The checkpoint fixture requires the debug build. Use release for timings.

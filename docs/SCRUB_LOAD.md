@@ -44,3 +44,7 @@ The fault run exercises local process loss and a stable partial inventory. A dig
 ## Linux measurements
 
 Two runs in opposite orders used the [shared-fill test environment](RAM_LOAD.md#linux-shared-fill-measurements). Serial scrub verified 95.8 and 170.9 objects/s. Parallel scrub verified 188.0 and 191.6 objects/s. Foreground p99 with serial scrub varied from 4.23 to 24.57 ms and with parallel scrub from 4.47 to 4.95 ms. The large order effect and short windows limit the comparison. Both modes passed interrupted cursor recovery. Keep parallel reads opt-in until measured on persistent storage.
+
+## Earlier serial-only measurement
+
+One run used Linux ARM64 7.3.9, four virtual CPUs, 4 GB RAM, tmpfs and Node 24.24.0. Foreground throughput fell from 662 to 635 successes/s during the serial sweep, and p99 rose from 12.53 to 13.69 ms. Both windows completed without errors. The sweep checked 256 objects at 107.7 objects/s. The fault pass detected 72 missing copies, refused both interrupted resumes and finished after rejoin with unchanged files. Repeat on persistent storage before choosing pacing limits.

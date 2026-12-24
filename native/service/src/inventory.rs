@@ -16,12 +16,12 @@ use std::{
     convert::Infallible,
     hash::{BuildHasher, RandomState},
     sync::atomic::{AtomicU64, Ordering},
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, PoisonError, RwLock},
     time::{Duration, Instant},
 };
 use tokio::{
     net::TcpListener,
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
 };
 
 const TTL: Duration = Duration::from_secs(30);
@@ -38,10 +38,41 @@ impl Session {
     }
 }
 
+type ActiveSession = Arc<Mutex<Option<Session>>>;
+
+async fn reap_idle(active: ActiveSession, mut deadlines: watch::Receiver<Option<Instant>>) {
+    loop {
+        let deadline = *deadlines.borrow_and_update();
+        if let Some(deadline) = deadline {
+            tokio::select! {
+                changed = deadlines.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                _ = tokio::time::sleep_until(deadline.into()) => {
+                    // Recheck the active deadline in case a refresh replaced
+                    // the session while this timer was ready.
+                    let expired = active
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take_if(|session| Instant::now() >= session.expires);
+                    drop(expired);
+                }
+            }
+        }
+        if deadlines.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 struct Dashboard {
     host: String,
     owner_slot: Arc<Semaphore>,
     sample_slot: Arc<Semaphore>,
+    page_slot: Arc<Semaphore>,
     metrics: Arc<BatchReads>,
     uploads: Arc<crate::metrics::Uploads>,
     retention: Option<forge_service::store::RetentionMonitor>,
@@ -49,7 +80,8 @@ struct Dashboard {
     nonce: u64,
     sequence: AtomicU64,
     store: Arc<RwLock<Backend>>,
-    active: Mutex<Option<Session>>,
+    active: ActiveSession,
+    deadline: watch::Sender<Option<Instant>>,
 }
 
 fn quota(q: Quota) -> Value {
@@ -97,11 +129,19 @@ fn capacity(s: &Summary, files: StorageObservation) -> Result<Value, Code> {
         "observedStorage": {
             "segment": observed_storage(files.segment),
             "index": observed_storage(files.index),
+            "totalAllocatedBytes": files.total_allocated_bytes().map(|n| n.to_string()),
         },
     }))
 }
 
 impl Dashboard {
+    fn page_permit(&self) -> Result<OwnedSemaphorePermit, Code> {
+        self.page_slot
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Code::SERVICE_UNAVAILABLE)
+    }
+
     fn sample_permit(&self) -> Result<OwnedSemaphorePermit, Code> {
         self.sample_slot
             .clone()
@@ -133,42 +173,68 @@ impl Dashboard {
         Ok(capacity(&summary, files)?.to_string())
     }
 
-    fn page(&self, query: Option<String>) -> Result<String, Code> {
+    fn take_cursor(&self, cursor: &str) -> Result<Session, Code> {
+        let mut active = self.active.lock().map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+        let expired = active.take_if(|session| Instant::now() >= session.expires);
+        let session = active.take_if(|session| session.cursor() == cursor);
+        drop(active);
+        drop(expired);
+        session.ok_or(Code::GONE)
+    }
+
+    fn open_cursor(&self) -> Result<Session, Code> {
         // A slow file observation must not hold the store lock or a revision.
-        let files = query.is_none().then(|| self.observe_files()).transpose()?;
-        let mut active = self
-            .active
-            .try_lock()
+        let files = self.observe_files()?;
+        let store = self
+            .store
+            .try_read()
             .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
-        let now = Instant::now();
+        let replaced = self
+            .active
+            .lock()
+            .map_err(|_| Code::SERVICE_UNAVAILABLE)?
+            .take();
+        drop(replaced);
+        let expires = Instant::now() + TTL;
+        let snapshot = store.inventory().map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
+        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
+        Ok(Session {
+            id: format!("{:016x}-{sequence:x}", self.nonce),
+            page: 0,
+            expires,
+            snapshot,
+            files,
+        })
+    }
+
+    fn finish_page(&self, session: Session, more: bool) -> Result<(), Code> {
+        let mut active = self.active.lock().map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+        let expires = session.expires;
+        if Instant::now() >= expires {
+            return Err(Code::GONE);
+        }
+        if more {
+            *active = Some(session);
+            drop(active);
+            self.deadline.send_replace(Some(expires));
+        }
+        Ok(())
+    }
+
+    fn page(&self, query: Option<String>) -> Result<String, Code> {
         let mut session = if let Some(cursor) = query {
-            let current = active.as_ref().ok_or(Code::GONE)?;
-            if now >= current.expires || cursor != current.cursor() {
-                return Err(Code::GONE);
-            }
-            active.take().unwrap()
-        } else if let Some(files) = files {
-            let store = self
-                .store
-                .try_read()
-                .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
-            *active = None;
-            let snapshot = store.inventory().map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
-            let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
-            Session {
-                id: format!("{:016x}-{sequence:x}", self.nonce),
-                page: 0,
-                expires: now + TTL,
-                snapshot,
-                files,
-            }
+            self.take_cursor(&cursor)?
         } else {
-            return Err(Code::INTERNAL_SERVER_ERROR);
+            self.open_cursor()?
         };
-        let page = session
-            .snapshot
-            .page(32)
-            .map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
+        if Instant::now() >= session.expires {
+            return Err(Code::GONE);
+        }
+        let page = session.snapshot.page(32);
+        if Instant::now() >= session.expires {
+            return Err(Code::GONE);
+        }
+        let page = page.map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
         session.page += 1;
         let s = session.snapshot.summary();
         let items: Vec<_> = page
@@ -203,10 +269,9 @@ impl Dashboard {
                 "actionBytes": s.action_bytes
             }
         });
-        if page.more {
-            *active = Some(session);
-        }
-        Ok(result.to_string())
+        let result = result.to_string();
+        self.finish_page(session, page.more)?;
+        Ok(result)
     }
 
     async fn route(self: Arc<Self>, req: Request<Incoming>) -> Result<(&'static str, Bytes), Code> {
@@ -246,6 +311,11 @@ impl Dashboard {
                 self.uploads.render(&mut text);
                 if let Some(monitor) = &self.retention {
                     crate::metrics::render_retention(&mut text, monitor);
+                }
+                if let Ok(parked) = self.active.lock().map(|active| active.is_some()) {
+                    use std::fmt::Write;
+                    text.push_str("# TYPE forge_cache_inventory_idle_pins gauge\n");
+                    writeln!(text, "forge_cache_inventory_idle_pins {}", u8::from(parked)).unwrap();
                 }
                 text.into()
             })),
@@ -298,9 +368,11 @@ impl Dashboard {
                             .to_owned(),
                     ),
                 };
-                let permit = cursor.is_none().then(|| self.sample_permit()).transpose()?;
+                let page_permit = self.page_permit()?;
+                let sample_permit = cursor.is_none().then(|| self.sample_permit()).transpose()?;
                 let data = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
+                    let _page_permit = page_permit;
+                    let _sample_permit = sample_permit;
                     self.page(cursor)
                 })
                 .await
@@ -353,6 +425,7 @@ pub async fn serve(
     retention: Option<forge_service::store::RetentionMonitor>,
     flights: Arc<crate::flights::Flights>,
 ) {
+    let (deadline, deadlines) = watch::channel(None);
     let state = Arc::new(Dashboard {
         host: match listener.local_addr().unwrap() {
             addr if addr.port() == 80 => addr.ip().to_string(),
@@ -360,6 +433,7 @@ pub async fn serve(
         },
         owner_slot: Arc::new(Semaphore::new(1)),
         sample_slot: Arc::new(Semaphore::new(1)),
+        page_slot: Arc::new(Semaphore::new(1)),
         nonce: RandomState::new().hash_one("inventory"),
         sequence: AtomicU64::new(0),
         store,
@@ -367,34 +441,31 @@ pub async fn serve(
         uploads,
         retention,
         flights,
-        active: Mutex::new(None),
+        active: Arc::new(Mutex::new(None)),
+        deadline,
     });
+    tokio::spawn(reap_idle(state.active.clone(), deadlines));
     let slots = Arc::new(Semaphore::new(4));
-    let mut sweep = tokio::time::interval(Duration::from_secs(1));
     loop {
-        tokio::select! {
-            _ = sweep.tick() => {
-                if let Ok(mut active) = state.active.try_lock() {
-                    active.take_if(|s|Instant::now() >= s.expires);
-                }
-            }
-            result = listener.accept() => {
-                let Ok((stream, _)) = result else {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                };
-                let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
-                let dashboard = state.clone();
-                tokio::spawn(async move {
-                    let _slot = slot;
-                    let service = service_fn(move |req| dashboard.clone().handle(req));
-                    let connection = http1::Builder::new()
-                        .keep_alive(false)
-                        .max_buf_size(8192)
-                        .serve_connection(TokioIo::new(stream), service);
-                    let _ = tokio::time::timeout(Duration::from_secs(5), connection).await;
-                });
-            }
-        }
+        let Ok((stream, _)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let dashboard = state.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            let service = service_fn(move |req| dashboard.clone().handle(req));
+            let connection = http1::Builder::new()
+                .keep_alive(false)
+                .max_buf_size(8192)
+                .serve_connection(TokioIo::new(stream), service);
+            let _ = tokio::time::timeout(Duration::from_secs(5), connection).await;
+        });
     }
 }
+
+#[cfg(test)]
+mod tests;

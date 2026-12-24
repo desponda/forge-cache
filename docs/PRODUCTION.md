@@ -85,3 +85,7 @@ Verify [exclusive ownership](MAINTENANCE_FENCES.md) and replay the original recl
 ## Read concurrency rollout
 
 Keep shared fills, early fallback and parallel scrub disabled by default. Before enabling them together, measure foreground latency and owner calls with healthy and slow members, memory under cancellation, and persistent storage throughput. A local stalled process cannot model cross-host failures.
+
+## Recovery under load
+
+Verify [staggered restarts](STAGGER.md), [strict-mode recovery](REPAIR_RESUMPTION.md), [reclamation after SIGKILL](RECLAIM_RESUME.md) and [repair progress](REPAIR_FAIRNESS.md) before changing recovery behavior. Persistent-device latency, longer-term allocation and simultaneous independent host failures remain open.

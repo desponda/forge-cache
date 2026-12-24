@@ -11,6 +11,15 @@ pub(super) fn transient(error: &Status) -> bool {
     matches!(error.code(), Code::Unavailable | Code::DeadlineExceeded)
 }
 
+// One transient failure defers only that group and only for this page.
+// Rotate the first candidate on every sweep so a persistently failing
+// digest cannot suppress a later digest on a stable page indefinitely.
+fn order_page(page: &mut [Item], sweep: usize) -> [u8; 32] {
+    let after = page.last().expect("nonempty repair page").0;
+    page.rotate_left(sweep % page.len());
+    after
+}
+
 impl Cluster {
     // An omitted call consumes the same allowance as a failed call.
     // Always contact the other two, even if their hints are also set.
@@ -114,8 +123,9 @@ impl Cluster {
         let mut warned = false;
         let mut last_warning = None;
         let mut finished = 0u64;
+        let mut sweep = 0usize;
         loop {
-            let page = match self.page(cursor).await {
+            let mut page = match self.page(cursor).await {
                 Ok(page) if !page.is_empty() => page,
                 result => {
                     if let Err(error) = result {
@@ -132,14 +142,21 @@ impl Cluster {
                             finished = 0;
                         }
                     }
+                    if cursor.is_some() {
+                        sweep = sweep.wrapping_add(1);
+                    }
                     cursor = None;
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
             };
+            cursor = Some(order_page(&mut page, sweep));
+            let mut deferred = [false; super::placement::MAX_GROUPS];
             for (key, size) in page {
-                cursor = Some(key);
                 let group = self.shard(&key);
+                if deferred[group] {
+                    continue;
+                }
                 // One job at a time. Leave foreground transfer headroom
                 // and rotate past a blocked digest instead of busy retrying.
                 tokio::time::sleep(Duration::from_millis(10 + size.div_ceil(32768))).await;
@@ -168,10 +185,30 @@ impl Cluster {
                             last_warning = Some(now);
                         }
                         if transient(&error) {
+                            deferred[group] = true;
                             tokio::time::sleep(Duration::from_millis(100)).await;
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_candidate_leads_once_without_changing_the_scan_boundary() {
+        for len in 1..=16 {
+            let ordered: Vec<Item> = (0..len).map(|i| ([i as u8; 32], i as u64)).collect();
+            for sweep in 0..len * 2 {
+                let mut page = ordered.clone();
+                assert_eq!(order_page(&mut page, sweep), ordered[len - 1].0);
+                assert_eq!(page[0], ordered[sweep % len]);
+                page.sort_unstable();
+                assert_eq!(page, ordered);
             }
         }
     }

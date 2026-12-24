@@ -47,8 +47,17 @@ impl Backend {
         policy: RetentionPolicy,
         failed: Arc<Notify>,
     ) -> io::Result<Self> {
+        Self::retaining_after_audit(store, policy, failed, || {})
+    }
+
+    pub(crate) fn retaining_after_audit(
+        store: Store,
+        policy: RetentionPolicy,
+        failed: Arc<Notify>,
+        after_audit: impl FnOnce(),
+    ) -> io::Result<Self> {
         Ok(Self::Retaining(
-            store.into_retaining(actions::stored_dependencies, policy)?,
+            store.into_retaining_after_audit(actions::stored_dependencies, policy, after_audit)?,
             failed,
         ))
     }

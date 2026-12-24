@@ -9,6 +9,7 @@ process.env.no_grpc_proxy = '127.0.0.1';
 
 const workload = 'owner-allocation-v1';
 const cycles = 16;
+const observationWindow = 8;
 const block = 4096;
 const hot = blob(Buffer.alloc(block, 1));
 const cold = Array.from({ length: cycles + 1 }, (_, i) => blob(Buffer.alloc(block, i + 2)));
@@ -57,6 +58,8 @@ function fileStats(dir) {
   }));
 }
 
+const allocatedTotal = stats => String(BigInt(stats.segment.allocatedBytes) + BigInt(stats.index.allocatedBytes));
+
 function quota(limit, used) {
   return { limit: String(limit), used: String(used), remaining: String(limit - used) };
 }
@@ -91,6 +94,7 @@ async function sample(owner, dir, casObjects) {
     assert.equal(observedFileLengths[name + 'Bytes'], stats[name].apparentBytes);
     assert.equal(observedStorage[name].allocatedBytes, stats[name].allocatedBytes);
   }
+  assert.equal(observedStorage.totalAllocatedBytes, allocatedTotal(stats));
   return { admission, counts, charges, files: stats, observedStorage };
 }
 
@@ -118,22 +122,46 @@ function timings(values) {
 
 const delta = (after, before) => String(BigInt(after) - BigInt(before));
 
+function allocationTrend(history) {
+  const values = history.map(BigInt);
+  const start = values.length - 1 - observationWindow;
+  const window = values.slice(start);
+  const max = samples => samples.reduce((highest, value) => value > highest ? value : highest);
+  const peak = max(values);
+  const previousPeak = max(values.slice(0, start + 1));
+  const final = values.at(-1);
+  let flatTailSamples = 1;
+  while (flatTailSamples < values.length && values.at(-1 - flatTailSamples) === final) {
+    flatTailSamples++;
+  }
+  let trend = 'varied-without-new-high-water';
+  if (window.every(value => value === window[0])) trend = 'plateau';
+  else if (peak > previousPeak) trend = 'new-high-water';
+  return {
+    maxSampledDuringChurn: String(peak),
+    firstTurnAtMaximum: values.indexOf(peak),
+    finalWindow: {
+      firstTurn: start, lastTurn: values.length - 1, trend,
+      changeBytes: String(final - window[0]), flatTailSamples,
+    },
+  };
+}
+
 async function run(mode) {
   const started = performance.now();
   await withStore(limits, async ({ dir, serve, maintenance }) => {
     const record = (phase, fields) => console.log(JSON.stringify({ workload, mode, phase, ...fields }));
     const puts = [];
     const updates = [];
-    let first, last;
-    let maxIndexAllocatedBytes = 0n;
+    const churn = [];
     await serve(async owner => {
       await owner.put([hot, cold[0]]);
       for (const actionDigest of staticKeys) await owner.update({ actionDigest, actionResult: staticResult });
       await owner.update({ actionDigest: changingKey, actionResult: actionVersions[0] });
       await owner.verify([hot, cold[0]], cold.slice(1));
       await expectActions(owner, 0, true);
-      first = await sample(owner, dir, 2);
-      maxIndexAllocatedBytes = BigInt(first.files.index.allocatedBytes);
+      const first = await sample(owner, dir, 2);
+      churn.push(first.files);
       record('seeded', first);
 
       // A cursor pins an index revision, not a lease on the old payload.
@@ -154,10 +182,9 @@ async function run(mode) {
         updates.push(actionUpdateMs);
         await owner.verify([hot, cold[turn]], [cold[turn - 1]]);
         await expectActions(owner, turn);
-        last = await sample(owner, dir, 2);
-        const allocated = BigInt(last.files.index.allocatedBytes);
-        if (allocated > maxIndexAllocatedBytes) maxIndexAllocatedBytes = allocated;
-        record('replacement', { turn, replacementMs, actionUpdateMs, ...last });
+        const measured = await sample(owner, dir, 2);
+        churn.push(measured.files);
+        record('replacement', { turn, replacementMs, actionUpdateMs, ...measured });
       }
       const metrics = await (await request(owner.inventory, '/metrics')).text();
       for (const [result, count] of [['tail', cycles], ['gap', 0], ['full', 0]]) {
@@ -206,17 +233,22 @@ async function run(mode) {
       record('reopened-after-evict', { readyMs, ...await sample(owner, dir, 1) });
     });
 
+    const summarizeAllocation = bytes => {
+      const history = churn.map(bytes);
+      return {
+        seeded: history[0],
+        ...allocationTrend(history),
+        finalLive: history.at(-1),
+        afterClose: bytes(stopped),
+        afterReopen: bytes(reopened.files),
+        offlineEvictDelta: delta(bytes(afterEvict), bytes(beforeEvict)),
+      };
+    };
     record('summary', {
       cycles,
       throughFinalVerificationMs: performance.now() - started,
-      indexAllocatedBytes: {
-        seeded: first.files.index.allocatedBytes,
-        maxSampledDuringChurn: String(maxIndexAllocatedBytes),
-        finalLive: last.files.index.allocatedBytes,
-        afterClose: stopped.index.allocatedBytes,
-        afterReopen: reopened.files.index.allocatedBytes,
-        offlineEvictDelta: delta(afterEvict.index.allocatedBytes, beforeEvict.index.allocatedBytes),
-      },
+      indexAllocatedBytes: summarizeAllocation(stats => stats.index.allocatedBytes),
+      totalAllocatedBytes: summarizeAllocation(allocatedTotal),
       timingsMs: { replacement: timings(puts), actionUpdate: timings(updates), evictCommand: evictMs },
     });
   });

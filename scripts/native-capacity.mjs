@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, renameSync, statSync, truncateSync } from 'node:fs';
+import {
+  appendFileSync, closeSync, ftruncateSync, openSync, readFileSync, renameSync, statSync,
+  truncateSync, writeSync
+} from 'node:fs';
 import { join } from 'node:path';
 import grpc from '@grpc/grpc-js';
 import { blob, digest, withStore } from './lib/native-store.mjs';
@@ -90,9 +93,12 @@ function availableSpace(paths) {
 function expectPhysical(physical, files) {
   const filesystem = availableSpace(files.map(([, path]) => path));
   assert.ok(physical);
+  let allocationSum = 0n;
   for (const [i, [name, path]] of files.entries()) {
     const { allocatedBytes, filesystemAvailableBytes } = physical[name];
-    assert.equal(allocatedBytes, String(statSync(path, { bigint: true }).blocks * 512n));
+    const allocated = statSync(path, { bigint: true }).blocks * 512n;
+    assert.equal(allocatedBytes, String(allocated));
+    allocationSum += allocated;
     if (!reportsAvailableSpace) {
       assert.equal(filesystemAvailableBytes, null);
       continue;
@@ -107,6 +113,28 @@ function expectPhysical(physical, files) {
     assert.ok(bytes + tolerance >= expected && bytes <= expected + tolerance,
       `${name} available bytes ${bytes} differ from statvfs ${expected}`);
   }
+  assert.equal(physical.totalAllocatedBytes, files.length === 2 ? String(allocationSum) : null);
+}
+
+// Leave aligned zero blocks unwritten in a byte-identical copy. The caller
+// keeps the source idle until the copy finishes.
+function copySparseIndex(source, destination) {
+  const { size } = statSync(source);
+  assert.ok(size > 0 && size <= (16 << 20), 'fixture index exceeds sparse copy bound');
+  const contents = readFileSync(source);
+  const fd = openSync(destination, 'wx', 0o600);
+  try {
+    ftruncateSync(fd, contents.length);
+    for (let offset = 0; offset < contents.length; offset += 4096) {
+      const page = contents.subarray(offset, offset + 4096);
+      if (page.some(byte => byte !== 0)) {
+        assert.equal(writeSync(fd, page, 0, page.length, offset), page.length);
+      }
+    }
+  } finally {
+    closeSync(fd);
+  }
+  assert.ok(readFileSync(destination).equals(contents), 'sparse copy changed the index contents');
 }
 
 const unit = 256 << 10;
@@ -198,7 +226,9 @@ await withStore(limits(8192, 8, 8, 'fifo'), async ({ dir, serve }) => {
 
 const maximum = (1n << 64n) - 1n;
 await withStore(limits(maximum, maximum, maximum), async ({ dir, serve }) => {
-  await serve(async ({ inventory }) => {
+  const sparseSeed = blob(Buffer.from('sparse index fixture'));
+  const indexPath = join(dir, index);
+  await serve(async ({ inventory, put, update }) => {
     const api = dashboard(inventory);
     const { admission } = await api.capacity();
     for (const unit of ['bytes', 'objects', 'parts']) {
@@ -206,7 +236,7 @@ await withStore(limits(maximum, maximum, maximum), async ({ dir, serve }) => {
     }
     // Simulate an unavailable metadata observation without changing the
     // open index transaction or allowing writes in the temporary store.
-    const path = join(dir, index);
+    const path = indexPath;
     const hidden = path + '.hidden';
     renameSync(path, hidden);
     try {
@@ -215,25 +245,48 @@ await withStore(limits(maximum, maximum, maximum), async ({ dir, serve }) => {
       assert.deepEqual(sample.observedFileLengths, { segmentBytes: '0', indexBytes: null });
       assert.deepEqual(sample.observedStorage.index, { allocatedBytes: null, filesystemAvailableBytes: null });
       expectPhysical(sample.observedStorage, [['segment', join(dir, segment)]]);
+      // The idle owner retains its original handle. Exercise a synthetic
+      // sparse file at the observed path without handing it to redb.
+      const apparentBytes = 8 << 20;
+      const fd = openSync(path, 'wx', 0o600);
+      try {
+        assert.equal(writeSync(fd, Buffer.from([1])), 1);
+        ftruncateSync(fd, apparentBytes);
+      } finally {
+        closeSync(fd);
+      }
+      const sparse = await api.capacity();
+      assert.deepEqual(sparse.admission, admission);
+      assert.equal(sparse.observedFileLengths.indexBytes, String(apparentBytes));
+      expectPhysical(sparse.observedStorage, [['segment', join(dir, segment)], ['index', path]]);
+      console.log(`Synthetic index-path sample measured ${apparentBytes} apparent bytes and ${sparse.observedStorage.index.allocatedBytes} allocated bytes`);
     } finally {
       renameSync(hidden, path);
     }
+    await put([sparseSeed]);
+    await update({ actionDigest, actionResult: { exitCode: 1 } });
   });
 
-  // Extend the empty segment while the owner is stopped. On sparse-capable
-  // filesystems this adds apparent length and logical tail without blocks.
+  const sparseIndexPath = indexPath + '.sparse';
+  copySparseIndex(indexPath, sparseIndexPath);
+  renameSync(sparseIndexPath, indexPath);
+  // Extend the seeded segment while the owner is stopped. Sparse-capable
+  // filesystems represent the added tail without allocating its blocks.
   const bytes = 16 << 20;
   const path = join(dir, segment);
   truncateSync(path, bytes);
   const allocation = statSync(path, { bigint: true }).blocks * 512n;
-  await serve(async ({ inventory }) => {
+  await serve(async ({ inventory, verify, get }) => {
     const sample = await dashboard(inventory).capacity();
     assert.equal(sample.observedFileLengths.segmentBytes, String(bytes));
-    assert.equal(sample.charges.tailBytes, String(bytes));
-    assert.deepEqual(sample.admission.bytes, quota(maximum, bytes));
+    assert.equal(sample.charges.tailBytes, String(bytes - sparseSeed.data.length));
+    assert.deepEqual(sample.admission.bytes, quota(maximum, bytes + 2));
     assert.equal(sample.observedStorage.segment.allocatedBytes, String(allocation));
-    expectPhysical(sample.observedStorage, [['segment', path], ['index', join(dir, index)]]);
-    console.log(`Synthetic tail accounted for ${bytes} apparent bytes and ${allocation} allocated bytes`);
+    expectPhysical(sample.observedStorage, [['segment', path], ['index', indexPath]]);
+    await verify([sparseSeed]);
+    assert.equal((await get({ actionDigest })).exitCode, 1);
+    console.log(`Segment measured ${bytes} apparent bytes and ${allocation} allocated bytes`);
+    console.log(`Copied index measured ${sample.observedFileLengths.indexBytes} apparent bytes and ${sample.observedStorage.index.allocatedBytes} allocated bytes`);
   });
 });
 
