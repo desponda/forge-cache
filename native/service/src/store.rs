@@ -488,3 +488,4 @@ fn verified_manifest_requires_the_same_ordered_chunks() {
 }
 
 pub mod audit;
+pub mod inventory;

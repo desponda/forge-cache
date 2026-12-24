@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Artifact inventory · Forge Cache</title>
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap bar">
+      <svg aria-hidden="true" width="34" height="34" viewBox="0 0 34 34" fill="currentColor">
+        <path d="M3 3h29l-6 7H3zm0 11h21l-6 7H3zm0 11h12l-6 7H3z"/>
+      </svg>
+      <strong>Forge Cache</strong>
+      <span class="local">Local inventory</span>
+      <span class="mode">Read only</span>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="bar heading">
+      <h1>Artifact inventory</h1>
+      <button id="refresh" type="button">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1 6M20 4v6h-6"/></svg>
+        Refresh snapshot
+      </button>
+    </div>
+    <div class="bar status">
+      <span id="state" role="status">Loading snapshot…</span>
+      <span id="revision" hidden>Snapshot <code id="snapshot"></code></span>
+    </div>
+    <p id="problem" role="alert" hidden></p>
+    <dl aria-label="Snapshot totals">
+      <div><dt>CAS objects</dt><dd id="objects">—</dd></div>
+      <div><dt>Action results</dt><dd id="actions">—</dd></div>
+      <div><dt>Unique chunks</dt><dd id="chunks">—</dd></div>
+      <div><dt>Segment extent</dt><dd id="segmentBytes">—</dd></div>
+      <div><dt>Action data</dt><dd id="actionBytes">—</dd></div>
+    </dl>
+    <section aria-labelledby="entries">
+      <div class="bar toolbar">
+        <h2 id="entries">Artifacts</h2>
+        <label>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+          <input type="search" id="filter" aria-label="Filter this page by SHA-256" placeholder="Filter this page by SHA-256" maxlength="64" spellcheck="false" autocomplete="off" disabled>
+        </label>
+      </div>
+      <table aria-label="Current page of artifacts" aria-describedby="legend">
+        <thead><tr><th scope="col">Type</th><th scope="col">SHA-256</th><th scope="col">Stored value</th><th scope="col">Parts</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <p id="empty">Loading artifacts…</p>
+      <nav class="bar" aria-label="Inventory pages">
+        <span id="page" aria-live="polite"></span>
+        <button type="button" id="prev" disabled>Previous</button>
+        <button type="button" id="next" disabled>Next</button>
+      </nav>
+    </section>
+    <p id="legend">Stored value is the blob or encoded action result size. Action keys include the input digest size. Segment extent includes gaps up to the committed end. This metadata view does not verify payloads. Load new pages within 30 seconds of opening a snapshot. Navigation keeps the last 16 pages.</p>
+    <div id="feedback" role="status"></div>
+  </main>
+  <template id="entry">
+    <tr>
+      <td><span class="tag"></span></td>
+      <td>
+        <div class="bar key">
+          <code></code>
+          <button class="copy" type="button" aria-label="Copy full SHA-256" title="Copy full SHA-256">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 5V3H4v13h1"/></svg>
+          </button>
+        </div>
+        <small></small>
+      </td>
+      <td></td><td></td>
+    </tr>
+  </template>
+</body>
+</html>

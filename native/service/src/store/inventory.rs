@@ -1,0 +1,304 @@
+//! Metadata from one redb revision. No segment reads or payload integrity claims.
+//! The service bounds concurrent snapshots and releases idle cursors on expiry.
+use super::{
+    ACTION_LIMIT, ACTIONS, CHUNKS, Key, OBJECT_LIMIT, OBJECTS, Store, USAGE, action_usage, corrupt,
+};
+use redb::{ReadableTableMetadata, TableError};
+use std::io::{self, Error, ErrorKind};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Cas,
+    Action,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub kind: Kind,
+    pub digest: Key,
+    /// Digest size. An action key identifies the input action, not its result.
+    pub size: u64,
+    /// Logical blob length or encoded action result length.
+    pub bytes: u64,
+    /// Quota charge, including repeated chunks or one slot per action.
+    pub parts: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Summary {
+    pub objects: u64,
+    pub chunks: u64,
+    pub actions: u64,
+    pub action_bytes: u64,
+    /// Highest indexed end. May include interior holes and excludes unpublished tails.
+    pub committed_end: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Page {
+    pub entries: Vec<Entry>,
+    pub more: bool,
+}
+
+pub struct Snapshot {
+    summary: Summary,
+    remaining: u64,
+    rows: Option<Box<dyn Iterator<Item = io::Result<Entry>> + Send>>,
+}
+
+impl Store {
+    /// The two owned ranges pin the same revision without borrowing the writer.
+    pub fn inventory(&self) -> io::Result<Snapshot> {
+        let tx = self.db.begin_read().map_err(Error::other)?;
+        let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
+        let actions = match tx.open_table(ACTIONS) {
+            Ok(table) => Some(table),
+            Err(TableError::TableDoesNotExist(_)) => None,
+            Err(e) => return Err(Error::other(e)),
+        };
+        let usage = tx.open_table(USAGE).map_err(Error::other)?;
+        let (parts, committed_end) = usage
+            .get(0)
+            .map_err(Error::other)?
+            .ok_or_else(corrupt)?
+            .value();
+        let (count, action_bytes) = action_usage(&usage)?;
+        let summary = Summary {
+            objects: objects.len().map_err(Error::other)?,
+            chunks: tx
+                .open_table(CHUNKS)
+                .map_err(Error::other)?
+                .len()
+                .map_err(Error::other)?,
+            actions: count,
+            action_bytes,
+            committed_end,
+        };
+        let action_count = actions
+            .as_ref()
+            .map(ReadableTableMetadata::len)
+            .transpose()
+            .map_err(Error::other)?
+            .unwrap_or(0);
+        if count != action_count
+            || summary.objects > parts
+            || summary.chunks > parts
+            || committed_end > self.payload.len()
+        {
+            return Err(corrupt());
+        }
+        let blobs = objects.range::<&Key>(..).map_err(Error::other)?.map(|row| {
+            let (key, value) = row.map_err(Error::other)?;
+            let (size, manifest) = value.value();
+            if !(1..=OBJECT_LIMIT).contains(&(size as usize))
+                || manifest.is_empty()
+                || !manifest.len().is_multiple_of(32)
+                || manifest.len() / 32 > (size as usize).div_ceil(16 << 10)
+            {
+                return Err(corrupt());
+            }
+            Ok(Entry {
+                kind: Kind::Cas,
+                digest: *key.value(),
+                size: u64::from(size),
+                bytes: u64::from(size),
+                parts: (manifest.len() / 32) as u64,
+            })
+        });
+        let results = actions
+            .map(|t| t.range::<(&Key, u64)>(..))
+            .transpose()
+            .map_err(Error::other)?
+            .into_iter()
+            .flatten()
+            .map(|row| {
+                let (key, value) = row.map_err(Error::other)?;
+                let (hash, size) = key.value();
+                let (_, data) = value.value();
+                if data.len() > ACTION_LIMIT {
+                    return Err(corrupt());
+                }
+                Ok(Entry {
+                    kind: Kind::Action,
+                    digest: *hash,
+                    size,
+                    bytes: data.len() as u64,
+                    parts: 1,
+                })
+            });
+        Ok(Snapshot {
+            summary,
+            remaining: summary.objects.checked_add(count).ok_or_else(corrupt)?,
+            rows: Some(Box::new(blobs.chain(results))),
+        })
+    }
+}
+
+impl Snapshot {
+    pub fn summary(&self) -> &Summary {
+        &self.summary
+    }
+
+    /// Walk CAS digests, then action (digest, size) keys. A failed read closes
+    /// the cursor, preventing a retry from silently skipping the damaged row.
+    pub fn page(&mut self, limit: usize) -> io::Result<Page> {
+        if !(1..=32).contains(&limit) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "page size must be 1..=32",
+            ));
+        }
+        let mut rows = self
+            .rows
+            .take()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "inventory closed"))?;
+        let mut entries = Vec::with_capacity(limit);
+        while entries.len() < limit && self.remaining != 0 {
+            entries.push(rows.next().ok_or_else(corrupt)??);
+            self.remaining -= 1;
+        }
+        let more = self.remaining != 0;
+        if more {
+            self.rows = Some(rows);
+        } else if rows.next().is_some() {
+            return Err(corrupt());
+        }
+        Ok(Page { entries, more })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{OBJECTS, Store, cas_dir::Dir, digest};
+    use std::io::ErrorKind;
+
+    #[test]
+    fn pinned_metadata_survives_concurrent_changes_and_action_replacement() {
+        let dir = Dir::new();
+        let mut db = Store::open(&dir.0, 1 << 20, 8, 16).unwrap();
+        let data = vec![7; 2 * 262144];
+        let key = digest(&data);
+        db.put(key, &data).unwrap();
+        db.put_action(key, 1, b"one").unwrap();
+        db.put_action(key, 2, b"").unwrap();
+        let mut old = db.inventory().unwrap();
+        assert_eq!(
+            *old.summary(),
+            Summary {
+                objects: 1,
+                chunks: 1,
+                actions: 2,
+                action_bytes: 3,
+                committed_end: 262144
+            }
+        );
+        let first = old.page(1).unwrap();
+        assert!(first.more);
+        assert_eq!(
+            first.entries,
+            [Entry {
+                kind: Kind::Cas,
+                digest: key,
+                size: 524288,
+                bytes: 524288,
+                parts: 2
+            }]
+        );
+        let writer = std::thread::spawn(move || {
+            db.put(digest(b"new"), b"new").unwrap();
+            db.put_action(key, 1, b"new action").unwrap();
+            db.put_action(key, 3, b"x").unwrap();
+            db
+        });
+        let db = writer.join().unwrap();
+        let last = std::thread::spawn(move || old.page(2).unwrap())
+            .join()
+            .unwrap();
+        assert!(!last.more);
+        assert_eq!(
+            last.entries,
+            [
+                Entry {
+                    kind: Kind::Action,
+                    digest: key,
+                    size: 1,
+                    bytes: 3,
+                    parts: 1
+                },
+                Entry {
+                    kind: Kind::Action,
+                    digest: key,
+                    size: 2,
+                    bytes: 0,
+                    parts: 1
+                },
+            ]
+        );
+        let mut fresh = db.inventory().unwrap();
+        assert_eq!(
+            *fresh.summary(),
+            Summary {
+                objects: 2,
+                chunks: 2,
+                actions: 3,
+                action_bytes: 11,
+                committed_end: 262147
+            }
+        );
+        let all = fresh.page(32).unwrap();
+        assert_eq!(all.entries.len(), 5);
+        assert_eq!(all.entries[2].bytes, 10);
+        assert!(!all.more);
+    }
+
+    #[test]
+    fn empty_store_and_metadata_only_snapshot_after_payload_loss() {
+        let dir = Dir::new();
+        let mut db = Store::open(&dir.0, 1024, 10, 10).unwrap();
+        let mut empty = db.inventory().unwrap();
+        db.put(digest(b"abc"), b"abc").unwrap();
+        assert_eq!(
+            empty.page(1).unwrap(),
+            Page {
+                entries: vec![],
+                more: false
+            }
+        );
+        std::fs::write(dir.0.join("payload.v1.seg"), b"").unwrap();
+        assert!(db.get(digest(b"abc"), 3).is_err());
+        let mut page = db.inventory().unwrap();
+        assert_eq!(page.page(1).unwrap().entries[0].digest, digest(b"abc"));
+    }
+
+    #[test]
+    fn bounded_page_never_decodes_the_next_manifest() {
+        let dir = Dir::new();
+        let mut db = Store::open(&dir.0, 1024, 64, 64).unwrap();
+        let data: Vec<_> = (0..33u8).map(|n| [n]).collect();
+        let items: Vec<_> = data.iter().map(|d| (digest(d), d.as_slice())).collect();
+        assert!(db.put_batch(&items).unwrap().iter().all(Result::is_ok));
+        let mut keys: Vec<_> = items.iter().map(|(k, _)| *k).collect();
+        keys.sort_unstable();
+        let tx = db.db.begin_write().unwrap();
+        tx.open_table(OBJECTS)
+            .unwrap()
+            .insert(&keys[32], (1, &b"x"[..]))
+            .unwrap();
+        tx.commit().unwrap();
+        let mut snapshot = db.inventory().unwrap();
+        for n in [0, 33, usize::MAX] {
+            assert_eq!(
+                snapshot.page(n).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        let first = snapshot.page(32).unwrap();
+        assert!(first.more);
+        assert_eq!(
+            first.entries.iter().map(|r| r.digest).collect::<Vec<_>>(),
+            keys[..32]
+        );
+        assert_eq!(snapshot.page(1).unwrap_err().kind(), ErrorKind::InvalidData);
+    }
+}

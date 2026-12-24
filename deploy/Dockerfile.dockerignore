@@ -13,3 +13,6 @@
 !native/service/src/*.rs
 !native/service/src/store/*.rs
 !proto/**
+!native/service/ui/index.html
+!native/service/ui/app.js
+!native/service/ui/app.css

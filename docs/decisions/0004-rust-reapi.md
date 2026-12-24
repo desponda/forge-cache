@@ -17,7 +17,7 @@ For multi-chunk objects, also verify the complete digest on a cold read. Remembe
 ## Scope and limits
 
 - Linux, IPv4 loopback, trusted local clients only. No authentication, TLS, replication or external service exposure.
-- Default instance, SHA-256, identity encoding. GetCapabilities, FindMissingBlobs, BatchReadBlobs and BatchUpdateBlobs. ByteStream and ActionCache support file outputs within the limits below. No directory traversal, HTTP or inventory yet. Unsupported RPCs return UNIMPLEMENTED.
+- Default instance, SHA-256, identity encoding. GetCapabilities, FindMissingBlobs, BatchReadBlobs and BatchUpdateBlobs. ByteStream and ActionCache support file outputs within the limits below. No directory traversal or Bazel HTTP cache. Unsupported RPCs return UNIMPLEMENTED.
 - Maximum 3 MiB total declared bytes per batch, 4,096 items and 4 MiB incoming gRPC messages. The protocol specifies INVALID_ARGUMENT for excess batch bytes. The Node reference historically returns RESOURCE_EXHAUSTED. Item failures remain independent.
 - Sixteen simultaneous TCP connections, eight streams per connection, eight admitted storage operations and a 30-second RPC timeout. Storage work runs off the async executor. Concurrent readers share the store. An exclusive write holds the lock through sync. These limits do not constitute a process RSS guarantee or protect against untrusted peers.
 - FORGE_MAX_BYTES defaults to 1 GiB of segment length plus live encoded action bytes. FORGE_MAX_OBJECTS and FORGE_MAX_PARTS default to 65,536 and 262,144. The index uses a 16 MiB cache target. Its files and temporary space are additional. Measure real space and CPU under churn before sizing a deployment.
@@ -29,6 +29,14 @@ Use the pinned [ByteStream schema](../../proto/google/bytestream/bytestream.prot
 Action results live inline in redb. SHA-256 binds the serialized bytes to the action digest and declared size. Replacing an action releases its previous logical size in the same transaction. An append-only CAS-backed action log would strand bytes on every replacement. Each entry consumes one object slot and one part slot. Allow at most 1 MiB per result, 4,096 repeated entries across the supported result fields and 64 MiB of distinct file and log dependencies to verify. Directory results and inline output bytes are unsupported. Verify dependencies under the write lock before publication and the read lock before serving. A failed replacement retains the previous value.
 
 Opening the previous CAS-only format is supported. Do not downgrade a store with actions to a CAS-only binary. It cannot account for action quotas. The storage format remains experimental.
+
+## Local inventory
+
+`FORGE_INVENTORY_PORT` enables a separate, unauthenticated loopback listener. Use the literal IPv4 address in the startup line. Every local process can inspect these digests. Hyper serves three embedded assets and serde_json encodes metadata. The listener allows four connections with five-second timeouts. With the option unset there is no extra listener, task or snapshot.
+
+`GET /api/inventory` starts one redb snapshot for the service. A new snapshot invalidates the old cursor. Pass the returned `nextCursor` once as `?cursor=...` to continue. Pages contain up to 32 CAS records followed in key order by action results. Refresh after a lost page or HTTP 410. HTTP 503 signals contention. The UI filters the displayed page and retains at most 16 pages. The cursor expires 30 seconds after creation. Idle cleanup runs once per second. Large catalogs can outlast this window.
+
+Opening a snapshot briefly holds the store read lock. Paging uses the pinned revision independently and reads index entries, including inline action metadata. It never fetches segment payloads or verifies artifact health. The segment extent includes gaps and excludes unpublished tails. Action sizes measure encoded results. These totals exclude index files. A pinned revision can delay page reuse and increase index size during writes. A full scan would hold that revision longer and compete with foreground I/O.
 
 ## Verification
 

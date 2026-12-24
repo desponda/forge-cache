@@ -147,7 +147,49 @@ async function checkActions(ac, deadline, restarted) {
   assert.equal(result.exitCode, 0);
 }
 
-async function check(address, restarted) {
+async function inventory(base, update) {
+  const get = path => fetch('http://' + base + path, {signal: AbortSignal.timeout(5000)});
+  const home = await get('/');
+  assert.equal(home.status, 200);
+  assert.match(home.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+  for (const path of ['/app.js', '/app.css']) assert.equal((await get(path)).status, 200);
+  const path = '/api/inventory';
+  assert.equal((await get(path + '?wrong=1')).status, 400);
+  const url = 'http://' + base + path;
+  assert.equal((await fetch(url, {method:'POST'})).status, 405);
+  assert.equal((await fetch(url, {headers:{origin:'https://example.invalid'}})).status, 403);
+  const page = async suffix => {
+    const res = await get(path + suffix);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    return res.json();
+  };
+  const added = Array.from({length: 30}, (_,i) => blob(Buffer.from('inventory-' + i)));
+  await update({requests: added});
+  const stale = await page('');
+  const first = await page('');
+  assert.notEqual(first.snapshot, stale.snapshot);
+  assert.equal((await get(path + '?cursor=' + stale.nextCursor)).status, 410);
+  assert.equal(first.items.length, 32);
+  assert.equal(first.totals.actions, 1);
+  assert.equal(first.totals.objects, 35);
+  await update({requests:[extra]});
+  const suffix = '?cursor=' + first.nextCursor;
+  const last = await page(suffix);
+  assert.equal(last.snapshot, first.snapshot);
+  assert.deepEqual(last.totals, first.totals);
+  assert.equal(last.nextCursor, null);
+  const rows = first.items.concat(last.items);
+  assert.deepEqual(rows.filter(r => r.kind === 'cas').map(r => r.hash).sort(),
+    [a,b,x,y,streamed,...added].map(r => r.digest.hash).sort());
+  const action = rows.find(r => r.kind === 'action');
+  assert.equal(action.hash, digest(Buffer.from('compile')).hash);
+  assert.equal(action.actionSizeBytes, '7');
+  assert.equal((await get(path + suffix)).status, 410);
+  assert.equal((await page('')).totals.objects, 36);
+}
+
+async function check(address, restarted, dashboard) {
   const connect = Service => new Service(address, grpc.credentials.createInsecure(),
     { 'grpc.enable_retries': 0 });
   const cas = connect(ContentAddressableStorage);
@@ -211,6 +253,7 @@ async function check(address, restarted) {
     ]);
     await batch(false, [[y, OK], [x, OK]]);
     await checkExtra(connect, deadline, restarted);
+    if (restarted) await inventory(dashboard, update);
   } finally {
     cas.close();
     caps.close();
@@ -218,18 +261,23 @@ async function check(address, restarted) {
 }
 
 async function trial(dir, restarted) {
-  const child = spawn(binary, [dir, '0'], { cwd: dir, stdio: ['ignore', 'pipe', 'inherit'] });
+  const env = { ...process.env };
+  delete env.FORGE_INVENTORY_PORT;
+  if (restarted) env.FORGE_INVENTORY_PORT = '0';
+  const child = spawn(binary, [dir, '0'], { env, cwd: dir, stdio: ['ignore', 'pipe', 'inherit'] });
   const lines = createInterface({ input: child.stdout });
   const closed = new Promise(done => child.once('close', done));
   try {
     const signal = AbortSignal.timeout(10000);
-    const [address] = await Promise.race([
+    const [line] = await Promise.race([
       once(lines, 'line', { signal }),
       once(child, 'exit', { signal }).then(() => { throw Error('server exited before listening'); })
     ]);
+    const [address, dashboard] = line.split(' inventory=');
+    assert.equal(Boolean(dashboard), restarted);
     assert.match(address, /^127\.0\.0\.1:[1-9]\d{0,4}$/);
     assert.ok(Number(address.split(':')[1]) <= 65535);
-    await check(address, restarted);
+    await check(address, restarted, dashboard);
     assert.equal(child.exitCode, null);
     assert.equal(child.signalCode, null);
   } finally {
