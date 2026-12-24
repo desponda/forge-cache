@@ -74,6 +74,8 @@ Publish removals with the same two-phase commit as offline eviction. Decrement c
 
 Run the Rust service tests and `node scripts/native-evict.mjs native/service/target/debug/forge-service`. The ownership test covers all 3,125 five-position layouts of holes, retained chunks, single or repeated victim references and repeated shared references. The wire test checks preview and eviction under exclusive ownership, a shared chunk, three dependent actions and one unrelated action. It reopens the store after preview and compares predicted with actual truncation, including a six-byte unpublished suffix. Re-uploading the victim must never restore invalidated actions.
 
+Run `cargo test --locked --manifest-path native/service/Cargo.toml reuse` on Linux. The ByteStream handler test pauses after one frame, replaces the entire 512 KiB payload under the write lock and checks fresh requests, cancellation, transfer permits and every remaining byte of the old response. The store test coordinates two readers across eight replacements of the same 4 KiB extent. Each racing lookup must return its original bytes or a miss. Both tests reopen and audit the final state. These tests invoke eviction directly and do not measure network backpressure or writer latency.
+
 ## Bounded offline compaction
 
 Use `forge-service maintenance compact DIR` with the same safeguards as eviction. Use storage where writing whole free 4 KiB regions cannot damage neighboring live data. This pass assumes a stable, private, authoritative store, working file locks and durable sync. It does not run on GET or ordinary admissions.

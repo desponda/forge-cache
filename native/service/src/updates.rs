@@ -126,10 +126,6 @@ impl Queue {
 }
 
 #[cfg(test)]
-#[path = "../../tests/support/cas_dir.rs"]
-mod cas_dir;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
@@ -155,7 +151,7 @@ mod tests {
 
     #[test]
     fn cancelled_head_and_item_errors_preserve_order_and_quota() {
-        let dir = super::cas_dir::Dir::new();
+        let dir = crate::cas_dir::Dir::new();
         let db = RwLock::new(Store::open(&dir.0, 1, 1, 1).unwrap());
         let q = Queue::default();
         let (abort, mut a) = enqueue(&q, vec![item(1)]);
@@ -173,7 +169,7 @@ mod tests {
 
     #[test]
     fn nonfit_prefix_and_multi_item_rpc_cannot_be_overtaken() {
-        let dir = super::cas_dir::Dir::new();
+        let dir = crate::cas_dir::Dir::new();
         let db = RwLock::new(Store::open(&dir.0, 2, 2, 2).unwrap());
         let q = Queue::default();
         let (_a, mut a) = enqueue(&q, vec![item(1)]);
@@ -199,7 +195,7 @@ mod tests {
     #[test]
     fn corrupt_duplicate_aborts_a_valid_sibling_in_the_same_group() {
         use std::io::Write;
-        let dir = super::cas_dir::Dir::new();
+        let dir = crate::cas_dir::Dir::new();
         let mut db = Store::open(&dir.0, 2, 2, 2).unwrap();
         db.put(item(0).0, &[0]).unwrap();
         std::fs::OpenOptions::new()
@@ -219,7 +215,7 @@ mod tests {
 
     #[test]
     fn poisoned_writer_fails_closed_without_retaining_more_jobs() {
-        let dir = super::cas_dir::Dir::new();
+        let dir = crate::cas_dir::Dir::new();
         let db = RwLock::new(Store::open(&dir.0, 2, 2, 2).unwrap());
         let q = Queue::default();
         let (_a, mut a) = enqueue(&q, vec![item(1)]);
@@ -238,7 +234,7 @@ mod tests {
 
     #[test]
     fn concurrent_callers_drain_without_an_external_wakeup() {
-        let dir = super::cas_dir::Dir::new();
+        let dir = crate::cas_dir::Dir::new();
         let db = RwLock::new(Store::open(&dir.0, 8, 8, 8).unwrap());
         let q = Queue::default();
         std::thread::scope(|scope| {

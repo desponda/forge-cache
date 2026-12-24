@@ -1,0 +1,72 @@
+use super::*;
+use crate::cas_dir;
+use forge_service::store::Store;
+use sha2::{Digest, Sha256};
+use tokio_stream::StreamExt;
+
+fn request(data: &[u8]) -> Request<ReadRequest> {
+    Request::new(ReadRequest {
+        resource_name: format!("blobs/{:x}/{}", Sha256::digest(data), data.len()),
+        ..Default::default()
+    })
+}
+
+async fn verify_rest(mut stream: BoxStream<ReadResponse>, mut expected: &[u8]) {
+    while let Some(frame) = stream.next().await {
+        let bytes = frame.unwrap().data;
+        assert!(!bytes.is_empty());
+        expected = expected.strip_prefix(bytes.as_ref()).expect("wrong frame");
+    }
+    assert!(expected.is_empty());
+}
+
+#[tokio::test]
+async fn paused_stream_survives_tail_reuse_and_cancel_releases_permit() {
+    let dir = cas_dir::Dir::new();
+    let old = [vec![7; 256 << 10], vec![8; 256 << 10]].concat();
+    let new = [vec![9; 256 << 10], vec![10; 256 << 10]].concat();
+    let size = old.len() as u64;
+    let old_key = Sha256::digest(&old).into();
+    let new_key = Sha256::digest(&new).into();
+    let open = || Store::open(&dir.0, size, 1, 2).unwrap();
+    let mut store = open();
+    store.put(old_key, &old).unwrap();
+    store
+        .enable_ownership_with_actions(crate::actions::stored_dependencies)
+        .unwrap();
+    let cache = Cache::new(store);
+    let mut paused = cache.read(request(&old)).await.unwrap().into_inner();
+    let first = paused.next().await.unwrap().unwrap().data;
+    assert_eq!(first.as_ref(), &old[..65536]);
+    assert_eq!(cache.transfers.available_permits(), 3);
+    assert_eq!(cache.slots.available_permits(), 8);
+
+    // Reuse the entire extent while the response still owns its unread bytes.
+    {
+        let mut store = cache.store.try_write().unwrap();
+        assert_eq!(store.evict_tail(old_key, size).unwrap(), Some(size));
+        store.put(new_key, &new).unwrap();
+    }
+    assert!(
+        cache
+            .read(request(&old))
+            .await
+            .is_err_and(|e| e.code() == tonic::Code::NotFound)
+    );
+    let fresh = cache.read(request(&new)).await.unwrap().into_inner();
+    verify_rest(fresh, &new).await;
+    let mut cancelled = cache.read(request(&new)).await.unwrap().into_inner();
+    assert!(cancelled.next().await.unwrap().is_ok());
+    assert_eq!(cache.transfers.available_permits(), 2);
+    drop(cancelled);
+    assert_eq!(cache.transfers.available_permits(), 3);
+    verify_rest(paused, &old[first.len()..]).await;
+    assert_eq!(cache.transfers.available_permits(), 4);
+    assert_eq!(cache.slots.available_permits(), 8);
+
+    drop(cache);
+    let reopened = open();
+    assert_eq!(reopened.audit(None).unwrap().end, size);
+    assert!(reopened.get(old_key, size).unwrap().is_none());
+    assert_eq!(reopened.get(new_key, size).unwrap().unwrap(), new);
+}
