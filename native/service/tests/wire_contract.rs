@@ -1,28 +1,27 @@
 #![cfg(target_os = "linux")]
 //! Cross-process REAPI and ByteStream checks using a handwritten wire client.
-#[path = "../../tests/support/cas_dir.rs"]
-mod cas_dir;
+// Other integration targets use the router and graceful-shutdown helpers.
+#[allow(dead_code)]
+mod support;
 
-use cas_dir::Dir;
 use prost::{
     Message,
     bytes::{Buf, BufMut},
     encoding::{WireType, encode_key, encode_varint},
 };
 use std::{
-    fs,
-    future::Future,
-    io::{self, BufRead, BufReader, Read},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    os::unix::fs::PermissionsExt,
-    process::{Child, Command, ExitStatus, Stdio},
-    sync::mpsc,
-    thread,
+    fs, future::Future, net::SocketAddr, os::unix::process::ExitStatusExt, path::Path,
     time::Duration,
 };
-use tokio::{sync::oneshot, time::timeout};
+use support::{Service, TestRoot};
+use tokio::{
+    sync::oneshot,
+    task::JoinSet,
+    time::{Instant, sleep, sleep_until, timeout},
+};
+use tokio_stream::{Stream, StreamExt};
 use tonic::{
-    Code, Request, Status,
+    Code, Request, Status, Streaming,
     client::Grpc,
     codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder},
     codegen::http::uri::PathAndQuery,
@@ -31,6 +30,7 @@ use tonic::{
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(4);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const SIGKILL: i32 = 9;
 const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 const HELLO: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 const ABCDEF: &str = "bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721";
@@ -50,70 +50,22 @@ const STREAM_READ: &str = "/google.bytestream.ByteStream/Read";
 const STREAM_WRITE: &str = "/google.bytestream.ByteStream/Write";
 const QUERY_WRITE: &str = "/google.bytestream.ByteStream/QueryWriteStatus";
 
-struct Service(Option<Child>);
-
-impl Service {
-    async fn start(dir: &Dir, max_objects: u64) -> (Self, WireClient) {
-        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_forge-service"))
-            .env_clear()
-            .env("FORGE_MAX_OBJECTS", max_objects.to_string())
-            .arg(&dir.0)
-            .arg("0")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("start forge-service");
-        let mut service = Self(Some(child));
-        let stdout = service.0.as_mut().unwrap().stdout.take().unwrap();
-        let (send, line) = oneshot::channel();
-        thread::spawn(move || {
-            let mut line = Vec::new();
-            let read = BufReader::new(stdout.take(128)).read_until(b'\n', &mut line);
-            let _ = send.send(read.map(|_| line));
-        });
-        let line = timeout(STARTUP_TIMEOUT, line)
-            .await
-            .expect("forge-service startup timed out")
-            .unwrap()
-            .unwrap();
-        let address: SocketAddr =
-            std::str::from_utf8(line.strip_suffix(b"\n").expect("missing startup line"))
-                .unwrap()
-                .parse()
-                .expect("parse native service address");
-        assert_eq!(address.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
-        assert_ne!(address.port(), 0);
-        let endpoint = Endpoint::from_shared(format!("http://{address}"))
-            .unwrap()
-            .connect_timeout(RPC_TIMEOUT);
-        let channel = timeout(RPC_TIMEOUT, endpoint.connect())
-            .await
-            .expect("fixture connection timed out")
-            .expect("connect to forge-service");
-        (
-            service,
-            WireClient(Grpc::new(channel).max_decoding_message_size(64 << 10)),
-        )
-    }
-
-    fn stop(&mut self) -> io::Result<ExitStatus> {
-        let mut child = self.0.take().expect("service already stopped");
-        let _ = child.kill();
-        let (send, result) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = send.send(child.wait());
-        });
-        result.recv_timeout(RPC_TIMEOUT).map_err(io::Error::other)?
-    }
+async fn start_owner(root: &TestRoot, dir: &Path, max_objects: u64) -> (Service, WireClient) {
+    let mut command = root.owner(dir, 0);
+    command.env("FORGE_MAX_OBJECTS", max_objects.to_string());
+    let service = root
+        .start(command, STARTUP_TIMEOUT)
+        .expect("start forge-service");
+    assert!(service.ready.inventory.is_none());
+    let client = WireClient::connect(service.ready.address.into(), None).await;
+    (service, client)
 }
 
-impl Drop for Service {
-    fn drop(&mut self) {
-        if self.0.is_some() {
-            let _ = self.stop();
-        }
-    }
+fn crash(service: &mut Service) {
+    let exit = service
+        .crash(RPC_TIMEOUT)
+        .expect("reap killed forge-service");
+    assert_eq!(exit.status.signal(), Some(SIGKILL), "{exit:?}");
 }
 
 // Tonic handles HTTP/2 framing and trailers. This codec forwards protobuf
@@ -155,7 +107,11 @@ impl Decoder for RawProtobuf {
     }
 }
 
-struct WireClient(Grpc<Channel>);
+#[derive(Clone)]
+struct WireClient {
+    grpc: Grpc<Channel>,
+    address: SocketAddr,
+}
 
 async fn bounded<T>(call: impl Future<Output = Result<T, Status>>) -> Result<T, Status> {
     timeout(RPC_TIMEOUT, call)
@@ -170,11 +126,35 @@ fn request<T>(body: T) -> Request<T> {
 }
 
 impl WireClient {
+    async fn connect(address: SocketAddr, stream_window: Option<u32>) -> Self {
+        let endpoint = Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect_timeout(RPC_TIMEOUT);
+        let endpoint = if let Some(window) = stream_window {
+            endpoint
+                .initial_stream_window_size(window)
+                .http2_adaptive_window(false)
+        } else {
+            endpoint
+        };
+        let channel = timeout(RPC_TIMEOUT, endpoint.connect())
+            .await
+            .expect("fixture connection timed out")
+            .expect("connect to forge-service");
+        Self {
+            grpc: Grpc::new(channel).max_decoding_message_size(64 << 10),
+            address,
+        }
+    }
+
     async fn unary(&mut self, path: &'static str, body: Vec<u8>) -> Result<Vec<u8>, Status> {
         bounded(async {
-            self.0.ready().await.expect("native service channel ready");
+            self.grpc
+                .ready()
+                .await
+                .expect("native service channel ready");
             let reply = self
-                .0
+                .grpc
                 .unary(request(body), PathAndQuery::from_static(path), RawProtobuf)
                 .await?;
             Ok(reply.into_inner())
@@ -183,37 +163,48 @@ impl WireClient {
     }
 
     async fn write(&mut self, frames: Vec<Vec<u8>>) -> Result<Vec<u8>, Status> {
-        bounded(async {
-            self.0.ready().await.expect("native service channel ready");
-            let reply = self
-                .0
-                .client_streaming(
-                    request(tokio_stream::iter(frames)),
-                    PathAndQuery::from_static(STREAM_WRITE),
-                    RawProtobuf,
-                )
-                .await?;
-            Ok(reply.into_inner())
-        })
-        .await
+        bounded(self.write_request(request(tokio_stream::iter(frames)))).await
+    }
+
+    async fn write_request(
+        &mut self,
+        request: Request<impl Stream<Item = Vec<u8>> + Send + 'static>,
+    ) -> Result<Vec<u8>, Status> {
+        self.grpc
+            .ready()
+            .await
+            .expect("native service channel ready");
+        Ok(self
+            .grpc
+            .client_streaming(
+                request,
+                PathAndQuery::from_static(STREAM_WRITE),
+                RawProtobuf,
+            )
+            .await?
+            .into_inner())
+    }
+
+    async fn read_response(
+        &mut self,
+        request: Request<Vec<u8>>,
+    ) -> Result<Streaming<Vec<u8>>, Status> {
+        self.grpc
+            .ready()
+            .await
+            .expect("native service channel ready");
+        Ok(self
+            .grpc
+            .server_streaming(request, PathAndQuery::from_static(STREAM_READ), RawProtobuf)
+            .await?
+            .into_inner())
     }
 
     async fn read(&mut self, name: &str, offset: i64, limit: i64) -> Result<Vec<Vec<u8>>, Status> {
         bounded(async {
-            let mut body = Vec::new();
-            bytes(&mut body, 1, name.as_bytes());
-            scalar(&mut body, 2, offset);
-            scalar(&mut body, 3, limit);
-            self.0.ready().await.expect("native service channel ready");
             let mut stream = self
-                .0
-                .server_streaming(
-                    request(body),
-                    PathAndQuery::from_static(STREAM_READ),
-                    RawProtobuf,
-                )
-                .await?
-                .into_inner();
+                .read_response(request(read_request(name, offset, limit)))
+                .await?;
             let mut frames = Vec::new();
             loop {
                 match stream.message().await {
@@ -231,6 +222,19 @@ impl WireClient {
         })
         .await
     }
+}
+
+fn resource_request(name: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    bytes(&mut body, 1, name.as_bytes());
+    body
+}
+
+fn read_request(name: &str, offset: i64, limit: i64) -> Vec<u8> {
+    let mut body = resource_request(name);
+    scalar(&mut body, 2, offset);
+    scalar(&mut body, 3, limit);
+    body
 }
 
 fn bytes(dst: &mut Vec<u8>, field: u32, value: &[u8]) {
@@ -356,8 +360,9 @@ fn expect_error<T: std::fmt::Debug>(reply: Result<T, Status>, expected: Code) {
 
 #[tokio::test]
 async fn batch_wire_distinguishes_item_errors_and_request_failures() {
-    let dir = Dir::new();
-    let (_service, mut client) = Service::start(&dir, 2).await;
+    let root = TestRoot::new().unwrap();
+    let dir = root.store("owner").unwrap();
+    let (_service, mut client) = start_owner(&root, &dir, 2).await;
     let abc = Digest::new(ABC, 3);
     let hello = Digest::new(HELLO, 5);
     let empty = Digest::new(EMPTY, 0);
@@ -505,6 +510,223 @@ fn write_frame(name: &str, offset: i64, finish: bool, data: &[u8]) -> Vec<u8> {
     frame
 }
 
+fn idle_upload(
+    frame: Option<Vec<u8>>,
+    deadline: Duration,
+) -> (
+    Request<impl Stream<Item = Vec<u8>> + Send + 'static>,
+    oneshot::Receiver<()>,
+) {
+    let (send, polled) = oneshot::channel();
+    let mut send = Some(send);
+    let frames = tokio_stream::iter(frame)
+        .chain(tokio_stream::once(()).filter_map(move |()| {
+            let _ = send.take().unwrap().send(());
+            None::<Vec<u8>>
+        }))
+        .chain(tokio_stream::pending());
+    let mut request = Request::new(frames);
+    request.set_timeout(deadline);
+    (request, polled)
+}
+
+async fn unpublished(client: &mut WireClient, upload: &str, resource: &str) {
+    expect_error(
+        client.unary(QUERY_WRITE, resource_request(upload)).await,
+        Code::NotFound,
+    );
+    expect_error(client.read(resource, 0, 0).await, Code::NotFound);
+}
+
+async fn wait_for_transfer_pressure(client: &mut WireClient) {
+    timeout(RPC_TIMEOUT + Duration::from_secs(2), async {
+        let empty = format!("blobs/{EMPTY}/0");
+        loop {
+            match client.read(&empty, 0, 0).await {
+                Err(error) if error.code() == Code::ResourceExhausted => {
+                    assert_eq!(error.message(), "transfer capacity exhausted");
+                    return;
+                }
+                Ok(frames) => assert!(frames.is_empty()),
+                Err(error) => panic!("unexpected transfer probe error: {error}"),
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("held streams did not occupy all transfer slots");
+}
+
+#[tokio::test]
+async fn interrupted_uploads_require_clean_eof_and_retry_from_zero() {
+    let root = TestRoot::new().unwrap();
+    let dir = root.store("owner").unwrap();
+    let (mut service, mut client) = start_owner(&root, &dir, 16).await;
+    let resource = format!("blobs/{ABCDEF}/6");
+    let upload = format!("uploads/interrupted/{resource}");
+    let prefix = write_frame(&upload, 0, false, b"abc");
+    let finished = write_frame(&upload, 0, true, b"abcdef");
+
+    expect_error(
+        client.write(vec![prefix.clone()]).await,
+        Code::InvalidArgument,
+    );
+    unpublished(&mut client, &upload, &resource).await;
+    expect_error(
+        client
+            .write(vec![finished.clone(), write_frame("", 6, false, b"")])
+            .await,
+        Code::InvalidArgument,
+    );
+    unpublished(&mut client, &upload, &resource).await;
+
+    let mut held = JoinSet::new();
+    let mut handles = Vec::new();
+    let mut polled = Vec::new();
+    for frame in [
+        None,
+        Some(prefix.clone()),
+        Some(finished.clone()),
+        Some(prefix),
+    ] {
+        let (mut request, observed) = idle_upload(frame, Duration::from_secs(20));
+        handles.push(request.cancellation_handle());
+        polled.push(observed);
+        let mut writer = client.clone();
+        held.spawn(async move { writer.write_request(request).await });
+    }
+    timeout(RPC_TIMEOUT, async {
+        for observed in polled {
+            observed.await.unwrap();
+        }
+    })
+    .await
+    .expect("held uploads never reached their idle request bodies");
+    wait_for_transfer_pressure(&mut client).await;
+    expect_error(
+        client.unary(QUERY_WRITE, resource_request(&upload)).await,
+        Code::NotFound,
+    );
+    for handle in handles {
+        handle.cancel();
+    }
+    timeout(RPC_TIMEOUT, async {
+        while let Some(reply) = held.join_next().await {
+            let error = reply.unwrap().expect_err("reset upload published data");
+            assert!(
+                matches!(error.code(), Code::Cancelled | Code::Aborted),
+                "{error}"
+            );
+        }
+    })
+    .await
+    .expect("cancelled uploads did not terminate");
+    unpublished(&mut client, &upload, &resource).await;
+
+    let deadline = Duration::from_millis(250);
+    let (request, polled) = idle_upload(Some(finished), deadline);
+    let began = Instant::now();
+    // Locked Tonic maps the server's request TimeoutExpired to CANCELLED.
+    expect_error(
+        bounded(client.write_request(request)).await,
+        Code::Cancelled,
+    );
+    assert!(began.elapsed() >= deadline);
+    timeout(RPC_TIMEOUT, polled)
+        .await
+        .expect("idle body was not released after the deadline")
+        .expect("deadline test did not reach the idle request body");
+    unpublished(&mut client, &upload, &resource).await;
+
+    drop(client);
+    crash(&mut service);
+    assert_eq!(fs::metadata(dir.join("payload.v1.seg")).unwrap().len(), 0);
+    let (mut service, mut client) = start_owner(&root, &dir, 16).await;
+    unpublished(&mut client, &upload, &resource).await;
+    expect_error(
+        client
+            .write(vec![write_frame(&upload, 3, true, b"def")])
+            .await,
+        Code::OutOfRange,
+    );
+    unpublished(&mut client, &upload, &resource).await;
+
+    let replay = vec![
+        write_frame(&upload, 0, false, b"abc"),
+        write_frame("", 3, true, b"def"),
+    ];
+    assert_eq!(client.write(replay).await.unwrap(), b"\x08\x06");
+    drop(client);
+    crash(&mut service);
+    assert_eq!(fs::read(dir.join("payload.v1.seg")).unwrap(), b"abcdef");
+    let (_service, mut client) = start_owner(&root, &dir, 16).await;
+    assert_eq!(
+        client
+            .unary(QUERY_WRITE, resource_request(&upload))
+            .await
+            .unwrap(),
+        b"\x08\x06\x10\x01"
+    );
+    assert_eq!(
+        client.read(&resource, 0, 0).await.unwrap(),
+        [b"\x52\x06abcdef".to_vec()]
+    );
+}
+
+async fn hold_reads(client: &mut WireClient, resource: &str) -> Vec<Streaming<Vec<u8>>> {
+    bounded(async {
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            // Leave grpc-timeout unset and keep the zero-window bodies unpolled.
+            held.push(
+                client
+                    .read_response(Request::new(read_request(resource, 0, 0)))
+                    .await?,
+            );
+        }
+        Ok(held)
+    })
+    .await
+    .expect("could not acquire all four read transfers")
+}
+
+#[tokio::test]
+async fn idle_readers_release_all_transfer_slots_on_cancel_and_deadline() {
+    const SIZE: usize = 128 << 10;
+    const HASH: &str = "98f1fbc939e984e284eb0ded19be61bb16923c9d1d5d3311ebb84e4db9a70d81";
+    let root = TestRoot::new().unwrap();
+    let dir = root.store("owner").unwrap();
+    let (_service, mut probe) = start_owner(&root, &dir, 16).await;
+    let resource = format!("blobs/{HASH}/{SIZE}");
+    let upload = format!("uploads/stalled-read/{resource}");
+    probe
+        .write(vec![write_frame(&upload, 0, true, &vec![b'R'; SIZE])])
+        .await
+        .unwrap();
+
+    let mut stalled = WireClient::connect(probe.address, Some(0)).await;
+    let first = hold_reads(&mut stalled, &resource).await;
+    expect_error(probe.read(&resource, 0, 2).await, Code::ResourceExhausted);
+    drop(first);
+    // All four must be available again within the four-second fixture bound.
+    // The owner's independent 30-second body watchdog cannot satisfy this step.
+    let parked = hold_reads(&mut stalled, &resource).await;
+    let parked_at = Instant::now();
+    expect_error(probe.read(&resource, 0, 2).await, Code::ResourceExhausted);
+
+    // Let the owner watchdog recover capacity with no further credit or
+    // cancellation from the original client. This precedes peer retirement.
+    sleep_until(parked_at + Duration::from_secs(31)).await;
+    let replacement = hold_reads(&mut stalled, &resource).await;
+    assert_eq!(parked.len(), 4);
+    assert_eq!(replacement.len(), 4);
+    drop((parked, replacement));
+    assert_eq!(
+        probe.read(&resource, 0, 2).await.unwrap(),
+        [b"\x52\x02RR".to_vec()]
+    );
+}
+
 fn action_result(output: &Digest, empty: &Digest, exit_code: i64) -> Vec<u8> {
     let mut file = Vec::new();
     bytes(&mut file, 1, b"out");
@@ -518,8 +740,9 @@ fn action_result(output: &Digest, empty: &Digest, exit_code: i64) -> Vec<u8> {
 
 #[tokio::test]
 async fn stream_wire_and_action_dependencies_follow_verified_cas() {
-    let dir = Dir::new();
-    let (mut service, mut client) = Service::start(&dir, 16).await;
+    let root = TestRoot::new().unwrap();
+    let dir = root.store("owner").unwrap();
+    let (mut service, mut client) = start_owner(&root, &dir, 16).await;
     let empty = Digest::new(EMPTY, 0);
     let output = Digest::new(ABCDEF, 6);
     let action = Digest::new(ABC, 3);
@@ -598,13 +821,13 @@ async fn stream_wire_and_action_dependencies_follow_verified_cas() {
     assert_eq!(client.unary(GET_ACTION, get.clone()).await.unwrap(), result);
 
     drop(client);
-    service.stop().unwrap();
+    crash(&mut service);
     // Damage only the suffix, beyond the range requested after reopening.
     // Even that range and the dependent action must fail before serving bytes.
-    let segment = dir.0.join("payload.v1.seg");
+    let segment = dir.join("payload.v1.seg");
     assert_eq!(fs::read(&segment).unwrap(), b"abcdef");
     fs::write(&segment, b"abcdeX").unwrap();
-    let (_service, mut client) = Service::start(&dir, 16).await;
+    let (_service, mut client) = start_owner(&root, &dir, 16).await;
     expect_error(client.read(&resource, 0, 2).await, Code::DataLoss);
     expect_error(client.unary(GET_ACTION, get).await, Code::DataLoss);
     let wire = client
