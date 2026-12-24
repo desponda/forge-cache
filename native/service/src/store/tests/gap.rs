@@ -103,7 +103,8 @@ fn gap_cursor_advances_only_after_success_and_expires_on_tail_shrink() {
     db.enable_ownership_with_actions(|_| unreachable!())
         .unwrap();
     full(db.put(digest(&d), &d));
-    full(db.put_reusing_gap(digest(b"x"), b"x"));
+    let oversized = [6; 8193];
+    full(db.put_reusing_gap(digest(&oversized), &oversized));
     db.put_reusing_gap(digest(&d), &d).unwrap();
     full(db.put_reusing_gap(digest(&b), &b));
     db.put_reusing_gap(digest(&e), &e).unwrap();
@@ -184,4 +185,96 @@ fn failed_gap_commit_rebuilds_free_space_from_the_recovered_revision() {
         drop(db);
         check(&open(), true);
     }
+}
+
+#[test]
+fn gap_reuse_never_touches_partially_occupied_boundary_blocks() {
+    let dir = Dir::new();
+    let mut db = Store::open(&dir.0, 8192, 8, 8).unwrap();
+    let hole = [2; 8190];
+    for data in [&b"A"[..], &hole, b"B"] {
+        db.put(digest(data), data).unwrap();
+    }
+    db.evict(digest(&hole), |_| unreachable!()).unwrap();
+    db.enable_ownership().unwrap();
+    assert_eq!(
+        db.put_reusing_gap(digest(b"C"), b"C").unwrap_err().kind(),
+        ErrorKind::StorageFull
+    );
+    assert_eq!(
+        std::fs::read(dir.0.join("payload.v1.seg")).unwrap(),
+        [&b"A"[..], &hole, b"B"].concat()
+    );
+}
+
+#[test]
+fn partial_gap_writes_charge_exact_bytes_but_reserve_whole_blocks() {
+    let dir = Dir::new();
+    let path = dir.0.join("payload.v1.seg");
+    let open = || Store::open(&dir.0, 24576, 8, 8).unwrap();
+    let tracked = || {
+        let mut db = open();
+        db.enable_ownership_with_actions(|_| unreachable!())
+            .unwrap();
+        db
+    };
+    let left = [1; 4095];
+    let hole = vec![7; 16386];
+    let right = [2; 4095];
+    let mut expected = [&left[..], &hole, &right].concat();
+    let mut db = open();
+    for data in [&left[..], &hole, &right] {
+        db.put(digest(data), data).unwrap();
+    }
+    db.evict(digest(&hole), |_| unreachable!()).unwrap();
+    drop(db);
+
+    // Free bytes [4095, 20481) include only four complete blocks.
+    let first = [3; 4097];
+    let second = [4; 17];
+    let last = [5; 4096];
+    let mut db = tracked();
+    for (start, data) in [(4096, &first[..]), (12288, &second[..])] {
+        db.put_reusing_gap(digest(data), data).unwrap();
+        expected[start..start + data.len()].copy_from_slice(data);
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
+    let check = |db: &Store, bytes| {
+        let summary = *db.inventory().unwrap().summary();
+        assert_eq!(summary.committed_end, 24576);
+        assert_eq!(summary.indexed_bytes, Some(bytes));
+        assert_eq!(db.audit(None).unwrap().indexed_bytes, bytes);
+        assert!(db.get(digest(&hole), 16386).unwrap().is_none());
+        for data in [&left[..], &right, &first, &second] {
+            assert_eq!(
+                db.get(digest(data), data.len() as u64).unwrap().unwrap(),
+                data
+            );
+        }
+    };
+    check(&db, 12304);
+    drop(db);
+
+    let mut db = tracked();
+    check(&db, 12304);
+    let too_big = [6; 4097];
+    assert_eq!(
+        db.put_reusing_gap(digest(&too_big), &too_big)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StorageFull
+    );
+    db.put_reusing_gap(digest(&last), &last).unwrap();
+    expected[16384..20480].copy_from_slice(&last);
+    drop(db);
+
+    // Even after rebuilding the cursor, no partial block can host a new byte.
+    let mut db = tracked();
+    assert_eq!(
+        db.put_reusing_gap(digest(b"x"), b"x").unwrap_err().kind(),
+        ErrorKind::StorageFull
+    );
+    check(&db, 16400);
+    assert_eq!(db.get(digest(&last), 4096).unwrap().unwrap(), last);
+    assert_eq!(std::fs::read(path).unwrap(), expected);
 }
