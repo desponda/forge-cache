@@ -288,4 +288,4 @@ A release build on ARM64 Linux with tmpfs matched the model for both policies. T
 | FIFO | 20 / 0 / 20 | 240 | 276 | 38 | 8 | 8 | 3 | 0 |
 | Second chance | 22 / 0 / 22 | 264 | 252 | 34 | 4 | 4 | 2 | 8 |
 
-Second chance saved four misses and invalidated four fewer actions at the cost of eight extra queue inspections. Neither policy retained the first hot pair through the scan. Both ended with the same eight residents. The trace has no shared chunks and uniform action fanout among the four library objects. Keep victim selection offline until tests cover shared ownership, concurrent readers and bounded writer stalls.
+Second chance saved four misses and invalidated four fewer actions. Its eight rotations brought total victim inspections to 42 versus 38 for FIFO. Neither policy retained the first hot pair through the scan. Both ended with the same eight residents. The trace has no shared chunks and uniform action fanout among the four library objects. Keep victim selection offline until tests cover shared ownership, concurrent readers and bounded writer stalls.
