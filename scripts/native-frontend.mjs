@@ -171,13 +171,23 @@ async function checkStalledReaders(work, proxy) {
 async function checkEarlyRejection(work) {
   const owner = http2.createServer({ settings: { initialWindowSize: 0 } });
   const sessions = new Set(), reads = [], writes = [], batches = [];
-  let received = 0;
+  const { Read, Write } = ByteStream.service;
+  const { BatchUpdateBlobs } = ContentAddressableStorage.service;
+  const expected = [Read, Write, BatchUpdateBlobs, Read];
+  let stalled, recovered, received = 0, dispatched = 0;
   owner.on('session', s => {
     sessions.add(s);
     s.once('close', () => sessions.delete(s));
+    if (!stalled) {
+      stalled = s;
+    } else {
+      assert.equal(recovered, undefined, 'unexpected extra owner connection');
+      recovered = s;
+      s.settings({ initialWindowSize: 65535 });
+    }
   });
-  function reply(s) {
-    const bytes = ByteStream.service.Read.responseSerialize({ data: small.data });
+  function reply(s, method = Read, value = { data: small.data }) {
+    const bytes = method.responseSerialize(value);
     const prefix = Buffer.alloc(5);
     prefix.writeUInt32BE(bytes.length, 1);
     s.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
@@ -187,8 +197,37 @@ async function checkEarlyRejection(work) {
   owner.on('stream', (s, headers) => {
     s.on('error', () => {}); // Peer may reset a rejected upload.
     const path = headers[':path'];
-    if (path === ByteStream.service.Write.path || path === ContentAddressableStorage.service.BatchUpdateBlobs.path) {
-      const pending = path === ByteStream.service.Write.path ? writes : batches;
+    if (s.session === recovered) {
+      // Only explicitly issued probes may arrive here. Replayed writes have
+      // different payloads and would also violate the expected dispatch order.
+      const method = expected[dispatched++];
+      assert.equal(path, method?.path);
+      let frame = Buffer.alloc(0);
+      s.on('data', data => {
+        assert.ok(frame.length + data.length <= 1024);
+        frame = Buffer.concat([frame, data]);
+      });
+      s.on('end', () => {
+        assert.equal(frame[0], 0);
+        assert.equal(frame.readUInt32BE(1), frame.length - 5);
+        const request = method.requestDeserialize(frame.subarray(5));
+        if (method === Read) {
+          assert.equal(request.resourceName, resource(small.digest));
+          reply(s);
+        } else if (method === Write) {
+          assert.ok(request.finishWrite);
+          assert.deepEqual(request.data, small.data);
+          reply(s, Write, { committedSize: small.digest.sizeBytes });
+        } else {
+          assert.equal(request.requests.length, 1);
+          assert.deepEqual(request.requests[0].data, small.data);
+          reply(s, BatchUpdateBlobs, { responses: [{ digest: small.digest, status: { code: OK } }] });
+        }
+      });
+      return;
+    }
+    if (path === Write.path || path === BatchUpdateBlobs.path) {
+      const pending = path === Write.path ? writes : batches;
       pending.push(s);
       s.on('data', data => { received += data.length; });
       s.respond({ ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '8',
@@ -200,7 +239,7 @@ async function checkEarlyRejection(work) {
     // The first request can race the initial zero-window SETTINGS.
     if (reads.length > 1) s.on('data', data => { received += data.length; });
     if (reads.length === 1 || reads.length > 5) reply(s);
-    if (reads.length === 5) reads.slice(1).forEach(reply);
+    if (reads.length === 5) reads.slice(1).forEach(stream => reply(stream));
   });
   try {
     owner.listen(0, '127.0.0.1');
@@ -211,8 +250,9 @@ async function checkEarlyRejection(work) {
       for await (const r of front.bs.read({ resourceName: resource(small.digest) }, deadline())) parts.push(r.data);
       assert.deepEqual(Buffer.concat(parts), small.data);
     }
-    // Let the transport observe SETTINGS before uploads.
-    await read();
+    // Include warm-up in the lower bound because the timer starts before dispatch.
+    const started = performance.now();
+    await read(); // Let the transport observe SETTINGS before uploads.
     await Promise.all(Array.from({ length: 4 }, () =>
       assert.rejects(write(front.bs, large), { code: grpc.status.RESOURCE_EXHAUSTED, details: 'owner busy' })));
     assert.equal(writes.length, 4);
@@ -273,7 +313,35 @@ async function checkEarlyRejection(work) {
     await reset(retained);
     assert.equal(reads.length, prior + 9);
     assert.equal(received, 0);
+
+    // Each reset probe left one body waiting for credit. Fill all three pools
+    // again and leave the connection entirely idle, without sending resets.
+    const resumed = { code: grpc.status.RESOURCE_EXHAUSTED, details: 'owner resumed' };
+    for (let i = 1; i < 4; i++) {
+      await assert.rejects(write(front.bs, large), resumed);
+      await assert.rejects(put(), resumed);
+    }
+    for (let i = 1; i < 8; i++) await read();
+    for (const [call, kind] of [[() => write(front.bs, large), 'upload'], [put, 'unary'], [read, 'read']]) {
+      await assert.rejects(call(), { code: grpc.status.RESOURCE_EXHAUSTED, details: 'owner ' + kind + ' queue full' });
+    }
+    const pending = [...writes.slice(-4), ...batches.slice(-4), ...reads.slice(-8)];
+    assert.ok(pending.every(s => !s.closed && s.session === stalled));
+    await once(stalled, 'close', { signal: AbortSignal.timeout(52000) });
+    assert.ok(performance.now() - started >= 45000, 'premature owner disconnect');
+    assert.ok(pending.every(s => s.closed));
+    assert.equal(received, 0);
+    assert.deepEqual([writes.length, batches.length, reads.length], [8, 8, prior + 16]);
+
+    await read();
+    await write(front.bs, small);
+    const { responses } = await front.put({ requests: [small] });
+    assert.equal(responses.length, 1);
+    assert.deepEqual(responses[0].digest, small.digest);
+    assert.equal(responses[0].status.code, OK);
+    await read();
     await front.stop();
+    assert.equal(dispatched, expected.length);
   } finally {
     for (const session of sessions) session.destroy();
     owner.close();
@@ -482,11 +550,10 @@ try {
   await a.stop();
   await b.stop();
   await reopened.stop();
-  await checkEarlyRejection(work);
   await checkRelay(work);
   await checkCancellation(work);
   await checkBatchGuard(work);
-  await Promise.all([checkStalledReaders(work, false), checkStalledReaders(work, true)]);
+  await Promise.all([checkEarlyRejection(work), checkStalledReaders(work, false), checkStalledReaders(work, true)]);
   assert.deepEqual(readdirSync(work), []);
   console.log('Two loopback frontends passed direct owner checks, loss and recovery');
 } finally {
