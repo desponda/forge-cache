@@ -517,3 +517,21 @@ The checker reconstructs wave membership, tail placements and inspections, valid
 | Append | C | 128/128 | 380.1 | 337 | 12.40 | 12.94 |
 
 Twelve trials per cell on the same VM. At capacity C completed 25% more successful writes per second than B with identical admissions and inspection counts. Its p99 ranged from 39.35 to 49.79 ms. Relative to A, C delivered 56% more successful writes per second but took 28% longer to answer all requests. The original grouping tradeoff remains visible. Append median throughput differed by less than 1% across builds.
+
+### Mixed load v1
+
+After npm ci, use Node 24 and a Linux release binary on the [concurrent pressure](#concurrent-retention-pressure-v1) setup. Repeat the full FIFO case in alternating order with zero and four readers on the writer channel. Each reader first verifies one pinned read, then loops on that same 512 KiB blob. Count only reads completed inside the 128-request writer interval. Verify any outstanding response before auditing the store. Take [upload counter](decisions/0004-rust-reapi.md#upload-queue-timing) deltas around the workload to exclude seeding. Linux VmHWM includes process startup and warmup through the workload, before the final audit.
+
+    node scripts/retention-mixed.mjs native/service/target/release/forge-service 6 > mixed.jsonl
+    node scripts/retention-mixed-check.mjs < mixed.jsonl
+
+The checker validates writer outcomes, survivor waves, FIFO costs, flush counts, clock bounds and paired order. It reports excluded pairs if a reader never completed a read between writer replies 1 and 128. Inspect those trials for stalls before interpreting rates. It flags fewer than five pairs or fewer than 100 latency samples and reports missing RSS. Limit each lane to 4,096 recorded reads and input to 12 pairs of 320 KiB per row.
+
+Six paired trials on Linux ARM64, four vCPUs, 4 GiB, tmpfs, musl release. Ten trials admitted 128 uploads in 128 flushes. Four-reader trials 2 and 5 admitted 125 each in 125 flushes and refused three uploads in the first wave. All four initial calls can queue behind readers before the owner has observed pressure. Write p99 includes refusals. Every reader completed 31 reads between the first and last writer replies. No pair was excluded. Values below are medians of per-run results. Wait includes direct calls at zero.
+
+| Readers | Writes/s | Write p99 ms | Reads/s | Read p99 ms | Wait ms/call | Service ms/flush | Service share | Peak KiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 105.9 | 40.05 | — | — | 13.40 | 8.98 | 95.4% | 8,562 |
+| 4 | 102.2 | 41.66 | 102.6 | 42.42 | 13.73 | 9.07 | 92.8% | 10,586 |
+
+With readers, trial write p99 ranged from 40.06 to 42.16 ms and read p99 from 42.14 to 42.93 ms. Service share sums serialized admission time over the client interval. It excludes other lock users and overlapping waits. The client waits for each wave, and a single action keeps the read key resident. This short run leaves sustained fairness, varied key distributions, actual disk synchronization cost and the effect of monitoring itself unresolved.

@@ -10,6 +10,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import grpc from '@grpc/grpc-js';
+import { uploadTotals } from './lib/pressure-upload.mjs';
 import loader from '@grpc/proto-loader';
 
 assert.equal(process.argv.length, 3, 'Usage: node scripts/native-grpc.mjs PATH_TO_BINARY');
@@ -199,7 +200,16 @@ async function checkMetrics(base, calls, failed, hits, misses, errors, bytes, st
   const joined = Number(text.match(/^forge_cache_bytestream_reads_total\{role="joined"\} (\d+)$/m)?.[1]);
   // Only the four concurrent range reads can overlap.
   assert.ok(Number.isInteger(joined) && joined <= Math.min(streamReads, 3));
-  assert.deepEqual(samples.sort(), [
+  const isUpload = line => line.startsWith('forge_cache_upload_');
+  const uploads = uploadTotals(samples.filter(isUpload));
+  // The restarted owner has handled just two sequential updates after
+  // inventory pagination. ByteStream and action writes do not participate.
+  assert.equal(uploads.direct_calls + uploads.queued_calls, calls ? 2 : 0);
+  assert.equal(uploads.flushes, calls ? 2 : 0);
+  assert.equal(uploads.failed_flushes, 0);
+  if (!uploads.queued_calls) assert.equal(uploads.queue_wait_nanoseconds, 0);
+  assert.equal(uploads.service_nanoseconds > 0, calls > 0);
+  assert.deepEqual(samples.filter(line => !isUpload(line)).sort(), [
     `forge_cache_bytestream_reads_total{role="origin"} ${streamReads - joined}`,
     `forge_cache_bytestream_reads_total{role="joined"} ${joined}`,
     `forge_cache_batch_read_blobs_calls_total{outcome="ok"} ${calls}`,

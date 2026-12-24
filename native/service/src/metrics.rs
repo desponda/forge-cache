@@ -1,4 +1,4 @@
-//! Fixed process counters for completed BatchReadBlobs handler results.
+//! Fixed process counters for batch reads, upload admission and retention.
 use crate::api::BatchReadBlobsResponse;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use tonic::{Code, Response, Status};
@@ -90,6 +90,51 @@ pub fn render_retention(text: &mut String, monitor: &forge_service::store::Reten
     ] {
         writeln!(text, "# TYPE forge_cache_retention_{label}_total counter").unwrap();
         writeln!(text, "forge_cache_retention_{label}_total {n}").unwrap();
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Uploads(std::sync::Mutex<UploadCounts>);
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct UploadCounts {
+    pub direct: u64,
+    pub queued: u64,
+    pub flushes: u64,
+    pub failures: u64,
+    pub wait_ns: u64,
+    pub service_ns: u64,
+}
+
+impl Uploads {
+    pub fn observe(&self, queued: u64, wait_ns: u64, service_ns: u64, failed: bool) {
+        let mut c = self.0.lock().unwrap();
+        c.direct = c.direct.wrapping_add(u64::from(queued == 0));
+        c.queued = c.queued.wrapping_add(queued);
+        c.flushes = c.flushes.wrapping_add(1);
+        c.failures = c.failures.wrapping_add(u64::from(failed));
+        c.wait_ns = c.wait_ns.wrapping_add(wait_ns);
+        c.service_ns = c.service_ns.wrapping_add(service_ns);
+    }
+
+    pub fn snapshot(&self) -> UploadCounts {
+        *self.0.lock().unwrap()
+    }
+
+    pub fn render(&self, text: &mut String) {
+        use std::fmt::Write;
+        let c = self.snapshot();
+        for (name, value) in [
+            ("direct_calls", c.direct),
+            ("queued_calls", c.queued),
+            ("flushes", c.flushes),
+            ("failed_flushes", c.failures),
+            ("queue_wait_nanoseconds", c.wait_ns),
+            ("service_nanoseconds", c.service_ns),
+        ] {
+            writeln!(text, "# TYPE forge_cache_upload_{name}_total counter").unwrap();
+            writeln!(text, "forge_cache_upload_{name}_total {value}").unwrap();
+        }
     }
 }
 

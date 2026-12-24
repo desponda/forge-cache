@@ -36,6 +36,7 @@ struct Dashboard {
     host: String,
     owner_slot: Arc<Semaphore>,
     metrics: Arc<BatchReads>,
+    uploads: Arc<crate::metrics::Uploads>,
     retention: Option<forge_service::store::RetentionMonitor>,
     flights: Arc<crate::flights::Flights>,
     nonce: u64,
@@ -152,6 +153,7 @@ impl Dashboard {
             )),
             "/metrics" => Ok(("text/plain; version=0.0.4; charset=utf-8", {
                 let mut text = self.metrics.render(self.flights.counts());
+                self.uploads.render(&mut text);
                 if let Some(monitor) = &self.retention {
                     crate::metrics::render_retention(&mut text, monitor);
                 }
@@ -240,6 +242,7 @@ pub async fn serve(
     listener: TcpListener,
     store: Arc<RwLock<Backend>>,
     metrics: Arc<BatchReads>,
+    uploads: Arc<crate::metrics::Uploads>,
     retention: Option<forge_service::store::RetentionMonitor>,
     flights: Arc<crate::flights::Flights>,
 ) {
@@ -253,6 +256,7 @@ pub async fn serve(
         sequence: AtomicU64::new(0),
         store,
         metrics,
+        uploads,
         retention,
         flights,
         active: Mutex::new(None),

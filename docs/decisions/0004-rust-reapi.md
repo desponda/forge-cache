@@ -84,3 +84,18 @@ Use the wire check below to verify outcomes before comparing collection overhead
 ## Verification
 
 Run the [native service checks](../VERIFICATION.md#rust-reapi-service). The wire client verifies returned bytes against independently constructed requests across a process restart. Storage tests include corruption, truncation, quota rejection and abandoned tail data. A thread-local system call check covers synchronous writes during reads when procfs is available. These checks cannot prove power-loss safety, NVMe endurance or scale-out.
+
+## Upload queue timing
+
+When inventory is enabled, expose six process counters on the owner. All have prefix `forge_cache_upload_` and suffix `_total`. Use deltas between two scrapes within one process. Each scrape copies the six counters under a separate mutex, releases it before formatting, and never needs the store or queue lock. With inventory off the queue skips timing. Each queued call holds at most one timestamp. There are no per-key labels or sample buffers.
+
+| Name | Counted work |
+| --- | --- |
+| direct_calls | BatchUpdateBlobs calls that reached storage without entering the FIFO |
+| queued_calls | Calls included in a storage flush after entering the FIFO |
+| flushes | Completed storage attempts, once per group including direct calls |
+| failed_flushes | Attempts returning a whole-group error. Per-item refusals do not increment this counter |
+| queue_wait_nanoseconds | Sum over participating queued calls from enqueue through dispatch under the writer lock |
+| service_nanoseconds | Time in storage admission, once per flush including synchronous replacement |
+
+A flush can perform multiple commits or none. Count participating calls only when the flush finishes. Exclude calls with no eligible items, cancellation observed before dispatch, ByteStream and action writes. A caller disconnected during an operation still contributes. Wait times overlap across calls. Divide total wait by queued plus direct calls for average wait including zero waits, or by queued calls alone for the conditional mean. Divide service time by flushes. Handle zero denominators and process restarts separately. These clocks exclude transport, decoding, time before enqueue, reply delivery and any subsequent lock reacquisition. Neither counter is a lock fairness measure. See [mixed load v1](../VERIFICATION.md#mixed-load-v1).
