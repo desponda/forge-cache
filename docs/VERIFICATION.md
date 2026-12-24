@@ -680,3 +680,7 @@ Run `node scripts/native-growth-load.mjs native/service/target/release/forge-ser
 ## Frontend RAM verification
 
 Run `node scripts/native-ram.mjs native/service/target/debug/forge-service` after a Linux debug build. The [RAM fixture](FRONTEND_RAM.md) observed 11 owner reads with caching off and 2 with 2 MiB enabled in an ARM64 VM. Concurrent duplicate fills and missing gRPC trailers are covered. A Rust test stalls four readers on separate evicted allocations and checks that their deadlines release memory and permits.
+
+## Live replica recovery
+
+Run `node scripts/native-reconcile.mjs native/service/target/debug/forge-service` from the root on Linux. The [live recovery procedure](RECONCILE.md) covers disjoint inventories, direct replica checks, partial page replay and conflicting or corrupt owners.

@@ -31,10 +31,10 @@ const defs = loader.loadSync('build/bazel/remote/execution/v2/remote_execution.p
 const { ContentAddressableStorage, ActionCache } =
   grpc.loadPackageDefinition(defs).build.bazel.remote.execution.v2;
 
-async function start(dir, port = '0', triples = []) {
+async function start(dir, port = '0', triples = [], ownerEnv = env) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const args = triples.length ? ['cluster', dir, port, ...triples] : [dir, port];
-  const child = spawn(binary, args, { env, stdio: ['ignore', 'pipe', 'inherit'] });
+  const child = spawn(binary, args, { env: ownerEnv, stdio: ['ignore', 'pipe', 'inherit'] });
   const closed = once(child, 'close');
   const clients = [];
   async function stop() {
@@ -216,10 +216,15 @@ async function run() {
 
   const expected = [[active], items, [active], [], [], [], moved, moved, moved];
   for (let i = 0; i < dirs.length; i++) {
-    owners[i] = await start(dirs[i], ports[i]);
+    owners[i] = await start(dirs[i], ports[i], [], { ...env, FORGE_PREFILL_SOURCE: '1' });
     await owners[i].verify(items, expected[i]);
   }
   router = await start(actionDir, '0', triples);
+  // One historical owner still lists the two moved keys. A live sweep
+  // must leave those keys absent on both reclaimed members.
+  const sweep = await command(['reconcile', actionDir, '2', '0', '128', 'start']);
+  assert.match(sweep, /^scanned=3 verified=1 repaired=0 logical_bytes=\d+ next_cursor=done\s*$/);
+  for (let i = 0; i < 3; i++) await owners[i].verify(items, expected[i]);
   await router.verify(items, items);
   const result = await router.get(action);
   assert.deepEqual(result.outputFiles.map(({ path, digest }) => ({ path, digest })), outputs);

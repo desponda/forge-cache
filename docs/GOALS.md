@@ -4,6 +4,8 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+[Live reconciliation](RECONCILE.md) covers inventory gaps left by failed uploads. Next measure repair cost and latency under sustained writes and slow owners.
+
 The [optional RAM cache](FRONTEND_RAM.md) reduced owner calls from 11 to 2 for a repeated-read fixture. Measure RSS, pollution and first-byte latency for mixed traffic before considering a default change.
 
 [Historical copy removal](RECLAIM.md) now checks the current triple before every removal. Next measure repeated source audits and the stopped interval on persistent storage before increasing the page budget.
