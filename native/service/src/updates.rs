@@ -1,4 +1,4 @@
-use crate::{BATCH, Store, storage_error};
+use crate::{BATCH, Backend, storage_error};
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Mutex, RwLock};
@@ -23,7 +23,7 @@ fn unavailable() -> Status {
     Status::internal("store unavailable")
 }
 
-fn write(db: &mut Store, items: &[([u8; 32], &[u8])]) -> Reply {
+fn write(db: &mut Backend, items: &[([u8; 32], &[u8])]) -> Reply {
     let outcomes = db.put_batch(items).map_err(storage_error)?;
     if outcomes.len() != items.len() {
         return Err(Status::internal("incomplete batch result"));
@@ -35,7 +35,7 @@ impl Queue {
     // Cache::run retains one of eight slots for each caller until its reply.
     pub fn submit(
         &self,
-        store: &RwLock<Store>,
+        store: &RwLock<Backend>,
         items: Vec<Item>,
         cancel: oneshot::Sender<()>,
     ) -> Reply {
@@ -65,7 +65,7 @@ impl Queue {
 
     // Each blocking caller may drain the oldest FIFO prefix. Deliver replies
     // under the writer lock so a missing reply always implies a queued job.
-    fn wait(&self, store: &RwLock<Store>, answer: &mut oneshot::Receiver<Reply>) -> Reply {
+    fn wait(&self, store: &RwLock<Backend>, answer: &mut oneshot::Receiver<Reply>) -> Reply {
         loop {
             let Ok(mut db) = store.write() else {
                 self.0.lock().map_err(|_| unavailable())?.clear();
@@ -128,6 +128,7 @@ impl Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Store;
     use sha2::{Digest, Sha256};
     use tonic::Code;
 
@@ -152,7 +153,7 @@ mod tests {
     #[test]
     fn cancelled_head_and_item_errors_preserve_order_and_quota() {
         let dir = crate::cas_dir::Dir::new();
-        let db = RwLock::new(Store::open(&dir.0, 1, 1, 1).unwrap());
+        let db = RwLock::new(Backend::from(Store::open(&dir.0, 1, 1, 1).unwrap()));
         let q = Queue::default();
         let (abort, mut a) = enqueue(&q, vec![item(1)]);
         drop(abort);
@@ -170,7 +171,7 @@ mod tests {
     #[test]
     fn nonfit_prefix_and_multi_item_rpc_cannot_be_overtaken() {
         let dir = crate::cas_dir::Dir::new();
-        let db = RwLock::new(Store::open(&dir.0, 2, 2, 2).unwrap());
+        let db = RwLock::new(Backend::from(Store::open(&dir.0, 2, 2, 2).unwrap()));
         let q = Queue::default();
         let (_a, mut a) = enqueue(&q, vec![item(1)]);
         let (_b, mut b) = enqueue(&q, vec![([0; 32], vec![0; BATCH as usize])]);
@@ -204,7 +205,7 @@ mod tests {
             .unwrap()
             .write_all(&[2])
             .unwrap();
-        let db = RwLock::new(db);
+        let db = RwLock::new(Backend::from(db));
         let q = Queue::default();
         let (_a, mut a) = enqueue(&q, vec![item(1)]);
         let (_b, mut b) = enqueue(&q, vec![item(0)]);
@@ -216,7 +217,7 @@ mod tests {
     #[test]
     fn poisoned_writer_fails_closed_without_retaining_more_jobs() {
         let dir = crate::cas_dir::Dir::new();
-        let db = RwLock::new(Store::open(&dir.0, 2, 2, 2).unwrap());
+        let db = RwLock::new(Backend::from(Store::open(&dir.0, 2, 2, 2).unwrap()));
         let q = Queue::default();
         let (_a, mut a) = enqueue(&q, vec![item(1)]);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -235,7 +236,7 @@ mod tests {
     #[test]
     fn concurrent_callers_drain_without_an_external_wakeup() {
         let dir = crate::cas_dir::Dir::new();
-        let db = RwLock::new(Store::open(&dir.0, 8, 8, 8).unwrap());
+        let db = RwLock::new(Backend::from(Store::open(&dir.0, 8, 8, 8).unwrap()));
         let q = Queue::default();
         std::thread::scope(|scope| {
             let fence = db.read().unwrap();
@@ -258,6 +259,51 @@ mod tests {
         });
         for n in 0..8 {
             assert_eq!(db.read().unwrap().get(item(n).0, 1).unwrap(), Some(vec![n]));
+        }
+    }
+    #[test]
+    fn coalesced_callers_do_not_evict_a_successful_sibling() {
+        let dir = crate::cas_dir::Dir::new();
+        let block = |id| {
+            let data = vec![id; 4096];
+            (Sha256::digest(&data).into(), data)
+        };
+        let mut db = Store::open(&dir.0, 8192, 2, 2).unwrap();
+        for i in 1..=2 {
+            let (key, data) = block(i);
+            db.put(key, &data).unwrap();
+        }
+        let db = RwLock::new(
+            Backend::retaining(
+                db,
+                forge_service::store::RetentionPolicy::Fifo,
+                std::sync::Arc::default(),
+            )
+            .unwrap(),
+        );
+        let q = Queue::default();
+        let (cancel, mut dropped) = enqueue(&q, vec![block(5)]);
+        drop(cancel);
+        let (_a, mut first) = enqueue(&q, vec![block(3)]);
+        let (_b, mut second) = enqueue(&q, vec![block(1)]);
+        let (_c, mut third) = enqueue(&q, vec![block(4)]);
+        assert!(q.wait(&db, &mut first).unwrap()[0].is_ok());
+        assert_eq!(
+            q.wait(&db, &mut dropped).unwrap_err().code(),
+            Code::Cancelled
+        );
+        assert!(q.wait(&db, &mut second).unwrap()[0].is_ok());
+        assert_eq!(
+            q.wait(&db, &mut third).unwrap()[0]
+                .as_ref()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::StorageFull
+        );
+        let db = db.read().unwrap();
+        for id in 1..=5 {
+            let (key, data) = block(id);
+            assert!(db.get(key, 4096).unwrap() == matches!(id, 1 | 3).then_some(data));
         }
     }
 }

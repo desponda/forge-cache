@@ -25,6 +25,8 @@ For multi-chunk objects, also verify the complete digest on a cold read. Remembe
 - Sixteen simultaneous gRPC connections, eight streams per connection, eight admitted storage operations and a 30-second RPC timeout through response headers. A separate 30-second deadline starts when the owner prepares a ByteStream response body. It releases the verified payload and permit if the transport stops polling. Slow readers must finish within that interval or retry. Storage work runs off the async executor. Concurrent readers share the store. An exclusive write holds the lock through sync. These limits do not constitute a process RSS guarantee or protect against untrusted peers.
 - FORGE_MAX_BYTES defaults to 1 GiB of segment length plus live encoded action bytes. FORGE_MAX_OBJECTS and FORGE_MAX_PARTS default to 65,536 and 262,144. The index uses a 16 MiB cache target. Its files and temporary space are additional. Measure real space and CPU under churn before sizing a deployment.
 
+The owner can opt into [bounded replacement](0005-offline-eviction.md#opt-in-owner-retention) for ByteStream uploads and grouped batch updates.
+
 ## Transport admission
 
 Tonic 0.14.11 limits concurrency per connection through response headers. Sixteen connections could start 128 decoders, and a handler semaphore alone misses both decoding and queued responses. Share eight slots across unary routes to match owner worker capacity. Use a separate eight for ByteStream Read so stalled streams leave unary calls available. The [transport fixture](../VERIFICATION.md#rust-reapi-service) exercises both roles. These initial limits need tuning against mixed Bazel traffic.

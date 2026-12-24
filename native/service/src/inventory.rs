@@ -1,8 +1,6 @@
+use crate::Backend;
 use crate::metrics::BatchReads;
-use forge_service::store::{
-    Store,
-    inventory::{Kind, Snapshot},
-};
+use forge_service::store::inventory::{Kind, Snapshot};
 use http_body_util::Full;
 use hyper::{
     Method, Request, Response, StatusCode as Code,
@@ -41,7 +39,7 @@ struct Dashboard {
     flights: Arc<crate::flights::Flights>,
     nonce: u64,
     sequence: AtomicU64,
-    store: Arc<RwLock<Store>>,
+    store: Arc<RwLock<Backend>>,
     active: Mutex<Option<Session>>,
 }
 
@@ -236,7 +234,7 @@ impl Dashboard {
 
 pub async fn serve(
     listener: TcpListener,
-    store: Arc<RwLock<Store>>,
+    store: Arc<RwLock<Backend>>,
     metrics: Arc<BatchReads>,
     flights: Arc<crate::flights::Flights>,
 ) {

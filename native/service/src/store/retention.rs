@@ -78,6 +78,12 @@ impl RetainingStore {
         Ok(data)
     }
 
+    /// A failed replacement may have committed its removal. Reopen before
+    /// mutating again so the queue is rebuilt from the authoritative index.
+    pub fn requires_reopen(&self) -> bool {
+        self.reopen
+    }
+
     fn ensure_ready(&self) -> io::Result<()> {
         if self.reopen {
             return Err(Error::other("reopen after a failed replacement"));
@@ -90,21 +96,72 @@ impl RetainingStore {
         self.store.put_action(key, size, data)
     }
 
+    fn register(&mut self, key: Key) {
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.visited.entry(key) {
+            self.queue.push_back(key);
+            entry.insert(AtomicBool::new(false));
+        }
+    }
+
+    /// Keep the normal grouped commit, then retry only the first per-item
+    /// capacity refusal. All successful keys in this flush remain protected.
+    /// A retry error can follow a durable first pass. Such errors propagate
+    /// to the whole caller, including filesystem StorageFull errors.
+    pub fn put_batch(&mut self, items: &[(Key, &[u8])]) -> io::Result<Vec<io::Result<()>>> {
+        self.ensure_ready()?;
+        let mut results = self.store.put_batch(items)?;
+        let retry = results.iter().position(|r| {
+            r.as_ref()
+                .is_err_and(|e| e.kind() == ErrorKind::StorageFull)
+        });
+        let mut protected = Vec::new();
+        for (&(key, data), result) in items.iter().zip(&results) {
+            if result.is_ok() && !data.is_empty() {
+                self.register(key);
+                if retry.is_some() {
+                    protected.push(key);
+                }
+            }
+        }
+        if let Some(i) = retry {
+            // At most 4,096 keys, allocated only under pressure. Duplicates
+            // protect a single resident regardless of submission order.
+            protected.sort_unstable();
+            protected.dedup();
+            let (key, data) = items[i];
+            if self.place(key, data, &protected)?.placement != Placement::Full {
+                results[i] = Ok(());
+            }
+        }
+        Ok(results)
+    }
+
     /// Inspect at most eight entries, offering at most four cold candidates.
     /// On Full the queue may advance, but the persisted store is unchanged.
     /// A replacement error requires reopening because removal may have committed.
     pub fn put(&mut self, key: Key, data: &[u8]) -> io::Result<RetentionResult> {
         self.ensure_ready()?;
+        self.place(key, data, &[])
+    }
+
+    fn place(&mut self, key: Key, data: &[u8], protected: &[Key]) -> io::Result<RetentionResult> {
         let mut pending = None;
         let mut rotations = 0;
         let mut attempts = 0;
-        let limit = self.queue.len().min(4) as u64;
+        let mut inspected = 0;
+        let limit = (self.queue.len() - protected.len()).min(4) as u64;
         let candidates = std::iter::from_fn(|| {
             if let Some(old) = pending.take() {
                 self.queue.push_back(old);
             }
-            while attempts < limit && attempts + rotations < 8 {
+            while attempts < limit && inspected < 8 {
                 let old = self.queue.pop_front()?;
+                inspected += 1;
+                if protected.binary_search(&old).is_ok() {
+                    // A flush pin is independent of the read popularity bit.
+                    self.queue.push_back(old);
+                    continue;
+                }
                 let bit = self
                     .visited
                     .get_mut(&old)
@@ -147,11 +204,8 @@ impl RetainingStore {
             }
             Placement::Stored => {}
         }
-        if !data.is_empty()
-            && let std::collections::btree_map::Entry::Vacant(entry) = self.visited.entry(key)
-        {
-            self.queue.push_back(key);
-            entry.insert(AtomicBool::new(false));
+        if !data.is_empty() {
+            self.register(key);
         }
         Ok(RetentionResult {
             placement,

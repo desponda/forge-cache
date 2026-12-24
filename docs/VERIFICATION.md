@@ -54,7 +54,7 @@ Each 64 MiB store gets 16 warmup PUT/GET pairs, then 128 distinct 60 KiB PUTs ea
 
 On Linux with Rust 1.89 or newer, run from the repository root. Leave the inventory port unset for fixtures that parse a single gRPC address at startup.
 
-    unset FORGE_INVENTORY_PORT FORGE_TRACK_OWNERS
+    unset FORGE_INVENTORY_PORT FORGE_TRACK_OWNERS FORGE_RETENTION
     cd native/service
     cargo test --locked
     cargo clippy --locked --all-targets -- -D warnings
@@ -435,3 +435,19 @@ The [library policy](decisions/0005-offline-eviction.md#volatile-victim-selectio
 On ARM64 Linux tmpfs the 86-request release replay matched every v4 phase counter and final resident ID. FIFO made 66 attempts with no rotations and placed 13 MiB. Second chance made 63 attempts, rotated 14 times and placed 12 MiB. Both delivered 46 hits. This trace does not establish a hit-rate benefit for the scan cap. A separate fixture marks eight residents hot and observes a bypass after exactly eight rotations. Seven hot residents allow a cold selection on the eighth inspection.
 
 The hot-read fixture compares the entire index and segment before and after 32 reads and checks thread write calls where procfs exposes them. Two synchronized readers check the hot object and latest arrival across 64 replacements in an eight-block store. Check the pinned action and absent victim after each replacement, then reopen and audit. Separate tests exercise concurrent marks, duplicate admissions, protected candidates, digest order after restart and an interrupted refill. The synchronized test checks visibility and retention. It does not measure reader progress during continuous writes.
+
+### Owner retention
+
+On Linux build the Rust service and install the Node dependencies using the commands under [Rust REAPI service](#rust-reapi-service). The script creates fresh temporary stores and starts loopback processes with explicit limits.
+
+    node scripts/native-retention.mjs native/service/target/release/forge-service
+    cargo test --locked --manifest-path native/service/Cargo.toml --test retention_batch
+    cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service
+
+With two 4 KiB blocks, read the first before uploading a third. The default must reject both write paths. FIFO must discard the first block. Second chance must keep it when the read and write use opposite APIs. Check present and missing digests, exact bytes and membership after restart. Repeat across two frontends using one owner.
+
+Mix a bad digest, an initially rejected upload, a later duplicate and another refusal. Check each status and verify that the duplicate survived. Exercise a protected file and log, including action replacement and restart. In a disposable one-block store substitute different payload bytes and trigger replacement. Require a failed call and owner exit. Restore the original bytes and confirm the old index on reopen.
+
+Three consecutive ARM64 Linux release runs on tmpfs passed these checks, including two independent frontends and controlled shutdown after a failed victim read. The previous owner returned RESOURCE_EXHAUSTED on the first FIFO replacement.
+
+The Rust tests check protected skips at the inspection limit, cancellation of queued callers, successful sibling protection, paused ByteStream responses, and the restart signal on both write paths. [Owner retention](decisions/0005-offline-eviction.md#opt-in-owner-retention) remains disabled by default. Local recovery and small fixtures leave power loss, sustained churn latency and actual volume exhaustion open.

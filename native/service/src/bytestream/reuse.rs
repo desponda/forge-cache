@@ -22,15 +22,22 @@ async fn verify_rest(mut stream: BoxStream<ReadResponse>, mut expected: &[u8]) {
 
 #[tokio::test]
 async fn paused_stream_survives_tail_reuse_and_cancel_releases_permit() {
-    check_paused(false).await;
+    check_paused(false, false).await;
 }
 
 #[tokio::test]
 async fn paused_stream_survives_interior_reuse_and_cancel_releases_permit() {
-    check_paused(true).await;
+    check_paused(true, false).await;
 }
 
-async fn check_paused(interior: bool) {
+#[tokio::test]
+async fn paused_stream_survives_automatic_replacement() {
+    for interior in [false, true] {
+        check_paused(interior, true).await;
+    }
+}
+
+async fn check_paused(interior: bool, automatic: bool) {
     let dir = cas_dir::Dir::new();
     let old = [vec![7; 256 << 10], vec![8; 256 << 10]].concat();
     let new = [vec![9; 256 << 10], vec![10; 256 << 10]].concat();
@@ -47,10 +54,21 @@ async fn check_paused(interior: bool) {
     if interior {
         store.put(guard_key, &guard).unwrap();
     }
-    store
-        .enable_ownership_with_actions(crate::actions::stored_dependencies)
-        .unwrap();
-    let cache = Cache::new(store);
+    let cache = if automatic {
+        Cache::new(
+            crate::Backend::retaining(
+                store,
+                forge_service::store::RetentionPolicy::Fifo,
+                Arc::default(),
+            )
+            .unwrap(),
+        )
+    } else {
+        store
+            .enable_ownership_with_actions(crate::actions::stored_dependencies)
+            .unwrap();
+        Cache::new(store)
+    };
     let mut paused = cache.read(request(&old)).await.unwrap().into_inner();
     let first = paused.next().await.unwrap().unwrap().data;
     assert_eq!(first.as_ref(), &old[..65536]);
@@ -59,13 +77,20 @@ async fn check_paused(interior: bool) {
 
     // Reuse the entire extent while the response still owns its unread bytes.
     {
-        let mut store = cache.store.try_write().unwrap();
-        if interior {
-            assert_eq!(store.evict_for_gap(old_key, size).unwrap(), Some(size));
-            store.put_reusing_gap(new_key, &new).unwrap();
+        let mut backend = cache.store.try_write().unwrap();
+        if automatic {
+            backend.put(new_key, &new).unwrap();
         } else {
-            assert_eq!(store.evict_tail(old_key, size).unwrap(), Some(size));
-            store.put(new_key, &new).unwrap();
+            let crate::Backend::Standard(store) = &mut *backend else {
+                unreachable!()
+            };
+            if interior {
+                assert_eq!(store.evict_for_gap(old_key, size).unwrap(), Some(size));
+                store.put_reusing_gap(new_key, &new).unwrap();
+            } else {
+                assert_eq!(store.evict_tail(old_key, size).unwrap(), Some(size));
+                store.put(new_key, &new).unwrap();
+            }
         }
     }
     assert!(

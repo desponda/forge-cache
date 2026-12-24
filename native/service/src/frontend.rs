@@ -34,6 +34,7 @@ pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
     for name in [
         "FORGE_INVENTORY_PORT",
         "FORGE_TRACK_OWNERS",
+        "FORGE_RETENTION",
         "FORGE_MAX_BYTES",
         "FORGE_MAX_PARTS",
         "FORGE_MAX_OBJECTS",
