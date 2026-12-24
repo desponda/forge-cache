@@ -162,3 +162,113 @@ fn failed_manifest_commit_leaves_only_charged_orphans() {
     assert!(db.get(sha(b"abcd")).unwrap().is_none());
     full(&mut db, b"12345");
 }
+
+#[test]
+fn reclaim_failed_publication_preserves_shared_chunks_and_restores_capacity() {
+    let dir = Dir::new();
+    let block = vec![7; 262_144];
+    let repeated = [block.as_slice(), &block].concat();
+    let failed = [block.as_slice(), b"fail"].concat();
+    let open = || Cas::open(&dir.0, 262_148, 8, 16).unwrap();
+    let mut db = open();
+    db.put(sha(&block), &block).unwrap();
+    db.put(sha(&repeated), &repeated).unwrap();
+    drop(db);
+    let sql = |stmt: &str| {
+        rusqlite::Connection::open(dir.0.join("index.db"))
+            .unwrap()
+            .execute_batch(stmt)
+            .unwrap()
+    };
+    sql(
+        "CREATE TRIGGER fail AFTER INSERT ON parts WHEN NEW.seq=1 BEGIN SELECT RAISE(ABORT,'fault'); END;",
+    );
+    let mut db = open();
+    assert!(db.put(sha(&failed), &failed).is_err());
+    drop(db);
+    sql("DROP TRIGGER fail;");
+    let mut db = open();
+    assert_eq!(db.get(sha(&repeated)).unwrap().unwrap(), repeated);
+    assert!(db.get(sha(&failed)).unwrap().is_none());
+    full(&mut db, b"next");
+    assert_eq!(dir.len(), 262_148);
+    assert_eq!(db.reclaim_tail().unwrap(), 4);
+    assert_eq!(dir.len(), 262_144);
+    assert_eq!(db.reclaim_tail().unwrap(), 0);
+    db.put(sha(b"next"), b"next").unwrap();
+    drop(db);
+    let mut db = open();
+    assert_eq!(db.reclaim_tail().unwrap(), 0);
+    for bytes in [block.as_slice(), &repeated, b"next"] {
+        assert_eq!(db.get(sha(bytes)).unwrap().unwrap(), bytes);
+    }
+}
+
+fn append_unpublished(dir: &Dir) {
+    OpenOptions::new()
+        .append(true)
+        .open(dir.payload())
+        .unwrap()
+        .write_all(b"garbage")
+        .unwrap();
+}
+
+#[test]
+fn reclaim_empty_manifest_and_later_suffix_preserves_interior_gap() {
+    let dir = Dir::new();
+    let open = || Cas::open(&dir.0, 32, 4, 4).unwrap();
+    let mut db = open();
+    db.put(sha(b""), b"").unwrap();
+    drop(db);
+    append_unpublished(&dir);
+    let mut db = open();
+    assert_eq!(db.get(sha(b"")).unwrap(), Some(vec![]));
+    assert_eq!(dir.len(), 7);
+    assert_eq!(db.reclaim_tail().unwrap(), 7);
+    assert_eq!(dir.len(), 0);
+    drop(db);
+    append_unpublished(&dir);
+    let mut db = open();
+    db.put(sha(b"ok"), b"ok").unwrap();
+    drop(db);
+    append_unpublished(&dir);
+    let mut db = open();
+    assert_eq!(db.reclaim_tail().unwrap(), 7);
+    assert_eq!(fs::read(dir.payload()).unwrap(), b"garbageok");
+    assert_eq!(db.get(sha(b"ok")).unwrap().unwrap(), b"ok");
+    assert_eq!(db.get(sha(b"")).unwrap(), Some(vec![]));
+}
+
+#[test]
+fn reclaim_verifies_all_committed_bytes_and_manifests_before_trimming() {
+    for damage_manifest in [false, true] {
+        let dir = Dir::new();
+        let open = || Cas::open(&dir.0, 32, 4, 4);
+        let mut db = open().unwrap();
+        db.put(sha(b"abc"), b"abc").unwrap();
+        db.put(sha(b"xyz"), b"xyz").unwrap();
+        drop(db);
+        append_unpublished(&dir);
+        if damage_manifest {
+            rusqlite::Connection::open(dir.0.join("index.db"))
+                .unwrap()
+                .execute(
+                    "UPDATE parts SET chunk=CASE WHEN object=?1 THEN ?2 ELSE ?1 END",
+                    [sha(b"xyz"), sha(b"abc")],
+                )
+                .unwrap();
+        } else {
+            OpenOptions::new()
+                .write(true)
+                .open(dir.payload())
+                .unwrap()
+                .write_all(b"z")
+                .unwrap();
+        }
+        let before = fs::read(dir.payload()).unwrap();
+        if let Ok(mut db) = open() {
+            assert!(db.reclaim_tail().is_err());
+        }
+        assert_eq!(fs::read(dir.payload()).unwrap(), before);
+    }
+}

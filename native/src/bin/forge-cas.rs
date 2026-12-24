@@ -143,10 +143,20 @@ mod local {
     pub fn run() -> io::Result<()> {
         let args: Vec<_> = std::env::args().collect();
         if args.len() != 3 {
-            return Err(io::Error::other("usage: forge-cas DIR PORT"));
+            return Err(io::Error::other("usage: forge-cas DIR PORT|reclaim-tail"));
+        }
+        let dir = Path::new(&args[1]);
+        let open = || Cas::open(dir, 64 * 1024 * 1024, 65536, 262144);
+        if args[2] == "reclaim-tail" {
+            if !dir.join("index.db").is_file() {
+                return Err(io::Error::other("expected an existing cache"));
+            }
+            let freed = open()?.reclaim_tail()?;
+            println!("reclaimed_bytes={freed}");
+            return Ok(());
         }
         let port: u16 = args[2].parse().map_err(io::Error::other)?;
-        let mut store = Cas::open(Path::new(&args[1]), 64 * 1024 * 1024, 65536, 262144)?;
+        let mut store = open()?;
         let socket = TcpListener::bind(("127.0.0.1", port))?;
         println!("{}", socket.local_addr()?);
         for client in socket.incoming() {

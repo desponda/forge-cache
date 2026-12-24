@@ -1,6 +1,6 @@
 use crate::segment::{Location, Segment};
 use crate::{MAX, split};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::File;
@@ -104,6 +104,56 @@ impl Cas {
             max_objects,
             max_parts,
         })
+    }
+
+    /// Explicit maintenance. Verify every manifest and retain all bytes through
+    /// the last indexed chunk, including any gaps left by failed admissions.
+    pub fn reclaim_tail(&mut self) -> io::Result<u64> {
+        // Keep concurrent metadata writers out while get() uses this connection.
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)
+            .map_err(Error::other)?;
+        let healthy: bool = tx
+            .query_row(
+                "SELECT (SELECT integrity_check FROM pragma_integrity_check) = 'ok'
+                AND NOT EXISTS (SELECT 1 FROM pragma_foreign_key_check)
+                AND NOT EXISTS (SELECT digest FROM chunks EXCEPT SELECT chunk FROM parts)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(Error::other)?;
+        if !healthy {
+            return Err(corrupt());
+        }
+        let mut end = 0;
+        {
+            let mut chunks = tx
+                .prepare("SELECT offset,len FROM chunks ORDER BY offset")
+                .map_err(Error::other)?;
+            let mut rows = chunks.query([]).map_err(Error::other)?;
+            while let Some(row) = rows.next().map_err(Error::other)? {
+                let offset: u64 = row.get(0).map_err(Error::other)?;
+                let len: u64 = row.get(1).map_err(Error::other)?;
+                if offset < end || !(1..=MAX as u64).contains(&len) {
+                    return Err(corrupt());
+                }
+                end = offset.checked_add(len).ok_or_else(corrupt)?;
+            }
+        }
+        {
+            let mut objects = tx
+                .prepare("SELECT digest FROM objects")
+                .map_err(Error::other)?;
+            let keys = objects
+                .query_map([], |row| row.get(0))
+                .map_err(Error::other)?;
+            for key in keys {
+                self.get(key.map_err(Error::other)?)?.ok_or_else(corrupt)?;
+            }
+        }
+        // Cas owns the locked segment exclusively and never lends out snapshots.
+        let reclaimed = self.payload.discard_unpublished_tail(end)?;
+        tx.rollback().map_err(Error::other)?;
+        Ok(reclaimed)
     }
 
     pub fn put(&mut self, digest: [u8; 32], data: &[u8]) -> io::Result<()> {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -66,6 +66,10 @@ try {
     assert.ok([400,422].includes(bad.status),'digest mismatch returned '+bad.status);
     assert.equal((await request(missing)).status,404);
   });
+  const tail = Buffer.from('unpublished');
+  appendFileSync(join(cache,'payload.seg'),tail);
+  assert.equal(run(binary,[cache,'reclaim-tail']).trim(),'reclaimed_bytes='+tail.length);
+  assert.equal(run(binary,[cache,'reclaim-tail']).trim(),'reclaimed_bytes=0');
   await withServer(async request => {
     assert.equal((await request(missing)).status,404);
     const {status,data} = await request(hash);
@@ -77,7 +81,7 @@ try {
   run('cc',['main.c','restored.o','-o','check']);
   assert.equal(run('./check',[]),'42\n');
   console.log(JSON.stringify({compiler,hash,bytes:object.length,duplicate:true,
-    mismatchRejected:true,missing:true,restarted:true,linkedOutput:42}));
+    mismatchRejected:true,missing:true,restarted:true,reclaimedBytes:tail.length,linkedOutput:42}));
 } finally {
   rmSync(root,{recursive:true,force:true});
 }
