@@ -59,6 +59,15 @@ impl Segment {
         })
     }
 
+    /// Gate metadata publication even when a write reuses existing chunks.
+    /// An uncertain segment may still serve verified reads until reopening.
+    pub fn ensure_writable(&self) -> io::Result<()> {
+        if self.failed {
+            return Err(Error::other("segment requires recovery"));
+        }
+        Ok(())
+    }
+
     /// Reserved bytes, including any uncertain tail after an I/O failure.
     pub fn len(&self) -> u64 {
         self.end
@@ -89,9 +98,7 @@ impl Segment {
     /// offset after sync. Callers indexing the bytes must verify their own digests.
     /// A failed write or sync requires reopening the segment.
     pub fn append_slices(&mut self, chunks: &[&[u8]]) -> io::Result<u64> {
-        if self.failed {
-            return Err(Error::other("segment requires recovery"));
-        }
+        self.ensure_writable()?;
         if !(1..=64).contains(&chunks.len()) {
             return Err(Error::new(ErrorKind::InvalidInput, "invalid chunk count"));
         }
@@ -130,9 +137,7 @@ impl Segment {
 
     /// Verify the segment state before an offline index audit.
     pub fn validate_for_maintenance(&self) -> io::Result<()> {
-        if self.failed {
-            return Err(Error::other("segment requires recovery"));
-        }
+        self.ensure_writable()?;
         if self.has_readers() {
             return Err(Error::new(
                 ErrorKind::WouldBlock,
@@ -254,9 +259,7 @@ impl Segment {
 
     /// The shared file description keeps the writer lock until the last reader drops.
     pub fn reader(&self) -> io::Result<SegmentReader> {
-        if self.failed {
-            return Err(Error::other("segment requires recovery"));
-        }
+        self.ensure_writable()?;
         Ok(SegmentReader {
             file: Arc::clone(&self.file),
             end: self.end,
