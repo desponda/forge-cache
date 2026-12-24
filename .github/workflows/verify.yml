@@ -33,6 +33,8 @@ jobs:
         run: |
           rustc --version
           cargo test --locked
+          cargo build --locked --bin forge-cas
+          node ../scripts/native-replay.mjs target/debug/forge-cas
           cargo run --release --locked --example chunk_bench
       - name: Linux Bazel gRPC and HTTP replay
         if: runner.os == 'Linux'

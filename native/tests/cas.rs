@@ -1,0 +1,164 @@
+#![cfg(target_os = "linux")]
+
+use forge_storage::cas::Cas;
+use sha2::{Digest, Sha256};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::PathBuf;
+#[path = "support/cas_dir.rs"]
+mod cas_dir;
+use cas_dir::Dir;
+impl Dir {
+    fn payload(&self) -> PathBuf {
+        self.0.join("payload.seg")
+    }
+    fn len(&self) -> u64 {
+        fs::metadata(self.payload()).unwrap().len()
+    }
+}
+fn sha(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+fn full(db: &mut Cas, data: &[u8]) {
+    assert_eq!(
+        db.put(sha(data), data).unwrap_err().kind(),
+        ErrorKind::StorageFull
+    );
+    assert_eq!(db.get(sha(data)).unwrap(), None);
+}
+
+#[test]
+fn ordered_repeats_and_shared_payload_survive_restart() {
+    let dir = Dir::new();
+    // CDC v1 cuts this run at exactly 256 KiB.
+    let block = vec![7; 262_144];
+    let blob = [block.as_slice(), &block, b"tail"].concat();
+    let open = || Cas::open(&dir.0, 1 << 20, 2, 4).unwrap();
+    let mut db = open();
+    assert!(db.put(sha(b"wrong"), &blob).is_err());
+    assert!(db.get(sha(b"wrong")).unwrap().is_none());
+    assert_eq!(dir.len(), 0);
+    db.put(sha(&block), &block).unwrap();
+    db.put(sha(&blob), &blob).unwrap();
+    db.put(sha(&blob), &blob).unwrap();
+    assert_eq!(dir.len(), 262_148);
+    drop(db);
+    let db = open();
+    assert_eq!(db.get(sha(&blob)).unwrap(), Some(blob));
+    assert_eq!(db.get(sha(&block)).unwrap(), Some(block));
+    assert_eq!(dir.len(), 262_148);
+}
+
+#[test]
+fn metadata_limits_count_empty_objects_and_repeated_references() {
+    let dir = Dir::new();
+    let mut db = Cas::open(&dir.0, 1 << 20, 2, 1).unwrap();
+    full(&mut db, &vec![7; 524_288]);
+    assert_eq!(dir.len(), 0);
+    db.put(sha(b"x"), b"x").unwrap();
+    full(&mut db, b"y");
+    db.put(sha(b""), b"").unwrap();
+    assert_eq!(db.get(sha(b"")).unwrap(), Some(vec![]));
+    drop(db);
+    let mut db = Cas::open(&dir.0, 1 << 20, 2, 10).unwrap();
+    full(&mut db, b"y");
+    assert_eq!(db.get(sha(b"x")).unwrap(), Some(b"x".to_vec()));
+    assert_eq!(dir.len(), 1);
+}
+
+#[test]
+fn oversized_object_fails_before_admission() {
+    let dir = Dir::new();
+    let mut db = Cas::open(&dir.0, 32 << 20, 2, 4096).unwrap();
+    let data = vec![7; (16 << 20) + 1];
+    assert!(db.put(sha(&data), &data).is_err());
+    assert_eq!(dir.len(), 0);
+    assert!(db.get(sha(&data)).unwrap().is_none());
+}
+
+#[test]
+fn orphan_tail_consumes_capacity_without_publishing_a_key() {
+    let dir = Dir::new();
+    let open = || Cas::open(&dir.0, 8, 8, 8).unwrap();
+    let mut db = open();
+    db.put(sha(b"abc"), b"abc").unwrap();
+    drop(db);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(dir.payload())
+        .unwrap()
+        .write_all(b"tail")
+        .unwrap();
+    let mut db = open();
+    assert!(db.get(sha(b"tail")).unwrap().is_none());
+    full(&mut db, b"xy");
+    db.put(sha(b"z"), b"z").unwrap();
+    assert_eq!(fs::read(dir.payload()).unwrap(), b"abctailz");
+    assert_eq!(db.get(sha(b"abc")).unwrap(), Some(b"abc".to_vec()));
+}
+
+#[test]
+fn damaged_payload_fails_closed() {
+    for truncate in [false, true] {
+        let dir = Dir::new();
+        let open = || Cas::open(&dir.0, 64, 4, 4);
+        let mut db = open().unwrap();
+        let key = sha(b"abc");
+        db.put(key, b"abc").unwrap();
+        drop(db);
+        let mut file = OpenOptions::new().write(true).open(dir.payload()).unwrap();
+        if truncate {
+            file.set_len(2).unwrap();
+        } else {
+            file.write_all(b"z").unwrap();
+        }
+        drop(file);
+        if let Ok(db) = open() {
+            assert!(
+                db.get(key).is_err(),
+                "expected integrity failure, truncate={truncate}"
+            );
+        }
+    }
+}
+
+#[test]
+fn missing_parent_cannot_reattach_stale_parts() {
+    let dir = Dir::new();
+    let open = || Cas::open(&dir.0, 128, 4, 4);
+    let mut db = open().unwrap();
+    let digest = sha(b"verified");
+    db.put(digest, b"verified").unwrap();
+    drop(db);
+    let raw = rusqlite::Connection::open(dir.0.join("index.db")).unwrap();
+    raw.execute_batch("PRAGMA foreign_keys=OFF; DELETE FROM objects; UPDATE parts SET seq=10;")
+        .unwrap();
+    drop(raw);
+    if let Ok(mut reopened) = open() {
+        assert!(reopened.put(digest, b"verified").is_err());
+    }
+}
+
+#[test]
+fn failed_manifest_commit_leaves_only_charged_orphans() {
+    let dir = Dir::new();
+    let open = || Cas::open(&dir.0, 10, 4, 4).unwrap();
+    let mut db = open();
+    db.put(sha(b"ok"), b"ok").unwrap();
+    drop(db);
+    let raw = rusqlite::Connection::open(dir.0.join("index.db")).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER fail BEFORE INSERT ON parts BEGIN SELECT RAISE(ABORT,'fault'); END;",
+    )
+    .unwrap();
+    drop(raw);
+    let mut db = open();
+    assert!(db.put(sha(b"abcd"), b"abcd").is_err());
+    drop(db);
+    assert_eq!(dir.len(), 6);
+    let mut db = open();
+    assert_eq!(db.get(sha(b"ok")).unwrap().unwrap(), b"ok");
+    assert!(db.get(sha(b"abcd")).unwrap().is_none());
+    full(&mut db, b"12345");
+}
