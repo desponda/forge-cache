@@ -116,3 +116,43 @@ fn recover_gap(previous_two_phase: bool, nth: usize, timing: Timing) {
         [&left[..], &refill, &right].concat()
     );
 }
+
+#[test]
+fn tracked_identity_survives_misdirected_metadata_without_releasing_live_bytes() {
+    for operation in ["gap", "tail", "inspect", "admit"] {
+        let dir = Dir::new();
+        let mut db = Store::open(&dir.0, 8 * BLOCK + (256 << 10), 8, 8).unwrap();
+        let small = vec![1; BLOCK as usize];
+        let large = vec![1; 2 * BLOCK as usize];
+        let key = digest(&small);
+        for bytes in [&small, &large] {
+            db.put(digest(bytes), bytes).unwrap();
+        }
+        if operation != "tail" {
+            db.put(digest(b"end"), b"end").unwrap();
+        }
+        db.enable_ownership_with_actions(decode).unwrap();
+        let path = dir.0.join("payload.v1.seg");
+        let original = std::fs::read(&path).unwrap();
+        // Simulate an offset fault after audit. The suffix still verifies
+        // against the small object's digest but belongs to the large object.
+        let tx = db.db.begin_write().unwrap();
+        tx.open_table(CHUNKS)
+            .unwrap()
+            .insert(&key, (2 * BLOCK, BLOCK as u32))
+            .unwrap();
+        tx.commit().unwrap();
+        let error = match operation {
+            "gap" => db.evict_for_gap(key, BLOCK).unwrap_err(),
+            "tail" => db.evict_tail(key, BLOCK).unwrap_err(),
+            "inspect" => db.ownership(key).unwrap_err(),
+            _ => {
+                let combined = [vec![4; 256 << 10], small].concat();
+                db.put(digest(&combined), &combined).unwrap_err()
+            }
+        };
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(path).unwrap(), original);
+        assert_eq!(db.get(digest(&large), 2 * BLOCK).unwrap().unwrap(), large);
+    }
+}

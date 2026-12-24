@@ -515,7 +515,14 @@ fn ownership_matches_surviving_manifests() {
                 [(0, 0), (0, 1), (1, 0), (2, 0), (2, 1)][(layout % 5) as usize];
             layout /= 5;
             if victim + retained != 0 {
-                refs.insert(stop, victim + retained);
+                refs.insert(
+                    stop,
+                    Extent {
+                        digest: key,
+                        len: 7,
+                        count: victim + retained,
+                    },
+                );
             }
             if retained != 0 {
                 remaining_end = stop;
@@ -523,7 +530,7 @@ fn ownership_matches_surviving_manifests() {
                 exclusive.push(key);
             }
             for _ in 0..victim {
-                parts.push((stop, key));
+                parts.push((stop, key, 7));
             }
         }
         let half = parts.len() / 2;
@@ -538,10 +545,18 @@ fn ownership_matches_surviving_manifests() {
 
 #[test]
 fn reject_inconsistent_victim_references() {
-    let refs = BTreeMap::from([(7, 2)]);
-    assert!(victim_plan(&refs, &mut [(8, [0; 32])]).is_err());
-    assert!(victim_plan(&refs, &mut [(7, [0; 32]); 3]).is_err());
-    assert!(victim_plan(&refs, &mut [(7, [0; 32]), (7, [1; 32])]).is_err());
+    let refs = BTreeMap::from([(
+        7,
+        Extent {
+            digest: [0; 32],
+            len: 7,
+            count: 2,
+        },
+    )]);
+    assert!(victim_plan(&refs, &mut [(8, [0; 32], 7)]).is_err());
+    assert!(victim_plan(&refs, &mut [(7, [0; 32], 7); 3]).is_err());
+    assert!(victim_plan(&refs, &mut [(7, [0; 32], 7), (7, [1; 32], 7)]).is_err());
+    assert!(victim_plan(&refs, &mut [(7, [0; 32], 6)]).is_err());
 }
 
 #[test]

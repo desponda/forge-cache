@@ -155,35 +155,3 @@ fn repeated_references_and_shared_chunks_do_not_inflate_the_largest_span() {
     let segment = fs::read(dir.0.join("payload.v1.seg")).unwrap();
     assert!(segment == [&a[..], &b, &replacement, &tail].concat());
 }
-
-#[test]
-fn repeated_interior_replacement_preserves_the_trailing_object() {
-    let dir = cas_dir::Dir::new();
-    let open = || Store::open(&dir.0, 8192, 2, 2).unwrap();
-    let bytes = |id: u8| vec![id; 4096];
-    let id_key = |id| key(&bytes(id));
-    let mut db = open();
-    db.enable_ownership_with_actions(|_| unreachable!())
-        .unwrap();
-    for id in [1, 0] {
-        db.put(id_key(id), &bytes(id)).unwrap();
-    }
-    for id in 1..=16 {
-        assert_eq!(db.evict_for_gap(id_key(id), 4096).unwrap(), Some(4096));
-        assert_eq!(db.get(id_key(id), 4096).unwrap(), None);
-        db.put_reusing_gap(id_key(id + 1), &bytes(id + 1)).unwrap();
-        assert!(db.get(id_key(id + 1), 4096).unwrap().unwrap() == bytes(id + 1));
-        assert!(db.get(id_key(0), 4096).unwrap().unwrap() == bytes(0));
-        assert_eq!(
-            db.ownership(id_key(0)).unwrap().unwrap().exclusive_bytes,
-            4096
-        );
-    }
-    drop(db);
-    let db = open();
-    let audit = db.audit(None).unwrap();
-    assert_eq!((audit.parts, audit.end), (2, 8192));
-    for id in 0..=17 {
-        assert!(db.get(id_key(id), 4096).unwrap() == matches!(id, 0 | 17).then(|| bytes(id)));
-    }
-}

@@ -104,7 +104,7 @@ impl Store {
         let locations = self.verified_locations(key, size as usize, keys, &chunks)?;
         let mut references: Vec<_> = locations
             .iter()
-            .map(|loc| (loc.offset + u64::from(loc.len), loc.digest))
+            .map(|loc| (loc.offset + u64::from(loc.len), loc.digest, loc.len))
             .collect();
         let victim = victim_plan(&owners.refs, &mut references)?;
         let remaining_end = victim.remaining_end;
@@ -147,13 +147,13 @@ impl Store {
         self.commit(tx)?;
         owners.gap = gap;
         owners.parts = remaining_parts;
-        for (stop, _) in references {
-            let count = owners
+        for (stop, _, _) in references {
+            let extent = owners
                 .refs
                 .get_mut(&stop)
                 .expect("validated by victim_plan");
-            *count -= 1;
-            if *count == 0 {
+            extent.count -= 1;
+            if extent.count == 0 {
                 owners.refs.remove(&stop);
             }
         }

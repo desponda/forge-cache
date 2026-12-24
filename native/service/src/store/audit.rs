@@ -45,14 +45,16 @@ impl Victim {
 
 // The full audit proves each chunk has a unique end. Count repeated references,
 // so removing one manifest never requires finding its other owners.
-fn victim_plan(refs: &BTreeMap<u64, u32>, parts: &mut [(u64, Key)]) -> io::Result<Victim> {
+fn victim_plan(refs: &Extents, parts: &mut [(u64, Key, u32)]) -> io::Result<Victim> {
     parts.sort_unstable();
     let mut ends = refs.keys().rev().copied();
     let mut remaining_end = ends.next().unwrap_or(0);
     let mut exclusive = Vec::new();
     for group in parts.chunk_by(|a, b| a.0 == b.0).rev() {
-        let (stop, key) = group[0];
-        let count = *refs.get(&stop).ok_or_else(corrupt)? as usize;
+        let (stop, key, len) = group[0];
+        let extent = refs.get(&stop).ok_or_else(corrupt)?;
+        extent.check(key, len)?;
+        let count = extent.count as usize;
         if count < group.len() || group.last() != group.first() {
             return Err(corrupt());
         }
@@ -135,7 +137,7 @@ impl Store {
         &self,
         victim: Option<Key>,
         mut visit: impl FnMut(Key, u64, &[u8]) -> io::Result<()>,
-    ) -> io::Result<(Audit, BTreeMap<u64, u32>)> {
+    ) -> io::Result<(Audit, Extents)> {
         self.payload.validate_for_maintenance()?;
         let tx = self.index()?.begin_read().map_err(Error::other)?;
         use redb::TableHandle;
@@ -199,9 +201,15 @@ impl Store {
             for loc in self.verified_locations(*key.value(), size, keys, &chunks)? {
                 // read_many validated each end. The part budget bounds each count.
                 let stop = loc.offset + u64::from(loc.len);
-                *refs.entry(stop).or_insert(0u32) += 1;
+                let extent = refs.entry(stop).or_insert(Extent {
+                    digest: loc.digest,
+                    len: loc.len,
+                    count: 0,
+                });
+                extent.check(loc.digest, loc.len)?;
+                extent.count += 1;
                 if selected {
-                    victim_parts.push((stop, loc.digest));
+                    victim_parts.push((stop, loc.digest, loc.len));
                 }
             }
         }
@@ -217,9 +225,9 @@ impl Store {
             }
             let stop = offset.checked_add(u64::from(len)).ok_or_else(corrupt)?;
             ranges.push((offset, stop, *key.value()));
-            if !refs.contains_key(&stop) {
-                return Err(corrupt());
-            }
+            refs.get(&stop)
+                .ok_or_else(corrupt)?
+                .check(*key.value(), len)?;
         }
         ranges.sort_unstable();
         if ranges.len() != refs.len()
@@ -336,7 +344,7 @@ impl Store {
                 return Err(corrupt());
             }
             left = left.checked_sub(len).ok_or_else(corrupt)?;
-            parts.push((end, *hash));
+            parts.push((end, *hash, len));
         }
         if left != 0 {
             return Err(corrupt());

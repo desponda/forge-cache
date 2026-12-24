@@ -22,15 +22,31 @@ async fn verify_rest(mut stream: BoxStream<ReadResponse>, mut expected: &[u8]) {
 
 #[tokio::test]
 async fn paused_stream_survives_tail_reuse_and_cancel_releases_permit() {
+    check_paused(false).await;
+}
+
+#[tokio::test]
+async fn paused_stream_survives_interior_reuse_and_cancel_releases_permit() {
+    check_paused(true).await;
+}
+
+async fn check_paused(interior: bool) {
     let dir = cas_dir::Dir::new();
     let old = [vec![7; 256 << 10], vec![8; 256 << 10]].concat();
     let new = [vec![9; 256 << 10], vec![10; 256 << 10]].concat();
     let size = old.len() as u64;
     let old_key = Sha256::digest(&old).into();
     let new_key = Sha256::digest(&new).into();
-    let open = || Store::open(&dir.0, size, 1, 2).unwrap();
+    let guard = [11; 4096];
+    let guard_key = Sha256::digest(guard).into();
+    let extra = u64::from(interior);
+    let capacity = size + extra * guard.len() as u64;
+    let open = || Store::open(&dir.0, capacity, 1 + extra, 2 + extra).unwrap();
     let mut store = open();
     store.put(old_key, &old).unwrap();
+    if interior {
+        store.put(guard_key, &guard).unwrap();
+    }
     store
         .enable_ownership_with_actions(crate::actions::stored_dependencies)
         .unwrap();
@@ -44,8 +60,13 @@ async fn paused_stream_survives_tail_reuse_and_cancel_releases_permit() {
     // Reuse the entire extent while the response still owns its unread bytes.
     {
         let mut store = cache.store.try_write().unwrap();
-        assert_eq!(store.evict_tail(old_key, size).unwrap(), Some(size));
-        store.put(new_key, &new).unwrap();
+        if interior {
+            assert_eq!(store.evict_for_gap(old_key, size).unwrap(), Some(size));
+            store.put_reusing_gap(new_key, &new).unwrap();
+        } else {
+            assert_eq!(store.evict_tail(old_key, size).unwrap(), Some(size));
+            store.put(new_key, &new).unwrap();
+        }
     }
     assert!(
         cache
@@ -66,7 +87,16 @@ async fn paused_stream_survives_tail_reuse_and_cancel_releases_permit() {
 
     drop(cache);
     let reopened = open();
-    assert_eq!(reopened.audit(None).unwrap().end, size);
+    assert_eq!(reopened.audit(None).unwrap().end, capacity);
+    if interior {
+        assert_eq!(
+            reopened
+                .get(guard_key, guard.len() as u64)
+                .unwrap()
+                .unwrap(),
+            guard
+        );
+    }
     assert!(reopened.get(old_key, size).unwrap().is_none());
     assert_eq!(reopened.get(new_key, size).unwrap().unwrap(), new);
 }

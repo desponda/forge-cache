@@ -52,10 +52,29 @@ fn action_usage(usage: &impl ReadableTable<u8, (u64, u64)>) -> io::Result<(u64, 
 mod dependencies;
 use dependencies::{Decode, Dependencies};
 
+// End offsets order the segment, but an offset alone cannot identify
+// which physical extent a manifest reference is permitted to release.
+struct Extent {
+    digest: Key,
+    len: u32,
+    count: u32,
+}
+
+impl Extent {
+    fn check(&self, digest: Key, len: u32) -> io::Result<()> {
+        if self.digest != digest || self.len != len {
+            return Err(corrupt());
+        }
+        Ok(())
+    }
+}
+
+type Extents = std::collections::BTreeMap<u64, Extent>;
+
 struct Owners {
     gap: Option<(u64, u64)>,
     parts: u64,
-    refs: std::collections::BTreeMap<u64, u32>,
+    refs: Extents,
     actions: Option<Dependencies>,
 }
 
@@ -261,6 +280,12 @@ impl Store {
                 .map_err(Error::other)?
                 .ok_or_else(corrupt)?
                 .value();
+            if let Some(owners) = &self.owners
+                && (owners.parts != parts
+                    || chunks.len().map_err(Error::other)? != owners.refs.len() as u64)
+            {
+                return Err(corrupt());
+            }
             let mut end = start_end;
             let limit = self.max_bytes.saturating_sub(action_bytes);
             let gap = gap.filter(|&(_, hi)| {
@@ -316,6 +341,14 @@ impl Store {
                     }
                     if let Some(chunk) = chunks.get(&hash).map_err(Error::other)? {
                         let (offset, len) = chunk.value();
+                        if let Some(owners) = &self.owners {
+                            let end = offset.checked_add(u64::from(len)).ok_or_else(corrupt)?;
+                            owners
+                                .refs
+                                .get(&end)
+                                .ok_or_else(corrupt)?
+                                .check(hash, len)?;
+                        }
                         if self.payload.read(&Location {
                             offset,
                             len,
@@ -400,7 +433,11 @@ impl Store {
                             .map_err(Error::other)?
                             .ok_or_else(corrupt)?
                             .value();
-                        added.push(offset.checked_add(u64::from(len)).ok_or_else(corrupt)?);
+                        added.push((
+                            offset.checked_add(u64::from(len)).ok_or_else(corrupt)?,
+                            *hash,
+                            len,
+                        ));
                     }
                 }
             }
@@ -429,8 +466,16 @@ impl Store {
             }
             // The enabled store's entire part budget fits in u32.
             state.parts += added.len() as u64;
-            for end in added {
-                *state.refs.entry(end).or_default() += 1;
+            for (end, digest, len) in added {
+                state
+                    .refs
+                    .entry(end)
+                    .or_insert(Extent {
+                        digest,
+                        len,
+                        count: 0,
+                    })
+                    .count += 1;
             }
         }
         self.owners = owners;

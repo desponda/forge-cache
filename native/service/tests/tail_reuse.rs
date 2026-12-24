@@ -10,11 +10,20 @@ mod cas_dir;
 
 #[test]
 fn readers_never_observe_reused_tail_bytes_under_an_old_digest() {
+    check_replacement(false);
+}
+
+#[test]
+fn readers_never_observe_reused_interior_bytes_under_an_old_digest() {
+    check_replacement(true);
+}
+
+fn check_replacement(interior: bool) {
     const SIZE: u64 = 4096;
     const WAIT: Duration = Duration::from_secs(10);
     let dir = cas_dir::Dir::new();
     let open = || Store::open(&dir.0, 2 * SIZE, 2, 2).unwrap();
-    let blobs: Vec<_> = (0..10u8)
+    let blobs: Vec<_> = (0..18u8)
         .map(|byte| {
             let data = vec![byte; SIZE as usize];
             let key: [u8; 32] = Sha256::digest(&data).into();
@@ -24,7 +33,9 @@ fn readers_never_observe_reused_tail_bytes_under_an_old_digest() {
     let mut db = open();
     db.enable_ownership_with_actions(|_| unreachable!())
         .unwrap();
-    for (key, data) in &blobs[..2] {
+    // The immutable survivor follows the victim only in the interior case.
+    for i in if interior { [1, 0] } else { [0, 1] } {
+        let (key, data) = &blobs[i];
         db.put(*key, data).unwrap();
     }
     let store = RwLock::new(db);
@@ -73,8 +84,19 @@ fn readers_never_observe_reused_tail_bytes_under_an_old_digest() {
             }
             {
                 let mut db = store.write().unwrap();
-                assert_eq!(db.evict_tail(blobs[i].0, SIZE).unwrap(), Some(SIZE));
-                db.put(blobs[i + 1].0, &blobs[i + 1].1).unwrap();
+                let (next, data) = &blobs[i + 1];
+                if interior {
+                    assert_eq!(db.evict_for_gap(blobs[i].0, SIZE).unwrap(), Some(SIZE));
+                    assert!(read(&db, i).is_none());
+                    db.put_reusing_gap(*next, data).unwrap();
+                } else {
+                    assert_eq!(db.evict_tail(blobs[i].0, SIZE).unwrap(), Some(SIZE));
+                    db.put(*next, data).unwrap();
+                }
+                assert_eq!(
+                    db.ownership(blobs[0].0).unwrap().unwrap().exclusive_bytes,
+                    SIZE
+                );
             }
             for (go, _) in &readers {
                 go.send(()).unwrap();
