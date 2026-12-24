@@ -134,6 +134,8 @@ async fn collect(
     bytes.clear();
     let mut hash = Sha256::new();
     let mut count = 0;
+    let mut received = 0;
+    let mut blocks = plan.blocks();
     while let Some(frame) = input.next().await {
         // A miss after returning any bytes is never permission to repair.
         let frame = match frame {
@@ -144,17 +146,30 @@ async fn collect(
         };
         count += 1;
         let len = frame.data.len();
-        if count > 16384 || len == 0 || len > FRAME || len > plan.length - bytes.len() {
+        if count > 16384 || len == 0 || len > FRAME || len > plan.length - received {
             return Err(Status::data_loss("invalid replica frame"));
         }
         if plan.whole_read() {
             hash.update(&frame.data);
         }
-        bytes.extend_from_slice(&frame.data);
+        if let Some(blocks) = &mut blocks {
+            blocks.feed(&frame.data);
+        }
+        let end = received + len;
+        let start = received.max(plan.retain.start);
+        let stop = end.min(plan.retain.end);
+        if start < stop {
+            bytes.extend_from_slice(&frame.data[start - received..stop - received]);
+        }
+        if received >> 20 != end >> 20 {
+            tokio::task::yield_now().await;
+        }
+        received = end;
     }
-    if !plan.verified(hash, bytes).await {
+    if received != plan.length || !plan.verified(hash, bytes).await {
         return Err(Status::data_loss("invalid replica content"));
     }
+    plan.publish(blocks);
     Ok(())
 }
 
@@ -185,17 +200,17 @@ impl Cluster {
         publish: bool,
     ) -> Result<bool, Status> {
         let _permit = self.stream_permit().await?;
-        if !publish {
-            self.fetch_verified(&Plan::whole(key, size), None).await?;
-            return Ok(false);
-        }
         if size > OBJECT_LIMIT as u64 {
             return Err(Status::not_found("blob exceeds owner limit"));
         }
-        let mut bytes = Vec::with_capacity(size as usize);
+        let plan = Plan::verify_only(key, size);
+        if !publish {
+            self.fetch_verified(&plan, None).await?;
+            return Ok(false);
+        }
+        let mut bytes = Vec::new();
         let mut skipped = false;
         let group = self.shard(&key);
-        let plan = Plan::whole(key, size);
         for member in 0..self.shards[group].len() {
             let read = self.read_candidate(group, member, &plan, &mut bytes, None);
             if let Err(error) = self.mirror(group, member, &mut skipped, read).await {
@@ -219,7 +234,7 @@ impl Cluster {
         if plan.size > OBJECT_LIMIT {
             return Err(Status::not_found("blob exceeds owner limit"));
         }
-        let mut bytes = Vec::with_capacity(plan.length);
+        let mut bytes = Vec::with_capacity(plan.retain.len());
         let mut failure = Status::not_found("missing blob");
         let group = self.shard(&plan.key);
         let [primary, second, third] = self.rotation.order(group);
@@ -267,17 +282,11 @@ impl ByteStream for Cluster {
         if range.size > OBJECT_LIMIT as u64 {
             return Err(Status::not_found("blob exceeds owner limit"));
         }
-        let plan = self.proofs.plan(&range);
+        let plan = self.proofs.streaming(&range);
         let bytes = self.fetch_verified(&plan, budget).await?;
-        if plan.whole_read()
-            && plan.size > FRAME
-            && range.start != range.end
-            && range.end - range.start < range.size
-        {
-            self.proofs.remember(range.key, &bytes).await;
-        }
-        let mut data = Bytes::from(bytes)
-            .slice(range.start as usize - plan.offset..range.end as usize - plan.offset);
+        let base = plan.offset + plan.retain.start;
+        let mut data =
+            Bytes::from(bytes).slice(range.start as usize - base..range.end as usize - base);
         let stream = tokio_stream::iter(std::iter::from_fn(move || {
             if data.is_empty() {
                 return None;

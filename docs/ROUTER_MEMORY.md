@@ -82,3 +82,16 @@ the raw rows.
 These are process RSS and local client timing measurements. They do not
 measure owner wire bytes, per-allocation peak size, physical disk I/O, or
 cross-host scaling. The quick profile is a correctness smoke check.
+
+## Initial paired results
+
+Six regular pairs ran with Rust 1.101.0 release binaries, Linux 7.3.9 ARM64, four virtual CPUs, 4 GiB and tmpfs. The baseline was `112b6b2`. All 48 phase trials passed. Executable hashes in baseline and candidate order were `f827cfa431f6b7b9f53c16aa8493b5c6351dd8ad5715addaddf3419251396f38` and `33e9e9e15981b517f94b16c586b44d0bae1f73faa189d27b82f4dd026d2a61f4`. Each cell shows medians across trials, baseline then candidate.
+
+| Phase | Router VmHWM after (KiB) | Router sampled peak RSS (KiB) | RPC p95 (ms) |
+| --- | ---: | ---: | ---: |
+| Cold slice | 66578 / 12614 | 65652 / 12722 | 196.665 / 192.530 |
+| Warm slice | 24280 / 9570 | 7284 / 7256 | 65.332 / 67.325 |
+| Action publish | 74938 / 12926 | 74220 / 12434 | 404.360 / 398.536 |
+| Action lookup | 51284 / 12828 | 47474 / 11884 | 105.414 / 102.795 |
+
+Router memory fell most for publication and cold slices. Warm sampled residency was nearly unchanged, and warm p95 increased about 3%. Priming explains why the warm phase includes work outside the sampled peak in its lifetime high water. Recheck tails under longer mixed traffic. These four-client phases have too few observations for a tail guarantee.
