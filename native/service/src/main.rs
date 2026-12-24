@@ -434,6 +434,7 @@ where
         + Clone,
 {
     Server::builder()
+        .layer(incoming::AdmissionLayer::default())
         .layer(tower::util::MapRequestLayer::new(
             incoming::preserve_request_errors,
         ))

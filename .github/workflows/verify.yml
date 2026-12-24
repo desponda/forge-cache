@@ -49,6 +49,7 @@ jobs:
           cargo test --locked
           cargo build --locked
           node ../../scripts/native-grpc.mjs target/debug/forge-service
+          node ../../scripts/native-admission.mjs target/debug/forge-service
           node ../../scripts/native-frontend.mjs target/debug/forge-service
           node ../../scripts/native-crash.mjs target/debug/forge-service
           node ../../scripts/native-evict.mjs target/debug/forge-service
