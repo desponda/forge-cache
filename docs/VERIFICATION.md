@@ -141,6 +141,36 @@ Six pairs on a shared Linux overlay with Rust 1.100.1 verified all 6,156 survivi
 
 For 512 survivors, tracked setup ranged from 75.68 to 175.51 ms. Per-trial median append time increased from 1.80 to 1.92 ms across trials. Eviction read about 31.6 MB offline and 62 kB tracked by `rchar`. The setup cost can outweigh the savings on a single eviction.
 
+### Writer wait v1
+
+Test whether sustained verified reads delay exclusive access during repeated tail replacement. Separate time waiting for the write lock from time holding it through storage commits. Run on an otherwise idle Linux host. Use a private temporary directory on the filesystem under test and retain the raw samples.
+
+    cargo build --locked --release --manifest-path native/service/Cargo.toml --example writer_wait
+    bin=native/service/target/release/examples/writer_wait
+    timeout 600 "$bin" 6 continuous > continuous.jsonl
+    timeout 600 "$bin" 6 paced > paced.jsonl
+    node scripts/writer-wait.mjs < continuous.jsonl
+    node scripts/writer-wait.mjs < paced.jsonl
+
+Each fresh store starts with a stable object and one replaceable tail. All three possible objects are 256 KiB. The writer alternates two tail digests for 128 replacements under the same exclusive lock used by the service. Readers check the current tail and stable object and require the retired digest to be absent under a single shared lock. Count interior generations separately so reads made only before or after replacement cannot establish contention.
+
+The workload measures the library lock and storage path. It excludes RPC queues, automatic victim choice, action invalidation and storage device telemetry. A process failure between eviction and replacement can leave neither tail present. The two commits do not provide atomic replacement across a crash.
+
+Six rounds cover each permutation of 0, 1 and 4 readers once. Continuous writers immediately prepare the next replacement. Paced writers request a 1 ms sleep after releasing the lock between replacements. The pause contributes to elapsed time only. Wait spans the write lock call. Hold ends just before unlocking. The validator checks the 128 raw samples per distribution against nearest-rank percentiles. A trial has insufficient coverage if any reader misses every interior generation or if readers collectively miss one of the two tails. The reader pressure limit is 30 seconds from before thread startup. The validator reports insufficient and late trials separately, excludes both from latency summaries and exits unsuccessfully on timeout. Use the external process limit for blocked I/O.
+
+One local release run used Rust 1.101.0 for aarch64-unknown-linux-musl on Linux 7.3.9 with four virtual CPUs, 4 GiB RAM and tmpfs. Values below are medians of per-trial p99 in milliseconds. Ranges show minimum and maximum per-trial p99 wait. The trials were run in profile order.
+
+| Profile | Readers | Usable | Wait p99 | Wait range | Hold p99 |
+| --- | ---: | ---: | ---: | --- | ---: |
+| Continuous | 0 | 6/6 | 0.000167 | 0.000167–0.000167 | 1.674 |
+| Continuous | 1 | 0/6 | — | — | — |
+| Continuous | 4 | 2/6 | 1.257 | 1.253–1.261 | 1.678 |
+| Paced | 0 | 6/6 | 0.001 | 0.000916–0.021 | 2.220 |
+| Paced | 1 | 6/6 | 0.926 | 0.867–0.968 | 1.686 |
+| Paced | 4 | 6/6 | 1.771 | 1.572–1.896 | 1.733 |
+
+No deadline expired. A single reader observed zero interior generations in every continuous trial. With four readers only rounds 1 and 5 qualified, with only 8–16 total interior snapshots per qualifying trial. An earlier continuous-only pilot also produced zero usable single-reader trials and two usable four-reader trials. Low measured wait can coincide with near-total reader exclusion. The paced runs demonstrate contention under a different arrival pattern. They do not resolve fairness or establish an NVMe service budget.
+
 ## Verified native reads
 
 Run `cargo run --locked --release --manifest-path native/service/Cargo.toml --example read_bench` on Linux. Workload v1 checks seed-42 fixtures against fixed digests, warms each size and compares every timed result byte for byte. Alternate the two release binaries six times on an otherwise idle host. For a base without the example, copy the same example into both checkouts. Report medians across trials. The procfs thread read count excludes the observation itself. It measures calls, not physical disk access.

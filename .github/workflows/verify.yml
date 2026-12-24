@@ -56,6 +56,9 @@ jobs:
           node ../../scripts/native-fsize.mjs target/debug/forge-service
           cargo build --locked --example retention_bench
           node ../../scripts/retention-model.mjs target/debug/examples/retention_bench
+          cargo build --locked --example writer_wait
+          timeout 120 target/debug/examples/writer_wait 1 continuous > "$RUNNER_TEMP/writer.jsonl"
+          node ../../scripts/writer-wait.mjs < "$RUNNER_TEMP/writer.jsonl"
       - name: Linux Bazel gRPC and HTTP replay
         if: runner.os == 'Linux'
         run: |
