@@ -125,8 +125,7 @@ impl Cluster {
             .into_inner())
     }
 
-    async fn reconcile(&self, (key, size): Item) -> Result<(), Status> {
-        repair::repair(self.peers(&key), key, size).await?;
+    async fn retire_page(&self, items: Vec<Item>) -> Result<(), Status> {
         // The same non-retaining, identity-pinned owners remain assigned
         // throughout our action-store lock. A concurrent put of this digest
         // cannot invalidate the three verified immutable copies.
@@ -138,7 +137,7 @@ impl Cluster {
                 let Backend::Standard(db) = &mut *db else {
                     return Err(Status::internal("unexpected retaining authority"));
                 };
-                db.complete_repair(key, size).map_err(storage_error)
+                db.complete_repairs(&items).map_err(storage_error)
             })
             .await?;
         Ok(())
@@ -177,6 +176,8 @@ impl Cluster {
                 }
             };
             cursor = Some(order_page(&mut page, sweep));
+            let mut completed = Vec::with_capacity(page.len());
+            let mut counts = [0u64; super::placement::MAX_GROUPS];
             let mut deferred = [false; super::placement::MAX_GROUPS];
             for (key, size) in page {
                 let group = self.shard(&key);
@@ -189,12 +190,10 @@ impl Cluster {
                 if self.transport().transfers.available_permits() < 3 {
                     continue;
                 }
-                match self.reconcile((key, size)).await {
-                    Ok(()) => {
-                        finished = finished.saturating_add(1);
-                        if let Some(metrics) = self.mirror_metrics(group) {
-                            metrics.repair_completions.add(1);
-                        }
+                match repair::repair(self.peers(&key), key, size).await {
+                    Ok(_) => {
+                        completed.push((key, size));
+                        counts[group] += 1;
                     }
                     Err(error) => {
                         if let Some(metrics) = self.mirror_metrics(group) {
@@ -214,6 +213,30 @@ impl Cluster {
                             deferred[group] = true;
                             tokio::time::sleep(Duration::from_millis(100)).await;
                         }
+                    }
+                }
+            }
+            if completed.is_empty() {
+                continue;
+            }
+            // No completion is visible until every removal commits. A retry
+            // after interruption verifies the immutable copies again.
+            let count = completed.len() as u64;
+            let result = self.retire_page(completed).await;
+            if result.is_ok() {
+                finished = finished.saturating_add(count);
+            } else if !warned {
+                eprintln!("repair completion batch remains pending");
+                warned = true;
+            }
+            for (group, n) in counts.into_iter().enumerate() {
+                if n != 0
+                    && let Some(metrics) = self.mirror_metrics(group)
+                {
+                    if result.is_ok() {
+                        metrics.repair_completions.add(n);
+                    } else {
+                        metrics.repair_failures.add(n);
                     }
                 }
             }

@@ -40,6 +40,19 @@ pub(super) async fn read_peer(
     Ok(())
 }
 
+// Repair needs the entire first good copy for redistribution. Subsequent
+// replicas and readbacks need only a complete, freshly verified stream.
+pub(super) async fn check_peer(peer: &Frontend, key: [u8; 32], size: u64) -> Result<(), Status> {
+    read_attempt(
+        peer,
+        &Plan::verify_only(key, size, false),
+        &mut Vec::new(),
+        None,
+    )
+    .await?;
+    Ok(())
+}
+
 // Once an owner returns data or a receipt, a contradictory miss is never
 // permission to publish a degraded action with a repair obligation.
 fn after_evidence(error: Status) -> Status {

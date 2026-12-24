@@ -1,0 +1,11 @@
+# Retain one repair source and retire verified work together
+
+Repair previously retained a second full payload while checking other owners. It also committed a separate index transaction for every repaired digest. Neither is required by the immutable store contract.
+
+Keep the first healthy payload under one transfer permit. Stream every subsequent copy and destination readback through full digest and length verification without retaining the payload. Check all assigned owners before writing to any missing owner. This removes one full-size buffer and transfer permit per active repair. It does not reduce transferred bytes. Retain the existing foreground headroom check and one-job concurrency limit.
+
+The worker accumulates only successful digest and length pairs within the current page of at most 16 jobs. Retire those pairs in a single immediate transaction. Reject contradictory lengths and abort the entire transaction on any invalid row. Keep failed or skipped jobs in the ledger. Increment completion counters only after commit. Concurrent submissions for the same immutable digest cannot invalidate copies already verified under the current placement.
+
+Foreground degraded acknowledgements still require their own durable records. If interrupted before completion commits, the worker can verify already repaired copies again. After an uncertain commit, reopen the database before further work. Recovery must see either the old set or the whole committed removal. A slow item can delay retiring other items in the same page, including freeing capacity near the backlog limit. Carrying a batch across pages would increase that delay.
+
+See [two-edge restart measurements](../REJOIN_LOAD.md#local-comparison). Neither logical index bytes nor sync requests measure physical device writes.

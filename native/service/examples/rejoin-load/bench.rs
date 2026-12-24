@@ -138,7 +138,22 @@ impl Queue {
     }
 }
 
+// The live status sampler admits one snapshot per second. Only a busy
+// response may be retried. Validate the very first completed snapshot.
 async fn queue(binary: &Path, root: &Path, actions: &Path) -> Result<Queue> {
+    timeout(Duration::from_secs(4), async {
+        loop {
+            match sample(binary, root, actions).await {
+                Err(e) if e.to_string().contains("repair status busy") => sleep(POLL).await,
+                result => return result,
+            }
+        }
+    })
+    .await
+    .map_err(|_| "repair snapshot deadline exceeded")?
+}
+
+async fn sample(binary: &Path, root: &Path, actions: &Path) -> Result<Queue> {
     let mut command = command(binary, root);
     command.arg("repair-status").arg(actions);
     let mut process = process::Process::start(&mut command, root)?;
@@ -158,7 +173,6 @@ async fn await_drain(
                 Ok(Queue([0, 0])) => return Ok(Instant::now()),
                 Ok(Queue([_, 0])) => {}
                 Ok(_) => return Err("unexpected repair debt in the healthy group".into()),
-                Err(e) if e.to_string().contains("repair status busy") => {}
                 Err(e) => return Err(e),
             }
             sleep(POLL).await;

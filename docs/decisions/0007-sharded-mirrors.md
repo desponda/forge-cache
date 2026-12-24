@@ -37,7 +37,7 @@ Share the [one-owner transport budgets](0006-frontend-storage.md#loopback-protot
 
 Bound individual replica RPCs to five seconds and retain the server request timeout. Several slow peers can exhaust the overall deadline before every destination is tried. Sequential fanout limits queued memory and makes partial writes explicit, at the cost of additional latency. Reads rotate the first choice among available members in each group. A healthy read never schedules repair or payload refresh.
 
-Run the [explicit one-blob repair](../VERIFICATION.md#sharded-mirrors) for missing replicas. Preflight every copy before writing. Refuse corrupt, unavailable or entirely missing sets. Keep at most two object buffers plus transport state, write only to missing destinations, and verify each with a separate full read. An interrupted repair may leave earlier copies restored. Rechecking is safe for immutable data. Schedule only one repair command at a time to bound aggregate maintenance traffic.
+Run the [explicit one-blob repair](../VERIFICATION.md#sharded-mirrors) for missing replicas. Preflight every copy before writing. Refuse corrupt, unavailable or entirely missing sets. [Retain one source](0013-repair-completion.md) plus transport state, write only to missing destinations, and verify each with a separate full read. An interrupted repair may leave earlier copies restored. Rechecking is safe for immutable data. Schedule only one repair command at a time to bound aggregate maintenance traffic.
 
 ## Qualification
 

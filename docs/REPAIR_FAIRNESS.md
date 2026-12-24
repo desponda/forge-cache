@@ -1,5 +1,7 @@
 # Repair fairness across shard groups
 
+Current workers commit verified completions at page end. Earlier measurements below used individual transactions. A slow job on the same page can delay visible completion. The ordering and deferral policy is unchanged.
+
 Run from a clean checkout on Linux with Node 24 and the locked dependencies.
 
 ```sh

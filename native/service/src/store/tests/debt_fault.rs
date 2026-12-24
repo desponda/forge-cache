@@ -323,3 +323,28 @@ fn interrupted_completion_batch_recovers_as_one_revision() {
         assert!(open().pending_repairs(None).unwrap().is_empty());
     }
 }
+
+#[test]
+fn verified_page_reduces_index_writes_and_sync_requests() {
+    fn measured(per_commit: usize) -> (u64, u64) {
+        let dir = Dir::new();
+        let open = || Store::open(&dir.0, 1024, 4, 8).unwrap();
+        let mut db = open();
+        let rows: Vec<_> = (1..=256).map(entry).collect();
+        db.queue_repairs(&rows).unwrap();
+        let io = inject(&mut db, &dir.0);
+        let (bytes, syncs) = io.io_counts();
+        for chunk in rows.chunks(per_commit) {
+            db.complete_repairs(chunk).unwrap();
+        }
+        let (end_bytes, end_syncs) = io.io_counts();
+        drop(db);
+        assert!(open().pending_repairs(None).unwrap().is_empty());
+        (end_bytes - bytes, end_syncs - syncs)
+    }
+    let single = measured(1);
+    let page = measured(16);
+    eprintln!("repair completion (redb bytes, sync calls): single={single:?} page={page:?}");
+    assert!(page.0 > 0 && page.0 < single.0);
+    assert!(page.1 > 0 && page.1 < single.1);
+}

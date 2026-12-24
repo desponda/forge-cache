@@ -13,6 +13,8 @@ flowchart TD
 
 ## Static cluster mode
 
+[Repair recovery](decisions/0013-repair-completion.md) retains only the first verified payload. The worker completes verified obligations from a single page in one immediate transaction. Foreground writes still record obligations before acknowledging.
+
 The authority can [ask trusted owners to verify action dependencies](decisions/0011-owner-verification.md) in place. Each successful check covers one exact digest and length for one operation. The authority still owns mutable action state. Data reads continue to verify received bytes.
 
 A [streaming router](ROUTER_MEMORY.md) hashes the full cold response while retaining the requested interval and up to 256 block digests. Each replica attempt starts fresh. Only clean EOF with exact length and digest publishes a proof. Action dependency checks consume the complete stream with zero retained output bytes.

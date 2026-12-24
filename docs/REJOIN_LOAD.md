@@ -76,3 +76,17 @@ The quick profile checks fixture behavior. Repeat the regular workload on
 the same host to compare results. Authority outage and restart, prolonged
 pressure, cross-host behavior, and production readiness remain separate
 verification gates.
+
+## Local comparison
+
+Three alternating pairs used ARM64 Linux 7.3.9 with four virtual CPUs and tmpfs. Both release builds used Rust 1.101.0. The service at `55b765a` had binary SHA-256 prefix `5edb2357bf05`. The single-buffer, batched completion build had prefix `863c675107a7`. Run the same benchmark from this change with both binaries in baseline, candidate, candidate, baseline, baseline, candidate order. The sampler permits one observation per second. On a busy result the driver retries within four seconds. The first completed observation must match the expected obligations.
+
+All six trials acknowledged all 96 writes and verified 288 assigned copies per run. Both edges confirmed degraded upload status. Values are medians of three trials per build. Each p99 is the largest of only 32 observations.
+
+| Phase | Baseline writes/s | Candidate writes/s | Baseline p99 ms | Candidate p99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Healthy | 3107 | 3156 | 2.12 | 1.83 |
+| One owner offline | 1660 | 1614 | 5.52 | 4.85 |
+| Owner returning | 1293 | 1424 | 8.03 | 7.99 |
+
+Median time from readiness to observed drain was 2074 ms before and 2049 ms after. The sampling interval is too coarse to attribute that difference to the implementation. Offline throughput declined slightly. These short phases do not establish sustained capacity or prove a recovery speedup.
