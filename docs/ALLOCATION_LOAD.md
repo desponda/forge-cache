@@ -18,20 +18,6 @@ Each live record includes the revision's admission, count and charge fields. It 
 
 `replacementMs` measures the client round trip for the pressured CAS write, including eviction, tail truncation and publication. `actionUpdateMs` measures one action overwrite round trip. `readyMs` measures process launch through the listening address and includes reopen and ownership tracking startup. `evictMs` is the complete offline command time, including process startup, audit, commit, truncation and exit. The summary reports the maximum sampled index allocation and the minimum, median and maximum operation times. The allocation maximum applies to the checkpoints sampled after each turn.
 
-## Initial observations
+### Linux observations
 
-Three paired runs on commit `6fa0bf95f1537e9e548f564689c4525d5a7c8af5` used Node 24.24.0 and an ARM64 macOS compatibility debug build with the default host temporary filesystem. The compatibility changes enabled the Unix storage module and adapted the cluster diagnostic socket for macOS. This workload exercised the local owner only. To reproduce the workload with a Linux debug build, use `native/service/target/debug/forge-service` in the command above.
-
-All six stores showed the following index allocation in bytes. The file lengths matched their allocated bytes at these checkpoints.
-
-| Checkpoint | Without a pinned cursor | With one pinned cursor |
-| --- | ---: | ---: |
-| Seeded | 1,589,248 | 1,589,248 |
-| Maximum sampled during churn | 1,589,248 | 2,641,920 |
-| After first stop | 3,686,400 | 4,747,264 |
-| After first reopen | 3,686,400 | 4,747,264 |
-| After offline eviction and second reopen | 3,686,400 | 4,747,264 |
-
-Logical headroom was zero throughout churn in every store. Offline eviction increased it by 4,096 bytes, reduced segment allocation from 8,192 to 4,096 bytes, and left observed index allocation unchanged. A physical space budget therefore needs to include the index independently of reclaimable payload and admission headroom.
-
-Per-run median replacements ranged from 20.6 to 22.6 ms without a pin and from 20.3 to 59.4 ms with a pin. Per-run median action updates ranged from 5.9 to 6.5 ms and from 6.8 to 13.4 ms respectively. Offline eviction took 88.4 to 143.1 ms without a pin and 69.5 to 141.1 ms with a pin. The slower third pinned run is included. These serial runs use fixed mode order and 16 timing samples per operation per mode. They provide file footprint observations and bounded command times for this fixture. Linux volume behavior, device writes, latency under concurrent traffic and the [production endurance gates](PRODUCTION.md#evidence-required-before-release) remain open.
+The release build at `3a52af2` ran on Linux ARM64 7.3.9 with four virtual CPUs, 4 GB RAM, tmpfs and Node 24.24.0. One pair began with 647,168 allocated index bytes in both arms. Across 16 replacements the maximum observed live allocation was 679,936 bytes without a cursor and 1,933,312 with the cursor pinned. Closing raised those values to 1,728,512 and 2,973,696 bytes respectively. Reopening preserved them. An offline eviction that reclaimed 4,096 segment bytes increased index allocation by 8,192 in the first arm and left it unchanged in the second. Count both files when sizing storage and allow for close-time allocation. This short run leaves longer-term reuse unproven.

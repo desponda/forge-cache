@@ -56,15 +56,13 @@ The script checks exact victim order and cursors, exact inventories on every own
 
 Output is one JSONL object per completed pair with the binary hash, host metadata, invocation timings, scan controls, source audits, and verified inventory. The legacy command's audit count is inferred from its nonempty victim invocations. The batch command reports its count and the driver checks it. Modeled audit bytes use the number of remaining source objects and their logical size. They exclude target verification, per-victim rereads, and device I/O. Segment and index file lengths and allocated blocks are sampled before apply, after apply, after trim, and after compaction. Compare both files when assessing reclaimed allocation. The byte counts do not measure device writes or guarantee immediately reusable volume space.
 
-### Local paired results
+### Linux observations
 
-Four pairs per profile used a temporary macOS release build of `f874fce` with the Unix segment module enabled. The host was an Apple M6 with 12 visible CPUs, 24 GiB RAM, APFS and Node 24.24.0. Times below are summed child wall time in milliseconds, shown as median and range across the four pairs.
+The release build at `3a52af2` ran on Linux ARM64 7.3.9 with four virtual CPUs, 4 GB RAM, tmpfs and Node 24.24.0. With two alternating pairs per profile, summed apply child times in milliseconds were as follows.
 
-| Profile | One-page apply | Batch apply | One-page scan control | Batch scan control |
-| --- | ---: | ---: | ---: | ---: |
-| Small | 552.4 (538.5–933.7) | 265.9 (235.0–344.0) | 200.7 (187.7–404.6) | 89.9 (87.1–91.7) |
-| Shared | 726.7 (656.0–901.5) | 462.4 (431.6–1,111.3) | 118.6 (88.0–158.4) | 111.1 (84.2–142.7) |
+| Workload | One page | Batch | Source audits saved per pass |
+| --- | --- | --- | --- |
+| Small | 60.12, 59.71 | 19.25, 18.74 | 1 |
+| Shared | 307.46, 299.25 | 213.79, 211.46 | 1 |
 
-The small control visited the same 185 rows in two inventory pages. It used two one-page invocations or one batch invocation, saving a paired median of 111.3 ms without replica verification, audits or removals. The small apply pass reduced four opens to one, processed two inventory pages in batch, and saved a paired median of 311.7 ms. The shared apply pass reduced three opens to one and processed one inventory page in batch. It saved a paired median of 209.9 ms, with a slowdown of 209.8 ms in one pair. Its one-row scan control fit one command in both arms. Both profiles cut source audits from two to one. Modeled source audit input fell from 2,064,384 to 1,048,576 bytes for small objects and from 38,043,648 to 21,135,360 bytes for shared objects.
-
-All passes left the payload segment byte-for-byte intact during apply. Trim and compaction later shortened it by 65,536 bytes in each arm. The small index gained 655,360 allocated bytes after one-page apply and 524,288 after batch apply. Final combined source allocation grew by 548,864–589,824 bytes with one-page commands and by 458,752 bytes with batch. Both shared arms gained 1,052,672 allocated index bytes and ended with 987,136 extra allocated bytes across segment and index. Exact inventories and action results matched both arms and the previous workload verification. The allocation increases offset segment recovery on this host. Linux lock duration and index space reuse after further transactions still need measurement.
+The scan control saved 10.7–10.8 ms on small objects and cost 0.37–0.64 ms more on shared objects. The small batch used three fewer apply invocations and the shared batch used two fewer. Both checked inventories and actions after recovery. Treat these two pairs as a functional comparison. Measure exclusive lock duration on the target persistent volume before choosing production batch limits.

@@ -19,11 +19,13 @@ mod reclaim;
 mod reconcile;
 mod repair;
 mod repair_status;
+mod scrub;
 mod union;
 pub(crate) use members::enroll;
 pub(crate) use rebuild::rebuild;
 pub(crate) use reconcile::reconcile;
 pub(crate) use repair_status::status as repair_status;
+pub(crate) use scrub::scrub;
 mod availability;
 mod rotation;
 pub(crate) use reclaim::reclaim;
@@ -152,7 +154,14 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
     let address = listener.local_addr()?;
     let requested = layout(groups, address.port())?;
     let inventory = match std::env::var("FORGE_INVENTORY_PORT") {
-        Ok(value) => Some(TcpListener::bind((Ipv4Addr::LOCALHOST, value.parse::<u16>()?)).await?),
+        Ok(value) => {
+            let metrics = TcpListener::bind((Ipv4Addr::LOCALHOST, value.parse::<u16>()?)).await?;
+            let bound = metrics.local_addr()?.port();
+            if requested.iter().flatten().any(|&owner| owner == bound) {
+                return Err("router metrics cannot bind an owner port".into());
+            }
+            Some(metrics)
+        }
         Err(std::env::VarError::NotPresent) => None,
         Err(error) => return Err(error.into()),
     };

@@ -17,7 +17,7 @@ service=native/service/target/release/forge-service
 "$service" prefill "$ACTION_DIR" 2 "$P1,$P2,$P3" 128 "$NEW1" "$NEW2" "$NEW3"
 "$service" grow "$ACTION_DIR" 2 "$P1,$P2,$P3" "$OLD1" "$OLD2" "$OLD3" "$NEW1" "$NEW2" "$NEW3"
 "$service" reconcile "$ACTION_DIR" 2 0 32 start
-"$service" reclaim preview "$ACTION_DIR" 2 "$SOURCE_PORT" 8 start "$OWNER1" "$OWNER2" "$OWNER3"
+"$service" reclaim preview "$ACTION_DIR" 2 "$SOURCE_PORT" 8 start "$OWNER1" "$OWNER2" "$OWNER3" "$OWNER4" "$OWNER5" "$OWNER6"
 "$service" maintenance preview "$OWNER_DIR" "$SHA256"
 "$service" maintenance evict "$OWNER_DIR" "$SHA256"
 "$service" maintenance trim "$OWNER_DIR"
@@ -47,9 +47,10 @@ The checker reads this JSON inventory, confirms each usage clause still appears 
     { "id": "estimate-growth", "usage": "estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR", "prefix": ["estimate-growth"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "scripts/native-estimate.mjs", "text": "command('estimate-growth', dir, weight, group, max, cursor)" }] },
     { "id": "prefill", "usage": "prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3", "prefix": ["prefill"], "minArgs": 8, "maxArgs": 8, "evidence": [{ "file": "scripts/native-cluster.mjs", "text": "transfer('prefill', 2," }] },
     { "id": "growth", "usage": "grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3", "prefix": ["grow"], "aliases": ["finish-growth"], "minArgs": 10, "maxArgs": null, "evidence": [{ "file": "scripts/native-cluster.mjs", "text": "live ? 'finish-growth' : 'grow'" }] },
+    { "id": "scrub", "usage": "scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR", "prefix": ["scrub"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "scripts/native-scrub.mjs", "text": "command('scrub', action" }] },
     { "id": "reconcile", "usage": "reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR", "prefix": ["reconcile"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "scripts/native-reconcile.mjs", "text": "'reconcile', directory, String(generation)" }] },
-    { "id": "reclaim", "usage": "reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS...", "prefix": ["reclaim"], "modes": ["preview", "apply"], "minArgs": 10, "maxArgs": null, "evidence": [{ "file": "scripts/native-reclaim.mjs", "text": "'reclaim', mode, actionDir" }] },
-    { "id": "reclaim-batch", "usage": "reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS...", "prefix": ["reclaim-batch"], "modes": ["preview", "apply"], "minArgs": 11, "maxArgs": null, "evidence": [{ "file": "scripts/native-reclaim-batch.mjs", "text": "'reclaim-batch', mode, actionDir" }] },
+    { "id": "reclaim", "usage": "reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS...", "prefix": ["reclaim"], "modes": ["preview", "apply"], "minArgs": 13, "maxArgs": null, "evidence": [{ "file": "scripts/native-reclaim.mjs", "text": "'reclaim', mode, actionDir" }] },
+    { "id": "reclaim-batch", "usage": "reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS...", "prefix": ["reclaim-batch"], "modes": ["preview", "apply"], "minArgs": 14, "maxArgs": null, "evidence": [{ "file": "scripts/native-reclaim-batch.mjs", "text": "'reclaim-batch', mode, actionDir" }] },
     { "id": "enroll", "usage": "enroll ACTION_DIR", "prefix": ["enroll"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "scripts/native-cluster.mjs", "text": "['enroll', join(root, 'actions')]" }] },
     { "id": "rebuild", "usage": "rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR", "prefix": ["rebuild"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "scripts/native-cluster.mjs", "text": "['rebuild', join(root, 'actions'), port" }] },
     { "id": "repair", "usage": "repair ACTION_DIR SHA256 SIZE", "prefix": ["repair"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "scripts/native-cluster.mjs", "text": "['repair', join(root, 'actions')" }] },

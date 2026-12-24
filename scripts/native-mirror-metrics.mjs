@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { request } from 'node:http';
@@ -27,10 +27,10 @@ const { ContentAddressableStorage } = packages.build.bazel.remote.execution.v2;
 const { ByteStream } = packages.google.bytestream;
 const deadline = () => ({ deadline: Date.now() + 12000 });
 
-async function start(name, groups = [], inventory = false) {
+async function start(name, groups = [], inventory = false, port = '0') {
   const dir = join(root, name);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const args = groups.length ? ['cluster', dir, '0', ...groups] : [dir, '0'];
+  const args = groups.length ? ['cluster', dir, '0', ...groups] : [dir, port];
   const env = { PATH: process.env.PATH };
   if (groups.length) env.FORGE_MIRROR_ACKS = '2';
   if (inventory) env.FORGE_INVENTORY_PORT = '0';
@@ -255,6 +255,18 @@ try {
   await testSlowScrapes(router);
 
   await router.stop();
+  // An offline member still owns its port. A metrics listener must never take it.
+  const saved = owners[0].port;
+  await owners[0].stop();
+  const conflict = spawnSync(binary, ['cluster', join(root, 'actions'), '0', ...groups], {
+    env: { PATH: process.env.PATH, FORGE_INVENTORY_PORT: saved },
+    encoding: 'utf8', timeout: 10000, killSignal: 'SIGKILL'
+  });
+  assert.ifError(conflict.error);
+  assert.equal(conflict.status, 1);
+  assert.match(conflict.stderr, /router metrics cannot bind an owner port/);
+  owners[0] = await start('owner0', [], false, saved);
+  await verify(owners[0], [batchItem, streamItem]);
   const restarted = await start('actions', groups, true);
   for (const label of expected.keys()) expected.set(label, 0);
   assert.deepEqual(await scrape(restarted), expected);

@@ -1,6 +1,6 @@
 # Cluster mirror metrics
 
-Set `FORGE_INVENTORY_PORT` on a cluster router to enable Prometheus text metrics on IPv4 loopback. Set it to `0` for an ephemeral port. The router prints the bound address after `inventory=` on its startup line.
+Set `FORGE_INVENTORY_PORT` on a cluster router to enable Prometheus text metrics on IPv4 loopback. The bound port must differ from every configured owner port, including those of offline members. Set it to `0` for an ephemeral port. The router prints the bound address after `inventory=` on its startup line.
 
 ```sh
 FORGE_INVENTORY_PORT=9093 forge-service cluster "$ACTION_DIR" 9092 9101,9102,9103

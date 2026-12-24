@@ -251,27 +251,35 @@ class GrowthTest(unittest.TestCase):
         self.run_fixture()
         self.assertIn("2 ByteStream origin attempts, 2 batch hits and 67 verified batch bytes", self.stdout.getvalue())
 
-    def test_validation_only_origins_are_accepted_as_activity(self):
+    def test_lookup_only_and_joined_reads_do_not_prove_transfer(self):
         self.after[ORIGIN] = self.sample[ORIGIN] + 2
         self.after[JOINED] = 50
-        self.run_fixture()
+        with self.assertRaisesRegex(AssertionError, "growth-degraded-warm"):
+            self.run_fixture()
 
-    def test_batch_count_without_verified_bytes_is_only_activity(self):
+    def test_batch_count_without_verified_bytes_does_not_prove_transfer(self):
         self.after[ORIGIN] = self.sample[ORIGIN] + 2
         self.after[BATCH_HITS] = 2
-        self.run_fixture()
+        with self.assertRaisesRegex(AssertionError, "growth-degraded-warm"):
+            self.run_fixture()
 
-    def test_cas_batch_activity_does_not_require_a_number_of_origins(self):
+    def test_cas_batch_cannot_replace_action_validation(self):
         self.after[ORIGIN] = self.sample[ORIGIN]
         self.after[BATCH_HITS] = 20
         self.after[BATCH_BYTES] = 10000
-        self.run_fixture()
+        with self.assertRaisesRegex(AssertionError, "growth-degraded-warm"):
+            self.run_fixture()
 
     def test_mixed_transfers(self):
         self.after[ORIGIN] = self.sample[ORIGIN] + 3
         self.after[BATCH_HITS] = 1
         self.after[BATCH_BYTES] = min(map(len, MOVED_BUNDLES))
         self.run_fixture()
+
+    def test_no_new_shard_activity_fails(self):
+        self.after = dict(self.sample)
+        with self.assertRaisesRegex(AssertionError, "growth-degraded-warm"):
+            self.run_fixture()
 
     def test_counter_reset_cannot_be_hidden_by_another_owner(self):
         self.after[ORIGIN] = 0

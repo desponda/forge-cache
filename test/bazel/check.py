@@ -150,7 +150,7 @@ def read_counters(dashboards):
     return counters
 
 
-def report_read_activity(before, after):
+def verify_replay_reads(before, after, moved_sizes):
     deltas = []
     for dashboard, start in before.items():
         end = after[dashboard]
@@ -158,9 +158,15 @@ def report_read_activity(before, after):
         assert min(delta) >= 0, ("read counters regressed", dashboard, start, end)
         deltas.append(delta)
     origins, batch_hits, batch_bytes = map(sum, zip(*deltas))
-    # Origins include failed loads and retries. Bazel's logs and fresh
-    # output bytes supply the materialization evidence.
-    print(f"growth-degraded-warm activity: {origins} ByteStream origin attempts, "
+    # The router first reads both moved bundles via ByteStream to check the
+    # action results. The subsequent downloads may use either CAS read method.
+    minimum_batch_downloads = max(0, 2 * len(moved_sizes) - origins)
+    assert (
+        origins >= len(moved_sizes)
+        and batch_hits >= minimum_batch_downloads
+        and batch_bytes >= sum(sorted(moved_sizes)[:minimum_batch_downloads])
+    ), ("growth-degraded-warm", origins, batch_hits, batch_bytes)
+    print(f"growth-degraded-warm: {origins} ByteStream origin attempts, "
           f"{batch_hits} batch hits and {batch_bytes} verified batch bytes on the new shard", flush=True)
 
 
@@ -295,7 +301,8 @@ def weighted_growth(root, binary, env, start, shutdown, servers):
     before = read_counters(dashboards)
     build(root, router, "growth-degraded-warm", set(), True)
     require_running(servers, survivors)
-    report_read_activity(before, read_counters(dashboards))
+    moved_sizes = [len(bundle_bytes(fixture, app)) for app in ("admin", "isolated")]
+    verify_replay_reads(before, read_counters(dashboards), moved_sizes)
 
     # The new bundle and byte count both map to the incoming shard.
     (fixture / "admin.js").write_text("// admin edited during outage\n")

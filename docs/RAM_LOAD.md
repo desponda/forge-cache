@@ -59,15 +59,6 @@ The JSON workload name is `native-ram-load-mixed-v2`. Each trial reports its adm
 
 Successful pairs include `secondHitMinusFirstHit` with signed deltas for owner calls, verified MiB/s, aggregate p99 and sampled peak frontend KiB. Keep all paired results, including regressions in either direction. Treat the small warmup and post-scan timings as diagnostics. Compare medians and ranges across runs before drawing latency or RSS conclusions. The workload represents a scan with no cold-key reuse and a hot set sized to the entire frontend budget. It leaves skewed object sizes, recurring scans, unpaced arrivals and sustained memory use open.
 
-### Local debug check
+### Linux observations
 
-Six alternating pairs on an ARM64 macOS compatibility build of `d857f4c` with Node 24.24.0 verified all 2,160 measured replies and matched the owner-call table. The host reported 12 logical CPUs and 24 GiB RAM. These values are medians with per-trial ranges from the local debug run.
-
-| Measure | First-hit | Second-hit |
-| --- | ---: | ---: |
-| Warmup MiB/s | 20.21 (18.87–22.65) | 13.71 (12.00–13.97) |
-| Mixed scan MiB/s | 29.25 (27.71–34.68) | 35.10 (30.53–35.65) |
-| Mixed scan p99 ms | 41.89 (30.41–45.28) | 33.04 (29.89–40.91) |
-| Mixed scan sampled peak frontend KiB | 15,720 (14,304–16,512) | 15,088 (15,024–15,488) |
-
-Second-hit reduced mixed owner calls by 40 in every pair and reduced warmup throughput in every pair. One pair sampled 768 KiB more peak frontend RSS with second-hit. Linux release timing and sustained RSS remain unmeasured by this run.
+The release build at `3a52af2` ran on Linux ARM64 7.3.9 with four virtual CPUs, 4 GB RAM, tmpfs and Node 24.24.0. Two alternating pairs with `2 --mixed-v2` each cost four additional owner reads during hot warmup under second-hit admission. They saved 40 reads during the mixed scan and three in the final hot phase. Mixed-scan p99 fell by 0.93 and 0.45 ms. Cold-prelude p99 moved in opposite directions, down 1.45 ms and up 1.94 ms. Two pairs cannot establish a general latency improvement.
