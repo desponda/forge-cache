@@ -69,3 +69,7 @@ A [live sweep](RECONCILE.md) observes independent owner revisions. Test concurre
 ## Graceful termination
 
 The transport drain deadline excludes blocking storage work and runtime teardown. A signal during startup can wait for synchronous recovery. Preserve the directory pair and verify uncertain client outcomes following a forced stop. Validate the [Helm maintenance procedure](OPERATIONS.md) on a real volume and run the [container checks](IMAGE_SMOKE.md) before rollout.
+
+## Workload validation
+
+[Local load measurements](CLUSTER_LOAD.md) cover memory-backed storage on one host. Repeat the [reclamation comparison](RECLAIM_COST.md), [growth workload](PREFILL_IMPACT.md), [repair benchmark](REPAIR_LOAD.md) and [RAM comparison](RAM_LOAD.md) on dedicated devices before capacity planning.

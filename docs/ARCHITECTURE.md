@@ -73,3 +73,7 @@ A deadline failure creates a ten-second hint for a single pinned member. The [re
 ## Process termination
 
 Owners, frontends and routers register SIGTERM before store initialization or connection bootstrap. They check for pending shutdown before announcing service. Tonic sends GOAWAY and waits up to 30 seconds for existing RPCs. A drain timeout returns an error. Commit failure handling stays active during drain. Tokio signal support adds the locked signal-hook-registry dependency and avoids application signal handlers in unsafe code.
+
+## Scan-resistant RAM admission
+
+An optional [second-hit policy](RAM_ADMISSION.md) remembers up to 4,096 digest and size pairs after fully verified misses. It retains a payload only on a second verified fill while the marker survives. The default policy still admits the first verified reply when caching is enabled.
