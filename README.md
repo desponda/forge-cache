@@ -40,7 +40,7 @@ Use six ordinary owners with separate private directories and no automatic reten
     ACTION_DIR="$(mktemp -d)"
     native/service/target/release/forge-service cluster "$ACTION_DIR" 9092 9101,9102,9103 9201,9202,9203
 
-Point Bazel at `grpc://127.0.0.1:9092` with `--remote_cache`. Each digest maps to one triple. All three owners must acknowledge a write. Reads can use any verified copy. The router stores action results locally. Start every owner before the first router launch. Keep the original directories and ports across restarts. Existing clusters require [explicit enrollment](docs/VERIFICATION.md#replacing-a-mirror) when upgrading from the port-only format. See [placement and limits](docs/decisions/0007-sharded-mirrors.md) and [failure and repair checks](docs/VERIFICATION.md#sharded-mirrors). This loopback experiment has one host and one action authority.
+Point Bazel at `grpc://127.0.0.1:9092` with `--remote_cache`. Each digest maps to one triple. All three owners must acknowledge a write. Reads can use any verified copy. The router stores action results locally. Start every owner before the first router launch. Keep the original directories and ports across restarts. Existing clusters require [explicit enrollment](docs/VERIFICATION.md#replacing-a-mirror) when upgrading from the port-only format. See [placement and limits](docs/decisions/0007-sharded-mirrors.md) and [failure and repair checks](docs/VERIFICATION.md#sharded-mirrors). To add capacity, [preview and append a weighted triple](docs/VERIFICATION.md#weighted-growth) during a maintenance window. This loopback experiment has one host and one action authority.
 
 ## Node reference server
 

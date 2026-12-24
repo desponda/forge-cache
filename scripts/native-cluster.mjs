@@ -1,4 +1,4 @@
-// Verify placement through six independent owner endpoints, never cluster metadata.
+// Verify placement through independent owner endpoints, never cluster metadata.
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -431,6 +431,112 @@ async function run() {
   await corruptReplicas(cluster, owners);
 }
 
+async function growth() {
+  const name = 'growth-actions';
+  const owners = [];
+  for (let i = 0; i < 6; i++) owners.push(await start('growth-' + i));
+  const sources = owners.map(o => join(root, o.name));
+  const ports = owners.map(o => o.port);
+  const shards = [ports.slice(0, 3).join(','), ports.slice(3).join(',')];
+  let router = await start(name, '0', shards);
+
+  // Independent Python vectors for 1:1 -> 1:1:2. Sort all 16-bit buckets
+  // of each parity by SplitMix64((3 << 32) | id), keep the lowest 16384.
+  // FNV-1a over the resulting 65536 group bytes is b6558d1f74b01ff9.
+  const [beta, south, alpha, delta, west, fresh] =
+    ['beta', 'south', 'alpha', 'delta', 'west', 'new'].map(s => blob(Buffer.from(s)));
+  const before = [left, right, beta, south, partial, retry];
+  const after = [alpha, delta, west, fresh];
+  const all = [...before, ...after];
+  assert.deepEqual(all.map(x => Buffer.from(x.digest.hash, 'hex').readUInt16LE()),
+    [3894, 1063, 20212, 43565, 13464, 50239, 54158, 19023, 42870, 20497]);
+  await batch(router, 'write', [left, right, beta, south]);
+  const outputs = [left, right, beta, south].map((item, i) => ({ path: i + '.o', digest: item.digest }));
+  await router.update({ ...action, actionResult: { outputFiles: outputs } });
+  // Only one survivor in each old group has these moving objects.
+  await batch(owners[2], 'write', [partial]);
+  await batch(owners[4], 'write', [retry]);
+  await missing(router, before, [partial, retry]);
+
+  // Reserve distinct candidate ports while all original listeners are up.
+  const scratch = [];
+  for (let i = 0; i < 3; i++) scratch.push(await start('scratch-' + i));
+  const added = scratch.map(o => o.port);
+  await Promise.all(scratch.map(o => o.stop()));
+  function grow(prefix, weight = 2, dirs = sources) {
+    const destinations = added.map((_, i) => join(root, prefix + i));
+    for (const dir of destinations) mkdirSync(dir, { mode: 0o700 });
+    return promisify(execFile)(binary, [
+      'grow', join(root, name), String(weight), added.join(','), ...dirs, ...destinations
+    ], { cwd: root, env: { PATH: process.env.PATH }, timeout: 30000, killSignal: 'SIGKILL', maxBuffer: 4096 });
+  }
+  await router.stop();
+  await Promise.all(owners.slice(1).map(o => o.stop()));
+  await assert.rejects(grow('locked-'), { code: 1 });
+  await owners[0].stop();
+  await assert.rejects(grow('invalid-', 0), { code: 1 });
+  await assert.rejects(grow('reordered-', 2, [sources[1], sources[0], ...sources.slice(2)]), { code: 1 });
+  await assert.rejects(grow('missing-', 2, [...sources.slice(0, 5), join(root, 'absent')]), { code: 1 });
+  const plan = () => promisify(execFile)(binary, ['plan-growth', join(root, name), '2']);
+  assert.match((await plan()).stdout, /generation=1 weights=\[1, 1, 2\] moved_buckets=32768 total_buckets=65536 from_groups=\[16384, 16384\]/);
+  assert.match((await grow('added-')).stdout, /generation=2 scanned_entries=14 moved_objects=4 logical_bytes=19 copies=3/);
+  assert.match((await plan()).stdout, /generation=2 weights=\[1, 1, 2, 2\]/);
+
+  for (const [i, port] of [...ports, ...added].entries()) {
+    owners[i] = await start(i < 6 ? 'growth-' + i : 'added-' + (i - 6), port);
+  }
+  await rejectConfig(name, shards);
+  const inspect = await promisify(execFile)(binary, ['inspect-cluster', join(root, name)]);
+  assert.equal(inspect.stdout.trim().split('\n')[3],
+    'group=2 ports=' + added.join(',') + ' weight=2 buckets=32768');
+  // Each string lists owner indices expected to hold the matching object.
+  // Historical copies stay put. Only new writes use the new group exclusively.
+  const replicas = ['012', '345', '012678', '345678', '2678', '4678', '012', '345', '678', '678'];
+  const nextAction = { actionDigest: digest(Buffer.from('link-after-growth')) };
+  for (const first of [true, false]) {
+    router = await start(name, '0', [...shards, added.join(',')]);
+    await missing(router, before, []);
+    await batch(router, 'read', before);
+    const result = await router.get(action);
+    assert.deepEqual(result.outputFiles.map(({ path, digest }) => ({ path, digest })), outputs);
+    if (first) {
+      await batch(router, 'write', after);
+      await router.update({ ...nextAction, actionResult: {
+        outputFiles: [{ path: 'linked', digest: fresh.digest }], stdoutDigest: alpha.digest
+      } });
+    }
+    const linked = await router.get(nextAction);
+    assert.deepEqual(linked.outputFiles[0].digest, fresh.digest);
+    assert.deepEqual(linked.stdoutDigest, alpha.digest);
+    await batch(router, 'read', after);
+    for (const [i, owner] of owners.entries()) {
+      await batch(owner, 'read', all, replicas.map(ids => ids.includes(String(i)) ? OK : NOT_FOUND));
+    }
+    await router.stop();
+  }
+  // Rebuilding an old group discards its historical, now off-shard copies.
+  // Rebuilding the added group must still recognize the expanded layout.
+  for (const index of [0, 6]) {
+    const group = owners.slice(index, index + 3);
+    await Promise.all(group.map(o => o.stop()));
+    const dest = 'grown-replacement-' + index;
+    mkdirSync(join(root, dest), { mode: 0o700 });
+    await promisify(execFile)(binary, ['rebuild', join(root, name), group[0].port,
+      ...group.slice(1).map(o => join(root, o.name)), join(root, dest)], { timeout: 30000 });
+    for (const [i, old] of group.entries()) {
+      owners[index + i] = await start(i ? old.name : dest, old.port);
+    }
+    const expected = index ? [beta, south, partial, retry, west, fresh] : [left, alpha];
+    await batch(owners[index], 'read', all, all.map(x => expected.includes(x) ? OK : NOT_FOUND));
+  }
+  router = await start(name, '0', [...shards, added.join(',')]);
+  await batch(router, 'read', all);
+  await missing(router, all, []);
+  await router.get(action);
+  await router.get(nextAction);
+  await router.stop();
+}
+
 function stopAll() {
   return Promise.all([...servers].map(stop => stop()));
 }
@@ -438,7 +544,9 @@ process.on('exit', stopAll);
 for (const event of ['SIGINT', 'SIGTERM']) process.once(event, () => process.exit(1));
 try {
   await run();
-  console.log('Verified sharded replication, action closure, identity fencing, rebuild and degraded reads');
+  await stopAll();
+  await growth();
+  console.log('Verified sharded replication, action closure, identity fencing, rebuild, degraded reads and growth');
 } finally {
   await stopAll();
   rmSync(root, { recursive: true, force: true });

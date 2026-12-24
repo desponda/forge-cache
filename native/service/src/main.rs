@@ -340,6 +340,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return probe::check((std::net::Ipv4Addr::LOCALHOST, 9092).into()).await;
     }
     match args.as_slice() {
+        [_, cmd, dir, weight, triple, paths @ ..] if cmd == "grow" => {
+            return frontend::cluster::grow(dir, weight.parse()?, triple, paths);
+        }
+        [_, cmd, dir] if cmd == "inspect-cluster" => return frontend::cluster::inspect(dir),
+        [_, cmd, dir, weight] if cmd == "plan-growth" => {
+            return frontend::cluster::plan(dir, weight.parse()?);
+        }
         [_, cmd, dir] if cmd == "enroll" => return frontend::cluster::enroll(dir).await,
         [_, cmd, dir, port, a, b, target] if cmd == "rebuild" => {
             return frontend::cluster::rebuild(dir, port.parse()?, [a, b], target);
@@ -401,7 +408,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
     let [_, dir, port] = args.as_slice() else {
-        return Err("usage: forge-service DIR PORT | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
+        return Err("usage: forge-service DIR PORT | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | inspect-cluster ACTION_DIR | plan-growth ACTION_DIR WEIGHT | grow ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
     };
     let port: u16 = port.parse()?;
     let inventory_port = std::env::var_os("FORGE_INVENTORY_PORT");

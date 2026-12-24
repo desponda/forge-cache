@@ -1,6 +1,6 @@
 //! Placement stays fixed across member replacement. A separate durable
 //! snapshot lets live single-object repair share the same member fence.
-use super::{Frontend, Ports, connect, manifest, read_layout};
+use super::{Frontend, Ports, connect, layout, manifest, placement::Placement, read_layout};
 use crate::{api, frontend::CapabilitiesClient, incoming};
 use sha2::{Digest, Sha256};
 use std::{
@@ -15,6 +15,8 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const FILE: &str = "members.v1";
 const MAGIC: &[u8] = b"forge-members-v1\0";
+const GROWN: &[u8] = b"forge-members-v2\0";
+const MAX_BYTES: usize = 1024;
 
 pub(super) fn lock(dir: &Path, shared: bool) -> Result<File> {
     let path = dir.join("placement.v1");
@@ -33,6 +35,7 @@ pub(super) fn lock(dir: &Path, shared: bool) -> Result<File> {
 pub(super) struct Members {
     pub(super) ids: Vec<[u8; 32]>,
     pub(super) generation: u64,
+    pub(super) added: Vec<(Ports, u16)>,
 }
 
 impl Members {
@@ -54,52 +57,144 @@ impl Members {
                 ids.push(crate::parse_hash(id.to_str()?)?);
             }
         }
-        Ok(Self { ids, generation: 1 })
+        Ok(Self {
+            ids,
+            generation: 1,
+            added: vec![],
+        })
     }
 
-    fn encode(&self, ports: &[Ports]) -> Result<Vec<u8>> {
+    // The input is always the immutable placement.v1, never an expanded list.
+    pub(super) fn ports(&self, base: &[Ports]) -> Result<Vec<Ports>> {
+        if !matches!(base.len(), 1 | 2 | 4 | 8) || self.added.len() > 8 - base.len() {
+            return Err("invalid initial or expanded shard count".into());
+        }
+        if self
+            .added
+            .iter()
+            .any(|(_, weight)| !(1..=256).contains(weight))
+        {
+            return Err("invalid shard weight".into());
+        }
+        let args: Vec<_> = base
+            .iter()
+            .chain(self.added.iter().map(|(p, _)| p))
+            .map(|[a, b, c]| format!("{a},{b},{c}"))
+            .collect();
+        layout(&args, 0)
+    }
+
+    pub(super) fn placements(&self, base: &[Ports]) -> Result<Vec<Placement>> {
+        self.ports(base)?;
+        let mut history = vec![Placement::initial(base.len())?];
+        for &(_, weight) in &self.added {
+            let next = history.last().unwrap().append(weight)?;
+            history.push(next);
+        }
+        Ok(history)
+    }
+
+    fn validated_ports(&self, base: &[Ports]) -> Result<Vec<Ports>> {
+        let ports = self.ports(base)?;
         let mut unique = HashSet::new();
-        if self.generation == 0
+        if self.generation <= self.added.len() as u64
             || self.ids.len() != ports.len() * 3
             || self
                 .ids
                 .iter()
                 .any(|id| *id == [0; 32] || !unique.insert(*id))
         {
-            return Err("invalid or duplicate member identity".into());
+            return Err("invalid generation or member identities".into());
         }
-        let mut buf = MAGIC.to_vec();
+        Ok(ports)
+    }
+
+    // Keep the original file name so older binaries see and reject a grown
+    // cluster. With no appends, emit the exact original v1 wire format.
+    fn encode(&self, base: &[Ports]) -> Result<Vec<u8>> {
+        self.validated_ports(base)?;
+        let grown = !self.added.is_empty();
+        let mut buf = if grown { GROWN } else { MAGIC }.to_vec();
         buf.extend(self.generation.to_le_bytes());
+        if grown {
+            buf.push(self.added.len() as u8);
+            for &([a, b, c], weight) in &self.added {
+                for value in [a, b, c, weight] {
+                    buf.extend(value.to_le_bytes());
+                }
+            }
+        }
         for id in &self.ids {
             buf.extend(id);
         }
-        let checksum = Sha256::new()
-            .chain_update(manifest(ports)?)
-            .chain_update(&buf)
-            .finalize();
-        buf.extend(checksum);
+        let mut checksum = Sha256::new()
+            .chain_update(manifest(base)?)
+            .chain_update(&buf);
+        if grown {
+            // Bind every intermediate map used to validate historical copies.
+            // A change in rounding, partition ordering or ranking fails closed.
+            for placement in self.placements(base)? {
+                for weight in placement.weights() {
+                    checksum.update(weight.to_le_bytes());
+                }
+                checksum.update(placement.buckets());
+            }
+        }
+        buf.extend(checksum.finalize());
         Ok(buf)
     }
 
-    pub(super) fn load(dir: &Path, ports: &[Ports]) -> Result<Self> {
+    fn decode(bytes: &[u8], base: &[Ports]) -> Result<Self> {
+        if bytes.len() > MAX_BYTES || bytes.len() < MAGIC.len() + 8 + 32 {
+            return Err("invalid membership length".into());
+        }
+        let (magic, body) = bytes[..bytes.len() - 32].split_at(MAGIC.len());
+        let (generation, mut ids) = body.split_at(8);
+        let generation = u64::from_le_bytes(generation.try_into()?);
+        let mut added = Vec::new();
+        if magic == GROWN {
+            let (&count, rest) = ids.split_first().ok_or("missing shard count")?;
+            if !(1..=7).contains(&count) {
+                return Err("invalid append count".into());
+            }
+            let (records, remaining) = rest
+                .split_at_checked(usize::from(count) * 8)
+                .ok_or("incomplete shard list")?;
+            for record in records.as_chunks::<8>().0 {
+                let fields = record.as_chunks::<2>().0;
+                let [a, b, c, weight] = std::array::from_fn(|i| u16::from_le_bytes(fields[i]));
+                added.push(([a, b, c], weight));
+            }
+            ids = remaining;
+        } else if magic != MAGIC {
+            return Err("unsupported membership format".into());
+        }
+        let (ids, extra) = ids.as_chunks::<32>();
+        if !extra.is_empty() || ids.len() > 24 {
+            return Err("invalid membership length".into());
+        }
+        let members = Self {
+            ids: ids.to_vec(),
+            generation,
+            added,
+        };
+        if members.encode(base)? != bytes {
+            return Err("invalid membership checksum or placement".into());
+        }
+        Ok(members)
+    }
+
+    pub(super) fn load(dir: &Path, base: &[Ports]) -> Result<Self> {
         let path = dir.join(FILE);
         if !path.symlink_metadata()?.is_file() {
             return Err("invalid members file".into());
         }
         let file = File::open(path)?;
-        let start = MAGIC.len() + 8;
-        let end = start + ports.len() * 3 * 32;
         let mut bytes = Vec::new();
-        (&file).take((end + 33) as u64).read_to_end(&mut bytes)?;
-        if bytes.len() != end + 32 {
-            return Err("invalid membership length".into());
-        }
-        let generation = u64::from_le_bytes(bytes[MAGIC.len()..start].try_into()?);
-        let ids = bytes[start..end].as_chunks::<32>().0.to_vec();
-        let members = Self { ids, generation };
-        if members.encode(ports)? != bytes {
-            return Err("invalid membership checksum or placement".into());
-        }
+        (&file)
+            .take((MAX_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        let members = Self::decode(&bytes, base)?;
         file.sync_all()?;
         File::open(dir)?.sync_all()?;
         Ok(members)
@@ -131,8 +226,8 @@ impl Members {
         Ok(())
     }
 
-    pub(super) fn connect(&self, ports: &[Ports]) -> Result<Vec<[Frontend; 3]>> {
-        let mut peers = connect(ports.to_vec())?;
+    pub(super) fn connect(&self, base: &[Ports]) -> Result<Vec<[Frontend; 3]>> {
+        let mut peers = connect(self.validated_ports(base)?)?;
         for (peer, id) in peers.iter_mut().flatten().zip(&self.ids) {
             peer.replica = Some(incoming::member_header(id));
         }
@@ -172,12 +267,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn membership_format_and_map_checksums_are_stable() {
+        let base = [[1, 2, 3]];
+        let mut members = Members {
+            ids: vec![[1; 32], [2; 32], [3; 32]],
+            generation: 1,
+            added: vec![],
+        };
+        // Independently encoded v1 and v2 with a full rank sort for growth.
+        let legacy = members.encode(&base).unwrap();
+        assert_eq!(legacy.len(), MAGIC.len() + 8 + 96 + 32);
+        assert_eq!(
+            &legacy[legacy.len() - 32..],
+            &crate::parse_hash("2f5beee379434b9b2a7b36516b92340b6520f480623699ce156b9d94864cadac")
+                .unwrap()
+        );
+        members.ids.extend([[4; 32], [5; 32], [6; 32]]);
+        members.generation += 1;
+        members.added.push(([4, 5, 6], 1));
+        let grown = members.encode(&base).unwrap();
+        assert!(grown.starts_with(GROWN));
+        assert_eq!(
+            &grown[grown.len() - 32..],
+            &crate::parse_hash("4c730c560c20f5cb0456411a3547ee51b0afa6ff83eae0ee9d097e138dc231a8")
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn growth_replays_in_order_and_rejects_stale_inputs() {
+        let dir = crate::cas_dir::Dir::new();
+        let base = [[1, 2, 3], [4, 5, 6]];
+        let mut members = Members {
+            ids: (1..=12).map(|i| [i; 32]).collect(),
+            generation: 3,
+            added: vec![([7, 8, 9], 256), ([10, 11, 12], 3)],
+        };
+        members.publish(&dir.0, &base).unwrap();
+        let restored = Members::load(&dir.0, &base).unwrap();
+        assert_eq!(restored.ids, members.ids);
+        let full = restored.ports(&base).unwrap();
+        assert_eq!(full, [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]]);
+        let history = restored.placements(&base).unwrap();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].weights(), &[1, 1]);
+        assert_eq!(history[1].weights(), &[1, 1, 256]);
+        assert_eq!(history[2].weights(), &[1, 1, 256, 3]);
+        assert!(Members::load(&dir.0, &full).is_err());
+        assert!(Members::load(&dir.0, &[base[1], base[0]]).is_err());
+        let encoded = restored.encode(&base).unwrap();
+        let start = GROWN.len() + 8;
+        for pos in [0, start, start + 1, start + 7, encoded.len() - 1] {
+            let mut bad = encoded.clone();
+            bad[pos] ^= 1;
+            assert!(Members::decode(&bad, &base).is_err());
+        }
+        assert!(Members::decode(&encoded[..start + 32 + 4], &base).is_err());
+        assert!(Members::decode(&[0; MAX_BYTES + 1], &base).is_err());
+        for weight in [0, 257, u16::MAX] {
+            members.added[0].1 = weight;
+            assert!(members.encode(&base).is_err());
+        }
+        members.added[0] = ([7, 8, 1], 1);
+        assert!(members.encode(&base).is_err());
+        members.added[0] = ([7, 8, 9], 1);
+        members.generation = 2;
+        assert!(members.encode(&base).is_err());
+    }
+
+    #[test]
     fn replacement_failure_preserves_a_complete_generation() {
         let dir = crate::cas_dir::Dir::new();
         let ports = [[1, 2, 3]];
         let mut members = Members {
             ids: vec![[1; 32], [2; 32], [3; 32]],
             generation: 1,
+            added: vec![],
         };
         members.publish(&dir.0, &ports).unwrap();
         members.generation = 2;
