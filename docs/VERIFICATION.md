@@ -641,3 +641,26 @@ Stop the router and all owners, then reconcile the staged triple using the exist
 Check the committed generation and restart as for weighted growth. The caught_up counter counts distinct moving digests that needed at least one target write during reconciliation. After uncertain publication, inspect the generation and ports before retrying. Keep all directories intact. Never reuse a prefilled triple for another generation. Disable source enumeration on ordinary restarts.
 
 The cluster fixture compares fresh and prefilled transfers. It copies one object, resumes for three and finds zero more on the next pass with reads and action lookups launched alongside each invocation. These calls can finish during process startup, so this fixture does not prove sustained overlap. The original cluster then accepts a five-byte write. Offline reconciliation catches that digest and verifies all five moving objects totaling 24 logical bytes per new replica. It also tests mismatched weights, reversed stage order, missing source opt-in, locked sources, restart and subsequent mirror replacement. These checks establish behavior. Measure elapsed downtime and contention separately before choosing a migration strategy.
+
+### Rolling owner restarts
+
+For the [two-ack mode](decisions/0009-rolling-restarts.md), run the following from the root on Linux with the service built in release mode and the existing Node and Bazel prerequisites.
+
+    service=native/service/target/release/forge-service
+    node scripts/native-cluster.mjs "$service"
+    node scripts/native-rolling-load.mjs "$service" "$service"
+    node scripts/native-mirror-load.mjs "$service"
+    python3 test/bazel/check.py "$service" --rolling-restart
+
+The process fixture requires degraded CAS batches and ByteStream writes, action publication, status and presence checks, rejection after a second outage, and verified reads with one surviving copy. It kills the router before the missing member rejoins. Observe all acknowledged bytes directly on the returning owner without client repair. Separate strict-mode cases require a failed write during a single outage. The Rust tests include 65,536 repair entries, atomic overflow refusal, deduplication, checksums, failed sync and reopen. The Bazel replay checks clean builds during a simultaneous outage of one owner in each of two groups, edits spanning both groups, warm reuse and restart.
+
+Rolling load v1 runs each policy with three successive owner stops. Each phase issues 40 waves with a hot read, a distinct 4096-byte write and an action lookup. Recheck every acknowledged payload on every owner before exiting. With only 40 samples the per-phase p99 is a maximum. In three paired release runs on a four-vCPU ARM64 Linux VM with tmpfs, each policy served all 360 outage reads and all 360 action lookups. Strict mode accepted 0/360 fresh writes during outages and 350/360 during the returning phases. Two-ack mode accepted 360/360 in each phase. The returning owners held the entire pre-restart ledger at observations 1581–1882 ms after starting recovery. Polling every 150 ms gives upper bounds. These results do not measure independent disks or sustained repair capacity.
+
+Mirror load v1 uses one 64 KiB digest, 24 warmups and 384 measured unary reads per case. Compare release builds at ddad381 and the rotation prototype on the same VM, three trials in baseline, candidate, candidate, baseline, baseline, candidate order. Each measured trial had zero errors. Healthy owner hit counts changed from 384/0/0 to 128/128/128. With the first owner offline the survivors changed from 384/0 to 192/192. The table shows medians across trials. Tail variance and slower cases preclude a general speedup claim.
+
+| Owners | Clients | Baseline reads/s | Rotated reads/s | Baseline p95 ms | Rotated p95 ms | Baseline p99 ms | Rotated p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| All | 1 | 1804 | 1764 | 0.690 | 0.689 | 2.944 | 2.550 |
+| All | 4 | 3632 | 3710 | 2.871 | 2.394 | 4.299 | 4.347 |
+| Two | 1 | 1898 | 1941 | 0.574 | 0.613 | 3.139 | 2.823 |
+| Two | 4 | 3818 | 3833 | 1.958 | 2.553 | 3.951 | 4.091 |

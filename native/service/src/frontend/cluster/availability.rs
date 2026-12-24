@@ -1,0 +1,141 @@
+//! An immutable write may tolerate one unavailable transport only after
+//! both other members acknowledge and local repair work is durable.
+use super::{Cluster, repair};
+use crate::{Backend, storage_error};
+use std::time::Duration;
+use tonic::{Code, Status};
+
+type Item = ([u8; 32], u64);
+
+pub(super) fn transient(error: &Status) -> bool {
+    matches!(error.code(), Code::Unavailable | Code::DeadlineExceeded)
+}
+
+impl Cluster {
+    // Exactly three calls per group. Never count a missing or malformed
+    // success, overload or a reported integrity failure as an acknowledgement.
+    pub(super) fn accept<T>(
+        &self,
+        result: Result<T, Status>,
+        skipped: &mut bool,
+    ) -> Result<Option<T>, Status> {
+        match result {
+            Ok(reply) => Ok(Some(reply)),
+            Err(error) if self.tolerate_one && !*skipped && transient(&error) => {
+                *skipped = true;
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) async fn record(&self, items: Vec<Item>) -> Result<(), Status> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        self.actions
+            .run(move |store| {
+                let mut db = store
+                    .write()
+                    .map_err(|_| Status::internal("action store unavailable"))?;
+                let Backend::Standard(db) = &mut *db else {
+                    return Err(Status::internal("unexpected retaining authority"));
+                };
+                db.queue_repairs(&items).map_err(storage_error)
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn page(&self, after: Option<[u8; 32]>) -> Result<Vec<Item>, Status> {
+        Ok(self
+            .actions
+            .run(move |store| {
+                store
+                    .read()
+                    .map_err(|_| Status::internal("action store unavailable"))?
+                    .pending_repairs(after)
+                    .map_err(storage_error)
+            })
+            .await?
+            .into_inner())
+    }
+
+    async fn reconcile(&self, (key, size): Item) -> Result<(), Status> {
+        repair::repair(self.peers(&key), key, size).await?;
+        // The same non-retaining, identity-pinned owners remain assigned
+        // throughout our action-store lock. A concurrent put of this digest
+        // cannot invalidate the three verified immutable copies.
+        self.actions
+            .run(move |store| {
+                let mut db = store
+                    .write()
+                    .map_err(|_| Status::internal("action store unavailable"))?;
+                let Backend::Standard(db) = &mut *db else {
+                    return Err(Status::internal("unexpected retaining authority"));
+                };
+                db.complete_repair(key, size).map_err(storage_error)
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn recover(&self) {
+        let mut cursor = None;
+        let mut warned = false;
+        let mut last_warning = None;
+        let mut finished = 0u64;
+        loop {
+            let page = match self.page(cursor).await {
+                Ok(page) if !page.is_empty() => page,
+                result => {
+                    if let Err(error) = result {
+                        if !warned {
+                            eprintln!("repair backlog unavailable ({:?})", error.code());
+                        }
+                        warned = true;
+                    } else {
+                        warned = false;
+                        if cursor.is_none() && finished != 0 {
+                            eprintln!(
+                                "repair backlog drained after {finished} verified completions"
+                            );
+                            finished = 0;
+                        }
+                    }
+                    cursor = None;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
+            for (key, size) in page {
+                cursor = Some(key);
+                let group = self.shard(&key);
+                // One job at a time. Leave foreground transfer headroom
+                // and rotate past a blocked digest instead of busy retrying.
+                tokio::time::sleep(Duration::from_millis(10 + size.div_ceil(32768))).await;
+                if self.transport().transfers.available_permits() < 3 {
+                    continue;
+                }
+                match self.reconcile((key, size)).await {
+                    Ok(()) => finished = finished.saturating_add(1),
+                    Err(error) => {
+                        let now = tokio::time::Instant::now();
+                        if last_warning
+                            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30))
+                        {
+                            eprintln!(
+                                "repair remains pending for group {group} ({:?})",
+                                error.code()
+                            );
+                            last_warning = Some(now);
+                        }
+                        if transient(&error) {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

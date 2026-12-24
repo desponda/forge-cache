@@ -106,37 +106,61 @@ impl Cluster {
         transfer(&pool.transfers, &pool.transfer_waiters).await
     }
 
-    pub(super) async fn read_verified(
+    pub(super) async fn verify_dependency(
         &self,
         key: [u8; 32],
         size: u64,
-        all: bool,
-    ) -> Result<Vec<u8>, Status> {
+        publish: bool,
+    ) -> Result<bool, Status> {
         let _permit = self.stream_permit().await?;
-        self.fetch_verified(key, size, all).await
+        if !publish {
+            self.fetch_verified(key, size).await?;
+            return Ok(false);
+        }
+        if size > OBJECT_LIMIT as u64 {
+            return Err(Status::not_found("blob exceeds owner limit"));
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
+        let mut skipped = false;
+        for peer in self.peers(&key) {
+            if let Err(error) = read_peer(peer, key, size, &mut bytes).await {
+                if self.tolerate_one
+                    && !skipped
+                    && (error.code() == Code::NotFound || super::availability::transient(&error))
+                {
+                    skipped = true;
+                } else {
+                    return Err(error);
+                }
+            }
+        }
+        Ok(skipped)
     }
 
     // Reuse one charged buffer. Never splice a failed replica's prefix into
     // another read, and never return a range until the full digest is known.
-    async fn fetch_verified(&self, key: [u8; 32], size: u64, all: bool) -> Result<Vec<u8>, Status> {
+    async fn fetch_verified(&self, key: [u8; 32], size: u64) -> Result<Vec<u8>, Status> {
         if size > OBJECT_LIMIT as u64 {
             return Err(Status::not_found("blob exceeds owner limit"));
         }
         let mut bytes = Vec::with_capacity(size as usize);
         let mut failure = Status::not_found("missing blob");
-        for peer in self.peers(&key) {
+        let group = self.shard(&key);
+        for member in self.rotation.order(group) {
+            let peer = &self.shards[group][member];
             match read_peer(peer, key, size, &mut bytes).await {
-                Ok(_) if !all => return Ok(bytes),
-                Ok(_) => {}
-                Err(error) if all => return Err(error),
+                Ok(_) => return Ok(bytes),
                 Err(error) => {
+                    if super::availability::transient(&error) {
+                        self.rotation.unavailable(group, member);
+                    }
                     if error.code() != Code::NotFound && failure.code() != Code::DataLoss {
                         failure = error;
                     }
                 }
             }
         }
-        if all { Ok(bytes) } else { Err(failure) }
+        Err(failure)
     }
 }
 
@@ -149,7 +173,7 @@ impl ByteStream for Cluster {
         let range = validate_read(request.get_ref())?;
         let permit = self.stream_permit().await?;
         let deadline = Instant::now() + OWNER_TIMEOUT;
-        let bytes = self.fetch_verified(range.key, range.size, false).await?;
+        let bytes = self.fetch_verified(range.key, range.size).await?;
         let mut data = Bytes::from(bytes).slice(range.start as usize..range.end as usize);
         let stream = tokio_stream::iter(std::iter::from_fn(move || {
             if data.is_empty() {
@@ -184,8 +208,12 @@ impl ByteStream for Cluster {
             _transfer: permit,
         });
         // A failed send may leave earlier copies committed. Never replay it.
+        let mut skipped = false;
         for peer in self.peers(&key) {
-            write_peer(peer, name.clone(), &payload).await?;
+            self.accept(write_peer(peer, name.clone(), &payload).await, &mut skipped)?;
+        }
+        if skipped {
+            self.record(vec![(key, committed_size as u64)]).await?;
         }
         Ok(Response::new(WriteResponse { committed_size }))
     }
@@ -196,13 +224,16 @@ impl ByteStream for Cluster {
     ) -> Result<Response<QueryWriteStatusResponse>, Status> {
         let request = request.into_inner();
         let (key, size) = resource(&request.resource_name, true)?;
+        let mut skipped = false;
         for peer in self.peers(&key) {
             let mut client =
                 ByteStreamClient::new(peer.unary_channel()?).max_decoding_message_size(128);
             let call = client.query_write_status(request.clone());
-            let reply = forward_until(call, Instant::now() + PEER_TIMEOUT)
-                .await?
-                .into_inner();
+            let result = forward_until(call, Instant::now() + PEER_TIMEOUT).await;
+            let Some(response) = self.accept(result, &mut skipped)? else {
+                continue;
+            };
+            let reply = response.into_inner();
             if !reply.complete {
                 return Err(Status::not_found("incomplete replica"));
             }

@@ -1,6 +1,7 @@
-"""Linux, Bazel 7.6.1 on PATH. Run python3 check.py PATH_TO_FORGE_SERVICE [--cluster]."""
+"""Verify remote action reuse on Linux with Bazel 7.6.1 on PATH."""
 import argparse
 from contextlib import ExitStack
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 APPS = {"admin", "shop", "isolated"}
+SHARED_OUTPUTS = {"admin.bundle", "shop.bundle", "admin.sources", "shop.sources"}
 
 
 def records(path):
@@ -107,18 +109,27 @@ def run(root, binary):
     for name in sorted(APPS | {"shared"}):
         (workspace / (name + ".js")).write_text(f"// {name} version one\n")
     env = {k: v for k, v in os.environ.items() if not k.startswith("FORGE_")}
-    servers = []
+    servers = {}
     with ExitStack() as stack:
-        def start(name, shards=()):
+        def start(name, shards=(), *, port="0"):
             store = root / name
-            store.mkdir()
-            command = [binary, "cluster", store, "0", *shards] if shards else [binary, store, "0"]
-            server = subprocess.Popen(command, cwd=root, env=env, stdout=subprocess.PIPE)
+            if port == "0":
+                store.mkdir()
+            else:
+                assert store.is_dir(), store
+            server_env = env
+            if shards:
+                command = [binary, "cluster", store, port, *shards]
+                if args.rolling_restart:
+                    server_env = dict(env, FORGE_MIRROR_ACKS="2")
+            else:
+                command = [binary, store, port]
+            server = subprocess.Popen(command, cwd=root, env=server_env, stdout=subprocess.PIPE)
             stack.callback(stop, server)
-            servers.append(server)
+            servers[name] = server
             return address(server)
 
-        if args.cluster:
+        if args.cluster or args.rolling_restart:
             ports = [start(f"owner-{i}").split(":")[1] for i in range(6)]
             addr = start("actions", [",".join(ports[:3]), ",".join(ports[3:])])
         else:
@@ -131,8 +142,30 @@ def run(root, binary):
         (workspace / "admin.js").write_text("// admin v2\n")
         build(root, addr, "leaf", {"admin.bundle", "admin.sources"}, True)
         (workspace / "shared.js").write_text("// shared changed\n")
-        build(root, addr, "shared", {"admin.bundle", "shop.bundle", "admin.sources", "shop.sources"}, True)
-        assert all(server.poll() is None for server in servers)
+        build(root, addr, "shared", SHARED_OUTPUTS, True)
+        assert all(server.poll() is None for server in servers.values())
+
+        if args.rolling_restart:
+            offline = {"owner-0": ports[0], "owner-3": ports[3]}
+            for name in offline:
+                stop(servers[name])
+            build(root, addr, "degraded-warm", set(), True)
+
+            edited_shared = b"// shared offline edit\n"
+            # A fresh two-shard layout routes bundles by the parity of the first digest byte.
+            assert {
+                sha256(edited_shared + (workspace / f"{app}.js").read_bytes()).digest()[0] % 2
+                for app in ("admin", "shop")
+            } == {0, 1}
+            (workspace / "shared.js").write_bytes(edited_shared)
+            build(root, addr, "degraded-edit", SHARED_OUTPUTS, True)
+            build(root, addr, "degraded-edited-warm", set(), True)
+
+            for name, port in offline.items():
+                restarted = start(name, port=port)
+                assert restarted == f"127.0.0.1:{port}", (name, restarted, port)
+            build(root, addr, "restarted-warm", set(), True)
+            assert all(server.poll() is None for server in servers.values())
 
 
 if __name__ == "__main__":
@@ -140,6 +173,10 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--jobs", type=int, choices=[1, 3], default=3)
     parser.add_argument("--cluster", action="store_true", help="use two shards with three owners each")
+    parser.add_argument(
+        "--rolling-restart", action="store_true",
+        help="use two write acknowledgements and check builds during and after one mirror outage per shard",
+    )
     args = parser.parse_args()
     if not __debug__:
         parser.error("Python assertions must be enabled")
