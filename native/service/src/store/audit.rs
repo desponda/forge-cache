@@ -142,12 +142,14 @@ impl Store {
         let tx = self.index()?.begin_read().map_err(Error::other)?;
         use redb::TableHandle;
         member::read(&tx)?;
+        debt::audit(&tx)?;
         let known = [
             OBJECTS.name(),
             CHUNKS.name(),
             USAGE.name(),
             ACTIONS.name(),
             member::MEMBER.name(),
+            debt::REPAIRS.name(),
         ];
         if tx
             .list_tables()

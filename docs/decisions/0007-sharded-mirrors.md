@@ -24,6 +24,8 @@ The job opens four stores with 16 MiB index caches each. It processes one object
 
 ## Reads and writes
 
+The following acknowledgement rules describe the default. See [rolling owner restarts](0009-rolling-restarts.md) for opt-in two-member operation and automatic repair.
+
 - Split unary CAS requests by shard, preserving per-item status, duplicates and caller order. Process one group and one member at a time. Only unresolved items continue to the next member on reads. Check digest identity, size, identity encoding and bytes. Prefer a verified copy over an error and report corruption if no valid copy can be found after detecting bad data.
 - ByteStream buffers a complete upload through clean EOF and verifies its digest before forwarding. A read checks a complete replica, including the final stream status, before emitting even a range. Retry reads from zero with the next member. No prefix from a failed member reaches the caller.
 - A successful immutable write requires all three members to acknowledge. A failed call can leave an arbitrary subset committed. No automatic write retries. FindMissingBlobs requires presence at all three, and QueryWriteStatus requires three complete replies for the expected size. These are admission checks. Only a verified read establishes payload integrity. A client can resubmit the original bytes by digest after a partial commit.
@@ -33,7 +35,7 @@ The job opens four stores with 16 MiB index caches each. It processes one object
 
 Share the [one-owner transport budgets](0006-frontend-storage.md#loopback-prototype) across all destinations. Four outgoing unary bodies, four stream transfers, four upload bodies and eight outgoing Read bodies share process-wide limits. A channel per destination has its own connection retirement registry. Inbound admission and storage task limits still apply. Check action dependencies sequentially with one transfer slot per blob. A 16 MiB read buffer can be reused across attempts. A 3 MiB upload batch can have one outbound group copy in addition to the original request and encoded transport data.
 
-Bound individual replica RPCs to five seconds and retain the server request timeout. Several slow peers can exhaust the overall deadline before every destination is tried. Sequential fanout limits queued memory and makes partial writes explicit, at the cost of additional latency. Reads start at the first member, so hot groups can skew load. A healthy read never schedules repair or payload refresh.
+Bound individual replica RPCs to five seconds and retain the server request timeout. Several slow peers can exhaust the overall deadline before every destination is tried. Sequential fanout limits queued memory and makes partial writes explicit, at the cost of additional latency. Reads rotate the first choice among available members in each group. A healthy read never schedules repair or payload refresh.
 
 Run the [explicit one-blob repair](../VERIFICATION.md#sharded-mirrors) for missing replicas. Preflight every copy before writing. Refuse corrupt, unavailable or entirely missing sets. Keep at most two object buffers plus transport state, write only to missing destinations, and verify each with a separate full read. An interrupted repair may leave earlier copies restored. Rechecking is safe for immutable data. Schedule only one repair command at a time to bound aggregate maintenance traffic.
 

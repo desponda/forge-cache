@@ -81,6 +81,7 @@ impl ContentAddressableStorage for Cluster {
                 continue;
             }
             let requested: HashSet<_> = positions.iter().map(|&i| keys[i]).collect();
+            let mut skipped = false;
             for peer in peers {
                 let query = api::FindMissingBlobsRequest {
                     digest_function: 1,
@@ -90,10 +91,11 @@ impl ContentAddressableStorage for Cluster {
                         .collect(),
                     ..Default::default()
                 };
-                let result = forward_until(peer.cas()?.find_missing_blobs(query), deadline())
-                    .await?
-                    .into_inner();
-                for digest in result.missing_blob_digests {
+                let result = forward_until(peer.cas()?.find_missing_blobs(query), deadline()).await;
+                let Some(reply) = self.accept(result, &mut skipped)? else {
+                    continue;
+                };
+                for digest in reply.into_inner().missing_blob_digests {
                     let key = parse(&digest).map_err(|_| malformed())?;
                     if !requested.contains(&key) {
                         return Err(malformed());
@@ -141,8 +143,10 @@ impl ContentAddressableStorage for Cluster {
             });
         }
         // One bounded sub-batch at a time. A failed RPC can leave earlier
-        // replicas committed. Only three matching successes produce OK.
+        // replicas committed. A tolerated outage still needs durable repair.
+        let mut debt = Vec::new();
         for (peers, mut positions) in self.shards.iter().zip(groups) {
+            let mut skipped = false;
             for peer in peers {
                 if positions.is_empty() {
                     break;
@@ -152,9 +156,11 @@ impl ContentAddressableStorage for Cluster {
                     requests: positions.iter().map(|&i| r.requests[i].clone()).collect(),
                     ..Default::default()
                 };
-                let result = forward_until(peer.cas()?.batch_update_blobs(query), deadline())
-                    .await?
-                    .into_inner();
+                let reply = forward_until(peer.cas()?.batch_update_blobs(query), deadline()).await;
+                let Some(reply) = self.accept(reply, &mut skipped)? else {
+                    continue;
+                };
+                let result = reply.into_inner();
                 if result.responses.len() != positions.len() {
                     return Err(malformed());
                 }
@@ -169,7 +175,13 @@ impl ContentAddressableStorage for Cluster {
                 }
                 positions.retain(|&i| responses[i].status.is_none());
             }
+            if skipped {
+                for i in positions {
+                    debt.push(parse(responses[i].digest.as_ref().ok_or_else(malformed)?)?);
+                }
+            }
         }
+        self.record(debt).await?;
         Ok(Response::new(api::BatchUpdateBlobsResponse { responses }))
     }
 
@@ -188,8 +200,12 @@ impl ContentAddressableStorage for Cluster {
                 Err(error) => outcomes[i] = Err(error.code()),
             }
         }
-        for (peers, mut positions) in self.shards.iter().zip(groups) {
-            for peer in peers {
+        for (group, (peers, mut positions)) in self.shards.iter().zip(groups).enumerate() {
+            if positions.is_empty() {
+                continue;
+            }
+            for member in self.rotation.order(group) {
+                let peer = &peers[member];
                 if positions.is_empty() {
                     break;
                 }
@@ -208,7 +224,12 @@ impl ContentAddressableStorage for Cluster {
                             Err(Code::DataLoss)
                         }
                     }
-                    Err(error) => Err(error.code()),
+                    Err(error) => {
+                        if super::availability::transient(&error) {
+                            self.rotation.unavailable(group, member);
+                        }
+                        Err(error.code())
+                    }
                 };
                 for &i in &positions {
                     let next = match &mut replies {

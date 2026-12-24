@@ -59,6 +59,7 @@ fn action_usage(usage: &impl ReadableTable<u8, (u64, u64)>) -> io::Result<(u64, 
         .map_or((0, 0), |v| v.value()))
 }
 
+mod debt;
 mod member;
 mod retention;
 mod retention_metrics;
@@ -196,6 +197,7 @@ impl Store {
                 let db = builder.open(index).map_err(Error::other)?;
                 let tx = db.begin_read().map_err(Error::other)?;
                 member::read(&tx)?;
+                debt::audit(&tx)?;
                 let usage = tx.open_table(USAGE).map_err(Error::other)?;
                 let (actions, action_bytes) = action_usage(&usage)?;
                 let count = match tx.open_table(ACTIONS) {

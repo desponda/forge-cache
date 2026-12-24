@@ -975,3 +975,6 @@ mod budget;
 
 #[path = "tests/identity.rs"]
 mod identity;
+
+#[path = "tests/debt_fault.rs"]
+mod debt_fault;

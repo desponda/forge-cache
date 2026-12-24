@@ -43,12 +43,15 @@ async function start(name, port = '0', shards = [], env = {}) {
   }
   servers.add(stop);
   const lines = createInterface({ input: child.stdout });
-  const [address] = await Promise.race([
+  const [line] = await Promise.race([
     once(lines, 'line', { signal: AbortSignal.timeout(10000) }),
     exited.then(() => { throw Error(name + ' exited before listening'); })
   ]);
   lines.close();
   child.stdout.resume();
+  const [address, dashboard] = line.split(' inventory=');
+  if (env.FORGE_INVENTORY_PORT) assert.match(dashboard, /^127\.0\.0\.1:[1-9]\d{0,4}$/);
+  else assert.equal(dashboard, undefined);
   assert.match(address, /^127\.0\.0\.1:[1-9]\d{0,4}$/);
   const connect = Service => {
     const client = new Service(address, grpc.credentials.createInsecure(), { 'grpc.enable_retries': 0 });
@@ -59,7 +62,7 @@ async function start(name, port = '0', shards = [], env = {}) {
   const rpc = (client, method) => body => promisify(client[method].bind(client))(
     { digestFunction: 1, ...body }, deadline());
   return {
-    name, port: address.split(':')[1], stop, bs, query: rpc(bs, 'queryWriteStatus'),
+    name, dashboard, port: address.split(':')[1], stop, bs, query: rpc(bs, 'queryWriteStatus'),
     update: rpc(ac, 'updateActionResult'), get: rpc(ac, 'getActionResult'),
     write: rpc(cas, 'batchUpdateBlobs'), read: rpc(cas, 'batchReadBlobs'), find: rpc(cas, 'findMissingBlobs')
   };
@@ -435,6 +438,130 @@ async function run() {
   await corruptReplicas(cluster, owners);
 }
 
+async function mirrorRestarts() {
+  const owners = [];
+  for (let i = 0; i < 3; i++) owners.push(await start('restart-' + i));
+  const ports = owners.map(o => o.port);
+  const restart = port => start('restart-actions', port, [ports.join(',')], { FORGE_MIRROR_ACKS: '2' });
+  let router = await restart('0');
+  await owners[0].stop();
+  await batch(router, 'write', [left, right, left]);
+  // Simulate a disconnected upload after two commits but before durable
+  // repair enrollment. Status must not turn an unacknowledged prefix into
+  // a completed upload with no recovery work.
+  await upload(owners[1]);
+  await upload(owners[2]);
+  await assert.rejects(router.query({ resourceName }), { code: NOT_FOUND });
+  assert.equal((await upload(router)).committedSize, large.digest.sizeBytes);
+  const committed = [left, right, large];
+  await missing(router, committed, []);
+  const status = await router.query({ resourceName });
+  assert.equal(status.complete, true);
+  assert.equal(status.committedSize, large.digest.sizeBytes);
+  await router.update({ ...action, actionResult });
+  await checkAction(router);
+  for (const owner of owners.slice(1)) {
+    await batch(owner, 'read', [left, right]);
+    await range(owner);
+  }
+
+  await owners[1].stop();
+  try {
+    await batch(router, 'write', [retry], [UNAVAILABLE]);
+  } catch (err) {
+    if (err.code !== UNAVAILABLE) throw err;
+  }
+  await assert.rejects(upload(router), { code: UNAVAILABLE });
+  await assert.rejects(router.find({ blobDigests: keys(committed) }), { code: UNAVAILABLE });
+  await assert.rejects(router.query({ resourceName }), { code: UNAVAILABLE });
+  await batch(router, 'read', [left, right]);
+  await range(router);
+
+  // Kill the router while the first member is still absent. No client reads,
+  // retries or administrative repairs may drive recovery after this restart.
+  await router.stop();
+  owners[1] = await start('restart-1', ports[1]);
+  router = await restart(router.port);
+  owners[0] = await start('restart-0', ports[0]);
+  const until = Date.now() + 30000;
+  for (;;) {
+    const { missingBlobDigests } = await owners[0].find({ blobDigests: keys(committed) });
+    assert.ok(Date.now() <= until, 'returning mirror was not repaired within 30 seconds');
+    if (!missingBlobDigests.length) break;
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+  await batch(owners[0], 'read', [left, right]);
+  await range(owners[0]);
+  await checkAction(router);
+}
+
+async function mirrorReads() {
+  const owners = [];
+  for (let i = 0; i < 3; i++) {
+    owners.push(await start('mirror' + i, '0', [], { FORGE_INVENTORY_PORT: '0' }));
+  }
+  const router = await start('rotating', '0', [owners.map(o => o.port).join(',')]);
+  await batch(router, 'write', [left]);
+
+  // Observe each RPC at the owners. A balanced total alone could hide fanout
+  // or a burst sent to the same replica before moving to the next one.
+  const counts = metric => Promise.all(owners.map(async ({ dashboard }) => {
+    const response = await fetch('http://' + dashboard + '/metrics', { signal: AbortSignal.timeout(5000) });
+    assert.equal(response.status, 200);
+    const line = (await response.text()).split('\n').find(s => s.startsWith(metric + ' '));
+    assert.ok(line, metric);
+    return Number(line.slice(metric.length + 1));
+  }));
+  async function rotation(metric, read) {
+    let previous = await counts(metric);
+    const attempts = [];
+    for (let i = 0; i < 6; i++) {
+      await read();
+      const current = await counts(metric);
+      const delta = current.map((n, j) => n - previous[j]);
+      attempts.push(delta.indexOf(1));
+      assert.deepEqual(delta.sort(), [0, 0, 1]);
+      previous = current;
+    }
+    assert.deepEqual(attempts.slice(0, 3).sort(), [0, 1, 2]);
+    assert.deepEqual(attempts.slice(3), attempts.slice(0, 3));
+  }
+  async function stream(item, allowData = true) {
+    const resourceName = 'blobs/' + item.digest.hash + '/' + item.digest.sizeBytes;
+    let offset = 0;
+    for await (const { data } of router.bs.read({ resourceName }, deadline())) {
+      assert.ok(allowData && data.length && data.equals(item.data.subarray(offset, offset + data.length)));
+      offset += data.length;
+    }
+    assert.equal(offset, item.data.length);
+  }
+  await rotation('forge_cache_batch_read_blobs_calls_total{outcome="ok"}', () => batch(router, 'read', [left]));
+  await rotation('forge_cache_bytestream_reads_total{role="origin"}', () => stream(left));
+
+  // The only valid copy is behind both a missing object and a stopped owner.
+  await batch(owners[2], 'write', [partial]);
+  await owners[0].stop();
+  for (let i = 0; i < 3; i++) {
+    await batch(router, 'read', [partial]);
+    await stream(partial);
+  }
+  owners[0] = await start('mirror0', owners[0].port);
+  await owners[2].stop();
+  const file = join(root, 'mirror2', 'payload.v1.seg');
+  const segment = readFileSync(file);
+  const offset = segment.indexOf(partial.data);
+  assert.ok(offset >= 0);
+  segment[offset] ^= 1;
+  writeFileSync(file, segment);
+  owners[2] = await start('mirror2', owners[2].port);
+  await waitForReplica(router, left);
+  // Two misses must not hide a corrupt copy, regardless of starting peer.
+  for (let i = 0; i < 3; i++) {
+    await batch(router, 'read', [partial], [grpc.status.DATA_LOSS]);
+    await assert.rejects(stream(partial, false), { code: grpc.status.DATA_LOSS });
+  }
+}
+
 async function growth(live) {
   const prefix = live ? 'live-' : '';
   const name = prefix + 'growth-actions';
@@ -592,12 +719,16 @@ function stopAll() {
 process.on('exit', stopAll);
 for (const event of ['SIGINT', 'SIGTERM']) process.once(event, () => process.exit(1));
 try {
+  await mirrorRestarts();
+  await stopAll();
+  await mirrorReads();
+  await stopAll();
   await run();
   await stopAll();
   await growth(false);
   await stopAll();
   await growth(true);
-  console.log('Verified sharded replication, action closure, identity fencing, rebuild, degraded reads, offline growth and live prefill');
+  console.log('Verified mirror restart recovery, read rotation, replication, actions, member identity, rebuild, growth and prefill');
 } finally {
   await stopAll();
   rmSync(root, { recursive: true, force: true });

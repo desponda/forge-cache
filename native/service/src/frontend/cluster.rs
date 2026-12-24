@@ -13,6 +13,8 @@ mod rebuild;
 mod repair;
 pub(crate) use members::enroll;
 pub(crate) use rebuild::rebuild;
+mod availability;
+mod rotation;
 mod stream;
 
 use super::{Capabilities, Frontend, api, owner};
@@ -36,6 +38,8 @@ type Ports = [u16; 3];
 struct Cluster {
     shards: Arc<Vec<[Frontend; 3]>>,
     actions: Cache,
+    tolerate_one: bool,
+    rotation: Arc<rotation::Rotation>,
     placement: Arc<Placement>,
 }
 
@@ -125,6 +129,11 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
             return Err(format!("{key} is unsupported on cluster routers").into());
         }
     }
+    let tolerate_one = match crate::limit("FORGE_MIRROR_ACKS", 3)? {
+        2 => true,
+        3 => false,
+        _ => return Err("expected two or three mirror acknowledgements".into()),
+    };
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let address = listener.local_addr()?;
     let requested = layout(groups, address.port())?;
@@ -152,14 +161,18 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
     });
     let peers = membership.connect(&ports)?;
     drop(guard);
+    let recover = tolerate_one || !store.pending_repairs(None)?.is_empty();
     let router = Cluster {
+        tolerate_one,
+        rotation: Arc::new(rotation::Rotation::new(peers.len())),
         shards: Arc::new(peers),
         actions: Cache::new(store),
         placement: Arc::new(placement),
     };
     println!("{address}");
     tokio::select! {
-        result = crate::serve(listener, router, None,None) => Ok(result?),
+        _=router.recover(), if recover => Err("repair worker stopped".into()),
+        result = crate::serve(listener, router.clone(), None,None) => Ok(result?),
         Ok(()) = failed => Err("uncertain action commit, restart required".into()),
     }
 }

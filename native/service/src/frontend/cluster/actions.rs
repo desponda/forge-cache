@@ -19,13 +19,16 @@ fn publication_error(error: Status) -> Status {
 }
 
 impl Cluster {
-    async fn verify_outputs(&self, result: &ActionResult, all: bool) -> Result<(), Status> {
+    async fn verify_outputs(&self, result: &ActionResult, publish: bool) -> Result<(), Status> {
         // Keep one verified output at a time. Shared action validation caps
         // total distinct logical bytes and checks stdout and stderr too.
+        let mut pending = Vec::new();
         for (key, size) in dependencies(result)? {
-            self.read_verified(key, size, all).await?;
+            if self.verify_dependency(key, size, publish).await? {
+                pending.push((key, size));
+            }
         }
-        Ok(())
+        self.record(pending).await
     }
 }
 
