@@ -68,6 +68,36 @@ fn verify_read(expected: &api::Digest, item: ReadItem) -> Result<Bytes, Code> {
 }
 
 impl Cluster {
+    async fn missing_group(
+        &self,
+        group: usize,
+        positions: Vec<usize>,
+        request: &api::FindMissingBlobsRequest,
+        keys: &[BlobKey],
+        slots: Option<super::wave::Slots>,
+        kind: WaveKind,
+    ) -> Result<HashSet<BlobKey>, Status> {
+        let requested: HashSet<_> = positions.iter().map(|&i| keys[i]).collect();
+        let query = api::FindMissingBlobsRequest {
+            digest_function: 1,
+            blob_digests: positions
+                .into_iter()
+                .map(|i| request.blob_digests[i].clone())
+                .collect(),
+            ..Default::default()
+        };
+        let call = async move |channel: crate::frontend::RequestChannel| {
+            let mut client = channel.into_cas();
+            let reply = forward_until(client.find_missing_blobs(query.clone()), deadline()).await?;
+            verified_missing(&requested, reply.into_inner())
+        };
+        let replies = match slots {
+            Some(reserved) => self.parallel_group(group, reserved, call).await?,
+            None => self.mirror_wave(group, kind, call).await?,
+        };
+        Ok(replies.into_iter().flatten().flatten().collect())
+    }
+
     fn groups(&self) -> Vec<Vec<usize>> {
         vec![Vec::new(); self.shards.len()]
     }
@@ -93,30 +123,34 @@ impl ContentAddressableStorage for Cluster {
         // A partial write must remain visible as missing, so that a client
         // can safely resubmit the immutable bytes to the complete set.
         let mut missing = HashSet::new();
-        for (group, positions) in groups.into_iter().enumerate() {
-            if positions.is_empty() {
-                continue;
+        let kind = if self.waves.is_some() {
+            WaveKind::Presence(Instant::now() + Duration::from_millis(100))
+        } else {
+            WaveKind::Lookup
+        };
+        let mut active = groups
+            .into_iter()
+            .enumerate()
+            .filter(|(_, items)| !items.is_empty())
+            .peekable();
+        while let Some((group, positions)) = active.next() {
+            if active.peek().is_some()
+                && let Some(pair) = self.lookup_pair(group)
+            {
+                let (other, more) = active.next().expect("nonempty group observed");
+                let (first, second) = tokio::join!(
+                    self.missing_group(group, positions, &r, &keys, Some(pair.first), kind),
+                    self.missing_group(other, more, &r, &keys, Some(pair.second), kind)
+                );
+                // Resolve in placement order, even if the second group was faster.
+                missing.extend(first?);
+                missing.extend(second?);
+            } else {
+                missing.extend(
+                    self.missing_group(group, positions, &r, &keys, None, kind)
+                        .await?,
+                );
             }
-            let requested: HashSet<_> = positions.iter().map(|&i| keys[i]).collect();
-            let query = api::FindMissingBlobsRequest {
-                digest_function: 1,
-                blob_digests: positions
-                    .into_iter()
-                    .map(|i| r.blob_digests[i].clone())
-                    .collect(),
-                ..Default::default()
-            };
-            let replies = self
-                .mirror_wave(group, WaveKind::Lookup, async move |channel| {
-                    let mut client = channel.into_cas();
-                    let reply =
-                        forward_until(client.find_missing_blobs(query.clone()), deadline()).await?;
-                    // A malformed reply is a fatal wave outcome, even when
-                    // the other mirrors already returned valid responses.
-                    verified_missing(&requested, reply.into_inner())
-                })
-                .await?;
-            missing.extend(replies.into_iter().flatten().flatten());
         }
         let missing_blob_digests = r
             .blob_digests

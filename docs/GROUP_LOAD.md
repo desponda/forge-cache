@@ -72,3 +72,18 @@ group count and client count. The quick run checks fixture behavior on a
 small machine. Healthy closed-loop presence traffic leaves restart recovery,
 independent failure domains, sustained queue pressure, and readiness gates
 to separate tests.
+
+## Paired local results
+
+ARM64 Linux 7.3.9, four vCPUs, tmpfs, Rust 1.101.0. Compare the release service at `04d9a38` with the scheduling change over that same revision before integrating the separate edge repair feature. The binary SHA-256 prefixes were `3158b8f85c5538` and `8ce2fd1806d400`. Trace SHA-256 starts with `496d51bfca0e8860`. Run each binary with `--trials=1` in baseline, candidate, candidate, baseline, baseline, candidate order. Each row shows medians of three phases per build, with baseline first. A phase attempts 384 calls.
+
+| Groups | Clients | Verified calls/s | Refused | Verified p99 ms | Router high water KiB |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 4631 → 4603 | 0 → 0 | 0.306 → 0.284 | 7052 → 7100 |
+| 2 | 1 | 3148 → 3680 | 0 → 0 | 0.416 → 0.351 | 7284 → 7452 |
+| 4 | 1 | 1864 → 2370 | 0 → 0 | 0.669 → 0.544 | 7692 → 7768 |
+| 1 | 8 | 5410 → 6759 | 284 → 0 | 1.862 → 2.120 | 7288 → 7504 |
+| 2 | 8 | 3998 → 5197 | 304 → 0 | 1.979 → 2.443 | 7532 → 7800 |
+| 4 | 8 | 2356 → 3302 | 318 → 0 | 2.584 → 3.641 | 7840 → 8244 |
+
+An earlier experiment paired groups without admission waiting. With eight clients and four groups it still refused a median 309 calls, with 2626 verified calls/s. The final candidate lets admitted presence requests wait for shared capacity within one 100 ms window. All 6912 measured candidate calls succeeded. Successful p99 rose under concurrency and the router used more memory. Baseline successful latency excludes many refused requests. Keep parallel mode opt-in. This is a fan-out workload on one host. The same 32 digests touch more groups as width grows, increasing RPC work per call.

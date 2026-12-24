@@ -1,5 +1,5 @@
-//! One parallel triple per operation kind across the entire router. The
-//! primary uses its normal body budget. Two extra permits stay attached to
+//! One parallel wave per operation kind across the entire router. The
+//! primary uses its normal body budget. Extra permits stay attached to
 //! outbound requests even if the client cancels before HTTP/2 finishes.
 use super::{Cluster, availability::transient};
 use crate::frontend::RequestChannel;
@@ -7,9 +7,32 @@ use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::Status;
 
+#[derive(Clone, Copy)]
 pub(super) enum WaveKind {
     Upload,
     Lookup,
+    Presence(tokio::time::Instant),
+}
+
+impl WaveKind {
+    async fn reserve(
+        self,
+        pool: &Arc<Semaphore>,
+        busy: &'static str,
+    ) -> Result<OwnedSemaphorePermit, Status> {
+        if let Ok(slot) = pool.clone().try_acquire_owned() {
+            return Ok(slot);
+        }
+        // Only already-admitted presence requests wait. All groups and
+        // members share one deadline, including the serial fallback.
+        let Self::Presence(deadline) = self else {
+            return Err(Status::resource_exhausted(busy));
+        };
+        tokio::time::timeout_at(deadline, pool.clone().acquire_owned())
+            .await
+            .map_err(|_| Status::resource_exhausted(busy))?
+            .map_err(|_| Status::unavailable("owner unary queue closed"))
+    }
 }
 
 struct Budget {
@@ -26,10 +49,47 @@ impl Default for Budget {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Waves {
     upload: Budget,
     lookup: Budget,
+    sibling: Arc<Semaphore>,
+}
+
+impl Default for Waves {
+    fn default() -> Self {
+        Self {
+            upload: Budget::default(),
+            lookup: Budget::default(),
+            sibling: Arc::new(Semaphore::new(3)),
+        }
+    }
+}
+
+pub(super) type Slots = [OwnedSemaphorePermit; 3];
+
+pub(super) struct Pair<'a> {
+    _wave: tokio::sync::SemaphorePermit<'a>,
+    pub(super) first: Slots,
+    pub(super) second: Slots,
+}
+
+impl Waves {
+    // All or nothing. If a cancelled call still holds any dedicated body
+    // permits, the caller can use the original single-group scheduler.
+    fn pair(&self, common: &Arc<Semaphore>) -> Option<Pair<'_>> {
+        let wave = self.lookup.wave.try_acquire().ok()?;
+        let mut extra = self.lookup.extra.clone().try_acquire_many_owned(2).ok()?;
+        let mut sibling = self.sibling.clone().try_acquire_many_owned(3).ok()?;
+        Some(Pair {
+            _wave: wave,
+            first: [
+                common.clone().try_acquire_owned().ok()?,
+                extra.split(1)?,
+                extra,
+            ],
+            second: [sibling.split(1)?, sibling.split(1)?, sibling],
+        })
+    }
 }
 
 // None is an intentional omission, never a successful reply. Resolve errors
@@ -61,6 +121,10 @@ fn decide<T>(
 }
 
 impl Cluster {
+    pub(super) fn lookup_pair(&self, group: usize) -> Option<Pair<'_>> {
+        self.waves.as_ref()?.pair(&self.shards[group][0].unary)
+    }
+
     pub(super) async fn mirror_wave<T>(
         &self,
         group: usize,
@@ -69,12 +133,12 @@ impl Cluster {
     ) -> Result<[Option<T>; 3], Status> {
         let peers = &self.shards[group];
         let (common, busy) = match kind {
-            WaveKind::Lookup => (&peers[0].unary, "owner unary queue full"),
+            WaveKind::Lookup | WaveKind::Presence(_) => (&peers[0].unary, "owner unary queue full"),
             WaveKind::Upload => (&peers[0].upload_bodies, "owner upload queue full"),
         };
         let parallel = self.waves.as_ref().and_then(|pools| {
             let budget = match kind {
-                WaveKind::Lookup => &pools.lookup,
+                WaveKind::Lookup | WaveKind::Presence(_) => &pools.lookup,
                 WaveKind::Upload => &pools.upload,
             };
             // Reserve before dispatch. Cancellation can leave older HTTP/2
@@ -88,15 +152,23 @@ impl Cluster {
             let mut skipped = false;
             let mut result = [None, None, None];
             for (member, peer) in peers.iter().enumerate() {
-                let send = async { call(peer.request_channel(common, busy)?).await };
+                let send = async { call(peer.dispatch(kind.reserve(common, busy).await?)?).await };
                 result[member] = self.mirror(group, member, &mut skipped, send).await?;
             }
             return Ok(result);
         };
-        let first = common
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted(busy))?;
+        let first = kind.reserve(common, busy).await?;
+        self.parallel_group(group, [first, second, third], call)
+            .await
+    }
+
+    pub(super) async fn parallel_group<T>(
+        &self,
+        group: usize,
+        [first, second, third]: Slots,
+        call: impl AsyncFn(RequestChannel) -> Result<T, Status>,
+    ) -> Result<[Option<T>; 3], Status> {
+        let peers = &self.shards[group];
         let omit = if self.tolerate_one {
             (0..3).find(|&member| self.rotation.cooling(group, member))
         } else {
