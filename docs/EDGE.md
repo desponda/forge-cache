@@ -17,7 +17,17 @@
 
 3. Use distinct free ports for the authority, owners and edges. An edge accepts `0` for its listen port and prints the selected address in the same format as `cluster`. Point trusted local Bazel clients at one edge with `--remote_cache=grpc://127.0.0.1:9094` or the actual printed address. Check the owner identities with `"$service" cluster-health "$ACTION_DIR"`. On each edge, verify a known CAS blob by digest and bytes, and independently fetch a known action result. Owner health can remain full during an authority outage.
 
-Edges require all three acknowledgements for a CAS write. Leave `FORGE_MIRROR_ACKS` unset for edges. An edge rejects `FORGE_MIRROR_ACKS=2` even if the authority uses that policy for its own client traffic. The existing opt-ins `FORGE_CLUSTER_PARALLEL=1` and `FORGE_CLUSTER_READ_FALLBACK=1` affect scheduling only. Use separate process environments for owner settings and edge settings. See [replica limits](REPLICA_BOUNDS.md) and [read fallback](READ_FALLBACK.md).
+By default edges require all three acknowledgements for a CAS write. Leave `FORGE_MIRROR_ACKS` unset for strict edges. Setting it to `2` on an edge requires explicit repair support on both processes. The existing opt-ins `FORGE_CLUSTER_PARALLEL=1` and `FORGE_CLUSTER_READ_FALLBACK=1` affect scheduling only. Use separate process environments for owner settings and edge settings. See [replica limits](REPLICA_BOUNDS.md) and [read fallback](READ_FALLBACK.md).
+
+## Degraded writes during owner restarts
+
+On an enrolled local cluster, start the authority with `FORGE_MIRROR_ACKS=2 FORGE_EDGE_REPAIR=1`. Start each participating edge with both settings and the same authority directory and port. Wait for the address announcement. An edge checks the live repair service before accepting clients. Strict edges can coexist. Keep both options unset on storage owners.
+
+For each affected group, two owners must acknowledge and the authority must durably record the missing copy before the edge can acknowledge the write. This covers ByteStream writes and valid BatchUpdateBlobs items. A mixed batch can have partial immutable effects if the RPC fails. Retry the same bytes. A degraded QueryWriteStatus needs a matching pending obligation. It never creates one. After convergence, normal status checks use all three copies.
+
+If the authority stops, already running edges can continue fully replicated CAS writes. Degraded writes and degraded status confirmations fail while it is unavailable. Restore the same authority with the original settings. Inspect `repair-status` and verify returned copies on the recovering owner. A lost response can leave an obligation even though the client saw an error. Replay is idempotent. To roll back, restart participating edges in strict mode first, restore owners and let the backlog drain, then disable edge repair at the authority.
+
+See [the acknowledgement decision](decisions/0012-edge-repair.md) for resource and failure limits.
 
 ## Restart and failure
 

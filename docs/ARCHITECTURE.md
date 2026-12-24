@@ -17,7 +17,7 @@ The authority can [ask trusted owners to verify action dependencies](decisions/0
 
 A [streaming router](ROUTER_MEMORY.md) hashes the full cold response while retaining the requested interval and up to 256 block digests. Each replica attempt starts fresh. Only clean EOF with exact length and digest publishes a proof. Action dependency checks consume the complete stream with zero retained output bytes.
 
-[Cluster edges](EDGE.md) share the placement lock through shutdown. A same-UID local status socket confirms an enrolled authority at startup. Action RPCs carry a pin binding directory device and inode, port, base placement, generation and ordered membership. Existing edges require all three CAS writes and keep no repair ledger. A stopped authority prevents action service and new edge starts.
+[Cluster edges](EDGE.md) share the placement lock through shutdown. A same-UID local status socket confirms an enrolled authority at startup. Action RPCs carry a pin binding directory device and inode, port, base placement, generation and ordered membership. Edges default to three CAS acknowledgements. [Opt-in degraded edges](decisions/0012-edge-repair.md) synchronously record missing copies at the existing authority. No edge keeps its own ledger. A stopped authority prevents action service, degraded confirmations and new edge starts.
 
 During stopped growth, a [bounded scan](GROWTH_ACTIONS.md) verifies moved action dependencies across the complete destination triple. A successful check can be reused for the same digest and size while the stores remain exclusively held.
 

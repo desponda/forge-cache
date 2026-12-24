@@ -240,7 +240,16 @@ async fn exercise() {
     let membership_before = fs::read(actions_dir.join("members.v1")).unwrap();
     let mut degraded = edge(&actions_dir, 0, authority_port);
     degraded.env("FORGE_MIRROR_ACKS", "2");
-    failed_start(&root, degraded, "edge must be strict-only");
+    failed_start(
+        &root,
+        degraded,
+        "degraded edge must opt into durable repair",
+    );
+    let mut unpaired = edge(&actions_dir, 0, authority_port);
+    unpaired
+        .env("FORGE_MIRROR_ACKS", "2")
+        .env("FORGE_EDGE_REPAIR", "1");
+    failed_start(&root, unpaired, "authority must enable edge repair first");
     assert_eq!(
         fs::read(actions_dir.join("members.v1")).unwrap(),
         membership_before

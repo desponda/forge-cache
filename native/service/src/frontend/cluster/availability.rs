@@ -65,11 +65,36 @@ impl Cluster {
         }
     }
 
+    pub(super) async fn repair_pending(&self, key: [u8; 32], size: u64) -> Result<bool, Status> {
+        if let Some(endpoint) = &self.debt {
+            return endpoint
+                .send(super::debt_wire::Request::Pending((key, size)))
+                .await;
+        }
+        Ok(self
+            .local_actions()?
+            .run(move |store| {
+                store
+                    .read()
+                    .map_err(|_| Status::internal("action store unavailable"))?
+                    .repair_pending(key, size)
+                    .map_err(crate::storage_error)
+            })
+            .await?
+            .into_inner())
+    }
+
     pub(super) async fn record(&self, items: Vec<Item>) -> Result<(), Status> {
         if items.len() > crate::ITEMS {
             return Err(Status::resource_exhausted("too many degraded dependencies"));
         }
         if items.is_empty() {
+            return Ok(());
+        }
+        if let Some(endpoint) = &self.debt {
+            endpoint
+                .send(super::debt_wire::Request::Record(items))
+                .await?;
             return Ok(());
         }
         self.local_actions()?

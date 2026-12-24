@@ -6,6 +6,8 @@ The [static cluster experiment](decisions/0007-sharded-mirrors.md) checks proces
 
 ## Data contract
 
+[Edge repair](decisions/0012-edge-repair.md) demonstrates local crash recovery. Two local owner acknowledgements plus a durable local obligation cannot meet the three-host release contract. Require recovery from loss of the metadata host and measured repair throughput under contention.
+
 Treat [owner verification](decisions/0011-owner-verification.md) as a trusted loopback optimization. Require authenticated, fenced membership and independent failure domains for remote deployment. Account for hashing and read load at each owner and measure cancellation, backpressure and outage recovery under sustained traffic.
 
 Require [router range verification](ROUTER_MEMORY.md) to cover terminal errors, short final blocks and cancellation after the last data frame. An incomplete attempt must leave no proof or downstream output.

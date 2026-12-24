@@ -2,7 +2,7 @@
 
 This reference covers environment variables read by the native Rust service and its maintenance commands in this tree. Unset values use the defaults shown. Numeric values are unsigned decimal integers unless a smaller accepted range is shown. Invalid values fail startup or command execution. The gRPC service and optional HTTP listeners bind to loopback.
 
-[Cluster edges](EDGE.md) serve strict CAS directly from pinned owners. They accept the router read fallback, parallel and inventory settings. They reject two acknowledgements. Store quotas apply at the owners and action authority only.
+[Cluster edges](EDGE.md) serve CAS directly from pinned owners. They accept the router read fallback, parallel and inventory settings. They require three acknowledgements by default. For two acknowledgements set both `FORGE_MIRROR_ACKS=2` and `FORGE_EDGE_REPAIR=1` on the edge and its authority. Store quotas apply at the owners and action authority only.
 
 ## Storage owner and router action store
 
@@ -48,9 +48,10 @@ The frontend rejects `FORGE_INVENTORY_PORT`, `FORGE_PREFILL_SOURCE`, `FORGE_TRAC
 | Variable | Default | Accepted values | Scope and restrictions |
 | --- | --- | --- | --- |
 | `FORGE_LOCAL_VERIFY` | `0` | `0` or `1` | Opt in on every trusted standard owner before enabling the cluster authority. Owners verify action outputs locally. Edges, single-owner frontends and retaining stores reject enablement. |
+| `FORGE_EDGE_REPAIR` | `0` | `0` or `1` | Enable on both the local authority and edges with `FORGE_MIRROR_ACKS=2` to [record degraded writes](EDGE.md). Ignored by standalone owners and frontends. |
 | `FORGE_CLUSTER_PARALLEL` | `0` | `0` or `1` | Cluster only. Allow [one overlapping upload and one overlapping lookup](REPLICA_BOUNDS.md) per router. |
 | `FORGE_CLUSTER_READ_FALLBACK` | `0` | `0` or `1` | Cluster ByteStream reads only. After 200 ms without a first frame, try other replicas before retrying the primary. |
-| `FORGE_MIRROR_ACKS` | `3` | `2` or `3` | Cluster router only; ignored by owner and frontend. `2` allows one owner per shard to be unavailable for a write and records a durable repair obligation. Other values fail startup. |
+| `FORGE_MIRROR_ACKS` | `3` | `2` or `3` | Cluster authority and edges. Ignored by standalone owners and frontends. An edge also requires paired repair support for two acknowledgements. `2` allows one owner per shard to be unavailable for a write and records a durable repair obligation. Other values fail startup. |
 | `FORGE_PREFILL_DEFER` | `0` | `0` or `1` | The prefill command can defer one unavailable source per group per invocation. Review deferred counts and repeat a strict sweep after recovery. |
 | `FORGE_PREFILL_MIB_PER_SECOND` | `64` | `1`–`4096` MiB/s | `prefill` command only; controls paced transfer. It is not read by a running owner, frontend or router. |
 | `FORGE_SCRUB_PARALLEL` | `0` (serial) | `0` or `1` | `scrub` command only. `1` reads one digest across three replicas concurrently when their payload buffers fit within 16 MiB. Larger digests use serial reads. |
@@ -98,6 +99,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
     { "name": "FORGE_FRONTEND_METRICS_PORT", "role": "frontend", "default": "unset", "accepted": "port 0-65535", "restrictions": "loopback /metrics; cannot equal owner port", "source": "native/service/src/frontend/ram_metrics.rs" },
     { "name": "FORGE_SHARE_READS", "role": "frontend", "default": "0", "accepted": "0 or 1", "restrictions": "cluster router rejects it", "source": "native/service/src/frontend.rs", "rejections": [{ "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
     { "name": "FORGE_LOCAL_VERIFY", "role": "owner and cluster authority", "default": "0", "accepted": "0 or 1", "restrictions": "trusted standard owners and cluster authority only", "source": "native/service/src/main.rs" },
+    { "name": "FORGE_EDGE_REPAIR", "role": "cluster router", "default": "0", "accepted": "0 or 1", "restrictions": "requires two acknowledgements on the authority and edge", "source": "native/service/src/frontend/cluster.rs" },
     { "name": "FORGE_CLUSTER_PARALLEL", "role": "cluster router", "default": "0", "accepted": "0 or 1", "restrictions": "ByteStream writes, status and CAS presence queries only", "source": "native/service/src/frontend/cluster.rs" },
     { "name": "FORGE_CLUSTER_READ_FALLBACK", "role": "cluster router", "default": "0", "accepted": "0 or 1", "restrictions": "ByteStream reads only", "source": "native/service/src/frontend/cluster.rs" },
     { "name": "FORGE_MIRROR_ACKS", "role": "cluster router", "default": "3", "accepted": "2 or 3", "restrictions": "other values fail startup", "source": "native/service/src/frontend/cluster.rs" },
