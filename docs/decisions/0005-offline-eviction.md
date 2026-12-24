@@ -35,7 +35,7 @@ For a victim, group its at most 1,024 references by end. Remove a chunk only whe
 
 The audit caps parts plus action rows at 262,144. Eviction additionally bounds the total number of distinct dependencies counted separately within each action to 262,144. Larger graphs can be valid for serving and still exceed this maintenance budget. Refusal leaves the data in place. A full audit can read up to 64 GiB of logical chunks at the reference cap. Runtime is unsuitable for the foreground upload path.
 
-An append-only layout strands interior gaps. The bounded compaction command below handles some of these gaps. Automatic eviction, online reclamation, disk exhaustion and device failure tests remain open.
+An append-only layout strands interior gaps. The bounded compaction command below handles some of these gaps. Automatic eviction, service integration, disk exhaustion and device failure tests remain open.
 
 ## Live ownership inspection
 
@@ -61,6 +61,14 @@ With tracking enabled, each nonempty output maps to the action keys that use it.
 One ordered set stores (output, action) pairs. A separate count per output bounds fanout checks without scanning all dependents. This avoids allocating a tree per output when most have a single owner. The capacity test independently recounts the pairs after replacements and rejected updates.
 
 Allow at most 4,098 output references per action, 4,096 distinct actions for one output and 262,144 unique associations across the store. Replacements pay for the resulting set after removing old references. Exceeding these tracking limits prevents tracked startup or rejects the action update with `RESOURCE_EXHAUSTED`. Running without tracking keeps the usual cache limits. A successful replacement changes the action and its reverse references under the same exclusive lock. The service still verifies dependencies when serving an action.
+
+## Reclaiming a selected tail in an open store
+
+The Rust library offers `Store::evict_tail(key, min_bytes)` under exclusive writer ownership. It requires a full startup audit with a trusted action decoder, a private index and all subsequent mutations through the same store. The server exposes no deletion endpoint and never invokes this method during admission.
+
+The caller must request a positive minimum. Missing victims, current direct action dependencies, an unpublished suffix or insufficient truncatable space yield no eviction. Recheck the victim’s bytes, digest and chunk boundaries before deletion. One operation verifies at most 16 MiB and visits at most 1,024 references from one manifest. The ordered end map lets the planner find the highest surviving end even across gaps. Only removing the final owner of the highest chunk can shorten the segment. Choosing the newest blob automatically could repeatedly evict useful new data, so victim selection remains a separate decision.
+
+Publish removals with the same two-phase commit as offline eviction. Decrement counts for every occurrence, including repeats. Restore tracking and report reclaimed bytes only after truncation and synchronization succeed. A trim error can leave the victim absent with a charged suffix. Reopen and audit before continuing. The operation never uses a saved inventory page as authority. Existing pinned metadata pages retain their original revision.
 
 ## Verification
 

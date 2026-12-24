@@ -53,6 +53,7 @@ mod dependencies;
 use dependencies::{Decode, Dependencies};
 
 struct Owners {
+    parts: u64,
     refs: std::collections::BTreeMap<u64, u32>,
     actions: Option<Dependencies>,
 }
@@ -387,6 +388,7 @@ impl Store {
         self.indexed_bytes = indexed.and_then(|n| n.checked_add(appended));
         if let Some(state) = &mut owners {
             // The enabled store's entire part budget fits in u32.
+            state.parts += added.len() as u64;
             for end in added {
                 *state.refs.entry(end).or_default() += 1;
             }

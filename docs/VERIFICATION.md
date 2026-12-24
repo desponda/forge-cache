@@ -96,6 +96,25 @@ Run `cargo test --locked --lib failed_` in `native/service` on Linux. A test bac
 
 The handle must reject new index operations, including trimming. Before reopening, check that the physical suffix remains intact. Reopen, verify the complete recovered revision, audit the payload and action references, then trim twice. The second trim must reclaim zero bytes.
 
+Run `cargo test --locked tail_` in `native/service` for [selected tail reclamation](decisions/0005-offline-eviction.md#reclaiming-a-selected-tail-in-an-open-store). Verify shared chunks, duplicate references, action replacement, insufficient recovery, corruption and a pinned page across refill. Errors before and after each eviction sync must preserve the physical suffix until reopening. Audit after recovery and repeat the eviction.
+
+## Tail reclamation cost
+
+On Linux, run `cargo run --locked --release --manifest-path native/service/Cargo.toml --example tail_bench -- 6 > tail.jsonl` with `TMPDIR` on the test filesystem. Version 1 compares full offline eviction with tracked eviction for one and 512 surviving 60 KiB objects. Each fresh store runs five cycles of appending and removing one distinct 60 KiB victim. Reopen, verify each remaining byte and audit the index. The two orders alternate across six pairs.
+
+Report the median of each trial’s five eviction times separately from the initial ownership audit. For total cost sum setup and all five append and eviction times per trial. The Linux `rchar` delta includes metadata reads and measurement overhead. The no-op probe goes to stderr. Neither logical reads nor elapsed time measure physical device traffic.
+
+Six pairs on a shared Linux overlay with Rust 1.100.1 verified all 6,156 surviving objects after reopening. Median times in milliseconds follow. Totals include tracked setup. The workload has no action rows, no competing requests and always selects a reclaimable tail.
+
+| Survivors | Mode | Setup | Evict one | Five cycles with setup |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Offline | — | 1.61 | 14.21 |
+| 1 | Tracked | 0.17 | 1.41 | 13.94 |
+| 512 | Offline | — | 95.44 | 476.66 |
+| 512 | Tracked | 107.63 | 1.71 | 157.14 |
+
+For 512 survivors, tracked setup ranged from 75.68 to 175.51 ms. Per-trial median append time increased from 1.80 to 1.92 ms across trials. Eviction read about 31.6 MB offline and 62 kB tracked by `rchar`. The setup cost can outweigh the savings on a single eviction.
+
 ## Verified native reads
 
 Run `cargo run --locked --release --manifest-path native/service/Cargo.toml --example read_bench` on Linux. Workload v1 checks seed-42 fixtures against fixed digests, warms each size and compares every timed result byte for byte. Alternate the two release binaries six times on an otherwise idle host. For a base without the example, copy the same example into both checkouts. Report medians across trials. The procfs thread read count excludes the observation itself. It measures calls, not physical disk access.
