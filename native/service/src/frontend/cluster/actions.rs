@@ -1,4 +1,4 @@
-use super::Cluster;
+use super::{Authority, Cluster};
 use crate::{
     actions::{action_key, dependencies, validate_result},
     api::{
@@ -38,11 +38,14 @@ impl ActionCache for Cluster {
         &self,
         request: Request<GetActionResultRequest>,
     ) -> Result<Response<ActionResult>, Status> {
+        if let Authority::Remote(peer) = &self.actions {
+            return peer.get_action_result(request).await;
+        }
         let r = request.into_inner();
         scope(&r.instance_name, r.digest_function, 0)?;
         let (key, size) = action_key(r.action_digest.as_ref())?;
         let result = self
-            .actions
+            .local_actions()?
             .run(move |store| {
                 let bytes = store
                     .read()
@@ -67,6 +70,9 @@ impl ActionCache for Cluster {
         &self,
         request: Request<UpdateActionResultRequest>,
     ) -> Result<Response<ActionResult>, Status> {
+        if let Authority::Remote(peer) = &self.actions {
+            return peer.update_action_result(request).await;
+        }
         let r = request.into_inner();
         scope(&r.instance_name, r.digest_function, 0)?;
         let (key, size) = action_key(r.action_digest.as_ref())?;
@@ -77,7 +83,7 @@ impl ActionCache for Cluster {
         self.verify_outputs(&result, true)
             .await
             .map_err(publication_error)?;
-        self.actions
+        self.local_actions()?
             .run(move |store| {
                 let bytes = result.encode_to_vec();
                 store

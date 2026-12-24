@@ -133,7 +133,7 @@ async fn overlapping_handlers_dispatch_once_even_if_the_leader_drops() {
             crate::shutdown::Shutdown::install().unwrap(),
             listener,
             owner,
-            None,
+            Default::default(),
             None,
         )
         .await

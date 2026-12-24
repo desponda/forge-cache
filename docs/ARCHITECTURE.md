@@ -13,6 +13,8 @@ flowchart TD
 
 ## Static cluster mode
 
+[Cluster edges](EDGE.md) share the placement lock through shutdown. A same-UID local status socket confirms an enrolled authority at startup. Action RPCs carry a pin binding directory device and inode, port, base placement, generation and ordered membership. Existing edges require all three CAS writes and keep no repair ledger. A stopped authority prevents action service and new edge starts.
+
 During stopped growth, a [bounded scan](GROWTH_ACTIONS.md) verifies moved action dependencies across the complete destination triple. A successful check can be reused for the same digest and size while the stores remain exclusively held.
 
 With `FORGE_CLUSTER_PARALLEL=1`, the router can overlap three writes of the same verified ByteStream upload and three calls for a status or presence lookup. Each kind has one router-wide gate and two extra outbound permits. A busy gate or unavailable extra capacity selects serial dispatch before the first call. Calls already dispatched are never replayed by the wave. Batch updates retain their serial per-item filtering. See [replica limits and failure handling](REPLICA_BOUNDS.md).

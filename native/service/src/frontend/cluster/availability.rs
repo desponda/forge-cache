@@ -72,7 +72,7 @@ impl Cluster {
         if items.is_empty() {
             return Ok(());
         }
-        self.actions
+        self.local_actions()?
             .run(move |store| {
                 let mut db = store
                     .write()
@@ -88,7 +88,7 @@ impl Cluster {
 
     async fn page(&self, after: Option<[u8; 32]>) -> Result<Vec<Item>, Status> {
         Ok(self
-            .actions
+            .local_actions()?
             .run(move |store| {
                 store
                     .read()
@@ -105,7 +105,7 @@ impl Cluster {
         // The same non-retaining, identity-pinned owners remain assigned
         // throughout our action-store lock. A concurrent put of this digest
         // cannot invalidate the three verified immutable copies.
-        self.actions
+        self.local_actions()?
             .run(move |store| {
                 let mut db = store
                     .write()

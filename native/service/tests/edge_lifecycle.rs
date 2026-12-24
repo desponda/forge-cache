@@ -286,10 +286,12 @@ async fn exercise() {
     owners[2] = root
         .start(root.owner(&owner_dirs[2], owner_ports[2]), START)
         .expect("restart strict mirror owner");
-    let moved = b"beta";
+    // Full sort of v1 ranks for the 1:2 expansion places this bucket
+    // at zero-based rank 41,839, outside the retained 21,845.
+    let moved = b"gamma";
     assert_eq!(
         u16::from_le_bytes(Sha256::digest(moved)[..2].try_into().unwrap()),
-        20212
+        40382
     );
     put(edge_address, moved).await;
     let action_key = digest(b"edge action key");
@@ -359,22 +361,28 @@ async fn exercise() {
     let all_dirs: Vec<_> = owner_dirs.iter().chain(&target_dirs).cloned().collect();
     let mut grow = grow_command(&actions_dir, added_ports, &all_dirs);
     grow.current_dir(actions_dir.parent().unwrap());
+    // Growth uses a nonblocking exclusive lock. A failed attempt must
+    // exit before creating any targets or publishing a generation.
+    let membership = fs::read(actions_dir.join("members.v1")).unwrap();
+    for instance in [&mut first_edge, &mut second_edge] {
+        let placement = fs::File::open(actions_dir.join("placement.v1")).unwrap();
+        assert!(matches!(
+            placement.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        let mut attempt = ChildGuard(grow.spawn().expect("try growth with live edge"));
+        let status = wait_child(&mut attempt.0).await;
+        assert_eq!(status.code(), Some(1), "expected lock refusal");
+        assert_eq!(
+            fs::read(actions_dir.join("members.v1")).unwrap(),
+            membership
+        );
+        for target in &target_dirs {
+            assert_eq!(fs::read_dir(target).unwrap().count(), 0);
+        }
+        instance.terminate(RPC).expect("stop edge");
+    }
     let mut growth = ChildGuard(grow.spawn().expect("start offline growth"));
-    sleep(Duration::from_millis(400)).await;
-    assert!(
-        growth.0.try_wait().unwrap().is_none(),
-        "growth crossed live edge locks"
-    );
-
-    // All independent edge instances must leave before exclusive growth can
-    // publish. The child stays supervised and has a fixed completion deadline.
-    first_edge.terminate(RPC).expect("stop first edge");
-    sleep(Duration::from_millis(150)).await;
-    assert!(
-        growth.0.try_wait().unwrap().is_none(),
-        "growth passed while a second edge remained"
-    );
-    second_edge.terminate(RPC).expect("stop second edge");
     let status = wait_child(&mut growth.0).await;
     assert!(status.success(), "growth failed: {status}");
 
@@ -403,6 +411,10 @@ async fn exercise() {
     let mut grown_edge = root
         .start(edge(&actions_dir, 0, authority_port), START)
         .expect("restart edge with grown placement");
+    // Retained historical copies must not mask stale routing.
+    for owner in &mut owners {
+        owner.crash(RPC).expect("stop original owner");
+    }
     verify(grown_edge.ready.address, moved).await;
     let restored = actions(grown_edge.ready.address)
         .await
@@ -422,7 +434,7 @@ async fn exercise() {
     }
     grown_edge.terminate(RPC).expect("stop grown edge");
     authority.crash(RPC).expect("stop grown authority");
-    for owner in owners.iter_mut().chain(targets.iter_mut()) {
+    for owner in &mut targets {
         owner.crash(RPC).expect("stop owner");
     }
 }

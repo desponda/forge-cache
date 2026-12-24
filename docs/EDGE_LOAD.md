@@ -78,3 +78,18 @@ The quick run checks that the fixture works. The comparison measures
 closed-loop traffic on one host with shared owners and an active action
 authority. Authority failure, port reuse, placement pinning, open-loop load,
 and cross-host scaling require separate verification.
+
+## Two-group local run
+
+The Linux 7.3.9 ARM64 VM had four virtual CPUs, 4 GiB and tmpfs. Rust 1.101.0 built the release executables. The first six-repeat run refused 145 action lookups at the single edge (21, 32, 19, 22, 13 and 38 per trial). Eight admitted unary requests could converge on four outbound slots. Edge action forwarding now waits up to 100 ms for one of the same slots. Requests can still fail under overload.
+
+The regular two-group command above with both opt-ins disabled then verified all 24,576 calls. Release executable SHA-256 was `845a3068bfe41a177308ccbb56eeead3606cdc45c2629c441ae9408e30a146a9`. Rates and p99 are medians across six trials. RSS is the largest observed sum across all processes including clients.
+
+| Endpoints | Calls/s | Range | p99 ms | Peak KiB |
+| --- | ---: | ---: | ---: | ---: |
+| Direct authority | 3744 | 3293–3821 | 4.44 | 71300 |
+| One edge | 3810 | 3366–3908 | 4.84 | 77760 |
+| Two edges | 4459 | 4397–4546 | 4.79 | 83980 |
+| Four edges | 4431 | 4357–4527 | 4.98 | 94060 |
+
+Two edges improved median throughput by 19% over direct routing at higher p99 and memory cost. Four edges added memory without a throughput gain. The fixed eight-client workload cannot identify a saturation point or establish the production scale-out target.

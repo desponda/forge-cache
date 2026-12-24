@@ -2,6 +2,8 @@
 
 This reference covers environment variables read by the native Rust service and its maintenance commands in this tree. Unset values use the defaults shown. Numeric values are unsigned decimal integers unless a smaller accepted range is shown. Invalid values fail startup or command execution. The gRPC service and optional HTTP listeners bind to loopback.
 
+[Cluster edges](EDGE.md) serve strict CAS directly from pinned owners. They accept the router read fallback, parallel and inventory settings. They reject two acknowledgements. Store quotas apply at the owners and action authority only.
+
 ## Storage owner and router action store
 
 The owner opens its local CAS store. A cluster router opens a local action store and uses the three quotas below. Offline owner and cluster maintenance use the same quotas when opening stores. A frontend has no local store and rejects these quota variables if set.
@@ -78,7 +80,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
 
 ```json native-config-inventory
 {
-  "usageCommands": ["repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
+  "usageCommands": ["cluster-edge", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
   "variables": [
     { "name": "FORGE_MAX_BYTES", "role": "owner and cluster router local stores", "default": "1073741824 bytes", "accepted": "unsigned byte count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_OBJECTS", "role": "owner and cluster router local stores", "default": "65536", "accepted": "unsigned count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },

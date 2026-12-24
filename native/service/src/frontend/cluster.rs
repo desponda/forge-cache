@@ -54,7 +54,7 @@ type Ports = [u16; 3];
 #[derive(Clone)]
 struct Cluster {
     shards: Arc<Vec<[Frontend; 3]>>,
-    actions: Cache,
+    actions: Authority,
     tolerate_one: bool,
     early_fallback: bool,
     proofs: Arc<ranges::Proofs>,
@@ -138,7 +138,55 @@ fn bind_layout_with(
     sync(&File::open(dir)?)
 }
 
+#[derive(Clone)]
+enum Authority {
+    Local(Cache),
+    Remote(Arc<Frontend>),
+}
+
+impl Cluster {
+    fn local_actions(&self) -> Result<&Cache, Status> {
+        match &self.actions {
+            Authority::Local(cache) => Ok(cache),
+            Authority::Remote(_) => Err(Status::failed_precondition("local authority required")),
+        }
+    }
+}
+
+enum Role<'a> {
+    Authority(&'a [String]),
+    Edge(u16),
+}
+
 pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), Box<dyn Error>> {
+    launch(dir, port, Role::Authority(groups)).await
+}
+
+pub(crate) async fn edge(dir: &str, port: u16, authority: u16) -> Result<(), Box<dyn Error>> {
+    launch(dir, port, Role::Edge(authority)).await
+}
+
+// Trusted local routing fence, never a credential. Include the directory
+// even if two independent authorities have enrolled identical storage.
+fn action_pin(
+    root: &Path,
+    base: &[Ports],
+    membership: &members::Members,
+    port: u16,
+) -> Result<String, Box<dyn Error>> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::metadata(root)?;
+    let hash = Sha256::new()
+        .chain_update(metadata.dev().to_le_bytes())
+        .chain_update(metadata.ino().to_le_bytes())
+        .chain_update(port.to_le_bytes())
+        .chain_update(membership.encode(base)?)
+        .finalize();
+    Ok(format!("action-v1-{hash:x}"))
+}
+
+async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Error>> {
     let mut shutdown = crate::shutdown::Shutdown::install()?;
     for key in [
         "FORGE_RETENTION",
@@ -168,44 +216,96 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
     };
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let address = listener.local_addr()?;
-    let requested = layout(groups, address.port())?;
+    let root = Path::new(dir);
     let inventory = match std::env::var("FORGE_INVENTORY_PORT") {
-        Ok(value) => {
-            let metrics = TcpListener::bind((Ipv4Addr::LOCALHOST, value.parse::<u16>()?)).await?;
-            let bound = metrics.local_addr()?.port();
-            if requested.iter().flatten().any(|&owner| owner == bound) {
-                return Err("router metrics cannot bind an owner port".into());
-            }
-            Some(metrics)
-        }
+        Ok(value) => Some(TcpListener::bind((Ipv4Addr::LOCALHOST, value.parse::<u16>()?)).await?),
         Err(std::env::VarError::NotPresent) => None,
         Err(error) => return Err(error.into()),
     };
-    let root = Path::new(dir);
-    let ports = if root.join("placement.v1").try_exists()? {
-        read_layout(dir)?
-    } else {
-        Placement::initial(requested.len())?;
-        requested.clone()
+    let metrics_port = inventory
+        .as_ref()
+        .map(TcpListener::local_addr)
+        .transpose()?
+        .map(|a| a.port());
+    let check_ports = |groups: &[Ports], authority: u16| -> Result<(), Box<dyn Error>> {
+        if groups
+            .iter()
+            .flatten()
+            .any(|&p| p == address.port() || p == authority)
+        {
+            return Err("router or action authority overlaps storage member".into());
+        }
+        if let Some(bound) = metrics_port
+            && (bound == authority || groups.iter().flatten().any(|&p| p == bound))
+        {
+            return Err("router metrics cannot bind an owner port".into());
+        }
+        Ok(())
     };
-    bind_layout(root, &ports)?;
-    let guard = members::lock(root, false)?;
-    let membership = members::bootstrap(root, &ports, &requested).await?;
-    if membership.ports(&ports)? != requested {
-        return Err("cluster groups differ from committed membership".into());
-    }
+    let (ports, membership, guard, authority_port) = match role {
+        Role::Authority(groups) => {
+            let requested = layout(groups, address.port())?;
+            check_ports(&requested, address.port())?;
+            let ports = if root.join("placement.v1").try_exists()? {
+                read_layout(dir)?
+            } else {
+                Placement::initial(requested.len())?;
+                requested.clone()
+            };
+            bind_layout(root, &ports)?;
+            let (membership, guard) = members::open_authority(root, &ports, &requested).await?;
+            if membership.ports(&ports)? != requested {
+                return Err("cluster groups differ from committed membership".into());
+            }
+            (ports, membership, guard, address.port())
+        }
+        Role::Edge(authority) => {
+            if tolerate_one || authority == 0 || authority == address.port() {
+                return Err(
+                    "edge requires strict acknowledgements and a separate action authority".into(),
+                );
+            }
+            let guard = members::lock(root, true)?;
+            let ports = read_layout(dir)?;
+            let membership = members::Members::snapshot(root, &ports)?;
+            check_ports(&membership.ports(&ports)?, authority)?;
+            (ports, membership, guard, authority)
+        }
+    };
     let placement = membership
         .placements(&ports)?
         .pop()
         .ok_or("missing placement")?;
-    let mut store = crate::open_local_store(dir)?;
-    membership.accept(&ports, &mut store)?;
-    let (notify, failed) = tokio::sync::oneshot::channel();
-    store.on_commit_failure(move || {
-        let _ = notify.send(());
-    });
     let peers = membership.connect(&ports)?;
-    let recover = tolerate_one || !store.pending_repairs(None)?.is_empty();
+    let pin = action_pin(root, &ports, &membership, authority_port)?;
+    let (notify, failed) = tokio::sync::oneshot::channel();
+    let (actions, recover, admission) = match role {
+        Role::Authority(_) => {
+            let mut store = crate::open_local_store(dir)?;
+            membership.accept(&ports, &mut store)?;
+            store.on_commit_failure(move || {
+                let _ = notify.send(());
+            });
+            let recover = tolerate_one || !store.pending_repairs(None)?.is_empty();
+            let admission =
+                crate::incoming::AdmissionLayer::default().with_action_pin(Some(pin.parse()?));
+            (Authority::Local(Cache::new(store)), recover, admission)
+        }
+        Role::Edge(_) => {
+            repair_status::confirm(root, &pin).await?;
+            // Share the router's unary/body budget, including cancelled action RPCs.
+            let authority = Frontend {
+                owner: connect_owner(authority_port)?,
+                replica: Some(pin.parse()?),
+                ..peers[0][0].clone()
+            };
+            (
+                Authority::Remote(Arc::new(authority)),
+                false,
+                Default::default(),
+            )
+        }
+    };
     let router = Cluster {
         tolerate_one,
         early_fallback,
@@ -216,13 +316,17 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
             .as_ref()
             .map(|_| Arc::new(metrics::Metrics::new(peers.len()))),
         shards: Arc::new(peers),
-        actions: Cache::new(store),
+        actions,
         placement: Arc::new(placement),
     };
-    if let Err(error) = repair_status::start(root, &ports, &membership, &router) {
-        eprintln!("repair status listener unavailable ({error})");
+    if matches!(role, Role::Authority(_)) {
+        if let Err(error) = repair_status::start(root, &ports, &membership, &router, pin) {
+            eprintln!("repair status listener unavailable ({error})");
+        }
+        // The database lock now excludes offline operations. Edges have
+        // no database handle and must keep the shared lock through drain.
+        drop(guard);
     }
-    drop(guard);
     if shutdown.requested().await {
         return Ok(());
     }
@@ -238,9 +342,16 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
     }
     tokio::select! {
         _=router.recover(), if recover => Err("repair worker stopped".into()),
-        result = crate::serve(shutdown, listener, router.clone(), None,None) => result,
+        result = crate::serve(shutdown, listener, router.clone(), admission,None) => result,
         Ok(()) = failed => Err("uncertain action commit, restart required".into()),
     }
+}
+
+fn connect_owner(port: u16) -> Result<Arc<owner::Owner>, Box<dyn Error>> {
+    let endpoint = Channel::from_shared(format!("http://127.0.0.1:{port}"))?
+        .buffer_size(8)
+        .connect_timeout(Duration::from_secs(2));
+    Ok(owner::Owner::new(endpoint, port))
 }
 
 fn connect(ports: Vec<Ports>) -> Result<Vec<[Frontend; 3]>, Box<dyn Error>> {
@@ -249,11 +360,7 @@ fn connect(ports: Vec<Ports>) -> Result<Vec<[Frontend; 3]>, Box<dyn Error>> {
     for group in ports {
         let mut triple = Vec::new();
         for port in group {
-            let endpoint = Channel::from_shared(format!("http://127.0.0.1:{port}"))?
-                .buffer_size(8)
-                .connect_timeout(Duration::from_secs(2));
-            let owner = owner::Owner::new(endpoint, port);
-            // Every destination shares the same body and transfer budgets.
+            let owner = connect_owner(port)?; // Every destination shares the same body and transfer budgets.
             let peer = match &pools {
                 None => Frontend::new(owner, false),
                 Some(first) => Frontend {
