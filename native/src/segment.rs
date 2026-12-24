@@ -1,3 +1,5 @@
+mod stream;
+
 use crate::MAX;
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
@@ -7,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// A trusted manifest must bind this location to the correct segment.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Location {
     pub offset: u64,
     pub len: u32,
@@ -302,15 +304,47 @@ impl Segment {
     pub fn read_many(&self, locations: &[Location], size: usize) -> io::Result<Vec<u8>> {
         self.validate_manifest(locations, size)?;
         let mut data = vec![0; size];
+        // Only a backward or repeated offset can revisit a prior extent.
+        // Reuse bytes exclusively within this read, never across calls.
+        let reuse = locations
+            .windows(2)
+            .any(|pair| pair[1].offset <= pair[0].offset);
+        let mut verified = std::collections::HashMap::new();
         let mut cursor = 0;
         for run in locations.chunk_by(|a, b| a.offset + u64::from(a.len) == b.offset) {
-            let len: usize = run.iter().map(|loc| loc.len as usize).sum();
-            self.file
-                .read_exact_at(&mut data[cursor..cursor + len], run[0].offset)?;
-            for loc in run {
-                let next = cursor + loc.len as usize;
-                verify_chunk(&data[cursor..next], loc)?;
-                cursor = next;
+            let mut pending = run;
+            while let Some(first) = pending.first() {
+                let identity = |loc: &Location| (loc.offset, loc.len, loc.digest);
+                if reuse && let Some(&start) = verified.get(&identity(first)) {
+                    let len = first.len as usize;
+                    data.copy_within(start..start + len, cursor);
+                    cursor += len;
+                    pending = &pending[1..];
+                    continue;
+                }
+                // Keep new neighboring chunks in one positioned read. Within
+                // a run offsets strictly increase, so no two keys can match.
+                let count = if reuse && !verified.is_empty() {
+                    pending
+                        .iter()
+                        .position(|loc| verified.contains_key(&identity(loc)))
+                        .unwrap_or(pending.len())
+                } else {
+                    pending.len()
+                };
+                let (fresh, rest) = pending.split_at(count);
+                let len: usize = fresh.iter().map(|loc| loc.len as usize).sum();
+                self.file
+                    .read_exact_at(&mut data[cursor..cursor + len], first.offset)?;
+                for loc in fresh {
+                    let next = cursor + loc.len as usize;
+                    verify_chunk(&data[cursor..next], loc)?;
+                    if reuse && verified.len() < 1024 {
+                        verified.insert(identity(loc), cursor);
+                    }
+                    cursor = next;
+                }
+                pending = rest;
             }
         }
         Ok(data)
@@ -623,6 +657,29 @@ mod read_many_tests {
         assert!(file.validate_for_maintenance().is_err());
         assert!(file.discard_unpublished_tail(0).is_err());
         assert_eq!(file.file.metadata().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn repeat_reuse_is_exact_and_scoped_to_one_read() {
+        let file = segment(b"abcxyz");
+        let a = loc(0, b"abc");
+        let repeated = [a.clone(), a.clone()];
+        let key = Sha256::digest(b"abcabc").into();
+        assert_eq!(file.read_many(&repeated, 6).unwrap(), b"abcabc");
+        assert_eq!(
+            file.read_verified_range(&repeated, 6, key, 1..5).unwrap(),
+            b"bcab"
+        );
+        // Neither a different digest on the same extent nor the same
+        // digest at a different offset may borrow the first verification.
+        for wrong in [loc(0, b"xyz"), loc(3, b"abc")] {
+            let bad = [a.clone(), wrong];
+            assert!(file.read_many(&bad, 6).is_err());
+            assert!(file.read_verified_range(&bad, 6, key, 0..1).is_err());
+        }
+        file.file.write_all_at(b"q", 0).unwrap();
+        assert!(file.read_many(&repeated, 6).is_err());
+        assert!(file.read_verified_range(&repeated, 6, key, 0..0).is_err());
     }
 
     #[test]

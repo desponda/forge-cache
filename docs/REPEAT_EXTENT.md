@@ -35,6 +35,14 @@ Build both binaries before collecting measurements. Run at least six pairs on th
 
 The benchmark targets full reads with deterministic repeated content and a contiguous control. Range reads, verify-only calls, concurrent callers, cold device reads and production workload mix need separate evidence. See [verified range reads](decisions/0010-verified-ranges.md) and the [verification guide](VERIFICATION.md#verified-native-reads).
 
-## Scoped verification
+## Six alternating pairs
 
-The unmodified baseline with the new example passed offline ARM64 Linux type-checking and Clippy with Rust 1.101.0. The two focused tests passed on ARM64 macOS in a disposable copy that exposed the Unix segment module to the host. They validated the benchmark's counter-delta arithmetic and byte-exact Store reads after reopen, including all three expected segment lengths. Linux process-counter and latency measurements remain pending on the baseline and integrated candidate.
+The baseline was `dbc31d9` with the same example as the candidate. The release builds ran on Linux ARM64 7.3.9, tmpfs, four virtual CPUs and 4 GiB with Rust 1.101.0. Each row shows median counters per warm get and the median of six within-trial latency percentiles. Every returned byte matched. The fixtures deliberately exaggerate repetition.
+
+| Pattern | rchar before / after | syscr before / after | p50 ms before / after | p95 ms before / after |
+| --- | ---: | ---: | ---: | ---: |
+| Same | 16777216 / 262144 | 64 / 1 | 27.031 / 0.883 | 27.778 / 0.960 |
+| Alternating | 16777216 / 524288 | 32 / 1 | 26.907 / 1.313 | 27.271 / 1.422 |
+| Unique | 16777216 / 16777216 | 1 / 1 | 26.989 / 26.993 | 27.255 / 27.311 |
+
+The contiguous control showed no read savings and a small p95 increase. The repeated cases copy previously verified bytes within one returned vector. A local map holds at most 1,024 entries keyed by physical offset, length and SHA-256. Increasing offsets bypass map insertion. No entry survives the read.

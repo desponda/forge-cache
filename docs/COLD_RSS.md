@@ -36,3 +36,16 @@ The example built against `dbc31d92566557f2dd70763a81cee81162bb6a89` with Rust 1
 | Repeated | 4 | 64 MiB | 67,456 | 212.889 | 212.265–215.740 | 67,125,249 |
 
 `read_bytes` was zero in every trial on tmpfs. The baseline shows retained allocation and process-memory cost for cold 4 KiB ranges under the existing API. It supplies no candidate speedup or device I/O estimate.
+
+## Paired bounded verification
+
+The same full fixture compared `dbc31d9` with the bounded reader on the ARM64 Linux configuration above. Five alternating pairs per case verified all 40 worker results. The table shows process high-water ranges and median total times. Each candidate slice retained exactly 4,096 bytes, including when all four vectors were live.
+
+| Corpus | Slices | VmHWM before (KiB) | VmHWM after (KiB) | Median ms before / after | Median rchar before / after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Random | 1 | 18364–18368 | 2816–2852 | 53.35 / 52.82 | 16842753 / 16842753 |
+| Random | 4 | 67512–67556 | 2932–2968 | 213.74 / 210.96 | 67198977 / 67198977 |
+| Repeated | 1 | 18276 | 2204–2212 | 53.52 / 27.60 | 16781313 / 790529 |
+| Repeated | 4 | 67452–67456 | 2188–2336 | 215.19 / 108.92 | 67125249 / 2375681 |
+
+Cold verification still hashes every logical byte in order. Repeated physical windows can reuse the immediately preceding verified scratch contents. Random data still requires reading the whole payload. This fixture measures Store calls without transport buffers.

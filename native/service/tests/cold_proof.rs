@@ -82,7 +82,7 @@ fn verifies_large_repeated_and_distinct_objects_and_keeps_cold_ranges_small() {
     let dir = PrivateDir::new();
     let mut store = open_store(&dir.0).unwrap();
     let repeated = vec![0x5a; LARGE];
-    let distinct = distinct_data(LARGE, 0xc01d_5eed_16);
+    let distinct = distinct_data(LARGE, 0x00c0_1d5e_ed16);
     let repeated_key = key(&repeated);
     let distinct_key = key(&distinct);
     store.put(repeated_key, &repeated).unwrap();

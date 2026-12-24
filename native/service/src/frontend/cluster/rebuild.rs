@@ -45,7 +45,7 @@ fn copy(source: &Store, target: &mut Store, group: usize, history: &[Placement])
         let data = source
             .get(entry.digest, entry.size)?
             .ok_or("missing source object")?;
-        if target.get(entry.digest, entry.size)?.is_none() {
+        if !target.verify(entry.digest, entry.size)? {
             target.put(entry.digest, &data)?;
             copied += 1;
         }
@@ -77,9 +77,9 @@ fn scan_action_dependencies(
 }
 
 fn verify_action_dependency(target: &Store, (key, size): Dependency) -> Result<()> {
-    target
-        .get(key, size)?
-        .ok_or("missing action dependency on rebuilt shard")?;
+    if !target.verify(key, size)? {
+        return Err("missing action dependency on rebuilt shard".into());
+    }
     Ok(())
 }
 
@@ -236,7 +236,7 @@ fn run_rebuild(dir: &str, port: u16, sources: [&str; 2], dest: &str) -> Result<(
     }
     let mut checked = 0;
     scan(&target, |entry| {
-        if entry.kind != Kind::Cas || target.get(entry.digest, entry.size)?.is_none() {
+        if entry.kind != Kind::Cas || !target.verify(entry.digest, entry.size)? {
             return Err("replacement verification failed".into());
         }
         checked += 1;

@@ -28,15 +28,20 @@ impl Segment {
         let mut output = Vec::with_capacity(range.len());
         let mut object_hash = Sha256::new();
         let mut object_offset = 0;
+        let mut previous: &[Location] = &[];
         for (window, len) in windows(locations) {
             let bytes = &mut scratch[..len];
-            self.file.read_exact_at(bytes, window[0].offset)?;
-
-            let mut chunk_offset = 0;
-            for loc in window {
-                let end = chunk_offset + loc.len as usize;
-                verify_chunk(&bytes[chunk_offset..end], loc)?;
-                chunk_offset = end;
+            // Scratch still holds the previous verified window. Reuse it
+            // only for identical extents and hash it at every logical position.
+            if window != previous {
+                self.file.read_exact_at(bytes, window[0].offset)?;
+                let mut chunk_offset = 0;
+                for loc in window {
+                    let end = chunk_offset + loc.len as usize;
+                    verify_chunk(&bytes[chunk_offset..end], loc)?;
+                    chunk_offset = end;
+                }
+                previous = window;
             }
             object_hash.update(&*bytes);
 

@@ -642,12 +642,28 @@ impl Store {
         self.get_range(key, size, 0..size as usize)
     }
 
+    /// Verify every payload byte without retaining the object. This bypasses
+    /// warm range proofs and is suitable for stopped maintenance scans.
+    pub fn verify(&self, key: Key, size: u64) -> io::Result<bool> {
+        Ok(self.read_object(key, size, 0..0, true)?.is_some())
+    }
+
     /// A cold manifest must authenticate the whole object before serving a slice.
     pub fn get_range(
         &self,
         key: Key,
         size: u64,
         range: std::ops::Range<usize>,
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.read_object(key, size, range, false)
+    }
+
+    fn read_object(
+        &self,
+        key: Key,
+        size: u64,
+        range: std::ops::Range<usize>,
+        verify_only: bool,
     ) -> io::Result<Option<Vec<u8>>> {
         if range.start > range.end || range.end as u64 > size {
             return Err(Error::new(ErrorKind::InvalidInput, "invalid blob range"));
@@ -696,6 +712,12 @@ impl Store {
             }
             locations.push(loc);
         }
+        if verify_only {
+            return self
+                .payload
+                .read_verified_range(&locations, bytes as usize, key, range)
+                .map(Some);
+        }
         // Lengths determine which chunks cover a range. Bind them even
         // when the ordered hashes match and total length is unchanged.
         let mut proof = Sha256::new()
@@ -729,6 +751,15 @@ impl Store {
             }
             let data = self.payload.read_many(&touched[..count], end - base)?;
             return Ok(Some(trim_range(data, range.start - base..range.end - base)));
+        }
+        // Only trade coalescing for bounded scratch if the omitted bytes
+        // cover at least a full verification window.
+        if !hit && size - range.len() >= 1 << 20 {
+            let data = self
+                .payload
+                .read_verified_range(&locations, size, key, range)?;
+            *slot.lock().map_err(|_| corrupt())? = Some(proof);
+            return Ok(Some(data));
         }
         let data = self.payload.read_many(&locations, size)?;
         if !hit {

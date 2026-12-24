@@ -189,7 +189,7 @@ fn migrate(
         scan(target, |entry| {
             if entry.kind != Kind::Cas
                 || next.route(&entry.digest) != new_group
-                || target.get(entry.digest, entry.size)?.is_none()
+                || !target.verify(entry.digest, entry.size)?
             {
                 return Err("migration verification failed".into());
             }
