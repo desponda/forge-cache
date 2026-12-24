@@ -3,10 +3,12 @@
 mod actions;
 mod cas;
 mod growth;
+mod health;
 mod members;
 mod placement;
 mod prefill;
 pub(crate) use growth::{grow, inspect, plan};
+pub(crate) use health::health;
 use placement::Placement;
 pub(crate) use prefill::prefill;
 mod rebuild;

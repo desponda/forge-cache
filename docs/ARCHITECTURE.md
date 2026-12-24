@@ -49,3 +49,7 @@ An [index commit error](VERIFICATION.md#index-sync-failures) makes the published
 Opening the segment alone cannot detect lost data. Keep the authoritative index and segment together.
 
 Run `cargo test --locked` in `native/` for the segment and HTTP fixture. Follow the [Rust service checks](VERIFICATION.md#rust-reapi-service) for redb and gRPC. These tests do not establish power-loss safety.
+
+## Owner observation
+
+The inventory captures admission charges and limits at the same revision. Treat sampled file lengths separately from quota and device allocation. The [health command](HEALTH.md) uses committed placement and pinned owner identities independently of the router. It leaves routing and repair state unchanged.

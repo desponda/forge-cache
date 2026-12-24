@@ -1,10 +1,24 @@
 Wait for the single cache pod and forward the loopback gRPC listener.
 
-  kubectl -n {{ .Release.Namespace }} rollout status statefulset/forge-{{ .Release.Name }}
+  kubectl -n {{ .Release.Namespace }} rollout status statefulset/forge-{{ .Release.Name }} --timeout=5m
   kubectl -n {{ .Release.Namespace }} port-forward --address 127.0.0.1 pod/forge-{{ .Release.Name }}-0 9092:9092
 
 In your Bazel workspace run
   bazel build --remote_cache=grpc://127.0.0.1:9092 //...
+{{ if .Values.inventory.enabled }}
+Forward local inventory in a separate terminal.
 
-Keep this volume separate from older Node releases.
-Use only trusted clients. Keep the volume when removing the release.
+  kubectl -n {{ .Release.Namespace }} port-forward --address 127.0.0.1 pod/forge-{{ .Release.Name }}-0 {{ .Values.inventory.port }}:{{ .Values.inventory.port }}
+  curl --fail http://127.0.0.1:{{ .Values.inventory.port }}/metrics
+{{ end }}
+If the rollout stalls, inspect the pod, its claim and the cache logs.
+
+  kubectl -n {{ .Release.Namespace }} describe pod forge-{{ .Release.Name }}-0
+  kubectl -n {{ .Release.Namespace }} get pvc {{ default (printf "data-forge-%s-0" .Release.Name) .Values.storage.existingClaim }}
+  kubectl -n {{ .Release.Namespace }} logs forge-{{ .Release.Name }}-0 -c cache
+  kubectl -n {{ .Release.Namespace }} logs forge-{{ .Release.Name }}-0 -c cache --previous
+{{ if .Values.storage.requireExistingStore }}
+  kubectl -n {{ .Release.Namespace }} logs forge-{{ .Release.Name }}-0 -c require-existing-store
+{{ end }}
+Keep this volume separate from older Node releases and dedicated to one owner.
+Use only trusted clients. Keep the claim when removing the release.

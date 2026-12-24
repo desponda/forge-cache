@@ -3,6 +3,11 @@
   "type": "object",
   "additionalProperties": false,
   "definitions": {
+    "dnsSubdomain": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$"
+    },
     "resourceList": {
       "type": "object",
       "additionalProperties": false,
@@ -13,7 +18,7 @@
       }
     }
   },
-  "required": ["image", "cache", "storage", "resources", "nodeSelector", "tolerations"],
+  "required": ["image", "cache", "inventory", "storage", "probes", "resources", "nodeSelector", "tolerations"],
   "properties": {
     "image": {
       "type": "object",
@@ -22,27 +27,49 @@
       "properties": {
         "ref": {"type": "string", "pattern": "^[^\\s]+$"},
         "pullPolicy": {"enum": ["Never", "IfNotPresent", "Always"]},
-        "pullSecrets": {"type": "array", "items": {"type": "string", "minLength": 1}}
+        "pullSecrets": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/definitions/dnsSubdomain"}}
       }
     },
     "cache": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["maxMiB", "maxObjects", "maxParts"],
+      "required": ["maxMiB", "maxObjects", "maxParts", "retention"],
       "properties": {
         "maxMiB": {"type": "integer", "minimum": 1, "maximum": 8589934591},
         "maxObjects": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
-        "maxParts": {"type": "integer", "minimum": 1, "maximum": 9007199254740991}
+        "maxParts": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "retention": {"enum": ["off", "fifo", "second-chance"]}
+      }
+    },
+    "inventory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "port", "trackOwners"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "port": {"type": "integer", "minimum": 1024, "maximum": 65535, "not": {"const": 9092}},
+        "trackOwners": {"type": "boolean"}
       }
     },
     "storage": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["size", "className", "existingClaim"],
+      "required": ["size", "className", "existingClaim", "accessMode", "reserveMiB", "requireExistingStore"],
       "properties": {
         "size": {"type": "string", "pattern": "^[1-9][0-9]{0,9}(Mi|Gi|Ti)$"},
-        "className": {"type": "string"},
-        "existingClaim": {"type": "string"}
+        "className": {"anyOf": [{"const": ""}, {"$ref": "#/definitions/dnsSubdomain"}]},
+        "existingClaim": {"anyOf": [{"const": ""}, {"$ref": "#/definitions/dnsSubdomain"}]},
+        "accessMode": {"enum": ["ReadWriteOnce", "ReadWriteOncePod"]},
+        "reserveMiB": {"type": "integer", "minimum": 1, "maximum": 8796093022207},
+        "requireExistingStore": {"type": "boolean"}
+      }
+    },
+    "probes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["startupFailureThreshold"],
+      "properties": {
+        "startupFailureThreshold": {"type": "integer", "minimum": 0, "maximum": 720}
       }
     },
     "resources": {
@@ -55,6 +82,19 @@
       "properties": {"kubernetes.io/os": {"enum": ["linux"]}},
       "additionalProperties": {"type": "string"}
     },
-    "tolerations": {"type": "array", "items": {"type": "object"}}
+    "tolerations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {"type": "string"},
+          "operator": {"enum": ["", "Exists", "Equal"]},
+          "value": {"type": "string"},
+          "effect": {"enum": ["", "NoSchedule", "PreferNoSchedule", "NoExecute"]},
+          "tolerationSeconds": {"type": "integer", "minimum": 0}
+        }
+      }
+    }
   }
 }

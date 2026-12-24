@@ -31,15 +31,60 @@
       <span id="revision" hidden>Snapshot <code id="snapshot"></code></span>
     </div>
     <p id="problem" role="alert" hidden></p>
-    <dl aria-label="Snapshot totals">
-      <div><dt>CAS objects</dt><dd id="objects">—</dd></div>
-      <div><dt>Action results</dt><dd id="actions">—</dd></div>
-      <div><dt>Unique chunks</dt><dd id="chunks">—</dd></div>
-      <div><dt>Segment extent</dt><dd id="segmentBytes">—</dd></div>
-      <div><dt>Action data</dt><dd id="actionBytes">—</dd></div>
-    </dl>
-    <p class="occupancy">Segment extent includes <strong id="indexedBytes">—</strong> of indexed chunks
-      and <strong id="gapBytes">—</strong> of gaps.</p>
+    <section id="capacity" aria-labelledby="capacity-heading" hidden>
+      <h2 id="capacity-heading">Owner capacity</h2>
+      <div class="quotas">
+        <div id="quota-bytes">
+          <h3>Admission bytes</h3>
+          <p><span class="used"></span> used / <span class="limit"></span></p>
+          <meter aria-label="Admission bytes used" min="0" max="1"></meter>
+          <p class="headroom"><span class="remaining"></span> remaining</p>
+        </div>
+        <div id="quota-objects">
+          <h3>Object slots</h3>
+          <p><span class="used"></span> used / <span class="limit"></span></p>
+          <meter aria-label="Object slots used" min="0" max="1"></meter>
+          <p class="headroom"><span class="remaining"></span> remaining</p>
+        </div>
+        <div id="quota-parts">
+          <h3>Part slots</h3>
+          <p><span class="used"></span> used / <span class="limit"></span></p>
+          <meter aria-label="Part slots used" min="0" max="1"></meter>
+          <p class="headroom"><span class="remaining"></span> remaining</p>
+        </div>
+      </div>
+      <p id="segment-recovery" role="alert" hidden>Segment writes require recovery.</p>
+      <div class="breakdown">
+        <div>
+          <h3>Index counts</h3>
+          <dl>
+            <div><dt>CAS objects</dt><dd id="casObjects"></dd></div>
+            <div><dt>Action results</dt><dd id="actions"></dd></div>
+            <div><dt>CAS parts</dt><dd id="casParts"></dd></div>
+            <div><dt>Unique chunks</dt><dd id="uniqueChunks"></dd></div>
+          </dl>
+          <p>Each action uses one object slot and one part slot.</p>
+        </div>
+        <div>
+          <h3>Byte charges</h3>
+          <dl>
+            <div><dt>Indexed chunks</dt><dd id="indexedChunkBytes"></dd></div>
+            <div><dt>Gaps below committed end</dt><dd id="gapBytes"></dd></div>
+            <div class="subtotal"><dt>Committed segment end</dt><dd id="committedEndBytes"></dd></div>
+            <div><dt>Unpublished tail reservation</dt><dd id="tailBytes"></dd></div>
+            <div><dt>Encoded action results</dt><dd id="actionResultBytes"></dd></div>
+          </dl>
+        </div>
+        <div>
+          <h3>Observed file lengths</h3>
+          <dl>
+            <div><dt>Payload segment</dt><dd id="observedSegmentBytes"></dd></div>
+            <div><dt>Metadata index</dt><dd id="observedIndexBytes"></dd></div>
+          </dl>
+          <p>Sampled separately when opening the snapshot. Check the filesystem for free space.</p>
+        </div>
+      </div>
+    </section>
     <section aria-labelledby="entries">
       <div class="bar toolbar">
         <h2 id="entries">Artifacts</h2>
@@ -59,7 +104,7 @@
         <button type="button" id="next" disabled>Next</button>
       </nav>
     </section>
-    <p id="legend">Stored value is the blob or encoded action result size. Action keys include the input digest size. Gaps exclude unpublished tails. Compaction may reclaim only part of this space. This metadata view does not verify payloads. Load new pages within 30 seconds of opening a snapshot. Navigation keeps the last 16 pages.</p>
+    <p id="legend">Stored value is the blob or encoded action result size. Action keys include the input digest size. This metadata view does not verify payloads. Load new pages within 30 seconds of opening a snapshot. Navigation keeps the last 16 pages.</p>
     <div id="feedback" role="status"></div>
   </main>
   <template id="entry">

@@ -5,6 +5,7 @@ use super::{
 };
 use redb::{ReadableTable, ReadableTableMetadata, TableError};
 use std::io::{self, Error, ErrorKind};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -29,11 +30,62 @@ pub struct Summary {
     pub objects: u64,
     pub chunks: u64,
     pub actions: u64,
+    pub cas_parts: u64,
     pub action_bytes: u64,
     /// Highest indexed end. May include interior holes and excludes unpublished tails.
     pub committed_end: u64,
     /// Sum of distinct indexed chunk lengths, when accounting is enabled.
     pub indexed_bytes: Option<u64>,
+    /// Reservation beyond the committed end, including uncertain writes.
+    pub tail_bytes: u64,
+    pub segment_writable: bool,
+    pub bytes_quota: Quota,
+    pub objects_quota: Quota,
+    pub parts_quota: Quota,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quota {
+    pub limit: u64,
+    pub used: u64,
+    pub remaining: u64,
+}
+
+impl Quota {
+    fn new(limit: u64, used: u64) -> io::Result<Self> {
+        Ok(Self {
+            limit,
+            used,
+            remaining: limit.checked_sub(used).ok_or_else(corrupt)?,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct InventoryFiles {
+    pub(super) segment: PathBuf,
+    pub(super) index: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileLengths {
+    pub segment: Option<u64>,
+    pub index: Option<u64>,
+}
+
+impl InventoryFiles {
+    /// Sample apparent lengths at the owner's private store paths. Call outside
+    /// the store lock. These observations are independent of the redb revision.
+    pub fn observe(&self) -> FileLengths {
+        fn length(path: &Path) -> Option<u64> {
+            let metadata = path.metadata().ok()?;
+            metadata.is_file().then_some(metadata.len())
+        }
+        FileLengths {
+            segment: length(&self.segment),
+            index: length(&self.index),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -67,6 +119,10 @@ fn cas_entry(key: Key, value: (u32, &[u8])) -> io::Result<Entry> {
 }
 
 impl Store {
+    pub fn inventory_files(&self) -> &InventoryFiles {
+        &self.inventory_files
+    }
+
     /// Up to 128 CAS digests in ascending order, strictly after the supplied key.
     /// Each call sees one fresh revision. The key may have disappeared, and
     /// insertions at or before it require a new pass to discover.
@@ -140,17 +196,32 @@ impl Store {
             .ok_or_else(corrupt)?
             .value();
         let (count, action_bytes) = action_usage(&usage)?;
+        let segment_end = self.payload.len();
+        let object_count = objects.len().map_err(Error::other)?;
+        let all_objects = object_count.checked_add(count).ok_or_else(corrupt)?;
         let summary = Summary {
-            objects: objects.len().map_err(Error::other)?,
+            objects: object_count,
             chunks: tx
                 .open_table(CHUNKS)
                 .map_err(Error::other)?
                 .len()
                 .map_err(Error::other)?,
             actions: count,
+            cas_parts: parts,
             action_bytes,
             committed_end,
             indexed_bytes: self.indexed_bytes,
+            tail_bytes: segment_end.checked_sub(committed_end).ok_or_else(corrupt)?,
+            segment_writable: self.payload.ensure_writable().is_ok(),
+            bytes_quota: Quota::new(
+                self.max_bytes,
+                segment_end.checked_add(action_bytes).ok_or_else(corrupt)?,
+            )?,
+            objects_quota: Quota::new(self.max_objects, all_objects)?,
+            parts_quota: Quota::new(
+                self.max_parts,
+                parts.checked_add(count).ok_or_else(corrupt)?,
+            )?,
         };
         let action_count = actions
             .as_ref()
@@ -161,7 +232,9 @@ impl Store {
         if count != action_count
             || summary.objects > parts
             || summary.chunks > parts
-            || committed_end > self.payload.len()
+            || summary
+                .indexed_bytes
+                .is_some_and(|bytes| bytes > committed_end)
         {
             return Err(corrupt());
         }
@@ -192,7 +265,7 @@ impl Store {
             });
         Ok(Snapshot {
             summary,
-            remaining: summary.objects.checked_add(count).ok_or_else(corrupt)?,
+            remaining: all_objects,
             rows: Some(Box::new(blobs.chain(results))),
         })
     }
@@ -236,6 +309,14 @@ mod tests {
     use super::*;
     use crate::store::{OBJECTS, Store, cas_dir::Dir, digest};
     use std::io::ErrorKind;
+
+    fn quota(limit: u64, used: u64) -> Quota {
+        Quota {
+            limit,
+            used,
+            remaining: limit - used,
+        }
+    }
 
     #[test]
     fn cas_pages_resume_exclusively_across_new_revisions() {
@@ -357,9 +438,15 @@ mod tests {
                 objects: 1,
                 chunks: 1,
                 actions: 2,
+                cas_parts: 2,
                 action_bytes: 3,
                 indexed_bytes: None,
-                committed_end: 262144
+                committed_end: 262144,
+                tail_bytes: 0,
+                segment_writable: true,
+                bytes_quota: quota(1 << 20, 262147),
+                objects_quota: quota(8, 3),
+                parts_quota: quota(16, 4),
             }
         );
         let first = old.page(1).unwrap();
@@ -411,15 +498,69 @@ mod tests {
                 objects: 2,
                 chunks: 2,
                 actions: 3,
+                cas_parts: 3,
                 action_bytes: 11,
                 indexed_bytes: None,
-                committed_end: 262147
+                committed_end: 262147,
+                tail_bytes: 0,
+                segment_writable: true,
+                bytes_quota: quota(1 << 20, 262158),
+                objects_quota: quota(8, 5),
+                parts_quota: quota(16, 6),
             }
         );
         let all = fresh.page(32).unwrap();
         assert_eq!(all.entries.len(), 5);
         assert_eq!(all.entries[2].bytes, 10);
         assert!(!all.more);
+    }
+
+    #[test]
+    fn quotas_charge_shared_parts_and_unpublished_tail_across_reopen() {
+        const BLOCK: u64 = 256 << 10;
+        let dir = Dir::new();
+        let open = || Store::open(&dir.0, 3 * BLOCK + 12, 5, 6).unwrap();
+        let mut db = open();
+        db.enable_occupancy().unwrap();
+        let prefix = vec![7; BLOCK as usize];
+        let repeat = [prefix.as_slice(), &prefix].concat();
+        let gap = vec![8; BLOCK as usize];
+        let last = vec![9; BLOCK as usize];
+        for data in [&prefix, &repeat, &repeat, &gap, &last] {
+            db.put(digest(data), data).unwrap();
+        }
+        let action = digest(b"compile");
+        db.put_action(action, 7, b"v1").unwrap();
+        let mut pinned = db.inventory().unwrap();
+        let before = *pinned.summary();
+        assert_eq!(before.indexed_bytes, Some(3 * BLOCK));
+        assert_eq!(before.bytes_quota, quota(3 * BLOCK + 12, 3 * BLOCK + 2));
+        assert_eq!(before.objects_quota, quota(5, 5));
+        assert_eq!(before.parts_quota, quota(6, 6));
+        db.put_action(action, 7, b"next").unwrap();
+        db.evict(digest(&gap), |_| Ok(vec![])).unwrap();
+        db.payload.append(b"orphaned").unwrap();
+        assert_eq!(
+            db.put(digest(b"x"), b"x").unwrap_err().kind(),
+            ErrorKind::StorageFull
+        );
+        let after = *db.inventory().unwrap().summary();
+        assert_eq!(after.indexed_bytes, Some(2 * BLOCK));
+        assert_eq!(after.committed_end, 3 * BLOCK);
+        assert_eq!(after.tail_bytes, 8);
+        assert_eq!(after.action_bytes, 4);
+        assert_eq!(after.bytes_quota, quota(3 * BLOCK + 12, 3 * BLOCK + 12));
+        assert_eq!(after.objects_quota, quota(5, 4));
+        assert_eq!(after.parts_quota, quota(6, 5));
+        assert_eq!(db.inventory_files().observe().segment, Some(3 * BLOCK + 8));
+        assert_eq!(*pinned.summary(), before);
+        let old_action = pinned.page(32).unwrap().entries.pop().unwrap();
+        assert_eq!(old_action.bytes, 2);
+        drop(pinned);
+        drop(db);
+        let mut db = open();
+        db.enable_occupancy().unwrap();
+        assert_eq!(*db.inventory().unwrap().summary(), after);
     }
 
     #[test]
@@ -437,11 +578,18 @@ mod tests {
         );
         std::fs::write(dir.0.join("payload.v1.seg"), b"").unwrap();
         assert!(db.get(digest(b"abc"), 3).is_err());
+        let observed = db.inventory_files().observe();
+        assert_eq!(observed.segment, Some(0));
+        assert_eq!(
+            observed.index,
+            Some(dir.0.join("index.v1.redb").metadata().unwrap().len())
+        );
         assert_eq!(
             db.cas_page_after(None).unwrap().entries[0].digest,
             digest(b"abc")
         );
         let mut page = db.inventory().unwrap();
+        assert_eq!(page.summary().bytes_quota, quota(1024, 3));
         assert_eq!(page.page(1).unwrap().entries[0].digest, digest(b"abc"));
     }
 
