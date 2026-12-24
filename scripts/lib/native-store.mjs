@@ -36,7 +36,9 @@ export async function withStore(limits, run) {
     return stdout;
   }
   try {
-    await run({ dir, serve, maintenance });
+    const frontend = (ownerPort, work) =>
+      runServer([binary, 'frontend', ownerPort, '0'], dir, { PATH: process.env.PATH }, work);
+    await run({ dir, serve, maintenance, frontend });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -53,10 +55,13 @@ async function runServer([program, ...args], dir, env, work, failure) {
   for (const event of ['exit', 'SIGTERM', 'SIGINT']) process.on(event, stop);
   let cas, ac;
   try {
-    const [address] = await Promise.race([
+    const [line] = await Promise.race([
       once(lines, 'line', { signal: AbortSignal.timeout(10000) }),
       exited.then(() => { throw Error('server exited before listening'); })
     ]);
+    const [address, inventory] = line.split(' inventory=');
+    if (env.FORGE_INVENTORY_PORT) assert.match(inventory, /^127\.0\.0\.1:[1-9]\d{0,4}$/);
+    else assert.equal(inventory, undefined);
     assert.match(address, /^127\.0\.0\.1:[1-9]\d{0,4}$/);
     const connect = Service => new Service(address, grpc.credentials.createInsecure(),
       { 'grpc.enable_retries': 0 });
@@ -87,7 +92,8 @@ async function runServer([program, ...args], dir, env, work, failure) {
         assert.ok(response.data.equals(hit ? files[i].data : Buffer.alloc(0)));
       }
     }
-    await work({ pid: child.pid, put, verify, get: rpc(ac, 'getActionResult'), update: rpc(ac, 'updateActionResult') });
+    await work({ pid: child.pid, port: address.split(':')[1], inventory, put, verify,
+      read: rpc(cas, 'batchReadBlobs'), get: rpc(ac, 'getActionResult'), update: rpc(ac, 'updateActionResult') });
     if (failure) {
       const [code, signal] = await Promise.race([
         onceClosed,

@@ -207,3 +207,13 @@ Seed three distinct 256 KiB chunks, an action referring to the last chunk and an
 An unaligned fixture places 4,097 bytes and 17 bytes in three free blocks, reopens and fills a fourth block. Verify exact indexed bytes, unchanged neighbors and padding, and rejection when only partial blocks remain. The tests also cover pinned inventory, invalid sizes, tail shrink followed by append, readback failure and an error on either side of the index sync. Require a fresh ownership audit before reusing space after a failed commit.
 
 The grouped placement fixture mixes one retained chunk, two new chunks and one repeated reference. The two new chunks occupy 20,479 bytes of a 20 KiB gap. Check the remaining byte and both neighbors, even when the first chunk alone would fit at the end of the segment. Repeat with a smaller gap, too many chunks, too many bytes and a failure before or after index sync. Reopen and require either the complete new object or a miss.
+
+## Frontend read bursts
+
+Run the v1 loopback workload after the [Rust service build](#rust-reapi-service) with storage overrides unset.
+
+    node tools/frontend-bursts.mjs native/service/target/release/forge-service
+
+Use the same script for each binary. Start at least six fresh pairs, alternating binary order. Collect one JSON line per process. The script starts one storage owner with metrics and one frontend. It uploads four deterministic blobs per size (seed 42) directly to the owner. A single gRPC client sends four simultaneous singleton BatchReadBlobs calls through the frontend, rotating the key between bursts. Compare four requests for one digest with four different digests. Each cell runs four warmup bursts and 32 measured bursts. Wait for all four responses and verify their bytes before the next burst.
+
+For each size and pattern, report successful owner calls, verified bytes and the median and range of each latency percentile across trials. RPC times end on response receipt. Cell elapsed time includes client verification. The 128 samples per cell give a noisy p99. Each distinct-key cell must reach the owner 128 times. The same-key count can range from 32 to 128 depending on overlap. Check that hits equal calls and bytes equal calls times object size. These counters cover origin traffic only. This synthetic workload does not measure disk writes or predict a real build's hit rate.
