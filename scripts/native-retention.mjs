@@ -165,11 +165,18 @@ await withStore(limits('second-chance'), async ({ serve, frontend }) => {
 await withStore(limits('fifo', block), async ({ dir, serve }) => {
   const path = join(dir, 'payload.v1.seg');
   const abort = new Set([grpc.status.UNAVAILABLE, grpc.status.DATA_LOSS, grpc.status.CANCELLED]);
+  // Fencing drops the transport immediately. grpc-js can surface HTTP/2
+  // NO_ERROR before status trailers. Never accept a generic INTERNAL error.
+  const fenced = error => abort.has(error.code) || (
+    error.code === grpc.status.INTERNAL &&
+    error.details === 'Received RST_STREAM with code 0 (Call ended without gRPC status)'
+  );
+  assert.equal(fenced({ code: grpc.status.INTERNAL, details: 'storage failure' }), false);
   await serve(async ({ put }) => {
     await put([a]);
     assert.deepEqual(readFileSync(path), a.data);
     writeFileSync(path, b.data, { flag: 'r+' });
-    await assert.rejects(put([c]), error => abort.has(error.code));
+    await assert.rejects(put([c]), fenced);
   }, [], /retention state unavailable, restart required/);
   assert.deepEqual(readFileSync(path), b.data);
   writeFileSync(path, a.data, { flag: 'r+' });

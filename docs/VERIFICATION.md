@@ -727,3 +727,9 @@ Require exact original bytes across repeated chunks and a short tail. Alter orde
 Measure owner process I/O using [range replay](RANGE_LOAD.md) and [retention write cost](WRITE_COST.md).
 
 The [cluster wire fixture](RANGE_WIRE.md) checks router requests and response sizes using synthetic peers.
+
+## Retention fence transport race
+
+When a victim fails verification the owner drops its server immediately. The client may see a status or an HTTP/2 NO_ERROR reset without status trailers. In the latter case the retention fixture recognizes only the exact grpc-js reset diagnostic. It still requires process exit code 1 within five seconds, the retention fence diagnostic, unchanged segment contents and the original object after restoration and reopen. A generic INTERNAL error fails the fixture.
+
+Linux verification has a 25-minute outer deadline after a ten-minute run expired during Bazel replay. Per-command deadlines and the Windows job limit remain unchanged.
