@@ -86,6 +86,9 @@ export class Store {
       this.#sql('UPDATE counters SET revision=revision+1,inserted=inserted+?').run(added);
     },true);
   }
+  hasBlob(key,bytes) {
+    return !!this.#sql("SELECT 1 FROM objects WHERE kind='cas' AND key=? AND bytes=?").get(key,bytes);
+  }
   get(kind,key) {
     return this.#transaction(()=>{
       const row = this.#sql('SELECT * FROM objects WHERE kind=? AND key=?').get(kind,key);
