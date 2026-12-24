@@ -1,0 +1,127 @@
+use super::*;
+use failed_sync::{Timing, inject};
+
+const BLOCK: u64 = 256 << 10;
+
+fn decode(data: &[u8]) -> io::Result<Vec<(Key, u64)>> {
+    Ok(vec![(data.try_into().unwrap(), BLOCK)])
+}
+
+#[test]
+fn failed_publication_after_reclamation_never_revives_the_victim() {
+    for tail in [false, true] {
+        for timing in [Timing::Before, Timing::After] {
+            recover_publication(tail, timing);
+        }
+    }
+}
+
+fn recover_publication(tail: bool, timing: Timing) {
+    let dir = Dir::new();
+    let path = dir.0.join("payload.v1.seg");
+    let open = || Store::open(&dir.0, 4 * BLOCK + 32, 8, 8).unwrap();
+    let block = |byte: u8| vec![byte; BLOCK as usize];
+    let prefix = block(1);
+    let survivor = block(8);
+    // All three manifests reference the pinned prefix and two private chunks.
+    let object = |byte: u8| [prefix.clone(), block(byte), block(byte + 1)].concat();
+    let victim = object(2);
+    let incoming = object(4);
+    let reuse = object(6);
+    let old = digest(&victim);
+    let new = digest(&incoming);
+    let action = digest(b"action");
+    let mut db = open();
+    db.put(digest(&prefix), &prefix).unwrap();
+    let order = if tail {
+        [&survivor, &victim]
+    } else {
+        [&victim, &survivor]
+    };
+    for data in order {
+        db.put(digest(data), data).unwrap();
+    }
+    db.put_action(action, 6, &digest(&prefix)).unwrap();
+    let fault = inject(&mut db, &dir.0);
+    db.enable_ownership_with_actions(decode).unwrap();
+
+    // The first two index syncs commit the eviction. Fail publication only
+    // after both replacement chunks have been written into the freed space.
+    fault.arm(3, timing);
+    assert!(db.put_with_reclamation(new, &incoming, [old]).is_err());
+    assert!(fault.fired());
+    assert!(db.owners.is_none());
+    assert!(db.indexed_bytes.is_none());
+    assert!(db.get_action(action, 6).is_err());
+    assert!(db.inventory().is_err());
+    assert!(db.trim().is_err());
+    assert!(
+        db.put_with_reclamation(digest(&reuse), &reuse, [new])
+            .is_err()
+    );
+    drop(db);
+
+    let physical = |data: &[u8]| {
+        let private = &data[BLOCK as usize..];
+        if tail {
+            [&prefix[..], &survivor, private].concat()
+        } else {
+            [&prefix[..], private, &survivor].concat()
+        }
+    };
+    assert!(std::fs::read(&path).unwrap() == physical(&incoming));
+
+    let check = |db: &Store, active: Option<Key>| {
+        for data in [&prefix, &survivor] {
+            assert!(db.get(digest(data), BLOCK).unwrap().as_ref() == Some(data));
+        }
+        for data in [&victim, &incoming, &reuse] {
+            let key = digest(data);
+            let present = active == Some(key);
+            assert!(db.get(key, 3 * BLOCK).unwrap().as_ref() == present.then_some(data));
+            assert_eq!(db.ownership(key).unwrap().is_some(), present);
+        }
+        assert_eq!(db.get_action(action, 6).unwrap().unwrap(), digest(&prefix));
+        let owner = db.ownership(digest(&prefix)).unwrap().unwrap();
+        assert_eq!(owner.dependent_actions, Some(1));
+        let replacement = u64::from(active.is_some());
+        assert_eq!(owner.exclusive_bytes, (1 - replacement) * BLOCK);
+        let audit = db.audit(None).unwrap();
+        assert_eq!((audit.actions, audit.action_bytes), (1, 32));
+        assert_eq!(audit.parts, 2 + 3 * replacement);
+        assert_eq!(audit.indexed_bytes, (2 + 2 * replacement) * BLOCK);
+        assert_eq!(
+            audit.end,
+            if tail { audit.indexed_bytes } else { 4 * BLOCK }
+        );
+    };
+
+    let mut db = open();
+    db.enable_ownership_with_actions(decode).unwrap();
+    let published = db.contains(new, 3 * BLOCK).unwrap();
+    if matches!(timing, Timing::After) {
+        assert!(published, "lost publication acknowledgement");
+    }
+    check(&db, published.then_some(new));
+    assert_eq!(
+        db.trim().unwrap(),
+        if tail && !published { 2 * BLOCK } else { 0 }
+    );
+    // Reuse the same range whether recovery found free space or a complete
+    // replacement that must first be evicted.
+    let next = digest(&reuse);
+    let placement = db.put_with_reclamation(next, &reuse, [new]).unwrap();
+    let expected = match (published, tail) {
+        (false, _) => Placement::Stored,
+        (true, true) => Placement::Tail(new),
+        (true, false) => Placement::Gap(new),
+    };
+    assert_eq!(placement, expected);
+    check(&db, Some(next));
+    drop(db);
+
+    let mut db = open();
+    db.enable_ownership_with_actions(decode).unwrap();
+    check(&db, Some(next));
+    assert!(std::fs::read(path).unwrap() == physical(&reuse));
+}

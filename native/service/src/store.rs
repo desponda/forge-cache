@@ -11,6 +11,16 @@ use std::path::Path;
 use std::sync::Mutex;
 
 type Key = [u8; 32];
+
+/// Outcome of a bounded admission attempt. Tail and Gap identify the removed object.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Placement {
+    Stored,
+    Tail(Key),
+    Gap(Key),
+    Full,
+}
+
 pub const OBJECT_LIMIT: usize = 16 << 20;
 // Logical length followed by ordered 32-byte chunk keys, including repeats.
 const OBJECTS: TableDefinition<&Key, (u32, &[u8])> = TableDefinition::new("objects");
@@ -254,6 +264,26 @@ impl Store {
         self.admit(&[(key, data)], gap)?.remove(0)
     }
 
+    fn verify_reused(&self, hash: Key, part: &[u8], (offset, len): (u64, u32)) -> io::Result<()> {
+        if let Some(owners) = &self.owners {
+            let end = offset.checked_add(u64::from(len)).ok_or_else(corrupt)?;
+            owners
+                .refs
+                .get(&end)
+                .ok_or_else(corrupt)?
+                .check(hash, len)?;
+        }
+        if self.payload.read(&Location {
+            offset,
+            len,
+            digest: hash,
+        })? != part
+        {
+            return Err(corrupt());
+        }
+        Ok(())
+    }
+
     fn admit(
         &mut self,
         items: &[(Key, &[u8])],
@@ -340,23 +370,7 @@ impl Store {
                         continue;
                     }
                     if let Some(chunk) = chunks.get(&hash).map_err(Error::other)? {
-                        let (offset, len) = chunk.value();
-                        if let Some(owners) = &self.owners {
-                            let end = offset.checked_add(u64::from(len)).ok_or_else(corrupt)?;
-                            owners
-                                .refs
-                                .get(&end)
-                                .ok_or_else(corrupt)?
-                                .check(hash, len)?;
-                        }
-                        if self.payload.read(&Location {
-                            offset,
-                            len,
-                            digest: hash,
-                        })? != part
-                        {
-                            return Err(corrupt());
-                        }
+                        self.verify_reused(hash, part, chunk.value())?;
                     } else {
                         unique_bytes += part.len() as u64;
                         if gap.is_none() && unique_bytes > limit.saturating_sub(end) {

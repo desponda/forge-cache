@@ -963,3 +963,6 @@ fn failed_compaction_sync_recovers_one_complete_layout() {
         }
     }
 }
+
+#[path = "tests/admission_fault.rs"]
+mod admission_fault;

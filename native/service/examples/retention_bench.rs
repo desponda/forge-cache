@@ -1,6 +1,6 @@
-//! Offline retention v1 and shared-chunk v2. Run each policy with a fresh private directory.
+//! Offline retention v1/v2 and tracked replacement v3. Use a fresh private directory per policy.
 //! Admitted bytes are logical. Trace segment pwrite64 separately for syscall bytes.
-use forge_service::store::Store;
+use forge_service::store::{Placement, Store};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, env, fs, io, path::Path, sync::LazyLock};
@@ -155,6 +155,10 @@ struct Counts {
     fragmented_rejections: u64,
     evictions: u64,
     rotations: u64,
+    attempts: u64,
+    tail: u64,
+    gap: u64,
+    bypasses: u64,
 }
 
 fn victim(queue: &mut Queue, counts: &mut Counts) -> u8 {
@@ -170,8 +174,53 @@ fn victim(queue: &mut Queue, counts: &mut Counts) -> u8 {
     unreachable!()
 }
 
+// Drive candidate selection lazily so an ordinary admission never ages the queue.
+// Keep the last candidate pending until the store accepts it or requests another.
+fn admit_tracked(
+    db: &mut Store,
+    id: u8,
+    data: &[u8],
+    queue: &mut Queue,
+    counts: &mut Counts,
+) -> io::Result<bool> {
+    let layout = Layout::Shared;
+    let mut pending = None;
+    let candidates = (0..queue.len()).map(|_| {
+        if let Some(old) = pending.take() {
+            queue.push_back((old, false));
+        }
+        let old = victim(queue, counts);
+        pending = Some(old);
+        counts.attempts += 1;
+        layout.key(old)
+    });
+    let result = db.put_with_reclamation(layout.key(id), data, candidates)?;
+    match result {
+        Placement::Stored => assert!(pending.is_none()),
+        Placement::Full => {
+            if let Some(old) = pending {
+                queue.push_back((old, false));
+            }
+            assert!(db.get(layout.key(id), layout.size(id))?.is_none());
+            counts.bypasses += 1;
+            return Ok(false);
+        }
+        Placement::Tail(key) | Placement::Gap(key) => {
+            let old = pending.unwrap();
+            assert_eq!(layout.key(old), key);
+            assert_eq!(layout.fanout(old), 0);
+            assert!(db.get(key, layout.size(old))?.is_none());
+            counts.evictions += 1;
+            counts.tail += u64::from(matches!(result, Placement::Tail(_)));
+            counts.gap += u64::from(matches!(result, Placement::Gap(_)));
+        }
+    }
+    Ok(true)
+}
+
 fn admit(
     layout: Layout,
+    tracked: bool,
     dir: &Path,
     mut db: Store,
     id: u8,
@@ -182,46 +231,55 @@ fn admit(
     let (slots, payload) = layout.capacity();
     let decoder = layout.decoder();
     for _ in 0..=queue.len() {
-        db.enable_ownership_with_actions(decoder)?;
+        if !tracked {
+            db.enable_ownership_with_actions(decoder)?;
+        }
         let live = layout.live(queue);
-        let missing = layout.missing(queue, id);
+        let fits = live + layout.missing(queue, id) <= payload;
         assert_eq!(db.inventory()?.summary().indexed_bytes, Some(live));
-        match db.put_reusing_gap(layout.key(id), &data) {
-            Ok(()) => {
-                assert_eq!(
-                    db.inventory()?.summary().indexed_bytes,
-                    Some(live + missing)
-                );
-                for i in 0..layout.fanout(id) {
-                    db.put_action(action(id, i), 1, &[id; 32])?;
-                }
-                assert!(queue.len() < slots);
-                queue.push_back((id, false));
-                counts.admitted_bytes += layout.size(id);
-                counts.new_chunk_bytes += missing;
+        if tracked {
+            let attempts = counts.attempts;
+            let stored = admit_tracked(&mut db, id, &data, queue, counts)?;
+            if fits && counts.attempts != attempts {
+                counts.fragmented_rejections += 1;
+            }
+            if !stored {
                 return Ok(db);
             }
-            Err(e) if e.kind() == io::ErrorKind::StorageFull => {}
-            Err(e) => return Err(e),
+        } else if let Err(e) = db.put_reusing_gap(layout.key(id), &data) {
+            if e.kind() != io::ErrorKind::StorageFull {
+                return Err(e);
+            }
+            counts.fragmented_rejections += u64::from(fits);
+            // Offline eviction requires a freshly opened, exclusive store.
+            drop(db);
+            db = layout.open(dir)?;
+            let old = victim(queue, counts);
+            let (invalidated, _) = db
+                .evict(layout.key(old), decoder)?
+                .expect("resident victim");
+            assert_eq!(invalidated, u64::from(layout.fanout(old)));
+            for i in 0..layout.fanout(old).max(1) {
+                assert!(db.get_action(action(old, i), 1)?.is_none());
+            }
+            assert!(db.get(layout.key(old), layout.size(old))?.is_none());
+            counts.evictions += 1;
+            counts.invalidations += invalidated;
+            continue;
         }
-        if live + missing <= payload {
-            counts.fragmented_rejections += 1;
+        let missing = layout.missing(queue, id);
+        assert_eq!(
+            db.inventory()?.summary().indexed_bytes,
+            Some(layout.live(queue) + missing)
+        );
+        for i in 0..layout.fanout(id) {
+            db.put_action(action(id, i), 1, &[id; 32])?;
         }
-
-        // Offline eviction requires a freshly opened, exclusive store.
-        drop(db);
-        db = layout.open(dir)?;
-        let old = victim(queue, counts);
-        let (invalidated, _) = db
-            .evict(layout.key(old), decoder)?
-            .expect("resident victim");
-        assert_eq!(invalidated, u64::from(layout.fanout(old)));
-        for i in 0..layout.fanout(old).max(1) {
-            assert!(db.get_action(action(old, i), 1)?.is_none());
-        }
-        assert!(db.get(layout.key(old), layout.size(old))?.is_none());
-        counts.evictions += 1;
-        counts.invalidations += invalidated;
+        assert!(queue.len() < slots);
+        queue.push_back((id, false));
+        counts.admitted_bytes += layout.size(id);
+        counts.new_chunk_bytes += missing;
+        return Ok(db);
     }
     unreachable!()
 }
@@ -265,15 +323,19 @@ fn verify(layout: Layout, mut db: Store, queue: &Queue) -> io::Result<Vec<u8>> {
 
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().collect();
-    let (policy, dir, layout) = match args.as_slice() {
-        [_, policy, dir] => (policy, dir, Layout::Unique),
-        [_, policy, dir, mode] if mode == "shared" => (policy, dir, Layout::Shared),
-        _ => panic!("expected fifo|second-chance DIR [shared]"),
+    let (policy, dir, layout, tracked) = match args.as_slice() {
+        [_, policy, dir] => (policy, dir, Layout::Unique, false),
+        [_, policy, dir, mode] if mode == "shared" => (policy, dir, Layout::Shared, false),
+        [_, policy, dir, mode] if mode == "tracked" => (policy, dir, Layout::Shared, true),
+        _ => panic!("expected fifo|second-chance DIR [shared|tracked]"),
     };
     assert!(matches!(policy.as_str(), "fifo" | "second-chance"));
     let dir = Path::new(dir);
     assert!(fs::read_dir(dir)?.next().is_none(), "expected empty DIR");
     let mut db = layout.open(dir)?;
+    if tracked {
+        db.enable_ownership_with_actions(layout.decoder())?;
+    }
     let mut queue = Queue::with_capacity(layout.capacity().0);
     let mut digest = Sha256::new();
     let mut phases: Vec<Value> = Vec::new();
@@ -290,11 +352,18 @@ fn main() -> io::Result<()> {
                 c.hits += 1;
                 c.hit_bytes += layout.size(id);
             } else {
-                db = admit(layout, dir, db, id, &mut queue, &mut c)?;
+                db = admit(layout, tracked, dir, db, id, &mut queue, &mut c)?;
             }
             let summary = *db.inventory()?.summary();
             let live = layout.live(&queue);
             assert_eq!(summary.indexed_bytes, Some(live));
+            assert_eq!(summary.objects, queue.len() as u64);
+            let actions = queue
+                .iter()
+                .map(|&(k, _)| u64::from(layout.fanout(k)))
+                .sum::<u64>();
+            assert_eq!(summary.actions, actions);
+            assert_eq!(summary.action_bytes, actions * 32);
             assert_eq!(
                 summary.committed_end,
                 fs::metadata(dir.join("payload.v1.seg"))?.len()
@@ -311,14 +380,29 @@ fn main() -> io::Result<()> {
         if layout == Layout::Shared {
             report["new_chunk_bytes"] = json!(c.new_chunk_bytes);
         }
+        if tracked {
+            assert_eq!(c.invalidations, 0);
+            assert_eq!(c.tail + c.gap, c.evictions);
+            report["attempts"] = json!(c.attempts);
+            report["tail"] = json!(c.tail);
+            report["gap"] = json!(c.gap);
+            report["bypasses"] = json!(c.bypasses);
+        }
         phases.push(report);
     }
     drop(db);
     let residents = verify(layout, layout.open(dir)?, &queue)?;
+    let version = if tracked {
+        3
+    } else if layout == Layout::Shared {
+        2
+    } else {
+        1
+    };
     println!(
         "{}",
         json!({
-            "version": if layout == Layout::Shared { 2 } else { 1 }, "policy":policy,
+            "version":version, "policy":policy,
             "trace_sha256":format!("{:x}",digest.finalize()),
             "phases":phases, "residents":residents,
         })

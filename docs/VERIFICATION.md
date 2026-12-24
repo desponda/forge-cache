@@ -376,3 +376,25 @@ Two ARM64 Linux release runs on tmpfs matched the independent model exactly. The
 | Second chance | 44 | 27.5 | 26.25 | 17 | 34 | 8 | 0.75 | 6 |
 
 The scan reversed part of the gain. Both policies missed all fourteen requests in that phase, but second chance placed 22 blocks versus 21 for FIFO. Across the trace it placed ten fewer blocks. This small deterministic experiment rebuilds ownership offline. It cannot predict foreground maintenance latency or savings on a real build trace.
+
+### Tracked retention v3
+
+Run on Linux from the repository root. Use a fresh temporary directory per policy, supplied by the model.
+
+    cargo test --locked --manifest-path native/service/Cargo.toml --test admission
+    cargo test --locked --manifest-path native/service/Cargo.toml --lib admission_fault
+    cargo build --locked --release --manifest-path native/service/Cargo.toml --example retention_bench
+    node scripts/retention-model.mjs native/service/target/release/examples/retention_bench tracked
+
+Replay the v2 trace and layout with [bounded replacement](decisions/0005-offline-eviction.md#bounded-replacement). Keep ownership live across requests and protect direct action dependencies. Inspect up to four candidates per pressured miss, returning rejected entries to the back with the visited bit cleared. A bypass leaves the requested blob uncached. A fragmented rejection counts a failed initial placement when aggregate free bytes suffice, even if replacement then succeeds. The independent model recomputes block reachability from survivors, models one gap cursor and compares every phase counter and the final resident IDs. The Rust runner checks the reopened store and its actions.
+
+ARM64 Linux release replay on tmpfs, 86 requests per policy.
+
+| Policy | Hits | Candidates | Tail removals | Gap removals | Bypasses | New chunk MiB | Invalidations |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| FIFO | 35 | 121 | 2 | 19 | 21 | 11.25 | 0 |
+| Second chance | 35 | 109 | 1 | 23 | 18 | 12.75 | 0 |
+
+Both saw 20 fragmented rejections and 0.75 MiB peak holes. Second chance admitted three more objects during the changed phase without gaining hits. Lower placement bytes than v2 reflect skipped admissions as well as retention. This experiment cannot isolate the effect of action protection from the candidate and space limits. It measures neither writer latency nor device writes.
+
+The tests exercise the fourth and fifth candidate boundary, repeats, last-owner loss, metadata quotas and the 64-chunk limit. Interrupt index publication before and after sync following both kinds of removal. Verify the pinned prefix, surviving payload, recovered accounting and another replacement after reopening.
