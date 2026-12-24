@@ -32,7 +32,7 @@ The run covers a fixed prefix-edit trace before replication. It exercises Store 
 
 ## Local verification
 
-The ARM64 Linux target passed the focused build and Clippy checks. A macOS ARM64 compatibility run enabled the storage crate's Unix segment implementation through a compiler wrapper and exercised real files through all eight layout and checkpoint combinations. The 32-version rows reported the following values. Linux runtime and allocation measurements are pending.
+The ARM64 Linux target passed the focused build and Clippy checks. A macOS ARM64 compatibility run enabled the storage crate's Unix segment implementation through a compiler wrapper and exercised real files through all eight layout and checkpoint combinations. The 32-version rows reported the following values. The next section records the separate Linux measurements.
 
 | Owners | Unique chunks | Segment apparent bytes | Segment allocated bytes | Index apparent bytes | Index allocated bytes |
 | ---: | ---: | ---: | ---: | ---: | ---: |

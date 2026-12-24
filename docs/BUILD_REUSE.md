@@ -13,7 +13,7 @@ cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-feat
 cmp run-1.txt run-2.txt
 ```
 
-The driver accepts only `--help` and takes no source or compiler options. It invokes `rustc -vV` once and runs 20 compilations serially. Each compiler process group has at most 30 seconds within a shared 120-second compiler budget. The driver reads at most 16 MiB plus one byte per artifact. It deletes completed stages and removes the private temporary root when it returns.
+The driver accepts only `--help` and takes no source or compiler options. It invokes `rustc -vV` once and runs 20 compilations serially. Each compiler process group has at most 30 seconds within a shared 120-second compiler budget. After termination, the driver allows up to one additional second to reap the group leader. The driver reads at most 16 MiB plus one byte per artifact. It deletes completed stages and removes the private temporary root when it returns.
 
 ## Fixture and accounting
 

@@ -300,12 +300,27 @@ fn run_compiler_group(
         // ESRCH means the group already stopped, e.g. the launcher failed.
         if error.raw_os_error() != Some(ESRCH) {
             child.kill()?;
-            child.wait()?;
+            reap_launcher(&mut child)?;
             return Err(error);
         }
     }
-    child.wait()?;
+    reap_launcher(&mut child)?;
     result
+}
+
+#[cfg(unix)]
+fn reap_launcher(child: &mut std::process::Child) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "compiler launcher did not exit after termination",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Ok(())
 }
 
 fn compile(dir: &Path, deadline: Instant, debug: u8, executable: &str) -> io::Result<()> {
