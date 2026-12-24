@@ -871,3 +871,74 @@ fn failed_tail_commit_keeps_payload_until_recovery() {
         }
     }
 }
+
+#[test]
+fn failed_compaction_sync_recovers_one_complete_layout() {
+    use failed_sync::{Timing, inject};
+
+    for nth in [1, 2] {
+        for timing in [Timing::Before, Timing::After] {
+            let dir = Dir::new();
+            let open = || Store::open(&dir.0, 20480 + 32, 8, 8).unwrap();
+            let mut db = open();
+            let hole = vec![1; 8192];
+            let kept = vec![2; 4096];
+            let first = vec![3; 4096];
+            let last = vec![4; 4096];
+            let refill = vec![5; 8192];
+            let action = digest(b"action");
+            for data in [&hole, &kept, &first, &last] {
+                db.put(digest(data), data).unwrap();
+            }
+            db.evict(digest(&hole), |_| unreachable!()).unwrap();
+            db.put_action(action, 6, &digest(&last)).unwrap();
+            let fault = inject(&mut db, &dir.0);
+            fault.arm(nth, timing);
+            assert!(db.compact().is_err());
+            assert!(fault.fired());
+
+            // Both physical copies must survive even a lost final acknowledgement.
+            let file = dir.0.join("payload.v1.seg");
+            let blocks: [&[u8]; 5] = [&last, &first, &kept, &first, &last];
+            assert_eq!(std::fs::read(&file).unwrap(), blocks.concat());
+            let check = |db: &Store| {
+                for data in [&kept, &first, &last] {
+                    assert_eq!(&db.get(digest(data), 4096).unwrap().unwrap(), data);
+                }
+                assert_eq!(db.get_action(action, 6).unwrap().unwrap(), digest(&last));
+                assert!(db.get(digest(&hole), 8192).unwrap().is_none());
+            };
+            let mut db = open();
+            let end = db.audit(None).unwrap().end;
+            let moved = end == 12288;
+            if nth == 2 && matches!(timing, Timing::After) {
+                assert!(moved);
+            }
+            {
+                let tx = db.db.begin_read().unwrap();
+                let chunks = tx.open_table(CHUNKS).unwrap();
+                let offset = |data: &[u8]| chunks.get(&digest(data)).unwrap().unwrap().value().0;
+                let layout = (offset(&first), offset(&last), end);
+                assert!(matches!(layout, (12288, 16384, 20480) | (4096, 0, 12288)));
+            }
+            check(&db);
+            assert_eq!(db.trim().unwrap(), 20480 - end);
+            assert_eq!(db.trim().unwrap(), 0);
+            if !moved {
+                assert_eq!(db.compact().unwrap(), (8192, 8192));
+                db = open();
+            }
+            db.put(digest(&refill), &refill).unwrap();
+            assert_eq!(
+                db.put(digest(b"x"), b"x").unwrap_err().kind(),
+                ErrorKind::StorageFull
+            );
+            drop(db);
+            let db = open();
+            check(&db);
+            assert_eq!(db.get(digest(&refill), 8192).unwrap().unwrap(), refill);
+            let report = db.audit(None).unwrap();
+            assert_eq!((report.end, report.parts, report.actions), (20480, 4, 1));
+        }
+    }
+}
