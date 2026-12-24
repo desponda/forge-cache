@@ -191,6 +191,7 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
         .pop()
         .ok_or("missing placement")?;
     let mut store = crate::open_local_store(dir)?;
+    membership.accept(&ports, &mut store)?;
     let (notify, failed) = tokio::sync::oneshot::channel();
     store.on_commit_failure(move || {
         let _ = notify.send(());

@@ -260,13 +260,14 @@ fn run_growth(
     if paths.len() != old + 3 {
         return Err("expected all current directories followed by three empty directories".into());
     }
+    let mut actions = open_actions(dir)?;
+    members.accept(&base, &mut actions)?;
     members.added.push((ports, weight));
     members.generation = members
         .generation
         .checked_add(1)
         .ok_or("generation exhausted")?;
     members.ports(&base)?;
-    let actions = open_actions(dir)?;
     let mut sources = Vec::new();
     for (path, id) in paths[..old].iter().zip(&members.ids) {
         let source = existing_store(path)?;
@@ -303,6 +304,7 @@ fn run_growth(
     }
     drop(history);
     members.publish(root, &base)?;
+    members.accept(&base, &mut actions)?;
     Ok((members.generation, stats))
 }
 
@@ -385,3 +387,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod recovery_tests;

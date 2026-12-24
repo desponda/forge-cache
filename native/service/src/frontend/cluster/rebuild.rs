@@ -138,7 +138,8 @@ fn run_rebuild(dir: &str, port: u16, sources: [&str; 2], dest: &str) -> Result<(
         .position(|&p| p == port)
         .ok_or("unknown member port")?;
     let group = slot / 3;
-    let actions = open_actions(dir)?;
+    let mut actions = open_actions(dir)?;
+    members.accept(&base, &mut actions)?;
     let stores = [existing_store(sources[0])?, existing_store(sources[1])?];
     let mut expected: Vec<_> = (group * 3..group * 3 + 3)
         .filter(|&i| i != slot)
@@ -185,6 +186,7 @@ fn run_rebuild(dir: &str, port: u16, sources: [&str; 2], dest: &str) -> Result<(
         .ok_or("generation exhausted")?;
     drop(history);
     members.publish(root, &base)?;
+    members.accept(&base, &mut actions)?;
     Ok((members.generation, copied))
 }
 

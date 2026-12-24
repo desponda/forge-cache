@@ -142,6 +142,7 @@ impl Store {
         let tx = self.index()?.begin_read().map_err(Error::other)?;
         use redb::TableHandle;
         member::read(&tx)?;
+        placement::read(&tx)?;
         debt::audit(&tx)?;
         let known = [
             OBJECTS.name(),
@@ -149,6 +150,7 @@ impl Store {
             USAGE.name(),
             ACTIONS.name(),
             member::MEMBER.name(),
+            placement::RECEIPT.name(),
             debt::REPAIRS.name(),
         ];
         if tx

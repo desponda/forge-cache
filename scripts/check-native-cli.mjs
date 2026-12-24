@@ -144,8 +144,14 @@ try {
   const router = await start(actions, 0, [sources.map(x => x.port).join(',')]);
   await router.stop();
   const legacy = join(root, 'legacy-actions');
-  cpSync(actions, legacy, { recursive: true });
-  unlinkSync(join(legacy, 'members.v1'));
+  const missing = join(root, 'missing-membership');
+  cpSync(actions, missing, { recursive: true });
+  unlinkSync(join(missing, 'members.v1'));
+  assert.match(await cli(['enroll', missing], 1), /missing previously accepted membership/);
+  // Create a genuine receipt-less index with the original placement layout.
+  const empty = await start(legacy);
+  await empty.stop();
+  cpSync(join(actions, 'placement.v1'), join(legacy, 'placement.v1'));
   assert.match(await cli(['enroll', legacy]), /enrolled|generation|^$/i);
   assert.match(await cli(['inspect-cluster', legacy]), /^generation=1\n/);
   const rows = [Buffer.from('reconcile-row-a'), Buffer.from('reconcile-row-b')];

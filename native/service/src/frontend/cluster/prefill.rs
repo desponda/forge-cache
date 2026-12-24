@@ -184,6 +184,16 @@ impl Pacer {
     }
 }
 
+enum Source {
+    Complete,
+    Resume([u8; 32]),
+    Deferred,
+}
+
+fn deferrable(error: &tonic::Status) -> bool {
+    super::availability::transient(error) && error.message() != "wrong storage member"
+}
+
 struct CopyJob {
     targets: Vec<Store>,
     current: Placement,
@@ -199,20 +209,48 @@ impl CopyJob {
         &mut self,
         peer: &Frontend,
         group: usize,
-        mut cursor: Option<[u8; 32]>,
-    ) -> Result<Option<[u8; 32]>> {
+        cursor: Option<[u8; 32]>,
+        defer: bool,
+    ) -> Result<Source> {
         let mut batch = Batch::default();
+        let result = self.copy_pages(peer, group, cursor, &mut batch).await;
+        // Only a remote availability error may skip a source. In particular
+        // a failed local flush must never be retried on the same store.
+        let outcome = match result {
+            Ok(Some(key)) => Source::Resume(key),
+            Ok(None) => Source::Complete,
+            Err(error)
+                if defer
+                    && error
+                        .downcast_ref::<tonic::Status>()
+                        .is_some_and(deferrable) =>
+            {
+                Source::Deferred
+            }
+            Err(error) => return Err(error),
+        };
+        batch.flush(&mut self.targets)?;
+        Ok(outcome)
+    }
+
+    async fn copy_pages(
+        &mut self,
+        peer: &Frontend,
+        group: usize,
+        mut cursor: Option<[u8; 32]>,
+        batch: &mut Batch,
+    ) -> Result<Option<[u8; 32]>> {
         loop {
             let request = ListRequest {
                 after: cursor.map_or_else(Vec::new, |key: [u8; 32]| key.to_vec()),
             };
-            let page = tokio::time::timeout(
-                Duration::from_secs(5),
+            let page = crate::frontend::forward_until(
                 MigrationClient::new(peer.unary_channel()?)
                     .max_decoding_message_size(8192)
                     .list_cas(request),
+                tokio::time::Instant::now() + Duration::from_secs(5),
             )
-            .await??
+            .await?
             .into_inner();
             if page.entries.len() > 128 || (page.more && page.entries.len() != 128) {
                 return Err("invalid migration page length".into());
@@ -243,12 +281,10 @@ impl CopyJob {
                 self.bytes += entry.size;
                 self.remaining -= 1;
                 if self.remaining == 0 || self.bytes >= 1 << 30 {
-                    batch.flush(&mut self.targets)?;
                     return Ok(cursor);
                 }
             }
             if self.pages >= 1024 || !page.more {
-                batch.flush(&mut self.targets)?;
                 return Ok(if self.pages >= 1024 {
                     cursor.or(Some([0; 32]))
                 } else {
@@ -257,6 +293,20 @@ impl CopyJob {
             }
         }
     }
+}
+
+// An exclusive cursor at the maximum key is also a lossless encoding of
+// "start the next member". Do not contact the deferred member again.
+fn advance_finished(start: usize, cursor: Option<[u8; 32]>) -> (usize, Option<[u8; 32]>) {
+    if cursor == Some([u8::MAX; 32]) {
+        (start + 1, None)
+    } else {
+        (start, cursor)
+    }
+}
+
+fn after_deferral(member: usize, member_count: usize) -> Option<(usize, [u8; 32])> {
+    (member + 1 < member_count).then_some((member, [u8::MAX; 32]))
 }
 
 pub(crate) async fn prefill(
@@ -269,6 +319,11 @@ pub(crate) async fn prefill(
     if !(1..=65536).contains(&budget) {
         return Err("expected 1..65536 objects per prefill".into());
     }
+    let defer = match crate::limit("FORGE_PREFILL_DEFER", 0)? {
+        0 => false,
+        1 => true,
+        _ => return Err("prefill defer must be 0 or 1".into()),
+    };
     let rate = crate::limit("FORGE_PREFILL_MIB_PER_SECOND", 64)?;
     if !(1..=4096).contains(&rate) {
         return Err("prefill rate must be 1..4096 MiB/s".into());
@@ -299,8 +354,10 @@ pub(crate) async fn prefill(
     let id = job.targets[0]
         .member_id()?
         .ok_or("missing stage identity")?;
-    let (start, mut cursor) = resume(first, id)?;
+    let (start, cursor) = resume(first, id)?;
+    let (start, mut cursor) = advance_finished(start, cursor);
     let mut next = None;
+    let mut deferred = 0u32;
     for (i, peer) in members
         .connect(&base)?
         .iter()
@@ -308,14 +365,36 @@ pub(crate) async fn prefill(
         .enumerate()
         .skip(start)
     {
-        if let Some(key) = job.source(peer, i / 3, cursor.take()).await? {
-            next = Some((i, key));
-            break;
+        let group = i / 3;
+        let bit = 1u32 << group;
+        match job
+            .source(peer, group, cursor.take(), defer && deferred & bit == 0)
+            .await?
+        {
+            Source::Complete => (),
+            Source::Deferred => {
+                deferred |= bit;
+                eprintln!("prefill deferred group={group} member={}", i % 3);
+                // Do not advance beyond the global page limit on failures.
+                if job.pages >= 1024 {
+                    next = after_deferral(i, job.current.weights().len() * 3);
+                    break;
+                }
+            }
+            Source::Resume(key) => {
+                next = Some((i, key));
+                break;
+            }
         }
     }
     checkpoint(first, id, next)?;
+    let extra = if defer {
+        format!(" deferred_sources={}", deferred.count_ones())
+    } else {
+        String::new()
+    };
     println!(
-        "copied={} logical_bytes={} budget_exhausted={} pages={}",
+        "copied={} logical_bytes={} budget_exhausted={} pages={}{extra}",
         budget - job.remaining,
         job.bytes,
         next.is_some(),
@@ -328,6 +407,34 @@ pub(crate) async fn prefill(
 mod tests {
     use super::*;
     use crate::cas_dir::Dir;
+
+    #[test]
+    fn deferred_final_page_cannot_starve_the_next_source() {
+        let d = Dir::new();
+        let id = [7; 32];
+        for member in 0..24 {
+            checkpoint(&d.0, id, after_deferral(member, 24)).unwrap();
+            let (index, cursor) = resume(&d.0, id).unwrap();
+            assert_eq!(advance_finished(index, cursor), ((member + 1) % 24, None));
+        }
+        assert_eq!(advance_finished(1, Some([0; 32])), (1, Some([0; 32])));
+    }
+
+    #[test]
+    fn prefill_never_defers_identity_or_integrity_failures() {
+        use tonic::Status;
+        assert!(deferrable(&Status::unavailable("owner unavailable")));
+        assert!(deferrable(&Status::deadline_exceeded("owner timed out")));
+        for error in [
+            Status::unavailable("wrong storage member"),
+            Status::data_loss("invalid frame"),
+            Status::not_found("missing"),
+            Status::unimplemented("migration disabled"),
+            Status::resource_exhausted("busy"),
+        ] {
+            assert!(!deferrable(&error));
+        }
+    }
 
     #[test]
     fn logical_rate_limits_bursts_without_banking_idle_time() {
@@ -382,3 +489,9 @@ mod tests {
         assert_eq!(resume(dir, id).unwrap(), (0, None));
     }
 }
+
+#[cfg(test)]
+mod progress_tests;
+
+#[cfg(test)]
+mod transfer_tests;
