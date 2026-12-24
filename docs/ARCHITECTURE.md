@@ -77,3 +77,7 @@ Owners, frontends and routers register SIGTERM before store initialization or co
 ## Scan-resistant RAM admission
 
 An optional [second-hit policy](RAM_ADMISSION.md) remembers up to 4,096 digest and size pairs after fully verified misses. It retains a payload only on a second verified fill while the marker survives. The default policy still admits the first verified reply when caching is enabled.
+
+## Live operator views
+
+[Repair status](REPAIR_STATUS.md) uses a local Unix socket and a bounded snapshot of the active authority. [Growth estimates](ESTIMATE.md) reuse the ordered three-owner inventory merge and placement history. File allocation and available filesystem bytes are sampled separately from revision-bound logical quota. An optional [owner reserve](SPACE.md) checks space before new writes.

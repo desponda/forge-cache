@@ -4,6 +4,8 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+The [outage matrix](MATRIX.md) now covers multiple simultaneous failures across groups. The [growth estimator](ESTIMATE.md) measures logical transfer from pinned inventories. Next measure growth and repair under simultaneous foreground load with physical device pressure.
+
 SIGTERM initiates bounded gRPC draining. Next verify actual image startup and pod termination during persistent-volume recovery. The [operations guide](OPERATIONS.md) includes maintenance and rollback checks.
 
 [Workload measurements](CLUSTER_LOAD.md) expose cold-scan pollution. Test [second-hit admission](RAM_ADMISSION.md) with larger working sets and persistent media. Exercise [weighted Bazel growth](BAZEL_GROWTH.md) through a storage restart.

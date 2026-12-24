@@ -59,6 +59,12 @@ jobs:
           node ../../scripts/native-ram-admission.mjs target/debug/forge-service
           node ../../scripts/native-health.mjs target/debug/forge-service
           node ../../scripts/native-capacity.mjs target/debug/forge-service
+          node ../../scripts/native-space.mjs target/debug/forge-service
+          node ../../scripts/native-repair-status.mjs target/debug/forge-service
+          node ../../scripts/native-estimate.mjs target/debug/forge-service
+          node ../../scripts/native-matrix.mjs target/debug/forge-service
+          node ../../scripts/native-cluster-pressure.mjs target/debug/forge-service
+          node ../../scripts/check-native-cli.mjs target/debug/forge-service
           node ../../scripts/native-cluster.mjs target/debug/forge-service
           node ../../scripts/native-reclaim.mjs target/debug/forge-service
           node ../../scripts/native-reconcile.mjs target/debug/forge-service
@@ -85,6 +91,7 @@ jobs:
           PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/check.py native/service/target/debug/forge-service --rolling-restart
           python3 -m unittest discover -s test/bazel -p "test_*.py"
           PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/check.py native/service/target/debug/forge-service --weighted-growth
+          PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/rebuild.py native/service/target/debug/forge-service
       - run: npm run replay
       - run: npm run demo
       - run: npm run benchmark -- --ci
