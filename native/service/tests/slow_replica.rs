@@ -1,8 +1,8 @@
 #![cfg(target_os = "linux")]
 //! Fault the router's upstream ByteStream at controlled frame boundaries.
 
-#[path = "../../tests/support/cas_dir.rs"]
-mod cas_dir;
+#[allow(dead_code)] // This fixture uses the shared router lifecycle.
+mod support;
 
 #[allow(dead_code, clippy::doc_lazy_continuation)] // Upstream protobuf comments.
 mod wire {
@@ -15,27 +15,24 @@ mod codec {
     pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
 }
 
-use cas_dir::Dir;
 use prost::bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::{
-    fs,
-    io::{BufRead, BufReader, Read},
-    net::{Ipv4Addr, SocketAddr},
-    os::unix::fs::PermissionsExt,
-    process::{Child, Command, Stdio},
+    net::Ipv4Addr,
+    os::unix::process::ExitStatusExt,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
-    thread,
     time::Duration,
 };
+use support::{Service, TestRoot};
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, oneshot},
-    task::JoinSet,
-    time::{Instant, timeout},
+    sync::mpsc,
+    task::{JoinSet, spawn_blocking},
+    time::{Instant, sleep, timeout},
 };
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{
@@ -58,10 +55,13 @@ use wire::{
 
 const PIN: &str = "x-forge-static-replica-v1";
 const DATA: &[u8] = b"abcdefgh";
+const CORRUPT: &[u8] = b"abXdefgh";
 const RANGE: &[u8] = b"bcde";
 const RPC_LIMIT: Duration = Duration::from_secs(8);
 const EVENT_LIMIT: Duration = Duration::from_millis(1500);
 const STARTUP_LIMIT: Duration = Duration::from_secs(10);
+const CLEANUP_LIMIT: Duration = Duration::from_secs(2);
+const SIGKILL: i32 = 9;
 
 fn resource_name() -> String {
     format!("blobs/{:x}/{}", Sha256::digest(DATA), DATA.len())
@@ -148,76 +148,10 @@ impl ByteStream for Replica {
     }
 }
 
-struct Router(Child);
-
-impl Router {
-    async fn start(dir: &Dir, addresses: &[SocketAddr]) -> (Self, ByteStreamClient<Channel>) {
-        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
-        let triple = addresses
-            .iter()
-            .map(|address| address.port().to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-        let child = Command::new(env!("CARGO_BIN_EXE_forge-service"))
-            .env_clear()
-            .env("FORGE_CLUSTER_READ_FALLBACK", "1")
-            .arg("cluster")
-            .arg(&dir.0)
-            .args(["0", &triple])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("start router");
-        let mut router = Self(child);
-        let stdout = router.0.stdout.take().unwrap();
-        let (send, line) = oneshot::channel();
-        thread::spawn(move || {
-            let mut line = Vec::new();
-            let result = BufReader::new(stdout.take(128)).read_until(b'\n', &mut line);
-            let _ = send.send(result.map(|_| line));
-        });
-        let line = timeout(STARTUP_LIMIT, line)
-            .await
-            .expect("router did not announce its listener")
-            .unwrap()
-            .unwrap();
-        let address: SocketAddr = std::str::from_utf8(line.strip_suffix(b"\n").unwrap())
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert_eq!(address.ip(), Ipv4Addr::LOCALHOST);
-        assert_ne!(address.port(), 0);
-        let channel = Endpoint::from_shared(format!("http://{address}"))
-            .unwrap()
-            .connect_timeout(EVENT_LIMIT)
-            .connect()
-            .await
-            .expect("connect to router");
-        (router, ByteStreamClient::new(channel))
-    }
-}
-
-impl Drop for Router {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let end = std::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            match self.0.try_wait() {
-                Ok(None) if std::time::Instant::now() < end => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Ok(Some(_)) => return,
-                _ if thread::panicking() => return,
-                result => panic!("router cleanup failed: {result:?}"),
-            }
-        }
-    }
-}
-
 struct Fixture {
-    _router: Router,
+    router: Service,
     _servers: JoinSet<()>,
-    _directory: Dir,
+    directory: PathBuf,
     client: ByteStreamClient<Channel>,
     calls: mpsc::Receiver<Call>,
     downstream_bytes: Arc<AtomicUsize>,
@@ -227,10 +161,10 @@ impl Fixture {
     async fn start(primary_prefix: Option<Bytes>) -> Self {
         let (events, calls) = mpsc::channel(24);
         let mut servers = JoinSet::new();
-        let mut addresses = Vec::new();
-        for index in 0..3 {
+        let mut ports = [0; 3];
+        for (index, port) in ports.iter_mut().enumerate() {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-            addresses.push(listener.local_addr().unwrap());
+            *port = listener.local_addr().unwrap().port();
             let replica = Replica {
                 index,
                 identity: format!("{:064x}", index + 1).parse().unwrap(),
@@ -251,13 +185,30 @@ impl Fixture {
             });
         }
         drop(events);
-        let directory = Dir::new();
-        let (router, client) = Router::start(&directory, &addresses).await;
+        // Enrollment calls the scripted replicas on this test runtime.
+        let (router, directory) = spawn_blocking(move || {
+            let root = TestRoot::new().expect("create test root");
+            let directory = root.store("router").expect("create action directory");
+            let mut command = root.router(&directory, 0, &[ports]);
+            command.env("FORGE_CLUSTER_READ_FALLBACK", "1");
+            let router = root
+                .start(command, STARTUP_LIMIT)
+                .expect("start fixture router");
+            (router, directory.parent().unwrap().to_path_buf())
+        })
+        .await
+        .expect("router startup task");
+        let channel = Endpoint::from_shared(format!("http://{}", router.ready.address))
+            .unwrap()
+            .connect_timeout(EVENT_LIMIT)
+            .connect()
+            .await
+            .expect("connect to router");
         Self {
-            _router: router,
+            router,
             _servers: servers,
-            _directory: directory,
-            client,
+            directory,
+            client: ByteStreamClient::new(channel),
             calls,
             downstream_bytes: Arc::new(AtomicUsize::new(0)),
         }
@@ -268,6 +219,23 @@ impl Fixture {
             .await
             .expect("expected a replica attempt")
             .expect("replica servers exited")
+    }
+
+    async fn finish(mut self) {
+        let exit = self.router.crash(CLEANUP_LIMIT).expect("reap router");
+        assert_eq!(exit.status.signal(), Some(SIGKILL), "{exit:?}");
+        // The exit report can arrive before the supervisor drops its root.
+        timeout(CLEANUP_LIMIT, async {
+            while self
+                .directory
+                .try_exists()
+                .expect("check fixture directory")
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("remove fixture directory");
     }
 
     fn start_read(&self, reads: &mut JoinSet<Result<Vec<u8>, Status>>) {
@@ -326,6 +294,7 @@ async fn silent_first_frame_defers_primary_before_retrying_it_after_two_misses()
     retry.finish(DATA);
     assert_eq!(result(&mut reads).await.unwrap(), RANGE);
     assert!(fixture.calls.try_recv().is_err());
+    fixture.finish().await;
 }
 
 #[tokio::test]
@@ -352,6 +321,50 @@ async fn a_prefix_keeps_the_normal_peer_deadline_and_never_leaks_into_the_range(
     backup.finish(DATA);
     assert_eq!(result(&mut reads).await.unwrap(), RANGE);
     assert!(fixture.calls.try_recv().is_err());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn a_complete_corrupt_primary_releases_only_the_verified_secondary_range() {
+    let mut fixture = Fixture::start(None).await;
+    let mut reads = JoinSet::new();
+    fixture.start_read(&mut reads);
+
+    let primary = fixture.next_call(EVENT_LIMIT).await;
+    assert_eq!(primary.replica, 0);
+    // Match the requested length, but corrupt a byte inside the client's range.
+    primary.finish(CORRUPT);
+
+    let secondary = fixture.next_call(EVENT_LIMIT).await;
+    assert_eq!(secondary.replica, 1);
+    assert_eq!(fixture.downstream_bytes.load(Relaxed), 0);
+    secondary.finish(DATA);
+    assert_eq!(result(&mut reads).await.unwrap(), RANGE);
+    assert_eq!(fixture.downstream_bytes.load(Relaxed), RANGE.len());
+    assert!(fixture.calls.try_recv().is_err());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn a_group_with_misses_and_corruption_fails_without_serving_bytes() {
+    let mut fixture = Fixture::start(None).await;
+    let mut reads = JoinSet::new();
+    fixture.start_read(&mut reads);
+
+    let primary = fixture.next_call(EVENT_LIMIT).await;
+    assert_eq!(primary.replica, 0);
+    primary.miss();
+    let secondary = fixture.next_call(EVENT_LIMIT).await;
+    assert_eq!(secondary.replica, 1);
+    secondary.finish(CORRUPT);
+    let last = fixture.next_call(EVENT_LIMIT).await;
+    assert_eq!(last.replica, 2);
+    last.miss();
+
+    assert_eq!(result(&mut reads).await.unwrap_err().code(), Code::DataLoss);
+    assert_eq!(fixture.downstream_bytes.load(Relaxed), 0);
+    assert!(fixture.calls.try_recv().is_err());
+    fixture.finish().await;
 }
 
 #[tokio::test]
@@ -402,4 +415,5 @@ async fn cancellation_closes_upstream_bodies_and_releases_all_four_transfer_slot
         assert_eq!(result(&mut replacement).await.unwrap(), RANGE);
     }
     assert_eq!(fixture.downstream_bytes.load(Relaxed), 4 * RANGE.len());
+    fixture.finish().await;
 }
