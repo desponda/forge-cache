@@ -37,6 +37,7 @@ Use up to four concurrent roles in this workspace. The principal engineer leads 
 - Inject relevant failures including interrupted writes, disk exhaustion, corruption and concurrent eviction. Verify recovery against independent expectations.
 - Keep external cache comparisons local. Omit competitor names from public branches, commits, PRs, reports and project prose. Preserve imported source attribution. Publish reproducible Forge measurements, including regressions and limitations.
 - Compare performance with historical measurements on matching workload versions and configurations. Investigate regressions and retain negative results. Separate measured capabilities from future targets.
+- For recurring failures, trace the invariant to the component that owns it. Fix that boundary and remove redundant checks or workarounds. In review, explain why any remaining layers must act independently.
 - Remove obsolete paths and unnecessary complexity within scope. Leave changes easier to understand, operate and extend.
 - Correctness wins over speed. Never weaken an assertion to pass CI, hide variance, silently change workload, or report file checksums as device write counts.
 - Before handoff report the commit, tests, benchmark commands, baseline, results, limitations and outstanding review items. Leave the next unresolved production risk.

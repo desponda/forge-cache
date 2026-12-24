@@ -78,12 +78,21 @@ impl Frontend {
     }
 }
 
+const OWNER_TIMEOUT: Duration = Duration::from_secs(25);
+
 // The server enforces the caller's deadline. Avoid copying caller metadata
 // into a fresh owner request or exposing owner transport headers.
 async fn forward<T>(
     call: impl Future<Output = Result<Response<T>, Status>>,
 ) -> Result<Response<T>, Status> {
-    match tokio::time::timeout(Duration::from_secs(25), call).await {
+    forward_until(call, tokio::time::Instant::now() + OWNER_TIMEOUT).await
+}
+
+async fn forward_until<T>(
+    call: impl Future<Output = Result<Response<T>, Status>>,
+    deadline: tokio::time::Instant,
+) -> Result<Response<T>, Status> {
+    match tokio::time::timeout_at(deadline, call).await {
         Err(_) => Err(Status::deadline_exceeded("owner timed out")),
         Ok(Err(e))
             if e.source().is_some()

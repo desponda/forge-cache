@@ -4,12 +4,17 @@ use std::{
     sync::{Arc, Mutex},
     task::{Context, Poll},
 };
-use tokio::{task::JoinHandle, time::Instant};
+use tokio::{sync::OwnedSemaphorePermit, task::JoinHandle, time::Instant};
 use tokio_stream::Stream;
 use tonic::{Status, codegen::BoxStream};
 
+struct Source {
+    frames: BoxStream<ReadResponse>,
+    _permit: OwnedSemaphorePermit,
+}
+
 struct Timed {
-    input: Arc<Mutex<Option<BoxStream<ReadResponse>>>>,
+    input: Arc<Mutex<Option<Source>>>,
     deadline: Instant,
     watchdog: JoinHandle<()>,
     done: bool,
@@ -17,8 +22,15 @@ struct Timed {
 
 // HTTP/2 send credit can run out indefinitely. Release the upstream body,
 // payload and transfer permit even when the transport stops polling us.
-pub(crate) fn timed(input: BoxStream<ReadResponse>, deadline: Instant) -> BoxStream<ReadResponse> {
-    let input = Arc::new(Mutex::new(Some(input)));
+pub(crate) fn timed(
+    frames: BoxStream<ReadResponse>,
+    permit: OwnedSemaphorePermit,
+    deadline: Instant,
+) -> BoxStream<ReadResponse> {
+    let input = Arc::new(Mutex::new(Some(Source {
+        frames,
+        _permit: permit,
+    })));
     let weak = Arc::downgrade(&input);
     let watchdog = tokio::spawn(async move {
         tokio::time::sleep_until(deadline).await;
@@ -52,7 +64,7 @@ impl Stream for Timed {
         let mut input = self.input.lock().unwrap();
         let result = match input.as_mut() {
             Some(source) if !expired && Instant::now() < self.deadline => {
-                source.as_mut().poll_next(cx)
+                source.frames.as_mut().poll_next(cx)
             }
             _ => Poll::Ready(Some(Err(Status::deadline_exceeded("read timed out")))),
         };
@@ -85,12 +97,12 @@ mod tests {
             let permit = slots.clone().try_acquire_owned().unwrap();
             let pin = payload.clone();
             let source = tokio_stream::iter(std::iter::repeat_with(move || {
-                let _hold = (&pin, &permit);
+                let _hold = &pin;
                 Ok(ReadResponse {
                     data: b"prefix".as_slice().into(),
                 })
             }));
-            streams.push(timed(Box::pin(source), deadline));
+            streams.push(timed(Box::pin(source), permit, deadline));
         }
         drop(payload);
         assert_eq!(
@@ -100,7 +112,11 @@ mod tests {
         assert_eq!(slots.available_permits(), 0);
 
         // A consumer can stop polling after a prefix or even before the first frame.
-        let mut pending = timed(Box::pin(tokio_stream::pending()), deadline);
+        let mut pending = timed(
+            Box::pin(tokio_stream::pending()),
+            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            deadline,
+        );
         // Semaphore recovery must not supply the wakeup for the silent stream.
         let silent = tokio::spawn(async move { pending.next().await });
         let (slots_result, wake) = timeout(Duration::from_secs(4), async {
@@ -127,11 +143,11 @@ mod tests {
     async fn cancellation_releases_input_immediately_and_expired_reads_never_start() {
         let slots = Arc::new(Semaphore::new(1));
         let permit = slots.clone().try_acquire_owned().unwrap();
-        let input = tokio_stream::pending().map(move |frame| {
-            let _hold = &permit;
-            frame
-        });
-        let mut stream = timed(Box::pin(input), Instant::now() + Duration::from_secs(60));
+        let mut stream = timed(
+            Box::pin(tokio_stream::pending()),
+            permit,
+            Instant::now() + Duration::from_secs(60),
+        );
         tokio::select! {
             biased;
             _ = stream.next() => panic!("pending input unexpectedly completed"),
@@ -141,7 +157,11 @@ mod tests {
         assert_eq!(slots.available_permits(), 1);
 
         let input = tokio_stream::once(Ok(ReadResponse::default()));
-        let mut stream = timed(Box::pin(input), Instant::now());
+        let mut stream = timed(
+            Box::pin(input),
+            slots.clone().try_acquire_owned().unwrap(),
+            Instant::now(),
+        );
         assert_eq!(
             stream.next().await.unwrap().unwrap_err().code(),
             tonic::Code::DeadlineExceeded
