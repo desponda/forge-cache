@@ -714,3 +714,9 @@ Use the [cold-wave fixture](RAM_COALESCING.md), [paired owner-call workload](RAM
 ## Process loss and background work
 
 Run the [restart matrix](RESTART_COST.md), [overlapping outages](STAGGER.md), [repair restart](REPAIR_RESUMPTION.md), [blocked queue comparison](REPAIR_FAIRNESS.md), [interrupted retry](RECLAIM_RESUME.md), [scrub contention](SCRUB_LOAD.md), [inventory expiry](CAPACITY.md) and [closed-output checks](MAINTENANCE_FENCES.md). The checkpoint fixture requires the debug build. Use release for timings.
+
+## Retention fence transport race
+
+When a victim fails verification the owner drops its server immediately. The client may see a status or an HTTP/2 NO_ERROR reset without status trailers. In the latter case the retention fixture recognizes only the exact grpc-js reset diagnostic. It still requires process exit code 1 within five seconds, the retention fence diagnostic, unchanged segment contents and the original object after restoration and reopen. A generic INTERNAL error fails the fixture.
+
+Linux verification has a 25-minute outer deadline after a ten-minute run expired during Bazel replay. Per-command deadlines and the Windows job limit remain unchanged.
