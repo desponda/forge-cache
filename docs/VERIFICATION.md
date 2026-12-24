@@ -70,3 +70,27 @@ The final two commands provide the independent Node 24 test client. Only the Rus
 Use the same directory on restart. A fresh directory starts a new cache. See [decision 0004](decisions/0004-rust-reapi.md) for supported methods and persistence guarantees.
 
 With Bazel 7.6.1 on PATH, run `bash scripts/linux-smoke.sh native/service/target/release/forge-service`. Separate output bases exercise a 5 MiB cold build, a warm gRPC hit and an edited-input rebuild. Each pass checks exact bytes. The Node process in the fixture generates input data. The server runs entirely in Rust. Omit the binary argument to test both reference transports.
+
+## Verified native reads
+
+Run `cargo run --locked --release --manifest-path native/service/Cargo.toml --example read_bench` on Linux. Workload v1 checks seed-42 fixtures against fixed digests, warms each size and compares every timed result byte for byte. Alternate the two release binaries six times on an otherwise idle host. For a base without the example, copy the same example into both checkouts. Report medians across trials. The procfs thread read count excludes the observation itself. It measures calls, not physical disk access.
+
+Against 6dce0a5 on a shared Linux overlay filesystem, adjacent reads alone reduced calls per 4 MiB object from 47 to one but throughput fell from 481 to 468 MiB/s. In a separate six-pair run with verified manifest reuse, the baseline delivered 477 MiB/s and the candidate 839 MiB/s. Median latency fell from 8.18 to 4.49 ms. Each large trial has only 32 samples. The single-chunk 60 KiB case measured 965 and 992 MiB/s with one read per object in both versions. Treat that small difference as inconclusive. These warm store measurements exclude gRPC and eviction.
+
+## Durable admissions over gRPC
+
+With the Node 24 client dependencies installed, build two release binaries from separate revisions and run on Linux. Use an existing private directory on the filesystem under test for TMPDIR.
+
+    TMPDIR=/absolute/path/to/scratch python3 scripts/admit.py /path/to/baseline /path/to/candidate > admissions.jsonl
+
+Version 1 alternates six pairs with fresh 192 MiB stores. Each process receives distinct 60 KiB objects over one loopback channel. Time 128 calls each at widths one and sixteen after 16 and eight warmup calls respectively, then 512 warm reads after 32 warmup reads. Report per-call latency and blobs per second. The client checks every returned digest and byte, terminates the server, reopens the store and verifies all 2,320 objects. A failure stops the run. Confirm twelve rows and compare medians by binary, operation and width. The process CPU counters exclude client CPU. The restart check does not simulate power loss.
+
+A six-pair development run against 6dce0a5 used the same v1 request sequence and restart checks on shared Linux overlay storage. The client was subsequently packaged with independent proto loading. All 27,840 reopened blobs matched. Median trial results follow.
+
+| Workload | Blobs/s before → after | RPC p50 ms | RPC p95 ms | RPC p99 ms |
+| --- | --- | --- | --- | --- |
+| Singleton upload | 299 → 316 | 2.95 → 2.68 | 5.63 → 5.25 | 9.88 → 11.10 |
+| 16-blob upload | 470 → 1,306 | 30.33 → 10.94 | 51.17 → 19.70 | 92.64 → 32.13 |
+| Hot read | 741 → 820 | 0.94 → 0.92 | 2.39 → 2.31 | 6.40 → 5.22 |
+
+The grouped upload benefit was larger than the singleton change. Singleton upload p99 regressed. With only 128 calls per write trial this percentile is sensitive to individual stalls. Investigate concurrent singleton requests and durable sync cost on NVMe before drawing conclusions about sustained latency.

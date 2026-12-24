@@ -248,3 +248,119 @@ fn action_integrity_binds_the_complete_key() {
     assert!(db.get_action(key, 7).is_err());
     assert_eq!(db.get_action(key, 6).unwrap().unwrap(), b"first");
 }
+
+#[test]
+fn mixed_batch_charges_only_admitted_distinct_chunks() {
+    let dir = Dir::new();
+    let block = vec![7; 262_144];
+    let twice = [block.as_slice(), &block].concat();
+    let rejected = [block.as_slice(), b"too long"].concat();
+    let open = || Store::open(&dir.0, 262_146, 4, 5).unwrap();
+    let mut db = open();
+    db.put_action(sha(b"x"), 1, b"a").unwrap();
+    let statuses = db
+        .put_batch(&[
+            (sha(&rejected), &rejected),
+            (sha(&block), &block),
+            (sha(&block), b"x"),
+            (sha(&twice), &twice),
+            (sha(b"z"), b"z"),
+            (sha(&twice), &twice),
+            (sha(b""), b""),
+            (sha(b"y"), b"y"),
+        ])
+        .unwrap();
+    let kinds: Vec<_> = statuses
+        .into_iter()
+        .map(|s| s.err().map(|e| e.kind()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            Some(ErrorKind::StorageFull),
+            None,
+            Some(ErrorKind::InvalidInput),
+            None,
+            None,
+            None,
+            None,
+            Some(ErrorKind::StorageFull)
+        ]
+    );
+    drop(db);
+    let db = open();
+    verify(&db, &block);
+    verify(&db, &twice);
+    verify(&db, b"z");
+    assert!(!db.contains(sha(&rejected), rejected.len() as u64).unwrap());
+    assert_eq!(
+        fs::metadata(dir.0.join("payload.v1.seg")).unwrap().len(),
+        262_145
+    );
+}
+
+#[test]
+fn batch_corruption_aborts_all_valid_siblings() {
+    let dir = Dir::new();
+    let mut db = dir.open();
+    db.put(sha(b"abc"), b"abc").unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(dir.0.join("payload.v1.seg"))
+        .unwrap()
+        .write_all(b"xyz")
+        .unwrap();
+    let e = db
+        .put_batch(&[(sha(b"q"), b"q"), (sha(b"abc"), b"abc")])
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidData);
+    drop(db);
+    assert!(!dir.open().contains(sha(b"q"), 1).unwrap());
+}
+
+#[test]
+fn batch_limits_and_segment_group_boundaries() {
+    let dir = Dir::new();
+    let mut db = Store::open(&dir.0, 32 << 20, 5000, 8192).unwrap();
+    let keys: Vec<_> = (0..4097u32).map(u32::to_be_bytes).collect();
+    let items: Vec<_> = keys.iter().map(|k| (sha(k), k.as_slice())).collect();
+    assert!(db.put_batch(&items).is_err());
+    assert!(
+        db.put_batch(&items[..4096])
+            .unwrap()
+            .iter()
+            .all(Result::is_ok)
+    );
+    let big = vec![1; 3 << 20];
+    assert!(db.put_batch(&[(sha(&big), &big), items[0]]).is_err());
+    assert!(db.put_batch(&[(sha(&big), &big)]).unwrap()[0].is_ok());
+    let large: Vec<u8> = (0..64u8).flat_map(|n| vec![n; 262144]).collect();
+    db.put(sha(&large), &large).unwrap();
+    drop(db);
+    let db = Store::open(&dir.0, 32 << 20, 5000, 8192).unwrap();
+    verify(&db, &large);
+    for k in &keys[..4096] {
+        verify(&db, k);
+    }
+}
+
+#[test]
+fn hot_manifest_never_masks_changed_payload() {
+    let dir = Dir::new();
+    let mut db = dir.open();
+    let data = vec![7; 524288];
+    let key = sha(&data);
+    db.put(key, &data).unwrap();
+    verify(&db, &data);
+    verify(&db, &data);
+    OpenOptions::new()
+        .write(true)
+        .open(dir.0.join("payload.v1.seg"))
+        .unwrap()
+        .write_all(b"x")
+        .unwrap();
+    assert_eq!(
+        db.get(key, data.len() as u64).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+}

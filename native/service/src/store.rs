@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Error, ErrorKind};
 use std::path::Path;
+use std::sync::Mutex;
 
 type Key = [u8; 32];
 pub const OBJECT_LIMIT: usize = 16 << 20;
@@ -51,6 +52,7 @@ fn action_usage(usage: &impl ReadableTable<u8, (u64, u64)>) -> io::Result<(u64, 
 pub struct Store {
     db: Database,
     payload: Segment,
+    verified: Box<[Mutex<Option<Key>>]>,
     max_bytes: u64,
     max_objects: u64,
     max_parts: u64,
@@ -140,19 +142,29 @@ impl Store {
             max_bytes,
             max_objects,
             max_parts,
+            verified: (0..4096).map(|_| Mutex::new(None)).collect(),
         })
     }
 
     pub fn put(&mut self, key: Key, data: &[u8]) -> io::Result<()> {
-        if data.len() > OBJECT_LIMIT || digest(data) != key {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "invalid object length or digest",
-            ));
+        self.admit(&[(key, data)])?.remove(0)
+    }
+
+    /// Item errors reject that item only. Storage errors fail the whole batch.
+    pub fn put_batch(&mut self, items: &[(Key, &[u8])]) -> io::Result<Vec<io::Result<()>>> {
+        if items.len() > 4096
+            || items
+                .iter()
+                .try_fold(3usize << 20, |left, (_, data)| left.checked_sub(data.len()))
+                .is_none()
+        {
+            return Err(Error::new(ErrorKind::InvalidInput, "batch exceeds limit"));
         }
-        if data.is_empty() || self.get(key, data.len() as u64)?.is_some() {
-            return Ok(());
-        }
+        self.admit(items)
+    }
+
+    fn admit(&mut self, items: &[(Key, &[u8])]) -> io::Result<Vec<io::Result<()>>> {
+        let mut results = Vec::with_capacity(items.len());
         let mut tx = self.db.begin_write().map_err(Error::other)?;
         tx.set_durability(Durability::Immediate);
         {
@@ -160,60 +172,108 @@ impl Store {
             let mut usage = tx.open_table(USAGE).map_err(Error::other)?;
             let mut chunks = tx.open_table(CHUNKS).map_err(Error::other)?;
             let (actions, action_bytes) = action_usage(&usage)?;
-            if objects.len().map_err(Error::other)? >= self.max_objects.saturating_sub(actions) {
-                return Err(full());
-            }
+            let mut slots = self
+                .max_objects
+                .saturating_sub(actions)
+                .saturating_sub(objects.len().map_err(Error::other)?);
             let (mut parts, committed_end) = usage
                 .get(0)
                 .map_err(Error::other)?
                 .ok_or_else(corrupt)?
                 .value();
             let mut end = self.payload.len();
-            let mut manifest = Vec::new();
-            let mut seen = HashSet::new();
+            let mut admitted = HashSet::new();
+            let mut verified = HashSet::new();
             let mut missing = Vec::new();
-            for part in split(data) {
-                if parts >= self.max_parts.saturating_sub(actions) {
-                    return Err(full());
-                }
-                parts += 1;
-                let hash = if part.len() == data.len() {
-                    key
-                } else {
-                    digest(part)
-                };
-                manifest.push(hash);
-                if !seen.insert(hash) {
+            let mut seen = HashSet::new();
+            let mut manifest = Vec::new();
+            'items: for &(key, data) in items {
+                if data.len() > OBJECT_LIMIT || digest(data) != key {
+                    results.push(Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "invalid object length or digest",
+                    )));
                     continue;
                 }
-                if let Some(chunk) = chunks.get(&hash).map_err(Error::other)? {
-                    let (offset, len) = chunk.value();
-                    if self.payload.read(&Location {
-                        offset,
-                        len,
-                        digest: hash,
-                    })? != part
-                    {
-                        return Err(corrupt());
-                    }
-                } else {
-                    end = end
-                        .checked_add(part.len() as u64)
-                        .filter(|&n| n <= self.max_bytes.saturating_sub(action_bytes))
-                        .ok_or_else(full)?;
-                    missing.push(part);
+                if data.is_empty() || admitted.contains(&key) {
+                    results.push(Ok(()));
+                    continue;
                 }
+                if objects.get(&key).map_err(Error::other)?.is_some() {
+                    self.get(key, data.len() as u64)?.ok_or_else(corrupt)?;
+                    results.push(Ok(()));
+                    continue;
+                }
+                if slots == 0 {
+                    results.push(Err(full()));
+                    continue;
+                }
+                // Stage this item's charges until its complete manifest fits.
+                let start = missing.len();
+                let mut next_parts = parts;
+                let mut next_end = end;
+                seen.clear();
+                manifest.clear();
+                for part in split(data) {
+                    if next_parts >= self.max_parts.saturating_sub(actions) {
+                        missing.truncate(start);
+                        results.push(Err(full()));
+                        continue 'items;
+                    }
+                    next_parts += 1;
+                    let hash = if part.len() == data.len() {
+                        key
+                    } else {
+                        digest(part)
+                    };
+                    manifest.push(hash);
+                    if verified.contains(&hash) || !seen.insert(hash) {
+                        continue;
+                    }
+                    if let Some(chunk) = chunks.get(&hash).map_err(Error::other)? {
+                        let (offset, len) = chunk.value();
+                        if self.payload.read(&Location {
+                            offset,
+                            len,
+                            digest: hash,
+                        })? != part
+                        {
+                            return Err(corrupt());
+                        }
+                    } else {
+                        let Some(n) = next_end
+                            .checked_add(part.len() as u64)
+                            .filter(|&n| n <= self.max_bytes.saturating_sub(action_bytes))
+                        else {
+                            missing.truncate(start);
+                            results.push(Err(full()));
+                            continue 'items;
+                        };
+                        next_end = n;
+                        missing.push(part);
+                    }
+                }
+                objects
+                    .insert(&key, (data.len() as u32, manifest.as_flattened()))
+                    .map_err(Error::other)?;
+                admitted.insert(key);
+                verified.extend(seen.drain());
+                slots -= 1;
+                parts = next_parts;
+                end = next_end;
+                results.push(Ok(()));
             }
-            if objects
-                .insert(&key, (data.len() as u32, manifest.as_flattened()))
-                .map_err(Error::other)?
-                .is_some()
-            {
-                return Err(corrupt());
+            if admitted.is_empty() {
+                return Ok(results);
             }
-            // Sixteen maximum-sized chunks fit a 4 MiB durable segment group.
-            // Failed admissions leave only charged, unpublished segment bytes.
-            for group in missing.chunks(16) {
+            // Batches total at most 3 MiB. Larger standalone objects fit
+            // the segment's 4 MiB limit in groups of 16 maximum-size chunks.
+            let group_size = if end - self.payload.len() > 4 << 20 {
+                16
+            } else {
+                64
+            };
+            for group in missing.chunks(group_size) {
                 for loc in self.payload.append_batch(group)? {
                     chunks
                         .insert(&loc.digest, (loc.offset, loc.len))
@@ -230,7 +290,8 @@ impl Store {
                 .insert(0, (parts, committed_end))
                 .map_err(Error::other)?;
         }
-        tx.commit().map_err(Error::other)
+        tx.commit().map_err(Error::other)?;
+        Ok(results)
     }
 
     /// Stores the encoded result inline. Each entry costs one object and one
@@ -338,16 +399,17 @@ impl Store {
             return Err(corrupt());
         }
         let chunks = tx.open_table(CHUNKS).map_err(Error::other)?;
-        let mut data = Vec::new();
+        // CDC emits at most one short final part.
+        if keys.len() > (bytes as usize).div_ceil(16 * 1024) {
+            return Err(corrupt());
+        }
+        let mut locations = Vec::new();
         for hash in keys {
             let (offset, len) = chunks
                 .get(hash)
                 .map_err(Error::other)?
                 .ok_or_else(corrupt)?
                 .value();
-            if len as usize > bytes as usize - data.len() {
-                return Err(corrupt());
-            }
             let loc = Location {
                 offset,
                 len,
@@ -356,14 +418,61 @@ impl Store {
             if keys.len() == 1 && *hash == key && len == bytes {
                 return self.payload.read(&loc).map(Some);
             }
-            if data.is_empty() {
-                data.reserve_exact(bytes as usize);
-            }
-            data.extend_from_slice(&self.payload.read(&loc)?);
+            locations.push(loc);
         }
-        if data.len() != bytes as usize || digest(&data) != key {
-            return Err(corrupt());
+        let data = self.payload.read_many(&locations, bytes as usize)?;
+        // Every chunk was just verified. An unchanged ordered list of chunk
+        // digests implies the same bytes as the previous whole-object check.
+        let proof: Key = Sha256::new()
+            .chain_update(key)
+            .chain_update(bytes.to_le_bytes())
+            .chain_update(manifest)
+            .finalize()
+            .into();
+        let slot =
+            &self.verified[usize::from(u16::from_le_bytes([key[0], key[1]])) % self.verified.len()];
+        let hit = *slot.lock().map_err(|_| corrupt())? == Some(proof);
+        if !hit {
+            if digest(&data) != key {
+                return Err(corrupt());
+            }
+            *slot.lock().map_err(|_| corrupt())? = Some(proof);
         }
         Ok(Some(data))
     }
+}
+
+#[cfg(test)]
+#[path = "../../tests/support/cas_dir.rs"]
+mod cas_dir;
+
+#[test]
+fn verified_manifest_requires_the_same_ordered_chunks() {
+    let dir = cas_dir::Dir::new();
+    let mut db = Store::open(&dir.0, 1 << 20, 8, 16).unwrap();
+    let data = [vec![7; 262144], vec![8; 262144]].concat();
+    let key = digest(&data);
+    db.put(key, &data).unwrap();
+    let size = data.len() as u64;
+    assert_eq!(db.get(key, size).unwrap().unwrap(), data);
+    let swap = || {
+        let tx = db.db.begin_write().unwrap();
+        {
+            let mut table = tx.open_table(OBJECTS).unwrap();
+            let mut hashes = table.get(&key).unwrap().unwrap().value().1.to_vec();
+            assert_eq!(hashes.len(), 64);
+            hashes.rotate_left(32);
+            table
+                .insert(&key, (size as u32, hashes.as_slice()))
+                .unwrap();
+        }
+        tx.commit().unwrap();
+    };
+    swap();
+    assert_eq!(
+        db.get(key, size).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    swap();
+    assert_eq!(db.get(key, size).unwrap().unwrap(), data);
 }

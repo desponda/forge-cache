@@ -184,31 +184,43 @@ impl ContentAddressableStorage for Cache {
         let r = request.into_inner();
         scope(&r.instance_name, r.digest_function, r.requests.len())?;
         batch(r.requests.iter().filter_map(|item| item.digest.as_ref()))?;
-        // A cancelled client may have committed a prefix. Complete any in-flight
-        // sync but do not keep admitting the rest of a dropped batch.
+        // Cancellation can prevent admission until the durable group starts.
         let (cancelled, _guard) = tokio::sync::oneshot::channel::<()>();
         self.run(move |db| {
             let mut responses = Vec::with_capacity(r.requests.len());
-            for item in r.requests {
-                let d = item.digest.unwrap_or_default();
-                let mut db = db
-                    .write()
-                    .map_err(|_| Status::internal("store unavailable"))?;
-                if cancelled.is_closed() {
-                    return Err(Status::cancelled("client disconnected"));
-                }
+            let mut positions = Vec::new();
+            let mut items = Vec::new();
+            for (index, item) in r.requests.iter().enumerate() {
+                let d = item.digest.clone().unwrap_or_default();
                 let result = parse(&d).and_then(|(key, n)| {
                     if item.compressor != 0 || n != item.data.len() as u64 {
                         return Err(Status::invalid_argument(
                             "expected uncompressed blob of declared size",
                         ));
                     }
-                    db.put(key, &item.data).map_err(storage_error)
+                    items.push((key, item.data.as_slice()));
+                    positions.push(index);
+                    Ok(())
                 });
                 responses.push(api::batch_update_blobs_response::Response {
                     digest: Some(d),
                     status: status(result.err()),
                 });
+            }
+            if !items.is_empty() {
+                let mut db = db
+                    .write()
+                    .map_err(|_| Status::internal("store unavailable"))?;
+                if cancelled.is_closed() {
+                    return Err(Status::cancelled("client disconnected"));
+                }
+                let outcomes = db.put_batch(&items).map_err(storage_error)?;
+                if outcomes.len() != positions.len() {
+                    return Err(Status::internal("incomplete batch result"));
+                }
+                for (position, result) in positions.into_iter().zip(outcomes) {
+                    responses[position].status = status(result.err().map(storage_error));
+                }
             }
             Ok(api::BatchUpdateBlobsResponse { responses })
         })
