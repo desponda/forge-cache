@@ -644,6 +644,16 @@ Check the committed generation and restart as for weighted growth. The caught_up
 
 The cluster fixture compares fresh and prefilled transfers. It copies one object, resumes for three and finds zero more on the next pass with reads and action lookups launched alongside each invocation. These calls can finish during process startup, so this fixture does not prove sustained overlap. The original cluster then accepts a five-byte write. Offline reconciliation catches that digest and verifies all five moving objects totaling 24 logical bytes per new replica. It also tests mismatched weights, reversed stage order, missing source opt-in, locked sources, restart and subsequent mirror replacement. These checks establish behavior. Measure elapsed downtime and contention separately before choosing a migration strategy.
 
+### Growth under failure
+
+Run the following Linux tests against disposable local stores. The wire fixtures use loopback only.
+
+    cargo test --locked --offline --manifest-path native/service/Cargo.toml --test growth_outage --test prefill_policy --test repeated_growth --test outage_scrub --test membership_rollback
+    cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service frontend::cluster
+    cargo test --locked --offline --manifest-path native/Cargo.toml --no-default-features --example cutover_oracle
+
+Use the [planning report](GROWTH_PLANNING.md) before starting a transfer. Check [source failures](GROWTH_OUTAGE.md), [per-invocation limits](PREFILL_POLICY.md), [repeated appends](REPEATED_GROWTH.md), [membership restoration](MEMBERSHIP_RECOVERY.md) and [interrupted repair](OUTAGE_SCRUB.md). Measure [foreground work](GROWTH_LOAD.md) separately from [local capacity](GROWTH_SPACE.md). The [cutover model](CUTOVER_INVARIANTS.md) describes a future transition protocol. Today the final switch requires stopped processes.
+
 ### Rolling owner restarts
 
 For the [two-ack mode](decisions/0009-rolling-restarts.md), run the following from the root on Linux with the service built in release mode and the existing Node and Bazel prerequisites.

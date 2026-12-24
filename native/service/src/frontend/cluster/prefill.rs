@@ -492,3 +492,6 @@ mod tests {
 
 #[cfg(test)]
 mod progress_tests;
+
+#[cfg(test)]
+mod transfer_tests;

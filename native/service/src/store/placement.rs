@@ -2,7 +2,7 @@
 //! isolated snapshot rollback, not restoring the two together.
 use super::*;
 
-const RECEIPT: TableDefinition<u8, (u64, &Key, &Key)> =
+pub(super) const RECEIPT: TableDefinition<u8, (u64, &Key, &Key)> =
     TableDefinition::new("placement.receipt.v1");
 
 fn checksum(generation: u64, fingerprint: &Key) -> Key {
@@ -14,24 +14,28 @@ fn checksum(generation: u64, fingerprint: &Key) -> Key {
         .into()
 }
 
+pub(super) fn read(tx: &redb::ReadTransaction) -> io::Result<Option<(u64, Key)>> {
+    let table = match tx.open_table(RECEIPT) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(error) => return Err(Error::other(error)),
+    };
+    if table.len().map_err(Error::other)? != 1 {
+        return Err(corrupt());
+    }
+    let row = table.get(0).map_err(Error::other)?.ok_or_else(corrupt)?;
+    let (generation, fingerprint, expected) = row.value();
+    if generation == 0 || checksum(generation, fingerprint) != *expected {
+        return Err(corrupt());
+    }
+    Ok(Some((generation, *fingerprint)))
+}
+
 impl Store {
     /// Absent on older action stores. Treat an empty or malformed table as corruption.
     pub fn placement_receipt(&self) -> io::Result<Option<(u64, Key)>> {
         let tx = self.index()?.begin_read().map_err(Error::other)?;
-        let table = match tx.open_table(RECEIPT) {
-            Ok(table) => table,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
-            Err(error) => return Err(Error::other(error)),
-        };
-        if table.len().map_err(Error::other)? != 1 {
-            return Err(corrupt());
-        }
-        let row = table.get(0).map_err(Error::other)?.ok_or_else(corrupt)?;
-        let (generation, fingerprint, expected) = row.value();
-        if generation == 0 || checksum(generation, fingerprint) != *expected {
-            return Err(corrupt());
-        }
-        Ok(Some((generation, *fingerprint)))
+        read(&tx)
     }
 
     /// Check at startup or under the offline placement lock. Reopening the
@@ -87,12 +91,14 @@ mod tests {
         assert!(db.accept_placement(2, [4; 32]).is_err());
         assert_eq!(db.placement_receipt().unwrap(), Some((3, [4; 32])));
         db.accept_placement(4, [5; 32]).unwrap();
+        db.audit(None).unwrap();
         let tx = db.db.begin_write().unwrap();
         tx.open_table(RECEIPT)
             .unwrap()
             .insert(0, (4, &[9; 32], &[0; 32]))
             .unwrap();
         tx.commit().unwrap();
+        assert!(db.audit(None).is_err());
         assert!(db.accept_placement(5, [6; 32]).is_err());
     }
 }

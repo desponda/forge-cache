@@ -88,3 +88,7 @@ foreground errors. Read p99 was 2.56 and 2.69 ms by group. Write p99 was
 2.82 and 2.85 ms. Stopped reconciliation caught up 270 objects in 362 ms.
 The complete cutover interval was 531 ms, and the post-restart audit
 verified 538 acknowledged objects.
+
+## Paired smoke observation
+
+At 2754f55 on ARM64 Linux 7.3.9, four virtual CPUs and 4 GiB RAM with tmpfs, one release outage trial followed by one healthy control verified 540 acknowledged objects each. Both staged 144 objects and caught up 270 more. During the outage the two groups completed 1,770 foreground reads and 222 writes with no errors. The subset overlapping observed copy activity completed 1,144 reads and 142 writes. Shutdown through restart probe took 515 ms during the outage trial and 501 ms in the control. The stopped member had rejoined before cutover. These are two observations with a fixed order and small data set. They establish neither production downtime nor a latency difference.

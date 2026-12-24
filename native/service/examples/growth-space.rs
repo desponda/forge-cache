@@ -2,10 +2,11 @@
 use forge_service::store::Store;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::{self, Error, ErrorKind};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,7 +14,6 @@ const BLOCK: usize = 256 << 10;
 const SEED: u64 = 0x7e3a_8285_0201_1989;
 const MAX_BYTES: u64 = (2 * BLOCK) as u64;
 const MAX_OBJECTS: u64 = 3;
-const MAX_PARTS: u64 = 3;
 
 type Key = [u8; 32];
 
@@ -27,7 +27,7 @@ impl Scratch {
             .as_nanos();
         let path =
             env::temp_dir().join(format!("forge-growth-space-{}-{nonce}", std::process::id()));
-        fs::create_dir(&path)?;
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self(path))
     }
 }
@@ -52,6 +52,23 @@ fn payload(generation: u64) -> Vec<u8> {
 
 fn key(data: &[u8]) -> Key {
     Sha256::digest(data).into()
+}
+
+fn fixture_parts(payloads: &[Vec<u8>; 4]) -> io::Result<[u64; 4]> {
+    let mut seen = HashSet::new();
+    let mut counts = [0; 4];
+    for (data, count) in payloads.iter().zip(&mut counts) {
+        for chunk in forge_storage::split(data) {
+            if !seen.insert(key(chunk)) {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "fixture shares a chunk within or across generations",
+                ));
+            }
+            *count += 1;
+        }
+    }
+    Ok(counts)
 }
 
 fn file_bytes(path: &Path) -> io::Result<(u64, u64)> {
@@ -79,8 +96,8 @@ fn observe(store: &Store) -> io::Result<serde_json::Value> {
     }))
 }
 
-fn open(root: &Path) -> io::Result<Store> {
-    Store::open(root, MAX_BYTES, MAX_OBJECTS, MAX_PARTS)
+fn open(root: &Path, max_parts: u64) -> io::Result<Store> {
+    Store::open(root, MAX_BYTES, MAX_OBJECTS, max_parts)
 }
 
 fn require_bytes(store: &Store, data: &[u8]) -> io::Result<()> {
@@ -112,46 +129,27 @@ fn put_generation(store: &mut Store, generation: u64, data: &[u8]) -> io::Result
     Ok(())
 }
 
-fn evict_tail(root: &Path, old: &[u8]) -> io::Result<u64> {
-    let mut store = open(root)?;
-    let reclaimed = store
-        .evict(key(old), |_| Ok(Vec::new()))?
-        .ok_or_else(|| Error::new(ErrorKind::NotFound, "historical generation missing"))?
-        .1;
-    Ok(reclaimed)
-}
-
-fn main() -> io::Result<()> {
-    if env::args_os().len() != 1 {
-        return Err(Error::new(ErrorKind::InvalidInput, "takes no arguments"));
+fn require_byte_refusal(
+    store: &mut Store,
+    generation: u64,
+    data: &[u8],
+    parts: u64,
+) -> io::Result<()> {
+    let summary = store.inventory_summary()?;
+    if summary.bytes_quota.used != MAX_BYTES
+        || summary.objects_quota.used + 1 > summary.objects_quota.limit
+        || summary.parts_quota.used + parts > summary.parts_quota.limit
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "fixture did not isolate the byte limit",
+        ));
     }
-    let scratch = Scratch::new()?;
-    let root = &scratch.0;
-    println!(
-        "{}",
-        json!({
-            "type": "run",
-            "version": 1,
-            "seed": format!("0x{SEED:016x}"),
-            "generation_bytes": BLOCK,
-            "store_limits": {"bytes": MAX_BYTES, "objects": MAX_OBJECTS, "parts": MAX_PARTS},
-            "allocation_source": "st_blocks * 512; local filesystem allocation, not device writes",
-        })
-    );
-
-    let anchor = payload(0);
-    let first = payload(1);
-    let second = payload(2);
-    let third = payload(3);
-    let mut store = open(root)?;
-    put_generation(&mut store, 0, &anchor)?;
-    put_generation(&mut store, 1, &first)?;
-
-    let before_failed_put = observe(&store)?;
-    let refused = store.put(key(&second), &second).err();
+    let before = observe(store)?;
+    let refused = store.put(key(data), data).err();
     if refused.as_ref().map(|e| e.kind()) != Some(ErrorKind::StorageFull)
-        || observe(&store)? != before_failed_put
-        || store.get(key(&second), second.len() as u64)?.is_some()
+        || observe(store)? != before
+        || store.get(key(data), data.len() as u64)?.is_some()
     {
         return Err(Error::new(
             ErrorKind::InvalidData,
@@ -162,29 +160,79 @@ fn main() -> io::Result<()> {
         "{}",
         json!({
             "type": "tight_capacity_refusal",
-            "generation": 2,
+            "generation": generation,
             "refused_as_storage_full": true,
             "local_unchanged": true,
         })
     );
+    Ok(())
+}
+
+fn evict_tail(root: &Path, old: &[u8], max_parts: u64) -> io::Result<()> {
+    let path = root.join("payload.v1.seg");
+    let mut store = open(root, max_parts)?;
+    let before = path.metadata()?.len();
+    let reclaimed = store
+        .evict(key(old), |_| Ok(Vec::new()))?
+        .ok_or_else(|| Error::new(ErrorKind::NotFound, "historical generation missing"))?
+        .1;
+    if before != MAX_BYTES || reclaimed != BLOCK as u64 || path.metadata()?.len() != BLOCK as u64 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "tail reclaim did not remove exactly one generation",
+        ));
+    }
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    if env::args_os().len() != 1 {
+        return Err(Error::new(ErrorKind::InvalidInput, "takes no arguments"));
+    }
+    let scratch = Scratch::new()?;
+    let root = &scratch.0;
+    let payloads = std::array::from_fn(|generation| payload(generation as u64));
+    let parts = fixture_parts(&payloads)?;
+    if parts != [3, 5, 7, 3] {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "fixture chunk counts changed",
+        ));
+    }
+    let max_parts: u64 = parts.iter().sum();
+    let [anchor, first, second, third] = payloads;
+    println!(
+        "{}",
+        json!({
+            "type": "run",
+            "version": 2,
+            "seed": format!("0x{SEED:016x}"),
+            "generation_bytes": BLOCK,
+            "generation_parts": parts,
+            "store_limits": {"bytes": MAX_BYTES, "objects": MAX_OBJECTS, "parts": max_parts},
+            "allocation_source": "st_blocks * 512; local filesystem allocation, not device writes",
+        })
+    );
+
+    let mut store = open(root, max_parts)?;
+    put_generation(&mut store, 0, &anchor)?;
+    put_generation(&mut store, 1, &first)?;
+
+    require_byte_refusal(&mut store, 2, &second, parts[2])?;
+    require_bytes(&store, &anchor)?;
+    require_bytes(&store, &first)?;
     drop(store);
 
     let before_reclaim = json!({
         "segment": file_bytes(&root.join("payload.v1.seg"))?,
         "index": file_bytes(&root.join("index.v1.redb"))?,
     });
-    let reclaimed = evict_tail(root, &first)?;
-    if reclaimed != BLOCK as u64 {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "tail reclaim byte count differs",
-        ));
-    }
+    evict_tail(root, &first, max_parts)?;
     let after_reclaim = json!({
         "segment": file_bytes(&root.join("payload.v1.seg"))?,
         "index": file_bytes(&root.join("index.v1.redb"))?,
     });
-    let mut store = open(root)?;
+    let mut store = open(root, max_parts)?;
     require_bytes(&store, &anchor)?;
     if store.get(key(&first), first.len() as u64)?.is_some() {
         return Err(Error::new(
@@ -206,35 +254,21 @@ fn main() -> io::Result<()> {
     put_generation(&mut store, 2, &second)?;
 
     drop(store);
-    let mut store = open(root)?;
-    let before_second_refusal = observe(&store)?;
-    let refused = store.put(key(&third), &third).err();
-    if refused.as_ref().map(|e| e.kind()) != Some(ErrorKind::StorageFull)
-        || observe(&store)? != before_second_refusal
-        || store.get(key(&third), third.len() as u64)?.is_some()
-    {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "second tight-capacity refusal changed local files or published the generation",
-        ));
-    }
+    let mut store = open(root, max_parts)?;
+    require_byte_refusal(&mut store, 3, &third, parts[3])?;
+    require_bytes(&store, &anchor)?;
+    require_bytes(&store, &second)?;
     drop(store);
     let before_reclaim = json!({
         "segment": file_bytes(&root.join("payload.v1.seg"))?,
         "index": file_bytes(&root.join("index.v1.redb"))?,
     });
-    let reclaimed = evict_tail(root, &second)?;
-    if reclaimed != BLOCK as u64 {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            "second tail reclaim byte count differs",
-        ));
-    }
+    evict_tail(root, &second, max_parts)?;
     let after_reclaim = json!({
         "segment": file_bytes(&root.join("payload.v1.seg"))?,
         "index": file_bytes(&root.join("index.v1.redb"))?,
     });
-    let mut store = open(root)?;
+    let mut store = open(root, max_parts)?;
     require_bytes(&store, &anchor)?;
     if store.get(key(&second), second.len() as u64)?.is_some() {
         return Err(Error::new(
@@ -257,14 +291,21 @@ fn main() -> io::Result<()> {
     require_bytes(&store, &anchor)?;
     require_bytes(&store, &third)?;
     let audit = store.audit(None)?;
-    if audit.parts != 2 || audit.end != (2 * BLOCK) as u64 {
+    let summary = store.inventory_summary()?;
+    let live_parts = parts[0] + parts[3];
+    if audit.parts != live_parts
+        || audit.end != MAX_BYTES
+        || summary.objects != 2
+        || summary.chunks != live_parts
+        || summary.cas_parts != live_parts
+    {
         return Err(Error::new(
             ErrorKind::InvalidData,
             "final audit differs from live generations",
         ));
     }
     drop(store);
-    let store = open(root)?;
+    let store = open(root, max_parts)?;
     require_bytes(&store, &anchor)?;
     require_bytes(&store, &third)?;
     println!(
@@ -274,6 +315,7 @@ fn main() -> io::Result<()> {
             "logical_bytes_transferred_cumulative": 4 * BLOCK,
             "logical_bytes_live": 2 * BLOCK,
             "live_objects": 2,
+            "live_parts": live_parts,
             "verified_after_reopen": true,
             "local": observe(&store)?,
         })
