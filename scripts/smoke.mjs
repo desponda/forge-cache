@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { Store } from './store.mjs';
-import { createServer } from './http.mjs';
+import { Store } from '../src/store.mjs';
+import { createServer } from '../src/http.mjs';
 import { fileURLToPath } from 'node:url';
 
 const store = new Store(':memory:');

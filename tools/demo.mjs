@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Store, digest } from './store.mjs';
+import { Store, digest } from '../src/store.mjs';
 import { audit } from './audit.mjs';
 
 const dir=mkdtempSync(join(tmpdir(),'forge-demo-'));

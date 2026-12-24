@@ -6,9 +6,9 @@ import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { Store } from './store.mjs';
-import { createServer } from './http.mjs';
-import { api } from './grpc.mjs';
+import { Store } from '../src/store.mjs';
+import { createServer } from '../src/http.mjs';
+import { api } from '../src/grpc.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 

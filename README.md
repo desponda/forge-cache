@@ -9,7 +9,7 @@ Forge Cache is a Linux-first content-addressed storage service for build infrast
 Use Node.js 24.22.3 or newer in the 24.x line. Run these commands from the checkout.
 
     npm ci --ignore-scripts
-    node server.mjs forge.db 9091 9092
+    npm start
 
 Open http://127.0.0.1:9091/ for the inventory. In an existing Bazel workspace run
 
@@ -21,12 +21,12 @@ Keep this on loopback. Any local client can read entries and overwrite action re
 
 | Command | Evidence |
 | --- | --- |
-| node --test | HTTP semantics, integrity, rollback, shared chunk lifetime, inventory and dashboard script |
-| bash linux-smoke.sh | Linux with Bazel 7.6.1 on PATH, 5 MiB artifact over both gRPC and HTTP |
-| node demo.mjs | Hot library, six cold artifacts, audited inventory and reopen |
-| node benchmark.mjs --ci | One paired trial. Omit --ci for five paired trials |
-| node replay.mjs | Seeded CDC example, duplicate upload, reopen, 64 verified reads and DB/WAL checksums |
-| node smoke.mjs -Bazel C:\tools\bazel.exe | Windows, PowerShell 7 and Bazel 7.6.1. Runs a real genrule twice with fresh output bases and verifies a remote hit and matching hashes |
+| `npm test` | HTTP semantics, integrity, rollback, shared chunk lifetime, inventory and dashboard script |
+| `npm run smoke:linux` | Linux with Bazel 7.6.1 on PATH, 5 MiB artifact over both gRPC and HTTP |
+| `npm run demo` | Hot library, six cold artifacts, audited inventory and reopen |
+| `npm run benchmark -- --ci` | One paired trial. Use `npm run benchmark` for five paired trials |
+| `npm run replay` | Seeded CDC example, duplicate upload, reopen, 64 verified reads and DB/WAL checksums |
+| `node scripts/smoke.mjs -Bazel C:\tools\bazel.exe` | Windows, PowerShell 7 and Bazel 7.6.1. Runs a real genrule twice with fresh output bases and verifies a remote hit and matching hashes |
 
 The smoke test starts its own ephemeral loopback cache. Its fixture disables Bzlmod and repository downloads. Linux uses distinct seeded inputs per transport and checks an edited input after warm reuse.
 
@@ -34,9 +34,9 @@ GitHub Actions runs tests and replay on Linux and Windows, with both cache trans
 
 ## Storage contract
 
-- http.mjs handles GET, HEAD and PUT for /cas/{sha256} and /ac/{sha256}. CAS checks the supplied digest before mutation. AC writes replace prior values. Reads require a decodable ActionResult with verified outputs. The dashboard and HTTP cache share port 9091.
-- grpc.mjs implements a subset of REAPI v2 on port 9092. Capabilities, ActionCache, FindMissingBlobs, batch reads/writes and ByteStream use SHA-256 and the default instance. Uploads start at offset zero. Directory action results conservatively miss until output tree verification is available. No partial resume, GetTree, wire-level chunking, remote execution or TLS. Use --remote_cache only.
-- store.mjs uses a deterministic Gear hash with 16 KiB minimum and 256 KiB maximum chunks, except for the final tail. Each manifest orders SHA-256 chunk references. A SQLite transaction commits the manifest, new payloads, orphan cleanup and inventory revision together.
+- [`src/http.mjs`](src/http.mjs) handles GET, HEAD and PUT for /cas/{sha256} and /ac/{sha256}. CAS checks the supplied digest before mutation. AC writes replace prior values. Reads require a decodable ActionResult with verified outputs. The dashboard and HTTP cache share port 9091.
+- [`src/grpc.mjs`](src/grpc.mjs) implements a subset of REAPI v2 on port 9092. Capabilities, ActionCache, FindMissingBlobs, batch reads/writes and ByteStream use SHA-256 and the default instance. Uploads start at offset zero. Directory action results conservatively miss until output tree verification is available. No partial resume, GetTree, wire-level chunking, remote execution or TLS. Use --remote_cache only.
+- [`src/store.mjs`](src/store.mjs) uses a deterministic Gear hash with 16 KiB minimum and 256 KiB maximum chunks, except for the final tail. Each manifest orders SHA-256 chunk references. A SQLite transaction commits the manifest, new payloads, orphan cleanup and inventory revision together.
 - Reads reconstruct the object and verify its full digest. They never refresh payloads or persist popularity. HEAD currently pays the same reconstruction cost. SQLite owns physical placement.
 - GET /api/inventory returns one consistent snapshot. Logical bytes count every object. Unique bytes count distinct live chunk payloads. Inserted counts cumulative new payload bytes. None of these measures SSD writes. Plain HTTP uploads carry no guaranteed filenames or target labels.
 - This single-process reference uses synchronous SQLite, full inventory scans and buffered requests up to 128 MiB. Slow readers, large snapshots and concurrent requests can create memory pressure. Use bounded local workloads.
@@ -45,7 +45,18 @@ GitHub Actions runs tests and replay on Linux and Windows, with both cache trans
 
 On Windows with Node 24.24.0 the seeded replay inserted an 8 MiB blob and a version prefixed with one byte. The second version added 141,529 bytes. The two manifests referenced 100 distinct chunks totaling 8,530,137 bytes for 16,777,217 logical bytes. A repeated upload left the revision at two. Database and WAL file contents matched before and after the read loop.
 
-This synthetic case exercises boundary recovery. It cannot establish NVMe endurance, representative build deduplication or superiority to Buildbarn. Use node benchmark.mjs to compare whole blobs and CDC under pressure.
+This synthetic case exercises boundary recovery. It cannot establish NVMe endurance, representative build deduplication or superiority to Buildbarn. Use npm run --silent benchmark to compare whole blobs and CDC under pressure.
+
+## Repository layout
+
+| Directory | Contents |
+| --- | --- |
+| [src/](src/) | Cache server, storage, HTTP and gRPC adapters, inventory dashboard |
+| [test/](test/) | Protocol, storage and capacity tests |
+| [tools/](tools/) | Demo, inventory audit, replay, benchmarks and capacity planning |
+| [scripts/](scripts/) | Linux and Windows Bazel smoke tests |
+| [proto/](proto/) | Vendored protocol definitions |
+| [docs/](docs/) | Architecture, production requirements and verification guides |
 
 ## Engineering guide
 
