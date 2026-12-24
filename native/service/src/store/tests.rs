@@ -678,6 +678,8 @@ fn preview_requires_a_complete_dependency_audit_even_on_miss() {
 
 #[path = "tests/failed_sync.rs"]
 mod failed_sync;
+#[path = "tests/gap.rs"]
+mod gap;
 
 #[derive(Clone, Copy)]
 enum Mutation {

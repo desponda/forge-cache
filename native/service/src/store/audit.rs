@@ -9,6 +9,7 @@ const MAX_ROWS: u64 = 262144;
 #[derive(Debug)]
 pub struct Audit {
     indexed_bytes: u64,
+    gap: Option<(u64, u64)>,
     relocation: (Vec<(Location, u64)>, u64),
     pub parts: u64,
     pub end: u64,
@@ -260,6 +261,7 @@ impl Store {
             // Sorted and disjoint within the committed extent.
             indexed_bytes: ranges.iter().map(|(start, stop, _)| stop - start).sum(),
             relocation: plan(&ranges),
+            gap: gaps(&ranges).max_by_key(|&(lo, hi)| (hi - lo, std::cmp::Reverse(lo))),
             parts,
             end,
             actions,
@@ -303,6 +305,7 @@ impl Store {
         self.indexed_bytes = Some(audit.indexed_bytes);
         self.owners = Some(Box::new(Owners {
             parts: audit.parts,
+            gap: audit.gap,
             refs,
             actions,
         }));
@@ -541,23 +544,20 @@ impl Store {
 #[path = "tail.rs"]
 mod tail;
 
+fn gaps(ranges: &[(u64, u64, Key)]) -> impl Iterator<Item = (u64, u64)> {
+    let mut prev = 0u64;
+    ranges.iter().filter_map(move |&(start, end, _)| {
+        let lo = prev.checked_next_multiple_of(4096);
+        prev = end;
+        let hi = start / 4096 * 4096;
+        lo.filter(|&offset| offset < hi).map(|offset| (offset, hi))
+    })
+}
+
 // Consume only whole free 4 KiB blocks in the first 64 gaps. Destinations
 // stay below the entire source suffix. No chained moves or partial chunks.
 fn plan(ranges: &[(u64, u64, Key)]) -> (Vec<(Location, u64)>, u64) {
-    let mut holes = Vec::new();
-    let mut prev = 0u64;
-    for &(start, end, _) in ranges {
-        if let Some(lo) = prev.checked_next_multiple_of(4096) {
-            let hi = start / 4096 * 4096;
-            if lo < hi {
-                holes.push((lo, hi));
-            }
-            if holes.len() == 64 {
-                break;
-            }
-        }
-        prev = end;
-    }
+    let mut holes: Vec<_> = gaps(ranges).take(64).collect();
     let mut moves = Vec::new();
     let mut budget = 4u64 << 20;
     let mut occupied = 0;

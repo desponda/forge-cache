@@ -153,6 +153,36 @@ impl Segment {
         Ok(())
     }
 
+    /// The exclusive index owner must prove the entire aligned range was
+    /// durably freed before this admission. Never reuse a staged deletion.
+    pub fn write_verified_gap(
+        &mut self,
+        offset: u64,
+        data: &[u8],
+        digest: [u8; 32],
+    ) -> io::Result<()> {
+        self.validate_for_maintenance()?;
+        let invalid = || Error::new(ErrorKind::InvalidInput, "invalid gap write");
+        if !offset.is_multiple_of(4096) || !data.len().is_multiple_of(4096) {
+            return Err(invalid());
+        }
+        let len = u32::try_from(data.len()).map_err(|_| invalid())?;
+        let target = Location {
+            offset,
+            len,
+            digest,
+        };
+        validate_range(self.end, &target).map_err(|_| invalid())?;
+        verify_chunk(data, &target)?;
+
+        self.failed = true;
+        self.file.write_all_at(data, offset)?;
+        self.file.sync_all()?;
+        self.read(&target)?;
+        self.failed = false;
+        Ok(())
+    }
+
     /// The exclusive index owner must prove every destination block is free.
     /// Never overwrite a source, even if another entry moves it in this call.
     pub fn copy_to_verified_gaps(&mut self, moves: &[(Location, u64)]) -> io::Result<()> {
@@ -380,6 +410,68 @@ mod read_many_tests {
         assert_eq!(file.append_slices(&[b"xy", b"1234"]).unwrap(), 3);
         assert_eq!(file.read(&loc(3, b"xy")).unwrap(), b"xy");
         assert_eq!(file.read(&loc(5, b"1234")).unwrap(), b"1234");
+    }
+
+    #[test]
+    fn gap_write_requires_exclusive_aligned_verified_chunk_and_preserves_neighbors() {
+        let mut expected = [1; 12288];
+        let mut file = segment(&expected);
+        let data = [2; 4096];
+        let digest = loc(4096, &data).digest;
+        let reader = file.reader().unwrap();
+        assert_eq!(
+            file.write_verified_gap(4096, &data, digest)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::WouldBlock
+        );
+        drop(reader);
+        for (offset, bytes) in [
+            (1, &data[..]),
+            (4096, &data[..0]),
+            (4096, &data[..4095]),
+            (12288, &data[..]),
+            (u64::MAX - 4095, &data[..]),
+        ] {
+            assert!(
+                file.write_verified_gap(offset, bytes, loc(offset, bytes).digest)
+                    .is_err()
+            );
+        }
+        assert!(file.write_verified_gap(4096, &data, [0; 32]).is_err());
+        file.read(&loc(0, &expected)).unwrap();
+        file.write_verified_gap(4096, &data, digest).unwrap();
+        expected[4096..8192].copy_from_slice(&data);
+        file.read(&loc(0, &expected)).unwrap();
+        file.validate_for_maintenance().unwrap();
+        assert_eq!(file.len(), 12288);
+
+        let oversized = vec![0; MAX + 4096];
+        let mut large = segment(&vec![1; MAX + 8192]);
+        assert!(
+            large
+                .write_verified_gap(0, &oversized, loc(0, &oversized).digest)
+                .is_err()
+        );
+        large.ensure_writable().unwrap();
+    }
+
+    #[test]
+    fn failed_gap_readback_blocks_further_writes() {
+        let path = std::env::temp_dir().join(format!("forge-gap-{}", std::process::id()));
+        let mut file = Segment::create(&path, 8192).unwrap();
+        file.append(&[1; 8192]).unwrap();
+        // Allow the real write and sync but force readback to fail.
+        let writer = OpenOptions::new().write(true).open(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let original = std::mem::replace(&mut file.file, Arc::new(writer));
+        let data = [2; 4096];
+        let target = loc(0, &data);
+        assert!(file.write_verified_gap(0, &data, target.digest).is_err());
+        file.file = original;
+        file.read(&target).unwrap();
+        assert!(file.write_verified_gap(0, &data, target.digest).is_err());
+        assert!(file.ensure_writable().is_err());
     }
 
     #[test]

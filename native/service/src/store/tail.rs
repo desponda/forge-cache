@@ -86,6 +86,7 @@ impl Store {
         let mut owners = self.owners.take().unwrap();
         self.indexed_bytes = None;
         self.commit(tx)?;
+        owners.gap = None;
         owners.parts = remaining_parts;
         for (stop, _) in references {
             let count = owners

@@ -85,3 +85,13 @@ After an audit, consider at most the first 64 whole-block gaps in the original l
 The command reports payload bytes copied and segment bytes reclaimed. These counters exclude filesystem metadata and device amplification. Small or fragmented gaps can prevent progress. A zero-move pass leaves the file unchanged. If interrupted, reopen and run `maintenance trim DIR` to remove an unpublished suffix before attempting further compaction.
 
 The Rust tests check a seeded bitmap model over 512 layouts, unaligned chunk lengths, damaged abandoned copies, repeated chunks, idempotence and admission after reclamation. Checkpoint tests cover either side of publication. Separate [index sync tests](../VERIFICATION.md#index-sync-failures) exercise errors during publication and verify the recovered offsets before any trim. Power failure and torn writes remain unqualified.
+
+## Direct gap reuse
+
+Compacting a live chunk out of the way costs an extra payload write. For an already free interval, the Rust library offers `Store::put_reusing_gap`. The service and ordinary puts retain their existing admission policy. Use the same private store, exclusive writer and 4 KiB block isolation requirements as compaction.
+
+The ownership audit records the largest whole-block gap below the committed end, breaking ties by lowest offset. A single interval keeps memory constant beyond the existing audit and avoids a persistent free list. Smaller gaps can remain stranded. An append still takes priority. Only a new single-chunk object covering whole blocks can fall back to this interval, and only with no unpublished suffix. Object and reference quotas still apply.
+
+Write from the low end of the gap, sync and verify the destination before publishing its location and manifest together. The committed end stays fixed. Increase indexed bytes and advance the cursor only on successful commit. A failed payload operation blocks writes. An uncertain commit disables further index use. Reopen and audit to recover the authoritative free space. Invalidate the cursor on tail eviction so a later append cannot overlap a stale allocation. Inventory snapshots refer to metadata only.
+
+The [three-block experiment](../VERIFICATION.md#direct-gap-reuse) compares segment writes against compaction and checks action survival. The result leaves the value of this policy on fragmented workloads open.
