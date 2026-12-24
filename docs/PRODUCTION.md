@@ -89,3 +89,7 @@ Keep shared fills, early fallback and parallel scrub disabled by default. Before
 ## Recovery under load
 
 Verify [staggered restarts](STAGGER.md), [strict-mode recovery](REPAIR_RESUMPTION.md), [reclamation after SIGKILL](RECLAIM_RESUME.md) and [repair progress](REPAIR_FAIRNESS.md) before changing recovery behavior. Persistent-device latency, longer-term allocation and simultaneous independent host failures remain open.
+
+## Verification driver changes
+
+Use the same workload, corpus, rejection cases and successful output checks when changing test clients. Record the driver for every timing result. Require a successful run with a real external build client alongside Rust wire tests. Keep existing CI gates until the [migration inventory](TOOLING.md) has matching positive and negative evidence.

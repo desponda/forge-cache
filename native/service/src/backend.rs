@@ -1,7 +1,12 @@
 //! Route owner traffic to one admission policy under the existing store lock.
 use crate::{Store, actions};
 use forge_service::store::{Placement, RetainingStore, RetentionPolicy};
-use std::{ffi::OsStr, io, ops::Deref, sync::Arc};
+use std::{
+    ffi::OsStr,
+    io,
+    ops::{Deref, Range},
+    sync::Arc,
+};
 use tokio::sync::Notify;
 
 type Key = [u8; 32];
@@ -66,6 +71,18 @@ impl Backend {
         match self {
             Self::Standard(db) => db.get(key, size),
             Self::Retaining(db, _) => db.get(key, size),
+        }
+    }
+
+    pub(crate) fn get_range(
+        &self,
+        key: Key,
+        size: u64,
+        range: Range<usize>,
+    ) -> io::Result<Option<Vec<u8>>> {
+        match self {
+            Self::Standard(db) => db.get_range(key, size, range),
+            Self::Retaining(db, _) => db.get_range(key, size, range),
         }
     }
 

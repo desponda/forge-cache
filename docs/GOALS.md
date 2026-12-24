@@ -6,6 +6,10 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 [Growth during restarts](decisions/0008-weighted-growth.md#defer-a-temporarily-unavailable-source) can stage a new group while a source is unavailable. Final publication still requires stopping writers. Next validate concurrent ingress, transfer progress and recovered contents through repeated growth. Online cutover needs a durable writer fence and a verified handoff of writes behind the scan cursor.
 
+[Verified range reads](decisions/0010-verified-ranges.md) reduce warm payload work while retaining independent owner and router checks. Measure cold and warm reads during replica rotation, concurrent pressure, retries and sustained churn on persistent volumes.
+
+Rust fixtures exercise the wire contract, process loss, inventory deadlines and stalled replicas. Linux CI also runs the weighted-growth evidence tests, image contract mocks and service dependency guard. The [tooling inventory](TOOLING.md) tracks remaining external clients. Establish matching Bazel replay evidence for single-owner and clustered scenarios before retiring existing checks.
+
 [Shared fills](RAM_LOAD.md) reduced duplicate owner calls and [early fallback](READ_FALLBACK.md) reduced the wait on a stopped primary in local trials. Next measure sustained foreground contention and concurrent cancellations on persistent volumes.
 
 [Overlapping restarts](STAGGER.md) preserved acknowledged data across four local groups. [Repair deferral](REPAIR_FAIRNESS.md) reduced cross-group delay. Next measure slow connected replicas, rejoin time with sustained arrivals and [startup cost](RESTART_COST.md) on persistent storage.

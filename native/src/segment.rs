@@ -278,8 +278,8 @@ impl Segment {
         read_verified(&self.file, self.end, loc)
     }
 
-    /// Read adjacent immutable chunks directly into one object buffer.
-    pub fn read_many(&self, locations: &[Location], size: usize) -> io::Result<Vec<u8>> {
+    /// Check every location, including chunks outside a partial read.
+    pub fn validate_manifest(&self, locations: &[Location], size: usize) -> io::Result<()> {
         let invalid = || Error::new(ErrorKind::InvalidData, "invalid manifest");
         if !(1..=16 << 20).contains(&size) {
             return Err(invalid());
@@ -295,6 +295,12 @@ impl Segment {
         if total != size {
             return Err(invalid());
         }
+        Ok(())
+    }
+
+    /// Read adjacent immutable chunks directly into one object buffer.
+    pub fn read_many(&self, locations: &[Location], size: usize) -> io::Result<Vec<u8>> {
+        self.validate_manifest(locations, size)?;
         let mut data = vec![0; size];
         let mut cursor = 0;
         for run in locations.chunk_by(|a, b| a.offset + u64::from(a.len) == b.offset) {
