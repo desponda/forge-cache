@@ -644,6 +644,10 @@ Check the committed generation and restart as for weighted growth. The caught_up
 
 The cluster fixture compares fresh and prefilled transfers. It copies one object, resumes for three and finds zero more on the next pass with reads and action lookups launched alongside each invocation. These calls can finish during process startup, so this fixture does not prove sustained overlap. The original cluster then accepts a five-byte write. Offline reconciliation catches that digest and verifies all five moving objects totaling 24 logical bytes per new replica. It also tests mismatched weights, reversed stage order, missing source opt-in, locked sources, restart and subsequent mirror replacement. These checks establish behavior. Measure elapsed downtime and contention separately before choosing a migration strategy.
 
+### Chunk placement and capacity
+
+Use the [independent oracle](PLACEMENT_ORACLE.md) and [reopened stores](PHYSICAL_REUSE.md) to check placement accounting. Compare [generated inputs](CDC_CORPUS.md), [compiler artifacts](BUILD_REUSE.md), [framing](STREAMING_CDC.md), [placement skew](AFFINITY.md), [indexed space](INDEX_COST.md) and [reclaimable payload](RECLAIM_ECONOMICS.md) separately.
+
 ### Growth under failure
 
 Run the following Linux tests against disposable local stores. The wire fixtures use loopback only.
