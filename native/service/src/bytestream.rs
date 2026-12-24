@@ -9,6 +9,9 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Request, Response, Status, Streaming, codegen::BoxStream};
 
+mod timed;
+pub(crate) use timed::timed;
+
 // Queue before decoding upload frames or allocating a read buffer.
 // A cancelled wait releases its queue slot and leaves the FIFO.
 pub(crate) async fn transfer(
@@ -148,7 +151,8 @@ impl ByteStream for Cache {
                 data: data.split_to(data.len().min(65536)),
             }))
         }));
-        Ok(Response::new(Box::pin(stream)))
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        Ok(Response::new(timed(Box::pin(stream), deadline)))
     }
 
     async fn write(

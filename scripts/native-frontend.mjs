@@ -1,4 +1,5 @@
 // One trusted loopback owner and two independent, long-lived frontends.
+import http2 from 'node:http2';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -113,6 +114,48 @@ async function verify(server, capabilities) {
   assert.equal(hit.outputFiles.length, 1);
   assert.equal(hit.outputFiles[0].path, 'out');
   assert.deepEqual(hit.outputFiles[0].digest, large.digest);
+}
+
+// Hold HTTP/2 stream credit at zero even after receiving success headers.
+async function checkStall(target, item) {
+  const session = http2.connect('http://127.0.0.1:' + target.port, { settings: { initialWindowSize: 0 } });
+  try {
+    const [settings] = await once(session, 'localSettings', { signal: AbortSignal.timeout(5000) });
+    assert.equal(settings.initialWindowSize, 0);
+    const method = ByteStream.service.Read;
+    const bytes = method.requestSerialize({ resourceName: resource(item.digest) });
+    const prefix = Buffer.alloc(5);
+    prefix.writeUInt32BE(bytes.length, 1);
+    const streams = await Promise.all(Array.from({ length: 4 }, async () => {
+      const stream = session.request({
+        ':method': 'POST', ':path': method.path, 'content-type': 'application/grpc', te: 'trailers'
+      });
+      stream.end(Buffer.concat([prefix, bytes]));
+      const [headers] = await once(stream, 'response', { signal: AbortSignal.timeout(8000) });
+      assert.equal(headers[':status'], 200);
+      assert.equal(headers['grpc-status'], undefined);
+      return stream;
+    }));
+    await assert.rejects(range(target.bs), { code: grpc.status.RESOURCE_EXHAUSTED });
+    await delay(31000);
+    assert.ok(streams.every(stream => !stream.closed));
+    await range(target.bs);
+  } finally {
+    session.destroy();
+  }
+}
+
+async function checkStalledReaders(work, proxy) {
+  const dir = mkdtempSync(join(root, 'stalled-'));
+  const owner = await start(dir, dir, '0');
+  const target = proxy ? await start(work, 'frontend', owner.port, '0') : owner;
+  await write(owner.bs, large);
+  const item = blob(Buffer.alloc(2 << 20, 42));
+  const { responses } = await owner.put({ requests: [item] });
+  assert.equal(responses[0].status?.code ?? OK, OK);
+  await checkStall(target, item);
+  if (proxy) await target.stop();
+  await owner.stop();
 }
 
 async function checkBatchGuard(work) {
@@ -320,6 +363,7 @@ try {
   await checkRelay(work);
   await checkCancellation(work);
   await checkBatchGuard(work);
+  await Promise.all([checkStalledReaders(work, false), checkStalledReaders(work, true)]);
   assert.deepEqual(readdirSync(work), []);
   console.log('Two loopback frontends passed direct owner checks, loss and recovery');
 } finally {
