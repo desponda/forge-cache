@@ -102,7 +102,7 @@ impl ByteStream for Frontend {
         });
         // Charge the body and every encoded DATA slice, including a final
         // frame that may outlive the source iterator.
-        let channel = self.dispatch(slot);
+        let channel = self.dispatch(slot)?;
         let body = tokio_stream::iter(frames(name, &payload));
         let mut client = ByteStreamClient::new(channel);
         let response = forward(client.write(body)).await?;

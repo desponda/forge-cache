@@ -85,11 +85,17 @@ impl Owner {
         owner
     }
 
-    pub(super) fn channel(&self, permit: &Arc<OwnedSemaphorePermit>) -> Channel {
+    pub(super) fn channel(
+        &self,
+        permit: &Arc<OwnedSemaphorePermit>,
+    ) -> Result<Channel, tonic::Status> {
         let mut current = self.current.lock().unwrap();
         let generation = current.get_or_insert_with(|| self.connect());
+        if generation.sockets.lock().unwrap().retired {
+            return Err(tonic::Status::unavailable("owner channel retiring"));
+        }
         generation.pending.track(permit);
-        generation.channel.clone()
+        Ok(generation.channel.clone())
     }
 
     fn connect(&self) -> Generation {
@@ -176,5 +182,18 @@ mod tests {
         held.pop();
         sockets.register(&next).unwrap();
         assert_eq!(sockets.live.len(), 16);
+    }
+    #[tokio::test]
+    async fn shutdown_retry_never_dispatches_on_a_retired_channel() {
+        let owner = Owner::new(Endpoint::from_static("http://127.0.0.1:1"), 1);
+        let pool = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::new(pool.try_acquire_owned().unwrap());
+        let generation = owner.connect();
+        generation.sockets.lock().unwrap().retired = true;
+        *owner.current.lock().unwrap() = Some(generation);
+        assert_eq!(
+            owner.channel(&permit).unwrap_err().code(),
+            tonic::Code::Unavailable
+        );
     }
 }

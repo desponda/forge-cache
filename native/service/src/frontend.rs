@@ -87,15 +87,15 @@ impl Frontend {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted(busy))?;
-        Ok(self.dispatch(permit))
+        self.dispatch(permit)
     }
 
-    fn dispatch(&self, permit: OwnedSemaphorePermit) -> RequestChannel {
+    fn dispatch(&self, permit: OwnedSemaphorePermit) -> Result<RequestChannel, Status> {
         let permit = Arc::new(permit);
-        RequestChannel {
-            channel: self.owner.channel(&permit),
+        Ok(RequestChannel {
+            channel: self.owner.channel(&permit)?,
             permit,
-        }
+        })
     }
 
     fn cas(&self) -> Result<ContentAddressableStorageClient<RequestChannel>, Status> {

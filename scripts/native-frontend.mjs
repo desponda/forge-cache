@@ -269,21 +269,25 @@ async function checkEarlyRejection(work) {
         s.close(http2.constants.NGHTTP2_CANCEL);
         return closed;
       }));
-      // Local close can precede the frontend processing RST_STREAM.
-      // Only retry its local capacity error, which never reaches the owner.
-      for (let attempt = 0; ; attempt++) {
+      await afterRelease('read', read);
+    }
+
+    // Peer close can precede sender cleanup. Only a local refusal proves
+    // no dispatch in this fixture. Never retry an ambiguous write.
+    async function afterRelease(kind, call) {
+      const until = performance.now() + 2000;
+      for (;;) {
         try {
-          await read();
-          return;
+          return await call();
         } catch (error) {
-          if (attempt >= 50 || error.code !== grpc.status.RESOURCE_EXHAUSTED ||
-              error.details !== 'owner read queue full') throw error;
+          if (performance.now() >= until || error.code !== grpc.status.RESOURCE_EXHAUSTED ||
+              error.details !== 'owner ' + kind + ' queue full') throw error;
           await delay(20);
         }
       }
     }
     await reset(writes);
-    await assert.rejects(write(front.bs, large), { code: grpc.status.RESOURCE_EXHAUSTED, details: 'owner resumed' });
+    await assert.rejects(afterRelease('upload', () => write(front.bs, large)), { code: grpc.status.RESOURCE_EXHAUSTED, details: 'owner resumed' });
     assert.equal(writes.length, 5);
 
     // Sequential calls release the handler slot, but the transport still holds each batch.
@@ -297,14 +301,14 @@ async function checkEarlyRejection(work) {
     await assert.rejects(put(), { code: grpc.status.RESOURCE_EXHAUSTED, details: 'owner unary queue full' });
     assert.equal(batches.length, 4);
     await reset(batches);
-    await assert.rejects(put(), { code: grpc.status.RESOURCE_EXHAUSTED, details: 'owner resumed' });
+    await assert.rejects(afterRelease('unary', put), { code: grpc.status.RESOURCE_EXHAUSTED, details: 'owner resumed' });
     assert.equal(batches.length, 5);
 
     // Completed reads can also leave their request bodies waiting for credit.
     // Reset the warm-up streams first. The round trip in reset counts as one.
     const prior = reads.length;
     await reset(reads.filter(s => !s.closed));
-    for (let i = 1; i < 8; i++) await read();
+    for (let i = 1; i < 8; i++) await afterRelease('read', read);
     const retained = reads.slice(prior);
     assert.equal(retained.length, 8);
     assert.ok(retained.every(s => !s.closed));
@@ -318,10 +322,10 @@ async function checkEarlyRejection(work) {
     // again and leave the connection entirely idle, without sending resets.
     const resumed = { code: grpc.status.RESOURCE_EXHAUSTED, details: 'owner resumed' };
     for (let i = 1; i < 4; i++) {
-      await assert.rejects(write(front.bs, large), resumed);
-      await assert.rejects(put(), resumed);
+      await assert.rejects(afterRelease('upload', () => write(front.bs, large)), resumed);
+      await assert.rejects(afterRelease('unary', put), resumed);
     }
-    for (let i = 1; i < 8; i++) await read();
+    for (let i = 1; i < 8; i++) await afterRelease('read', read);
     for (const [call, kind] of [[() => write(front.bs, large), 'upload'], [put, 'unary'], [read, 'read']]) {
       await assert.rejects(call(), { code: grpc.status.RESOURCE_EXHAUSTED, details: 'owner ' + kind + ' queue full' });
     }
@@ -333,9 +337,9 @@ async function checkEarlyRejection(work) {
     assert.equal(received, 0);
     assert.deepEqual([writes.length, batches.length, reads.length], [8, 8, prior + 16]);
 
-    await read();
-    await write(front.bs, small);
-    const { responses } = await front.put({ requests: [small] });
+    await afterRelease('read', read);
+    await afterRelease('upload', () => write(front.bs, small));
+    const { responses } = await afterRelease('unary', () => front.put({ requests: [small] }));
     assert.equal(responses.length, 1);
     assert.deepEqual(responses[0].digest, small.digest);
     assert.equal(responses[0].status.code, OK);
