@@ -828,3 +828,25 @@ fn live_tail_refuses_unpublished_suffix_and_damaged_victim() {
     assert_eq!(fs::read(&path).unwrap(), b"Xictim");
     assert!(db.contains(key, 6).unwrap());
 }
+
+#[test]
+fn second_chance_marks_do_not_modify_the_index_or_segment() {
+    use forge_service::store::RetentionPolicy;
+    let dir = Dir::new();
+    let mut db = dir
+        .open()
+        .into_retaining(|_| unreachable!(), RetentionPolicy::SecondChance)
+        .unwrap();
+    let data = vec![27; 65536];
+    let key = sha(&data);
+    db.put(key, &data).unwrap();
+    let snapshot =
+        || ["index.v1.redb", "payload.v1.seg"].map(|name| fs::read(dir.0.join(name)).unwrap());
+    let original = snapshot();
+    let before = write_calls();
+    for _ in 0..32 {
+        assert!(db.get(key, data.len() as u64).unwrap().unwrap() == data);
+    }
+    assert_eq!(write_calls(), before);
+    assert!(original == snapshot());
+}

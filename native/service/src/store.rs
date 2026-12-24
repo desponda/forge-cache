@@ -59,6 +59,9 @@ fn action_usage(usage: &impl ReadableTable<u8, (u64, u64)>) -> io::Result<(u64, 
         .map_or((0, 0), |v| v.value()))
 }
 
+mod retention;
+pub use retention::{RetainingStore, RetentionPolicy, RetentionResult};
+
 mod dependencies;
 use dependencies::{Decode, Dependencies};
 

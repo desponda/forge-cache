@@ -196,3 +196,41 @@ fn interrupted_join_never_publishes_a_partial_replacement() {
         }
     }
 }
+
+#[test]
+fn failed_clock_refill_requires_reopening_and_reseeding() {
+    for timing in [Timing::Before, Timing::After] {
+        let dir = Dir::new();
+        let open = || Store::open(&dir.0, BLOCK, 1, 1).unwrap();
+        let mut db = open();
+        let first = vec![7; BLOCK as usize];
+        let next = vec![8; BLOCK as usize];
+        db.put(digest(&first), &first).unwrap();
+        let fault = inject(&mut db, &dir.0);
+        let mut cache = db
+            .into_retaining(decode, RetentionPolicy::SecondChance)
+            .unwrap();
+        fault.arm(3, timing);
+        assert!(cache.put(digest(&next), &next).is_err());
+        assert!(fault.fired());
+        assert!(cache.put(digest(&first), &first).is_err());
+        drop(cache);
+        let mut cache = open()
+            .into_retaining(decode, RetentionPolicy::SecondChance)
+            .unwrap();
+        assert!(cache.get(digest(&first), BLOCK).unwrap().is_none());
+        let recovered = cache.get(digest(&next), BLOCK).unwrap();
+        if let Some(bytes) = recovered {
+            assert!(bytes == next);
+            let replaced = cache.put(digest(&first), &first).unwrap();
+            assert_eq!(replaced.placement, Placement::Tail(digest(&next)));
+            assert_eq!(replaced.rotations, 1);
+        } else {
+            // An unpublished suffix is deliberately unavailable until trimmed.
+            assert_eq!(
+                cache.put(digest(&first), &first).unwrap().placement,
+                Placement::Full
+            );
+        }
+    }
+}
