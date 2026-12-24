@@ -37,6 +37,22 @@ The audit caps parts plus action rows at 262,144. Eviction additionally bounds t
 
 An append-only layout strands interior gaps. The bounded compaction command below handles some of these gaps. Automatic eviction, online reclamation, disk exhaustion and device failure tests remain open.
 
+## Live ownership inspection
+
+Set `FORGE_TRACK_OWNERS=1` with `FORGE_INVENTORY_PORT` to inspect the current CAS index. The default is off. Startup requires `FORGE_MAX_PARTS` at most 262,144. It runs the full storage audit before listening, including payload reads, CDC verification and action checksums. This can read up to 64 GiB of logical blob data at the part limit. It does not decode action dependencies. Allow extra startup time and memory for the audit and one ordered map entry per distinct chunk.
+
+`GET /api/ownership?hash=<lowercase SHA-256>` reports the latest committed state under the store read lock, independently of any paginated inventory snapshot. It reads one manifest of at most 1,024 references and its chunk metadata. Only one query can run at once, including work still running after a disconnect.
+
+| Field | Meaning |
+| --- | --- |
+| `parts` | Ordered references including repeats |
+| `exclusiveChunks` | Distinct chunks referenced only by this blob |
+| `exclusiveBytes` | Sum of those chunk lengths, counting each once |
+
+Malformed hashes return 400. Missing manifests, including the implicit empty object, return 404. A disabled or invalidated map returns 501. Contention returns 503. A successful lookup cannot establish payload health, action dependencies or how much space truncation would recover. Use the offline preview for eviction decisions.
+
+Retain the audit's map from verified chunk end to reference count. A persistent counter would require a format migration or fencing older writers. Rebuilding costs startup time but keeps disk compatibility. New admissions stage one end per newly published reference and update the map only after commit. Duplicate uploads and rejected items add nothing. An ambiguous CAS commit or offline eviction invalidates tracking until rebuilt. Reads never update the map.
+
 ## Verification
 
 Run the Rust service tests and `node scripts/native-evict.mjs native/service/target/debug/forge-service`. The ownership test covers all 3,125 five-position layouts of holes, retained chunks, single or repeated victim references and repeated shared references. The wire test checks preview and eviction under exclusive ownership, a shared chunk, three dependent actions and one unrelated action. It reopens the store after preview and compares predicted with actual truncation, including a six-byte unpublished suffix. Re-uploading the victim must never restore invalidated actions.

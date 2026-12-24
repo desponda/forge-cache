@@ -54,7 +54,7 @@ Each 64 MiB store gets 16 warmup PUT/GET pairs, then 128 distinct 60 KiB PUTs ea
 
 On Linux with Rust 1.89 or newer, run from the repository root. Leave the inventory port unset for fixtures that parse a single gRPC address at startup.
 
-    unset FORGE_INVENTORY_PORT
+    unset FORGE_INVENTORY_PORT FORGE_TRACK_OWNERS
     cd native/service
     cargo test --locked
     cargo clippy --locked --all-targets -- -D warnings
@@ -65,6 +65,8 @@ On Linux with Rust 1.89 or newer, run from the repository root. Leave the invent
     node scripts/native-grpc.mjs native/service/target/release/forge-service
 
 The Node client checks gRPC before and after restart. With inventory enabled after restart, uploading a unique byte must increase the next snapshot’s indexed bytes by one while a pinned page retains the previous totals. The Rust occupancy fixture checks shared chunks, an interior hole, an uncommitted suffix, quota rejection and reopening. The client also reconciles ByteStream counters across misses, sequential reads, four concurrent ranges and invalid offsets. Rust tests force overlapping loads and verify shared buffers, error propagation, retry and independent digest sizes. Only the Rust binary is needed to serve requests.
+
+The restarted fixture enables [ownership inspection](decisions/0005-offline-eviction.md#live-ownership-inspection). It checks a shared chunk, an invalid hash and a missing digest that becomes visible during pagination. The Rust ownership model compares raw constant blocks across surviving blobs, including repeats and a rejected batch item. It also checks the part ceiling and startup refusal after corruption.
 
 Complete the Linux wire checks with [process loss](#native-process-loss), [offline eviction](decisions/0005-offline-eviction.md#verification) and [short payload writes](#short-payload-write). Use the release binary built above in place of any debug binary in those examples.
 

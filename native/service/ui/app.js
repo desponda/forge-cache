@@ -123,6 +123,7 @@ async function load(fresh) {
     }
     if (!response.ok) {
       problem.textContent = response.status === 503 ? 'Inventory is busy. Try again shortly.' :
+        response.status === 500 ? 'Inventory failed. Check the store before restarting the server.' :
         'Inventory unavailable (HTTP ' + response.status + ').';
       throw new Error();
     }
