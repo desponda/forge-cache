@@ -81,3 +81,11 @@ A preflight sample cannot reserve physical blocks. Verify [explicit owner refusa
 ## Maintenance acceptance
 
 Verify [exclusive ownership](MAINTENANCE_FENCES.md) and replay the original reclamation cursor after a report failure. Measure lock occupancy, [index allocation through close and reopen](ALLOCATION_LOAD.md) and [volume headroom](SIZING.md) on representative storage. Short tmpfs runs cannot establish persistent volume cost or durability. Schedule independent scrub passes to detect payload damage that a membership probe cannot see.
+
+## Read concurrency rollout
+
+Keep shared fills, early fallback and parallel scrub disabled by default. Before enabling them together, measure foreground latency and owner calls with healthy and slow members, memory under cancellation, and persistent storage throughput. A local stalled process cannot model cross-host failures.
+
+## Recovery under load
+
+Verify [staggered restarts](STAGGER.md), [strict-mode recovery](REPAIR_RESUMPTION.md), [reclamation after SIGKILL](RECLAIM_RESUME.md) and [repair progress](REPAIR_FAIRNESS.md) before changing recovery behavior. Persistent-device latency, longer-term allocation and simultaneous independent host failures remain open.

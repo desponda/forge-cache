@@ -59,6 +59,7 @@ jobs:
           node ../../scripts/native-config.mjs target/debug/forge-service
           node ../../scripts/native-mirror-metrics.mjs target/debug/forge-service
           node ../../scripts/native-ram-metrics.mjs target/debug/forge-service
+          node ../../scripts/native-ram-coalescing.mjs target/debug/forge-service
           node ../../scripts/native-scrub.mjs target/debug/forge-service
           node ../../scripts/native-maintenance-fences.mjs target/debug/forge-service
           node ../../scripts/native-reclaim-batch.mjs target/debug/forge-service
@@ -77,6 +78,9 @@ jobs:
           node ../../scripts/native-cluster-pressure.mjs target/debug/forge-service
           node ../../scripts/check-native-cli.mjs target/debug/forge-service
           node ../../scripts/native-cluster.mjs target/debug/forge-service
+          node ../../scripts/native-cluster.mjs target/debug/forge-service --closed-output
+          node ../../scripts/native-repair-resumption.mjs target/debug/forge-service
+          node ../../scripts/native-reclaim-resume.mjs target/debug/forge-service
           node ../../scripts/native-reclaim.mjs target/debug/forge-service
           node ../../scripts/native-reconcile.mjs target/debug/forge-service
           node ../../scripts/native-stall.mjs target/debug/forge-service

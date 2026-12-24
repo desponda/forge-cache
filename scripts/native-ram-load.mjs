@@ -13,13 +13,15 @@ import { promisify } from 'node:util';
 import grpc from '@grpc/grpc-js';
 import loader from '@grpc/proto-loader';
 import { blob } from './lib/native-store.mjs';
+import { ramCounters } from './lib/ram-metrics.mjs';
 
 const [, , executable, ...options] = process.argv;
 const mixed = options.at(-1) === '--mixed-v2';
-if (mixed) options.pop();
+const shared = options.at(-1) === '--shared-v3';
+if (mixed || shared) options.pop();
 const [pairsArg = '1'] = options;
 assert.ok(executable && options.length <= 1 && /^[1-8]$/.test(pairsArg),
-  'Usage: node scripts/native-ram-load.mjs PATH_TO_BINARY [PAIRS=1..8] [--mixed-v2]');
+  'Usage: node scripts/native-ram-load.mjs PATH_TO_BINARY [PAIRS=1..8] [--mixed-v2|--shared-v3]');
 assert.ok(['linux', 'darwin'].includes(process.platform), 'RSS sampling requires Linux or macOS');
 const binary = resolve(executable);
 const pairs = Number(pairsArg);
@@ -88,12 +90,24 @@ const mixedPhases = [
   { name: 'post-scan', bursts: [[lastHot], ...serialHot.filter(([key]) => key !== lastHot)],
     firstHit: lanes - 1, secondHit: 0 }
 ];
+const sharedWaves = 64;
+const sharedFirst = waves;
+const distinctFirst = sharedFirst + sharedWaves;
+const sharedPhases = [
+  { name: 'single-cold', bursts: Array.from({ length: sharedFirst }, (_, key) => [key]) },
+  { name: 'duplicate-cold', bursts: Array.from({ length: sharedWaves }, (_, wave) =>
+    hot.map(() => sharedFirst + wave)) },
+  { name: 'distinct-cold', bursts: Array.from({ length: (lanes * (waves + 1) - distinctFirst) / lanes }, (_, wave) =>
+    hot.map(lane => distinctFirst + wave * lanes + lane)) }
+];
 const corpus = makeCorpus();
 assert.equal(new Set(corpus.map(item => item.digest.hash)).size, corpus.length);
 const digests = corpus.map(item => item.digest);
-const workloadHash = createHash('sha256').update(JSON.stringify(mixed ? {
-  capacityBytes: enabledBytes, phases: mixedPhases, digests
-} : { warmup: serialHot, phases, digests })).digest('hex');
+const workload = shared ? 'native-ram-load-shared-v3' : mixed ? 'native-ram-load-mixed-v2' : 'native-ram-load-v1';
+const workloadSettings = shared ? {
+  capacityBytes: enabledBytes, admission: 'second-hit', phases: sharedPhases, digests
+} : mixed ? { capacityBytes: enabledBytes, phases: mixedPhases, digests } : { warmup: serialHot, phases, digests };
+const workloadHash = createHash('sha256').update(JSON.stringify(workloadSettings)).digest('hex');
 
 async function binaryHash() {
   const hash = createHash('sha256');
@@ -127,21 +141,27 @@ async function withServer(dir, args, settings, work) {
       once(lines, 'line', { signal: AbortSignal.timeout(10000) }),
       once(child, 'exit').then(([code, signal]) => assert.fail('service exited at startup (' + (signal ?? code) + ')'))
     ]);
-    const [address, inventory] = line.split(' inventory=');
+    const [address, diagnostic] = line.split(' ');
     const loopback = /^127\.0\.0\.1:([1-9]\d{0,4})$/;
     const port = address.match(loopback)?.[1];
     assert.ok(port && Number(port) <= 65535);
-    if (settings.FORGE_INVENTORY_PORT) {
-      assert.ok(loopback.test(inventory), 'owner inventory is required');
+    const label = settings.FORGE_INVENTORY_PORT ? 'inventory='
+      : settings.FORGE_FRONTEND_METRICS_PORT ? 'metrics=' : undefined;
+    let endpoint;
+    if (label) {
+      assert.ok(diagnostic?.startsWith(label), 'required diagnostic listener missing');
+      endpoint = diagnostic.slice(label.length);
+      assert.ok(loopback.test(endpoint));
     } else {
-      assert.equal(inventory, undefined);
+      assert.equal(diagnostic, undefined);
     }
+    assert.equal(line, label ? address + ' ' + label + endpoint : address);
     function connect(Service) {
       const client = new Service(address, credentials, { 'grpc.enable_retries': 0 });
       clients.push(client);
       return client;
     }
-    const result = await work({ pid: child.pid, port, inventory, connect });
+    const result = await work({ pid: child.pid, port, inventory: endpoint, connect });
     completed = true;
     return result;
   } finally {
@@ -212,11 +232,8 @@ async function readBlob(client, key) {
 async function rss(owner, front) {
   let ownerKiB, frontendKiB;
   if (process.platform === 'linux') {
-    const procRss = async pid => {
-      const status = await readFile('/proc/' + pid + '/status', 'utf8');
-      return Number(status.match(/^VmRSS:\s+(\d+) kB$/m)?.[1]);
-    };
-    [ownerKiB, frontendKiB] = await Promise.all([procRss(owner.pid), procRss(front.pid)]);
+    const rssField = /^VmRSS:\s+(\d+) kB$/m;
+    [ownerKiB, frontendKiB] = await Promise.all([procMemory(owner.pid, rssField), procMemory(front.pid, rssField)]);
   } else {
     const { stdout } = await runFile('/bin/ps', ['-o', 'pid=', '-o', 'rss=', '-p', owner.pid + ',' + front.pid],
       { timeout: callTimeoutMs });
@@ -226,6 +243,21 @@ async function rss(owner, front) {
   }
   assert.ok([ownerKiB, frontendKiB].every(value => Number.isSafeInteger(value) && value > 0), 'missing process RSS');
   return { owner: ownerKiB, frontend: frontendKiB, client: Math.ceil(process.memoryUsage.rss() / 1024) };
+}
+
+async function procMemory(pid, field) {
+  const status = await readFile('/proc/' + pid + '/status', 'utf8');
+  return Number(status.match(field)?.[1]);
+}
+
+async function highWater(owner, front) {
+  if (process.platform !== 'linux') return null;
+  const field = /^VmHWM:\s+(\d+) kB$/m;
+  const [ownerKiB, frontendKiB, clientKiB] = await Promise.all([
+    procMemory(owner.pid, field), procMemory(front.pid, field), procMemory(process.pid, field)
+  ]);
+  assert.ok([ownerKiB, frontendKiB, clientKiB].every(value => Number.isSafeInteger(value) && value > 0));
+  return { owner: ownerKiB, frontend: frontendKiB, client: clientKiB };
 }
 
 async function sampleRss(owner, front, work) {
@@ -297,11 +329,13 @@ async function measure(owner, front, clients, phase, expected, { allowJoins = fa
   const ownerReads = counterDelta(before, await counters(owner));
   const planned = keys.length;
   const validJoins = allowJoins || ownerReads.joined === 0;
+  const inRange = Array.isArray(expected)
+    ? ownerReads.total >= expected[0] && ownerReads.total <= expected[1] : ownerReads.total === expected;
   return { phase: phase.name, planned, ...result, ownerReads, expectedOwnerReads: expected,
-    passed: result.verified === planned && ownerReads.total === expected && validJoins };
+    passed: result.verified === planned && inRange && validJoins };
 }
 
-async function trial(root, capacity, admission) {
+async function trial(root, capacity, admission, coalescing) {
   const dir = await mkdtemp(join(root, 'store-'));
   try {
     return await withServer(dir, [dir, '0'], {
@@ -310,10 +344,13 @@ async function trial(root, capacity, admission) {
       await seedOwner(owner);
       return withServer(dir, ['frontend', owner.port, '0'], {
         FORGE_FRONTEND_RAM_BYTES: String(capacity), FORGE_SHARE_READS: '0',
-        FORGE_FRONTEND_RAM_ADMISSION: admission
+        FORGE_FRONTEND_RAM_ADMISSION: admission,
+        FORGE_FRONTEND_RAM_COALESCE: coalescing === undefined ? undefined : coalescing ? '1' : '0',
+        FORGE_FRONTEND_METRICS_PORT: coalescing === undefined ? undefined : '0'
       }, async front => {
         const clients = hot.map(() => front.connect(ByteStream));
         await Promise.all(clients.map(client => promisify(client.waitForReady.bind(client))(Date.now() + callTimeoutMs)));
+        if (coalescing !== undefined) return sharedTrial(owner, front, clients, capacity, coalescing);
         if (admission) return mixedTrial(owner, front, clients, capacity, admission);
         for (const [lane, key] of hot.entries()) {
           const result = await readBlob(clients[lane], key);
@@ -336,6 +373,30 @@ async function trial(root, capacity, admission) {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+async function sharedTrial(owner, front, clients, capacity, coalescing) {
+  const results = [];
+  for (const phase of sharedPhases) {
+    const duplicate = phase.name === 'duplicate-cold';
+    const expected = duplicate ? (coalescing ? [sharedWaves, sharedWaves * 2] : [sharedWaves * 2, sharedWaves * lanes])
+      : phase.bursts.flat().length;
+    const before = await ramCounters(front.inventory);
+    const result = await measure(owner, front, clients, phase, expected, { allowJoins: duplicate && !coalescing });
+    const after = await ramCounters(front.inventory);
+    const frontend = Object.fromEntries(Object.keys(before).map(key => [key, after[key] - before[key]]));
+    assert.ok(Object.values(frontend).every(value => value >= 0), 'frontend counter reset');
+    const passed = result.passed &&
+      frontend.hits + frontend.misses === result.planned &&
+      frontend.verified_fills === result.ownerReads.total && frontend.failures === 0 &&
+      frontend.misses >= frontend.verified_fills + frontend.coalesced_joins &&
+      (duplicate && coalescing ? frontend.coalesced_joins > 0 : frontend.coalesced_joins === 0) &&
+      (duplicate || frontend.hits === 0);
+    results.push({ ...result, frontend, highWaterKiB: await highWater(owner, front), passed });
+    if (!passed) break;
+  }
+  return { admission: 'second-hit', coalescing, capacityBytes: capacity, phases: results,
+    passed: results.every(result => result.passed) };
 }
 
 async function mixedTrial(owner, front, clients, capacity, admission) {
@@ -372,16 +433,18 @@ try {
     logicalCpus: cpus().length, memoryBytes: totalmem(), fsType: (await statfs(root)).type
   };
   for (let pair = 1; pair <= pairs; pair++) {
-    const order = mixed ? ['first-hit', 'second-hit'] : [0, enabledBytes];
+    const order = shared ? [false, true] : mixed ? ['first-hit', 'second-hit'] : [0, enabledBytes];
     if (pair % 2 === 0) order.reverse();
     const trials = [];
     for (const mode of order) {
-      trials.push(await (mixed ? trial(root, enabledBytes, mode) : trial(root, mode)));
+      trials.push(await (shared ? trial(root, enabledBytes, 'second-hit', mode)
+        : mixed ? trial(root, enabledBytes, mode) : trial(root, mode)));
     }
     const passed = trials.every(trial => trial.passed);
     console.log(JSON.stringify({
-      workload: mixed ? 'native-ram-load-mixed-v2' : 'native-ram-load-v1',
-      pair, workloadHash, binarySha256: sha256, seed, objectBytes, lanes, waves: mixed ? mixedWaves : waves,
+      workload,
+      pair, workloadHash, binarySha256: sha256, seed, objectBytes, lanes,
+      waves: shared ? sharedWaves : mixed ? mixedWaves : waves,
       ownerBytes, node: process.version, machine, rssSource, sampleIntervalMs, trials, passed,
       ...(mixed && passed ? { secondHitMinusFirstHit: mixedDeltas(trials) } : {})
     }));

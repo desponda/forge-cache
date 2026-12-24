@@ -3,7 +3,7 @@
 use forge_service::store::Store;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 mod actions;
@@ -19,6 +19,7 @@ mod metrics;
 mod migration;
 mod probe;
 mod shutdown;
+mod startup;
 mod updates;
 use tonic::{Request, Response, Status, transport::Server};
 
@@ -505,6 +506,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let [_, dir, port] = args.as_slice() else {
         return Err("usage: forge-service DIR PORT | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | inspect-cluster ACTION_DIR | cluster-health ACTION_DIR | repair-status ACTION_DIR | plan-growth ACTION_DIR WEIGHT | estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS... | reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
     };
+    use startup::Phase;
+    let mut startup =
+        startup::Phases::new(std::env::var_os("FORGE_OWNER_STARTUP_PHASES").as_deref())?;
     let mut shutdown = shutdown::Shutdown::install()?;
     let port: u16 = port.parse()?;
     let inventory_port = std::env::var_os("FORGE_INVENTORY_PORT");
@@ -522,10 +526,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let min_free_bytes = limit("FORGE_MIN_FREE_BYTES", 0)
         .map_err(|_| "FORGE_MIN_FREE_BYTES must be an unsigned byte count")?;
-    let mut store = open_store(dir)?;
+    let mut store = startup.measure(Phase::VolumeOpen, || open_store(dir))?;
     store.set_min_free_bytes(min_free_bytes);
     let replica = if policy.is_none() {
-        Some(incoming::member_header(&store.ensure_member_id()?))
+        Some(startup.measure(Phase::Identity, || {
+            store
+                .ensure_member_id()
+                .map(|id| incoming::member_header(&id))
+        })?)
     } else {
         None
     };
@@ -535,19 +543,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let fenced = Arc::new(tokio::sync::Notify::new());
     let store = if let Some(policy) = policy {
-        Backend::retaining(store, policy, fenced.clone())?
+        if let Some(started) = startup.point() {
+            let mut queue_start = started;
+            let backend = Backend::retaining_after_audit(store, policy, fenced.clone(), || {
+                startup.finish(Phase::OwnershipAudit, Some(started));
+                queue_start = Instant::now();
+            })?;
+            startup.finish(Phase::RetentionPrepare, Some(queue_start));
+            backend
+        } else {
+            Backend::retaining(store, policy, fenced.clone())?
+        }
     } else {
         if track {
-            store.enable_ownership_with_actions(actions::stored_dependencies)?;
+            startup.measure(Phase::OwnershipAudit, || {
+                store.enable_ownership_with_actions(actions::stored_dependencies)
+            })?;
         } else if inventory_port.is_some() {
-            store.enable_occupancy()?;
+            startup.measure(Phase::InventoryScan, || store.enable_occupancy())?;
         }
         Backend::Standard(store)
     };
     if shutdown.requested().await {
         return Ok(());
     }
+    let grpc_bind = startup.point();
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    startup.finish(Phase::GrpcBind, grpc_bind);
     let retention = match &store {
         Backend::Standard(_) => None,
         Backend::Retaining(db, _) => Some(db.monitor()),
@@ -559,12 +581,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .to_str()
             .ok_or("invalid inventory port")?
             .parse::<u16>()?;
+        let inventory_bind = startup.point();
         let ui = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+        startup.finish(Phase::InventoryBind, inventory_bind);
         let dashboard = ui.local_addr()?;
         let metrics = Arc::new(metrics::BatchReads::default());
         cache.metrics = Some(metrics.clone());
         let uploads = Arc::new(metrics::Uploads::default());
         cache.updates = Arc::new(updates::Queue::observed(uploads.clone()));
+        startup.emit();
         tokio::spawn(inventory::serve(
             ui,
             cache.store.clone(),
@@ -575,6 +600,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ));
         println!("{address} inventory={dashboard}");
     } else {
+        startup.emit();
         println!("{address}");
     }
     let catalog = prefill.then(|| migration::Catalog::new(cache.clone()));
