@@ -8,7 +8,9 @@ use crate::{Store, actions::stored_dependencies, existing_store, open_local_stor
 use forge_service::store::inventory::{Entry, Kind};
 use std::{
     error::Error,
+    fmt,
     fs::{self, File},
+    io::{self, Write},
     path::Path,
 };
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -91,7 +93,39 @@ pub(super) fn sync_target(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn write_report(report: fmt::Arguments<'_>) -> io::Result<()> {
+    let mut output = io::stdout().lock();
+    output.write_fmt(report)?;
+    output.flush()
+}
+
+pub(super) fn write_committed_report(
+    operation: &str,
+    generation: u64,
+    report: fmt::Arguments<'_>,
+) -> Result<()> {
+    write_report(report).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "{operation} committed generation {generation}. Could not write the report ({error}). Run inspect-cluster on the action directory before restarting or retrying."
+            ),
+        )
+    })?;
+    Ok(())
+}
+
 pub(crate) fn rebuild(dir: &str, port: u16, sources: [&str; 2], dest: &str) -> Result<()> {
+    // Publication and all directory locks are finished before stdout opens.
+    let (generation, copied) = run_rebuild(dir, port, sources, dest)?;
+    write_committed_report(
+        "rebuild",
+        generation,
+        format_args!("generation={generation} rebuilt={copied}\n"),
+    )
+}
+
+fn run_rebuild(dir: &str, port: u16, sources: [&str; 2], dest: &str) -> Result<(u64, u64)> {
     let root = Path::new(dir);
     let _guard = lock(root, false)?;
     let base = read_layout(dir)?;
@@ -104,7 +138,8 @@ pub(crate) fn rebuild(dir: &str, port: u16, sources: [&str; 2], dest: &str) -> R
         .position(|&p| p == port)
         .ok_or("unknown member port")?;
     let group = slot / 3;
-    let actions = open_actions(dir)?;
+    let mut actions = open_actions(dir)?;
+    members.accept(&base, &mut actions)?;
     let stores = [existing_store(sources[0])?, existing_store(sources[1])?];
     let mut expected: Vec<_> = (group * 3..group * 3 + 3)
         .filter(|&i| i != slot)
@@ -151,8 +186,8 @@ pub(crate) fn rebuild(dir: &str, port: u16, sources: [&str; 2], dest: &str) -> R
         .ok_or("generation exhausted")?;
     drop(history);
     members.publish(root, &base)?;
-    println!("generation={} rebuilt={copied}", members.generation);
-    Ok(())
+    members.accept(&base, &mut actions)?;
+    Ok((members.generation, copied))
 }
 
 #[cfg(test)]

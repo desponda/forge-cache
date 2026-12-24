@@ -2,7 +2,7 @@
 
 Forge Cache is a Linux content-addressed storage service for build infrastructure. Its target is sustained operation with at least one decimal petabyte of unique live payload across independent failure domains. This document defines release gates. The current implementation is **pre-production, single-host and restricted to trusted local use**.
 
-The [static cluster experiment](decisions/0007-sharded-mirrors.md) checks process loss on one host. The identity check detects accidental volume swaps on the same build. It cannot distinguish a byte-for-byte clone, authenticate peers or fence a restored historical configuration. Three local acknowledgements still share a failure domain. The [growth experiment](decisions/0008-weighted-growth.md) measures reassignment and checks offline transfer within one host. A prefill rate limits logical input per process. Measure aggregate disk and network costs, foreground p99 and shutdown duration on real volumes. The [restart trial](VERIFICATION.md#rolling-owner-restarts) exercises a single failed owner per triple on loopback. Qualify prolonged outages, queue exhaustion, network partitions and router loss separately. The production replication, scale and recovery gates below remain open.
+The [static cluster experiment](decisions/0007-sharded-mirrors.md) checks process loss on one host. The identity check detects accidental volume swaps on the same build. The [action database receipt](MEMBERSHIP_RECOVERY.md#action-database-receipt) rejects an older membership file when the current action index survives. It cannot distinguish a byte-for-byte clone, authenticate peers or fence a coordinated rollback of both files. Three local acknowledgements still share a failure domain. The [growth experiment](decisions/0008-weighted-growth.md) measures reassignment and checks offline transfer within one host. A prefill rate limits logical input per process. Measure aggregate disk and network costs, foreground p99 and shutdown duration on real volumes. The [restart trial](VERIFICATION.md#rolling-owner-restarts) exercises a single failed owner per triple on loopback. Qualify prolonged outages, queue exhaustion, network partitions and router loss separately. The production replication, scale and recovery gates below remain open.
 
 ## Data contract
 
@@ -81,3 +81,15 @@ A preflight sample cannot reserve physical blocks. Verify [explicit owner refusa
 ## Maintenance acceptance
 
 Verify [exclusive ownership](MAINTENANCE_FENCES.md) and replay the original reclamation cursor after a report failure. Measure lock occupancy, [index allocation through close and reopen](ALLOCATION_LOAD.md) and [volume headroom](SIZING.md) on representative storage. Short tmpfs runs cannot establish persistent volume cost or durability. Schedule independent scrub passes to detect payload damage that a membership probe cannot see.
+
+## Read concurrency rollout
+
+Keep shared fills, early fallback and parallel scrub disabled by default. Before enabling them together, measure foreground latency and owner calls with healthy and slow members, memory under cancellation, and persistent storage throughput. A local stalled process cannot model cross-host failures.
+
+## Recovery under load
+
+Verify [staggered restarts](STAGGER.md), [strict-mode recovery](REPAIR_RESUMPTION.md), [reclamation after SIGKILL](RECLAIM_RESUME.md) and [repair progress](REPAIR_FAIRNESS.md) before changing recovery behavior. Persistent-device latency, longer-term allocation and simultaneous independent host failures remain open.
+
+## Verification driver changes
+
+Use the same workload, corpus, rejection cases and successful output checks when changing test clients. Record the driver for every timing result. Require a successful run with a real external build client alongside Rust wire tests. Keep existing CI gates until the [migration inventory](TOOLING.md) has matching positive and negative evidence.

@@ -65,7 +65,8 @@ async function start(dir, port = '0', groups = []) {
 }
 
 async function command(...args) {
-  const operation = run(binary, args.map(String), { cwd: root, env, timeout: 55000, killSignal: 'SIGKILL', maxBuffer: 32768 });
+  const options = args[0] === 'scrub' ? { ...env, FORGE_SCRUB_PARALLEL: process.env.FORGE_SCRUB_PARALLEL } : env;
+  const operation = run(binary, args.map(String), { cwd: root, env: options, timeout: 55000, killSignal: 'SIGKILL', maxBuffer: 32768 });
   active.set(operation.child, async () => {
     operation.child.kill('SIGKILL');
     await operation.catch(() => {});

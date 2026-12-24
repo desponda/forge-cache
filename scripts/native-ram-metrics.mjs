@@ -32,7 +32,7 @@ const items = ['first----', 'second---', 'absent---', 'corrupt--', 'cancel---'].
 const [first, second, absent, corrupt, pending] = items;
 const accepted = Promise.withResolvers(), cancelled = Promise.withResolvers();
 const fields = ['resident_bytes', 'resident_keys', 'hits_total', 'misses_total', 'verified_fills_total',
-  'failures_total', 'evictions_total'];
+  'failures_total', 'evictions_total', 'coalesced_joins_total'];
 
 async function frontend(port, settings, run) {
   const child = spawn(binary, ['frontend', String(port), '0'], {
@@ -101,7 +101,7 @@ async function check(address, expected) {
   const text = await response.text();
   const lines = fields.flatMap((field, i) => [
     '# TYPE forge_cache_frontend_ram_' + field + ' ' + (i < 2 ? 'gauge' : 'counter'),
-    'forge_cache_frontend_ram_' + field + ' ' + expected[i]
+    'forge_cache_frontend_ram_' + field + ' ' + (expected[i] ?? 0)
   ]);
   assert.equal(text, lines.join('\n') + '\n');
 }

@@ -2,6 +2,7 @@
 //! A caller must opt in before any automatic victim selection is possible.
 use super::*;
 use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,11 +39,23 @@ impl Store {
     /// Audit ownership with the trusted action decoder. Start all objects
     /// cold in digest order. No access history is persisted across restarts.
     pub fn into_retaining(
-        mut self,
+        self,
         decode: Decode,
         policy: RetentionPolicy,
     ) -> io::Result<RetainingStore> {
+        self.into_retaining_after_audit(decode, policy, || {})
+    }
+
+    /// Observe the boundary between the required audit and cold queue rebuild.
+    #[doc(hidden)]
+    pub fn into_retaining_after_audit(
+        mut self,
+        decode: Decode,
+        policy: RetentionPolicy,
+        after_audit: impl FnOnce(),
+    ) -> io::Result<RetainingStore> {
         self.enable_ownership_with_actions(decode)?;
+        after_audit();
         // Every resident consumes a part. The audit caps max_parts at 262144.
         // Allocate once to keep queue growth out of the writer's critical path.
         let mut queue = VecDeque::with_capacity(self.max_objects.min(self.max_parts) as usize);
@@ -93,7 +106,24 @@ impl RetainingStore {
     }
 
     pub fn get(&self, key: Key, size: u64) -> io::Result<Option<Vec<u8>>> {
-        let data = self.store.get(key, size)?;
+        self.record_read(key, size, self.store.get(key, size)?)
+    }
+
+    pub fn get_range(
+        &self,
+        key: Key,
+        size: u64,
+        range: Range<usize>,
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.record_read(key, size, self.store.get_range(key, size, range)?)
+    }
+
+    fn record_read(
+        &self,
+        key: Key,
+        size: u64,
+        data: Option<Vec<u8>>,
+    ) -> io::Result<Option<Vec<u8>>> {
         if self.policy == RetentionPolicy::SecondChance && size != 0 && data.is_some() {
             // Popularity conveys no payload or publication state.
             let bit = self.visited.get(&key).ok_or_else(corrupt)?;
@@ -275,5 +305,71 @@ impl RetainingStore {
             },
             inspected,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::cas_dir::Dir;
+
+    #[test]
+    fn range_hits_record_the_resident_blob_only_under_second_chance() {
+        let data = b"resident";
+        let key = digest(data);
+        let size = data.len() as u64;
+        for policy in [RetentionPolicy::Fifo, RetentionPolicy::SecondChance] {
+            let dir = Dir::new();
+            let mut store = Store::open(&dir.0, 4096, 4, 8).unwrap();
+            store.put(key, data).unwrap();
+            let db = store.into_retaining(|_| unreachable!(), policy).unwrap();
+            let visited = db.visited.get(&key).unwrap();
+            assert_eq!(db.get_range(key, size + 1, 1..3).unwrap(), None);
+            assert!(!visited.load(Ordering::Relaxed));
+            assert_eq!(db.get_range(digest(b""), 0, 0..0).unwrap(), Some(vec![]));
+            assert_eq!(
+                db.get_range(key, size, 1..3).unwrap().as_deref(),
+                Some(&data[1..3])
+            );
+            assert_eq!(
+                visited.swap(false, Ordering::Relaxed),
+                policy == RetentionPolicy::SecondChance
+            );
+            assert_eq!(
+                db.get_range(key, size, data.len()..data.len()).unwrap(),
+                Some(vec![])
+            );
+            assert_eq!(
+                visited.load(Ordering::Relaxed),
+                policy == RetentionPolicy::SecondChance
+            );
+        }
+    }
+
+    #[test]
+    fn retention_startup_notifies_once_after_a_successful_audit() {
+        let good = Dir::new();
+        let mut store = Store::open(&good.0, 4096, 4, 8).unwrap();
+        let data = b"resident";
+        let key = digest(data);
+        store.put(key, data).unwrap();
+        let mut notified = 0;
+        let ready = store
+            .into_retaining_after_audit(|_| unreachable!(), RetentionPolicy::Fifo, || notified += 1)
+            .unwrap();
+        assert_eq!(notified, 1);
+        assert_eq!(
+            ready.get(key, data.len() as u64).unwrap().as_deref(),
+            Some(data.as_slice())
+        );
+
+        let invalid = Dir::new();
+        let store = Store::open(&invalid.0, 4096, 4, 262_145).unwrap();
+        let result = store.into_retaining_after_audit(
+            |_| unreachable!(),
+            RetentionPolicy::Fifo,
+            || panic!("failed audit reported completion"),
+        );
+        assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidInput));
     }
 }

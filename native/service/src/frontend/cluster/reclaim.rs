@@ -289,7 +289,10 @@ fn run_reclaim(
     );
     let after = cursor_after(cursor, &scope)?;
 
-    let _actions = open_actions(dir)?;
+    let mut actions = open_actions(dir)?;
+    if apply {
+        members.accept(&base, &mut actions)?;
+    }
     let mut owners = Vec::with_capacity(paths.len());
     for ((path, id), p) in paths.iter().zip(&members.ids).zip(ports.iter().flatten()) {
         let owner = existing_store(path).map_err(|e| format!("owner {p}: {e}"))?;

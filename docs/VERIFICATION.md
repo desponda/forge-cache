@@ -632,6 +632,8 @@ Use the same initial layout and new directories as [weighted growth](#weighted-g
 
 Repeat with the same directories in order until budget_exhausted=false. The object budget accepts 1 through 65536. The optional rate accepts 1 through 4096 MiB/s and defaults to 64. A completed pass only means the cursors reached the end. Recent insertions may still need copying. Retry busy owners after the competing operation ends. If membership changes, use fresh destinations.
 
+During a rolling restart, optionally set `FORGE_PREFILL_DEFER=1` on the prefill command only. The default fails on the first error. The opt-in mode can leave one source per group for a later pass when that source is unavailable or times out. Read `deferred_sources` on every invocation, including the ones that exhaust their budgets. The allowance and count reset on each invocation. Track any deferred group and member from stderr. A pass with deferrals can miss keys present only on those members. After recovery, complete the cursor cycle and run a fresh strict sweep from the beginning. A successful prefill never authorizes changing placement.
+
 Stop the router and all owners, then reconcile the staged triple using the existing source directories in placement order.
 
     "$service" finish-growth "$ACTION_DIR" 2 9301,9302,9303 \
@@ -641,6 +643,16 @@ Stop the router and all owners, then reconcile the staged triple using the exist
 Check the committed generation and restart as for weighted growth. The caught_up counter counts distinct moving digests that needed at least one target write during reconciliation. After uncertain publication, inspect the generation and ports before retrying. Keep all directories intact. Never reuse a prefilled triple for another generation. Disable source enumeration on ordinary restarts.
 
 The cluster fixture compares fresh and prefilled transfers. It copies one object, resumes for three and finds zero more on the next pass with reads and action lookups launched alongside each invocation. These calls can finish during process startup, so this fixture does not prove sustained overlap. The original cluster then accepts a five-byte write. Offline reconciliation catches that digest and verifies all five moving objects totaling 24 logical bytes per new replica. It also tests mismatched weights, reversed stage order, missing source opt-in, locked sources, restart and subsequent mirror replacement. These checks establish behavior. Measure elapsed downtime and contention separately before choosing a migration strategy.
+
+### Growth under failure
+
+Run the following Linux tests against disposable local stores. The wire fixtures use loopback only.
+
+    cargo test --locked --offline --manifest-path native/service/Cargo.toml --test growth_outage --test prefill_policy --test repeated_growth --test outage_scrub --test membership_rollback
+    cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service frontend::cluster
+    cargo test --locked --offline --manifest-path native/Cargo.toml --no-default-features --example cutover_oracle
+
+Use the [planning report](GROWTH_PLANNING.md) before starting a transfer. Check [source failures](GROWTH_OUTAGE.md), [per-invocation limits](PREFILL_POLICY.md), [repeated appends](REPEATED_GROWTH.md), [membership restoration](MEMBERSHIP_RECOVERY.md) and [interrupted repair](OUTAGE_SCRUB.md). Measure [foreground work](GROWTH_LOAD.md) separately from [local capacity](GROWTH_SPACE.md). The [cutover model](CUTOVER_INVARIANTS.md) describes a future transition protocol. Today the final switch requires stopped processes.
 
 ### Rolling owner restarts
 
@@ -706,3 +718,43 @@ Follow the [CLI contracts](CLI.md), [capacity fixture](CAPACITY.md), [reserve ch
 ## Maintenance and telemetry
 
 Run `node scripts/check-maintenance-docs.mjs`, `node scripts/check-native-config.mjs`, `python3 scripts/test-build-context.py` and, with the locked Linux dependencies already cached, `python3 scripts/check-build-context.py`. Run `python3 deploy/helm/test_check_owner_resources.py` with PyYAML. Follow the [CLI inventory](MAINTENANCE_COMMANDS.md), [configuration reference](NATIVE_CONFIG.md), [maintenance locks](MAINTENANCE_FENCES.md), [batch reclaim](RECLAIM_BATCH.md), [scrub](SCRUB.md), [mirror metrics](MIRROR_METRICS.md) and [RAM metrics](RAM_METRICS.md) guides for executable checks. Reproduce the [mixed admission](RAM_LOAD.md) and [allocation](ALLOCATION_LOAD.md) experiments with the release service.
+
+## Read concurrency experiments
+
+Use the [cold-wave fixture](RAM_COALESCING.md), [paired owner-call workload](RAM_LOAD.md), [stalled primary experiment](READ_FALLBACK.md) and [paired scrub sweep](SCRUB_LOAD.md). Run opposite orders and retain slower outcomes.
+
+## Process loss and background work
+
+Run the [restart matrix](RESTART_COST.md), [overlapping outages](STAGGER.md), [repair restart](REPAIR_RESUMPTION.md), [blocked queue comparison](REPAIR_FAIRNESS.md), [interrupted retry](RECLAIM_RESUME.md), [scrub contention](SCRUB_LOAD.md), [inventory expiry](CAPACITY.md) and [closed-output checks](MAINTENANCE_FENCES.md). The checkpoint fixture requires the debug build. Use release for timings.
+
+## Verified ByteStream ranges
+
+Run the service tests on Linux from the repository root.
+
+    cargo test --locked --manifest-path native/service/Cargo.toml range
+    cargo test --locked --manifest-path native/service/Cargo.toml --lib store::range_tests
+
+Require exact original bytes across repeated chunks and a short tail. Alter ordered hashes and lengths independently. Check warm reads skip unrelated payload and reject faults anywhere in a touched chunk. Reopen to require whole-object verification. Exercise EOF on present and missing keys, direct-map collisions, in-flight proof replacement and isolation from whole-object flights. See the [range decision](decisions/0010-verified-ranges.md) for traffic bounds and delayed detection of unrelated corruption.
+
+Measure owner process I/O using [range replay](RANGE_LOAD.md) and [retention write cost](WRITE_COST.md).
+
+The [cluster wire fixture](RANGE_WIRE.md) checks router requests and response sizes using synthetic peers.
+
+## Rust-only verification
+
+Run from the repository root on Linux with the locked dependencies cached.
+
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --test wire_contract --test process_lifecycle --test inventory_expiry --test slow_replica
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --test inventory_expiry -- --ignored
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --example bazel-evidence --example ram-load --example forge-verify --example image-contract --example dependency-check
+    cargo run --offline --locked --manifest-path native/service/Cargo.toml --example dependency-check -- native/service/Cargo.toml
+
+The [inventory](INVENTORY_EXPIRY.md) and [slow replica](RUST_SLOW_REPLICA.md) checks use real time. Follow the [wire contract](WIRE_CONTRACT.md), [child lifecycle](RUST_PROCESS_HARNESS.md), [RAM workload](RAM_LOAD_RUST.md), [build context](TOOLING.md) and [Bazel replay](../native/service/examples/bazel-evidence/README.md) guides for detailed results and external tool requirements.
+
+Linux CI runs the [weighted-growth evidence tests](../native/service/examples/bazel-evidence/GROWTH.md), the [image contract mocks](../native/service/examples/image-contract/README.md), and the [dependency graph guard](../native/service/examples/dependency-check/README.md). The live Bazel growth replay and existing image checks continue to run. The Ubuntu job allows 25 minutes after the 10-minute limit cut off the Bazel replay. The Windows job retains 10 minutes.
+
+## Retention fence transport race
+
+When a victim fails verification the owner drops its server immediately. The client may see a status or an HTTP/2 NO_ERROR reset without status trailers. In the latter case the retention fixture recognizes only the exact grpc-js reset diagnostic. It still requires process exit code 1 within five seconds, the retention fence diagnostic, unchanged segment contents and the original object after restoration and reopen. A generic INTERNAL error fails the fixture.
+
+Linux verification has a 25-minute outer deadline after a ten-minute run expired during Bazel replay. Per-command deadlines and the Windows job limit remain unchanged.

@@ -23,6 +23,12 @@ impl Flights {
         (state.origins, state.joined)
     }
 
+    /// Count a range load without publishing it in the whole-object table.
+    pub fn record_origin(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.origins = state.origins.wrapping_add(1);
+    }
+
     // Each participant holds the store read lock through unregister. A writer
     // cannot publish a missing blob while a new reader can still join its miss.
     pub fn read(

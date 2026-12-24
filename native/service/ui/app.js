@@ -94,6 +94,7 @@ function validate(data) {
       !quotaKeys.every(key => ['limit', 'used', 'remaining'].every(field => decimal(admission[key][field]))) ||
       !countKeys.every(key => decimal(counts[key])) ||
       !chargeKeys.every(key => decimal(charges[key])) ||
+      !observed(observedStorage.totalAllocatedBytes) ||
       !files.every(([file]) => observed(observedFileLengths[file + 'Bytes']) &&
         observed(observedStorage[file].allocatedBytes) &&
         observed(observedStorage[file].filesystemAvailableBytes))) {
@@ -131,6 +132,7 @@ function renderCapacity({admission, counts, charges, observedFileLengths, observ
     renderObservation('allocated' + label + 'Bytes', allocatedBytes);
     renderObservation('available' + label + 'Bytes', filesystemAvailableBytes);
   }
+  renderObservation('totalAllocatedBytes', observedStorage.totalAllocatedBytes);
   byId('segment-recovery').hidden = admission.segmentWritable;
   byId('capacity').hidden = false;
 }

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, cpSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -13,7 +13,9 @@ import grpc from '@grpc/grpc-js';
 import loader from '@grpc/proto-loader';
 import { blob, digest } from './lib/native-store.mjs';
 
-assert.equal(process.argv.length, 3, 'Expected path to forge-service');
+const closedOutput = process.argv[3] === '--closed-output';
+assert.ok(process.argv.length === 3 || (process.argv.length === 4 && closedOutput),
+  'Usage: node scripts/native-cluster.mjs BINARY [--closed-output]');
 const binary = resolve(process.argv[2]);
 const defs = loader.loadSync([
   'build/bazel/remote/execution/v2/remote_execution.proto', 'google/bytestream/bytestream.proto'
@@ -413,14 +415,16 @@ async function run() {
   const enroll = () => promisify(execFile)(binary, ['enroll', join(root, 'actions')],
     { env: { PATH: process.env.PATH }, timeout: 15000 });
   await assert.rejects(enroll(), { code: 1 });
+  const accepted = readFileSync(membership);
   writeFileSync(membership, Buffer.alloc(8));
   await rejectConfig('actions', shards);
   await assert.rejects(enroll(), { code: 1 });
-  // Simulate a stopped legacy action store. Ordinary startup cannot bind
-  // arbitrary listeners to pre-existing actions without explicit enrollment.
+  // A recorded action authority cannot be enrolled a second time.
   rmSync(membership);
   await rejectConfig('actions', shards);
-  await enroll();
+  await assert.rejects(enroll(), error => error.code === 1 &&
+    error.stderr.includes('missing previously accepted membership'));
+  writeFileSync(membership, accepted, { flag: 'wx' });
   const marker = join(root, 'actions', 'placement.v1');
   const original = readFileSync(marker);
   const damaged = Buffer.from(original);
@@ -562,6 +566,107 @@ async function mirrorReads() {
   }
 }
 
+function fillReportPipe(path) {
+  const filler = openSync(path, constants.O_WRONLY | constants.O_NONBLOCK);
+  try {
+    const block = Buffer.alloc(4096);
+    for (const bytes of [block, block.subarray(0, 1)]) {
+      let written = 0;
+      while (written < (4 << 20)) {
+        try {
+          written += writeSync(filler, bytes);
+        } catch (error) {
+          if (error.code !== 'EAGAIN') throw error;
+          break;
+        }
+      }
+      assert.ok(written < (4 << 20), 'fixture pipe did not fill within 4 MiB');
+    }
+  } finally {
+    closeSync(filler);
+  }
+}
+
+async function expectClosedReport(args, pattern, whileBlocked) {
+  const path = join(root, 'report-' + randomUUID());
+  await promisify(execFile)('mkfifo', [path], { timeout: 10000 });
+  // Keep a full pipe unread during the lock probe. For report-only
+  // failures close the sole reader before spawning to force EPIPE.
+  const reader = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  let writer;
+  let reading = true;
+  const closeReader = () => {
+    if (reading) closeSync(reader);
+    reading = false;
+  };
+  let child;
+  try {
+    writer = openSync(path, constants.O_WRONLY);
+    if (whileBlocked) fillReportPipe(path);
+    else closeReader();
+    child = spawn(binary, args, {
+      cwd: root, env: { PATH: process.env.PATH }, stdio: ['ignore', writer, 'pipe']
+    });
+  } catch (error) {
+    closeReader();
+    throw error;
+  } finally {
+    if (writer !== undefined) closeSync(writer);
+    rmSync(path);
+  }
+  const closed = once(child, 'close');
+  let stderr = '';
+  child.stderr.on('data', bytes => { stderr = (stderr + bytes.toString()).slice(-4096); });
+  function stop() {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    return closed;
+  }
+  servers.add(stop);
+  const timer = setTimeout(stop, 30000);
+  const probe = new AbortController();
+  try {
+    if (whileBlocked) {
+      await Promise.race([
+        whileBlocked(probe.signal),
+        closed.then(status => assert.fail(`maintenance exited with ${status} before the lock probe: ${stderr}`))
+      ]);
+      assert.equal(child.exitCode, null, 'maintenance command exited while its report pipe was full');
+      assert.equal(child.signalCode, null);
+      closeReader();
+    }
+    assert.deepEqual(await closed, [1, null], stderr);
+    assert.match(stderr, /BrokenPipe|Broken pipe/);
+    assert.match(stderr, pattern);
+  } finally {
+    clearTimeout(timer);
+    probe.abort();
+    closeReader();
+    await stop();
+    servers.delete(stop);
+  }
+}
+
+async function verifyPublishedLocks(dir, generation, port, owners, signal) {
+  const deadline = performance.now() + 10000;
+  let lastError;
+  do {
+    try {
+      // Reclaim preview takes the same placement, action and owner locks.
+      const { stdout } = await promisify(execFile)(binary, [
+        'reclaim', 'preview', dir, String(generation), port, '1', 'start', ...owners
+      ], { cwd: root, env: { PATH: process.env.PATH }, timeout: 2000, killSignal: 'SIGKILL', maxBuffer: 4096, signal });
+      assert.match(stdout, new RegExp('mode=preview generation=' + generation + '\\b'));
+      return;
+    } catch (error) {
+      if (error.code !== 1 || !/would\s*block|resource temporarily unavailable|membership generation changed/i.test(error.stderr)) {
+        throw error;
+      }
+      lastError = error.stderr.trim();
+    }
+  } while (performance.now() < deadline);
+  assert.fail(`could not acquire every cluster lock while maintenance output was blocked: ${lastError}`);
+}
+
 async function growth(live) {
   const prefix = live ? 'live-' : '';
   const name = prefix + 'growth-actions';
@@ -604,9 +709,13 @@ async function growth(live) {
     return dirs;
   }
   const targets = destinations('added-');
-  const transfer = (command, weight, args, dirs) => promisify(execFile)(binary, [
+  const transferArgs = (command, weight, args, dirs) => [
     command, join(root, name), String(weight), added.join(','), ...args, ...dirs
-  ], { cwd: root, env: { PATH: process.env.PATH }, timeout: 30000, killSignal: 'SIGKILL', maxBuffer: 4096 });
+  ];
+  const transfer = (command, weight, args, dirs) => promisify(execFile)(
+    binary, transferArgs(command, weight, args, dirs),
+    { cwd: root, env: { PATH: process.env.PATH }, timeout: 30000, killSignal: 'SIGKILL', maxBuffer: 4096 }
+  );
   if (live) {
     async function prefill(limit, count) {
       const [{ stdout }] = await Promise.all([
@@ -651,10 +760,18 @@ async function growth(live) {
   }
   const plan = () => promisify(execFile)(binary, ['plan-growth', join(root, name), '2']);
   assert.match((await plan()).stdout, /generation=1 weights=\[1, 1, 2\] moved_buckets=32768 total_buckets=65536 from_groups=\[16384, 16384\]/);
-  const { stdout } = await transfer(command, 2, sources, targets);
-  assert.match(stdout, live
-    ? /generation=2 scanned_entries=17 moved_objects=5 logical_bytes=24 copies=3 caught_up=1\b/
-    : /generation=2 scanned_entries=14 moved_objects=4 logical_bytes=19 copies=3/);
+  if (closedOutput) {
+    await expectClosedReport(transferArgs(command, 2, sources, targets),
+      new RegExp(command + ' committed generation 2.*inspect-cluster'),
+      signal => verifyPublishedLocks(join(root, name), 2, ports[0], [...sources, ...targets], signal));
+    await expectClosedReport(['inspect-cluster', join(root, name)], /BrokenPipe/);
+    await expectClosedReport(['plan-growth', join(root, name), '2'], /BrokenPipe/);
+  } else {
+    const { stdout } = await transfer(command, 2, sources, targets);
+    assert.match(stdout, live
+      ? /generation=2 scanned_entries=17 moved_objects=5 logical_bytes=24 copies=3 caught_up=1\b/
+      : /generation=2 scanned_entries=14 moved_objects=4 logical_bytes=19 copies=3/);
+  }
   assert.match((await plan()).stdout, /generation=2 weights=\[1, 1, 2, 2\]/);
 
   for (const [i, port] of [...ports, ...added].entries()) {
@@ -662,6 +779,7 @@ async function growth(live) {
   }
   await rejectConfig(name, shards);
   const inspect = await promisify(execFile)(binary, ['inspect-cluster', join(root, name)]);
+  assert.match(inspect.stdout, /^generation=2\n/);
   assert.equal(inspect.stdout.trim().split('\n')[3],
     'group=2 ports=' + added.join(',') + ' weight=2 buckets=32768');
   // Each string lists owner indices expected to hold the matching object.
@@ -694,13 +812,24 @@ async function growth(live) {
   // Rebuilding the added group must still recognize the expanded layout.
   for (const index of [0, 6]) {
     const group = owners.slice(index, index + 3);
-    await Promise.all(group.map(o => o.stop()));
+    const stopped = closedOutput ? [...owners.entries()] : group.map((owner, i) => [index + i, owner]);
+    await Promise.all(stopped.map(([, owner]) => owner.stop()));
     const dest = 'grown-replacement-' + index;
     mkdirSync(join(root, dest), { mode: 0o700 });
-    await promisify(execFile)(binary, ['rebuild', join(root, name), group[0].port,
-      ...group.slice(1).map(o => join(root, o.name)), join(root, dest)], { timeout: 30000 });
-    for (const [i, old] of group.entries()) {
-      owners[index + i] = await start(i ? old.name : dest, old.port);
+    const rebuildArgs = ['rebuild', join(root, name), group[0].port,
+      ...group.slice(1).map(o => join(root, o.name)), join(root, dest)];
+    if (closedOutput) {
+      const generation = index === 0 ? 3 : 4;
+      const committedDirs = owners.map((owner, i) => join(root, i === index ? dest : owner.name));
+      await expectClosedReport(rebuildArgs, new RegExp('rebuild committed generation ' + generation + '.*inspect-cluster'),
+        signal => verifyPublishedLocks(join(root, name), generation, group[0].port, committedDirs, signal));
+      const { stdout } = await promisify(execFile)(binary, ['inspect-cluster', join(root, name)]);
+      assert.ok(stdout.startsWith(`generation=${generation}\n`));
+    } else {
+      await promisify(execFile)(binary, rebuildArgs, { timeout: 30000 });
+    }
+    for (const [i, old] of stopped) {
+      owners[i] = await start(i === index ? dest : old.name, old.port);
     }
     const expected = index ? [beta, south, partial, retry, west, fresh] : [left, alpha];
     await batch(owners[index], 'read', all, all.map(x => expected.includes(x) ? OK : NOT_FOUND));
@@ -708,8 +837,11 @@ async function growth(live) {
   router = await start(name, '0', [...shards, added.join(',')]);
   await batch(router, 'read', all);
   await missing(router, all, []);
-  await router.get(action);
-  await router.get(nextAction);
+  const recovered = await router.get(action);
+  assert.deepEqual(recovered.outputFiles.map(({ path, digest }) => ({ path, digest })), outputs);
+  const linked = await router.get(nextAction);
+  assert.deepEqual(linked.outputFiles[0].digest, fresh.digest);
+  assert.deepEqual(linked.stdoutDigest, alpha.digest);
   await router.stop();
 }
 
@@ -719,16 +851,20 @@ function stopAll() {
 process.on('exit', stopAll);
 for (const event of ['SIGINT', 'SIGTERM']) process.once(event, () => process.exit(1));
 try {
-  await mirrorRestarts();
-  await stopAll();
-  await mirrorReads();
-  await stopAll();
-  await run();
-  await stopAll();
+  if (!closedOutput) {
+    await mirrorRestarts();
+    await stopAll();
+    await mirrorReads();
+    await stopAll();
+    await run();
+    await stopAll();
+  }
   await growth(false);
   await stopAll();
   await growth(true);
-  console.log('Verified mirror restart recovery, read rotation, replication, actions, member identity, rebuild, growth and prefill');
+  console.log(closedOutput
+    ? 'Verified growth and rebuild recovery after closed command output'
+    : 'Verified mirror restart recovery, read rotation, replication, actions, member identity, rebuild, growth and prefill');
 } finally {
   await stopAll();
   rmSync(root, { recursive: true, force: true });

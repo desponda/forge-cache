@@ -14,6 +14,7 @@ pub(crate) use growth::{grow, inspect, plan};
 pub(crate) use health::health;
 use placement::Placement;
 pub(crate) use prefill::prefill;
+mod ranges;
 mod rebuild;
 mod reclaim;
 mod reconcile;
@@ -53,6 +54,8 @@ struct Cluster {
     shards: Arc<Vec<[Frontend; 3]>>,
     actions: Cache,
     tolerate_one: bool,
+    early_fallback: bool,
+    proofs: Arc<ranges::Proofs>,
     rotation: Arc<rotation::Rotation>,
     placement: Arc<Placement>,
     metrics: Option<Arc<metrics::Metrics>>,
@@ -145,6 +148,11 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
             return Err(format!("{key} is unsupported on cluster routers").into());
         }
     }
+    let early_fallback = match crate::limit("FORGE_CLUSTER_READ_FALLBACK", 0)? {
+        0 => false,
+        1 => true,
+        _ => return Err("FORGE_CLUSTER_READ_FALLBACK must be 0 or 1".into()),
+    };
     let tolerate_one = match crate::limit("FORGE_MIRROR_ACKS", 3)? {
         2 => true,
         3 => false,
@@ -183,6 +191,7 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
         .pop()
         .ok_or("missing placement")?;
     let mut store = crate::open_local_store(dir)?;
+    membership.accept(&ports, &mut store)?;
     let (notify, failed) = tokio::sync::oneshot::channel();
     store.on_commit_failure(move || {
         let _ = notify.send(());
@@ -191,6 +200,8 @@ pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), B
     let recover = tolerate_one || !store.pending_repairs(None)?.is_empty();
     let router = Cluster {
         tolerate_one,
+        early_fallback,
+        proofs: Arc::default(),
         rotation: Arc::new(rotation::Rotation::new(peers.len())),
         metrics: inventory
             .as_ref()

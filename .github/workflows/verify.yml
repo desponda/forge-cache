@@ -16,7 +16,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    # Linux compiles both Rust crates and runs the full Bazel replay matrix.
+    # The ten-minute cap cancelled Ubuntu during replay before later gates ran.
+    timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 25 || 10 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -55,10 +57,15 @@ jobs:
           cargo test --locked --manifest-path ../Cargo.toml --no-default-features
           cargo test --locked
           cargo build --locked
+          cargo test --locked --offline --example bazel-evidence --example ram-load --example forge-verify --example image-contract --example dependency-check
+          cargo run --locked --offline --example dependency-check -- Cargo.toml
+          cargo build --locked --offline --example bazel-evidence --example forge-verify
+          target/debug/examples/forge-verify context --check-only
           python3 ../../scripts/check-build-context.py
           node ../../scripts/native-config.mjs target/debug/forge-service
           node ../../scripts/native-mirror-metrics.mjs target/debug/forge-service
           node ../../scripts/native-ram-metrics.mjs target/debug/forge-service
+          node ../../scripts/native-ram-coalescing.mjs target/debug/forge-service
           node ../../scripts/native-scrub.mjs target/debug/forge-service
           node ../../scripts/native-maintenance-fences.mjs target/debug/forge-service
           node ../../scripts/native-reclaim-batch.mjs target/debug/forge-service
@@ -77,6 +84,9 @@ jobs:
           node ../../scripts/native-cluster-pressure.mjs target/debug/forge-service
           node ../../scripts/check-native-cli.mjs target/debug/forge-service
           node ../../scripts/native-cluster.mjs target/debug/forge-service
+          node ../../scripts/native-cluster.mjs target/debug/forge-service --closed-output
+          node ../../scripts/native-repair-resumption.mjs target/debug/forge-service
+          node ../../scripts/native-reclaim-resume.mjs target/debug/forge-service
           node ../../scripts/native-reclaim.mjs target/debug/forge-service
           node ../../scripts/native-reconcile.mjs target/debug/forge-service
           node ../../scripts/native-stall.mjs target/debug/forge-service
@@ -98,6 +108,7 @@ jobs:
           PATH="$RUNNER_TEMP:$PATH" npm run smoke:linux
           PATH="$RUNNER_TEMP:$PATH" bash scripts/linux-smoke.sh native/service/target/debug/forge-service
           PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/check.py native/service/target/debug/forge-service
+          native/service/target/debug/examples/bazel-evidence run native/service/target/debug/forge-service "$RUNNER_TEMP/bazel"
           PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/check.py native/service/target/debug/forge-service --cluster
           PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/check.py native/service/target/debug/forge-service --rolling-restart
           python3 -m unittest discover -s test/bazel -p "test_*.py"

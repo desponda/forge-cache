@@ -1,4 +1,4 @@
-use super::Cluster;
+use super::{Cluster, ranges::Plan};
 use crate::bytestream::{FRAME, resource, timed, transfer, upload, validate_read};
 use crate::frontend::{
     Frontend, OWNER_TIMEOUT, forward_until,
@@ -11,13 +11,19 @@ use crate::wire::google::bytestream::{
 use forge_service::store::OBJECT_LIMIT;
 use prost::bytes::Bytes;
 use sha2::{Digest, Sha256};
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status, Streaming, codegen::BoxStream};
 
 // Leave time for fallback and downstream delivery even if a peer stalls.
 const PEER_TIMEOUT: Duration = Duration::from_secs(5);
+const FIRST_FRAME_BUDGET: Duration = Duration::from_millis(200);
+
+enum ReadAttempt {
+    Verified,
+    Deferred,
+}
 
 pub(super) fn blob_name(key: [u8; 32], size: u64) -> String {
     let hash = sha2::digest::Output::<Sha256>::from(key);
@@ -30,9 +36,20 @@ pub(super) async fn read_peer(
     size: u64,
     bytes: &mut Vec<u8>,
 ) -> Result<(), Status> {
-    let call = fetch(peer, key, size as usize, bytes);
-    forward_until(call, Instant::now() + PEER_TIMEOUT).await?;
+    read_attempt(peer, &Plan::whole(key, size), bytes, None).await?;
     Ok(())
+}
+
+async fn read_attempt(
+    peer: &Frontend,
+    plan: &Plan,
+    bytes: &mut Vec<u8>,
+    first_budget: Option<Duration>,
+) -> Result<ReadAttempt, Status> {
+    let now = Instant::now();
+    let cutoff = first_budget.map(|budget| now + budget);
+    let call = fetch(peer, plan, bytes, cutoff);
+    Ok(forward_until(call, now + PEER_TIMEOUT).await?.into_inner())
 }
 
 pub(super) async fn write_peer(
@@ -52,27 +69,58 @@ pub(super) async fn write_peer(
 
 async fn fetch(
     peer: &Frontend,
-    key: [u8; 32],
-    size: usize,
+    plan: &Plan,
     bytes: &mut Vec<u8>,
-) -> Result<Response<()>, Status> {
+    first_deadline: Option<Instant>,
+) -> Result<Response<ReadAttempt>, Status> {
     let channel = peer.request_channel(&peer.read_bodies, "owner read queue full")?;
     let mut client = ByteStreamClient::new(channel).max_decoding_message_size(FRAME + 16);
-    let input = client
-        .read(ReadRequest {
-            resource_name: blob_name(key, size as u64),
-            ..Default::default()
-        })
-        .await?
-        .into_inner();
-    collect(input, key, size, bytes).await?;
-    Ok(Response::new(()))
+    let opening = async {
+        let input = client
+            .read(ReadRequest {
+                resource_name: blob_name(plan.key, plan.size as u64),
+                read_offset: plan.offset as i64,
+                read_limit: if plan.whole_read() {
+                    0
+                } else {
+                    plan.length as i64
+                },
+            })
+            .await?
+            .into_inner();
+        Ok(input)
+    };
+    receive_replica(opening, plan, bytes, first_deadline)
+        .await
+        .map(Response::new)
+}
+
+async fn receive_replica<S: Stream<Item = Result<ReadResponse, Status>> + Unpin>(
+    opening: impl Future<Output = Result<S, Status>>,
+    plan: &Plan,
+    bytes: &mut Vec<u8>,
+    deadline: Option<Instant>,
+) -> Result<ReadAttempt, Status> {
+    let Some(deadline) = deadline else {
+        collect(opening.await?, plan, bytes).await?;
+        return Ok(ReadAttempt::Verified);
+    };
+    let first_frame = async {
+        let mut input = opening.await?;
+        let first = input.next().await;
+        Ok::<_, Status>((first, input))
+    };
+    let (first, input) = match tokio::time::timeout_at(deadline, first_frame).await {
+        Ok(result) => result?,
+        Err(_) => return Ok(ReadAttempt::Deferred),
+    };
+    collect(tokio_stream::iter(first).chain(input), plan, bytes).await?;
+    Ok(ReadAttempt::Verified)
 }
 
 async fn collect(
     mut input: impl Stream<Item = Result<ReadResponse, Status>> + Unpin,
-    key: [u8; 32],
-    size: usize,
+    plan: &Plan,
     bytes: &mut Vec<u8>,
 ) -> Result<(), Status> {
     bytes.clear();
@@ -88,13 +136,15 @@ async fn collect(
         };
         count += 1;
         let len = frame.data.len();
-        if count > 16384 || len == 0 || len > FRAME || len > size - bytes.len() {
+        if count > 16384 || len == 0 || len > FRAME || len > plan.length - bytes.len() {
             return Err(Status::data_loss("invalid replica frame"));
         }
-        hash.update(&frame.data);
+        if plan.whole_read() {
+            hash.update(&frame.data);
+        }
         bytes.extend_from_slice(&frame.data);
     }
-    if bytes.len() != size || <[u8; 32]>::from(hash.finalize()) != key {
+    if !plan.verified(hash, bytes).await {
         return Err(Status::data_loss("invalid replica content"));
     }
     Ok(())
@@ -105,14 +155,14 @@ impl Cluster {
         &self,
         group: usize,
         member: usize,
-        key: [u8; 32],
-        size: u64,
+        plan: &Plan,
         bytes: &mut Vec<u8>,
-    ) -> Result<(), Status> {
+        first_budget: Option<Duration>,
+    ) -> Result<ReadAttempt, Status> {
         if let Some(metrics) = self.mirror_metrics(group) {
             metrics.peers[member].read_attempts.add(1);
         }
-        read_peer(&self.shards[group][member], key, size, bytes).await
+        read_attempt(&self.shards[group][member], plan, bytes, first_budget).await
     }
 
     async fn stream_permit(&self) -> Result<OwnedSemaphorePermit, Status> {
@@ -128,7 +178,7 @@ impl Cluster {
     ) -> Result<bool, Status> {
         let _permit = self.stream_permit().await?;
         if !publish {
-            self.fetch_verified(key, size).await?;
+            self.fetch_verified(&Plan::whole(key, size), None).await?;
             return Ok(false);
         }
         if size > OBJECT_LIMIT as u64 {
@@ -137,8 +187,9 @@ impl Cluster {
         let mut bytes = Vec::with_capacity(size as usize);
         let mut skipped = false;
         let group = self.shard(&key);
+        let plan = Plan::whole(key, size);
         for member in 0..self.shards[group].len() {
-            let read = self.read_candidate(group, member, key, size, &mut bytes);
+            let read = self.read_candidate(group, member, &plan, &mut bytes, None);
             if let Err(error) = self.mirror(group, member, &mut skipped, read).await {
                 if self.tolerate_one && !skipped && error.code() == Code::NotFound {
                     skipped = true;
@@ -151,25 +202,38 @@ impl Cluster {
     }
 
     // Reuse one charged buffer. Never splice a failed replica's prefix into
-    // another read, and never return a range until the full digest is known.
-    async fn fetch_verified(&self, key: [u8; 32], size: u64) -> Result<Vec<u8>, Status> {
-        if size > OBJECT_LIMIT as u64 {
+    // another read. Authenticate the whole response against the selected plan.
+    async fn fetch_verified(
+        &self,
+        plan: &Plan,
+        first_budget: Option<Duration>,
+    ) -> Result<Vec<u8>, Status> {
+        if plan.size > OBJECT_LIMIT {
             return Err(Status::not_found("blob exceeds owner limit"));
         }
-        let mut bytes = Vec::with_capacity(size as usize);
+        let mut bytes = Vec::with_capacity(plan.length);
         let mut failure = Status::not_found("missing blob");
-        let group = self.shard(&key);
-        for member in self.rotation.order(group) {
+        let group = self.shard(&plan.key);
+        let [primary, second, third] = self.rotation.order(group);
+        let mut deferred = false;
+        for (index, member) in [primary, second, third, primary].into_iter().enumerate() {
+            if index == 3 && !deferred {
+                break;
+            }
+            let budget = if index == 0 { first_budget } else { None };
             match self
-                .read_candidate(group, member, key, size, &mut bytes)
+                .read_candidate(group, member, plan, &mut bytes, budget)
                 .await
             {
-                Ok(()) => {
+                Ok(ReadAttempt::Verified) => {
                     if let Some(metrics) = self.mirror_metrics(group) {
                         metrics.peers[member].read_selected_items.add(1);
                     }
                     return Ok(bytes);
                 }
+                // A short read budget is local to this request. It must not
+                // mark a transport timeout or create a write cooldown.
+                Ok(ReadAttempt::Deferred) => deferred = true,
                 Err(error) => {
                     self.observe_failure(group, member, &error);
                     if error.code() != Code::NotFound && failure.code() != Code::DataLoss {
@@ -191,8 +255,21 @@ impl ByteStream for Cluster {
         let range = validate_read(request.get_ref())?;
         let permit = self.stream_permit().await?;
         let deadline = Instant::now() + OWNER_TIMEOUT;
-        let bytes = self.fetch_verified(range.key, range.size).await?;
-        let mut data = Bytes::from(bytes).slice(range.start as usize..range.end as usize);
+        let budget = self.early_fallback.then_some(FIRST_FRAME_BUDGET);
+        if range.size > OBJECT_LIMIT as u64 {
+            return Err(Status::not_found("blob exceeds owner limit"));
+        }
+        let plan = self.proofs.plan(&range);
+        let bytes = self.fetch_verified(&plan, budget).await?;
+        if plan.whole_read()
+            && plan.size > FRAME
+            && range.start != range.end
+            && range.end - range.start < range.size
+        {
+            self.proofs.remember(range.key, &bytes).await;
+        }
+        let mut data = Bytes::from(bytes)
+            .slice(range.start as usize - plan.offset..range.end as usize - plan.offset);
         let stream = tokio_stream::iter(std::iter::from_fn(move || {
             if data.is_empty() {
                 return None;
@@ -298,6 +375,59 @@ impl ByteStream for Cluster {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::ready;
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+
+    #[tokio::test]
+    async fn a_silent_body_defers_without_hiding_an_owner_error() {
+        let key = Sha256::digest(b"abcd").into();
+        let mut bytes = Vec::new();
+        let cutoff = Instant::now();
+        let (_send, receive) = tokio::sync::mpsc::unbounded_channel();
+        let silent = receive_replica(
+            ready(Ok(UnboundedReceiverStream::new(receive))),
+            &Plan::whole(key, 4),
+            &mut bytes,
+            Some(cutoff),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(silent, ReadAttempt::Deferred));
+        assert!(bytes.is_empty());
+        let refused = receive_replica(
+            ready(Err::<tokio_stream::Empty<_>, _>(Status::data_loss(
+                "corrupt replica",
+            ))),
+            &Plan::whole(key, 4),
+            &mut bytes,
+            Some(cutoff),
+        )
+        .await;
+        assert!(matches!(refused, Err(error) if error.code() == Code::DataLoss));
+    }
+
+    #[tokio::test]
+    async fn verification_continues_after_the_first_frame_budget_expires() {
+        let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+        let frame = |data| Ok(ReadResponse { data });
+        send.send(frame(Bytes::from_static(b"ab"))).unwrap();
+        let cutoff = Instant::now();
+        let mut bytes = Vec::new();
+        let plan = Plan::whole(Sha256::digest(b"abcd").into(), 4);
+        let read = receive_replica(
+            ready(Ok(UnboundedReceiverStream::new(receive))),
+            &plan,
+            &mut bytes,
+            Some(cutoff),
+        );
+        let rest = async move {
+            tokio::time::sleep_until(cutoff + Duration::from_millis(1)).await;
+            send.send(frame(Bytes::from_static(b"cd"))).unwrap();
+        };
+        let (read, ()) = tokio::join!(read, rest);
+        assert!(matches!(read, Ok(ReadAttempt::Verified)));
+        assert_eq!(bytes, b"abcd");
+    }
 
     #[tokio::test]
     async fn only_a_complete_verified_replica_can_supply_a_range() {
@@ -316,13 +446,15 @@ mod tests {
             vec![frame(b"abcd"), Err(Status::data_loss("bad trailers"))],
             vec![frame(b"ab"), Err(Status::not_found("late miss"))],
         ] {
-            let error = collect(tokio_stream::iter(frames), key, 4, &mut bytes)
+            let error = collect(tokio_stream::iter(frames), &Plan::whole(key, 4), &mut bytes)
                 .await
                 .unwrap_err();
             assert_eq!(error.code(), Code::DataLoss);
         }
         let valid = tokio_stream::iter([frame(b"ab"), frame(b"cd")]);
-        collect(valid, key, 4, &mut bytes).await.unwrap();
+        collect(valid, &Plan::whole(key, 4), &mut bytes)
+            .await
+            .unwrap();
         assert_eq!(bytes, b"abcd");
     }
 
@@ -332,10 +464,13 @@ mod tests {
         let key = Sha256::digest(&data).into();
         let frames = tokio_stream::iter([Ok(ReadResponse { data })]);
         let mut bytes = Vec::new();
-        let error = collect(frames, key, FRAME + 1, &mut bytes)
+        let error = collect(frames, &Plan::whole(key, (FRAME + 1) as u64), &mut bytes)
             .await
             .unwrap_err();
         assert_eq!(error.code(), Code::DataLoss);
         assert!(bytes.is_empty());
     }
 }
+
+#[cfg(test)]
+mod range_tests;

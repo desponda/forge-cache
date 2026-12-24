@@ -15,3 +15,13 @@ The fixture uses private temporary directories, loopback listeners, two small bl
 3. Kill the remaining source and race two identical growth commands. Exactly one must commit generation 2. The contender may lose the placement lock or observe the already-expanded topology and reject the stale input. The final topology must have two equal-weight triples with 32,768 buckets each. Independent vectors assign `anchor` to the original shard and `portable` to the new shard. Compare old and new segments byte for byte, reopen every owner and the router on their original or reserved ports, and verify direct and routed reads and the stored action result. The evicted tail must remain absent.
 
 This covers local process ownership, refusal before mutation, and lock release after graceful exit and process loss. See [cluster verification](VERIFICATION.md#sharded-mirrors) for replacement and corruption checks, and [historical reclamation](RECLAIM.md) for interrupted removal. Power-loss durability and behavior on shared or network filesystems remain outside this fixture.
+
+## Closed report output after publication
+
+Run the focused growth and replacement fixture with either the release or debug binary.
+
+    node scripts/native-cluster.mjs native/service/target/release/forge-service --closed-output
+
+The fixture fills a FIFO with a reader held open, then starts `grow`, `finish-growth`, or `rebuild` with that FIFO as stdout. While the command is blocked on its report, a reclaim preview must acquire the placement, action and owner locks for the newly committed generation. Closing the reader forces an output error that identifies the committed generation. The fixture inspects that generation, starts the enrolled directories, and checks exact replica and routed bytes and the stored action outputs. It also exercises stdout closed before `inspect-cluster` and `plan-growth`. The default cluster fixture still checks ordinary reports.
+
+Offline growth and replacement finish publication and release the placement, action and owner locks before reporting. Inspection and planning release the shared placement lock before writing their bounded reports. A slow reader can delay command exit after those locks become available. Treat a post-publication report failure as a committed membership change. Preserve the directories and run `inspect-cluster` before restarting or repeating work. The output fixture exercises an error after successful publication. It does not exercise an uncertain membership sync or power loss.
