@@ -345,6 +345,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     Server::builder()
         .max_concurrent_streams(8)
+        // A blocked upload must not consume the receive credit of another stream.
+        .initial_stream_window_size(128 * 1024)
+        .initial_connection_window_size(1024 * 1024)
         .concurrency_limit_per_connection(8)
         .timeout(Duration::from_secs(30))
         .add_service(
