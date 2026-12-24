@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{self, Error, ErrorKind};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,7 +25,8 @@ impl Scratch {
             .map_err(Error::other)?
             .as_nanos();
         let path = env::temp_dir().join(format!("forge-index-cost-{}-{nonce}", std::process::id()));
-        fs::create_dir(&path)?;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700).create(&path)?;
         Ok(Self(path))
     }
 
@@ -386,6 +388,13 @@ fn check_limits(root: &Path) -> io::Result<serde_json::Value> {
     let byte_dir = root.join("limit-bytes");
     fs::create_dir(&byte_dir)?;
     let mut byte_store = Store::open(&byte_dir, 3, 4, 8)?;
+    let prior = b"old";
+    byte_store.put(key(prior), prior)?;
+    let segment_before_refusal = byte_store
+        .inventory_files()
+        .observe()
+        .segment
+        .apparent_bytes;
     let four = b"four";
     if byte_store.put(key(four), four).err().map(|e| e.kind()) != Some(ErrorKind::StorageFull)
         || byte_store
@@ -393,12 +402,13 @@ fn check_limits(root: &Path) -> io::Result<serde_json::Value> {
             .observe()
             .segment
             .apparent_bytes
-            != Some(0)
+            != segment_before_refusal
+        || byte_store.get(key(prior), prior.len() as u64)?.as_deref() != Some(prior.as_slice())
         || byte_store.get(key(four), 4)?.is_some()
     {
         return Err(Error::new(
             ErrorKind::InvalidData,
-            "byte quota refusal changed the segment or object index",
+            "byte quota refusal changed prior data or appended payload",
         ));
     }
     drop(byte_store);
@@ -506,14 +516,17 @@ fn main() -> io::Result<()> {
         }
         println!("{measurement}");
     }
-    let crossover = random_cases
-        .iter()
-        .find(|row| row["index_allocated_exceeds_segment_allocated"] == false);
+    let crossover = random_cases.iter().find(|row| {
+        row["segment_allocated_bytes_after_close"]
+            .as_u64()
+            .zip(row["index_allocated_bytes_after_close"].as_u64())
+            .is_some_and(|(segment, index)| segment > index)
+    });
     println!(
         "{}",
         json!({
             "type": "crossover",
-            "first_random_object_size_where_payload_exceeds_index_growth": crossover.map(|row| row["name"].clone()),
+            "first_random_object_size_where_payload_exceeds_total_index_allocation": crossover.map(|row| row["name"].clone()),
         })
     );
     println!("{}", check_limits(scratch.path())?);
