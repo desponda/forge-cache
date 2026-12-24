@@ -23,26 +23,18 @@ pub struct Segment {
 
 impl Segment {
     pub fn create(path: &Path, max_bytes: u64) -> io::Result<Self> {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let directory = File::open(parent)?;
-        let file = File::create_new(path)?;
-        file.try_lock()?;
-        file.sync_all()?;
-        directory.sync_all()?;
-        Ok(Self {
-            file,
-            max_bytes,
-            end: 0,
-            failed: false,
-        })
+        Self::acquire(File::create_new(path)?, path, max_bytes)
     }
 
     /// Unpublished tails consume capacity. Validate committed locations separately.
     pub fn open(path: &Path, max_bytes: u64) -> io::Result<Self> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
+        Self::acquire(file, path, max_bytes)
+    }
+
+    fn acquire(file: File, path: &Path, max_bytes: u64) -> io::Result<Self> {
+        // Another opener can append and close between create_new and try_lock.
+        // Even the creator must recover the actual end under the lock.
         file.try_lock()?;
         let metadata = file.metadata()?;
         let end = metadata.len();
@@ -52,6 +44,12 @@ impl Segment {
                 "invalid segment or capacity",
             ));
         }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        file.sync_all()?;
+        File::open(parent)?.sync_all()?;
         Ok(Self {
             file,
             max_bytes,
@@ -112,4 +110,17 @@ impl Segment {
         }
         Ok(data)
     }
+}
+
+#[test]
+fn delayed_creator_observes_writes_by_an_earlier_lock_holder() {
+    let path = std::env::temp_dir().join(format!("forge-create-{}", std::process::id()));
+    let descriptor = File::create_new(&path).unwrap();
+    let mut opener = Segment::open(&path, 8).unwrap();
+    let first = opener.append(b"first").unwrap();
+    drop(opener);
+    let mut creator = Segment::acquire(descriptor, &path, 8).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(creator.append(b"end").unwrap().offset, 5);
+    assert_eq!(creator.read(&first).unwrap(), b"first");
 }
