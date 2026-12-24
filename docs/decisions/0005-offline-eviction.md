@@ -149,3 +149,20 @@ ByteStream tries one bounded replacement after a logical capacity refusal. Batch
 A successful CAS update gives no lease against later eviction. A client publishing an action after uploading its outputs can encounter a missing output and must restore it. A cancelled response can hide already committed work. The initial grouped commit can survive a failed retry, and removal can survive a failed refill. Check current results before retrying. On uncertain index publication or a failed replacement that fences the queue the owner exits. Reopen under supervision to reconstruct membership. Repair damaged volumes separately.
 
 This is experimental. Protecting outputs avoids cascading invalidations at the cost of stranded capacity. Measure writer stalls with mixed traffic and action-heavy traces before considering a change to the default.
+
+## Measuring replacement under load
+
+When retention is enabled, record one outcome per item in a completed CAS put or batch flush. Use the final decision after any retry. A flush that returns an outer error contributes no counters, even if an earlier phase committed. These totals describe successful calls to the storage API including item refusals. They cannot reconcile durable bytes, failed publications or client acknowledgements. Action updates and requests rejected before storage are excluded.
+
+Accumulate a fixed eight-counter delta locally. Publish once under a short mutex, without holding it across I/O or formatting. Inventory can copy the counters without acquiring the store lock. The monitor retains no store handle or client identifiers. This makes the eight counters mutually consistent within a scrape even under write load. They reset on process restart.
+
+With both retention and the loopback inventory server enabled, scrape `/metrics` for the following additional series.
+
+| Series | Meaning |
+| --- | --- |
+| `forge_cache_retention_items_total` | Outcome label `stored` includes duplicate, empty and ordinary gap admissions. `tail` and `gap` mean one removal followed by successful placement. `full` counts logical refusals and `invalid` counts other per-item batch errors. |
+| `forge_cache_retention_inspections_total` | Every queue entry considered, including in-flush protections. |
+| `forge_cache_retention_candidates_total` | Cold candidates offered to the planner, including action-pinned objects it refuses. |
+| `forge_cache_retention_rotations_total` | Entries moved to the back after a verified read earned a second chance. |
+
+Subtract candidates and rotations from inspections to count skips for same-flush successes. [Service churn v1](../VERIFICATION.md#service-churn-v1) exercises the pinned-object case while the grouped wire test exercises a protected skip.

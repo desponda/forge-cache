@@ -60,7 +60,9 @@ fn action_usage(usage: &impl ReadableTable<u8, (u64, u64)>) -> io::Result<(u64, 
 }
 
 mod retention;
+mod retention_metrics;
 pub use retention::{RetainingStore, RetentionPolicy, RetentionResult};
+pub use retention_metrics::{RetentionCounters, RetentionMonitor};
 
 mod dependencies;
 use dependencies::{Decode, Dependencies};

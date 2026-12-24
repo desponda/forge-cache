@@ -84,11 +84,26 @@ for (const [policy, readStream] of [
   });
 }
 
+async function metrics(inventory, expected) {
+  const response = await fetch('http://' + inventory + '/metrics', { signal: AbortSignal.timeout(5000) });
+  assert.equal(response.status, 200);
+  const lines = (await response.text()).split('\n').filter(line => line.startsWith('forge_cache_retention_'));
+  const [stored, tail, gap, full, invalid, inspections, candidates, rotations] = expected;
+  const outcomes = Object.entries({ stored, tail, gap, full, invalid }).map(([name, n]) =>
+    `forge_cache_retention_items_total{outcome="${name}"} ${n}`);
+  assert.deepEqual(lines.sort(), [
+    ...outcomes,
+    'forge_cache_retention_inspections_total ' + inspections,
+    'forge_cache_retention_candidates_total ' + candidates,
+    'forge_cache_retention_rotations_total ' + rotations
+  ].sort());
+}
+
 // The initial pass cannot evict a success from this batch. In the second
 // batch A succeeds after C encounters pressure, so B must be the victim.
 // E could fit a second replacement, but only C gets a retry.
-await withStore(limits('fifo', 3 * block), async ({ serve }) => {
-  await serve(async ({ port, verify }) => {
+await withStore({ ...limits('fifo', 3 * block), FORGE_INVENTORY_PORT: '0' }, async ({ serve }) => {
+  await serve(async ({ port, verify, inventory }) => {
     const cas = connect(ContentAddressableStorage, port);
     const update = promisify(cas.batchUpdateBlobs.bind(cas));
     async function batch(requests, expected) {
@@ -102,11 +117,15 @@ await withStore(limits('fifo', 3 * block), async ({ serve }) => {
       await batch([{ digest: d.digest, data: e.data }, c, a, e],
         [INVALID_ARGUMENT, OK, OK, RESOURCE_EXHAUSTED]);
       await verify([a, c, d], [b, e]);
+      await metrics(inventory, [4, 0, 1, 2, 1, 2, 1, 0]);
     } finally {
       cas.close();
     }
   });
-  await serve(({ verify }) => verify([a, c, d], [b, e]));
+  await serve(async ({ verify, inventory }) => {
+    await verify([a, c, d], [b, e]);
+    await metrics(inventory, Array(8).fill(0));
+  });
 });
 
 // Reserve space for the encoded action. Only B can be evicted, then both

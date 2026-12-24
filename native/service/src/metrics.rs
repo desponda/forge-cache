@@ -66,6 +66,33 @@ impl BatchReads {
     }
 }
 
+pub fn render_retention(text: &mut String, monitor: &forge_service::store::RetentionMonitor) {
+    use std::fmt::Write;
+    let counts = monitor.snapshot();
+    text.push_str("# TYPE forge_cache_retention_items_total counter\n");
+    for (label, n) in [
+        ("stored", counts.stored),
+        ("tail", counts.tail),
+        ("gap", counts.gap),
+        ("full", counts.full),
+        ("invalid", counts.invalid),
+    ] {
+        writeln!(
+            text,
+            "forge_cache_retention_items_total{{outcome=\"{label}\"}} {n}"
+        )
+        .unwrap();
+    }
+    for (label, n) in [
+        ("inspections", counts.inspections),
+        ("candidates", counts.candidates),
+        ("rotations", counts.rotations),
+    ] {
+        writeln!(text, "# TYPE forge_cache_retention_{label}_total counter").unwrap();
+        writeln!(text, "forge_cache_retention_{label}_total {n}").unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

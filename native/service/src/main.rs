@@ -405,6 +405,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Backend::Standard(store)
     };
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let retention = match &store {
+        Backend::Standard(_) => None,
+        Backend::Retaining(db, _) => Some(db.monitor()),
+    };
     let mut cache = Cache::new(store);
     let address = listener.local_addr()?;
     if let Some(value) = inventory_port {
@@ -420,6 +424,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ui,
             cache.store.clone(),
             metrics,
+            retention,
             cache.flights.clone(),
         ));
         println!("{address} inventory={dashboard}");

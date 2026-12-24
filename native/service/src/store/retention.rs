@@ -25,6 +25,7 @@ pub struct RetainingStore {
     queue: VecDeque<Key>,
     visited: BTreeMap<Key, AtomicBool>,
     reopen: bool,
+    monitor: RetentionMonitor,
 }
 
 impl Store {
@@ -56,11 +57,16 @@ impl Store {
             queue,
             visited,
             reopen: false,
+            monitor: RetentionMonitor::default(),
         })
     }
 }
 
 impl RetainingStore {
+    pub fn monitor(&self) -> RetentionMonitor {
+        self.monitor.clone()
+    }
+
     /// Inspect metadata or perform a read that does not contribute to popularity.
     pub fn store(&self) -> &Store {
         &self.store
@@ -114,8 +120,14 @@ impl RetainingStore {
             r.as_ref()
                 .is_err_and(|e| e.kind() == ErrorKind::StorageFull)
         });
+        let mut counts = RetentionCounters::default();
         let mut protected = Vec::new();
         for (&(key, data), result) in items.iter().zip(&results) {
+            match result {
+                Ok(()) => counts.stored += 1,
+                Err(e) if e.kind() == ErrorKind::StorageFull => counts.full += 1,
+                Err(_) => counts.invalid += 1,
+            }
             if result.is_ok() && !data.is_empty() {
                 self.register(key);
                 if retry.is_some() {
@@ -129,10 +141,15 @@ impl RetainingStore {
             protected.sort_unstable();
             protected.dedup();
             let (key, data) = items[i];
-            if self.place(key, data, &protected)?.placement != Placement::Full {
+            // Replace the initial refusal with its final outcome exactly once.
+            counts.full -= 1;
+            let (outcome, inspected) = self.place(key, data, &protected)?;
+            counts.observe(&outcome, inspected);
+            if outcome.placement != Placement::Full {
                 results[i] = Ok(());
             }
         }
+        self.monitor.add(counts);
         Ok(results)
     }
 
@@ -141,10 +158,19 @@ impl RetainingStore {
     /// A replacement error requires reopening because removal may have committed.
     pub fn put(&mut self, key: Key, data: &[u8]) -> io::Result<RetentionResult> {
         self.ensure_ready()?;
-        self.place(key, data, &[])
+        let (result, inspected) = self.place(key, data, &[])?;
+        let mut counts = RetentionCounters::default();
+        counts.observe(&result, inspected);
+        self.monitor.add(counts);
+        Ok(result)
     }
 
-    fn place(&mut self, key: Key, data: &[u8], protected: &[Key]) -> io::Result<RetentionResult> {
+    fn place(
+        &mut self,
+        key: Key,
+        data: &[u8],
+        protected: &[Key],
+    ) -> io::Result<(RetentionResult, u64)> {
         let mut pending = None;
         let mut rotations = 0;
         let mut attempts = 0;
@@ -196,21 +222,19 @@ impl RetainingStore {
                 if let Some(old) = pending {
                     self.queue.push_back(old);
                 }
-                return Ok(RetentionResult {
-                    placement,
-                    attempts,
-                    rotations,
-                });
             }
             Placement::Stored => {}
         }
-        if !data.is_empty() {
+        if !data.is_empty() && placement != Placement::Full {
             self.register(key);
         }
-        Ok(RetentionResult {
-            placement,
-            attempts,
-            rotations,
-        })
+        Ok((
+            RetentionResult {
+                placement,
+                attempts,
+                rotations,
+            },
+            inspected,
+        ))
     }
 }
