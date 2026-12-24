@@ -186,6 +186,7 @@ impl Dashboard {
                             "parts": owner.parts,
                             "exclusiveChunks": owner.exclusive_chunks,
                             "exclusiveBytes": owner.exclusive_bytes,
+                            "dependentActions": owner.dependent_actions,
                         })
                         .to_string(),
                     )

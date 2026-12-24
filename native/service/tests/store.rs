@@ -651,3 +651,63 @@ fn ownership_refuses_oversized_limits_and_corrupt_payloads() {
     );
     assert_ownership_disabled(&db, key);
 }
+
+#[test]
+fn dependent_actions_count_distinct_live_keys_across_replacement_and_eviction() {
+    // Each byte names an output. Preserve duplicates for the store to resolve.
+    fn decode(data: &[u8]) -> std::io::Result<Vec<([u8; 32], u64)>> {
+        data.iter()
+            .map(|&byte| match byte {
+                b'a' | b'b' | b'z' => Ok((sha(&[byte]), 1)),
+                b'_' => Ok((sha(b""), 0)),
+                b'B' => Ok((sha(b"b"), 2)),
+                _ => Err(ErrorKind::InvalidData.into()),
+            })
+            .collect()
+    }
+
+    let dir = Dir::new();
+    let open = || Store::open(&dir.0, 8, 4, 4).unwrap();
+    let action = sha(b"action");
+    let check = |db: &Store, expected: [&[u8]; 2]| {
+        for (size, bytes) in [1, 2].into_iter().zip(expected) {
+            assert_eq!(db.get_action(action, size).unwrap().unwrap(), bytes);
+        }
+        for byte in *b"ab" {
+            let count = expected.iter().filter(|row| row.contains(&byte)).count();
+            let owner = db.ownership(sha(&[byte])).unwrap().unwrap();
+            assert_eq!(owner.dependent_actions, Some(count as u64));
+        }
+    };
+
+    let mut db = open();
+    for data in [b"a", b"b"] {
+        db.put(sha(data), data).unwrap();
+    }
+    db.put_action(action, 1, b"aa_").unwrap();
+    db.enable_ownership_with_actions(decode).unwrap();
+    db.put_action(action, 2, b"aab").unwrap();
+    db.put_action(action, 2, b"aab").unwrap();
+    check(&db, [b"aa_", b"aab"]);
+    db.put_action(action, 1, b"bb_").unwrap();
+    check(&db, [b"bb_", b"aab"]);
+
+    // Malformed, missing, wrong size, then valid edges over the byte cap.
+    for bad in [b"a?".as_slice(), b"az", b"aB", b"aaaa"] {
+        assert!(db.put_action(action, 1, bad).is_err());
+        check(&db, [b"bb_", b"aab"]);
+    }
+    drop(db);
+
+    let mut db = open();
+    db.enable_ownership_with_actions(decode).unwrap();
+    check(&db, [b"bb_", b"aab"]);
+    assert_eq!(db.evict(sha(b"a"), decode).unwrap(), Some((1, 0)));
+    assert_ownership_disabled(&db, sha(b"b"));
+    db.enable_ownership_with_actions(decode).unwrap();
+    assert!(db.get_action(action, 2).unwrap().is_none());
+    assert_eq!(db.get_action(action, 1).unwrap().unwrap(), b"bb_");
+    let owner = db.ownership(sha(b"b")).unwrap().unwrap();
+    assert_eq!(owner.dependent_actions, Some(1));
+    verify(&db, b"b");
+}

@@ -44,11 +44,11 @@ const uploadFor = d => 'uploads/' + randomUUID() + '/' + pathFor(d);
 const uploadName = uploadFor(streamed.digest);
 const pending = uploadFor(missing.digest);
 
-async function checkExtra(connect, deadline, restarted) {
+async function checkExtra(connect, deadline, restarted, dashboard) {
   const bs = connect(ByteStream), ac = connect(ActionCache);
   try {
     await checkStream(bs, deadline, restarted);
-    await checkActions(ac, deadline, restarted);
+    await checkActions(ac, deadline, restarted, dashboard);
   } finally {
     bs.close();
     ac.close();
@@ -139,7 +139,7 @@ async function checkStream(bs, deadline, restarted) {
   await assert.rejects(read(path, 0, -1), { code: INVALID_ARGUMENT });
 }
 
-async function checkActions(ac, deadline, restarted) {
+async function checkActions(ac, deadline, restarted, dashboard) {
   const request = { actionDigest: digest(Buffer.from('compile')), digestFunction: 1 };
   const get = () => promisify(ac.getActionResult.bind(ac))(request, deadline());
   const put = actionResult => promisify(ac.updateActionResult.bind(ac))({ ...request, actionResult }, deadline());
@@ -166,6 +166,25 @@ async function checkActions(ac, deadline, restarted) {
   assert.deepEqual(result.outputFiles[0].digest, streamed.digest);
   assert.deepEqual(result.stdoutDigest, b.digest);
   assert.equal(result.exitCode, 0);
+  if (restarted) {
+    const dependents = async item => {
+      const url = 'http://' + dashboard + '/api/ownership?hash=' + item.digest.hash;
+      const response = await fetch(url, {signal: AbortSignal.timeout(5000)});
+      assert.equal(response.status, 200);
+      return (await response.json()).dependentActions;
+    };
+    assert.equal(await dependents(streamed), 1);
+    assert.equal(await dependents(b), 1);
+    await put({outputFiles: files(a), stdoutDigest: a.digest, stderrDigest: a.digest});
+    assert.equal(await dependents(streamed), 0);
+    assert.equal(await dependents(b), 0);
+    assert.equal(await dependents(a), 1);
+    await assert.rejects(put({outputFiles: files(missing)}), {code: grpc.status.FAILED_PRECONDITION});
+    assert.equal(await dependents(a), 1);
+    await put(result);
+    assert.equal(await dependents(a), 0);
+    assert.equal(await dependents(streamed), 1);
+  }
 }
 
 async function checkMetrics(base, calls, failed, hits, misses, errors, bytes, streamReads) {
@@ -225,10 +244,10 @@ async function inventory(base, update) {
   assert.equal((await owner('bad')).status, 400);
   assert.equal((await owner(extra.digest.hash)).status, 404);
   assert.deepEqual(await (await owner(a.digest.hash)).json(),
-    {parts: 1, exclusiveChunks: 0, exclusiveBytes: 0});
+    {parts: 1, exclusiveChunks: 0, exclusiveBytes: 0, dependentActions: 0});
   await update({requests:[extra]});
   assert.deepEqual(await (await owner(extra.digest.hash)).json(),
-    {parts: 1, exclusiveChunks: 1, exclusiveBytes: 1});
+    {parts: 1, exclusiveChunks: 1, exclusiveBytes: 1, dependentActions: 0});
   // Scrapes must not replace the open inventory cursor.
   await checkMetrics(base, 2, 2, 5, 3, 1, limit + a.data.length + b.data.length, 10);
   const suffix = '?cursor=' + first.nextCursor;
@@ -313,7 +332,7 @@ async function check(address, restarted, dashboard) {
       [{ digest: wrongSize }, NOT_FOUND], [{ digest: { hash: 'invalid', sizeBytes: '1' } }, INVALID_ARGUMENT]
     ]);
     await batch(false, [[y, OK], [x, OK]]);
-    await checkExtra(connect, deadline, restarted);
+    await checkExtra(connect, deadline, restarted, dashboard);
     if (restarted) {
       await assert.rejects(read({instanceName: 'other', digests: [a.digest]}), {code: INVALID_ARGUMENT});
       await assert.rejects(read({digests: [x.digest, y.digest, extra.digest]}), {code: INVALID_ARGUMENT});

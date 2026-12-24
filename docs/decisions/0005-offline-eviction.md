@@ -39,7 +39,7 @@ An append-only layout strands interior gaps. The bounded compaction command belo
 
 ## Live ownership inspection
 
-Set `FORGE_TRACK_OWNERS=1` with `FORGE_INVENTORY_PORT` to inspect the current CAS index. The default is off. Startup requires `FORGE_MAX_PARTS` at most 262,144. It runs the full storage audit before listening, including payload reads, CDC verification and action checksums. This can read up to 64 GiB of logical blob data at the part limit. It does not decode action dependencies. Allow extra startup time and memory for the audit and one ordered map entry per distinct chunk.
+Set `FORGE_TRACK_OWNERS=1` with `FORGE_INVENTORY_PORT` to inspect the current CAS index. The default is off. Startup requires `FORGE_MAX_PARTS` at most 262,144. It runs the full storage audit before listening, including payload reads, CDC verification and action checksums. This can read up to 64 GiB of logical blob data at the part limit. The server also decodes action dependencies and checks that each nonempty output is present at its declared size. Allow memory for the audit, one count per distinct chunk and the reverse action index.
 
 `GET /api/ownership?hash=<lowercase SHA-256>` reports the latest committed state under the store read lock, independently of any paginated inventory snapshot. It reads one manifest of at most 1,024 references and its chunk metadata. Only one query can run at once, including work still running after a disconnect.
 
@@ -48,10 +48,19 @@ Set `FORGE_TRACK_OWNERS=1` with `FORGE_INVENTORY_PORT` to inspect the current CA
 | `parts` | Ordered references including repeats |
 | `exclusiveChunks` | Distinct chunks referenced only by this blob |
 | `exclusiveBytes` | Sum of those chunk lengths, counting each once |
+| `dependentActions` | Distinct action keys directly referencing this blob as a file, stdout or stderr |
 
-Malformed hashes return 400. Missing manifests, including the implicit empty object, return 404. A disabled or invalidated map returns 501. Contention returns 503. A successful lookup cannot establish payload health, action dependencies or how much space truncation would recover. Use the offline preview for eviction decisions.
+Malformed hashes return 400. Missing manifests, including the implicit empty object, return 404. A disabled or invalidated map returns 501. Contention returns 503. A successful lookup cannot establish payload health or how much space truncation would recover. Use the offline preview for eviction decisions.
 
-Retain the audit's map from verified chunk end to reference count. A persistent counter would require a format migration or fencing older writers. Rebuilding costs startup time but keeps disk compatibility. New admissions stage one end per newly published reference and update the map only after commit. Duplicate uploads and rejected items add nothing. An ambiguous CAS commit or offline eviction invalidates tracking until rebuilt. Reads never update the map.
+Retain the audit's map from verified chunk end to reference count. A persistent counter would require a format migration or fencing older writers. Rebuilding costs startup time but keeps disk compatibility. New admissions stage one end per newly published reference and update the map only after commit. Duplicate uploads and rejected items add nothing. An ambiguous tracked commit or offline eviction invalidates tracking until rebuilt. Reads never update the map.
+
+### Direct action dependencies
+
+With tracking enabled, each nonempty output maps to the action keys that use it. An action key includes both hash and declared size. Several files or logs in the same action can share an output. Only the first occurrence costs an entry. Sharing internal chunks with an output does not create a dependency.
+
+One ordered set stores (output, action) pairs. A separate count per output bounds fanout checks without scanning all dependents. This avoids allocating a tree per output when most have a single owner. The capacity test independently recounts the pairs after replacements and rejected updates.
+
+Allow at most 4,098 output references per action, 4,096 distinct actions for one output and 262,144 unique associations across the store. Replacements pay for the resulting set after removing old references. Exceeding these tracking limits prevents tracked startup or rejects the action update with `RESOURCE_EXHAUSTED`. Running without tracking keeps the usual cache limits. A successful replacement changes the action and its reverse references under the same exclusive lock. The service still verifies dependencies when serving an action.
 
 ## Verification
 

@@ -49,14 +49,21 @@ fn action_usage(usage: &impl ReadableTable<u8, (u64, u64)>) -> io::Result<(u64, 
         .map_or((0, 0), |v| v.value()))
 }
 
-type Owners = std::collections::BTreeMap<u64, u32>;
+mod dependencies;
+use dependencies::{Decode, Dependencies};
 
-/// Current indexed references only. No dependency or reclamation estimate.
+struct Owners {
+    refs: std::collections::BTreeMap<u64, u32>,
+    actions: Option<Dependencies>,
+}
+
+/// Current indexed references only. No reclamation estimate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ownership {
     pub parts: u64,
     pub exclusive_chunks: u64,
     pub exclusive_bytes: u64,
+    pub dependent_actions: Option<u64>,
 }
 
 pub struct Store {
@@ -67,7 +74,7 @@ pub struct Store {
     max_objects: u64,
     max_parts: u64,
     indexed_bytes: Option<u64>,
-    owners: Option<Owners>,
+    owners: Option<Box<Owners>>,
 }
 
 impl Store {
@@ -347,10 +354,10 @@ impl Store {
         let mut owners = self.owners.take();
         tx.commit().map_err(Error::other)?;
         self.indexed_bytes = indexed.and_then(|n| n.checked_add(appended));
-        if let Some(refs) = &mut owners {
+        if let Some(state) = &mut owners {
             // The enabled store's entire part budget fits in u32.
             for end in added {
-                *refs.entry(end).or_default() += 1;
+                *state.refs.entry(end).or_default() += 1;
             }
         }
         self.owners = owners;
@@ -370,6 +377,12 @@ impl Store {
         }
         let mut tx = self.db.begin_write().map_err(Error::other)?;
         tx.set_durability(Durability::Immediate);
+        let change = if let Some(index) = self.owners.as_ref().and_then(|s| s.actions.as_ref()) {
+            let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
+            Some(index.stage(&objects, (key, size), old.as_deref(), data)?)
+        } else {
+            None
+        };
         {
             let mut usage = tx.open_table(USAGE).map_err(Error::other)?;
             let (count, bytes) = action_usage(&usage)?;
@@ -405,7 +418,17 @@ impl Store {
                 .map_err(Error::other)?;
             usage.insert(1, (count, bytes)).map_err(Error::other)?;
         }
-        tx.commit().map_err(Error::other)
+        let mut owners = self.owners.take();
+        tx.commit().map_err(Error::other)?;
+        if let Some(change) = change {
+            let index = owners
+                .as_mut()
+                .and_then(|s| s.actions.as_mut())
+                .expect("staged action");
+            index.apply(change);
+        }
+        self.owners = owners;
+        Ok(())
     }
 
     pub fn get_action(&self, key: Key, size: u64) -> io::Result<Option<Vec<u8>>> {

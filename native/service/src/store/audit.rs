@@ -89,7 +89,7 @@ impl Store {
         &self,
         victim: Option<Key>,
         mut visit: impl FnMut(Key, u64, &[u8]) -> io::Result<()>,
-    ) -> io::Result<(Audit, Owners)> {
+    ) -> io::Result<(Audit, BTreeMap<u64, u32>)> {
         self.payload.validate_for_maintenance()?;
         let tx = self.db.begin_read().map_err(Error::other)?;
         use redb::TableHandle;
@@ -254,6 +254,15 @@ impl Store {
 
     /// Rebuild volatile counts under exclusive ownership from a full audit.
     pub fn enable_ownership(&mut self) -> io::Result<()> {
+        self.rebuild_ownership(None)
+    }
+
+    /// Use the same deterministic decoder for rebuild and subsequent replacements.
+    pub fn enable_ownership_with_actions(&mut self, decode: Decode) -> io::Result<()> {
+        self.rebuild_ownership(Some(Dependencies::new(decode)))
+    }
+
+    fn rebuild_ownership(&mut self, mut actions: Option<Dependencies>) -> io::Result<()> {
         self.owners = None;
         if self.max_parts > MAX_ROWS {
             return Err(Error::new(
@@ -261,15 +270,25 @@ impl Store {
                 "ownership part limit exceeded",
             ));
         }
-        let (audit, refs) = self.audit_owners(None, |_, _, _| Ok(()))?;
+        let (audit, refs) = if let Some(index) = &mut actions {
+            let snapshot = self.db.begin_read().map_err(Error::other)?;
+            let objects = snapshot.open_table(OBJECTS).map_err(Error::other)?;
+            self.audit_owners(None, |key, size, data| {
+                let change = index.stage(&objects, (key, size), None, data)?;
+                index.apply(change);
+                Ok(())
+            })?
+        } else {
+            self.audit_owners(None, |_, _, _| Ok(()))?
+        };
         self.indexed_bytes = Some(audit.indexed_bytes);
-        self.owners = Some(refs);
+        self.owners = Some(Box::new(Owners { refs, actions }));
         Ok(())
     }
 
     /// Inspect one manifest using the audited end offsets. No payload reads.
     pub fn ownership(&self, key: Key) -> io::Result<Option<Ownership>> {
-        let refs = self.owners.as_ref().ok_or(ErrorKind::Unsupported)?;
+        let owners = self.owners.as_ref().ok_or(ErrorKind::Unsupported)?;
         let tx = self.db.begin_read().map_err(Error::other)?;
         let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
         let Some(row) = objects.get(&key).map_err(Error::other)? else {
@@ -303,12 +322,13 @@ impl Store {
         if left != 0 {
             return Err(corrupt());
         }
-        let victim = victim_plan(refs, &mut parts)?;
+        let victim = victim_plan(&owners.refs, &mut parts)?;
         let exclusive_bytes = victim.exclusive_bytes(&chunks)?;
         Ok(Some(Ownership {
             parts: victim.parts,
             exclusive_chunks: victim.exclusive.len() as u64,
             exclusive_bytes,
+            dependent_actions: owners.actions.as_ref().map(|index| index.count(&key)),
         }))
     }
 }

@@ -369,7 +369,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut store = open_store(dir)?;
     if track {
-        store.enable_ownership()?;
+        store.enable_ownership_with_actions(actions::stored_dependencies)?;
     } else if inventory_port.is_some() {
         store.enable_occupancy()?;
     }
