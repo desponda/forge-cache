@@ -29,9 +29,13 @@ Each debug profile starts with empty reuse ledgers and fresh build directories. 
 
 The model records logical bytes, bytes unique by whole SHA-256 digest, bytes unique by CDC v1 chunk, and chunk bytes unique within each placement group. All chunks of an object go to the group selected by the first byte of the whole digest modulo the group count, matching the initial placement in the [placement reuse experiment](../native/examples/placement_reuse.rs). With one group, group-local and global indexes see the same chunks. With eight groups, identical chunks in different groups each contribute to stored bytes. Prior bytes are measured against earlier observations before inserting the current artifact. New bytes count a repeated chunk once per index. The report gives separate ledgers by artifact type and a pooled ledger for each debug profile.
 
+`rust-artifact-affinity-v1` replays the same chunks and whole digests through a second policy. It takes the lexicographically smallest full chunk digest, interprets it as a big-endian integer and uses its remainder modulo eight to place the entire artifact. The low three bits of the last byte give that remainder. At one group both policies equal the global baseline. At eight, a shared chunk can improve reuse if both objects choose the same group, while a changed minimum can put nearly identical artifacts in separate groups.
+
+The `placement` lines list stored bytes and distinct whole objects per group in group order, including empty groups. Peaks show the absolute load on the busiest group by each measure. One artifact always needs one group under either policy. `build_fanout` counts the distinct groups needed to read the library and executable together in one step. `series_fanout` counts the groups used over all steps of the corresponding ledger. These counts exclude metadata and replication.
+
 ## Local evidence
 
-Three runs produced identical reports on ARM64 macOS 27.2.1 (26B131) with rustc 1.101.0 (`4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25`), LLVM 23.1.8 and Apple linker `ld-27106.1`. The third used a different temporary parent containing a space and a comma. The report SHA-256 was `2c81fa7561388b6f6af12cb11fecb9d39b4b379e95dded62ee19f244d02ce727`. Each clean repeat added zero chunk bytes. Each caller-only edit preserved the preceding rlib digest.
+Three original runs produced identical reports on ARM64 macOS 27.2.1 (26B131) with rustc 1.101.0 (`4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25`), LLVM 23.1.8 and Apple linker `ld-27106.1`. The third used a different temporary parent containing a space and a comma. The original report SHA-256 was `2c81fa7561388b6f6af12cb11fecb9d39b4b379e95dded62ee19f244d02ce727`. Each clean repeat added zero chunk bytes. Each caller-only edit preserved the preceding rlib digest.
 
 | Debug | Artifacts | Logical bytes | Whole-digest bytes | Global and one group | Eight groups | Extra bytes at eight |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -46,4 +50,44 @@ With debug enabled, each edited executable landed in a previously unused group e
 
 An initial diagnostic without the macOS linker prefix option found different digests for the unchanged debug executable. Its Mach-O debug map recorded distinct absolute object paths, and its linker UUID also differed. The final run keeps the linker prefix option fixed across every build and still fails if the expected exact-repeat digests differ.
 
-This sample covers one generated crate, fixed high-entropy embedded data, and one compiler and linker combination. The model counts artifact payload bytes before compression and replication. Cache behavior, manifests, allocator overhead and device writes are outside its measurements. ARM64 Linux ELF artifacts remain unmeasured. See the [verification guide](VERIFICATION.md) for service evidence.
+## Affinity results
+
+Two extended reports on the same toolchain matched byte for byte, including a run under a different temporary parent. The extended SHA-256 was `bc5f48d220e840c70eef5a3ef69a136fff702f24c060b3beedc984500d9df1e0`. Filtering out the added lines below reproduced the original report exactly.
+
+```sh
+rg -v '^(placement_model|affinity|placement |build_fanout |shared_anchor )' run-1.txt
+```
+
+| Debug | Artifacts | Global and one group | Whole digest, eight groups | Affinity, eight groups | Affinity change |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Off | rlib | 521,550 | 631,307 | 809,040 | +177,733 |
+| Off | Executable | 966,012 | 2,263,906 | 1,574,148 | −689,758 |
+| Off | Pooled | 1,487,562 | 2,895,213 | 2,383,188 | −512,025 |
+| On | rlib | 523,119 | 701,563 | 811,320 | +109,757 |
+| On | Executable | 950,700 | 2,956,160 | 1,646,394 | −1,309,766 |
+| On | Pooled | 1,473,819 | 3,657,723 | 2,457,714 | −1,200,009 |
+
+Pooled bytes fell 17.7% with debug off and 32.8% with debug on. Both library ledgers lost all cross-build chunk reuse under affinity because each distinct library version landed in a different group. Every paired build read would touch two groups under either policy.
+
+| Debug | Pooled policy | Series fanout | Peak stored bytes | Peak distinct objects |
+| --- | --- | ---: | ---: | ---: |
+| Off | Whole digest | 5 | 787,074 | 2 |
+| Off | Affinity | 5 | 787,074 | 2 |
+| On | Whole digest | 6 | 739,040 | 2 |
+| On | Affinity | 5 | 907,354 | 3 |
+
+The debug-on pooled peak rose 22.8% even as total bytes and series fanout fell. The executable accounted for all three objects on the busiest affinity group.
+
+### Single shared anchor
+
+The driver also replays constructed digest evidence for 64 two-chunk objects. Each has one unique 64 KiB chunk and the same 64 KiB minimum chunk. The modeled whole digests span the groups evenly by construction.
+
+| Policy | Stored bytes | Peak group bytes | Peak distinct objects | Series fanout |
+| --- | ---: | ---: | ---: | ---: |
+| Global or one group | 4,259,840 | 4,259,840 | 64 | 1 |
+| Whole digest, eight groups | 4,718,592 | 589,824 | 8 | 8 |
+| Affinity, eight groups | 4,259,840 | 4,259,840 | 64 | 1 |
+
+Affinity saves seven copies of the common chunk, or 458,752 bytes, while increasing the peak group load to 7.22 times the whole-digest peak. This case isolates the skew one common minimum can create. The compiler sample cannot establish its frequency in build traffic.
+
+The compiler sample covers one generated crate, fixed high-entropy embedded data, and one compiler and linker combination. Both models count payload before compression and replication. Cache behavior, metadata, allocator overhead and device writes are outside the measurements. In a CAS, choosing the group from artifact chunks also requires a way to resolve an existing object by its whole digest. This experiment does not model that lookup or placement changes during growth and recovery. ARM64 Linux ELF artifacts remain unmeasured. See the [verification guide](VERIFICATION.md) for service evidence.

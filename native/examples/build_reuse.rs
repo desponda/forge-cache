@@ -13,6 +13,9 @@ use std::time::{Duration, Instant};
 const ARTIFACT_LIMIT: usize = 16 * 1024 * 1024;
 const COMPILER_LIMIT: Duration = Duration::from_secs(30);
 const RUN_LIMIT: Duration = Duration::from_secs(120);
+const GROUP_COUNT: usize = 8;
+const ANCHOR_OBJECTS: u8 = 64;
+const ANCHOR_CHUNK_BYTES: usize = 64 * 1024;
 const LIB: &str = r#"pub fn evaluate(bank: usize, offset: usize) -> u8 {
     let data = match bank & 3 {
         0 => include_bytes!("bank0.bin"),
@@ -312,68 +315,127 @@ fn inspect(path: &Path) -> io::Result<Artifact> {
 }
 
 #[derive(Default)]
+struct Group {
+    chunks: HashSet<Chunk>,
+    bytes: usize,
+    objects: usize,
+}
+
+#[derive(Default)]
+struct Placement {
+    groups: [Group; GROUP_COUNT],
+    bytes: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct GroupObservation {
+    shard: usize,
+    prior: usize,
+    new: usize,
+}
+
+fn prior_bytes(index: &HashSet<Chunk>, chunks: &[Chunk]) -> usize {
+    chunks
+        .iter()
+        .filter(|chunk| index.contains(chunk))
+        .map(|chunk| chunk.1)
+        .sum()
+}
+
+fn insert_chunks(index: &mut HashSet<Chunk>, chunks: &[Chunk]) -> usize {
+    chunks
+        .iter()
+        .filter(|&&chunk| index.insert(chunk))
+        .map(|chunk| chunk.1)
+        .sum()
+}
+
+fn affinity_shard(chunks: &[Chunk]) -> usize {
+    let anchor = chunks
+        .iter()
+        .map(|(digest, _)| digest)
+        .min()
+        .expect("a nonempty artifact has at least one chunk");
+    // For eight groups, the low byte of a big-endian digest suffices.
+    usize::from(anchor[31]) % GROUP_COUNT
+}
+
+impl Placement {
+    fn record(&mut self, shard: usize, chunks: &[Chunk], exact: bool) -> GroupObservation {
+        let group = &mut self.groups[shard];
+        let prior = prior_bytes(&group.chunks, chunks);
+        let new = insert_chunks(&mut group.chunks, chunks);
+        group.bytes += new;
+        group.objects += usize::from(!exact);
+        self.bytes += new;
+        GroupObservation { shard, prior, new }
+    }
+
+    fn print(&self, workload: &str, policy: &str) {
+        let bytes = self.groups.each_ref().map(|group| group.bytes);
+        let objects = self.groups.each_ref().map(|group| group.objects);
+        let series_fanout = objects.iter().filter(|&&count| count != 0).count();
+        let peak_bytes = bytes.iter().max().unwrap();
+        let peak_objects = objects.iter().max().unwrap();
+        println!(
+            "placement {workload} policy={policy} groups={GROUP_COUNT} bytes={} group_bytes={bytes:?} group_objects={objects:?} peak_bytes={peak_bytes} peak_objects={peak_objects} object_fanout=1 series_fanout={series_fanout}",
+            self.bytes
+        );
+    }
+}
+
+#[derive(Default)]
 struct Ledger {
     raw: usize,
     whole: usize,
     global: usize,
-    grouped: usize,
     objects: HashSet<Hash>,
     shared_chunks: HashSet<Chunk>,
-    shard_chunks: [HashSet<Chunk>; 8],
+    whole_digest: Placement,
+    affinity: Placement,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct Observation {
-    shard: usize,
     exact: bool,
     global_prior: usize,
-    group_prior: usize,
     global_new: usize,
-    group_new: usize,
+    whole_digest: GroupObservation,
+    affinity: GroupObservation,
 }
 
 impl Ledger {
     fn record(&mut self, artifact: &Artifact) -> Observation {
-        let shard = usize::from(artifact.hash[0]) % self.shard_chunks.len();
-        let local = &mut self.shard_chunks[shard];
         let exact = !self.objects.insert(artifact.hash);
         self.raw += artifact.bytes;
         if !exact {
             self.whole += artifact.bytes;
         }
-        let prior = |index: &HashSet<Chunk>| {
-            artifact
-                .chunks
-                .iter()
-                .filter(|chunk| index.contains(chunk))
-                .map(|chunk| chunk.1)
-                .sum()
-        };
-        let global_prior = prior(&self.shared_chunks);
-        let group_prior = prior(local);
-        let mut global_new = 0;
-        let mut group_new = 0;
-        for &chunk in &artifact.chunks {
-            if self.shared_chunks.insert(chunk) {
-                global_new += chunk.1;
-            }
-            if local.insert(chunk) {
-                group_new += chunk.1;
-            }
-        }
+        let global_prior = prior_bytes(&self.shared_chunks, &artifact.chunks);
+        let global_new = insert_chunks(&mut self.shared_chunks, &artifact.chunks);
         self.global += global_new;
-        self.grouped += group_new;
-        assert!(group_prior <= global_prior && global_prior <= artifact.bytes);
-        assert!(
-            global_new <= group_new && self.global <= self.grouped && self.grouped <= self.whole
+        let whole_digest = self.whole_digest.record(
+            usize::from(artifact.hash[0]) % GROUP_COUNT,
+            &artifact.chunks,
+            exact,
         );
+        let affinity =
+            self.affinity
+                .record(affinity_shard(&artifact.chunks), &artifact.chunks, exact);
+        assert!(global_prior <= artifact.bytes);
+        for (placement, observation) in [
+            (&self.whole_digest, &whole_digest),
+            (&self.affinity, &affinity),
+        ] {
+            assert!(observation.prior <= global_prior && global_new <= observation.new);
+            assert!(self.global <= placement.bytes && placement.bytes <= self.whole);
+        }
         Observation {
-            shard,
             exact,
             global_prior,
-            group_prior,
             global_new,
-            group_new,
+            whole_digest,
+            affinity,
         }
     }
 
@@ -384,10 +446,30 @@ impl Ledger {
             self.whole,
             self.global,
             self.global,
-            self.grouped,
-            self.grouped - self.global
+            self.whole_digest.bytes,
+            self.whole_digest.bytes - self.global
         );
+        let workload = format!("debug={debug} kind={kind}");
+        self.whole_digest.print(&workload, "whole_digest");
+        self.affinity.print(&workload, "min_chunk_digest");
     }
+}
+
+fn shared_anchor() -> Ledger {
+    let mut ledger = Ledger::default();
+    for id in 0..ANCHOR_OBJECTS {
+        // Controlled digest evidence isolates a shared minimum from the
+        // whole-object distribution without depending on a compiler layout.
+        ledger.record(&Artifact {
+            hash: [id; 32],
+            bytes: 2 * ANCHOR_CHUNK_BYTES,
+            chunks: vec![
+                ([1; 32], ANCHOR_CHUNK_BYTES),
+                ([id + 64; 32], ANCHOR_CHUNK_BYTES),
+            ],
+        });
+    }
+    ledger
 }
 
 fn run() -> io::Result<()> {
@@ -408,6 +490,7 @@ fn run() -> io::Result<()> {
         RUN_LIMIT.as_secs()
     );
     print!("{}", String::from_utf8(version).map_err(io::Error::other)?);
+    println!("placement_model=rust-artifact-affinity-v1");
     let executable = format!("reuse_program{}", std::env::consts::EXE_SUFFIX);
     for debug in [0, 2] {
         let mut models = [Ledger::default(), Ledger::default()];
@@ -417,6 +500,8 @@ fn run() -> io::Result<()> {
             let dir = scratch.0.join(format!("debug{debug}-{}", step.name));
             write_inputs(&dir, step)?;
             compile(&dir, deadline, debug, &executable)?;
+            let mut whole_groups = 0u8;
+            let mut affinity_groups = 0u8;
             for (i, (kind, file)) in [("rlib", "libreuse_fixture.rlib"), ("exe", &executable)]
                 .into_iter()
                 .enumerate()
@@ -425,20 +510,30 @@ fn run() -> io::Result<()> {
                 let same = previous[i] == Some(artifact.hash);
                 let observed = models[i].record(&artifact);
                 let pooled = combined.record(&artifact);
+                whole_groups |= 1 << observed.whole_digest.shard;
+                affinity_groups |= 1 << observed.affinity.shard;
                 println!(
                     "build debug={debug} step={} kind={kind} bytes={} sha256={:x} chunks={} group8={} same_previous={same} exact_prior={} global_prior={} grouped8_prior={} global_new={} grouped8_new={} pooled_global_new={} pooled_grouped8_new={}",
                     step.name,
                     artifact.bytes,
                     sha2::digest::Output::<Sha256>::from(artifact.hash),
                     artifact.chunks.len(),
-                    observed.shard,
+                    observed.whole_digest.shard,
                     observed.exact,
                     observed.global_prior,
-                    observed.group_prior,
+                    observed.whole_digest.prior,
                     observed.global_new,
-                    observed.group_new,
+                    observed.whole_digest.new,
                     pooled.global_new,
-                    pooled.group_new
+                    pooled.whole_digest.new
+                );
+                println!(
+                    "affinity debug={debug} step={} kind={kind} group8={} prior={} new={} pooled_new={}",
+                    step.name,
+                    observed.affinity.shard,
+                    observed.affinity.prior,
+                    observed.affinity.new,
+                    pooled.affinity.new
                 );
                 if same != step.same_as_previous[i] {
                     return Err(io::Error::other(format!(
@@ -448,12 +543,29 @@ fn run() -> io::Result<()> {
                 }
                 previous[i] = Some(artifact.hash);
             }
+            println!(
+                "build_fanout debug={debug} step={} whole_digest={} min_chunk_digest={}",
+                step.name,
+                whole_groups.count_ones(),
+                affinity_groups.count_ones()
+            );
             fs::remove_dir_all(dir)?;
         }
         models[0].print(debug, "rlib");
         models[1].print(debug, "exe");
         combined.print(debug, "combined");
     }
+    let anchor = shared_anchor();
+    println!(
+        "shared_anchor objects={ANCHOR_OBJECTS} chunk_bytes={ANCHOR_CHUNK_BYTES} logical={} global={}",
+        anchor.raw, anchor.global
+    );
+    anchor
+        .whole_digest
+        .print("case=shared_anchor", "whole_digest");
+    anchor
+        .affinity
+        .print("case=shared_anchor", "min_chunk_digest");
     Ok(())
 }
 
@@ -537,50 +649,140 @@ mod tests {
         assert_eq!(
             ledger.record(&first),
             Observation {
-                shard: 1,
                 exact: false,
                 global_prior: 0,
-                group_prior: 0,
                 global_new: 11,
-                group_new: 11,
+                whole_digest: GroupObservation {
+                    shard: 1,
+                    prior: 0,
+                    new: 11,
+                },
+                affinity: GroupObservation {
+                    shard: 2,
+                    prior: 0,
+                    new: 11,
+                },
             }
         );
         assert_eq!(
             ledger.record(&other_shard),
             Observation {
-                shard: 2,
                 exact: false,
                 global_prior: 4,
-                group_prior: 0,
                 global_new: 0,
-                group_new: 4,
+                whole_digest: GroupObservation {
+                    shard: 2,
+                    prior: 0,
+                    new: 4,
+                },
+                affinity: GroupObservation {
+                    shard: 2,
+                    prior: 4,
+                    new: 0,
+                },
             }
         );
         assert_eq!(
             ledger.record(&same_shard),
             Observation {
-                shard: 1,
                 exact: false,
                 global_prior: 7,
-                group_prior: 7,
                 global_new: 0,
-                group_new: 0,
+                whole_digest: GroupObservation {
+                    shard: 1,
+                    prior: 7,
+                    new: 0,
+                },
+                affinity: GroupObservation {
+                    shard: 3,
+                    prior: 0,
+                    new: 7,
+                },
             }
         );
         assert_eq!(
             ledger.record(&first),
             Observation {
-                shard: 1,
                 exact: true,
                 global_prior: 15,
-                group_prior: 15,
                 global_new: 0,
-                group_new: 0,
+                whole_digest: GroupObservation {
+                    shard: 1,
+                    prior: 15,
+                    new: 0,
+                },
+                affinity: GroupObservation {
+                    shard: 2,
+                    prior: 15,
+                    new: 0,
+                },
             }
         );
         assert_eq!(
-            (ledger.raw, ledger.whole, ledger.global, ledger.grouped),
-            (41, 26, 11, 15)
+            (
+                ledger.raw,
+                ledger.whole,
+                ledger.global,
+                ledger.whole_digest.bytes,
+                ledger.affinity.bytes
+            ),
+            (41, 26, 11, 15, 18)
+        );
+    }
+
+    #[test]
+    fn chooses_full_minimum_digest_before_taking_modulo() {
+        let mut minimum = [0x21; 32];
+        minimum[31] = 0x47;
+        let mut other = minimum;
+        other[12] += 1;
+        other[31] = 0;
+        assert_eq!(affinity_shard(&[(other, 9), (minimum, 3)]), 7);
+        assert_eq!(affinity_shard(&[(minimum, 3), (other, 9)]), 7);
+        assert_eq!(affinity_shard(&[(other, 9)]), 0);
+    }
+
+    #[test]
+    fn shared_anchor_concentrates_every_object_and_byte() {
+        let ledger = shared_anchor();
+        assert_eq!(
+            (ledger.raw, ledger.whole, ledger.global),
+            (8_388_608, 8_388_608, 4_259_840)
+        );
+        assert_eq!(ledger.whole_digest.bytes, 4_718_592);
+        assert_eq!(
+            ledger
+                .whole_digest
+                .groups
+                .each_ref()
+                .map(|group| group.bytes),
+            [589_824; 8]
+        );
+        assert_eq!(
+            ledger
+                .whole_digest
+                .groups
+                .each_ref()
+                .map(|group| group.objects),
+            [8; 8]
+        );
+        assert_eq!(ledger.affinity.bytes, ledger.global);
+        assert_eq!(
+            ledger
+                .affinity
+                .groups
+                .each_ref()
+                .map(|group| (group.bytes, group.objects)),
+            [
+                (0, 0),
+                (4_259_840, 64),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0)
+            ]
         );
     }
 }
