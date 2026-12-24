@@ -8,6 +8,7 @@ const MAX_ROWS: u64 = 262144;
 
 #[derive(Debug)]
 pub struct Audit {
+    relocation: (Vec<(Location, u64)>, u64),
     pub parts: u64,
     pub end: u64,
     pub actions: u64,
@@ -141,7 +142,7 @@ impl Store {
                 return Err(corrupt());
             }
             let stop = offset.checked_add(u64::from(len)).ok_or_else(corrupt)?;
-            ranges.push((offset, stop));
+            ranges.push((offset, stop, *key.value()));
             if *owners.get(key.value()).ok_or_else(corrupt)? {
                 remaining_end = remaining_end.max(stop);
             } else {
@@ -185,6 +186,7 @@ impl Store {
             return Err(corrupt());
         }
         Ok(Audit {
+            relocation: plan(&ranges),
             parts,
             end,
             actions,
@@ -311,6 +313,108 @@ impl Store {
             invalidations,
             remaining_end: victim.remaining_end,
         }))
+    }
+}
+
+// Consume only whole free 4 KiB blocks in the first 64 gaps. Destinations
+// stay below the entire source suffix. No chained moves or partial chunks.
+fn plan(ranges: &[(u64, u64, Key)]) -> (Vec<(Location, u64)>, u64) {
+    let mut holes = Vec::new();
+    let mut prev = 0u64;
+    for &(start, end, _) in ranges {
+        if let Some(lo) = prev.checked_next_multiple_of(4096) {
+            let hi = start / 4096 * 4096;
+            if lo < hi {
+                holes.push((lo, hi));
+            }
+            if holes.len() == 64 {
+                break;
+            }
+        }
+        prev = end;
+    }
+    let mut moves = Vec::new();
+    let mut budget = 4u64 << 20;
+    let mut occupied = 0;
+    let mut moved_end = 0;
+    for &(offset, end, digest) in ranges.iter().rev().take(64) {
+        let len = end - offset;
+        let padded = len.next_multiple_of(4096);
+        if len > budget || occupied > offset {
+            break;
+        }
+        let Some((lo, _)) = holes
+            .iter_mut()
+            .find(|&&mut (lo, hi)| hi.min(offset).saturating_sub(lo) >= padded)
+        else {
+            break;
+        };
+        moves.push((
+            Location {
+                offset,
+                len: len as u32,
+                digest,
+            },
+            *lo,
+        ));
+        moved_end = moved_end.max(*lo + len);
+        *lo += padded;
+        occupied = occupied.max(*lo);
+        budget -= len;
+    }
+    let end = ranges[..ranges.len() - moves.len()]
+        .last()
+        .map_or(0, |r| r.1);
+    (moves, end.max(moved_end))
+}
+
+impl Store {
+    /// One bounded offline pass. Consumes ownership so any uncertain commit
+    /// requires reopening before any further maintenance or admission.
+    pub fn compact(self) -> io::Result<(u64, u64)> {
+        self.compact_inner(|_| Ok(()))
+    }
+
+    fn compact_inner(
+        mut self,
+        mut checkpoint: impl FnMut(bool) -> io::Result<()>,
+    ) -> io::Result<(u64, u64)> {
+        let report = self.audit(None)?;
+        let (moves, end) = report.relocation;
+        if moves.is_empty() {
+            return Ok((0, 0));
+        }
+        let moved = moves.iter().map(|(src, _)| u64::from(src.len)).sum();
+        let mut tx = self.db.begin_write().map_err(Error::other)?;
+        tx.set_durability(Durability::Immediate);
+        tx.set_two_phase_commit(true);
+        {
+            let mut chunks = tx.open_table(CHUNKS).map_err(Error::other)?;
+            for (src, dest) in &moves {
+                let old = chunks
+                    .insert(&src.digest, (*dest, src.len))
+                    .map_err(Error::other)?
+                    .ok_or_else(corrupt)?;
+                if old.value() != (src.offset, src.len) {
+                    return Err(corrupt());
+                }
+            }
+            let mut usage = tx.open_table(USAGE).map_err(Error::other)?;
+            if usage
+                .insert(0, (report.parts, end))
+                .map_err(Error::other)?
+                .ok_or_else(corrupt)?
+                .value()
+                != (report.parts, report.end)
+            {
+                return Err(corrupt());
+            }
+        }
+        self.payload.copy_to_verified_gaps(&moves)?;
+        checkpoint(false)?;
+        tx.commit().map_err(Error::other)?;
+        checkpoint(true)?;
+        Ok((moved, self.payload.discard_unpublished_tail(end)?))
     }
 }
 

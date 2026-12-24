@@ -76,3 +76,26 @@ fn numeric_directories_are_not_maintenance_commands() {
         assert_eq!(std::fs::read(&payload).unwrap(), b"tail");
     }
 }
+
+#[test]
+fn compact_reuses_a_whole_interior_block() {
+    let dir = Dir::new();
+    let open = || Store::open(&dir.0, 12288, 4, 4).unwrap();
+    let mut s = open();
+    let blocks = [[1u8; 4096], [2; 4096], [3; 4096], [4; 4096]];
+    for data in &blocks[..3] {
+        s.put(sha(data), data).unwrap();
+    }
+    s.evict(sha(&blocks[1]), |_| unreachable!()).unwrap();
+    assert!(s.put(sha(&blocks[3]), &blocks[3]).is_err());
+    assert!(!command(&dir, "compact").status().unwrap().success());
+    drop(s);
+    let result = command(&dir, "compact").output().unwrap();
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"moved_bytes=4096 reclaimed_bytes=4096\n");
+    let mut s = open();
+    s.put(sha(&blocks[3]), &blocks[3]).unwrap();
+    for i in [0, 2, 3] {
+        assert_eq!(s.get(sha(&blocks[i]), 4096).unwrap().unwrap(), blocks[i]);
+    }
+}

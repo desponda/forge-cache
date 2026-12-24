@@ -145,6 +145,54 @@ impl Segment {
         Ok(())
     }
 
+    /// The exclusive index owner must prove every destination block is free.
+    /// Never overwrite a source, even if another entry moves it in this call.
+    pub fn copy_to_verified_gaps(&mut self, moves: &[(Location, u64)]) -> io::Result<()> {
+        self.validate_for_maintenance()?;
+        let invalid = || Error::new(ErrorKind::InvalidInput, "invalid relocation");
+        if moves.is_empty() || moves.len() > 64 {
+            return Err(invalid());
+        }
+        let boundary = moves
+            .iter()
+            .map(|(src, _)| src.offset)
+            .min()
+            .ok_or_else(invalid)?;
+        let mut budget = 4u64 << 20;
+        let mut targets = Vec::new();
+        for (src, offset) in moves {
+            validate_range(self.end, src)?;
+            let bytes = u64::from(src.len);
+            budget = budget.checked_sub(bytes).ok_or_else(invalid)?;
+            let end = offset
+                .checked_add(bytes.next_multiple_of(4096))
+                .ok_or_else(invalid)?;
+            if !offset.is_multiple_of(4096)
+                || end > boundary
+                || targets
+                    .iter()
+                    .any(|&(start, stop)| start < end && *offset < stop)
+            {
+                return Err(invalid());
+            }
+            targets.push((*offset, end));
+        }
+        self.failed = true;
+        for (src, offset) in moves {
+            let data = self.read(src)?;
+            self.file.write_all_at(&data, *offset)?;
+        }
+        self.file.sync_all()?;
+        for (src, offset) in moves {
+            self.read(&Location {
+                offset: *offset,
+                ..src.clone()
+            })?;
+        }
+        self.failed = false;
+        Ok(())
+    }
+
     /// Only the exclusive index owner may supply the verified end of all
     /// durably published locations. The segment cannot verify reachability.
     pub fn discard_unpublished_tail(&mut self, verified_end: u64) -> io::Result<u64> {
@@ -313,6 +361,38 @@ mod read_many_tests {
             len: bytes.len() as u32,
             digest: Sha256::digest(bytes).into(),
         }
+    }
+
+    #[test]
+    fn relocation_rejects_overlap_and_poisoned_copies() {
+        let mut file = segment(&[1; 16384]);
+        let good = loc(8192, &[1; 4096]);
+        let next = loc(12288, &[1; 4096]);
+        let reader = file.reader().unwrap();
+        assert_eq!(
+            file.copy_to_verified_gaps(&[(good.clone(), 0)])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::WouldBlock
+        );
+        drop(reader);
+        for forbidden in [0, 1, 8192, 12288, u64::MAX - 4095] {
+            assert_eq!(
+                file.copy_to_verified_gaps(&[(good.clone(), 0), (next.clone(), forbidden)])
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidInput
+            );
+        }
+        let bad = loc(12288, &[2; 4096]);
+        assert!(
+            file.copy_to_verified_gaps(&[(good.clone(), 0), (bad, 4096)])
+                .is_err()
+        );
+        assert!(file.validate_for_maintenance().is_err());
+        assert!(file.discard_unpublished_tail(0).is_err());
+        file.read(&good).unwrap();
+        file.read(&next).unwrap();
     }
 
     #[test]
