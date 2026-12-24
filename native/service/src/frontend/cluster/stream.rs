@@ -40,6 +40,16 @@ pub(super) async fn read_peer(
     Ok(())
 }
 
+// Once an owner returns data or a receipt, a contradictory miss is never
+// permission to publish a degraded action with a repair obligation.
+fn after_evidence(error: Status) -> Status {
+    if error.code() == Code::NotFound {
+        Status::data_loss("replica disappeared mid-read")
+    } else {
+        error
+    }
+}
+
 // The trusted owner performs a fresh whole-object verification. A compact
 // receipt is valid for this one dependency only. Never use it for blob data.
 async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, Status> {
@@ -85,11 +95,15 @@ async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, St
         let entry = body.message().await?.ok_or_else(invalid)?;
         if entry.digest != plan.key
             || entry.size != plan.size as u64
-            || body.message().await?.is_some()
+            || body.message().await.map_err(after_evidence)?.is_some()
         {
             return Err(invalid());
         }
-        let trailers = body.trailers().await?.ok_or_else(invalid)?;
+        let trailers = body
+            .trailers()
+            .await
+            .map_err(after_evidence)?
+            .ok_or_else(invalid)?;
         let statuses = trailers.get_all("grpc-status");
         let mut statuses = statuses.iter();
         if trailers.contains_key(REPLICA)
@@ -201,12 +215,10 @@ async fn collect(
     let mut received = 0;
     let mut blocks = plan.blocks();
     while let Some(frame) = input.next().await {
-        // A miss after returning any bytes is never permission to repair.
-        let frame = match frame {
-            Err(e) if e.code() == Code::NotFound && count != 0 => {
-                return Err(Status::data_loss("replica disappeared mid-read"));
-            }
-            other => other?,
+        let frame = if count == 0 {
+            frame?
+        } else {
+            frame.map_err(after_evidence)?
         };
         count += 1;
         let len = frame.data.len();

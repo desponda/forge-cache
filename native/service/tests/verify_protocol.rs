@@ -113,6 +113,7 @@ enum Reply {
 
 #[derive(Clone, Copy, Debug)]
 enum WireFault {
+    LateMiss,
     ConflictingSecondEntry,
     DuplicateTrailerPin,
     CorrectedTrailerPin,
@@ -120,7 +121,8 @@ enum WireFault {
 }
 
 impl WireFault {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
+        Self::LateMiss,
         Self::ConflictingSecondEntry,
         Self::DuplicateTrailerPin,
         Self::CorrectedTrailerPin,
@@ -129,6 +131,7 @@ impl WireFault {
 
     fn marker(self) -> &'static str {
         match self {
+            Self::LateMiss => "late-miss",
             Self::ConflictingSecondEntry => "conflicting-entry",
             Self::DuplicateTrailerPin => "duplicate-trailer-pin",
             Self::CorrectedTrailerPin => "corrected-trailer-pin",
@@ -161,6 +164,9 @@ fn malformed_wire(mut response: HttpResponse<Body>) -> HttpResponse<Body> {
     let mut trailers = HeaderMap::new();
     trailers.insert("grpc-status", HeaderValue::from_static("0"));
     match fault {
+        WireFault::LateMiss => {
+            trailers.insert("grpc-status", HeaderValue::from_static("5"));
+        }
         WireFault::ConflictingSecondEntry => {
             entry.size += 1;
             frames.push(Ok(entry_frame(&entry)));
