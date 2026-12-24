@@ -547,7 +547,7 @@ Compare release binaries A from b83d100 and B with the [current append allowance
     node scripts/retention-pressure.mjs ./A 2 > control.jsonl
     node scripts/retention-pressure-check.mjs < control.jsonl
 
-All pairs passed the checkers. Across eight four-reader trials per build, A accepted 125, 126, 127, 125, 128, 128, 125 and 128 of 128 requests. All 12 refusals were in the first wave. B accepted all 1,024 requests. Each reader completed 31 reads between writer replies on both builds. The zero-reader runs accepted every request. Medians across individual trials follow, including all replies in each p99.
+All pairs passed the checkers. Across eight four-reader trials per build, A accepted 125, 126, 127, 125, 128, 128, 125 and 128 of 128 requests. All 12 refusals were in the first wave. B accepted all 1,024 requests. Readers completed 31–32 reads per lane between writer replies on A and 31 each on B. The zero-reader runs accepted every request. Medians across individual trials follow, including all replies in each p99.
 
 | Readers | Build | Successful writes/s | Write p99 ms | Reads/s |
 | ---: | --- | ---: | ---: | ---: |
