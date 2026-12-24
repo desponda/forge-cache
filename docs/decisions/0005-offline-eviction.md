@@ -19,8 +19,18 @@ Under the exclusive segment lock, reconstruct each indexed object from freshly v
 
 The audit caps parts plus action rows at 262,144. Eviction additionally bounds the total number of distinct dependencies counted separately within each action to 262,144. Larger graphs can be valid for serving and still exceed this maintenance budget. Refusal leaves the data in place. A full audit can read up to 64 GiB of logical chunks at the reference cap. Runtime is unsuitable for the foreground upload path.
 
-An append-only layout strands interior gaps. Relocating the tail into known free extents needs a separate copy budget, crash ordering and a way to measure the added writes. Automatic eviction, online reclamation, disk exhaustion and device failure tests remain open.
+An append-only layout strands interior gaps. The bounded compaction command below handles some of these gaps. Automatic eviction, online reclamation, disk exhaustion and device failure tests remain open.
 
 ## Verification
 
 Run the Rust service tests and `node scripts/native-evict.mjs native/service/target/debug/forge-service`. The wire test exercises exclusive ownership, repeat eviction, shared data, three dependent actions and one unrelated action. Re-uploading the victim must never restore invalidated actions.
+
+## Bounded offline compaction
+
+Use `forge-service maintenance compact DIR` with the same safeguards as eviction. Use storage where writing whole free 4 KiB regions cannot damage neighboring live data. This pass assumes a stable, private, authoritative store, working file locks and durable sync. It does not run on GET or ordinary admissions.
+
+After an audit, consider at most the first 64 whole-block gaps in the original layout and up to 64 chunks from the tail. Stop at the first chunk that cannot fit, or after a total of 4 MiB of movement. Keep even the padded target extents strictly below all sources. Reusing sources within the same transaction would expose the previous layout to corruption if the index commit failed. Sync the copies and verify their digests before committing new offsets, then trim. Relocation keeps manifests and action dependencies unchanged. A full rewrite would require an additional live-set-sized reserve.
+
+The command reports payload bytes copied and segment bytes reclaimed. These counters exclude filesystem metadata and device amplification. Small or fragmented gaps can prevent progress. A zero-move pass leaves the file unchanged. If interrupted, reopen and run `maintenance trim DIR` to remove an unpublished suffix before attempting further compaction.
+
+The Rust tests check a seeded bitmap model over 512 layouts, interruption on each side of publication, unaligned chunk lengths, damaged abandoned copies, repeated chunks, idempotence and admission after reclamation. The interruption tests inject an error at a checkpoint. Power failure and torn writes remain unqualified.

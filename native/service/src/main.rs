@@ -289,6 +289,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     match args.as_slice() {
+        [_, cmd, op, dir] if cmd == "maintenance" && op == "compact" => {
+            let (moved, reclaimed) = existing_store(dir)?.compact()?;
+            println!("moved_bytes={moved} reclaimed_bytes={reclaimed}");
+            return Ok(());
+        }
         [_, cmd, op, dir] if cmd == "maintenance" && op == "trim" => {
             let reclaimed = existing_store(dir)?.trim()?;
             println!("reclaimed_bytes={reclaimed}");
@@ -311,7 +316,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
     let [_, dir, port] = args.as_slice() else {
-        return Err("usage: forge-service DIR PORT | check | maintenance evict DIR SHA256 | maintenance trim DIR".into());
+        return Err("usage: forge-service DIR PORT | check | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
     };
     let port: u16 = port.parse()?;
     let store = open_store(dir)?;

@@ -300,3 +300,201 @@ fn unknown_owners_prevent_maintenance() {
         assert_eq!(db.get(key, 1).unwrap().unwrap(), b"a");
     }
 }
+
+#[test]
+fn relocation_is_recoverable_on_both_sides_of_publication() {
+    for published in [false, true] {
+        let dir = Dir::new();
+        let open = || Store::open(&dir.0, 1 << 20, 8, 16).unwrap();
+        let mut s = open();
+        let a = vec![7; 262144];
+        let b = vec![8; 262144];
+        let mixed = [&b[..], &b[..]].concat();
+        for data in [&a, &b, &mixed] {
+            s.put(digest(data), data).unwrap();
+        }
+        s.put_action([7; 32], 1, b"keep").unwrap();
+        assert_eq!(
+            s.evict(digest(&a), |_| Ok(vec![(digest(&b), 262144)]))
+                .unwrap(),
+            Some((0, 0))
+        );
+        assert!(
+            s.compact_inner(|after| if published == after {
+                Err(io::Error::other("cut"))
+            } else {
+                Ok(())
+            })
+            .is_err()
+        );
+        let mut s = open();
+        assert_eq!(s.payload.len(), 524288);
+        assert_eq!(
+            s.audit(None).unwrap().end,
+            if published { 262144 } else { 524288 }
+        );
+        assert_eq!(s.get(digest(&mixed), 524288).unwrap().unwrap(), mixed);
+        assert_eq!(s.get_action([7; 32], 1).unwrap().unwrap(), b"keep");
+        if published {
+            assert_eq!(s.trim().unwrap(), 262144);
+            drop(s);
+        } else {
+            assert_eq!(s.compact().unwrap(), (262144, 262144));
+        }
+        assert_eq!(open().compact().unwrap(), (0, 0));
+        assert_eq!(open().get(digest(&b), 262144).unwrap().unwrap(), b);
+    }
+}
+
+#[test]
+fn relocation_respects_original_gaps_and_budget() {
+    let m = 262144u64;
+    let ranges: Vec<_> = (20..40)
+        .map(|i| (i * m, (i + 1) * m, [i as u8; 32]))
+        .collect();
+    let (moves, end) = plan(&ranges);
+    assert_eq!(moves.len(), 16);
+    assert_eq!(end, 24 * m);
+    assert!(moves.iter().all(|(_, dest)| *dest < 20 * m));
+    let ranges = [(0, 1, [1; 32]), (8191, 8192, [2; 32])];
+    assert!(plan(&ranges).0.is_empty());
+    let ranges = [(4096, 8192, [1; 32]), (8192, 12288, [2; 32])];
+    let (moves, end) = plan(&ranges);
+    assert_eq!(moves.len(), 1);
+    assert_eq!(end, 8192);
+    let ranges: Vec<_> = (64u64..134)
+        .map(|i| (i * 4096, (i + 1) * 4096, [i as u8; 32]))
+        .collect();
+    assert_eq!(plan(&ranges).0.len(), 64);
+}
+#[test]
+fn relocation_preserves_both_layouts() {
+    // Model whole free blocks independently. Keep all old blocks occupied until publication.
+    const B: u64 = 4096;
+    let mut seed = 73u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        u64::from(seed >> 8)
+    };
+    for case in 0..512 {
+        let mut ranges = Vec::new();
+        let mut cursor = 0;
+        for i in 0..next() % 128 {
+            let start = cursor + next() % (B * 16);
+            cursor = start + 1 + next() % (B * 12);
+            ranges.push((start, cursor, [i as u8; 32]));
+        }
+        let (moves, end) = plan(&ranges);
+        assert!(moves.len() <= ranges.len().min(64));
+        let mut free = vec![true; cursor.div_ceil(B) as usize];
+        for &(start, stop, _) in &ranges {
+            free[(start / B) as usize..stop.div_ceil(B) as usize].fill(false);
+        }
+        let mut gaps = 0;
+        let mut inside = false;
+        for bit in &mut free {
+            if *bit && !inside {
+                gaps += 1;
+            }
+            inside = *bit;
+            *bit &= gaps <= 64;
+        }
+        let mut expected = 0;
+        let mut highest = 0;
+        let mut bytes = 0;
+        for (i, &(src, stop, key)) in ranges.iter().rev().enumerate() {
+            let len = stop - src;
+            let blocks = len.div_ceil(B) as usize;
+            let fit = if i < 64 && bytes + len <= 4 << 20 && highest <= src {
+                free[..(src / B) as usize]
+                    .windows(blocks)
+                    .position(|w| w.iter().all(|b| *b))
+            } else {
+                None
+            };
+            let Some(pos) = fit else {
+                assert_eq!(moves.len(), i, "case {case}");
+                expected = expected.max(stop);
+                break;
+            };
+            let (loc, dest) = &moves[i];
+            assert_eq!(
+                (loc.offset, u64::from(loc.len), loc.digest),
+                (src, len, key)
+            );
+            assert_eq!(*dest, pos as u64 * B);
+            free[pos..pos + blocks].fill(false);
+            highest = highest.max((pos + blocks) as u64 * B);
+            expected = expected.max(*dest + len);
+            bytes += len;
+        }
+        assert_eq!(end, expected);
+        assert!(end + bytes <= cursor);
+    }
+}
+
+#[test]
+fn relocation_ignores_the_sixty_fifth_gap() {
+    let mut ranges: Vec<_> = (0..64u64)
+        .map(|i| (8192 * i + 4096, 8192 * (i + 1), [i as u8; 32]))
+        .collect();
+    let tail = 64 * 8192 + 8192;
+    ranges.push((tail, tail + 8192, [64; 32]));
+    assert!(plan(&ranges).0.is_empty());
+}
+#[test]
+fn relocation_keeps_old_bytes_until_trim_and_reopens_the_published_layout() {
+    for committed in [false, true] {
+        let dir = Dir::new();
+        let open = || Store::open(&dir.0, 24576, 8, 8).unwrap();
+        let mut db = open();
+        let hole = vec![1; 12288];
+        let kept = vec![2; 4096];
+        let first = vec![3; 4095];
+        let last = vec![4; 4097];
+        for data in [&hole, &kept, &first, &last] {
+            db.put(digest(data), data).unwrap();
+        }
+        db.evict(digest(&hole), |_| unreachable!()).unwrap();
+        let mut reached = false;
+        let cut = db.compact_inner(|after| {
+            if after == committed {
+                reached = true;
+                return Err(io::Error::other("cut"));
+            }
+            Ok(())
+        });
+        assert!(cut.is_err() && reached);
+        let file = dir.0.join("payload.v1.seg");
+        let bytes = std::fs::read(&file).unwrap();
+        assert_eq!(bytes.len(), 24576);
+        assert_eq!(&bytes[..4097], last);
+        assert_eq!(&bytes[8192..12287], first);
+        assert_eq!(&bytes[12288..16384], kept);
+        assert_eq!(&bytes[16384..20479], first);
+        assert_eq!(&bytes[20479..], last);
+
+        // Destroy the abandoned copy only. Neither published layout may depend on it.
+        use std::os::unix::fs::FileExt;
+        let stale = if committed { 16384 } else { 8192 };
+        let f = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+        f.write_all_at(b"x", stale).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        let mut db = open();
+        assert_eq!(db.trim().unwrap(), if committed { 8192 } else { 0 });
+        if !committed {
+            assert_eq!(db.compact().unwrap(), (8192, 8192));
+        } else {
+            drop(db);
+        }
+        let db = open();
+        assert_eq!(db.audit(None).unwrap().end, 16384);
+        for data in [&kept, &first, &last] {
+            assert_eq!(
+                &db.get(digest(data), data.len() as u64).unwrap().unwrap(),
+                data
+            );
+        }
+    }
+}
