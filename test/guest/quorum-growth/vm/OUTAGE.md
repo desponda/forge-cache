@@ -172,3 +172,134 @@ phases. These counts describe one fixture on one host. The overlap
 measures client operations, and the switch counters measure packet sends.
 Power loss, independent-host recovery and physical I/O costs require
 separate evidence.
+
+## Pending destination loss during prepare
+
+Run `guest-batch-first` and `guest-stream-first` as separate ten-guest
+trials. Each order starts with its own ten empty ext4 images and has a
+fresh phase and a cold reopen. The [loopback procedure](../README.md#pending-destination-loss-on-loopback)
+exercises the same protocol orders with process restarts inside one
+guest. Here, the interrupted owner and voter run in separate guests, and
+all ten volumes are then cold-booted on the same physical host.
+
+### Stage both phases for one order
+
+Use the build command in the [parent guide](../README.md)
+with `--features guest-lab` and the matching guest architecture. Reuse the
+[ten-guest topology](../README.md#ten-guest-topology), four binaries, and
+[fixed setup](#fixed-setup) above. The launcher must support the same
+readiness, outage and rejoin handshake and enforce a phase deadline.
+Stage [pending-loss.sh](../pending-loss.sh) and
+[reopen-pending.sh](reopen-pending.sh) in addition to the scripts above.
+Keep [debt.sh](../debt.sh) on the cold share for its linearizable range checks.
+Do not stage a traffic plan.
+
+From the repository root, set `ROOT` to the already staged trial directory
+containing `fresh/bin` and `reopen/bin`. Select one `ORDER` per directory.
+The following adds the pending-loss inputs to the two private shares.
+
+```sh
+ORDER=guest-batch-first  # Use guest-stream-first in a separate trial.
+(
+  set -eu
+  umask 077
+  case "$ORDER" in guest-batch-first|guest-stream-first) ;; *) exit 2;; esac
+  growth=test/guest/quorum-growth
+  for phase in fresh reopen; do
+    share="$ROOT/$phase/bin"
+    for marker in go stop offline offline-confirmed rejoin-owner owner-confirmed rejoin-voter voter-confirmed traffic-plan outage-mode pending-order; do
+      test ! -e "$share/$marker"
+      test ! -L "$share/$marker"
+    done
+    install -m 0644 "$growth/pending-loss.sh" "$share/pending-loss.sh"
+    install -m 0644 "$growth/vm/reopen-pending.sh" "$share/reopen-pending.sh"
+    printf '%s\n' "$phase" > "$share/settings"
+    printf '%s\n' "$ORDER" > "$share/pending-order"
+    : > "$share/outage-mode"
+    chmod 0444 "$share/outage-mode" "$share/pending-order"
+  done
+)
+```
+
+`outage-mode` is empty. `pending-order` contains exactly one
+newline-terminated mode. Both must be regular files. The control guest
+dispatches `sh /host/growth.sh "$ORDER"` on fresh boot and
+`sh /host/reopen.sh "$ORDER"` on cold boot. The host runs
+`(cd "$ROOT/fresh" && ./scale 3)` first. After all fresh roles and guests
+exit successfully, attach the exact retained disks to their original
+slots and run `(cd "$ROOT/reopen" && ./scale 3)`. Use the shutdown and
+`LAN` receipt rules above in both phases. The cold phase uses no
+outage handshake markers.
+
+### Fresh and cold evidence
+
+1. **Prepare and disconnect.** Start two-copy routers on 19000 and 19001.
+   Seed ID 255 and its action, then prepare the weight-one destination
+   triple 19104–19106 at generation 1. Require copying state, the
+   acknowledged pending revision, and an empty worker claim. Keep
+   source owners 1–3 up. After the linearizable three-voter fence and
+   `fault_request stage=offline`, publish `offline`. Require exit 137
+   witnesses from owner 6 (guest 7) and voter 3 (guest 10) before
+   publishing `offline-confirmed`. Voters 1 and 2 must still return
+   the prepared CONFIG.
+2. **Trigger the abort.** The first acknowledged write is batch ID 256
+   or ByteStream ID 257, according to the marker. The foreground write
+   triggers the abort. The runner issues no operator abort and starts no
+   copy worker here. Before writing the other five IDs, require active
+   generation 1 on the original triple, a newer CONFIG revision, one
+   abort, two objects, one action, and zero repairs. After all six
+   writes, require seven objects and one action.
+3. **Replace the routers and audit the source.** Keep owner 6 and voter 3
+   down while both routers are killed and restarted on their original
+   ports. The original owner processes keep serving in this phase. Check
+   byte-identical aborted CONFIG, its revision, and the bootstrap hash.
+   Read all seven IDs 255–261 directly on all three original pinned
+   owners for 21 exact source copies. The probe also checks routed reads
+   and completed upload status on the surviving placement.
+4. **Retry the append with two voters.** Confirm owner 6 rejoined on its
+   original store before running `guest-quorum-grow` for the same
+   destination and weight. While voter 3 is still offline, require
+   generation 2, unchanged ordered owner pins, all seven objects assigned
+   to the destination triple, and 21 exact destination copies. Require
+   14 routed reads, 14 completed write-status checks, and the seed
+   action through both routers. Only then confirm voter rejoin and check
+   the unchanged committed CONFIG bytes and modification revision.
+   Require the matching `pending_loss_complete` line and
+   `CONTROL_COMPLETE phase=fresh` before publishing `stop`.
+5. **Cold reopen.** Require new boot IDs and nine matching
+   `OUTAGE_DISK` receipts. The control guest checks all three voters,
+   identical committed CONFIG bytes and revision, and the sealed zero
+   debt count with no ticket rows. It checks both reopened routers on
+   18101 and 18102, including 14 exact reads, 14 complete write-status
+   replies, two seed action reads, and 21 direct copies on the pinned
+   destination owners. Require `QUORUM_GROWTH_PENDING_REOPEN_COMPLETE`
+   and `CONTROL_COMPLETE phase=reopen` before publishing `stop`.
+
+### Audit the capture
+
+Retain `node1.log` through `node10.log` and `host.log` for each phase,
+the fresh control volume's `/data/catalog.conf` and `/data/evidence`,
+and the launcher version, binary hashes, and image-to-slot map. Keep
+both failed and successful captures. From the repository root on a Linux
+build host, run:
+
+```sh
+CARGO_BUILD_JOBS=1 cargo run --release --locked --offline \
+  --manifest-path native/service/Cargo.toml --example quorum-guests -- pending "$ROOT"
+```
+
+Audit each protocol order separately. Require exit zero, schema
+`forge-quorum-pending-guests-v1`, `unique_boots=20`,
+`matched_role_disks=9`, and an `audit.order` matching the marker. The
+verifier binds the fresh timeline and exact probe receipts to the cold
+bootstrap, CONFIG revision, ordered pins, and copy checks. It also
+requires one bound switch receipt per network per phase with positive
+send counts and zero drops. The launcher supplies cross-guest ordering,
+image attachment, and network isolation. The log audit uses those
+witnesses and does not inspect the disk images itself.
+
+This profile exercises destination process loss before the copy worker
+claims the prepare, foreground abort and retry, and an orderly cold boot.
+The copies counted on the source and destination are separate checks.
+The trial provides no power-loss, independent-host, or sustained
+availability evidence.
