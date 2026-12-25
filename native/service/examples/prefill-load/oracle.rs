@@ -119,8 +119,8 @@ pub(super) struct Ledger<'a> {
     new_writes: BTreeMap<Key, Attempt<'a>>,
 }
 
-pub(super) struct SourceAudit<'a> {
-    rows: &'a [[Rows; 3]],
+pub(super) struct SourceAudit {
+    rows: Vec<[Rows; 3]>,
     /// All moving objects in the union of the quiesced authoritative stores.
     pub(super) moving: Rows,
     pub(super) scanned_entries: usize,
@@ -179,7 +179,7 @@ impl<'a> Ledger<'a> {
             .map(|attempt| attempt.payload)
     }
 
-    pub(super) fn verify_sources<'r>(&self, rows: &'r [[Rows; 3]]) -> io::Result<SourceAudit<'r>> {
+    pub(super) fn verify_sources(&self, rows: Vec<[Rows; 3]>) -> io::Result<SourceAudit> {
         if rows.len() != self.before.weights().len() {
             return Err(invalid("wrong source group count"));
         }
@@ -225,11 +225,7 @@ impl<'a> Ledger<'a> {
     /// Check old copies remained intact and all moving source keys reached the
     /// new triple. Fresh writes must follow the expanded placement. Unacknowledged
     /// writes may be absent or partially present on that triple.
-    pub(super) fn verify_after(
-        &self,
-        sources: &SourceAudit<'_>,
-        rows: &[[Rows; 3]],
-    ) -> io::Result<()> {
+    pub(super) fn verify_after(&self, sources: &SourceAudit, rows: &[[Rows; 3]]) -> io::Result<()> {
         if rows.len() != self.after.weights().len()
             || sources.rows.len() != self.before.weights().len()
         {
@@ -272,7 +268,7 @@ impl<'a> Ledger<'a> {
     }
 }
 
-impl SourceAudit<'_> {
+impl SourceAudit {
     /// Count moving objects missing from at least one of the three stage stores.
     /// A prefill pass can leave partial copies, and finishing must reconcile
     /// those too. Inspect the stage after the last prefill child has exited.
@@ -385,7 +381,7 @@ mod tests {
             std::array::from_fn(|_| std::array::from_fn(|_| Rows::new()));
         before[0].fill(Rows::from([(hot, 8), (moving, 8)]));
         before[1][2].insert(partial, 8);
-        let audit = ledger.verify_sources(&before).unwrap();
+        let audit = ledger.verify_sources(before.to_vec()).unwrap();
         assert_eq!(audit.scanned_entries, 7);
         assert_eq!(audit.logical_bytes, 16);
         assert_eq!(audit.moving, Rows::from([(moving, 8), (partial, 8)]));
@@ -420,9 +416,9 @@ mod tests {
         assert!(ledger.verify_after(&audit, &after).is_err());
 
         before[0][2].remove(&moving);
-        assert!(ledger.verify_sources(&before).is_err());
+        assert!(ledger.verify_sources(before.to_vec()).is_err());
         before[0][2].insert(moving, 8);
         before[0][2].insert(partial, 8);
-        assert!(ledger.verify_sources(&before).is_err());
+        assert!(ledger.verify_sources(before.to_vec()).is_err());
     }
 }
