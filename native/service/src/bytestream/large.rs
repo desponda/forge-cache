@@ -1,0 +1,120 @@
+//! Dedicated owner reads. Only one blocking chunk request may be in
+//! flight for a stream, even when the peer stops granting HTTP/2 credit.
+use super::{Cache, FRAME, ReadResponse, storage_error, timed};
+use forge_service::store::LargeRead;
+use prost::bytes::Bytes;
+use std::{
+    io,
+    ops::Range,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::{sync::OwnedSemaphorePermit, task::JoinHandle};
+use tokio_stream::Stream;
+use tonic::{Response, Status, codegen::BoxStream};
+
+pub(super) fn scratch_error(error: io::Error) -> Status {
+    match error.kind() {
+        io::ErrorKind::WouldBlock => Status::resource_exhausted("upload staging busy"),
+        _ => storage_error(error),
+    }
+}
+
+// The job owns the staging reservation, including on caller cancellation.
+pub(super) async fn blocking<T: Send + 'static>(
+    job: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, Status> {
+    tokio::task::spawn_blocking(job)
+        .await
+        .map_err(|_| Status::internal("upload worker failed"))?
+        .map_err(scratch_error)
+}
+
+pub(super) async fn read(
+    cache: &Cache,
+    key: [u8; 32],
+    size: u64,
+    range: Range<usize>,
+    permit: OwnedSemaphorePermit,
+) -> Result<Response<BoxStream<ReadResponse>>, Status> {
+    cache.flights.record_origin();
+    let (read, permit) = cache
+        .run(move |db| {
+            let db = db
+                .read()
+                .map_err(|_| Status::internal("store unavailable"))?;
+            let reader = db
+                .large_read(key, size, range)
+                .map_err(storage_error)?
+                .ok_or_else(|| Status::not_found("missing blob"))?;
+            Ok((reader, Arc::new(permit)))
+        })
+        .await?
+        .into_inner();
+    let frames = Frames {
+        state: State::Ready(read),
+        data: Bytes::new(),
+        permit: permit.clone(),
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    Ok(Response::new(timed(Box::pin(frames), permit, deadline)))
+}
+
+enum State {
+    Ready(LargeRead),
+    Pending(JoinHandle<io::Result<(LargeRead, Option<Vec<u8>>)>>),
+    Done,
+}
+
+struct Frames {
+    state: State,
+    data: Bytes,
+    permit: Arc<OwnedSemaphorePermit>,
+}
+
+impl Stream for Frames {
+    type Item = Result<ReadResponse, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            if !self.data.is_empty() {
+                let len = self.data.len().min(FRAME);
+                return Poll::Ready(Some(Ok(ReadResponse {
+                    data: self.data.split_to(len),
+                })));
+            }
+            match std::mem::replace(&mut self.state, State::Done) {
+                State::Ready(mut reader) => {
+                    // The HTTP body may time out during a positioned read.
+                    // Keep its transfer charge alive until the worker exits.
+                    let permit = self.permit.clone();
+                    self.state = State::Pending(tokio::task::spawn_blocking(move || {
+                        let _guard = permit;
+                        let data = reader.next_chunk()?;
+                        Ok((reader, data))
+                    }));
+                }
+                State::Pending(mut worker) => match Pin::new(&mut worker).poll(cx) {
+                    Poll::Pending => {
+                        self.state = State::Pending(worker);
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Ok(Ok((reader, Some(bytes))))) => {
+                        self.data = bytes.into();
+                        self.state = State::Ready(reader);
+                    }
+                    Poll::Ready(Ok(Ok((_, None)))) => return Poll::Ready(None),
+                    Poll::Ready(Ok(Err(error))) => {
+                        return Poll::Ready(Some(Err(storage_error(error))));
+                    }
+                    Poll::Ready(Err(_)) => {
+                        return Poll::Ready(Some(Err(Status::internal("read worker failed"))));
+                    }
+                },
+                State::Done => return Poll::Ready(None),
+            }
+        }
+    }
+}

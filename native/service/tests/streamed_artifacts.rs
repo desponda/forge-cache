@@ -152,6 +152,7 @@ async fn connect(address: SocketAddrV4) -> Client {
 fn owner(root: &TestRoot, dir: &Path, existing: bool) -> Service {
     let mut command = root.owner(dir, 0);
     command
+        .env("FORGE_LARGE_BLOBS", "1")
         .env("FORGE_MAX_BYTES", (256 << 20).to_string())
         .env("FORGE_MAX_PARTS", "8192");
     if existing {
@@ -403,14 +404,14 @@ async fn exercise(size: usize) {
     assert!(exit.status.success(), "{exit:?}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn streamed_artifact_small_control() {
     timeout(Duration::from_secs(50), exercise(SMALL))
         .await
         .expect("small streamed artifact control deadline");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn streamed_artifact_64_mib_plus_37_bytes() {
     timeout(Duration::from_secs(120), exercise(LARGE))
         .await

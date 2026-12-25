@@ -12,7 +12,7 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-pub(super) const MAX_BYTES: u64 = 128 << 20;
+pub(super) const MAX_BYTES: u64 = forge_service::store::LARGE_OBJECT_LIMIT as u64;
 const SLOTS: usize = 2;
 const _: () = assert!(MAX_BYTES * SLOTS as u64 <= 256 << 20);
 const VERIFY_BUFFER: usize = 64 << 10;
@@ -20,16 +20,17 @@ const VERIFY_BUFFER: usize = 64 << 10;
 type Key = [u8; 32];
 
 #[derive(Clone)]
-pub(super) struct Budget {
+pub(crate) struct Budget {
     root: Arc<File>,
     slots: Arc<Semaphore>,
+    min_free: u64,
 }
 
 impl Budget {
     /// Open the owner directory and probe anonymous staging before serving.
     /// Run on a blocking thread. Both the filesystem and procfs must support
     /// the handoff. The directory descriptor pins the chosen filesystem.
-    pub(super) fn open(root: &Path) -> io::Result<Self> {
+    pub(crate) fn open_with_floor(root: &Path, min_free: u64) -> io::Result<Self> {
         let root = File::from(open(
             root,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -40,7 +41,13 @@ impl Budget {
         Ok(Self {
             root: Arc::new(root),
             slots: Arc::new(Semaphore::new(SLOTS)),
+            min_free,
         })
+    }
+
+    #[cfg(test)]
+    fn open(root: &Path) -> io::Result<Self> {
+        Self::open_with_floor(root, 0)
     }
 
     /// Take one full allowance before enqueueing blocking work. Each slot
@@ -56,6 +63,7 @@ impl Budget {
             .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "upload staging busy"))?;
         Ok(Reservation {
             root: Arc::clone(&self.root),
+            min_free: self.min_free,
             slot,
             key,
             size,
@@ -65,6 +73,7 @@ impl Budget {
 
 pub(super) struct Reservation {
     root: Arc<File>,
+    min_free: u64,
     slot: OwnedSemaphorePermit,
     key: Key,
     size: u64,
@@ -74,6 +83,23 @@ impl Reservation {
     /// Create the anonymous file on a blocking thread. Failure drops the
     /// reservation together with the job.
     pub(super) fn open(self) -> io::Result<Writer> {
+        // Advisory admission on the pinned filesystem. The store also
+        // checks headroom for missing chunks while scratch is still live.
+        if self.min_free != 0 {
+            let stats = rustix::fs::fstatvfs(&*self.root)?;
+            let available = stats.f_bavail.checked_mul(stats.f_frsize);
+            if stats.f_bavail > stats.f_blocks
+                || stats.f_frsize == 0
+                || available
+                    .and_then(|n| n.checked_sub(self.size))
+                    .is_none_or(|n| n < self.min_free)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "scratch space reserve",
+                ));
+            }
+        }
         Ok(Writer {
             file: temporary(&self.root)?,
             slot: self.slot,
@@ -284,6 +310,16 @@ mod tests {
         }
         let zero = writer(&budget, b"").seal().unwrap();
         assert_eq!(zero.size(), 0);
+    }
+
+    #[test]
+    fn scratch_respects_headroom_and_releases_rejected_slots() {
+        let dir = Dir::new();
+        let budget = Budget::open_with_floor(&dir.0, u64::MAX).unwrap();
+        for _ in 0..SLOTS + 1 {
+            let reserved = budget.reserve([7; 32], MAX_BYTES).unwrap();
+            assert_eq!(kind(reserved.open()), io::ErrorKind::StorageFull);
+        }
     }
 
     #[test]

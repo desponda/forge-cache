@@ -247,7 +247,7 @@ async fn await_released_slot(client: &mut Client, name: &str) {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn default_owner_retains_the_16_mib_write_limit() {
     timeout(ACTIVE, async {
         let root = TestRoot::new().unwrap();
@@ -269,7 +269,7 @@ async fn default_owner_retains_the_16_mib_write_limit() {
     .expect("default limit test deadline");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn large_owner_refuses_third_partial_write_and_releases_cancelled_slot() {
     timeout(ACTIVE, async {
         let root = TestRoot::new().unwrap();

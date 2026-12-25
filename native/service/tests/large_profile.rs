@@ -200,7 +200,7 @@ async fn verify(cas: &mut Cas) {
     assert_eq!(item.data.as_ref(), DATA);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serving_profiles_advertise_limits_and_require_matching_index_on_reopen() {
     let root = TestRoot::new().unwrap();
     for (large, index, other, limit) in [
