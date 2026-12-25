@@ -61,6 +61,29 @@ metadata even when they append zero payload bytes. By default, the owner
 allows 65,536 objects and 262,144 parts through `FORGE_MAX_OBJECTS` and
 `FORGE_MAX_PARTS`. `FORGE_MAX_BYTES` also applies to new payload extents.
 
+## Recover space after an interrupted upload
+
+A failed publication can leave synced payload bytes beyond the last committed
+extent. The owner charges those bytes against the storage quota on restart.
+Stop the mapping owner and keep its original quota settings. Set `DIR` to
+the existing mapping volume and run the following command.
+
+```sh
+FORGE_CHUNK_MAPPING=1 forge-service maintenance trim "$DIR"
+```
+
+The command reports `reclaimed_bytes`. It trims the unpublished tail while
+preserving committed objects. A second trim reports zero. Restart with
+`FORGE_CHUNK_MAPPING=1 FORGE_REQUIRE_EXISTING_STORE=1` and retry the upload.
+If the quota is still full, check committed usage before making space.
+
+The same flag selects mapping volumes for `maintenance preview`, `evict`
+and `compact`. Preview the exact digest before eviction. A parent and its
+aliases can share extents, so evicting one may release no payload space.
+Eviction invalidates dependent actions. Compaction can recover gaps between
+live extents. All four commands require the owner to be stopped and the
+selected format to exist. They never convert a volume or create a new one.
+
 ## Paired upload and strict reopen
 
 Use the repository root in each terminal, with the optional owner profiles

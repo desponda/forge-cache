@@ -274,7 +274,7 @@ async fn existing_profiles() {
     assert_eq!(report.status.code(), Some(1), "{report:?}");
     assert!(report.stdout.is_empty(), "{report:?}");
     assert!(
-        String::from_utf8_lossy(&report.stderr).contains("NotFound"),
+        String::from_utf8_lossy(&report.stderr).contains("store uses a different index format"),
         "{report:?}"
     );
     assert_eq!(

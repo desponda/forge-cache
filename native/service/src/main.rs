@@ -449,7 +449,7 @@ enum OwnerProfile {
     Mapping,
 }
 
-fn open_serving_owner(
+fn open_owner_store(
     dir: &str,
     require_existing: bool,
     profile: OwnerProfile,
@@ -506,13 +506,27 @@ fn open_serving_owner(
     Ok(store)
 }
 
-fn existing_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
-    for file in ["payload.v1.seg", "index.v1.redb"] {
-        if !Path::new(dir).join(file).symlink_metadata()?.is_file() {
-            return Err("expected existing native store files".into());
-        }
+fn chunk_mapping_enabled() -> Result<bool, Box<dyn std::error::Error>> {
+    match std::env::var_os("FORGE_CHUNK_MAPPING").as_deref() {
+        None => Ok(false),
+        Some(v) if v == "0" => Ok(false),
+        Some(v) if v == "1" => Ok(true),
+        _ => Err("FORGE_CHUNK_MAPPING must be 0 or 1".into()),
     }
-    open_store(dir)
+}
+
+fn existing_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
+    // Maintenance must never initialize a new store or infer the format
+    // from the names left on disk after a failed publication.
+    let profile = if chunk_mapping_enabled()? {
+        if std::env::var_os("FORGE_LARGE_BLOBS").is_some_and(|v| v != "0") {
+            return Err("FORGE_CHUNK_MAPPING requires a dedicated standard owner".into());
+        }
+        OwnerProfile::Mapping
+    } else {
+        OwnerProfile::Standard
+    };
+    open_owner_store(dir, true, profile, None)
 }
 
 #[tokio::main(worker_threads = 2)]
@@ -926,24 +940,18 @@ async fn serve_owner(
     };
     let min_free_bytes = limit("FORGE_MIN_FREE_BYTES", 0)
         .map_err(|_| "FORGE_MIN_FREE_BYTES must be an unsigned byte count")?;
-    let chunk_mapping = match std::env::var_os("FORGE_CHUNK_MAPPING").as_deref() {
-        None => false,
-        Some(v) if v == "0" => false,
-        Some(v) if v == "1" => {
-            if guest_owner
-                || policy.is_some()
-                || track
-                || local_verify
-                || prefill
-                || replacement.is_some()
-                || std::env::var_os("FORGE_LARGE_BLOBS").is_some_and(|value| value != "0")
-            {
-                return Err("FORGE_CHUNK_MAPPING requires a dedicated standard owner".into());
-            }
-            true
-        }
-        _ => return Err("FORGE_CHUNK_MAPPING must be 0 or 1".into()),
-    };
+    let chunk_mapping = chunk_mapping_enabled()?;
+    if chunk_mapping
+        && (guest_owner
+            || policy.is_some()
+            || track
+            || local_verify
+            || prefill
+            || replacement.is_some()
+            || std::env::var_os("FORGE_LARGE_BLOBS").is_some_and(|value| value != "0"))
+    {
+        return Err("FORGE_CHUNK_MAPPING requires a dedicated standard owner".into());
+    }
     let large_inventory = match std::env::var_os("FORGE_LARGE_INVENTORY").as_deref() {
         None => false,
         Some(v) if v == "0" => false,
@@ -976,7 +984,7 @@ async fn serve_owner(
     };
     let (expected_id, pins) = replacement.unzip();
     let mut store = startup.measure(Phase::VolumeOpen, || {
-        open_serving_owner(dir, require_existing, profile, pins)
+        open_owner_store(dir, require_existing, profile, pins)
     })?;
     store.set_min_free_bytes(min_free_bytes);
     let replica = if policy.is_none() {
