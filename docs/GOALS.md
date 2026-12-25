@@ -102,6 +102,13 @@ A [seven-guest persistent-volume trial](GUEST_EXPANSION.md) added one triple dur
 
 The [wide expansion replay](GROWTH_TRIALS.md#wide-three-pair-replay) verified 2,624 objects per run after adding three owners. The paired median time to publish fell 15.1% while the foreground write phase took 3.7% longer. Reduce write contention without weakening acknowledgement or restart guarantees. Measure larger inventories and two-ack operation on independent hosts.
 
+The [Bazel growth replay](BAZEL_GROWTH.md) now checks reuse after a live
+append and after losing one of the new owners. The
+[64-action fixture](../native/service/examples/bazel-evidence/COST.md)
+checks materialized outputs on a clean restart. Reduce cold publication
+cost without losing acknowledged outputs on process loss. Next measure
+concurrent builds throughout migration on independent hosts.
+
 The [Bazel smoke checks](VERIFICATION.md#bazel-smoke) use a portable Rust HTTP fixture and the native Linux gRPC service. Keep the [historical SQLite results](BOUNDED.md) tied to their original revision. [Rust operator fixtures](VERIFICATION.md#operator-checks) cover configuration, health, maintenance fences, inventory pins, filesystem reserve and SIGTERM. The [transport pressure](TRANSPORT_PRESSURE.md) and [telemetry](TELEMETRY_TESTS.md) targets now cover zero-window saturation, exact-byte recovery, mirror accounting and RAM coalescing in Rust. The [reclaim and repair process tests](VERIFICATION.md#reclaim-and-repair-contracts) cover cursor compatibility, partial commits, queue diagnostics and strict restart in Rust.
 
 The historical [reference HTTP replay](BOUNDED.md) restores a compiled object and links it after recovery. Rust drivers cover the retention model, churn, pressure, writer waits, mirror reads, [prefill](PREFILL_IMPACT.md), [reclaim costs](RECLAIM_COST.md), [durable admission](VERIFICATION.md#durable-admissions-over-grpc), [frontend bursts](VERIFICATION.md#frontend-read-bursts) and the [native lifecycle workloads](VERIFICATION.md#workload-suite). Native verification runs without a Node setup step. Keep benchmark comparisons on the same driver revision and reproduce historical JavaScript results in the checkout named by the guide.

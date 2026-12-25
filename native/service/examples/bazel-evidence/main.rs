@@ -1,5 +1,20 @@
 #[cfg(target_os = "linux")]
+mod continuity;
+mod cost_fixture;
+mod cost_verify;
+#[cfg(target_os = "linux")]
 mod dashboard;
+#[cfg(target_os = "linux")]
+mod direct;
+#[cfg(target_os = "linux")]
+mod codec {
+    pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
+}
+#[cfg(target_os = "linux")]
+#[allow(dead_code, clippy::doc_lazy_continuation)]
+mod wire {
+    tonic::include_proto!("api");
+}
 mod evidence;
 #[cfg(target_os = "linux")]
 mod expansion;
@@ -9,6 +24,8 @@ mod fleet;
 #[cfg_attr(not(test), allow(dead_code))]
 // Retain the independent phase-verification entrypoint for fixtures.
 mod growth;
+#[cfg(all(test, target_os = "linux"))]
+mod live_tests;
 #[cfg(unix)]
 mod process;
 #[cfg(target_os = "linux")]
@@ -24,7 +41,15 @@ use std::borrow::Borrow;
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "bazel-evidence fixture ROOT\nbazel-evidence verify ROOT PHASE [--index] [MISS ...]\nbazel-evidence run FORGE_SERVICE BAZEL [--jobs=1|--jobs=3] [--cluster|--rolling-restart|--weighted-growth|--rebuild]";
+const USAGE: &str = concat!(
+    "bazel-evidence fixture ROOT\n",
+    "bazel-evidence verify ROOT PHASE [--index] [MISS ...]\n",
+    "bazel-evidence cost-fixture ROOT\n",
+    "bazel-evidence cost-edit ROOT\n",
+    "bazel-evidence cost-verify ROOT control|cold|warm|edit|reopen\n",
+    "bazel-evidence run FORGE_SERVICE BAZEL [--jobs=1|--jobs=3] ",
+    "[--cluster|--rolling-restart|--weighted-growth|--live-growth|--rebuild]",
+);
 
 #[cfg(unix)]
 fn parse_run_options(args: &[String]) -> evidence::Result<(u8, runner::Mode)> {
@@ -46,6 +71,7 @@ fn parse_run_options(args: &[String]) -> evidence::Result<(u8, runner::Mode)> {
             "--cluster" => Mode::Cluster,
             "--rolling-restart" => Mode::RollingRestart,
             "--weighted-growth" => Mode::WeightedGrowth,
+            "--live-growth" => Mode::LiveGrowth,
             "--rebuild" => Mode::Rebuild,
             _ => return Err(USAGE.into()),
         };
@@ -58,6 +84,12 @@ fn parse_run_options(args: &[String]) -> evidence::Result<(u8, runner::Mode)> {
 
 fn run(args: &[String]) -> evidence::Result<()> {
     match args {
+        [command, root] if command == "cost-fixture" => cost_fixture::create(Path::new(root)),
+        [command, root] if command == "cost-edit" => cost_fixture::edit(Path::new(root)),
+        [command, root, phase] if command == "cost-verify" => {
+            print_report(phase, cost_verify::verify(Path::new(root), phase)?);
+            Ok(())
+        }
         [command, root] if command == "fixture" => evidence::create_fixture(Path::new(root)),
         [command, root, phase, rest @ ..] if command == "verify" => {
             let (index, misses) = match rest {

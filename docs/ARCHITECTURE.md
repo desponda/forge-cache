@@ -306,4 +306,10 @@ The optional [frontend coalescer](RAM_COALESCING.md) shares one verified full re
 
 ## Native verification boundary
 
+The [Bazel expansion probe](BAZEL_GROWTH.md) keeps one gRPC connection
+across a live append. The probe cannot reconnect. Direct reads pin the
+expected storage identity and bypass router caches. Bazel runs separately
+with a fresh output base for each build. These checks distinguish connection
+continuity, cache reuse and actual replica recovery.
+
 Keep developer drivers under Cargo examples and cross-process checks in integration tests. Neither becomes a service dependency. The [wire fixture](WIRE_CONTRACT.md) constructs gRPC messages independently of the generated clients. The [Bazel runner](../native/service/examples/bazel-evidence/README.md) checks real execution logs and output bytes. [Process fixtures](RUST_PROCESS_HARNESS.md) exercise actual owner and router lifecycles. The [Cargo layout audit](CARGO_LAYOUT.md) records why the service excludes the reference storage feature. The [dependency guard](../native/service/examples/dependency-check/README.md) checks that boundary in CI.
