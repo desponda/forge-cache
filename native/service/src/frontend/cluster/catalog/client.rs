@@ -201,13 +201,14 @@ impl Client {
     }
 
     /// Read one receipt page under the current CONFIG modification revision.
-    #[allow(dead_code)] // The migration caller lands separately.
     pub(super) async fn receipt_page(
         &self,
         revision: i64,
+        worker: Compare,
         cursor: Option<&[u8]>,
     ) -> Result<(Vec<Entry>, bool), Status> {
-        let request = page::request(revision, cursor)?;
+        let mut request = page::request(revision, cursor)?;
+        request.conditions.push(worker);
         self.send(&request, true, |voter, reply| {
             page::validate(self.cluster, voter, revision, cursor, reply)
         })

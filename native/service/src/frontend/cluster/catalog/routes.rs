@@ -2,7 +2,8 @@
 //!
 //! Generation one without a prepare uses the unchanged base config bytes.
 //! Other records contain the magic, SHA-256 of the canonical base config,
-//! two little-endian u16 lengths, the current and optional prepared member
+//! two little-endian u16 lengths, a little-endian u64 aborted append count,
+//! the current and optional prepared member
 //! records, and SHA-256 of that complete body. A zero next length means absent.
 
 use super::super::{Ports, members::Members, placement::MAX_GROUPS};
@@ -14,10 +15,11 @@ const MAGIC: &[u8] = b"forge-catalog-routes-v1\0";
 const DIGEST_BYTES: usize = 32;
 // Match the size limit of the nested membership codec.
 const MAX_MEMBERS_BYTES: usize = 1024;
-const HEADER_BYTES: usize = MAGIC.len() + DIGEST_BYTES + 4;
+const HEADER_BYTES: usize = MAGIC.len() + DIGEST_BYTES + 4 + 8;
 const MAX_BYTES: usize = HEADER_BYTES + 2 * MAX_MEMBERS_BYTES + DIGEST_BYTES;
 
 pub(super) struct Routes {
+    pub(super) aborts: u64,
     pub(super) current: Members,
     pub(super) next: Option<Members>,
 }
@@ -31,6 +33,7 @@ impl Routes {
         let original = base.encode()?;
         if bytes == original.as_slice() {
             return Ok(Self {
+                aborts: 0,
                 current: base.members.clone(),
                 next: None,
             });
@@ -54,7 +57,9 @@ impl Routes {
                 "catalog routes belong to a different base configuration",
             ));
         }
-        let (lengths, members) = payloads.split_at(4);
+        let (lengths, payloads) = payloads.split_at(4);
+        let (count, members) = payloads.split_at(8);
+        let aborts = u64::from_le_bytes(count.try_into().map_err(invalid)?);
         let current_len = usize::from(u16::from_le_bytes([lengths[0], lengths[1]]));
         let next_len = usize::from(u16::from_le_bytes([lengths[2], lengths[3]]));
         if !(1..=MAX_MEMBERS_BYTES).contains(&current_len)
@@ -67,10 +72,14 @@ impl Routes {
         let decode = |bytes| Members::decode(bytes, &base.groups).map_err(invalid);
         let current = decode(current)?;
         let next = (next_len != 0).then(|| decode(next)).transpose()?;
-        if current.generation == 1 && next.is_none() {
+        if aborts == 0 && current.generation == 1 && next.is_none() {
             return Err(invalid("initial catalog routes must use the base encoding"));
         }
-        let routes = Self { current, next };
+        let routes = Self {
+            current,
+            next,
+            aborts,
+        };
         routes.validate_members(base, listener)?;
         Ok(routes)
     }
@@ -78,7 +87,7 @@ impl Routes {
     pub(super) fn encode(&self, base: &Config) -> io::Result<Vec<u8>> {
         let original = base.encode()?;
         self.validate_members(base, 0)?;
-        if self.current.generation == 1 && self.next.is_none() {
+        if self.aborts == 0 && self.current.generation == 1 && self.next.is_none() {
             return Ok(original);
         }
 
@@ -99,6 +108,7 @@ impl Routes {
         bytes.extend(Sha256::digest(&original));
         bytes.extend((current.len() as u16).to_le_bytes());
         bytes.extend((next.len() as u16).to_le_bytes());
+        bytes.extend(self.aborts.to_le_bytes());
         bytes.extend(current);
         bytes.extend(next);
         let checksum = Sha256::digest(&bytes);
@@ -123,6 +133,7 @@ impl Routes {
         next.added.push((ports, weight));
         next.ids.extend(ids);
         let routes = Self {
+            aborts: self.aborts,
             current: self.current.clone(),
             next: Some(next),
         };
@@ -139,12 +150,45 @@ impl Routes {
             .ok_or_else(|| invalid("no prepared catalog append"))?;
         require_successor(&self.current, next)?;
         Ok(Self {
+            aborts: self.aborts,
             current: next.clone(),
             next: None,
         })
     }
 
+    /// A prepared append always writes the current triple as well. Dropping
+    /// only the uncommitted target never changes the committed placement.
+    /// Keep an abort count so a re-prepare cannot recreate earlier bytes.
+    pub(super) fn abort(&self) -> io::Result<Self> {
+        let next = self
+            .next
+            .as_ref()
+            .ok_or_else(|| invalid("no prepared catalog append"))?;
+        require_successor(&self.current, next)?;
+        let aborted = Self {
+            aborts: self
+                .aborts
+                .checked_add(1)
+                .ok_or_else(|| invalid("catalog abort counter exhausted"))?,
+            current: self.current.clone(),
+            next: None,
+        };
+        aborted.version()?;
+        Ok(aborted)
+    }
+
+    pub(super) fn version(&self) -> io::Result<i64> {
+        let commits = self.current.added.len() as u64;
+        self.aborts
+            .checked_add(commits)
+            .and_then(|v| v.checked_mul(2))
+            .and_then(|v| v.checked_add(1 + u64::from(self.next.is_some())))
+            .and_then(|v| i64::try_from(v).ok())
+            .ok_or_else(|| invalid("catalog transition counter exhausted"))
+    }
+
     fn validate_members(&self, base: &Config, listener: u16) -> io::Result<()> {
+        self.version()?;
         let validate = |members: &Members| -> io::Result<()> {
             let ports = members.ports(&base.groups).map_err(invalid)?;
             let mut pins = HashSet::with_capacity(ports.len() * 3);

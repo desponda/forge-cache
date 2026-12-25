@@ -28,19 +28,29 @@ fn invalid() -> Status {
 
 impl Epoch {
     fn includes(&self, earlier: &Self) -> bool {
-        let last = |r: &Routes| r.next.is_some();
-        let grew = (self.routes.current.generation, last(&self.routes))
-            > (earlier.routes.current.generation, last(&earlier.routes));
-        let before = earlier
-            .routes
-            .next
-            .as_ref()
-            .unwrap_or(&earlier.routes.current);
-        let after = self.routes.next.as_ref().unwrap_or(&self.routes.current);
-        self.origin == earlier.origin
-            && grew
-            && after.ids.starts_with(&before.ids)
-            && after.added.starts_with(&before.added)
+        // A skipped rollback can legitimately replace a proposed triple,
+        // never an already committed owner. Without an abort even a
+        // pending pin must remain in the next observed route.
+        let before = &earlier.routes;
+        let after = &self.routes;
+        let (Some(v), Some(prior)) = (after.version().ok(), before.version().ok()) else {
+            return false;
+        };
+        if self.origin != earlier.origin
+            || v <= prior
+            || self.revision - earlier.revision < v - prior
+            || after.aborts < before.aborts
+            || !after.current.ids.starts_with(&before.current.ids)
+            || !after.current.added.starts_with(&before.current.added)
+        {
+            return false;
+        }
+        if after.aborts > before.aborts {
+            return true;
+        }
+        let old = before.next.as_ref().unwrap_or(&before.current);
+        let new = after.next.as_ref().unwrap_or(&after.current);
+        new.ids.starts_with(&old.ids) && new.added.starts_with(&old.added)
     }
 }
 
@@ -54,7 +64,7 @@ impl Catalog {
             Routes::decode(&self.base, &row.value, self.listener).map_err(|_| invalid())?;
         // Exactly two revisions per append. Rewriting CONFIG to identical
         // bytes must also be refused on a cold start.
-        let expected = 1 + 2 * routes.current.added.len() as i64 + i64::from(routes.next.is_some());
+        let expected = routes.version().map_err(|_| invalid())?;
         if row.created != origin {
             return Err(Status::data_loss(
                 "catalog usage and configuration have different origins",

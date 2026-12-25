@@ -23,6 +23,7 @@ const PINS_B: [[u8; 32]; 3] = [[41; 32], [42; 32], [43; 32]];
 
 fn initial(base: &Config) -> Routes {
     Routes {
+        aborts: 0,
         current: base.members.clone(),
         next: None,
     }
@@ -47,6 +48,7 @@ fn frame(base: &Config, routes: &Routes) -> Vec<u8> {
     out.extend(Sha256::digest(base.encode().unwrap()));
     out.extend((current.len() as u16).to_le_bytes());
     out.extend((next.len() as u16).to_le_bytes());
+    out.extend(routes.aborts.to_le_bytes());
     out.extend(current);
     out.extend(next);
     let checksum = Sha256::digest(&out);
@@ -147,8 +149,8 @@ fn rejects_bad_outer_frames_and_other_base_configs() {
 
     for (offset, replacement) in [
         (0, b'x'),
-        (HEADER_BYTES - 1, 0xff),
-        (HEADER_BYTES - 3, 0xff),
+        (HEADER_BYTES - 9, 0xff),
+        (HEADER_BYTES - 11, 0xff),
     ] {
         let mut corrupt = bytes.clone();
         corrupt[offset] = replacement;

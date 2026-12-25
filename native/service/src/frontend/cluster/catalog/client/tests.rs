@@ -428,7 +428,8 @@ mod transport {
                 .iter()
                 .any(|op| matches!(&op.op, Some(RequestOp::Get(get)) if !get.end.is_empty()));
             let applied = !range
-                || request.conditions.len() == 1
+                || request.conditions.len() == 2
+                    && request.conditions[1].encode_to_vec() == worker_guard().encode_to_vec()
                     && request.conditions[0].encode_to_vec()
                         == Compare::revision(super::super::super::CONFIG, REVISION).encode_to_vec();
             let responses = request
@@ -703,6 +704,10 @@ mod transport {
         }
     }
 
+    fn worker_guard() -> Compare {
+        Compare::revision(b"/forge/v1/worker", REVISION + 1)
+    }
+
     #[tokio::test]
     async fn page_uses_the_read_permit_and_retries_the_same_guard_on_another_voter() {
         let fixture = Fixture::new([Some(Code::Unavailable), None, None]);
@@ -710,7 +715,7 @@ mod transport {
         assert_eq!(
             fixture
                 .client
-                .receipt_page(REVISION, None)
+                .receipt_page(REVISION, worker_guard(), None)
                 .await
                 .unwrap_err()
                 .code(),
@@ -722,7 +727,7 @@ mod transport {
         assert_eq!(
             fixture
                 .client
-                .receipt_page(REVISION, Some(b"invalid"))
+                .receipt_page(REVISION, worker_guard(), Some(b"invalid"))
                 .await
                 .unwrap_err()
                 .code(),
@@ -730,7 +735,8 @@ mod transport {
         );
         assert_eq!(fixture.counts(), [0, 0, 0]);
 
-        let page_request = page::request(REVISION, None).unwrap();
+        let mut page_request = page::request(REVISION, None).unwrap();
+        page_request.conditions.push(worker_guard());
         assert_eq!(
             fixture
                 .client
@@ -742,7 +748,11 @@ mod transport {
         );
         assert_eq!(fixture.counts(), [0, 0, 0]);
 
-        let (rows, more) = fixture.client.receipt_page(REVISION, None).await.unwrap();
+        let (rows, more) = fixture
+            .client
+            .receipt_page(REVISION, worker_guard(), None)
+            .await
+            .unwrap();
         assert_eq!(rows.len(), 1);
         assert!(!more);
         assert_eq!(fixture.counts(), [1, 1, 0]);
@@ -757,7 +767,7 @@ mod transport {
 
         let (terminal, more) = fixture
             .client
-            .receipt_page(REVISION, Some(&rows[0].key))
+            .receipt_page(REVISION, worker_guard(), Some(&rows[0].key))
             .await
             .unwrap();
         assert!(terminal.is_empty() && !more);
@@ -766,7 +776,7 @@ mod transport {
         assert_eq!(
             fixture
                 .client
-                .receipt_page(REVISION - 1, None)
+                .receipt_page(REVISION - 1, worker_guard(), None)
                 .await
                 .unwrap_err()
                 .code(),
