@@ -293,7 +293,8 @@ fn membership_rejects_learners_bad_identity_and_non_three_voter_sets() {
 // Exercise real HTTP/2 over bounded in-memory connections and loopback.
 mod transport {
     use super::*;
-    use hyper::{Request, Response};
+    use http_body_util::BodyExt;
+    use hyper::{Request, Response, header::HeaderValue};
     use hyper_util::rt::TokioIo;
     use std::{
         convert::Infallible,
@@ -311,6 +312,8 @@ mod transport {
         transport::{Endpoint, Server},
     };
     use tower::{Service, service_fn};
+
+    const GRPC_STATUS: &str = "grpc-status";
 
     #[derive(Clone, Default)]
     struct Observations(Arc<Mutex<Vec<Txn>>>);
@@ -331,6 +334,9 @@ mod transport {
         Refusal(Code),
         ExtraReply { contradictory: bool },
         ErrorTrailers,
+        InitialOkThenError,
+        MissingTerminalStatus,
+        ExtraTerminalStatus(&'static str),
     }
 
     #[derive(Clone)]
@@ -357,10 +363,48 @@ mod transport {
             let peer = self.clone();
             Box::pin(async move {
                 assert_eq!(req.uri().path(), "/etcdserverpb.KV/Txn");
+                let answer = peer.answer;
                 let mut grpc = tonic::server::Grpc::new(ProstCodec::default())
                     .max_decoding_message_size(4096)
                     .max_encoding_message_size(4096);
-                Ok(grpc.server_streaming(peer, req).await)
+                let mut response = grpc.server_streaming(peer, req).await;
+                if matches!(answer, Answer::InitialOkThenError) {
+                    response
+                        .headers_mut()
+                        .insert(GRPC_STATUS, HeaderValue::from_static("0"));
+                }
+                // Use Tonic's normal encoded message and mutate only the
+                // terminal frame. Each fixture changes one wire invariant.
+                let response = match answer {
+                    Answer::MissingTerminalStatus | Answer::ExtraTerminalStatus(_) => {
+                        response.map(|body| {
+                            Body::new(body.map_frame(move |mut frame| {
+                                if let Some(trailers) = frame.trailers_mut() {
+                                    match answer {
+                                        Answer::MissingTerminalStatus => {
+                                            trailers.remove(GRPC_STATUS).unwrap();
+                                            // Keep a trailers frame on the wire without a status.
+                                            trailers.insert(
+                                                "x-test-terminal",
+                                                HeaderValue::from_static("present"),
+                                            );
+                                        }
+                                        Answer::ExtraTerminalStatus(status) => {
+                                            trailers.append(
+                                                GRPC_STATUS,
+                                                HeaderValue::from_static(status),
+                                            );
+                                        }
+                                        _ => unreachable!(),
+                                    }
+                                }
+                                frame
+                            }))
+                        })
+                    }
+                    _ => response,
+                };
+                Ok(response)
             })
         }
     }
@@ -394,7 +438,11 @@ mod transport {
                 responses,
             };
             let messages = match self.answer {
-                Answer::Success => vec![Ok(reply)],
+                Answer::Success
+                | Answer::MissingTerminalStatus
+                | Answer::ExtraTerminalStatus(_) => {
+                    vec![Ok(reply)]
+                }
                 Answer::ExtraReply { contradictory } => {
                     let second = if contradictory {
                         TxnReply {
@@ -408,7 +456,7 @@ mod transport {
                     vec![Ok(reply), Ok(second)]
                 }
                 // Tonic sends the message as data, then the error as trailers.
-                Answer::ErrorTrailers => {
+                Answer::ErrorTrailers | Answer::InitialOkThenError => {
                     vec![Ok(reply), Err(Status::unavailable("terminal failure"))]
                 }
                 Answer::Refusal(_) => unreachable!(),
@@ -555,6 +603,35 @@ mod transport {
         match mutation_reply(Answer::ErrorTrailers).await {
             Err(error) => assert_eq!(error.code(), Code::Unavailable),
             Ok(_) => panic!("accepted a mutation without terminal OK"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mutation_rejects_initial_ok_masking_terminal_error_without_replay() {
+        match mutation_reply(Answer::InitialOkThenError).await {
+            Err(error) => assert_eq!(error.code(), Code::DataLoss),
+            Ok(_) => panic!("accepted initial OK despite terminal UNAVAILABLE"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mutation_rejects_missing_terminal_status_without_replay() {
+        match mutation_reply(Answer::MissingTerminalStatus).await {
+            Err(error) => assert!(
+                matches!(error.code(), Code::Unavailable | Code::DataLoss),
+                "{error}"
+            ),
+            Ok(_) => panic!("accepted a mutation with no terminal status"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mutation_rejects_duplicate_terminal_status_without_replay() {
+        for status in ["0", "14"] {
+            match mutation_reply(Answer::ExtraTerminalStatus(status)).await {
+                Err(error) => assert_eq!(error.code(), Code::DataLoss),
+                Ok(_) => panic!("accepted terminal grpc-status values 0 and {status}"),
+            }
         }
     }
 
