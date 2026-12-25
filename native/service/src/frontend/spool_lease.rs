@@ -1,0 +1,459 @@
+//! Bounded anonymous scratch owned by one process per directory.
+//!
+//! The directory descriptor itself carries an exclusive flock. A sealed spool
+//! keeps that descriptor alive through its reservation, including while Arc
+//! replay readers retain the spool after the router drops its lease handle.
+
+use rustix::fs::{Mode, OFlags, open, openat};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{File, TryLockError},
+    io::{self, ErrorKind, Write},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, MetadataExt},
+    },
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+struct Usage {
+    files: usize,
+    bytes: u64,
+}
+
+struct Inner {
+    root: File,
+    max_files: usize,
+    max_bytes: u64,
+    usage: Mutex<Usage>,
+}
+
+#[derive(Clone)]
+pub(crate) struct SpoolLease {
+    inner: Arc<Inner>,
+}
+
+/// One reserved anonymous file being filled sequentially.
+pub(crate) struct SpoolWriter {
+    file: File,
+    reservation: Reservation,
+    len: u64,
+    written: u64,
+    hash: Sha256,
+}
+
+/// Immutable read-only spool. Keep this in an Arc for independent replayers.
+pub(crate) struct SpoolFile {
+    // Field order matters: close the file before releasing its reservation.
+    file: File,
+    _reservation: Reservation,
+    len: u64,
+}
+
+struct Reservation {
+    inner: Arc<Inner>,
+    bytes: u64,
+}
+
+const READ_WINDOW: usize = 64 << 10;
+const PROBE_BYTES: &[u8; 8] = b"Fspool!\0";
+
+impl SpoolLease {
+    /// Exclusively lease a dedicated directory and bound aggregate scratch.
+    /// A second process or independently opened lease on this root gets busy.
+    pub(crate) fn open(root: &Path, max_files: usize, max_bytes: u64) -> io::Result<Self> {
+        if max_files == 0 || max_bytes == 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "spool limits must be nonzero",
+            ));
+        }
+        let root = File::from(open(
+            root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        root.try_lock().map_err(lock_error)?;
+        let lease = Self {
+            inner: Arc::new(Inner {
+                root,
+                max_files,
+                max_bytes,
+                usage: Mutex::new(Usage { files: 0, bytes: 0 }),
+            }),
+        };
+        lease.probe()?;
+        Ok(lease)
+    }
+
+    /// Prove anonymous create, write, seal and positional read before serving.
+    /// The probe uses at most one byte-budgeted anonymous file and drops it
+    /// before the lease becomes visible to callers.
+    fn probe(&self) -> io::Result<()> {
+        let len = usize::try_from(self.inner.max_bytes.min(PROBE_BYTES.len() as u64))
+            .expect("probe length fits usize");
+        let expected = &PROBE_BYTES[..len];
+        let spool = self
+            .create(len as u64)?
+            .append(0, expected)?
+            .seal(Sha256::digest(expected).into())?;
+
+        let mut actual = [0; PROBE_BYTES.len()];
+        let mut offset = 0;
+        while offset < len {
+            let read = spool.read_at(&mut actual[offset..len], offset as u64)?;
+            if read == 0 {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "spool startup probe ended early",
+                ));
+            }
+            offset += read;
+        }
+        if &actual[..len] != expected || spool.read_at(&mut actual[..1], len as u64)? != 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "spool startup probe returned unexpected bytes",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reserve the full declared size before creating anonymous scratch.
+    pub(crate) fn create(&self, len: u64) -> io::Result<SpoolWriter> {
+        let reservation = Reservation::take(Arc::clone(&self.inner), len)?;
+        let file = temporary(&self.inner.root)?;
+        Ok(SpoolWriter {
+            file,
+            reservation,
+            len,
+            written: 0,
+            hash: Sha256::new(),
+        })
+    }
+}
+
+impl SpoolWriter {
+    /// Consume the writer so an append error cannot leave a reusable partial
+    /// spool. Offsets must exactly match the previous accepted frame.
+    pub(crate) fn append(mut self, offset: u64, bytes: &[u8]) -> io::Result<Self> {
+        if offset != self.written {
+            return Err(invalid("unexpected spool offset"));
+        }
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .filter(|&end| end <= self.len)
+            .ok_or_else(|| invalid("spool exceeds declared length"))?;
+        self.file.write_all(bytes)?;
+        self.hash.update(bytes);
+        self.written = end;
+        Ok(self)
+    }
+
+    /// Seal only an exact-length file and return an Arc owner for replay readers. The directory lease follows
+    /// that Arc until the final reader is dropped.
+    pub(crate) fn seal(self, expected: [u8; 32]) -> io::Result<Arc<SpoolFile>> {
+        if self.written != self.len {
+            return Err(invalid("spool shorter than declared length"));
+        }
+        if <[u8; 32]>::from(self.hash.clone().finalize()) != expected {
+            return Err(invalid("spool digest mismatch"));
+        }
+        let reader = read_only(&self.file)?;
+        let actual_len = reader.metadata()?.len();
+        if actual_len != self.len {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "spool length changed before sealing",
+            ));
+        }
+        let Self {
+            file,
+            reservation,
+            len,
+            ..
+        } = self;
+        drop(file);
+        Ok(Arc::new(SpoolFile {
+            file: reader,
+            _reservation: reservation,
+            len,
+        }))
+    }
+}
+
+impl SpoolFile {
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Read no bytes outside the length authenticated by `SpoolWriter::seal`.
+    pub(crate) fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+        if offset > self.len {
+            return Err(invalid("read exceeds sealed spool length"));
+        }
+        if buffer.is_empty() || offset == self.len {
+            return Ok(0);
+        }
+        let available = self.len - offset;
+        let wanted = buffer
+            .len()
+            .min(usize::try_from(available).unwrap_or(usize::MAX))
+            .min(READ_WINDOW);
+        loop {
+            match self.file.read_at(&mut buffer[..wanted], offset) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "spool truncated before sealed length",
+                    ));
+                }
+                Ok(read) => return Ok(read),
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl SpoolFile {
+    pub(crate) fn truncate_for_test(&self, len: u64) -> io::Result<()> {
+        use std::fs::OpenOptions;
+        OpenOptions::new()
+            .write(true)
+            .open(format!("/proc/self/fd/{}", self.file.as_raw_fd()))?
+            .set_len(len)
+    }
+}
+
+impl Reservation {
+    fn take(inner: Arc<Inner>, bytes: u64) -> io::Result<Self> {
+        if bytes > inner.max_bytes {
+            return Err(invalid("spool exceeds byte limit"));
+        }
+        let mut usage = inner
+            .usage
+            .lock()
+            .map_err(|_| io::Error::other("spool budget unavailable"))?;
+        let next_files = usage
+            .files
+            .checked_add(1)
+            .filter(|&files| files <= inner.max_files)
+            .ok_or_else(busy)?;
+        let next_bytes = usage
+            .bytes
+            .checked_add(bytes)
+            .filter(|&total| total <= inner.max_bytes)
+            .ok_or_else(busy)?;
+        usage.files = next_files;
+        usage.bytes = next_bytes;
+        drop(usage);
+        Ok(Self { inner, bytes })
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if let Ok(mut usage) = self.inner.usage.lock() {
+            debug_assert!(usage.files > 0 && usage.bytes >= self.bytes);
+            usage.files -= 1;
+            usage.bytes -= self.bytes;
+        }
+    }
+}
+
+fn temporary(root: &File) -> io::Result<File> {
+    Ok(File::from(openat(
+        root,
+        ".",
+        OFlags::TMPFILE | OFlags::EXCL | OFlags::RDWR | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?))
+}
+
+fn read_only(file: &File) -> io::Result<File> {
+    // Reopen through procfs instead of try_clone, which shares the writable
+    // open-file description and its cursor with the producer.
+    let reader = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+    let from = file.metadata()?;
+    let to = reader.metadata()?;
+    if !to.is_file() || to.nlink() != 0 || (from.dev(), from.ino()) != (to.dev(), to.ino()) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "unexpected anonymous spool file",
+        ));
+    }
+    Ok(reader)
+}
+
+fn lock_error(error: TryLockError) -> io::Error {
+    match error {
+        TryLockError::WouldBlock => busy(),
+        TryLockError::Error(error) => error,
+    }
+}
+
+fn busy() -> io::Error {
+    io::Error::new(ErrorKind::WouldBlock, "spool directory or budget busy")
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cas_dir::Dir;
+    use sha2::Sha256;
+    use std::{sync::Barrier, thread};
+
+    fn digest(bytes: &[u8]) -> [u8; 32] {
+        Sha256::digest(bytes).into()
+    }
+
+    fn kind<T>(result: io::Result<T>) -> ErrorKind {
+        result
+            .err()
+            .expect("expected spool admission failure")
+            .kind()
+    }
+
+    #[test]
+    fn startup_probe_releases_its_entire_file_and_byte_reservation() {
+        let dir = Dir::new();
+        let lease = SpoolLease::open(&dir.0, 1, 8).unwrap();
+        let spool = lease
+            .create(8)
+            .unwrap()
+            .append(0, PROBE_BYTES)
+            .unwrap()
+            .seal(digest(PROBE_BYTES))
+            .unwrap();
+        let mut actual = [0; 8];
+        assert_eq!(spool.read_at(&mut actual, 0).unwrap(), actual.len());
+        assert_eq!(&actual, PROBE_BYTES);
+        assert_eq!(spool.read_at(&mut [0], 8).unwrap(), 0);
+        assert_eq!(kind(lease.create(1)), ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn failed_open_propagates_and_retry_uses_corrected_root() {
+        let parent = Dir::new();
+        let root = parent.0.join("spool-root");
+        std::fs::write(&root, b"not a directory").unwrap();
+        assert_eq!(
+            kind(SpoolLease::open(&root, 1, 8)),
+            ErrorKind::NotADirectory
+        );
+
+        std::fs::remove_file(&root).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let lease = SpoolLease::open(&root, 1, 8).unwrap();
+        let spool = lease
+            .create(8)
+            .unwrap()
+            .append(0, PROBE_BYTES)
+            .unwrap()
+            .seal(digest(PROBE_BYTES))
+            .unwrap();
+        assert_eq!(spool.len(), 8);
+    }
+
+    #[test]
+    fn one_concurrent_open_wins_and_different_roots_are_independent() {
+        let dir = Dir::new();
+        let other = Dir::new();
+        let start = Arc::new(Barrier::new(3));
+        let attempted = Arc::new(Barrier::new(3));
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let path = dir.0.clone();
+            let start = Arc::clone(&start);
+            let attempted = Arc::clone(&attempted);
+            workers.push(thread::spawn(move || {
+                start.wait();
+                let lease = SpoolLease::open(&path, 2, 16 << 20);
+                attempted.wait();
+                lease.is_ok()
+            }));
+        }
+        start.wait();
+        attempted.wait();
+        assert_eq!(
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .filter(|won| *won)
+                .count(),
+            1
+        );
+        assert!(SpoolLease::open(&other.0, 2, 16 << 20).is_ok());
+    }
+
+    #[test]
+    fn limits_cover_live_spools_and_release_only_after_the_last_arc() {
+        let dir = Dir::new();
+        let lease = SpoolLease::open(&dir.0, 2, 8).unwrap();
+        let spool = lease
+            .create(5)
+            .unwrap()
+            .append(0, b"hello")
+            .unwrap()
+            .seal(digest(b"hello"))
+            .unwrap();
+        let reader_owner = Arc::clone(&spool);
+        assert_eq!(spool.len(), 5);
+        let second = lease.create(1).unwrap();
+        assert_eq!(kind(lease.create(1)), ErrorKind::WouldBlock);
+        assert_eq!(kind(lease.create(4)), ErrorKind::WouldBlock);
+        assert_eq!(kind(lease.create(9)), ErrorKind::InvalidInput);
+        drop(second);
+
+        drop(lease);
+        assert_eq!(kind(SpoolLease::open(&dir.0, 2, 8)), ErrorKind::WouldBlock);
+        drop(spool);
+        assert_eq!(kind(SpoolLease::open(&dir.0, 2, 8)), ErrorKind::WouldBlock);
+        assert_eq!(reader_owner.len(), 5);
+        drop(reader_owner);
+        assert!(SpoolLease::open(&dir.0, 2, 8).is_ok());
+    }
+
+    #[test]
+    fn dropped_partial_writer_releases_its_reservation() {
+        let dir = Dir::new();
+        let lease = SpoolLease::open(&dir.0, 1, 8).unwrap();
+        let partial = lease.create(8).unwrap().append(0, b"four").unwrap();
+        assert_eq!(kind(lease.create(1)), ErrorKind::WouldBlock);
+        drop(partial);
+        let full = lease
+            .create(8)
+            .unwrap()
+            .append(0, b"12345678")
+            .unwrap()
+            .seal(digest(b"12345678"))
+            .unwrap();
+        assert_eq!(full.len(), 8);
+    }
+
+    #[test]
+    fn seal_rejects_short_and_wrong_digest_payloads() {
+        let dir = Dir::new();
+        let lease = SpoolLease::open(&dir.0, 2, 16).unwrap();
+        let partial = lease.create(5).unwrap().append(0, b"four").unwrap();
+        assert_eq!(kind(partial.seal(digest(b"four"))), ErrorKind::InvalidInput);
+        let wrong = lease.create(5).unwrap().append(0, b"hello").unwrap();
+        assert_eq!(kind(wrong.seal(digest(b"world"))), ErrorKind::InvalidInput);
+        assert!(
+            lease
+                .create(5)
+                .unwrap()
+                .append(0, b"hello")
+                .unwrap()
+                .seal(digest(b"hello"))
+                .is_ok()
+        );
+    }
+}

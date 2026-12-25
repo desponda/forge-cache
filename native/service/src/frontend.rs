@@ -7,6 +7,9 @@ mod ram;
 mod ram_metrics;
 mod stream;
 
+#[cfg(test)]
+pub(crate) mod spool_lease;
+
 use crate::api::{
     self, action_cache_client::ActionCacheClient, action_cache_server::ActionCache,
     capabilities_client::CapabilitiesClient, capabilities_server::Capabilities,

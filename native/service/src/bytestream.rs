@@ -12,6 +12,9 @@ use tonic::{Request, Response, Status, Streaming, codegen::BoxStream};
 mod large;
 mod staging;
 mod timed;
+
+#[cfg(test)]
+mod replay;
 pub(crate) use staging::Budget;
 pub(crate) use timed::timed;
 
