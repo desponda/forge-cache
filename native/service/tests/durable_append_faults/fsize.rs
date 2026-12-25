@@ -371,8 +371,7 @@ async fn index_writeback_fault_exits_and_preserves_original_action() {
     child.cap(0);
     let failure = client.update_action(&action, &prefix, 2).await.unwrap_err();
     assert!(
-        super::disconnected(&failure)
-            || matches!(failure.code(), Code::Internal | Code::Cancelled),
+        super::disconnected(&failure) || matches!(failure.code(), Code::Internal | Code::Cancelled),
         "{failure}"
     );
     let exit = child.wait();

@@ -50,8 +50,11 @@ The [Rust transport pressure](TRANSPORT_PRESSURE.md) and
 [telemetry](TELEMETRY_TESTS.md) targets are active in the Linux service
 suite. They cover the retired Node admission, mirror metrics, RAM
 metrics and RAM coalescing drivers. The linked traceability tables pin
-the historical checks and document the replacement witnesses. The
-standalone RAM admission and native capacity clients remain active.
+the historical checks and document the replacement witnesses.
+[RAM admission](RAM_ADMISSION_TESTS.md), [capacity and eviction](OWNER_CAPACITY_TESTS.md)
+and [durable append faults](DURABLE_FAULTS.md) also run in this suite.
+They cover owner restart, interrupted publication, file-size limits and
+the consistency of action results after eviction and refill.
 
 ## Migration inventory
 
