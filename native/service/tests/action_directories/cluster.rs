@@ -1,6 +1,9 @@
 //! Cross-shard Tree action closure on a real local authority and two triples.
 use super::*;
 
+#[path = "cluster/mirror_damage.rs"]
+mod mirror_damage;
+
 const DESCRIPTOR_GROUP: usize = 0;
 const LEAF_GROUP: usize = 1;
 const COPIES: usize = 3;
