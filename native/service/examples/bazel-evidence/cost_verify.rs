@@ -78,7 +78,7 @@ pub(crate) fn verify(root: &Path, phase: &str) -> Result<Report> {
     let bytes = evidence::read_file(&log, evidence::LOG_LIMIT)?;
     let text =
         std::str::from_utf8(&bytes).map_err(|error| format!("{}: {error}", log.display()))?;
-    let hits = verify_log(text, prefix, &by_name, expected)
+    let (hits, digests) = verify_log(text, prefix, &by_name, expected)
         .map_err(|error| format!("{}: {error}", log.display()))?;
     let edited = matches!(expected, Phase::Edit | Phase::Reopen);
     let mut artifacts = BTreeMap::new();
@@ -92,6 +92,11 @@ pub(crate) fn verify(root: &Path, phase: &str) -> Result<Report> {
             ));
         }
         let artifact = evidence::verify_file(&bin.join(&name), &expected)?;
+        if digests[index] != artifact.sha256 {
+            return Err(format!(
+                "{name}: execution record does not match the verified bytes"
+            ));
+        }
         artifacts.insert(name, artifact);
     }
     Ok(Report {
@@ -106,12 +111,12 @@ fn verify_log(
     prefix: &str,
     names: &BTreeMap<&str, usize>,
     phase: Phase,
-) -> Result<usize> {
+) -> Result<(usize, [String; PARTS])> {
     // Bazel can write either adjacent JSON values or pretty-printed records.
     // Use the streaming decoder for framing, then reject duplicate JSON keys
     // in the exact record before using any evidence from it.
     let mut records = serde_json::Deserializer::from_str(text).into_iter::<Value>();
-    let mut seen = [false; PARTS];
+    let mut digests: [String; PARTS] = std::array::from_fn(|_| String::new());
     let mut hits = 0;
     for index in 0..=evidence::RECORD_LIMIT {
         let start = records.byte_offset();
@@ -128,7 +133,13 @@ fn verify_log(
         if !row.is_object() {
             return Err(format!("record {} is not a JSON object", index + 1));
         }
-        let outputs = row["listedOutputs"].as_array().map(Vec::as_slice);
+        let outputs = match row.get("listedOutputs") {
+            None => None,
+            Some(Value::Array(values)) if values.iter().all(Value::is_string) => {
+                Some(values.as_slice())
+            }
+            _ => return Err(format!("record {}: invalid listedOutputs", index + 1)),
+        };
         if row["mnemonic"].as_str() != Some(MNEMONIC) {
             if outputs
                 .into_iter()
@@ -160,8 +171,35 @@ fn verify_log(
             .copied()
             .filter(|_| directory == prefix)
             .ok_or_else(|| format!("unexpected {MNEMONIC} output {path:?}"))?;
-        if std::mem::replace(&mut seen[part], true) {
+        if !digests[part].is_empty() {
             return Err(format!("duplicate action record for {name}"));
+        }
+        if row["status"].as_str() != Some("") || row["exitCode"].as_i64() != Some(0) {
+            return Err(format!("{name}: expected successful action status"));
+        }
+        // The remote hit pattern for the original and edited graphs can
+        // coincide. Bind each action to its exact materialized input and
+        // output digest so a stale warm log cannot prove a fresh reopen.
+        let input = format!("part{part:02}.in");
+        for (field, expected) in [("inputs", input.as_str()), ("actualOutputs", path)] {
+            let Some([record]) = row[field].as_array().map(Vec::as_slice) else {
+                return Err(format!("{name}: expected one {field} entry"));
+            };
+            let digest = &record["digest"];
+            let hash = digest["hash"].as_str().unwrap_or_default();
+            if record["path"] != expected
+                || record["symlinkTargetPath"] != ""
+                || digest["hashFunctionName"] != "SHA-256"
+                || digest["sizeBytes"] != "262144"
+                || hash.len() != 64
+                || !hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || (!digests[part].is_empty() && digests[part] != hash)
+            {
+                return Err(format!("{name}: mismatched {field} evidence"));
+            }
+            digests[part] = hash.to_owned();
         }
         let runner = row["runner"].as_str().unwrap_or_default();
         let hit = match runner {
@@ -185,11 +223,11 @@ fn verify_log(
         hits += usize::from(hit);
     }
     for (&name, &index) in names {
-        if !seen[index] {
+        if digests[index].is_empty() {
             return Err(format!("missing action record for {name}"));
         }
     }
-    Ok(hits)
+    Ok((hits, digests))
 }
 
 #[cfg(all(test, unix))]
@@ -211,6 +249,11 @@ mod tests {
                     "mnemonic": "ForgeArtifact",
                     "listedOutputs": [format!("{PREFIX}/part{index:02}.blob")],
                     "cacheHit": hit,
+                    "status": "", "exitCode": 0,
+                    "inputs": [{"path":format!("part{index:02}.in"), "symlinkTargetPath":"",
+                        "digest":{"hash":format!("{index:064x}"),"hashFunctionName":"SHA-256","sizeBytes":"262144"}}],
+                    "actualOutputs": [{"path":format!("{PREFIX}/part{index:02}.blob"), "symlinkTargetPath":"",
+                        "digest":{"hash":format!("{index:064x}"),"hashFunctionName":"SHA-256","sizeBytes":"262144"}}],
                     "runner": if hit { "remote cache hit" } else { "local" },
                 })
             })
@@ -233,7 +276,7 @@ mod tests {
             .enumerate()
             .map(|(index, key)| (key.as_str(), index))
             .collect();
-        verify_log(rows, PREFIX, &expected, phase)
+        verify_log(rows, PREFIX, &expected, phase).map(|(hits, _)| hits)
     }
 
     #[test]
@@ -260,6 +303,28 @@ mod tests {
     }
 
     #[test]
+    fn rejects_contradictory_status_and_malformed_adjacent_outputs() {
+        for (field, value) in [
+            ("status", json!("FAILED")),
+            ("status", json!(null)),
+            ("exitCode", json!(1)),
+            ("exitCode", json!("0")),
+        ] {
+            let mut warm = rows(|_| true);
+            warm[0][field] = value;
+            assert!(
+                verify_rows(&serialized(&warm), Phase::Warm).is_err(),
+                "{field}"
+            );
+        }
+        for outputs in [json!(7), json!([false]), json!(null), json!(["other", 3])] {
+            let mut warm = rows(|_| true);
+            warm.push(json!({"mnemonic":"Other","listedOutputs":outputs}));
+            assert!(verify_rows(&serialized(&warm), Phase::Warm).is_err());
+        }
+    }
+
+    #[test]
     fn rejects_bad_evidence_including_records_after_the_expected_outputs() {
         let good = rows(|_| true);
         let raw = serialized(&good);
@@ -269,11 +334,11 @@ mod tests {
             (format!("{raw}\n{{"), "record 65:"),
             (format!("{raw}\nnull"), "not a JSON object"),
             (
-                raw.replacen("part63.blob", "part64.blob", 1),
+                raw.replace("part63.blob", "part64.blob"),
                 "unexpected ForgeArtifact output",
             ),
             (
-                raw.replacen("k8-fastbuild", "stale-opt", 1),
+                raw.replace("k8-fastbuild", "stale-opt"),
                 "unexpected ForgeArtifact output",
             ),
             (raw.replacen("ForgeArtifact", "Other", 1), "wrong mnemonic"),
@@ -331,16 +396,28 @@ mod tests {
         fs::create_dir_all(&cold).unwrap();
         let bin = workspace.join("bazel-bin");
         symlink(&edit, &bin).unwrap();
-        fs::write(
-            root.join("edit.json"),
-            serialized(&rows(|index| !index.is_multiple_of(4))),
-        )
-        .unwrap();
+        use sha2::{Digest, Sha256};
+        let mut records = rows(|index| !index.is_multiple_of(4));
         for index in 0..64 {
             let bytes = payload(index, true);
+            for field in ["inputs", "actualOutputs"] {
+                records[63 - index][field][0]["digest"]["hash"] =
+                    json!(format!("{:x}", Sha256::digest(&bytes)));
+            }
             fs::write(workspace.join(format!("part{index:02}.in")), &bytes).unwrap();
             fs::write(edit.join(format!("part{index:02}.blob")), &bytes).unwrap();
         }
+        let mut stale = records.clone();
+        for field in ["inputs", "actualOutputs"] {
+            stale[63][field][0]["digest"]["hash"] =
+                json!(format!("{:x}", Sha256::digest(payload(0, false))));
+        }
+        fs::write(root.join("edit.json"), serialized(&stale)).unwrap();
+        let Err(error) = verify(root, "edit") else {
+            panic!("accepted output with an old log");
+        };
+        assert!(error.contains("execution record does not match"), "{error}");
+        fs::write(root.join("edit.json"), serialized(&records)).unwrap();
         let report = verify(root, "edit").unwrap();
         assert_eq!(
             (report.hits, report.misses, report.artifacts.len()),

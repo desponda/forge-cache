@@ -72,6 +72,17 @@ fn exercise(root: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<'_>, live: bo
     let replay = Replay::new(root, bazel, router, jobs);
     let cold = build(&replay, fleet, &layout, Phase::Cold)?;
     build(&replay, fleet, &layout, Phase::Warm)?;
+    let continuity = if live {
+        let artifact = cold
+            .artifacts
+            .get("admin.bundle")
+            .ok_or("missing moved bundle")?;
+        let client = crate::continuity::Canary::open(router, artifact)?;
+        client.check()?;
+        Some(client)
+    } else {
+        None
+    };
 
     require_running(fleet, &layout, LiveSet::Initial)?;
     let added = triple(&ports[RETURNING..]);
@@ -124,6 +135,9 @@ fn exercise(root: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<'_>, live: bo
         let moved = fleet.maintenance(&grow, 0)?;
         let placement = fleet.maintenance(&inspect, 0)?;
         layout.verify_live_growth(&moved, &placement)?;
+        if let Some(client) = &continuity {
+            client.check()?;
+        }
         println!("{}", moved.trim());
     }
     shards.push(added);
@@ -135,6 +149,13 @@ fn exercise(root: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<'_>, live: bo
     let probe = crate::direct::Owner::capture(ports[RETURNING])?;
     fleet.stop(OWNERS[RETURNING])?;
     require_running(fleet, &layout, LiveSet::Degraded)?;
+    if let Some(client) = continuity {
+        client.check()?;
+        println!(
+            "verified a moved bundle on one router connection before and after growth and during outage"
+        );
+    }
+    // Exclude the direct continuity check from the Bazel read counters.
     let before = metrics(dashboard_addresses)?;
     build(&replay, fleet, &layout, Phase::DegradedWarm)?;
     let after = metrics(dashboard_addresses)?;

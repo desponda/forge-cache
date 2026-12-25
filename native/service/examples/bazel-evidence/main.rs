@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod continuity;
 mod cost_fixture;
 mod cost_verify;
 #[cfg(target_os = "linux")]

@@ -108,7 +108,7 @@ build() {
     *) return 2 ;;
   esac
   if ! (
-    cd -- "$root/fixture"
+    cd -- "$root/fixture" || exit 1
     exec timeout -k 3s 64s env -i HOME="$root/home" TMPDIR="$root/tmp" \
       PATH=/usr/bin:/bin "$BAZEL" --ignore_all_rc_files --batch \
       --host_jvm_args=-Xmx512m --output_user_root="$root/user" \

@@ -80,42 +80,50 @@ impl Owner {
             }
             let mut client = ByteStreamClient::new(channel).max_decoding_message_size(LIMIT + 16);
             for file in expected.0 {
-                let mut request = Request::new(ReadRequest {
-                    resource_name: format!("blobs/{}/{}", file.sha256, file.bytes),
-                    ..Default::default()
-                });
-                request.metadata_mut().insert(MEMBER, self.pin.clone());
-                let mut body = client
-                    .read(request)
-                    .await
-                    .map_err(|e| format!("direct owner read: {e}"))?
-                    .into_inner();
-                let mut bytes = Vec::new();
-                while let Some(frame) = body
-                    .message()
-                    .await
-                    .map_err(|e| format!("direct owner read completion: {e}"))?
-                {
-                    if frame.data.is_empty()
-                        || frame.data.len() > LIMIT.min(file.bytes).saturating_sub(bytes.len())
-                    {
-                        return Err("unexpected direct owner payload size".into());
-                    }
-                    bytes.extend_from_slice(&frame.data);
-                }
-                verify(&bytes, file)?;
+                read(&mut client, file, Some(&self.pin)).await?;
             }
             Ok(())
         })
     }
 }
 
+pub(super) async fn read(
+    client: &mut ByteStreamClient<Channel>,
+    file: &Artifact,
+    pin: Option<&MetadataValue<Ascii>>,
+) -> Result<()> {
+    let mut request = Request::new(ReadRequest {
+        resource_name: format!("blobs/{}/{}", file.sha256, file.bytes),
+        ..Default::default()
+    });
+    if let Some(pin) = pin {
+        request.metadata_mut().insert(MEMBER, pin.clone());
+    }
+    let mut body = client
+        .read(request)
+        .await
+        .map_err(|e| format!("fixture ByteStream read: {e}"))?
+        .into_inner();
+    let mut bytes = Vec::new();
+    // Require clean terminal status even after the expected byte count.
+    while let Some(frame) = body
+        .message()
+        .await
+        .map_err(|e| format!("fixture ByteStream completion: {e}"))?
+    {
+        if frame.data.is_empty()
+            || frame.data.len() > LIMIT.min(file.bytes).saturating_sub(bytes.len())
+        {
+            return Err("unexpected fixture payload size".into());
+        }
+        bytes.extend_from_slice(&frame.data);
+    }
+    verify(&bytes, file)
+}
+
 fn verify(bytes: &[u8], file: &Artifact) -> Result<()> {
     if bytes.len() != file.bytes || format!("{:x}", Sha256::digest(bytes)) != file.sha256 {
-        return Err(format!(
-            "returning owner failed to reproduce {}",
-            file.sha256
-        ));
+        return Err(format!("cache failed to reproduce {}", file.sha256));
     }
     Ok(())
 }
