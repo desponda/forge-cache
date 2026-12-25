@@ -211,7 +211,15 @@ impl Cluster {
                     }
                     continue;
                 };
-                match repair::copy_verified(&self.shards[group], key, size, permit).await {
+                match repair::copy_verified(
+                    &self.shards[group],
+                    key,
+                    size,
+                    permit,
+                    self.local_verify,
+                )
+                .await
+                {
                     Ok(_) => {
                         completed.push((key, size));
                         counts[group] += 1;
