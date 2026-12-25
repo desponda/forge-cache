@@ -1,7 +1,7 @@
 //! Replay a sealed upload without buffering it in the router.
 use crate::{
     bytestream::FRAME,
-    frontend::{RequestChannel, completion, forward_until, spool_lease::SpoolFile},
+    frontend::{RequestChannel, completion, disconnected, forward_until, spool_lease::SpoolFile},
     wire::google::bytestream::WriteRequest,
 };
 use std::{
@@ -39,6 +39,7 @@ struct Source {
 }
 
 enum ReadJob {
+    Unstarted,
     Idle,
     Submitted(AbortHandle),
     Closed,
@@ -52,7 +53,7 @@ impl Replay {
                 transfer,
                 progress: Mutex::new(Progress::Sending),
                 failed: Notify::new(),
-                read: Mutex::new(ReadJob::Idle),
+                read: Mutex::new(ReadJob::Unstarted),
             }),
         }
     }
@@ -70,6 +71,24 @@ impl Replay {
             return Err(Status::data_loss("unexpected owner acknowledgement"));
         }
         Ok(())
+    }
+
+    fn verify_degraded_reply(&self, reply: Result<i64, Status>) -> Result<PeerAck, Status> {
+        let result = self.verify_reply(reply);
+        if let Err(error) = &result
+            && disconnected(error)
+            && self.source.spool.len() != 0
+        {
+            // Close the read gate under the same mutex as start_read. Once
+            // local I/O has begun, a coincident socket error can hide a local
+            // replay failure or an ambiguous acknowledgement. Refuse it.
+            let mut read = self.source.read.lock().unwrap();
+            if matches!(*read, ReadJob::Unstarted) {
+                *read = ReadJob::Closed;
+                return Ok(PeerAck::Disconnected(error.clone()));
+            }
+        }
+        result.map(|()| PeerAck::Committed)
     }
 }
 
@@ -194,13 +213,13 @@ impl Stream for Frames {
     }
 }
 
-pub(in crate::frontend::cluster) async fn send(
+async fn replay_reply(
     channel: RequestChannel,
     name: &str,
     spool: Arc<SpoolFile>,
     transfer: Arc<OwnedSemaphorePermit>,
     until: Instant,
-) -> Result<(), Status> {
+) -> Result<(Replay, Result<i64, Status>), Status> {
     if Instant::now() >= until {
         return Err(Status::deadline_exceeded("owner timed out"));
     }
@@ -216,7 +235,35 @@ pub(in crate::frontend::cluster) async fn send(
             reply.map(|reply| reply.into_inner().committed_size)
         }
     };
-    replay.verify_reply(result)
+    Ok((replay, result))
+}
+
+pub(in crate::frontend::cluster) async fn send(
+    channel: RequestChannel,
+    name: &str,
+    spool: Arc<SpoolFile>,
+    transfer: Arc<OwnedSemaphorePermit>,
+    until: Instant,
+) -> Result<(), Status> {
+    let (replay, reply) = replay_reply(channel, name, spool, transfer, until).await?;
+    replay.verify_reply(reply)
+}
+
+#[derive(Debug)]
+pub(super) enum PeerAck {
+    Committed,
+    Disconnected(Status),
+}
+
+pub(super) async fn send_degraded(
+    channel: RequestChannel,
+    name: &str,
+    spool: Arc<SpoolFile>,
+    transfer: Arc<OwnedSemaphorePermit>,
+    until: Instant,
+) -> Result<PeerAck, Status> {
+    let (replay, reply) = replay_reply(channel, name, spool, transfer, until).await?;
+    replay.verify_degraded_reply(reply)
 }
 
 #[cfg(test)]
@@ -248,6 +295,96 @@ mod tests {
             .unwrap();
         let transfer = Arc::clone(slots).try_acquire_owned().unwrap();
         Replay::new(spool, Arc::new(transfer))
+    }
+
+    fn socket_error(kind: io::ErrorKind) -> Status {
+        let mut error = Status::unavailable("test socket error");
+        error.set_source(Arc::new(io::Error::from(kind)));
+        crate::frontend::owner_unavailable(&error)
+    }
+
+    #[tokio::test]
+    async fn a_bound_but_unlistened_owner_causes_a_real_eligible_refusal() {
+        use crate::frontend::{Frontend, owner::Owner};
+        use std::net::{Ipv4Addr, SocketAddrV4};
+        use tokio::net::TcpSocket;
+        use tonic::transport::Endpoint;
+
+        // Keep the port claimed so another test cannot turn this into a
+        // listening endpoint between choosing it and dialing it.
+        let socket = TcpSocket::new_v4().unwrap();
+        socket
+            .bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0).into())
+            .unwrap();
+        let address = socket.local_addr().unwrap();
+        let endpoint = Endpoint::from_shared(format!("http://{address}")).unwrap();
+        let mut peer = Frontend::new(Owner::new(endpoint, address.port()), false);
+        peer.replica = Some(crate::incoming::large_member_pin(
+            &crate::incoming::member_header(&[7; 32]),
+        ));
+        let channel = peer.dispatch(peer.upload_slot().unwrap()).unwrap();
+        let source = replay(b"refused");
+        let ack = send_degraded(
+            channel,
+            NAME,
+            source.source.spool.clone(),
+            source.source.transfer.clone(),
+            Instant::now() + WAIT,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(ack, PeerAck::Disconnected(error) if disconnected(&error)));
+        drop(socket);
+    }
+
+    #[tokio::test]
+    async fn reset_during_local_replay_is_hard_and_an_untouched_omission_closes_the_read_gate() {
+        let untouched = replay(b"untouched");
+        let reset = socket_error(io::ErrorKind::ConnectionReset);
+        let reply = untouched.verify_degraded_reply(Err(reset.clone())).unwrap();
+        assert!(matches!(reply, PeerAck::Disconnected(_)));
+        let late = untouched
+            .source
+            .start_read(0, 1, |_, _, _| panic!("read gate was closed"));
+        assert!(late.is_none());
+
+        let source = replay(b"read in progress");
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let read = source
+            .source
+            .start_read(0, 1, move |_, _, _| {
+                started.send(()).unwrap();
+                gate.recv_timeout(WAIT).unwrap();
+                Err(io::Error::new(io::ErrorKind::InvalidData, "damaged spool"))
+            })
+            .unwrap();
+        timeout(WAIT, entered).await.unwrap().unwrap();
+        assert!(source.verify_degraded_reply(Err(reset)).is_err());
+        release.send(()).unwrap();
+        assert_eq!(
+            timeout(WAIT, read)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn a_socket_like_wire_status_does_not_authorize_a_sealed_omission() {
+        let tagged = socket_error(io::ErrorKind::ConnectionRefused);
+        let wire = Status::from_header_map(tagged.into_http::<()>().headers()).unwrap();
+        assert!(!disconnected(&wire));
+        let source = replay(b"wire refusal");
+        assert!(source.verify_degraded_reply(Err(wire)).is_err());
+        assert!(
+            source
+                .verify_degraded_reply(Err(Status::deadline_exceeded("upload timeout")))
+                .is_err()
+        );
     }
 
     #[test]
