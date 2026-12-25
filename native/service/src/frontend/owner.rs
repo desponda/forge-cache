@@ -110,7 +110,10 @@ impl Owner {
                 if weak.strong_count() == 0 {
                     return Err(io::ErrorKind::NotConnected.into());
                 }
-                let stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+                let ip = Ipv4Addr::LOCALHOST;
+                #[cfg(feature = "guest-lab")]
+                let ip = super::cluster::owner_ip(port).unwrap_or(ip);
+                let stream = tokio::net::TcpStream::connect((ip, port)).await?;
                 stream.set_nodelay(true)?;
                 let stream = stream.into_std()?;
                 let state = Arc::new(stream.try_clone()?);

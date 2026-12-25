@@ -379,6 +379,13 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     }
 }
 
+#[cfg(feature = "guest-lab")]
+pub(super) fn owner_ip(port: u16) -> Option<Ipv4Addr> {
+    (std::env::var_os("FORGE_GUEST_ROUTER").as_deref() == Some(std::ffi::OsStr::new("1")))
+        .then(|| crate::guest::owner(port))
+        .flatten()
+}
+
 fn connect_owner(port: u16) -> Result<Arc<owner::Owner>, Box<dyn Error>> {
     let endpoint = Channel::from_shared(format!("http://127.0.0.1:{port}"))?
         .buffer_size(8)

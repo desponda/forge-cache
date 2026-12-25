@@ -13,6 +13,8 @@ mod bytestream;
 mod codec;
 mod flights;
 mod frontend;
+#[cfg(feature = "guest-lab")]
+mod guest;
 mod incoming;
 mod inventory;
 mod local_verify;
@@ -576,7 +578,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let grpc_bind = startup.point();
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let bind = std::net::Ipv4Addr::LOCALHOST;
+    #[cfg(feature = "guest-lab")]
+    let bind = if std::env::var_os("FORGE_GUEST_OWNER").is_some() {
+        if limit("FORGE_GUEST_OWNER", 0)? != 1
+            || policy.is_some()
+            || local_verify
+            || prefill
+            || inventory_port.is_some()
+        {
+            return Err("expected a standard guest owner".into());
+        }
+        guest::owner(port).ok_or("expected guest port 19101 through 19103")?
+    } else {
+        bind
+    };
+    let listener = TcpListener::bind((bind, port)).await?;
     startup.finish(Phase::GrpcBind, grpc_bind);
     let retention = match &store {
         Backend::Standard(_) => None,
