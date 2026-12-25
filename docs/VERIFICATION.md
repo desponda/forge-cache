@@ -994,6 +994,7 @@ cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin=f
 service=native/service/target/debug/forge-service
 verify=native/service/target/debug/examples/forge-verify
 "$verify" context --check-only
+"$verify" context
 "$verify" native-cli "$service"
 "$verify" native-config "$service"
 "$verify" native-health "$service"
@@ -1006,9 +1007,11 @@ verify=native/service/target/debug/examples/forge-verify
 See the [maintenance CLI fixture](CLI.md#executable-contract-check),
 [filesystem reserve](SPACE.md#verification), [shutdown check](#native-shutdown),
 [maintenance fences](MAINTENANCE_FENCES.md), and [inventory pins](CAPACITY.md#inventory-pin-lifetime)
-for exact assertions. The inventory pin fixture waits for the real 30-second lease. Run `python3 scripts/check-service-context.py` and
-`python3 scripts/check-chart.py` with Helm 3 and PyYAML installed. Build the service
-image separately to verify Docker behavior.
+for exact assertions. The inventory pin fixture waits for the real 30-second lease.
+The [full build-context check](BUILD_CONTEXT.md) reconstructs the tracked COPY
+inputs and compiles the service in a temporary directory. Run
+`python3 scripts/check-chart.py` with Helm 3 and PyYAML for the chart checks.
+Build the service image separately to verify Docker behavior.
 
 The previous Node health and capacity fixtures passed in an ARM64 Linux VM alongside 198 Rust tests. Run the [Rust owner capacity and growth estimate tests](OWNER_CAPACITY_TESTS.md) for current coverage. See [probe interpretation](HEALTH.md) and [accounting](CAPACITY.md).
 
@@ -1089,7 +1092,7 @@ Follow the [CLI contracts](CLI.md), [capacity fixture](CAPACITY.md), [reserve ch
 
 ## Maintenance and telemetry
 
-Run the [Rust repository checks](#operator-checks) and `python3 scripts/test-build-context.py`. With the locked Linux dependencies already cached, also run `python3 scripts/check-build-context.py`. Run `python3 deploy/helm/test_check_owner_resources.py` with PyYAML. Follow the [CLI inventory](MAINTENANCE_COMMANDS.md), [configuration reference](NATIVE_CONFIG.md), [maintenance locks](MAINTENANCE_FENCES.md), [batch reclaim](RECLAIM_BATCH.md), [scrub](SCRUB.md), [mirror metrics](MIRROR_METRICS.md) and [RAM metrics](RAM_METRICS.md) guides for executable checks. Reproduce the [mixed admission](RAM_LOAD.md) and [allocation](ALLOCATION_LOAD.md) experiments with the release service.
+Run the [Rust repository checks](#operator-checks) and the [build-context fixtures and full check](BUILD_CONTEXT.md). Run `python3 deploy/helm/test_check_owner_resources.py` with PyYAML. Follow the [CLI inventory](MAINTENANCE_COMMANDS.md), [configuration reference](NATIVE_CONFIG.md), [maintenance locks](MAINTENANCE_FENCES.md), [batch reclaim](RECLAIM_BATCH.md), [scrub](SCRUB.md), [mirror metrics](MIRROR_METRICS.md) and [RAM metrics](RAM_METRICS.md) guides for executable checks. Reproduce the [mixed admission](RAM_LOAD.md) and [allocation](ALLOCATION_LOAD.md) experiments with the release service.
 
 ## Read concurrency experiments
 

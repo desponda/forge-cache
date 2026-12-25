@@ -40,7 +40,6 @@ jobs:
         run: |
           python3 scripts/check-service-context.py
           python3 scripts/check-service-image.py --self-test
-          python3 scripts/test-build-context.py
           /usr/bin/python3 deploy/helm/test_check_owner_resources.py
           helm version
           /usr/bin/python3 scripts/check-chart.py
@@ -85,7 +84,7 @@ jobs:
           cargo run --locked --offline --example dependency-check -- Cargo.toml
           cargo build --locked --offline --example bazel-evidence --example forge-verify
           target/debug/examples/forge-verify context --check-only
-          python3 ../../scripts/check-build-context.py
+          target/debug/examples/forge-verify context
           target/debug/examples/forge-verify native-config target/debug/forge-service
           target/debug/examples/forge-verify native-maintenance-fences target/debug/forge-service
           target/debug/examples/forge-verify native-shutdown target/debug/forge-service
