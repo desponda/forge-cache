@@ -158,10 +158,8 @@ fn full_read(blob: &str) -> Request<ReadRequest> {
     )
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn large_read_retries_a_lost_owner_without_using_warm_ram() {
+async fn exercise_large_read_loss(size: usize) {
     const SMALL: usize = 37;
-    const MAX_BYTES: usize = 64 << 20;
     const HITS: &str = "forge_cache_frontend_ram_hits_total";
     const KEYS: &str = "forge_cache_frontend_ram_resident_keys";
     const BYTES: &str = "forge_cache_frontend_ram_resident_bytes";
@@ -171,9 +169,14 @@ async fn large_read_retries_a_lost_owner_without_using_warm_ram() {
     let actions = root.store("authority").unwrap();
     let scratch = root.store("scratch").unwrap().canonicalize().unwrap();
     let dirs = std::array::from_fn::<_, 3, _>(|i| root.store(&format!("owner-{i}")).unwrap());
+    let max_bytes = if size == MAX_SIZE {
+        256 << 20
+    } else {
+        64 << 20
+    };
     let [first, mut lost, third] = dirs
         .each_ref()
-        .map(|dir| owner(&root, dir, 0, MAX_BYTES, false));
+        .map(|dir| owner(&root, dir, 0, max_bytes, false));
     let relays = [
         Relay::start(first.ready.address).await,
         Relay::start(lost.ready.address).await,
@@ -191,9 +194,12 @@ async fn large_read_retries_a_lost_owner_without_using_warm_ram() {
         .expect("start large router with RAM");
     let inventory = router.ready.inventory.unwrap();
     let channel = connect(router.ready.address).await;
+    if size == MAX_SIZE {
+        check_router_limit(channel.clone()).await;
+    }
     let mut client = Streams::new(channel).max_decoding_message_size(READ_FRAME + 16);
     let hot = seed(&mut client, SMALL).await;
-    let large = seed(&mut client, DEFAULT_SIZE).await;
+    let large = seed(&mut client, size).await;
 
     // First owner serves the initial fill, and the next read is a RAM hit.
     // The next owner selection therefore starts at the relayed member.
@@ -213,10 +219,7 @@ async fn large_read_retries_a_lost_owner_without_using_warm_ram() {
             result = &mut reading => panic!("large response opened before the held owner prefix: {result:?}"),
             result = timeout(GATE, prefix) => result.expect("owner prefix deadline").expect("owner prefix"),
         };
-        assert!(
-            (PREFIX..DEFAULT_SIZE).contains(&prefix),
-            "partial owner response"
-        );
+        assert!((PREFIX..size).contains(&prefix), "partial owner response");
         assert!(
             timeout(Duration::from_millis(150), &mut reading)
                 .await
@@ -237,7 +240,7 @@ async fn large_read_retries_a_lost_owner_without_using_warm_ram() {
             .expect("failover deadline")
             .expect("same request must use a verified surviving replica")
             .into_inner();
-        timeout(RPC, verify_frames(&mut stream, 0, DEFAULT_SIZE))
+        timeout(RPC, verify_frames(&mut stream, 0, size))
             .await
             .unwrap();
     }
@@ -281,9 +284,9 @@ async fn large_read_retries_a_lost_owner_without_using_warm_ram() {
 
     // Keep the authority's endpoint and volume pin fixed without racing
     // another test for a released backend port.
-    let reopened = owner(&root, &dirs[1], 0, MAX_BYTES, true);
+    let reopened = owner(&root, &dirs[1], 0, max_bytes, true);
     relays[1].set_owner(Some(&reopened));
-    read_exact(&mut client, None, &large, 0, 0, DEFAULT_SIZE).await;
+    read_exact(&mut client, None, &large, 0, 0, size).await;
     let recovered = http::scrape_while_busy(inventory).await;
     assert_eq!(
         peer(&recovered, "read_selected_items", 1),
@@ -297,4 +300,15 @@ async fn large_read_retries_a_lost_owner_without_using_warm_ram() {
     drop(client);
     stop(router);
     stop(reopened);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_read_retries_a_lost_owner_without_using_warm_ram() {
+    exercise_large_read_loss(DEFAULT_SIZE).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an isolated ext4 test volume for three 128 MiB copies and scratch"]
+async fn exact_128_mib_read_recovers_from_owner_loss() {
+    exercise_large_read_loss(MAX_SIZE).await;
 }

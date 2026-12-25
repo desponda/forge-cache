@@ -487,6 +487,42 @@ mod tests {
     }
 
     #[test]
+    fn frame_crossing_declared_end_leaves_prefix_and_releases_scratch() {
+        let dir = Dir::new();
+        let lease = SpoolLease::open(&dir.0, 2, 10).unwrap();
+        let other = lease
+            .create(2)
+            .unwrap()
+            .append(0, b"ok")
+            .unwrap()
+            .seal(digest(b"ok"))
+            .unwrap();
+        let staged = lease.create(8).unwrap().append(0, b"1234567").unwrap();
+        let witness = read_only(&staged.file).unwrap();
+
+        // One byte would still fit. A two-byte frame must be rejected as
+        // a whole, even with both reservations consuming the full budget.
+        assert_eq!(kind(staged.append(7, b"89")), ErrorKind::InvalidInput);
+        assert_eq!(witness.metadata().unwrap().len(), 7);
+        let mut prefix = [0; 7];
+        witness.read_exact_at(&mut prefix, 0).unwrap();
+        assert_eq!(&prefix, b"1234567");
+        drop(witness);
+
+        let replacement = lease
+            .create(8)
+            .unwrap()
+            .append(0, b"12345678")
+            .unwrap()
+            .seal(digest(b"12345678"))
+            .unwrap();
+        assert_eq!(replacement.len(), 8);
+        let mut retained = [0; 2];
+        assert_eq!(other.read_at(&mut retained, 0).unwrap(), retained.len());
+        assert_eq!(&retained, b"ok");
+    }
+
+    #[test]
     fn same_length_damage_is_detected_before_replaying_even_a_short_range() {
         let dir = Dir::new();
         let data: Vec<_> = (0..READ_WINDOW * 2 + 5).map(|n| (n % 251) as u8).collect();

@@ -103,14 +103,93 @@ CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/
   --bin forge-service scratch_cancel
 ```
 
-Run the exact-limit case on an isolated ext4 test volume with space for
-all three copies, indexes and scratch. Set `TMPDIR` to a private
-directory on that volume.
+## Run the serial ceiling tests
+
+Use a disposable Linux guest with 3 GiB of RAM, four vCPUs and a fresh
+768 MiB ext4 data image. Keep the boot filesystem, binaries, build
+output and logs on separate storage. Mount the data volume with
+`noatime` and confirm its identity and `O_TMPFILE` support. A
+zero-reserved-percent format on the disposable image can leave more
+space available to an unprivileged test user.
+
+With one request active, the fixture sends the 128 MiB object serially
+to three owners. Near completion of the third commit, allow for three
+128 MiB segment copies, one 128 MiB authority spool and one 128 MiB
+owner staging file. That is **640 MiB of live logical file bytes**,
+before indexes and filesystem overhead. Later reads need a whole
+128 MiB authority spool, even for the short range. The strict reopen
+reuses the original three payload files. The owner-loss variant also
+stores a 37-byte RAM control on each owner, adding 111 logical bytes
+plus allocation overhead. It processes one large request at a time.
+
+Set `TMPDIR` to an existing private directory on the mounted data
+volume. Before launch, check at least 704 MiB (720,896 KiB) available
+to the test user with `df -Pk "$TMPDIR"`. This leaves a 64 MiB
+allowance above the modeled peak. If the check fails, enlarge the
+disposable volume. A raw image's capacity alone does not give the
+available space. Run only this test with no concurrent tests or other
+writers on the data mount.
+
+The router has eight seconds per owner fetch within a 25-second read
+deadline. Its three serial upload replays share one 25-second
+post-staging deadline. Record timeout failures separately from
+out-of-space failures.
 
 ```sh
 CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test large_cluster large_cluster_accepts_exactly_128_mib -- --ignored --exact
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster outage::exact_128_mib_read_recovers_from_owner_loss -- --ignored --exact
 ```
+
+The second command interrupts a real owner after the relay forwarded
+a partial response. It requires the same request to return all 128 MiB
+from a verified survivor, a failed fresh read with all owners down and
+a successful small RAM read during that outage. After strict reopen of
+one owner, it verifies all 128 MiB again. The ordinary Linux suite uses
+the same sequence with a 16 MiB + 37 byte blob. Record results by size
+and scenario. Timing from the healthy ceiling fixture does not measure
+failover or storage amplification.
+
+Record the mount, free blocks before and during the run, the guest's
+`MemAvailable` and the router and owner `VmHWM` separately. Anonymous
+scratch files consume blocks while open and are absent from directory
+listings. Samples can miss a short peak. The RAM figure provisions
+this guest trial. It is separate from the heap, transport buffers,
+redb and filesystem cache used during the test.
+
+The concurrent maximum is different. With two slots on each of the
+four processes, scratch allowances alone total 1 GiB. Adding the
+ceiling fixture's three configured 256 MiB owner segment quotas
+gives 1,792 MiB before action storage, indexes and filesystem headroom.
+Use separate volumes or a larger data image for that experiment.
+
+### Isolate space pressure
+
+Keep the ceiling test separate from pressure injection. For a router
+scratch failure trial, put scratch on its own disposable ext4 mount
+and leave all owner volumes and the action index unpressured. Seed and
+verify an exact 128 MiB object before pressure. Enable loopback metrics
+with `FORGE_INVENTORY_PORT=0`. Between requests use a
+fixture-owned filler file on the scratch mount, sync it and recheck
+free blocks. Leave about 64 MiB available to the router user so the
+full-object scratch fetch exceeds available space even for a range.
+Use an unprivileged router and a filesystem without reserved blocks
+available to that user. Expect `RESOURCE_EXHAUSTED` before any response
+bytes. Across the three peers the read-attempt delta must be one and
+the verified-selection delta must be zero. Truncate only the filler,
+sync and retry the same read.
+Check the exact result, clean terminal status and released scratch space
+with all original owners still pinned.
+
+If an owner segment append instead hit `ENOSPC`, restore space on the
+original owner volume before strict reopen. A failed append fences
+further writes. Reopen can verify the committed prefix and discard an
+unpublished suffix. With the full triple back, query the original
+upload, retry incomplete data from offset zero and verify the bytes on
+all three owners. See the [existing full disk drill](VOLUME_RECOVERY.md#full-disk-drill)
+for the standard Store recovery procedure. The ceiling test runs
+without deliberate space pressure.
 
 These checks cover a single physical failure domain. See
 [production requirements](PRODUCTION.md) for independent host and disk
