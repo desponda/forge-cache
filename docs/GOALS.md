@@ -4,7 +4,7 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
-[Foreground repair](REJOIN_PRESSURE.md) admits a single repair with two active router uploads. Measure sustained backlog and per-device bandwidth on persistent volumes. Three or more continuously occupied slots can still prevent progress.
+[Foreground repair](REJOIN_PRESSURE.md) cleared all 96 obligations during two paced uploads in each of six local runs. Median paired foreground p99 increased by 4.6 ms. Measure sustained backlog and per-device bandwidth on persistent volumes. Three or more continuously occupied slots can still prevent progress.
 
 [Repair isolation](REJOIN_ISOLATION.md) exercises two groups losing one member each and returning separately. Measure persistent-volume recovery under sustained foreground writes and delays during active transfers next.
 

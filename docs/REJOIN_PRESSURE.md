@@ -32,4 +32,34 @@ The fixed cap of 14 distinct payloads per writer allows at most 7 MiB of foregro
 
 The overlap count is measured at the client. It captures RPC lifetime and can include transport delays and brief gaps where the worker starts a repair. This experiment compares local contention and recovery. Persistent-volume costs, sustained production traffic and independent failure domains remain [production gates](PRODUCTION.md#evidence-required-before-release).
 
-Offline ARM64 Linux type-checking and Clippy passed with the planned parent wiring applied only to a temporary copy. Paired Linux runtime measurements remain pending.
+## Six paired trials
+
+The same driver at `47ea17a` ran against `8492a63` and the service at
+`3cdcc49`. Both were release builds with rustc 1.101.0 targeting
+aarch64-unknown-linux-musl. Linux 7.3.9 ARM64 VM, four virtual CPUs,
+4 GiB RAM, tmpfs on a shared development host. Host contention was
+uncontrolled. All trials had workload fingerprint
+`f9f2cc023be07b5040c6ec01d19d760e1085d5bc70af8fff4fcbb9c33dfe9007`.
+The baseline ran first in odd pairs and second in even pairs.
+
+| Measurement, median (min–max) | Baseline | One-buffer admission |
+| --- | ---: | ---: |
+| Repairs completed during uploads, out of 96 | 0.5 (0–1) | 96 (96–96) |
+| Obligations remaining at the end of the window | 95.5 (95–96) | 0 (0–0) |
+| Acknowledged foreground writes during the window | 14 (14–14) | 14 (14–14) |
+| Foreground p99, ms | 900.5 (894.3–902.5) | 905.0 (895.4–910.2) |
+| Time from window end to observed empty queue, ms | 3,195.0 (3,027.1–3,210.0) | 14.6 (14.3–15.5) |
+
+All 12 trials began the window with zero completed repairs. No in-window
+upload was refused. Each trial verified 288 backlog copies and 48 foreground
+copies, including uploads completed after the window. The median paired
+increase in foreground p99 was 4.6 ms. With only 14 samples per window,
+p99 was the maximum and includes 840 ms of scheduled frame spacing.
+The candidate's final queue check includes sampling overhead even when
+the queue was already empty.
+
+The separate `recovery_transfers` test held two uploads continuously.
+The baseline missed the 18-second repair deadline. The candidate passed
+three repetitions, including deferral while three slots were occupied.
+The workload measures recovery of a fixed backlog during uploads to a
+healthy group. It does not measure a growing backlog or physical writes.
