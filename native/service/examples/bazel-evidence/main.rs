@@ -57,7 +57,7 @@ const USAGE: &str = concat!(
     "bazel-evidence tree-edit ROOT\n",
     "bazel-evidence tree-verify ROOT control|cold|warm|edit|reopen\n",
     "bazel-evidence run FORGE_SERVICE BAZEL [--jobs=1|--jobs=3] ",
-    "[--cluster|--rolling-restart|--weighted-growth|--live-growth|--rebuild|--tree-outputs]",
+    "[--cluster|--rolling-restart|--weighted-growth|--live-growth|--rebuild|--tree-outputs|--tree-shards]",
 );
 
 #[cfg(unix)]
@@ -83,6 +83,7 @@ fn parse_run_options(args: &[String]) -> evidence::Result<(u8, runner::Mode)> {
             "--live-growth" => Mode::LiveGrowth,
             "--rebuild" => Mode::Rebuild,
             "--tree-outputs" => Mode::TreeOutputs,
+            "--tree-shards" => Mode::TreeShards,
             _ => return Err(USAGE.into()),
         };
         if mode.replace(scenario).is_some() {
@@ -90,7 +91,11 @@ fn parse_run_options(args: &[String]) -> evidence::Result<(u8, runner::Mode)> {
         }
     }
     let mode = mode.unwrap_or(Mode::Standalone);
-    let default_jobs = if mode == Mode::TreeOutputs { 1 } else { 3 };
+    let default_jobs = if matches!(mode, Mode::TreeOutputs | Mode::TreeShards) {
+        1
+    } else {
+        3
+    };
     Ok((jobs.unwrap_or(default_jobs), mode))
 }
 

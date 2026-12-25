@@ -99,6 +99,11 @@ fn run_options_accept_each_mode_and_either_flag_order() {
     assert_eq!(options(&["--jobs=1"]), Ok((1, Mode::Standalone)));
     assert_eq!(options(&["--jobs=3"]), Ok((3, Mode::Standalone)));
     assert_eq!(options(&["--tree-outputs"]), Ok((1, Mode::TreeOutputs)));
+    assert_eq!(options(&["--tree-shards"]), Ok((1, Mode::TreeShards)));
+    assert_eq!(
+        options(&["--tree-shards", "--jobs=3"]),
+        Ok((3, Mode::TreeShards))
+    );
     for (flag, mode) in [
         ("--cluster", Mode::Cluster),
         ("--rolling-restart", Mode::RollingRestart),
@@ -134,6 +139,8 @@ fn run_options_reject_duplicate_conflicting_and_unsupported_flags() {
         &["--weighted-growth", "--jobs=1", "--rebuild"],
         &["--tree-outputs", "--tree-outputs"],
         &["--tree-outputs", "--cluster"],
+        &["--tree-outputs", "--tree-shards"],
+        &["--tree-shards", "--tree-shards"],
         &["--jobs=2"],
         &["--jobs", "1"],
         &["--cluster=1"],
@@ -154,6 +161,7 @@ fn live_growth_is_exclusive_with_every_other_scenario() {
         "--live-growth",
         "--rebuild",
         "--tree-outputs",
+        "--tree-shards",
     ] {
         for flags in [
             [other, "--jobs=3", "--live-growth"],
@@ -291,6 +299,7 @@ fn wrong_version_stops_before_owner_and_mode_requires_executable() {
         Mode::LiveGrowth,
         Mode::Rebuild,
         Mode::TreeOutputs,
+        Mode::TreeShards,
     ] {
         let root = Scratch::new(temp.path()).unwrap();
         let error = run_scenario(root.path(), &owner, &bazel, 3, mode).unwrap_err();

@@ -51,10 +51,10 @@ service=native/service/target/debug/forge-service
 "$replay" run "$service" "$BAZEL" --live-growth
 "$replay" run "$service" "$BAZEL" --rebuild
 "$replay" run "$service" "$BAZEL" --jobs=1 --tree-outputs
+"$replay" run "$service" "$BAZEL" --tree-shards
 ```
 
-Pass `--jobs=1` for the serialized control. Pass `--jobs=3` to select the
-default three-job run explicitly.
+Pass `--jobs=1` for the serialized control. Pass `--jobs=3` to select three jobs explicitly.
 Select at most one mode in addition to the optional jobs flag.
 
 | Mode | Scenario |
@@ -65,16 +65,27 @@ Select at most one mode in addition to the optional jobs flag.
 | `--weighted-growth` | Stops the original fleet to append a weight-two triple, then exercises moved outputs through an owner outage and repair. [Growth guide](GROWTH.md) |
 | `--live-growth` | Appends a triple while the original fleet stays up. A direct ByteStream canary checks a moved bundle on one router connection before and after activation and during a new-owner outage. The mode ends with a strict reopen. [Growth guide](GROWTH.md) |
 | `--rebuild` | A strict cluster replaces a failed mirror. The fixture checks the old and new owner pins and materializes cached outputs with the replacement as the affected group's only live owner. [Rebuild guide](../../../../docs/BAZEL_REBUILD.md) |
-| `--tree-outputs` | One strict three-owner group serves a declared directory artifact and its downstream consumer. Defaults to one job. Only this mode supplies `FORGE_DIRECTORY_OUTPUTS=1` to the router and owners. |
+| `--tree-outputs` | One strict three-owner group serves a declared directory artifact and its downstream consumer. |
+| `--tree-shards` | The same replay uses two equal, strict three-owner groups. Offline checks verify the assigned copies and off-group absence before and after strict reopen. |
 
-The tree replay expects both actions to execute during control, cold, and
-edit, then both to hit the remote cache during warm and strict reopen.
+Both tree modes default to one job and set `FORGE_DIRECTORY_OUTPUTS=1` for the
+router and each owner. The tree replay expects both actions to execute during
+control, cold, and edit, then both to hit the remote cache during warm and
+strict reopen.
 Every phase checks the nested binary, zero-byte file, script mode, and
 downstream bytes against the fixture. After strict reopen the router must
 also return both revisions of both persisted actions. A final stopped-store
 check verifies the original and edited Tree descriptors, embedded directory
-links, and file payloads on each mirror. The empty file uses the implicit
-empty CAS blob. The replay covers process restart on one Linux host.
+links, and file payloads on each assigned mirror. The empty file uses the
+implicit empty CAS blob. The two-group replay also requires at least one Tree
+descriptor and nonempty descendant to land in different groups. It verifies
+exactly three stored copies of each nonempty closure object by comparing the
+assigned owners' bytes and checking the other owners' stopped indexes for
+absence. Embedded children are authenticated through the Tree. A result that
+also publishes the separate Directory form requires its root and child
+objects on their own assigned triples. The two audits bracket a strict
+restart with the same owner identities and ordered ports. These replays
+cover process restart on one Linux host.
 
 The runner checks the Bazel version before starting Forge services on
 `127.0.0.1`. It uses a private, mode-0700 scratch directory for the stores,

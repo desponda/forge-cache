@@ -39,6 +39,7 @@ pub(crate) enum Mode {
     LiveGrowth,
     Rebuild,
     TreeOutputs,
+    TreeShards,
 }
 
 pub(crate) fn run(owner: &Path, bazel: &Path, jobs: u8, mode: Mode) -> Result<()> {
@@ -213,7 +214,7 @@ fn run_scenario(root: &Path, owner: &Path, bazel: &Path, jobs: u8, mode: Mode) -
     for name in ["home", "tmp"] {
         fs::create_dir(root.join(name)).map_err(|e| format!("create {name}: {e}"))?;
     }
-    if mode == Mode::TreeOutputs {
+    if matches!(mode, Mode::TreeOutputs | Mode::TreeShards) {
         crate::tree_fixture::fixture(root).map_err(|error| error.to_string())?;
     } else {
         evidence::create_fixture(root)?;
@@ -254,7 +255,9 @@ fn run_scenario(root: &Path, owner: &Path, bazel: &Path, jobs: u8, mode: Mode) -
         #[cfg(target_os = "linux")]
         Mode::Rebuild => crate::replacement::run(root, owner, bazel, jobs),
         #[cfg(target_os = "linux")]
-        Mode::TreeOutputs => crate::tree_runner::run(root, owner, bazel, jobs),
+        Mode::TreeOutputs | Mode::TreeShards => {
+            crate::tree_runner::run(root, owner, bazel, jobs, mode == Mode::TreeShards)
+        }
         #[cfg(not(target_os = "linux"))]
         _ => Err(LINUX_REPLAYS.into()),
     }
