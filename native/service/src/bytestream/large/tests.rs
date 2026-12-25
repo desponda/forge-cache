@@ -4,7 +4,10 @@ use crate::{
     bytestream::{Budget, OBJECT_LIMIT},
     cas_dir::Dir,
     incoming::preserve_request_errors,
-    wire::google::bytestream::{WriteRequest, byte_stream_server::ByteStreamServer},
+    wire::google::bytestream::{
+        ReadRequest, WriteRequest,
+        byte_stream_server::{ByteStream, ByteStreamServer},
+    },
 };
 use http_body_util::StreamBody;
 use hyper::body::Frame;
@@ -241,10 +244,16 @@ fn cancelled_read_body_holds_transfer_permit_while_a_chunk_job_is_pending() {
             let transfers = cache.transfers.clone();
             let capacity = transfers.available_permits();
             let permit = transfers.clone().try_acquire_owned().unwrap();
-            let mut body = read(&cache, key, SIZE as u64, 0..SIZE, permit)
-                .await
-                .unwrap()
-                .into_inner();
+            let mut body = read(
+                &cache,
+                key,
+                SIZE as u64,
+                0..LARGE_READ_BUFFER_LIMIT + 1,
+                permit,
+            )
+            .await
+            .unwrap()
+            .into_inner();
             assert_eq!(transfers.available_permits(), capacity - 1);
 
             // Hold the only worker after headers and before polling the body.
@@ -274,21 +283,39 @@ fn cancelled_read_body_holds_transfer_permit_while_a_chunk_job_is_pending() {
 }
 
 #[tokio::test]
-async fn buffered_large_range_frame_retains_transfer_after_response_cancellation() {
+async fn four_buffered_large_ranges_return_one_slot_after_the_last_slice_drops() {
     let dir = Dir::new();
     let (store, key) = seeded_store(&dir);
-    let cache = Cache::new(store);
+    let mut cache = Cache::new(store);
+    cache.staging = Some(Budget::open(&dir.0).unwrap());
     let transfers = &cache.transfers;
-    let capacity = transfers.available_permits();
-    let permit = transfers.clone().try_acquire_owned().unwrap();
-    let mut body = timeout(
-        DEADLINE,
-        read(&cache, key, SIZE as u64, 0..LARGE_READ_BUFFER_LIMIT, permit),
-    )
+    let waiters = &cache.transfer_waiters;
+    let wait_capacity = waiters.available_permits();
+    assert_eq!(transfers.available_permits(), 4);
+    let resource = format!(
+        "blobs/{:x}/{SIZE}",
+        sha2::digest::Output::<Sha256>::from(key)
+    );
+    let start = |offset| {
+        ByteStream::read(
+            &cache,
+            Request::new(ReadRequest {
+                resource_name: resource.clone(),
+                read_offset: offset as i64,
+                read_limit: LARGE_READ_BUFFER_LIMIT as i64,
+            }),
+        )
+    };
+    let tail = SIZE - LARGE_READ_BUFFER_LIMIT;
+    let (one, two, three, four) = timeout(DEADLINE, async {
+        tokio::try_join!(start(0), start(tail), start(0), start(tail))
+    })
     .await
     .unwrap()
-    .unwrap()
-    .into_inner();
+    .unwrap();
+    assert_eq!(transfers.available_permits(), 0);
+
+    let mut body = one.into_inner();
     let first = timeout(DEADLINE, body.next())
         .await
         .unwrap()
@@ -299,10 +326,44 @@ async fn buffered_large_range_frame_retains_transfer_after_response_cancellation
     let slice = first.data.slice(..1);
     drop(first);
     drop(body);
-    assert_eq!(transfers.available_permits(), capacity - 1);
+    assert_eq!(transfers.available_permits(), 0);
     assert_eq!(&slice[..], &[0]);
+
+    let mut waiting = std::pin::pin!(start(tail));
+    poll_fn(|cx| {
+        assert!(waiting.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert_eq!(waiters.available_permits(), wait_capacity - 1);
     drop(slice);
-    assert_eq!(transfers.available_permits(), capacity);
+    let mut recovered = timeout(DEADLINE, waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        transfers.available_permits(),
+        0,
+        "three siblings are still parked"
+    );
+    assert_eq!(waiters.available_permits(), wait_capacity);
+
+    let mut verified = 0;
+    timeout(DEADLINE, async {
+        while let Some(frame) = recovered.next().await {
+            let frame = frame.unwrap();
+            assert_eq!(frame.data.len(), FRAME);
+            assert!(frame.data.iter().all(|&byte| byte == 0));
+            verified += frame.data.len();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(verified, LARGE_READ_BUFFER_LIMIT);
+    assert_eq!(transfers.available_permits(), 1);
+    drop((two, three, four));
+    assert_eq!(transfers.available_permits(), 4);
 }
 
 #[tokio::test]
@@ -315,15 +376,21 @@ async fn buffered_large_range_refuses_headers_when_the_unrequested_tail_is_corru
         .open(dir.0.join("payload.v1.seg"))
         .unwrap();
     let tail = segment.metadata().unwrap().len() - 1;
-    segment.write_all_at(&[1], tail).unwrap();
-    let permit = cache.transfers.clone().try_acquire_owned().unwrap();
-    let error = timeout(DEADLINE, read(&cache, key, SIZE as u64, 0..1, permit))
-        .await
-        .unwrap()
-        .err()
-        .expect("owner opened a response before authenticating the full object");
-    assert_eq!(error.code(), Code::DataLoss);
-    assert_eq!(cache.transfers.available_permits(), 4);
+    for (corrupt_at, range) in [
+        (tail, 0..LARGE_READ_BUFFER_LIMIT),
+        (0, SIZE - LARGE_READ_BUFFER_LIMIT..SIZE),
+    ] {
+        segment.write_all_at(&[1], corrupt_at).unwrap();
+        let permit = cache.transfers.clone().try_acquire_owned().unwrap();
+        let error = timeout(DEADLINE, read(&cache, key, SIZE as u64, range, permit))
+            .await
+            .unwrap()
+            .err()
+            .expect("owner opened a response before authenticating the full object");
+        assert_eq!(error.code(), Code::DataLoss);
+        assert_eq!(cache.transfers.available_permits(), 4);
+        segment.write_all_at(&[0], corrupt_at).unwrap();
+    }
 }
 
 fn grpc_frame(request: WriteRequest) -> Frame<Bytes> {

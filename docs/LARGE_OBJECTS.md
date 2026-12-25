@@ -88,8 +88,10 @@ retain per-chunk metadata, and filesystem cache and index memory count
 toward host memory use. Large reads authenticate the whole object
 before returning bytes, even for a short or empty range. The direct
 owner retains up to 128 KiB of requested bytes from that request's
-authentication pass. Four active transfers can retain up to 512 KiB
-of these slices alongside verification buffers and manifest metadata.
+authentication pass. Four active transfers × 128 KiB caps the captured
+slice payload at 512 KiB. A scanning worker also has an extent of up
+to 256 KiB plus one CDC sentinel byte. Manifest metadata, protocol
+buffers, memory allocator overhead and filesystem cache are separate.
 The transfer stays charged while a response slice still owns the buffer.
 Larger requests stream through verified rereads of intersecting chunks.
 Both paths send frames up to 64 KiB.
@@ -98,6 +100,33 @@ workloads to measure throughput, tails and resource costs. The
 [paired grouped-sync replay](STREAMED_OWNER_COST.md#staged-transaction-group-sync)
 covers serial 16 MiB + 37 byte and 128 MiB uploads, with separate range
 and process-reopen phases.
+
+### Measure the small-range path
+
+In a disposable Linux guest with cached dependencies, set `TMPDIR` to a
+private ext4 directory. Use the same driver for both trusted local owner
+binaries, the same unused loopback port and alternating matched runs. For
+example, set `FORGE_CONTROL` and `FORGE_CANDIDATE` to their absolute paths,
+then run:
+
+```sh
+CARGO_BUILD_JOBS=1 cargo build --release --locked --offline \
+  --manifest-path native/service/Cargo.toml --example large-range-cost
+driver=native/service/target/release/examples/large-range-cost
+"$driver" "$FORGE_CONTROL" 19341 head idle
+"$driver" "$FORGE_CANDIDATE" 19341 head idle
+"$driver" "$FORGE_CANDIDATE" 19341 tail idle
+"$driver" "$FORGE_CONTROL" 19341 tail idle
+```
+
+Repeat for `pair` and record the two overlapping calls separately.
+Use `whole` against both binaries as the full-download control.
+The `historical` shape requests 256 KiB plus 37 bytes and exercises the
+streamed path. Add `--duplicate-before-read` to both historical commands
+to reproduce the earlier upload prelude. Check matching object digest,
+offset, length and load in the receipts before comparing headers,
+first data, verified completion and process read counters. Strict reopen
+resets process state. OS page cache remains uncontrolled.
 
 ## Recover a stopped owner
 

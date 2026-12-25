@@ -409,11 +409,15 @@ mod tests {
             (0..1, head[..1].to_vec()),
             (SIZE - 1..SIZE, TAIL[TAIL.len() - 1..].to_vec()),
             (SIZE..SIZE, Vec::new()),
-            (EARLY - 5..EARLY + 7, [&head[EARLY - 5..], &[7; 7]].concat()),
             (
-                EARLY + MAX_CHUNK - 5..EARLY + 2 * MAX_CHUNK - 5,
-                vec![7; MAX_CHUNK],
+                0..LARGE_READ_BUFFER_LIMIT,
+                [head.as_slice(), &vec![7; LARGE_READ_BUFFER_LIMIT - EARLY]].concat(),
             ),
+            (
+                SIZE - LARGE_READ_BUFFER_LIMIT..SIZE,
+                [&vec![8; LARGE_READ_BUFFER_LIMIT - TAIL.len()][..], &TAIL].concat(),
+            ),
+            (EARLY - 5..EARLY + 7, [&head[EARLY - 5..], &[7; 7]].concat()),
             (
                 EARLY + MAX_CHUNK - 5..EARLY + MAX_CHUNK + LARGE_READ_BUFFER_LIMIT - 5,
                 vec![7; LARGE_READ_BUFFER_LIMIT],
@@ -425,11 +429,6 @@ mod tests {
                 fixture
                     .store
                     .large_read_buffered_while(fixture.key, SIZE as u64, range, || true);
-            if expected.len() > LARGE_READ_BUFFER_LIMIT {
-                assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
-                assert_eq!(read_cost::take(), (0, 0));
-                continue;
-            }
             assert_eq!(result.unwrap().unwrap(), expected);
             assert_eq!(
                 read_cost::take(),
@@ -437,6 +436,26 @@ mod tests {
                 "buffering must avoid the delivery reread"
             );
         }
+
+        let wider = 0..LARGE_READ_BUFFER_LIMIT + 1;
+        assert_eq!(
+            fixture
+                .store
+                .large_read_buffered_while(fixture.key, SIZE as u64, wider.clone(), || true)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(read_cost::take(), (0, 0));
+        let mut streamed = fixture.range(wider.clone()).unwrap().unwrap();
+        assert_eq!(read_cost::take(), (4, EARLY + 2 * MAX_CHUNK + TAIL.len()));
+        assert_eq!(streamed.next_chunk().unwrap().unwrap(), head);
+        assert_eq!(
+            streamed.next_chunk().unwrap().unwrap(),
+            vec![7; wider.len() - EARLY]
+        );
+        assert!(streamed.next_chunk().unwrap().is_none());
+        assert_eq!(read_cost::take(), (2, EARLY + MAX_CHUNK));
 
         let mut full = fixture.range(0..SIZE).unwrap().unwrap();
         assert_eq!(read_cost::take(), (4, EARLY + 2 * MAX_CHUNK + TAIL.len()));
