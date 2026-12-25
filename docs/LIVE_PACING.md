@@ -34,9 +34,12 @@ an improvement to either change.
 
 Before pacing each moving inventory key, the worker checks for active
 foreground ByteStream writes, batch CAS updates or action updates on the
-bridged authority. If any are active, the worker sleeps once for 75 ms,
-even if the handlers are still active when it wakes. This delay and the
-pacing wait hold no transfer slot. The writer count is a scheduling hint.
+bridged authority. When writers are active it yields for 75 ms at most
+once per 250 ms, measured between the starts of successive turns.
+The timer spans all groups and pages. An earlier per-object delay would
+have cost over 40 minutes of requested sleep across 32,768 moving keys
+under continuous writes. No transfer slot is held during either the
+writer turn or the pacing wait. The writer count is a scheduling hint.
 
 The worker polls every 25 ms for up to two seconds to take one of the
 four shared transfer slots while leaving at least one free. At timeout
@@ -56,18 +59,33 @@ still acquires its own transport permit, so a foreground arrival can
 cause a check to refuse. Only clean misses are eligible for a write.
 
 The first two missing replicas may run together when more than two
-check slots and all four shared upload-body slots are free. The worker
-atomically reserves room for the pair and leaves two upload slots for
-foreground work after admission. The reserve probe briefly takes all
-four slots before returning two. A foreground try-acquire can refuse
-during that handoff. Every serial background write polls every 25 ms
+check slots and all four shared upload-body slots appear free. The
+first call takes one shared slot. The second uses one extra body permit
+owned by the live coordinator. Both borrow the same payload, leaving
+the other three shared upload slots available to foreground transfers.
+Admission rechecks the pool after taking the shared slot and yields
+if fewer than two remain. An older cancelled request holding the extra
+permit forces serial work, even across growth attempts. The extra slot
+can keep one more framed HTTP/2 request in flight. Every serial
+background write polls every 25 ms
 for up to two seconds to take one upload slot while leaving two free.
 At timeout it tries once to take one idle upload slot, even if it is the
 last one. If the final try fails, the copy fails with
 `RESOURCE_EXHAUSTED`. When the pair runs, a third missing replica waits
 for successful write and readback on both members of the pair. HTTP/2
 body accounting keeps outstanding upload bytes charged independently
-after cancellation.
+after cancellation. The coordinator keeps a weak reference to the
+shared charge until HTTP/2 releases its last DATA frame. A replacement
+walker cannot use another shared upload slot while that charge lives,
+including on the final admission attempt.
+
+If rollback drops the last handle to a destination, the channel
+watchdog continues checking any outstanding charge every three seconds.
+At 45 seconds from dispatch it retires the affected sockets. Only the
+transport can return the charge. Idle destinations drop immediately.
+An early owner refusal with a zero receive window reproduced a stuck
+slot through 52 seconds before this fix. The fixed path allowed a
+replacement upload using the same budget after the next deadline check.
 
 Each per-object data or verifier RPC uses the existing five-second
 per-owner deadline. A bad identity, corrupt content, wrong committed
@@ -116,6 +134,9 @@ Run the focused Linux checks from the repository root.
 ```sh
 CARGO_BUILD_JOBS=1 cargo test --offline --locked \
   --manifest-path native/service/Cargo.toml --bin forge-service \
+  frontend::owner:: -- --include-ignored
+CARGO_BUILD_JOBS=1 cargo test --offline --locked \
+  --manifest-path native/service/Cargo.toml --bin forge-service \
   frontend::cluster::live::copy
 CARGO_BUILD_JOBS=1 cargo test --offline --locked \
   --manifest-path native/service/Cargo.toml --bin forge-service \
@@ -132,8 +153,8 @@ retryable status, owner and cursor, and the shared deadline. The ignored
 destination calls under a fixed loopback delay. It isolates destination
 scheduling.
 
-`3be108e` is the historical serial control. `e16939b` keeps the serial
-walker and shares the candidate's live inventory retry rule. An
+`3be108e` is the historical serial control. `e16939b` and the refreshed
+`60e9799` keep the serial walker and share the live inventory retry rule. An
 end-to-end comparison against that control measures the combined effect
 of the candidate's pacing, writer delay, admission and destination
 overlap. Use the same seed, placement, service flags and volume
@@ -144,5 +165,7 @@ Repeat separately for three-ack and two-ack operation. Record time from
 append submission to publication, foreground progress and p99 during
 verified copy activity, refusals, repair convergence, and block and
 network traffic. Keep the per-owner byte audit and generation checks as
-acceptance criteria. Single-host results leave the
+acceptance criteria. The [wide replay](GROWTH_TRIALS.md#wide-three-pair-replay)
+records all six completed runs and the earlier interrupted attempts.
+Single-host results leave the
 [production gates](PRODUCTION.md#evidence-required-before-release) open.

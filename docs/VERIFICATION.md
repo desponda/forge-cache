@@ -807,6 +807,13 @@ This evidence covers trusted loopback and process loss only.
 
 For persistent-volume replay, follow the [seven-guest append and cold per-owner audit](GUEST_EXPANSION.md). Preserve the recorded pre-publication progress predicate and verify both the retained copies on the original group and the expected final placement. Use the [scale sweep](GUEST_SCALE.md) for matched fixed-placement trials and the client calibration and phase accounting commands. These checks exercise virtual disks on one physical host.
 
+Use the [paired growth runner](GROWTH_TRIALS.md) with a fresh volume set for each trial. Exercise its cold placement oracle and launcher failure paths from the repository root.
+
+    cargo test --locked --offline --manifest-path native/service/Cargo.toml --example growth-trials
+    sh test/guest/growth-trials/test-run-pairs.sh
+
+The live growth process tests kill the authority with an overlapping destination copy and new two-copy debt. The router recovery tests overlap an authority outage with owner loss and check live edges and independent cached reads. Keep those process checks separate from timing trials.
+
 ### Weighted growth
 
 On Linux, run the [sharded mirrors](#sharded-mirrors) fixture for the nine-owner case. It checks independent vectors for weights 1, 1, 2. Two old groups each release 16,384 of their 32,768 partitions. The fixture scans 14 source rows and copies four distinct objects totaling 19 logical bytes to each of three members. Two objects exist on only one source apiece. Verify placement directly on all nine endpoints, restart twice, rebuild one member of an original group and one member of the new group, and recheck actions.

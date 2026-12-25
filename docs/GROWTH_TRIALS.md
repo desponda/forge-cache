@@ -165,6 +165,72 @@ per-RPC copy overlap timestamps. A failed phase can leave a partial
 capture and staged volumes. Start any repeat in a new directory with a
 fresh volume set.
 
+## Wide three-pair replay
+
+Use the commands above with `wide`. This Linux ARM64 guest run used
+Rust 1.101.0, locked release builds with `guest-lab`, kernel
+`7.3.9-0-virt`, one router and six owners. Each guest had its own
+768 MiB ext4 volume backed by a disposable APFS clone. All seven ran on
+one physical machine. There were 126 distinct guest boots.
+
+The serial control `60e9799` and candidate `1c35ada` share the bounded
+inventory retry. The candidate changes writer pacing, transfer admission
+and copy concurrency together. Its timing predates the detached-channel
+watchdog fix. The service SHA-256 values recorded by the runner were
+`5625e5646f4f93cc7b1106a8453a62c849f171582f466e303835401863a7c408`
+and `fbd22f4179659c4b5f137b4c16b6ef800ddd35ef5c8949cb840baa1618ad01a8`
+respectively.
+
+| Run | Append to publication (s) | Read p99 (ms) | Write p99 (ms) | 512 writes (ms) | Cold verify (ms) | Owner block bytes written | Owner process bytes written |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| u1 | 63.82 | 50.77 | 222.21 | 6105 | 2917 | 1,857,298,432 | 1,768,366,080 |
+| p1 | 55.11 | 41.04 | 223.04 | 6340 | 2911 | 1,857,765,376 | 1,768,534,016 |
+| p2 | 54.10 | 40.14 | 253.67 | 6357 | 2917 | 1,857,769,472 | 1,768,521,728 |
+| u2 | 63.72 | 46.67 | 234.45 | 6150 | 2946 | 1,857,650,688 | 1,768,464,384 |
+| u3 | 65.09 | 52.62 | 243.95 | 6122 | 2916 | 1,857,257,472 | 1,768,464,384 |
+| p3 | 55.08 | 38.90 | 239.55 | 6346 | 2871 | 1,857,359,872 | 1,768,378,368 |
+
+Take the median of the three ratios within matched pairs. Publication
+time fell 15.1% with a reduction of 8.71 to 10.01 seconds in each pair.
+All three read p99 values improved. Foreground uploads took 3.7% longer
+at the paired median. Write p99 rose by 0.83 and 19.22 ms in pairs 1
+and 2, then fell by 4.40 ms in pair 3. Each run included 64 foreground
+read RPCs and 32 write RPCs. The small samples limit tail estimates.
+The background schedule can make writes slower even while capacity comes
+online sooner. The block counter rose by 100 to 456 KiB per pair. It
+includes foreground traffic and filesystem work on all six owners.
+
+All 512 foreground writes succeeded and read back in each run. After
+64 later writes, 2,624 objects passed routed verification both before and
+after reboot. Direct checks per run found 2,597 hits on each original
+owner and 1,349 on each new owner. The remaining 27 and 1,275 lookups
+per owner respectively missed as expected. The inventory encountered
+2,514–2,518 objects, of which 1,302–1,303 moved. Each run wrote exactly
+3,153 destination copies. There were three bridge retries during `p1`
+expansion and zero bridge drops across all phases.
+
+### Earlier controls and failure recovery
+
+Two earlier wide runs stopped during expansion of the second serial
+trial. The instrumented repeat recorded `UNAVAILABLE` with `store busy`
+on the source inventory. The first lacked this diagnostic. Neither run
+contributes a timing ratio. Each retained all 2,560 acknowledged objects
+through cold reopen of generation 1 and direct verification on every
+source owner. Retrying with `46606c7` on the partially populated volumes
+published generation 2. Of 3,966 required destination copies, one run
+reused 807 and wrote 3,159, the other reused 852 and wrote 3,114. Cold
+audits verified the original copies, 1,322 hits per new owner and the
+remaining 1,238 misses per new owner.
+
+An intermediate wide comparison of `e16939b` with `5b13d80` completed
+three pairs. Serial publication took 65.42, 62.31 and 62.01 seconds.
+Overlapped publication took 55.24, 54.66 and 53.77 seconds, down 13.3%
+at the paired median. That policy delayed each moving key while writers
+were active and shared outbound slots with foreground requests. It was
+superseded after tests showed the risk to foreground admission and
+to the running time of large inventories. The later results above keep
+the write slowdown visible.
+
 ## Saved three-pair replay
 
 Each measured run seeded 512 objects, verified 128 foreground objects,

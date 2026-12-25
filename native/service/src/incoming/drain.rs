@@ -64,6 +64,10 @@ impl Pending {
         });
     }
 
+    pub fn is_live(&self) -> bool {
+        self.0.iter().any(|entry| entry.permit.strong_count() != 0)
+    }
+
     pub fn expired(&self) -> bool {
         self.0
             .iter()
