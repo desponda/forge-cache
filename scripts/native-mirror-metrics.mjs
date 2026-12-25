@@ -98,7 +98,7 @@ for (let group = 0; group < 2; ++group) {
       expected.set(key(name, group, peer), 0);
     }
   }
-  for (const name of ['degraded_write_items', 'repair_completions', 'repair_failures']) expected.set(key(name, group), 0);
+  for (const name of ['degraded_write_items', 'repair_completions', 'repair_failures', 'repair_transfer_deferrals']) expected.set(key(name, group), 0);
 }
 const bump = (name, group, peer, count = 1) => {
   const entry = key(name, group, peer);
@@ -128,7 +128,7 @@ async function scrape(router) {
     result.set(label, Number(entry[3]));
   }
   assert.equal(result.size, expected.size);
-  assert.equal(families.size, 7);
+  assert.equal(families.size, 8);
   return result;
 }
 

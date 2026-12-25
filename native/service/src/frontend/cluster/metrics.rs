@@ -28,6 +28,7 @@ pub(super) struct Group {
     pub(super) degraded_write_items: Counter,
     pub(super) repair_completions: Counter,
     pub(super) repair_failures: Counter,
+    pub(super) repair_transfer_deferrals: Counter,
 }
 
 pub(super) struct Metrics(Vec<Group>);
@@ -86,6 +87,12 @@ impl Metrics {
             "Background repair attempts that failed.",
             |g| &g.repair_failures,
         )?;
+        self.groups(
+            out,
+            "repair_transfer_deferrals",
+            "Paced background jobs deferred for transfer capacity.",
+            |g| &g.repair_transfer_deferrals,
+        )?;
         Ok(())
     }
 
@@ -138,6 +145,7 @@ mod tests {
         metrics.0[7].peers[2].read_attempts.add(1);
         metrics.0[7].peers[2].read_selected_items.add(3);
         metrics.0[7].repair_completions.add(2);
+        metrics.0[7].repair_transfer_deferrals.add(5);
         let mut report = String::new();
         metrics.render(&mut report).unwrap();
         assert_eq!(
@@ -145,19 +153,20 @@ mod tests {
                 .lines()
                 .filter(|line| line.starts_with("# TYPE"))
                 .count(),
-            7
+            8
         );
         assert_eq!(
             report.lines().filter(|line| !line.starts_with('#')).count(),
-            120
+            128
         );
         // Each sample can grow by at most 19 digits as its counter advances.
-        assert!(report.len() + 120 * 19 <= crate::frontend::metrics_http::MAX_REPORT_BYTES);
+        assert!(report.len() + 128 * 19 <= crate::frontend::metrics_http::MAX_REPORT_BYTES);
         assert!(report.contains("forge_mirror_read_attempts_total{group=\"7\",peer=\"2\"} 1\n"));
         assert!(
             report.contains("forge_mirror_read_selected_items_total{group=\"7\",peer=\"2\"} 3\n")
         );
         assert!(report.contains("forge_mirror_repair_completions_total{group=\"7\"} 2\n"));
+        assert!(report.contains("forge_mirror_repair_transfer_deferrals_total{group=\"7\"} 5\n"));
         assert!(report.contains("forge_mirror_read_attempts_total{group=\"6\",peer=\"2\"} 0\n"));
         assert!(report.contains("forge_mirror_repair_completions_total{group=\"6\"} 0\n"));
     }

@@ -1,6 +1,8 @@
 #[allow(dead_code)] // Reuse the bounded server lifecycle and private directories.
 #[path = "../ram-load/local.rs"]
 mod local;
+#[path = "pressure.rs"]
+mod pressure;
 #[allow(dead_code)] // Reuse direct-child cleanup and bounded status output.
 #[path = "../growth-load/process.rs"]
 mod process;
@@ -27,7 +29,7 @@ use tokio::{
 use traffic::{BYTES, Blob, LANES, SEED};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const USAGE: &str = "rejoin-load FORGE_SERVICE [--quick | --isolation]";
+const USAGE: &str = "rejoin-load FORGE_SERVICE [--quick | --isolation | --pressure]";
 const OWNER_COUNT: usize = 6;
 const RETURNING_OWNER: usize = 0;
 const SECOND_RETURNING_OWNER: usize = 3;
@@ -564,6 +566,7 @@ async fn run_isolation(binary: &Path) -> Result<()> {
 enum Profile {
     Traffic(usize),
     Isolation,
+    Pressure,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -577,6 +580,7 @@ pub async fn main() -> Result<()> {
         [binary] => (binary, Profile::Traffic(32)),
         [binary, quick] if quick == "--quick" => (binary, Profile::Traffic(8)),
         [binary, isolation] if isolation == "--isolation" => (binary, Profile::Isolation),
+        [binary, pressure] if pressure == "--pressure" => (binary, Profile::Pressure),
         _ => return Err(USAGE.into()),
     };
     let binary = PathBuf::from(binary).canonicalize()?;
@@ -592,6 +596,7 @@ pub async fn main() -> Result<()> {
             match profile {
                 Profile::Traffic(calls) => run(&binary, calls).await,
                 Profile::Isolation => run_isolation(&binary).await,
+                Profile::Pressure => pressure::run(&binary).await,
             }
         }) => result.map_err(|_| "rejoin-load run deadline exceeded")?,
     }

@@ -454,10 +454,6 @@ impl Cluster {
         self.placement.route(key)
     }
 
-    fn peers(&self, key: &[u8; 32]) -> &[Frontend] {
-        &self.shards[self.shard(key)]
-    }
-
     fn transport(&self) -> &Frontend {
         &self.shards[0][0]
     }

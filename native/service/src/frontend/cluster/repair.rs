@@ -4,16 +4,36 @@ use crate::bytestream::transfer;
 use crate::frontend::{Frontend, stream::Upload};
 use forge_service::store::OBJECT_LIMIT;
 use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Code, Status};
 
-pub(super) async fn repair(peers: &[Frontend], key: [u8; 32], size: u64) -> Result<usize, Status> {
-    let [first, _, _] = peers else {
-        return Err(Status::invalid_argument("expected three replicas"));
-    };
+pub(super) async fn repair(
+    peers: &[Frontend; 3],
+    key: [u8; 32],
+    size: u64,
+) -> Result<usize, Status> {
+    let first = &peers[0];
+    let permit = transfer(&first.transfers, &first.transfer_waiters).await?;
+    copy_verified(peers, key, size, permit).await
+}
+
+/// Reserve one buffer only when at least one more slot is available.
+/// An atomic pair acquisition avoids racing a foreground arrival between
+/// a capacity check and an acquire. Never join the foreground wait queue.
+pub(super) fn background_permit(slots: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
+    let mut pair = slots.clone().try_acquire_many_owned(2).ok()?;
+    pair.split(1)
+}
+
+pub(super) async fn copy_verified(
+    peers: &[Frontend; 3],
+    key: [u8; 32],
+    size: u64,
+    permit: OwnedSemaphorePermit,
+) -> Result<usize, Status> {
     if size > OBJECT_LIMIT as u64 {
         return Err(Status::invalid_argument("blob exceeds owner limit"));
     }
-    let permit = transfer(&first.transfers, &first.transfer_waiters).await?;
     let mut source = None;
     let mut missing = Vec::new();
     let mut bytes = Vec::with_capacity(size as usize);
@@ -43,4 +63,27 @@ pub(super) async fn repair(peers: &[Frontend], key: [u8; 32], size: u64) -> Resu
         check_peer(peer, key, size).await?;
     }
     Ok(missing.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repair_never_uses_the_last_slot_or_waits_for_a_transfer() {
+        for used in 0..=4 {
+            let slots = Arc::new(Semaphore::new(4));
+            let active = slots.try_acquire_many(used).unwrap();
+            let repair = background_permit(&slots);
+            assert_eq!(repair.is_some(), used <= 2);
+            let remaining = 4 - used as usize - usize::from(repair.is_some());
+            assert_eq!(slots.available_permits(), remaining);
+            if repair.is_some() {
+                let _foreground = slots.try_acquire().unwrap();
+            }
+            drop(repair);
+            drop(active);
+            assert_eq!(slots.available_permits(), 4);
+        }
+    }
 }

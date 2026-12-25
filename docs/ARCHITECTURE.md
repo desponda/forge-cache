@@ -15,6 +15,8 @@ flowchart TD
 
 [Repair scheduling](REJOIN_ISOLATION.md) keeps a retry deadline per group. Ready groups lead the next page, while the worker retains the same per-item pacing and one-job limit. A slow active transfer or a page consisting entirely of unavailable groups can still delay unrelated work.
 
+[Repair admission](decisions/0013-repair-completion.md#foreground-transfer-admission) takes one of four shared transfer slots only when at least two are free. The worker never queues behind uploads. [Mirror counters](MIRROR_METRICS.md) distinguish capacity deferrals from failed attempts.
+
 [Repair recovery](decisions/0013-repair-completion.md) retains only the first verified payload. The worker completes verified obligations from a single page in one immediate transaction. Foreground writes still record obligations before acknowledging.
 
 The authority can [ask trusted owners to verify action dependencies](decisions/0011-owner-verification.md) in place. Each successful check covers one exact digest and length for one operation. The authority still owns mutable action state. Data reads continue to verify received bytes.

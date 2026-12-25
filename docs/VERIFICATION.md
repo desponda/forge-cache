@@ -1,5 +1,7 @@
 # Verification and benchmark protocol
 
+On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test recovery_transfers --example rejoin-load --bin forge-service` and the [foreground repair workload](REJOIN_PRESSURE.md). Verify progress while two uploads hold slots, deferral with three held, and every copy after completion.
+
 On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --bin forge-service --test recovery_progress --example rejoin-load` before the [repair isolation comparison](REJOIN_ISOLATION.md). Confirm the exact remaining digests and lengths across router restarts.
 
 Run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --lib --test rejoin_concurrent --test edge_debt_batch --test edge_debt_live --test outage_scrub --example rejoin-load -- --show-output` on Linux. Check the completion test output for index write bytes and sync calls. Follow the [restart load procedure](REJOIN_LOAD.md) to measure acknowledgement rates and inspect all assigned copies.
