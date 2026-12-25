@@ -2,6 +2,18 @@
 
 ## Shared metadata
 
+Run the [owner identity and placement checks](QUORUM_HEALTH.md) and the
+[two endpoint drills](../native/service/examples/quorum-drill/ENDPOINT.md).
+Check both the process result and the evidence for the interrupted and
+reissued read. The controller must reject an unexpected response,
+connection count or unverified prefix. These drills run on loopback.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test catalog_presence --test quorum_contract \
+  --example quorum-drill --example quorum-probe
+```
+
 Use the [catalog checks and recovery commands](QUORUM.md#reproduce) for
 the fixed three-voter profile. CI runs the in-process transaction fixtures,
 real router and owner tests, guest configuration refusals, evidence readers
@@ -209,6 +221,10 @@ On Linux run `CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path n
 On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test recovery_transfers --example rejoin-load --bin forge-service` and the [foreground repair workload](REJOIN_PRESSURE.md). Verify progress while two uploads hold slots, deferral with three held, and every copy after completion.
 
 On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --bin forge-service --test recovery_progress --example rejoin-load` before the [repair isolation comparison](REJOIN_ISOLATION.md). Confirm the exact remaining digests and lengths across router restarts.
+
+Use the [scrub checks](SCRUB.md#verification) to verify the exact busy-owner
+retry, unchanged peer cursors and single-attempt reconciliation. Keep the
+quota-limited repair worker live while checking the partial inventory.
 
 Run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --lib --test rejoin_concurrent --test edge_debt_batch --test edge_debt_live --test outage_scrub --example rejoin-load -- --show-output` on Linux. Check the completion test output for index write bytes and sync calls. Follow the [restart load procedure](REJOIN_LOAD.md) to measure acknowledgement rates and inspect all assigned copies.
 

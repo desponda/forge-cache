@@ -277,6 +277,47 @@ pub(crate) async fn status(file: &str) -> Result<()> {
     Ok(())
 }
 
+/// Never label a set of probe results with a different placement. Ordinary
+/// publications move the catalog revision, so fence the CONFIG key itself.
+async fn observe(file: &str) -> Result<(bool, serde_json::Value)> {
+    let catalog = open(file, Role::Operator).await?;
+    let start = catalog.snapshot(&[]).await?;
+    let epoch = &start.epoch;
+    let routes = &epoch.routes;
+    let (full, groups, destination) =
+        super::super::health::observe(&routes.current, &catalog.base.groups, routes.next.as_ref())
+            .await?;
+    let (end, repairs) = catalog.repair_snapshot().await?;
+    if end.epoch.revision != epoch.revision {
+        return Err("catalog placement changed during owner probes, retry quorum-health".into());
+    }
+    Ok((
+        full,
+        serde_json::json!({
+            "schema": "forge-quorum-health-v1",
+            "state": if routes.next.is_some() { "copying" } else { "active" },
+            "revision": epoch.revision,
+            "generation": routes.current.generation,
+            "acks": if catalog.base.two_copy { 2 } else { 3 },
+            "repairs": repairs,
+            "groups": groups,
+            "destination": destination,
+        }),
+    ))
+}
+
+pub(crate) async fn health(file: &str) -> Result<()> {
+    use std::io::Write;
+    let (full, report) = tokio::time::timeout(std::time::Duration::from_secs(20), observe(file))
+        .await
+        .map_err(|_| "quorum-health exceeded its 20 second deadline")??;
+    writeln!(std::io::stdout().lock(), "{report}")?;
+    if !full {
+        return Err("one or more owners failed their capability probe".into());
+    }
+    Ok(())
+}
+
 pub(crate) enum Operation {
     Prepare,
     Grow,
