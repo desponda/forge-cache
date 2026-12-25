@@ -6,23 +6,56 @@ use crate::{
 };
 use std::sync::Arc;
 use tokio::sync::Semaphore;
-use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status, metadata::MetadataMap};
 
 // Existing wire response for a read that lost the race with a writer.
 // The live walker may repeat only this non-mutating operation.
 pub(crate) const STORE_BUSY: &str = "store busy";
+pub(crate) const LARGE_INVENTORY: &str = "x-forge-large-inventory-v1";
+pub(crate) const LARGE_INVENTORY_VERSION: &str = "1";
+
+#[derive(Clone, Copy)]
+pub(crate) enum Profile {
+    Standard,
+    Large,
+}
+
+impl Profile {
+    pub(crate) fn accepts(self, metadata: &MetadataMap) -> bool {
+        let values = metadata.get_all(LARGE_INVENTORY);
+        let mut values = values.iter();
+        let value = values.next();
+        match self {
+            Self::Standard => value.is_none(),
+            Self::Large => {
+                value.is_some_and(|value| value == LARGE_INVENTORY_VERSION)
+                    && values.next().is_none()
+            }
+        }
+    }
+
+    pub(crate) fn object_limit(self) -> u64 {
+        use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
+        match self {
+            Self::Standard => OBJECT_LIMIT as u64,
+            Self::Large => LARGE_OBJECT_LIMIT as u64,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Catalog {
     cache: Cache,
     budget: Arc<Semaphore>,
+    profile: Profile,
 }
 
 impl Catalog {
-    pub(crate) fn new(cache: Cache) -> Self {
+    pub(crate) fn new(cache: Cache, profile: Profile) -> Self {
         Self {
             cache,
             budget: Arc::new(Semaphore::new(1)),
+            profile,
         }
     }
 }
@@ -37,6 +70,9 @@ impl Migration for Catalog {
             return Err(Status::failed_precondition(
                 "expected a pinned migration request",
             ));
+        }
+        if !self.profile.accepts(request.metadata()) {
+            return Err(Status::failed_precondition("inventory profile mismatch"));
         }
         let cursor = request.into_inner().after;
         let after = if cursor.is_empty() {
@@ -53,7 +89,8 @@ impl Migration for Catalog {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted("inventory busy"))?;
-        self.cache
+        let mut response = self
+            .cache
             .run(move |db| {
                 let _slot = slot;
                 let page = db
@@ -78,7 +115,14 @@ impl Migration for Catalog {
                     more: page.more,
                 })
             })
-            .await
+            .await?;
+        if matches!(self.profile, Profile::Large) {
+            response.metadata_mut().insert(
+                LARGE_INVENTORY,
+                tonic::metadata::MetadataValue::from_static(LARGE_INVENTORY_VERSION),
+            );
+        }
+        Ok(response)
     }
 }
 
@@ -216,7 +260,7 @@ mod tests {
     async fn require_pinned_requests_and_bound_work() {
         let dir = Dir::new();
         let cache = Cache::new(Store::open(&dir.0, 4096, 16, 32).unwrap());
-        let catalog = Catalog::new(cache);
+        let catalog = Catalog::new(cache, Profile::Standard);
         let request = |n| {
             let mut r = Request::new(ListRequest { after: vec![1; n] });
             r.metadata_mut()
@@ -240,6 +284,46 @@ mod tests {
         drop(slot);
         let page = catalog.list_cas(request(0)).await.unwrap().into_inner();
         assert!(!page.more && page.entries.is_empty());
+        let mut marked = request(0);
+        marked.metadata_mut().insert(
+            "x-forge-large-inventory-v1",
+            tonic::metadata::MetadataValue::from_static("1"),
+        );
+        assert_eq!(
+            catalog.list_cas(marked).await.unwrap_err().code(),
+            Code::FailedPrecondition
+        );
+    }
+
+    #[tokio::test]
+    async fn dedicated_large_catalog_requires_and_returns_its_profile() {
+        let dir = Dir::new();
+        let store = Store::open_large(&dir.0, 4096, 16, 32, false).unwrap();
+        let catalog = Catalog::new(Cache::new(store), Profile::Large);
+        let request = |markers: &[&'static str]| {
+            let mut request = Request::new(ListRequest::default());
+            request
+                .metadata_mut()
+                .insert(incoming::REPLICA, "checked".parse().unwrap());
+            for marker in markers {
+                request
+                    .metadata_mut()
+                    .append("x-forge-large-inventory-v1", marker.parse().unwrap());
+            }
+            request
+        };
+        for markers in [&[][..], &["0"][..], &["1", "1"][..]] {
+            assert_eq!(
+                catalog.list_cas(request(markers)).await.unwrap_err().code(),
+                Code::FailedPrecondition
+            );
+        }
+        let response = catalog.list_cas(request(&["1"])).await.unwrap();
+        let metadata = response.metadata().get_all("x-forge-large-inventory-v1");
+        let mut markers = metadata.iter();
+        assert_eq!(markers.next().unwrap(), "1");
+        assert!(markers.next().is_none());
+        assert!(response.get_ref().entries.is_empty());
     }
 
     #[tokio::test]
@@ -263,7 +347,7 @@ mod tests {
         store.put_action(items[130].digest, 99, &[]).unwrap();
         store.put_action(action_only, 1, &[]).unwrap();
 
-        let catalog = Catalog::new(Cache::new(store));
+        let catalog = Catalog::new(Cache::new(store), Profile::Standard);
         let first = page(&catalog, &pin, &[]).await;
         let cursor = first.entries.last().unwrap().digest.clone();
         assert_eq!(cursor, items[128].digest);
@@ -320,7 +404,7 @@ mod tests {
             store.get_action(items[130].digest, 99).unwrap(),
             Some(Vec::new())
         );
-        let catalog = Catalog::new(Cache::new(store));
+        let catalog = Catalog::new(Cache::new(store), Profile::Standard);
 
         let next = page(&catalog, &pin, &cursor).await;
         let next_cursor = next.entries.last().unwrap().digest.clone();
@@ -349,7 +433,7 @@ mod tests {
         let pin = incoming::member_header(&wrong_id);
         wrong_id[0] ^= 1;
         let wrong = incoming::member_header(&wrong_id);
-        let catalog = Catalog::new(Cache::new(store));
+        let catalog = Catalog::new(Cache::new(store), Profile::Standard);
 
         for (owner, pins, cursor, code) in [
             (Some(&pin), vec![], &[][..], Code::FailedPrecondition),

@@ -764,6 +764,15 @@ async fn serve_owner(
     };
     let min_free_bytes = limit("FORGE_MIN_FREE_BYTES", 0)
         .map_err(|_| "FORGE_MIN_FREE_BYTES must be an unsigned byte count")?;
+    let large_inventory = match std::env::var_os("FORGE_LARGE_INVENTORY").as_deref() {
+        None => false,
+        Some(v) if v == "0" => false,
+        Some(v) if v == "1" => true,
+        _ => return Err("FORGE_LARGE_INVENTORY must be 0 or 1".into()),
+    };
+    if large_inventory && !std::env::var_os("FORGE_LARGE_BLOBS").is_some_and(|value| value == "1") {
+        return Err("FORGE_LARGE_INVENTORY=1 requires FORGE_LARGE_BLOBS=1".into());
+    }
     let staging = match std::env::var_os("FORGE_LARGE_BLOBS").as_deref() {
         None => None,
         Some(v) if v == "0" => None,
@@ -870,7 +879,14 @@ async fn serve_owner(
         println!("{address}");
     }
     let services = OwnerServices {
-        catalog: prefill.then(|| migration::Catalog::new(cache.clone())),
+        catalog: if large_inventory {
+            Some(migration::Catalog::new(
+                cache.clone(),
+                migration::Profile::Large,
+            ))
+        } else {
+            prefill.then(|| migration::Catalog::new(cache.clone(), migration::Profile::Standard))
+        },
         verifier: replica
             .as_ref()
             .filter(|_| local_verify)
