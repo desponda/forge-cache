@@ -76,14 +76,16 @@ fn exercise(root: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<'_>, live: bo
     require_running(fleet, &layout, LiveSet::Initial)?;
     let added = triple(&ports[RETURNING..]);
     let inspect = ["inspect-cluster".into(), ROUTER.into()];
+    // Every new owner starts on its reserved, nonzero port. The fleet
+    // requires a real directory before binding any explicit port.
+    for name in &OWNERS[RETURNING..] {
+        let dir = root.join(name);
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|error| format!("{}: {error}", dir.display()))?;
+    }
     if !live {
-        for name in &OWNERS[RETURNING..] {
-            let dir = root.join(name);
-            DirBuilder::new()
-                .mode(0o700)
-                .create(&dir)
-                .map_err(|error| format!("{}: {error}", dir.display()))?;
-        }
         fleet.stop(ROUTER)?;
         fleet.stop_all()?;
         require_running(fleet, &layout, LiveSet::Stopped)?;
