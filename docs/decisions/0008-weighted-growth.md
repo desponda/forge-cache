@@ -45,3 +45,26 @@ Both live prefill and stopped growth already have the complete immutable input i
 The prepared list stores hashes and borrowed slices, never another payload copy. A 16 MiB singleton needs at most 1,024 descriptors given the 16 KiB minimum nonterminal chunk. For 128 objects totaling 3 MiB the bound is 192 full minimum chunks plus up to 128 tails. Vector capacity and allocator overhead are additional. Nothing is persisted for reuse on a later attempt.
 
 Reject malformed input before touching any destination. Existing objects and reused chunks still require each local store's own checks. Each destination commits independently. On a capacity or storage failure, leave membership unchanged. Reopen after an uncertain commit. Resume a bound prefill stage against the contents of all three stores. Ordinary stopped growth requires fresh destination directories. The final scan and membership publication rules are unchanged.
+
+## Reuse immutable metadata views during growth
+
+A stopped source cannot change under the growth lock. Open one object
+table per source and use it for earlier-member checks and final
+destination membership checks. This uses at most 21 source views for
+an append to eight groups. The alternative of retaining every moved
+key would grow with object count. Presence alone never certifies bytes.
+Verify each destination payload and match the entire source union
+before publication.
+
+During live prefill, open at most three destination views for a single
+strictly increasing page of at most 128 keys. Drop the views before
+waiting for payloads or writing. Earlier insertions cannot change a
+different key in the same page. Reopen for each new page. Preserve the
+order of copy failures and deferred page errors, and stop examining
+rows at the byte or object limit. A first successful inventory page
+with a nonempty exclusive cursor emits a resume diagnostic on stderr.
+The existing stdout fields stay unchanged. The advisory checkpoint
+never replaces the stopped reconciliation.
+
+See [stopped index cost](../GROWTH_INDEX_COST.md) and the
+[resume workload](../GROWTH_RESUME.md) for local measurements.

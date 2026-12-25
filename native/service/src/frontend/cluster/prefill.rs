@@ -289,6 +289,7 @@ impl CopyJob {
             let request = ListRequest {
                 after: cursor.map_or_else(Vec::new, |key: [u8; 32]| key.to_vec()),
             };
+            let resumed = self.pages == 0 && !request.after.is_empty();
             let page = crate::frontend::forward_until(
                 MigrationClient::new(peer.unary_channel()?)
                     .max_decoding_message_size(8192)
@@ -299,6 +300,10 @@ impl CopyJob {
             .into_inner();
             if page.entries.len() > 128 || (page.more && page.entries.len() != 128) {
                 return Err("invalid migration page length".into());
+            }
+            if resumed {
+                // Report only the continuation, never the object's identity.
+                eprintln!("prefill resumed from checkpoint");
             }
             self.pages += 1;
             // A page is strictly increasing, and earlier copies can only

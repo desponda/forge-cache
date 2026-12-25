@@ -83,6 +83,13 @@ impl Process {
         }
     }
 
+    #[allow(dead_code)] // Used by the prefill window observer.
+    pub fn resumed(&self) -> bool {
+        self.err
+            .split(|b| *b == b'\n')
+            .any(|line| line == b"prefill resumed from checkpoint")
+    }
+
     pub fn report(&self, status: ExitStatus) -> io::Result<&str> {
         if !status.success() {
             return Err(self.failure(status));

@@ -34,7 +34,7 @@ On `da5fbae`, an isolated four-CPU ARM64 Linux guest with a 2 GiB tmpfs passed b
 Five alternating revision pairs ran in separate four-CPU ARM64 Linux guests with a 2 GiB tmpfs. Within each revision, the cold profile ran before the prefilled profile. Each command used the same `growth-index-cost-v1` executable from `24244bd` with arguments `SERVICE 32768 1`. Both service binaries were built with `CARGO_BUILD_JOBS=1 cargo build --release --locked --offline --target aarch64-unknown-linux-musl --bin forge-service`.
 
 - Baseline was `da5fbaedf4ab21a988485644889ea21d8c8027e3`.
-- Candidate was `c5de84a98a6a5aafcd7b378b37cf5a4f854cf8b9` plus the uncommitted tracked `growth.rs` changes. The SHA-256 of `git diff --binary HEAD` was `c5f1c7e548ad3360f94885a278015bc366f12d393c0dfc79e51a5489076a1796`. The stopped migration reused a source presence view per member for source deduplication and destination verification.
+- Candidate service source was committed as `e5343ea6e9eaad2d111c73213a3042a1204ae1a6`. The stopped migration reused a source presence view per member for source deduplication and destination verification.
 - Fixture SHA-256 was `770c2629d1a5e9d8719eb95c402fb0bd8a4afcaf63b71ad3cb1b0869431e0813`. All 20 cutovers verified exact reopened bytes, absence, audits, membership and the authority receipt.
 
 | Profile | Generation | Source rows scanned | Moved objects | Logical bytes | Copies | Caught up |

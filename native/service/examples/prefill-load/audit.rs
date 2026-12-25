@@ -25,6 +25,7 @@ pub(super) struct Counters {
     pub(super) moved_objects: usize,
     pub(super) logical_bytes: usize,
     pub(super) caught_up: usize,
+    pub(super) staged_bytes: u64,
 }
 
 pub(super) struct Before<'a> {
@@ -127,6 +128,11 @@ fn snapshot<'a>(
         moved_objects: sources.moving.len(),
         logical_bytes: usize::try_from(sources.logical_bytes)?,
         caught_up: sources.verify_stage(&stage)?,
+        staged_bytes: stage[0]
+            .iter()
+            .filter(|(key, _)| stage[1].contains_key(*key) && stage[2].contains_key(*key))
+            .map(|(_, size)| *size)
+            .sum(),
     };
     Ok(Before {
         ledger,
@@ -239,7 +245,7 @@ mod tests {
 
     #[test]
     fn reopened_audit_counts_source_union_and_requires_each_final_copy() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new(false);
         let moving = &fixture.late[0];
         let uncertain = &fixture.late[1];
         let stationary = &fixture.hot[0];
@@ -301,7 +307,7 @@ mod tests {
 
     #[test]
     fn verifies_exact_bytes_when_reopening_a_nonempty_owner() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new(false);
         let blob = &fixture.hot[0];
         let mut ledger = Ledger::new(Placement::initial(2).unwrap(), WEIGHT).unwrap();
         record(&mut ledger, Cohort::Before, blob, true).unwrap();
@@ -326,3 +332,7 @@ mod tests {
         assert!(read_owner(&root.0, &ledger).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "audit/checks.rs"]
+mod checks;

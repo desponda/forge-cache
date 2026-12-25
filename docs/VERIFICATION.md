@@ -1,5 +1,7 @@
 # Verification and benchmark protocol
 
+Run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --lib --bin forge-service --example growth-load --example growth-index-cost --test growth_outage --test growth_dependencies --test prefill_policy` on Linux. Check [stopped growth](GROWTH_INDEX_COST.md) and [live resumption](GROWTH_RESUME.md) with separate measurements.
+
 On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test recovery_transfers --example rejoin-load --bin forge-service` and the [foreground repair workload](REJOIN_PRESSURE.md). Verify progress while two uploads hold slots, deferral with three held, and every copy after completion.
 
 On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --bin forge-service --test recovery_progress --example rejoin-load` before the [repair isolation comparison](REJOIN_ISOLATION.md). Confirm the exact remaining digests and lengths across router restarts.

@@ -16,6 +16,7 @@ pub struct CopyWindow {
     pub first: (Instant, u64),
     pub last: (Instant, u64),
     pub report: String,
+    pub resumed: bool,
     pub cost: Value,
 }
 
@@ -122,6 +123,7 @@ pub async fn run(
                 initial_bytes,
                 first,
                 last,
+                resumed: child.resumed(),
                 report,
                 cost: phase.finish(),
             });

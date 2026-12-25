@@ -306,7 +306,7 @@ fn window(lanes: &[Lane], start: Instant, end: Instant, require_success: bool) -
 }
 
 async fn run(binary: PathBuf, degraded: bool, resume: bool) -> Result<Value> {
-    let fixture = Arc::new(Fixture::new());
+    let fixture = Arc::new(Fixture::new(resume));
     let cluster = Cluster::new(binary, resume)?;
     let mut owners = Vec::new();
     let mut ports = Vec::new();
@@ -392,6 +392,11 @@ async fn run(binary: PathBuf, degraded: bool, resume: bool) -> Result<Value> {
         let [a, b] = passes.as_slice() else {
             unreachable!()
         };
+        if a.resumed || !b.resumed {
+            return Err(
+                "expected only the second command to resume its first inventory request".into(),
+            );
+        }
         if a.initial_bytes != 0 || b.initial_bytes < a.last.1 {
             return Err("stage length regressed between passes".into());
         }
@@ -480,7 +485,7 @@ async fn run(binary: PathBuf, degraded: bool, resume: bool) -> Result<Value> {
             &fixture,
             &lanes,
             &cluster.owners,
-            [Some(254), Some(255)],
+            [Some(fixture.write_limit), Some(fixture.write_limit + 1)],
         )?)
     } else {
         None
@@ -512,6 +517,7 @@ async fn run(binary: PathBuf, degraded: bool, resume: bool) -> Result<Value> {
         if field(&finish_report, "scanned_entries")? != expected.scanned_entries
             || moved != expected.moved_objects
             || moved_bytes != expected.logical_bytes
+            || prefill_bytes as u64 != expected.staged_bytes
             || caught_up != expected.caught_up
         {
             return Err("cutover counters disagree with the stopped source union".into());
@@ -551,7 +557,7 @@ async fn run(binary: PathBuf, degraded: bool, resume: bool) -> Result<Value> {
             .iter()
             .map(|p| {
                 json!({
-                    "initial_bytes":p.initial_bytes, "first_bytes":p.first.1, "last_bytes":p.last.1,
+                    "resumed":p.resumed,"initial_bytes":p.initial_bytes, "first_bytes":p.first.1, "last_bytes":p.last.1,
                     "elapsed_ns":ns(p.started,p.ended), "report":p.report,
                     "foreground":window(&lanes,p.first.0,p.last.0,true), "cost":p.cost
                 })

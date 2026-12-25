@@ -107,3 +107,29 @@ publication, multi-host behavior and larger layouts remain separate
 [production gates](PRODUCTION.md). See also the
 [live prefill procedure](VERIFICATION.md#live-prefill) and
 [foreground outage workload](GROWTH_LOAD.md).
+
+## Local evidence
+
+Three release runs on ARM64 Linux 7.3.9 with four virtual CPUs, 4 GiB
+of guest RAM and a private 2 GiB tmpfs each copied 128 objects in
+each pass. The first command scanned two pages. The second started
+with an exclusive cursor and scanned six. Each pass had at least 28
+successful writes and 228 successful reads per source during observed
+segment growth. Together the commands staged 13,889,536 logical bytes
+per incoming replica.
+
+The stopped phase scanned 1,482 source rows and reconciled 392 moving
+objects totaling 19,300,352 bytes per new replica. It caught up 136
+objects per trial. The final audit checked 2,664 copies on nine owners
+each time. These measurements include a deliberate offline validation
+step between shutdown and finish.
+
+| Trial | Shutdown ms | Audit ms | Finish ms | Inspection, restart and probe ms | Total unavailable ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 25.5 | 341.7 | 227.3 | 148.1 | 742.5 |
+| 2 | 25.7 | 334.3 | 212.5 | 144.9 | 717.3 |
+| 3 | 25.7 | 370.0 | 243.0 | 148.1 | 786.8 |
+
+These runs demonstrate a planned stop with traffic during staging.
+The longer production qualification still needs persistent devices
+and independent hosts.
