@@ -428,6 +428,7 @@ async fn run(options: Options) -> Result<()> {
         report["groups"] = json!(2);
         report["group"] = json!(plan.group());
         report["weight"] = json!(plan.weight());
+        report["bucketCounts"] = json!(plan.bucket_counts());
         report["present"] = json!(reads.present);
         report["notFound"] = json!(reads.not_found);
         report["verifiedBytes"] = json!(reads.present * BLOB_BYTES as u64);

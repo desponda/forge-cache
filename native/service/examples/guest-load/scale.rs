@@ -106,7 +106,7 @@ async fn lane(
             break;
         }
         report.attempted_calls += 1;
-        match run_batch(&mut client, options.mode, &mut blobs, deadline).await {
+        match run_batch(&mut client, options.mode, &mut blobs, deadline, None).await {
             Ok((elapsed, _)) => {
                 report.samples.push(elapsed);
                 for blob in &blobs {
