@@ -30,13 +30,13 @@ Each owner supplies its own live revision. The result can omit inserts behind th
 
 ## Verify on Linux
 
-Use Node 24 from the repository root.
+Run from the repository root on Linux with the locked dependencies cached.
 
 ```sh
-npm ci
-cargo test --locked --manifest-path native/service/Cargo.toml frontend::cluster::estimate::tests
-cargo build --locked --manifest-path native/service/Cargo.toml
-node scripts/native-estimate.mjs native/service/target/debug/forge-service
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --bin=forge-service frontend::cluster::estimate::tests
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test owner_capacity live_union_estimate_matches_stopped_growth_and_historical_paging
 ```
 
 The fixture compares paged totals against an independently sorted placement and digest ledger. It seeds overlapping and partial mirror inventories, verifies that estimating leaves those copies unchanged, and compares moving counts and bytes with stopped growth. It also checks direct reads after cutover, historical-only pages, empty pages, changed weights and groups, stale and altered cursors, and unavailable or mismatched owners.

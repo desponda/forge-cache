@@ -31,11 +31,14 @@ Process RSS also includes evicted payloads pinned by active readers, in-flight f
 
 ## Verification
 
-Run from a clean checkout on Linux with the pinned Node dependencies installed.
+Run the Rust metrics checks from a clean checkout on Linux with the
+locked Cargo dependencies cached.
 
-    cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service frontend::ram
-    cargo build --locked --manifest-path native/service/Cargo.toml
-    node scripts/native-ram-metrics.mjs native/service/target/debug/forge-service
-    node scripts/native-ram.mjs native/service/target/debug/forge-service
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --bin forge-service frontend::ram
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --test telemetry -- ram_metrics_report
+
+Run the companion frontend cache and admission regressions with
+
+    cargo test --locked --manifest-path native/service/Cargo.toml --test ram_admission
 
 The metrics fixture compares exact text snapshots against the expected hit, miss, fill, failure and eviction transitions. It checks that the first verified reply under second-hit increments fills with zero resident keys and bytes, the second publishes the payload, and first sightings of another key leave the resident intact until that key qualifies. It covers an optional listener without caching, an invalid port, a port conflict, rejected HTTP requests and connection expiry. It verifies data and isolates missing, corrupt and cancelled fills. The RAM regression checks existing reads and stalled-reader behavior with metrics disabled.
