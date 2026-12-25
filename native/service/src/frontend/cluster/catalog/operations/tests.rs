@@ -2,6 +2,8 @@
 //! The fake binds only ephemeral loopback ports. It evaluates compares before
 //! applying a transaction at one revision and tracks every attempted mutation.
 
+mod abort_race;
+
 use super::*;
 use crate::frontend::cluster::{
     catalog::{
