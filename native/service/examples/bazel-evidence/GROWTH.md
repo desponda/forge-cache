@@ -53,8 +53,9 @@ run. The runner creates its own private scratch root and supervises the services
 5. In live mode only, stop the entire fleet and strictly reopen the
    existing stores and router. Use the original owner and router ports,
    the three committed triples, two-ack policy and the same dashboard
-   ports on owners 6 through 8. Repeat the two pinned owner reads and
-   require six hits in the final build.
+   ports on owners 6 through 8. Repeat the two pinned reads after owner
+   startup and before starting the router. Its repair worker cannot run
+   during that check. Require six hits in the final build.
 
 | Bazel phase | Remote hits | Local executions |
 | --- | ---: | ---: |
@@ -92,7 +93,7 @@ no sockets and starts no child processes.
 | `verify_replay_reads` with two pairs of metrics captures | Captures surround the first degraded warm phase on incoming owners 7 and 8. Require per-owner counter monotonicity, two ByteStream origins for validation, and enough additional origins or verified batch hits and bytes to cover both downloads. The counters describe aggregate activity. |
 | `edited_outputs` with the verified cold and degraded-edit reports | Both edited artifacts have distinct digests absent from all six seeded outputs. Use their verified sizes and digests as the repair expectation. |
 | `RepairInventory` started after owner 6 restarts | Poll the returning owner's own dashboard before the restarted warm build. Feed each requested path, HTTP status, bounded response body and monotonic reception time to the validator. A single completed inventory snapshot must contain both exact CAS rows. |
-| `Owner::check` after the inventory witness | A fresh direct connection to owner 6 must advertise the captured member ID and return both edited CAS blobs with exact sizes, digests and clean completion. Live mode repeats this after strict fleet reopen. |
+| `Owner::check` after the inventory witness | A fresh direct connection to owner 6 must advertise the captured member ID and return both edited CAS blobs with exact sizes, digests and clean completion. Live mode repeats this after strict owner reopen with the router still stopped. |
 
 `RepairInventory::request` supplies the URL-encoded path and a request budget
 of up to five seconds within the 15-second repair deadline. Follow

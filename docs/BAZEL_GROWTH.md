@@ -80,9 +80,10 @@ contain CAS rows with the exact digest and size of both edited files.
 Both modes then read the two edited payloads directly from the returning
 owner, using the member ID captured before it stopped. They require the
 verified output sizes and SHA-256 digests before the next warm build.
-The live mode repeats those
-direct reads after strictly reopening the entire expanded fleet on the
-committed ports, then runs a final six-hit build. Direct checks of those
+Live mode strictly reopens the nine owners on their committed ports
+and repeats the direct reads before restarting the router. This keeps
+background repair from masking a missing copy. It then reopens the
+router and runs a final six-hit build. Direct checks of those
 two repaired objects are separate from the aggregate read counters on
 the destination owners. Repair backlog clearance, cutover under
 sustained traffic and downtime require separate evidence. See

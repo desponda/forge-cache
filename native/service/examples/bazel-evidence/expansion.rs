@@ -237,9 +237,11 @@ fn exercise(root: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<'_>, live: bo
         for ((name, port), inventory) in OWNERS.into_iter().zip(ports).zip(inventory_ports) {
             fleet.restart_existing(name, port, inventory, &[], false)?;
         }
-        fleet.restart_existing(ROUTER, router.port(), None, &shards, true)?;
+        // Pending repair work can resume as soon as the router starts.
+        // Check the reopened owner first so repair cannot hide a lost copy.
         probe.check(expected.0)?;
-        println!("verified both edited CAS payloads directly after strict fleet reopen");
+        println!("verified both edited CAS payloads after strict owner reopen with router stopped");
+        fleet.restart_existing(ROUTER, router.port(), None, &shards, true)?;
         build(&replay, fleet, &layout, Phase::ReopenedWarm)?;
     }
     Ok(())
