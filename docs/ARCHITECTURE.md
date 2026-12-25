@@ -146,11 +146,24 @@ existing digest library. The storage crate and service make the same choice
 even when built separately. The CPU path changes neither the segment format
 nor the obligation to verify the bytes on every full owner read.
 
-The Rust [segment](../native/src/segment.rs) has a byte cap and an exclusive advisory file lock. Protect the file and its parent from replacement. Creation and reopening recover the length under lock and sync the file and parent directory. A single append syncs immediately. `append_slices` validates up to 64 chunks and 4 MiB, writes them in order and returns the starting offset only after successful [data synchronization](https://man7.org/linux/man-pages/man2/fsync.2.html). The Rust service pairs those bytes with the digests verified during admission. Callers without digests can use `append_batch` to compute locations and hashes.
+The Rust [segment](../native/src/segment.rs) has a byte cap and an exclusive
+advisory file lock. Protect the file and its parent from replacement. Creation
+and reopening recover the length under lock and sync the file and its containing
+directory. Store creation syncs that directory again after initializing the
+index.
+
+`append_slices` still writes one group of up to 64 chunks and 4 MiB and syncs
+before returning. Buffered and staged owner admission can write several such
+groups in one [append transaction](../native/src/segment/append.rs). The segment
+API caps the transaction at 128 MiB. It reserves the full extent before the
+first write and returns the starting offset after one final
+[data sync](https://man7.org/linux/man-pages/man2/fsync.2.html). An admission
+with no new payload needs no append sync. The service commits new chunk
+locations, manifests and accounting in redb before acknowledging the write.
 
 A segment reader holds the lock and captures the end at creation. Its public read verifies ranges within that boundary. The SQLite fixture can also resolve later extents through committed manifests and a fresh file-length check. Reclamation refuses to run while readers exist.
 
-After a [segment write, truncation or sync error](VERIFICATION.md#segment-io-errors), the open store rejects further admissions, including manifests that reuse all chunks and inline action updates. Verified reads of retained objects can continue. The server stays up, so restart it to resume writes. Inspect unpublished bytes before trimming. If eviction committed before truncation failed, the victim is already absent.
+After a [segment write, truncation or sync error](VERIFICATION.md#segment-io-errors), the open store rejects further admissions, including manifests that reuse all chunks and inline action updates. A failed append charges its full reservation until reopen. Verified reads of the preceding indexed prefix can continue. On reopen, a standard store charges any surviving unpublished suffix until audited trim. A [large store](LARGE_OBJECTS.md#recover-a-stopped-owner) authenticates the committed prefix before truncating a suffix during exclusive open. If eviction committed before truncation failed, the victim is already absent.
 
 An [index commit error](VERIFICATION.md#index-sync-failures) makes the published revision uncertain. The store rejects new index transactions until reopened. Cached metadata from the old revision could otherwise authorize truncation of newly published bytes. Existing pinned inventory pages describe their original revision. The Rust server exits with an error on the first uncertain commit so a supervisor can restart it. Active RPCs may disconnect. Reopen before inspecting the current state or retrying maintenance.
 
@@ -168,7 +181,11 @@ The inventory captures admission charges and limits at the same revision. Treat 
 
 ## Verified frontend reads
 
-A [single-owner frontend](FRONTEND_RAM.md) can retain immutable full reads after size, SHA-256 and stream completion checks. Resident bytes and keys have separate ceilings. Four transfer permits bound concurrent fills and evicted payloads still pinned by readers. Visiting only occupied slots avoids walking thousands of empty entries under a small byte budget.
+A [single-upstream frontend](FRONTEND_RAM.md) can retain immutable full reads after size, SHA-256 and stream completion checks. Resident bytes and keys have separate ceilings. Four transfer permits bound concurrent fills and evicted payloads still pinned by readers. Visiting only occupied slots avoids walking thousands of empty entries under a small byte budget.
+
+A [router](ROUTER_RAM.md) shares one optional clock across all owner groups and routing snapshots in the process. The key is the digest and declared length in the one supported instance. Batch reads and complete ByteStream reads publish only verified objects. Range hits can use those bytes. Range misses stay on the existing proof path. A batch copies each admitted payload out of its RPC buffer so a small resident cannot pin an entire response. Each distinct key counts once per batch for admission. Ingress limits still cover the whole response, including repeated positions.
+
+The cache lives at the two public read handlers, after request validation, placement selection and any required quorum receipt checks. Internal reads, presence checks, dependency validation, repair and migration continue to use authoritative storage. A hit can outlive removal on storage. Operators must keep retention of verified bytes disabled when access must end at eviction.
 
 ## Live reconciliation
 

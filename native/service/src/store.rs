@@ -689,17 +689,22 @@ impl Store {
             let mut offset = if let Some((lo, _, _)) = reused {
                 self.payload.write_verified_gap_group(lo, &missing)?;
                 lo
-            } else {
-                // Larger objects fit the 4 MiB sync limit in groups of
-                // 16 maximum-size chunks. Appends remain contiguous.
-                let group_size = if end - start_end > 4 << 20 { 16 } else { 64 };
-                let mut slices = Vec::with_capacity(group_size.min(missing.len()));
-                for group in missing.chunks(group_size) {
-                    slices.clear();
-                    slices.extend(group.iter().map(|&(_, part)| part));
-                    self.payload.append_slices(&slices)?;
-                }
+            } else if missing.is_empty() {
                 start_end
+            } else {
+                // Keep each write group bounded. All groups belong to this
+                // single admission and must be durable before publishing it.
+                let bytes = end - start_end;
+                let group_size = if bytes > 4 << 20 { 16 } else { 64 };
+                self.payload.append_transaction(bytes, |window| {
+                    let mut slices = Vec::with_capacity(group_size.min(missing.len()));
+                    for group in missing.chunks(group_size) {
+                        slices.clear();
+                        slices.extend(group.iter().map(|&(_, part)| part));
+                        window.write_group(&slices)?;
+                    }
+                    Ok(())
+                })?
             };
             for &(hash, part) in &missing {
                 chunks

@@ -1,5 +1,6 @@
 use crate::{
     Result,
+    block::Block,
     local::{self, Server, TrialDir},
     sample::Sample,
     wire::build::bazel::remote::execution::v2::{
@@ -24,7 +25,7 @@ use tokio::{
 use tonic::transport::Endpoint;
 
 const VERSION: &str = "streamed-owner-cost-v1";
-const USAGE: &str = "streamed-owner-cost FORGE_SERVICE [--case=16|16+37|64+37|128]\n\
+const USAGE: &str = "[FORGE_COST_BLOCK_STAT=1] streamed-owner-cost FORGE_SERVICE [--case=16|16+37|64+37|128]\n\
                     streamed-owner-cost duplicate FORGE_SERVICE 4|128 1|4 hot|disjoint";
 const MIB: usize = 1 << 20;
 const MAX_BLOB: usize = 128 * MIB;
@@ -59,6 +60,7 @@ const CASES: [Case; 4] = [
 struct Options {
     binary: PathBuf,
     cases: Vec<Case>,
+    block_stat: bool,
 }
 
 fn select_cases(option: Option<OsString>) -> Result<Vec<Case>> {
@@ -93,7 +95,17 @@ impl Options {
         if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
             return Err("FORGE_SERVICE must name an executable regular file".into());
         }
-        Ok(Self { binary, cases })
+        let block_stat = match std::env::var_os("FORGE_COST_BLOCK_STAT") {
+            None => false,
+            Some(value) if value == "0" => false,
+            Some(value) if value == "1" => true,
+            _ => return Err("FORGE_COST_BLOCK_STAT must be 0 or 1".into()),
+        };
+        Ok(Self {
+            binary,
+            cases,
+            block_stat,
+        })
     }
 }
 
@@ -145,6 +157,7 @@ async fn start(
 async fn phase(
     server: &mut Server,
     store: &Path,
+    block: Option<&Block>,
     name: &str,
     expected_segment: [u64; 2],
     call: impl Future<Output = Result<usize>>,
@@ -159,9 +172,15 @@ async fn phase(
             )
             .into());
         }
+        let block_before = block
+            .map(|observer| -> Result<_> { Ok((observer, observer.capture()?)) })
+            .transpose()?;
         let started = Instant::now();
         let bytes = timeout(workload::RPC_LIMIT, call).await??;
         let elapsed = started.elapsed();
+        let guest_block = block_before
+            .map(|(observer, before)| observer.finish(before))
+            .transpose()?;
         server.running()?;
         let after = Sample::capture(server.pid(), store)?;
         if after.segment != expected_segment[1] {
@@ -171,25 +190,30 @@ async fn phase(
             )
             .into());
         }
-        Ok::<_, Box<dyn std::error::Error>>(json!({
+        let mut result = json!({
             "phase": name,
             "logical_bytes": bytes,
             "elapsed_ns": elapsed.as_nanos() as u64,
             "owner": after.since(&before)?,
-        }))
+        });
+        if let Some(guest_block) = guest_block {
+            result["guest_block"] = guest_block;
+        }
+        Ok::<_, Box<dyn std::error::Error>>(result)
     };
     result
         .await
         .map_err(|error| format!("{name}: {error}").into())
 }
 
-async fn trial(binary: &Path, case: Case) -> Result<Value> {
+async fn trial(binary: &Path, case: Case, block_stat: bool) -> Result<Value> {
     let started = Instant::now();
     let blob = Blob::new(case.size);
     let fixture_ns = started.elapsed().as_nanos() as u64;
     let root = Arc::new(TrialDir::new()?);
     let store = root.0.join("owner");
     fs::create_dir(&store)?;
+    let block = block_stat.then(|| Block::for_store(&store)).transpose()?;
     let filesystem = rustix::fs::statfs(&store)?.f_type;
     let original = "original";
     let duplicate = "duplicate";
@@ -210,6 +234,7 @@ async fn trial(binary: &Path, case: Case) -> Result<Value> {
     let unique = phase(
         &mut owner,
         &store,
+        block.as_ref(),
         "unique_write",
         [0, stored],
         blob.upload(&mut client, original),
@@ -219,6 +244,7 @@ async fn trial(binary: &Path, case: Case) -> Result<Value> {
     let duplicate = phase(
         &mut owner,
         &store,
+        block.as_ref(),
         "duplicate_write",
         unchanged,
         blob.upload(&mut client, duplicate),
@@ -227,6 +253,7 @@ async fn trial(binary: &Path, case: Case) -> Result<Value> {
     let slice = phase(
         &mut owner,
         &store,
+        block.as_ref(),
         "range_read",
         unchanged,
         blob.read(&mut client, range.clone()),
@@ -250,6 +277,7 @@ async fn trial(binary: &Path, case: Case) -> Result<Value> {
     let full = phase(
         &mut owner,
         &store,
+        block.as_ref(),
         "reopened_full_read",
         unchanged,
         blob.read(&mut client, 0..case.size),
@@ -258,6 +286,7 @@ async fn trial(binary: &Path, case: Case) -> Result<Value> {
     let replay = phase(
         &mut owner,
         &store,
+        block.as_ref(),
         "reopened_replay",
         unchanged,
         blob.upload(&mut client, original),
@@ -305,7 +334,7 @@ async fn execute(options: Options) -> Result<()> {
         })
     );
     for case in options.cases {
-        let result = trial(&options.binary, case)
+        let result = trial(&options.binary, case, options.block_stat)
             .await
             .map_err(|err| format!("case {}: {err}", case.name))?;
         println!(

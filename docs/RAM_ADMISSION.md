@@ -4,7 +4,7 @@ The [single-owner frontend RAM cache](FRONTEND_RAM.md) can require a second veri
 
     FORGE_FRONTEND_RAM_BYTES=67108864 FORGE_FRONTEND_RAM_ADMISSION=second-hit forge-service frontend 9101 9092
 
-The default is `first-hit`, which admits an eligible object after the first verified full read. Unset the policy or set it to `first-hit` and restart the frontend to restore that behavior. A zero RAM budget still disables retention. This setting applies only to the single-owner frontend.
+The default is `first-hit`, which admits an eligible object after the first verified full read. Unset the policy or set it to `first-hit` and restart the frontend to restore that behavior. A zero RAM budget still disables retention. [Cluster routers](ROUTER_RAM.md) use the same admission policy across both public read APIs.
 
 ## Admission and eviction
 
