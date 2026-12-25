@@ -4,6 +4,8 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+The [Bazel smoke checks](VERIFICATION.md#bazel-smoke) use a portable Rust HTTP fixture and the native Linux gRPC service. Keep the [historical SQLite results](BOUNDED.md) tied to their original revision. [Port the remaining verification clients](TOOLING.md) and check their results against the same inputs before removing their old entry points.
+
 [Persistent guest recovery](GUEST_DISKS.md) restored 16 queued copies across a router reboot and an absent owner VM. All three reopened volumes returned all 64 blobs independently. A [longer outage](GUEST_OUTAGE.md#paired-slow-connection-replay) preserved 96 repairs and all 384 blobs on each owner. Later batches avoided the repeated slow connect. Next measure repeated loss during active writes, early rejoin cost, disk pressure and authority loss on separate physical machines.
 
 [Mixed restart traffic](READWIDTH_RESTART.md) exposed starvation of batch updates under parallel reads. Bounded waiting restored all 128 calls in six local trials with higher read p99. Measure sustained contention, larger writes and default serial behavior before rollout.

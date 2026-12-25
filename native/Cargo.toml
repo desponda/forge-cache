@@ -34,3 +34,7 @@ required-features = ["reference"]
 [[example]]
 name = "admission"
 required-features = ["reference"]
+
+[dev-dependencies]
+httparse = "1.10.1"
+prost = "0.14"
