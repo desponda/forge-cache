@@ -145,6 +145,14 @@ The [guest scale sweep](GUEST_SCALE.md#read-results-and-bridge-drops) recorded 2
 
 [Degraded local edges](EDGE.md#degraded-writes-during-owner-restarts) share the authoritative repair queue. Measure competing edges, queue saturation and recovery time during sustained writes. Removing the single action and repair authority still requires replicated metadata.
 
+The [direct mapping upload trial](CHUNK_MAPPING.md#recorded-upload-receipts)
+recorded 84,839–348,370 edit request gRPC record bytes on the mapping arm and
+8,390,470–8,390,520 on the control across three distinct edit shapes. Both
+arms uploaded the complete base first and verified four parent copies per
+shape after strict reopen. Next qualify pinned clients and measure index
+growth, verification CPU and foreground p99 on persistent storage under
+mixed load and near quota. Keep mapping opt-in on dedicated direct owners.
+
 [Owner-local verification](VERIFY_LOAD.md) targets action validation traffic. Before wider rollout measure concurrent actions on persistent volumes, small-object CPU cost, recovery during rolling upgrades and an authenticated multi-host design. The local identity header cannot establish trust across hosts.
 
 [Streaming router checks](ROUTER_MEMORY.md) cut memory for cold slices and action validation. Full owner responses still cross the transport. Measure that cost and the small warm latency regression separately.
@@ -234,8 +242,8 @@ The [tail reuse tests](decisions/0005-offline-eviction.md#verification) cover pa
 | Compression | Identity only | Negotiate Zstandard. Bound decompressed bytes, reject malformed streams and compare CPU to wire savings. |
 | Instances | Default only | Issue identical keys in two namespaces. Prove tenant isolation through storage, admission and cached reads. |
 | Digest selection | SHA-256 only | Select additional functions from client demand. Exercise explicit negotiation, ambiguous lengths and key separation. |
-| Capability negotiation | REAPI subset | Compare advertised versions, limits and features with positive and negative wire fixtures on pinned clients. Test a third-party frontend against Forge storage. Qualify split and splice negotiation, RepMaxCDC vectors, mapping registration and retrieval before claiming a chunk backend. |
-| Wire chunk mapping | Internal chunking only | Round-trip external chunk lists via `GetChunkMapping` and `RegisterChunkMapping`. The pinned schema retires [SplitBlob](../proto/build/bazel/remote/execution/v2/remote_execution.proto#L443-L448) and [SpliceBlob](../proto/build/bazel/remote/execution/v2/remote_execution.proto#L527-L533) in v2.13. Reject wrong order, missing chunks and incorrect final digest without publishing the blob. |
+| Capability negotiation | REAPI subset. A dedicated direct owner advertises both streaming mapping flags at 2.13, with `UNKNOWN` chunking. | Qualify capability and retry behavior on pinned external clients. Verify fallback on default owners, frontends and routers. Require independent vectors before advertising a named chunking algorithm. |
+| Wire chunk mapping | [Optional direct owner](CHUNK_MAPPING.md) with a 16 MiB parent limit. The [wire and fault fixtures](VERIFICATION.md#direct-owner-chunk-mapping) cover ordered recipes, bounded admission and strict reopen. | Measure CPU and index cost of verification, alias publication and arbitrary recipe assembly under concurrent reads and writes. Qualify stopped maintenance and recovery on the mapping format before wider rollout. |
 
 Run separate clean output bases with disk caching disabled. Change a leaf input, a shared dependency and the toolchain independently. Check output groups, byte equality and execution logs. Distinguish local reuse, client bypass, remote misses and complete remote hits.
 
