@@ -290,6 +290,7 @@ mod tests {
 
     fn initial() -> members::Members {
         members::Members {
+            large: false,
             ids: vec![[1; 32], [2; 32], [3; 32]],
             generation: 1,
             added: Vec::new(),
