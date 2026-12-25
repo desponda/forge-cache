@@ -204,3 +204,33 @@ single physical host. It verifies the recorded corpus and its expected
 replicas. Crash and power-loss recovery, sustained contention, action
 migration with populated data, and independent host failure domains
 remain outside this run. [Production gates](PRODUCTION.md#evidence-required-before-release)
+
+## Reopen without the original owners
+
+Start a new set of guests from a copy of the six owner volumes and the
+router volume saved after the clean generation-two reopen. Leave the
+three original storage processes stopped for the entire run. Start
+only ports 19104–19106 with the same strict owner settings as above,
+then strictly reopen the router with two groups. Use
+`forge-service inspect-cluster /data/actions` to confirm generation two
+and both 32,768-bucket groups. No writes, prefill, or repair commands
+are needed. The earlier experimental client lacks this workload. Build
+the current verifier separately.
+
+```sh
+cargo build --release --locked --offline --features guest-lab \
+  --manifest-path native/service/Cargo.toml --example guest-load
+# On the router guest with the newly built client on PATH
+guest-load verify-moved 19000
+```
+
+With the pilot service binary and client revision `12496ca`, this
+separate reboot read all 336 expected incoming keys on one router
+channel, including 268 from the seed, 36 from the overlapping writes,
+and 32 from after publication. The 22 batch reads checked 44,040,192
+bytes. All seven guests exited cleanly. The launcher recorded no dropped
+frames. The runner establishes which processes were absent. The client
+checks exact replies for the selected digests and refuses an unexpected
+cohort count. This exercise rules out relying on historical copies in
+the old group for those keys. It does not test availability of keys
+still assigned to the stopped group or simulate losing the physical host.
