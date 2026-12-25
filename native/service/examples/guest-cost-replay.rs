@@ -339,6 +339,34 @@ fn replay_trial(scratch: &Scratch, tools: &Tools<'_>, groups: u64, trial: u64) -
     Ok(scratch.save(&format!("cost-{groups}-{trial}"), cost.to_string())?)
 }
 
+fn check_repeated_boots(scratch: &Scratch, summary: &Path, inputs: [&Path; 3]) -> Result<()> {
+    let mut repeated = Vec::with_capacity(6);
+    for (width, input) in inputs.into_iter().enumerate() {
+        let mut cost: Value = serde_json::from_slice(&fs::read(input)?)?;
+        for pass in [2, 3] {
+            cost["phases"][1]["scaleEvidence"]["pass"] = json!(pass);
+            repeated.push(scratch.save(&format!("width-{width}-pass-{pass}"), cost.to_string())?);
+        }
+    }
+    let paths: Vec<_> = repeated.iter().map(PathBuf::as_path).collect();
+    assert_eq!(read(summary, &paths)?["pairedPasses"], 2);
+
+    // Both fields still agree in pass 3. Only comparison with pass 2
+    // reveals that this owner boot differs within one trial and width.
+    let mut changed: Value = serde_json::from_slice(&fs::read(&repeated[1])?)?;
+    let owner = &mut changed["phases"][1]["devices"][1];
+    let fresh_boot = boot(1, 3, 2);
+    owner["boot_id"] = json!(fresh_boot);
+    owner["usage"]["boot_id"] = json!(fresh_boot);
+    repeated[1] = scratch.save("owner-restarted-before-pass-3", changed.to_string())?;
+    let paths: Vec<_> = repeated.iter().map(PathBuf::as_path).collect();
+    refuse(
+        summary,
+        &paths,
+        "owner boot IDs changed within a trial topology",
+    )
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).take(5).map(PathBuf::from).collect();
     let [disk, usage, cost, summary] = args.as_slice() else {
@@ -410,6 +438,7 @@ fn main() -> Result<()> {
         &[&other_trial, &middle, &widest],
         "each trial and pass requires exactly one",
     )?;
+    check_repeated_boots(&scratch, tools.summary, [&baseline, &middle, &widest])?;
     println!("Verified disk, process, phase cost and paired scale CLI fixtures");
     Ok(())
 }

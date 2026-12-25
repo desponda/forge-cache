@@ -157,7 +157,7 @@ fn parse_load(row: &Value) -> io::Result<Run> {
 struct Sample {
     evidence: Evidence,
     run: Run,
-    cost_linked: bool,
+    owner_boots: Option<Vec<String>>,
 }
 
 fn parse_sample(input: &str) -> io::Result<Sample> {
@@ -190,7 +190,7 @@ fn parse_sample(input: &str) -> io::Result<Sample> {
     let row = phase.map_or(&document, |phase| &phase["scaleEvidence"]);
     let context = Evidence::read(row)?;
     let run = parse_load(&row["verify"])?;
-    if let Some(phase) = phase {
+    let owner_boots = if let Some(phase) = phase {
         let devices = phase["devices"]
             .as_array()
             .ok_or_else(|| invalid("expected devices for the linked cost phase"))?;
@@ -207,9 +207,10 @@ fn parse_sample(input: &str) -> io::Result<Sample> {
                 && devices.len() as u64 == context.owners + 1,
             "cost phase disagrees with linked scale evidence",
         )?;
-        check_linked_boots(
-            &context.boot_id,
-            devices.iter().enumerate().map(|(index, device)| {
+        let boots = devices
+            .iter()
+            .enumerate()
+            .map(|(index, device)| {
                 let role = if index == 0 { "router" } else { "owner" };
                 require(
                     number(device, "guest")? == index as u64 + 1 && device["role"] == role,
@@ -218,13 +219,17 @@ fn parse_sample(input: &str) -> io::Result<Sample> {
                 let boot = usage::boot_id(&device["usage"])?;
                 check_device_boot(device, boot)?;
                 Ok(boot)
-            }),
-        )?;
-    }
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        check_linked_boots(&context.boot_id, boots.iter().copied().map(Ok))?;
+        Some(boots[1..].iter().map(|&boot| boot.to_owned()).collect())
+    } else {
+        None
+    };
     Ok(Sample {
         evidence: context,
         run,
-        cost_linked,
+        owner_boots,
     })
 }
 
@@ -303,7 +308,7 @@ fn compare(mut samples: Vec<Sample>) -> io::Result<Value> {
     });
     let first = samples.first().ok_or_else(|| invalid(USAGE))?;
     let context = &first.evidence;
-    let cost_linked = first.cost_linked;
+    let cost_linked = first.owner_boots.is_some();
     let cohort = |e: &Evidence| {
         e.series == context.series
             && e.service_build == context.service_build
@@ -313,10 +318,11 @@ fn compare(mut samples: Vec<Sample>) -> io::Result<Value> {
     };
     let mut boot_layout = BTreeMap::new();
     let mut layout_boot = BTreeMap::new();
+    let mut owners_by_layout = BTreeMap::new();
     for sample in &samples {
         let e = &sample.evidence;
         require(
-            sample.cost_linked == cost_linked,
+            sample.owner_boots.is_some() == cost_linked,
             "cannot mix cost-linked and standalone evidence",
         )?;
         require(cohort(e), "series, build, source or pass class differs")?;
@@ -327,6 +333,12 @@ fn compare(mut samples: Vec<Sample>) -> io::Result<Value> {
                 && *layout_boot.entry(layout).or_insert(boot) == boot,
             "router boot ID conflicts with trial topology",
         )?;
+        if let Some(owner_boots) = sample.owner_boots.as_deref() {
+            require(
+                *owners_by_layout.entry(layout).or_insert(owner_boots) == owner_boots,
+                "owner boot IDs changed within a trial topology",
+            )?;
+        }
     }
     let (groups, rest) = samples.as_chunks::<3>();
     require(rest.is_empty(), "expected complete evidence triplets")?;

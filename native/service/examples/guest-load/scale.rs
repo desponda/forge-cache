@@ -392,13 +392,19 @@ impl Calibration {
             return Err("headroom phase deadline exceeded".into());
         }
         let state = self.clone();
-        Ok(spawn_blocking(move || {
+        let result = spawn_blocking(move || {
             // A cancelled caller cannot free a slot while its CPU work runs.
             let _permit = permit;
             let _active = Active::enter(&state.activity, CPU);
             job()
         })
-        .await?)
+        .await?;
+        // Let a bounded batch finish and release its worker slot before
+        // rejecting a result that arrived outside the measured phase.
+        if Deadline::now() >= self.deadline {
+            return Err("headroom phase deadline exceeded".into());
+        }
+        Ok(result)
     }
 }
 
@@ -826,6 +832,51 @@ mod tests {
             [Duration::from_secs(5), Duration::from_secs(6)]
         );
         assert_eq!(activity.overlap, Duration::from_secs(4));
+    }
+
+    #[tokio::test]
+    async fn headroom_rejects_cpu_work_finishing_after_phase_deadline() {
+        let start = Instant::now();
+        let deadline = Deadline::now() + Duration::from_millis(500);
+        let state = Arc::new(Calibration {
+            trial: Headroom::parse(&["local", "0", "1", "1", "1"]).unwrap(),
+            activity: Mutex::new(Activity::new(start)),
+            cpu_slots: Arc::new(Semaphore::new(1)),
+            endpoint: None,
+            deadline,
+            stop: AtomicBool::new(false),
+        });
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, finish) = std::sync::mpsc::sync_channel(1);
+        let worker = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                let mut wait = Duration::ZERO;
+                state
+                    .cpu(
+                        move || {
+                            entered.send(()).unwrap();
+                            finish.recv_timeout(Duration::from_secs(3)).unwrap();
+                            true
+                        },
+                        &mut wait,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+        };
+        timeout_at(deadline, started).await.unwrap().unwrap();
+        tokio::time::sleep_until(deadline).await;
+        release.try_send(()).unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(3), worker)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err(),
+            "headroom phase deadline exceeded"
+        );
+        assert_eq!(state.cpu_slots.available_permits(), 1);
     }
 
     #[tokio::test]

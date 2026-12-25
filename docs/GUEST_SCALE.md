@@ -77,6 +77,9 @@ passes of one topology within a trial use the same boot. Capture health
 before the four passes and retain the complete log, supervision results
 and host bridge counters. The checker validates the bundle's internal
 consistency and depends on the runner to capture provenance accurately.
+Cost-linked passes also require the same ordered owner boot IDs within
+each trial and topology. Standalone evidence, including legacy logs
+without linked costs, verifies router boot continuity only.
 
 ```sh
 guest-summary reports/trial1-pass2-3owners.json \
