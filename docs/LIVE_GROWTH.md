@@ -53,6 +53,10 @@ to serve traffic on the old map. It writes moving keys to the destination
 triple first, then to the existing owners. Stationary keys keep their
 normal write path. A target outage can fail moving writes until the copy
 aborts. Clients must check per-item status and retry failed uploads.
+During this window, a moving blob is missing for upload purposes if
+either placement reports it missing. A successful write status query
+requires an exact completed upload on both triples. This may prompt
+an extra upload while existing bytes are still being copied.
 
 Success reports the committed generation, source inventory rows scanned,
 moving objects and logical bytes examined, missing replica writes and
