@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use forge_service::action_record;
 use forge_service::store::{BatchInput, Store};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -8,6 +9,9 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 mod actions;
 mod backend;
+mod tree;
+mod tree_budget;
+mod tree_paths;
 use backend::Backend;
 mod bytestream;
 mod codec;
@@ -473,6 +477,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("FORGE_CLUSTER_SPOOL_DIR requires the explicit cluster command".into());
     }
+    let directory_outputs = match std::env::var_os("FORGE_DIRECTORY_OUTPUTS").as_deref() {
+        None => false,
+        Some(value) if value == "0" => false,
+        Some(value) if value == "1" => true,
+        _ => return Err("FORGE_DIRECTORY_OUTPUTS must be 0 or 1".into()),
+    };
+    actions::configure_directory_outputs(directory_outputs);
     #[cfg(target_os = "linux")]
     match args.as_slice() {
         [_, cmd, dir, port, a, b, c] if cmd == "local-cluster" => {
@@ -644,6 +655,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         [_, cmd, dir] if cmd == "cluster-health" => return frontend::cluster::health(dir).await,
+        [_, cmd, dir] if cmd == "cluster-capacity" => {
+            return frontend::cluster::capacity(dir).await;
+        }
+        [_, cmd, ..] if cmd == "cluster-capacity" => {
+            return Err("usage: forge-service cluster-capacity ACTION_DIR".into());
+        }
         [_, cmd, dir] if cmd == "repair-status" => {
             return frontend::cluster::repair_status(dir).await;
         }
@@ -808,7 +825,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             ""
         };
-        return Err(format!("usage: forge-service DIR PORT | local-cluster DIR PORT OWNER_PORT1 OWNER_PORT2 OWNER_PORT3 | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | quorum-init CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-router CONFIG PORT | quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-status CONFIG | quorum-health CONFIG | quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION | quorum-resume CONFIG GENERATION WEIGHT P1,P2,P3 WORKER_REVISION | cluster-current ACTION_DIR PORT | cluster-edge ACTION_DIR PORT AUTHORITY_PORT | cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT | inspect-cluster ACTION_DIR | cluster-health ACTION_DIR | repair-status ACTION_DIR | plan-growth ACTION_DIR WEIGHT | estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3 | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS... | reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR{guest_health}").into());
+        return Err(format!("usage: forge-service DIR PORT | local-cluster DIR PORT OWNER_PORT1 OWNER_PORT2 OWNER_PORT3 | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | quorum-init CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-router CONFIG PORT | quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-status CONFIG | quorum-health CONFIG | quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION | quorum-resume CONFIG GENERATION WEIGHT P1,P2,P3 WORKER_REVISION | cluster-current ACTION_DIR PORT | cluster-edge ACTION_DIR PORT AUTHORITY_PORT | cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT | inspect-cluster ACTION_DIR | cluster-health ACTION_DIR | cluster-capacity ACTION_DIR | repair-status ACTION_DIR | plan-growth ACTION_DIR WEIGHT | estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3 | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS... | reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR{guest_health}").into());
     };
     serve_owner(dir, port, false, None).await
 }

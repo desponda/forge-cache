@@ -5,6 +5,8 @@
 #[allow(dead_code)]
 #[path = "router_recovery/client.rs"]
 mod client;
+#[path = "cluster_dashboard_pages/digest_growth.rs"]
+mod digest_growth;
 #[allow(dead_code)]
 #[path = "telemetry/http.rs"]
 mod http;

@@ -252,6 +252,26 @@ On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo
 
 On Linux run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service --test wave_overlap --test wave_failure --test wave_pressure --test wave_integrity --test wave_missing --example wave-load`. Use the [paired release workload](WAVE_LOAD.md) for throughput and [replica bounds](REPLICA_BOUNDS.md) for remaining stress cases.
 
+## Directory results
+
+Run the [Tree client replay and old-binary test](DIRECTORY_OUTPUTS.md)
+on Linux. Use fresh output bases. Require two local actions in the control,
+cold and edited phases and two remote hits for warm and strict reopen.
+After the final stop, compare both directory versions and all file bytes
+directly on all three assigned mirrors. For `--tree-shards`, require
+off-group absence as well. The six-owner guest replay checked 15 positive
+and 15 negative placements on both sides of the restart. Run the synthetic
+cross-shard and catalog cases as well. They exercise missing, damaged and separately advertised
+directories, bounded graph expansion, repair after a two-copy acknowledgement,
+retention, growth and refusal of an incompatible volume.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --lib --bin forge-service --test action_directories --test catalog_presence \
+  --test reopen_action_eviction --test growth_dependencies --test closure_stream \
+  --test verify_live --test retention --example bazel-evidence
+```
+
 ## Bazel smoke
 
 Build the test-only HTTP cache and deterministic payload generator on
@@ -559,6 +579,45 @@ On Linux, run the [durable append fault target](DURABLE_FAULTS.md). Use a local 
 Every acknowledged upload must survive. The eight valid items in a single interrupted batch must be either all visible or all absent. Unacknowledged singletons may commit independently. File notifications can arrive after a commit. These tests cover process loss and cannot distinguish individual sync boundaries or establish power-loss safety.
 
 ## Supervised local cluster
+
+Run the [first build](FIRST_BUILD.md) with the managed launcher. Expect
+three local actions, then three remote hits before and after strict
+reopen. Warm builds disable uploads. Try [digest lookup](CLUSTER_DASHBOARD.md)
+with a bundle hash from the result. The Linux dashboard tests check
+index hits, gaps, unreachable owners, terminal errors and the new assigned
+group after a live append. To separate a local execution from an unavailable
+remote or a missing payload, use the [diagnosis guide](CACHE_DIAGNOSIS.md).
+
+In a single ARM64 Linux guest on ext4, Bazel 7.6.1 as an unprivileged user
+produced 0/3, 3/3 and 3/3 remote hits in those phases. The 43-byte admin
+bundle was indexed on all three owners. In the separate [owner lifecycle
+drill](OWNER_LIFECYCLE.md), two acknowledgements admitted all eight new
+blobs during one outage and queued eight repairs. Strict mode refused the
+seed until the owner returned. Both runs verified 16 blobs after a stopped
+replacement and 24 after live expansion, including 15 that changed groups.
+The final scrub found no errors. These are process and guest disk checks
+on one host. Repeat the [device measurement](MEASURING_WRITES.md) on the
+intended storage before drawing conclusions about physical write costs.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service --test cluster_dashboard --test cluster_dashboard_pages \
+  --test cluster_dashboard_actions --test cluster_dashboard_policy
+```
+
+For [capacity inspection](CAPACITY.md#committed-local-cluster), run the
+owner protocol, placement and supervisor tests on Linux.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test pinned_capacity --test cluster_capacity --test local_cluster
+```
+
+Compare the CLI with the router's JSON and HTML views. One fixture fills
+one owner to 96 bytes, leaving the other two at 64 bytes. Require zero
+remaining bytes, unknown headroom while the full owner is down and zero
+again after its volume returns. The CLI must print its partial result and
+exit nonzero during the outage. A healthy sibling group must stay visible.
 
 Run from the repository root on Linux with procfs mounted, a
 disposable writable temp directory and the locked dependencies cached.

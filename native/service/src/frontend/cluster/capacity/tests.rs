@@ -1,0 +1,166 @@
+use super::*;
+
+fn quota(limit: u64, used: u64) -> Option<CapacityQuota> {
+    Some(CapacityQuota {
+        limit,
+        used,
+        remaining: limit - used,
+    })
+}
+
+fn sample() -> CapacityResponse {
+    CapacityResponse {
+        bytes: quota(100, 40),
+        objects: quota(10, 3),
+        parts: quota(8, 4),
+        committed_end_bytes: 30,
+        reserved_tail_bytes: 7,
+        action_result_bytes: 3,
+        indexed_chunk_bytes: Some(20),
+        segment_writable: true,
+        payload_file_bytes: Some(34),
+        // A path observation can lag or lead the logical revision.
+        index_file_bytes: Some(0),
+        index_allocated_bytes: Some(u64::MAX),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn validates_all_quota_arithmetic_and_rejects_inconsistent_samples() {
+    assert!(valid(&sample()));
+    assert!(valid(&CapacityResponse {
+        bytes: quota(u64::MAX, u64::MAX),
+        committed_end_bytes: u64::MAX,
+        reserved_tail_bytes: 0,
+        action_result_bytes: 0,
+        indexed_chunk_bytes: None,
+        ..sample()
+    }));
+    for bad in [
+        CapacityResponse {
+            bytes: None,
+            ..sample()
+        },
+        CapacityResponse {
+            objects: None,
+            ..sample()
+        },
+        CapacityResponse {
+            parts: None,
+            ..sample()
+        },
+        CapacityResponse {
+            objects: quota(10, 5),
+            ..sample()
+        },
+        CapacityResponse {
+            parts: Some(CapacityQuota {
+                limit: 3,
+                used: 4,
+                remaining: 0,
+            }),
+            ..sample()
+        },
+        CapacityResponse {
+            bytes: quota(100, 41),
+            ..sample()
+        },
+        CapacityResponse {
+            objects: Some(CapacityQuota {
+                limit: 10,
+                used: 3,
+                remaining: 6,
+            }),
+            ..sample()
+        },
+        CapacityResponse {
+            committed_end_bytes: u64::MAX,
+            ..sample()
+        },
+        CapacityResponse {
+            committed_end_bytes: u64::MAX - 7,
+            ..sample()
+        },
+        CapacityResponse {
+            indexed_chunk_bytes: Some(31),
+            ..sample()
+        },
+    ] {
+        assert!(!valid(&bad), "{bad:?}");
+    }
+}
+
+#[test]
+fn reports_distinct_minimum_quotas_and_preserves_port_order_and_unknowns() {
+    let ports = [5678, 9012, 1234];
+    let b = CapacityResponse {
+        bytes: quota(41, 40),
+        parts: quota(16, 4),
+        ..sample()
+    };
+    let c = CapacityResponse {
+        objects: quota(3, 3),
+        parts: quota(16, 4),
+        ..sample()
+    };
+    let report = group(2, Some(ports), [Ok(sample()), Ok(b), Ok(c)]);
+    assert_eq!(report["group"], 2);
+    assert_eq!(report["ports"], json!(ports));
+    assert_eq!(
+        report["quota_headroom"],
+        json!({ "bytes": "1", "objects": "0", "parts": "4" })
+    );
+    let owners = report["owners"].as_array().unwrap();
+    assert_eq!(owners.len(), 3);
+    for (i, port) in ports.into_iter().enumerate() {
+        assert_eq!(owners[i]["port"], port);
+        assert_eq!(owners[i]["status"], "ok");
+    }
+    let observed = &owners[0]["capacity"];
+    assert_eq!(observed["index_file_bytes"], "0");
+    assert!(observed["payload_allocated_bytes"].is_null());
+    assert_eq!(observed["index_allocated_bytes"], "18446744073709551615");
+
+    let partial = group(2, Some(ports), [Ok(sample()), Err("busy"), Ok(sample())]);
+    assert!(partial["quota_headroom"].is_null());
+    assert_eq!(
+        partial["owners"][1],
+        json!({ "port": 9012, "status": "busy", "capacity": null })
+    );
+    assert_eq!(partial["owners"][2]["status"], "ok");
+
+    let fenced = CapacityResponse {
+        segment_writable: false,
+        ..sample()
+    };
+    let report = group(2, Some(ports), [Ok(sample()), Ok(sample()), Ok(fenced)]);
+    assert!(report["quota_headroom"].is_null());
+    assert_eq!(report["owners"][2]["capacity"]["segment_writable"], false);
+}
+
+#[test]
+fn requires_one_exact_initial_pin_and_classifies_refusals() {
+    let expected = "expected".parse().unwrap();
+    let mut headers = MetadataMap::new();
+    assert_eq!(check_pin(&headers, &expected), Err("identity_mismatch"));
+    headers.insert(incoming::REPLICA, "wrong".parse().unwrap());
+    assert_eq!(check_pin(&headers, &expected), Err("identity_mismatch"));
+    headers.insert(incoming::REPLICA, expected.clone());
+    assert!(check_pin(&headers, &expected).is_ok());
+    headers.append(incoming::REPLICA, expected.clone());
+    assert_eq!(check_pin(&headers, &expected), Err("identity_mismatch"));
+
+    for (status, label) in [
+        (
+            Status::unavailable(incoming::WRONG_MEMBER),
+            "identity_mismatch",
+        ),
+        (Status::unavailable(crate::migration::STORE_BUSY), "busy"),
+        (Status::resource_exhausted("inventory busy"), "busy"),
+        (Status::unimplemented(""), "unsupported"),
+        (Status::data_loss("wrong result"), "rpc_error"),
+    ] {
+        assert_eq!(refusal(status), label);
+    }
+}

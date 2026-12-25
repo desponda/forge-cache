@@ -11,6 +11,7 @@ const DOC: &str = "docs/MAINTENANCE_COMMANDS.md";
 const GUIDES: &[&str] = &[
     "README.md",
     "docs/HEALTH.md",
+    "docs/CAPACITY.md",
     "docs/OPERATIONS.md",
     "docs/RECLAIM.md",
     "docs/RECLAIM_BATCH.md",
@@ -32,6 +33,7 @@ const BARE_COMMANDS: &[&str] = &[
     "reclaim-batch",
     "inspect-cluster",
     "cluster-health",
+    "cluster-capacity",
     "repair-status",
     "plan-growth",
     "estimate-growth",
@@ -110,7 +112,7 @@ fn binary_argument(prefix: &[&str], aliases: &BTreeMap<&str, &str>) -> bool {
             (executable(replay, aliases), *mode),
             ("rpc-replay", "bursts")
                 | ("reclaim-replay", "batch")
-                | ("forge-verify", "native-health")
+                | ("forge-verify", "native-health" | "native-inventory-pins")
         )
     {
         return true;
@@ -525,6 +527,7 @@ mod tests {
             r#"service=native/service/target/release/forge-service
                replay=native/service/target/release/examples/rpc-replay
                cargo build --bin forge-service --example rpc-replay
+               native/service/target/debug/examples/forge-verify native-inventory-pins "$service"
                FORGE_SHARE_READS=1 "$replay" bursts "$service"
                timeout 10 "$replay" bursts "$service" && timeout 10 "$service" stale-after-replay
                SERVICE_INPUT=./forge-service true

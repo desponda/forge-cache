@@ -1,12 +1,19 @@
 //! Opt-in inventory pages for a trusted maintenance client. The replica
 //! admission layer checks the expected identity before dispatch.
 use crate::{
-    Cache, incoming, storage_error,
-    wire::forge::migration::v1::{Entry, ListRequest, ListResponse, migration_server::Migration},
+    Cache,
+    backend::Backend,
+    incoming, storage_error,
+    wire::forge::migration::v1::{
+        CapacityRequest, CapacityResponse, Entry, ListRequest, ListResponse,
+        migration_server::Migration,
+    },
 };
-use std::sync::Arc;
+use std::sync::{Arc, RwLock, RwLockReadGuard, TryLockError};
 use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status, metadata::MetadataMap};
+
+mod capacity;
 
 // Existing wire response for a read that lost the race with a writer.
 // The live walker may repeat only this non-mutating operation.
@@ -58,6 +65,30 @@ impl Catalog {
             profile,
         }
     }
+
+    async fn observe<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&RwLock<Backend>) -> Result<T, Status> + Send + 'static,
+    ) -> Result<Response<T>, Status> {
+        let slot = self
+            .budget
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("inventory busy"))?;
+        self.cache
+            .run(move |db| {
+                let _slot = slot;
+                work(db)
+            })
+            .await
+    }
+}
+
+fn try_store(db: &RwLock<Backend>) -> Result<RwLockReadGuard<'_, Backend>, Status> {
+    db.try_read().map_err(|error| match error {
+        TryLockError::WouldBlock => Status::unavailable(STORE_BUSY),
+        TryLockError::Poisoned(_) => Status::internal("store unavailable"),
+    })
 }
 
 #[tonic::async_trait]
@@ -84,23 +115,9 @@ impl Migration for Catalog {
                     .map_err(|_| Status::invalid_argument("expected SHA-256 cursor"))?,
             )
         };
-        let slot = self
-            .budget
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("inventory busy"))?;
         let mut response = self
-            .cache
-            .run(move |db| {
-                let _slot = slot;
-                let page = db
-                    .try_read()
-                    .map_err(|error| match error {
-                        std::sync::TryLockError::WouldBlock => Status::unavailable(STORE_BUSY),
-                        std::sync::TryLockError::Poisoned(_) => {
-                            Status::internal("store unavailable")
-                        }
-                    })?
+            .observe(move |db| {
+                let page = try_store(db)?
                     .cas_page_after(after)
                     .map_err(storage_error)?;
                 Ok(ListResponse {
@@ -124,6 +141,23 @@ impl Migration for Catalog {
         }
         Ok(response)
     }
+
+    async fn get_capacity(
+        &self,
+        request: Request<CapacityRequest>,
+    ) -> Result<Response<CapacityResponse>, Status> {
+        if !self.profile.accepts(request.metadata()) {
+            return Err(Status::failed_precondition("capacity profile mismatch"));
+        }
+        let mut response = capacity::get(self, request).await?;
+        if matches!(self.profile, Profile::Large) {
+            response.metadata_mut().insert(
+                LARGE_INVENTORY,
+                tonic::metadata::MetadataValue::from_static(LARGE_INVENTORY_VERSION),
+            );
+        }
+        Ok(response)
+    }
 }
 
 #[cfg(test)]
@@ -132,10 +166,10 @@ mod tests {
     use crate::wire::forge::migration::v1::migration_server::MigrationServer;
     use crate::{Store, actions, cas_dir::Dir};
     use http_body_util::{BodyExt, Full};
-    use hyper::header::HeaderValue;
+    use hyper::{HeaderMap, header::HeaderValue};
     use prost::{Message, bytes::Bytes};
     use sha2::{Digest, Sha256};
-    use std::time::Duration;
+    use std::{fs, os::unix::fs::MetadataExt, time::Duration};
     use tokio::{sync::oneshot, time::timeout};
     use tonic::{Code, body::Body, service::Routes};
     use tower::{Layer, ServiceExt};
@@ -180,22 +214,43 @@ mod tests {
             after: after.to_vec(),
         }
         .encode_to_vec();
+        call_wire(
+            Some(catalog),
+            owner,
+            pins,
+            "/forge.migration.v1.Migration/ListCas",
+            &message,
+        )
+        .await
+        .map(|(reply, _)| reply)
+    }
+
+    async fn call_wire<T: Message + Default>(
+        catalog: Option<&Catalog>,
+        owner: Option<&HeaderValue>,
+        pins: &[HeaderValue],
+        method: &str,
+        message: &[u8],
+    ) -> Result<(T, HeaderMap), Status> {
         let mut frame = vec![0];
         frame.extend_from_slice(&(message.len() as u32).to_be_bytes());
-        frame.extend(message);
-        let mut request = hyper::Request::post("/forge.migration.v1.Migration/ListCas")
+        frame.extend_from_slice(message);
+        let mut request = hyper::Request::post(method)
             .header("content-type", "application/grpc")
             .body(Body::new(Full::new(Bytes::from(frame))))
             .unwrap();
         for pin in pins {
             request.headers_mut().append(incoming::REPLICA, pin.clone());
         }
-        let routes = Routes::new(
-            MigrationServer::new(catalog.clone())
-                .max_decoding_message_size(64)
-                .max_encoding_message_size(8192),
-        )
-        .map_request(incoming::preserve_request_errors);
+        let mut routes = Routes::default();
+        if let Some(catalog) = catalog {
+            routes = routes.add_service(
+                MigrationServer::new(catalog.clone())
+                    .max_decoding_message_size(64)
+                    .max_encoding_message_size(8192),
+            );
+        }
+        let routes = routes.map_request(incoming::preserve_request_errors);
         let response = incoming::AdmissionLayer::new(owner.cloned())
             .layer(routes)
             .oneshot(request)
@@ -215,9 +270,14 @@ mod tests {
         let code = Code::from_bytes(status.as_bytes());
         let response_status = Status::from_header_map(&parts.headers)
             .or_else(|| body.trailers().and_then(Status::from_header_map));
+        assert!(
+            body.trailers()
+                .is_none_or(|trailers| !trailers.contains_key(incoming::REPLICA))
+        );
         let bytes = body.to_bytes();
         if code != Code::Ok {
             assert!(bytes.is_empty(), "failed RPC sent response bytes");
+            assert!(!parts.headers.contains_key(incoming::REPLICA));
             return Err(response_status.expect("non-OK gRPC status"));
         }
         let (header, message) = bytes.split_at(5);
@@ -226,7 +286,30 @@ mod tests {
             u32::from_be_bytes(header[1..].try_into().unwrap()) as usize,
             message.len()
         );
-        Ok(ListResponse::decode(message).unwrap())
+        Ok((T::decode(message).unwrap(), parts.headers))
+    }
+
+    async fn capacity(
+        catalog: Option<&Catalog>,
+        owner: &HeaderValue,
+        pins: &[HeaderValue],
+    ) -> Result<CapacityResponse, Status> {
+        let (reply, headers) = timeout(
+            WAIT,
+            call_wire(
+                catalog,
+                Some(owner),
+                pins,
+                "/forge.migration.v1.Migration/GetCapacity",
+                &[],
+            ),
+        )
+        .await
+        .expect("capacity deadline")?;
+        let mut ids = headers.get_all(incoming::REPLICA).iter();
+        assert_eq!(ids.next(), Some(owner));
+        assert!(ids.next().is_none());
+        Ok(reply)
     }
 
     async fn page(catalog: &Catalog, pin: &HeaderValue, after: &[u8]) -> ListResponse {
@@ -254,6 +337,124 @@ mod tests {
         assert!(response.entries.len() <= PAGE_SIZE);
         assert_eq!(response.more, more);
         assert_eq!(response.entries, expected);
+    }
+
+    #[tokio::test]
+    async fn migration_capacity_requires_enabled_route_and_exact_pin() {
+        let dir = Dir::new();
+        let mut store = open(&dir);
+        let mut identity = store.ensure_member_id().unwrap();
+        let pin = incoming::member_header(&identity);
+        identity[0] ^= 1;
+        let other = incoming::member_header(&identity);
+        let pins = std::slice::from_ref(&pin);
+        let catalog = Catalog::new(Cache::new(store), Profile::Standard);
+
+        assert_eq!(
+            capacity(None, &pin, pins).await.unwrap_err().code(),
+            Code::Unimplemented
+        );
+        assert_eq!(
+            capacity(Some(&catalog), &pin, &[])
+                .await
+                .unwrap_err()
+                .code(),
+            Code::FailedPrecondition
+        );
+        for (admission_pin, sent) in [
+            (&pin, vec![other.clone()]),
+            (&pin, vec![pin.clone(), pin.clone()]),
+            (&other, vec![other.clone()]),
+        ] {
+            let error = capacity(Some(&catalog), admission_pin, &sent)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), Code::Unavailable);
+            assert_eq!(error.message(), incoming::WRONG_MEMBER);
+        }
+        let reply = capacity(Some(&catalog), &pin, pins).await.unwrap();
+        assert_eq!(reply.indexed_chunk_bytes, None);
+    }
+
+    #[tokio::test]
+    async fn migration_capacity_matches_quota_and_file_observations() {
+        let dir = Dir::new();
+        let mut store = open(&dir);
+        let pin = incoming::member_header(&store.ensure_member_id().unwrap());
+        let payload = b"payload";
+        let action = b"action result";
+        let key = Sha256::digest(payload).into();
+        store.put(key, payload).unwrap();
+        store.put(key, payload).unwrap();
+        store.put_action([55; 32], 1, action).unwrap();
+        store.enable_occupancy().unwrap();
+
+        let catalog = Catalog::new(Cache::new(store), Profile::Standard);
+        let reply = capacity(Some(&catalog), &pin, std::slice::from_ref(&pin))
+            .await
+            .unwrap();
+        let used = (payload.len() + action.len()) as u64;
+        for (quota, expected) in [
+            (reply.bytes, (16 << 10, used, (16 << 10) - used)),
+            (reply.objects, (272, 2, 270)),
+            (reply.parts, (272, 2, 270)),
+        ] {
+            let quota = quota.unwrap();
+            assert_eq!((quota.limit, quota.used, quota.remaining), expected);
+        }
+        assert_eq!(reply.committed_end_bytes, payload.len() as u64);
+        assert_eq!(reply.reserved_tail_bytes, 0);
+        assert_eq!(reply.action_result_bytes, action.len() as u64);
+        assert_eq!(reply.indexed_chunk_bytes, Some(payload.len() as u64));
+        assert!(reply.segment_writable);
+        for (name, apparent, allocated) in [
+            (
+                "payload.v1.seg",
+                reply.payload_file_bytes,
+                reply.payload_allocated_bytes,
+            ),
+            (
+                "index.v1.redb",
+                reply.index_file_bytes,
+                reply.index_allocated_bytes,
+            ),
+        ] {
+            let actual = fs::metadata(dir.0.join(name)).unwrap();
+            assert_eq!(apparent, Some(actual.len()));
+            assert_eq!(allocated, actual.blocks().checked_mul(512));
+        }
+    }
+
+    #[tokio::test]
+    async fn migration_capacity_shares_admission_and_refuses_busy_store() {
+        let dir = Dir::new();
+        let mut store = open(&dir);
+        let pin = incoming::member_header(&store.ensure_member_id().unwrap());
+        let catalog = Catalog::new(Cache::new(store), Profile::Standard);
+        let pins = std::slice::from_ref(&pin);
+
+        let slot = catalog.budget.try_acquire().unwrap();
+        let full = capacity(Some(&catalog), &pin, pins).await.unwrap_err();
+        assert_eq!(full.code(), Code::ResourceExhausted);
+        assert_eq!(full.message(), "inventory busy");
+        drop(slot);
+
+        let backend = catalog.cache.store.clone();
+        let (held, entered) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let writer = tokio::task::spawn_blocking(move || {
+            let _guard = backend.write().unwrap();
+            held.send(()).unwrap();
+            let _ = released.blocking_recv();
+        });
+        timeout(WAIT, entered).await.unwrap().unwrap();
+        let busy = capacity(Some(&catalog), &pin, pins).await;
+        release.send(()).unwrap();
+        timeout(WAIT, writer).await.unwrap().unwrap();
+        let busy = busy.unwrap_err();
+        assert_eq!(busy.code(), Code::Unavailable);
+        assert_eq!(busy.message(), STORE_BUSY);
+        capacity(Some(&catalog), &pin, pins).await.unwrap();
     }
 
     #[tokio::test]

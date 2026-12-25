@@ -253,3 +253,69 @@ fn inconsistent_previous_action_is_data_loss_even_for_an_oversized_replacement()
     }
     assert_eq!(usage.put_action(Some(3), 2).unwrap().action_bytes, 2);
 }
+
+#[test]
+fn tree_action_record_is_bound_to_its_payload_and_refused_by_v1_reader() {
+    let key = action_key([7; 32], 1);
+    let payload = action_record::encode_tree(b"\x1a\0", &[([5; 32], 32)]).unwrap();
+    let row = seal_action(&key, &payload).unwrap();
+    assert_eq!(row[0], 2);
+    // Independent known answer for the Tree-specific checksum domain.
+    assert_eq!(&row[1..HEADER_LEN], b"\x73\x5e\xf9\x11\xfa\x3e\xdf\xfb\xc1\xbe\x4c\xe8\xce\xd5\x27\xfd\x66\x10\x47\xbb\x53\xce\x01\x12\x44\xc8\x5d\xd9\x6a\x19\xed\xc6");
+    assert_eq!(&row[HEADER_LEN..], payload);
+    assert_eq!(open_action(&key, &row).unwrap(), payload);
+    assert_eq!(
+        open(&key, &row).unwrap_err().message(),
+        "unsupported catalog record version"
+    );
+    assert_eq!(
+        open_action(&action_key([7; 32], 2), &row)
+            .unwrap_err()
+            .code(),
+        Code::DataLoss
+    );
+    for index in 0..row.len() {
+        let mut damaged = row.clone();
+        damaged[index] ^= 1;
+        assert_eq!(
+            open_action(&key, &damaged).unwrap_err().code(),
+            Code::DataLoss
+        );
+    }
+    for end in 0..row.len() {
+        assert_eq!(
+            open_action(&key, &row[..end]).unwrap_err().code(),
+            Code::DataLoss
+        );
+    }
+}
+
+#[test]
+fn action_records_require_matching_outer_and_inner_formats() {
+    let key = action_key([7; 32], 5);
+    let tree = action_record::encode_tree(b"\x1a\0", &[([5; 32], 32)]).unwrap();
+    for flat in [b"".as_slice(), b"\x20\x07"] {
+        let legacy = seal(&key, flat);
+        assert_eq!(seal_action(&key, flat).unwrap(), legacy);
+        assert_eq!(open_action(&key, &legacy).unwrap(), flat);
+        let invalid = seal_format(Format::TreeAction, &key, flat);
+        assert_eq!(
+            open_action(&key, &invalid).unwrap_err().code(),
+            Code::DataLoss
+        );
+    }
+    assert_eq!(
+        open_action(&key, &seal(&key, &tree)).unwrap_err().code(),
+        Code::DataLoss
+    );
+    let malformed = b"\0forge-action\xff";
+    let malformed_row = seal_format(Format::TreeAction, &key, malformed);
+    assert_eq!(
+        open_action(&key, &malformed_row).unwrap_err().code(),
+        Code::DataLoss
+    );
+    assert_eq!(
+        seal_action(&key, malformed).unwrap_err().code(),
+        Code::InvalidArgument
+    );
+}
