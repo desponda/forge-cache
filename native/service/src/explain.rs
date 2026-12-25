@@ -1,0 +1,278 @@
+//! Offline comparison for completed Bazel 7 `--execution_log_json_file` logs.
+//! Match unique records by target label, mnemonic and sorted listed outputs.
+//! An absent label can match only another unlabeled record. Absent evidence
+//! remains unknown because these logs do not cover every analyzed action.
+//! Only recorded fields are evidence. Cache lookup and upload outcomes need
+//! separate observations. Command and environment values stay out of reports.
+use std::{fmt::Write as _, path::Path};
+
+#[path = "explain/input.rs"]
+mod input;
+use input::{Action, Key, Log};
+
+const REPORT_LIMIT: usize = 32 * 1024;
+const ROW_LIMIT: usize = 48;
+const PATH_LIMIT: usize = 4;
+const OUTPUT_PREVIEW: usize = 3;
+
+pub(crate) fn compare(before: &Path, after: &Path) -> Result<String, String> {
+    let before = input::read(before).map_err(|e| format!("before log: {e}"))?;
+    let after = input::read(after).map_err(|e| format!("after log: {e}"))?;
+    Ok(report(&before, &after))
+}
+
+#[derive(Default)]
+struct Findings {
+    matched: usize,
+    changed: usize,
+    incomplete: usize,
+    before_only: usize,
+    after_only: usize,
+    ambiguous: usize,
+    rows: usize,
+    omitted: usize,
+    details: String,
+}
+
+fn preview(text: &str) -> String {
+    let end = text.char_indices().nth(100).map(|(index, _)| index);
+    match end {
+        Some(end) => format!("{:?}…", &text[..end]),
+        None => format!("{text:?}"),
+    }
+}
+
+fn note(findings: &mut Findings, key: &Key, message: &str) {
+    if findings.rows == ROW_LIMIT {
+        findings.omitted += 1;
+        return;
+    }
+    let outputs = key
+        .outputs
+        .iter()
+        .take(OUTPUT_PREVIEW)
+        .map(|path| preview(path))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rest = key.outputs.len().saturating_sub(OUTPUT_PREVIEW);
+    let row = format!(
+        "{} {} outputs {outputs}{}: {message}\n",
+        key.target
+            .as_deref()
+            .map_or_else(|| "(target unrecorded)".into(), preview),
+        preview(&key.mnemonic),
+        if rest == 0 {
+            String::new()
+        } else {
+            format!(" (+{rest} more)")
+        },
+    );
+    if findings.details.len() + row.len() > REPORT_LIMIT - 1024 {
+        findings.omitted += 1;
+    } else {
+        findings.rows += 1;
+        findings.details.push_str(&row);
+    }
+}
+
+fn compare_field<T: Eq>(
+    before: Option<&T>,
+    after: Option<&T>,
+    field: &'static str,
+    changed: &mut Vec<&'static str>,
+    unknown: &mut Vec<&'static str>,
+) {
+    match (before, after) {
+        (Some(a), Some(b)) if a != b => changed.push(field),
+        (Some(_), Some(_)) => {}
+        _ => unknown.push(field),
+    }
+}
+
+#[derive(Default)]
+struct Inputs<'a> {
+    count: usize,
+    unknown: usize,
+    paths: Vec<(&'a str, &'static str)>,
+}
+
+impl<'a> Inputs<'a> {
+    fn record(&mut self, path: &'a str, kind: &'static str) {
+        self.count += 1;
+        if self.paths.len() < PATH_LIMIT {
+            self.paths.push((path, kind));
+        }
+    }
+}
+
+fn compare_inputs<'a>(before: &'a Action, after: &'a Action) -> Option<Inputs<'a>> {
+    let (before, after) = (before.inputs.as_ref()?, after.inputs.as_ref()?);
+    let mut diff = Inputs::default();
+    for (path, prior) in before {
+        match (prior, after.get(path)) {
+            (_, None) => diff.record(path, "removed"),
+            (Some(prior), Some(Some(next))) if prior != next => diff.record(path, "changed"),
+            (Some(_), Some(Some(_))) => {}
+            _ => diff.unknown += 1,
+        }
+    }
+    for path in after.keys().filter(|path| !before.contains_key(*path)) {
+        diff.record(path, "added");
+    }
+    Some(diff)
+}
+
+fn observations(action: &Action) -> String {
+    let runner = action.runner.unwrap_or("unknown");
+    let cacheable = match action.cacheable {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    };
+    let hit = match action.hit {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
+    };
+    format!("runner={runner}, cacheable={cacheable}, logged cacheHit={hit}")
+}
+
+fn matched(findings: &mut Findings, key: &Key, before: &Action, after: &Action) {
+    findings.matched += 1;
+    let mut changed = Vec::new();
+    let mut unknown = Vec::new();
+    compare_field(
+        before.command.as_ref(),
+        after.command.as_ref(),
+        "command",
+        &mut changed,
+        &mut unknown,
+    );
+    compare_field(
+        before.env.as_ref(),
+        after.env.as_ref(),
+        "environment",
+        &mut changed,
+        &mut unknown,
+    );
+    compare_field(
+        before.runner.as_ref(),
+        after.runner.as_ref(),
+        "runner",
+        &mut changed,
+        &mut unknown,
+    );
+    compare_field(
+        before.cacheable.as_ref(),
+        after.cacheable.as_ref(),
+        "cacheable flag",
+        &mut changed,
+        &mut unknown,
+    );
+    compare_field(
+        before.hit.as_ref(),
+        after.hit.as_ref(),
+        "logged cacheHit",
+        &mut changed,
+        &mut unknown,
+    );
+    let inputs = compare_inputs(before, after);
+    if inputs.as_ref().is_none_or(|diff| diff.unknown != 0) {
+        unknown.push("input evidence");
+    }
+    let changed_inputs = inputs.as_ref().map_or(0, |diff| diff.count);
+    let same = changed.is_empty() && changed_inputs == 0;
+    findings.changed += usize::from(!same);
+    findings.incomplete += usize::from(!unknown.is_empty());
+    if same && unknown.is_empty() && before.cacheable == Some(true) && before.hit == Some(true) {
+        return;
+    }
+
+    let mut message = if same {
+        "no differences in comparable fields".into()
+    } else {
+        "changed".to_owned()
+    };
+    if !changed.is_empty() {
+        let _ = write!(message, " {}", changed.join(", "));
+    }
+    if let Some(diff) = inputs.filter(|diff| diff.count != 0) {
+        let _ = write!(message, " | {} input path(s)", diff.count);
+        for (path, kind) in diff.paths {
+            let _ = write!(message, ", {kind} {}", preview(path));
+        }
+    }
+    if !unknown.is_empty() {
+        let _ = write!(message, " | unknown {}", unknown.join(", "));
+    }
+    let _ = write!(
+        message,
+        " | [{}] → [{}]",
+        observations(before),
+        observations(after)
+    );
+    note(findings, key, &message);
+}
+
+fn report(before: &Log, after: &Log) -> String {
+    let mut findings = Findings::default();
+    for (key, prior) in &before.actions {
+        match (prior.as_ref(), after.actions.get(key)) {
+            (Some(prior), Some(Some(next))) => matched(&mut findings, key, prior, next),
+            (Some(prior), None) => {
+                findings.before_only += 1;
+                note(
+                    &mut findings,
+                    key,
+                    &format!("observed in before only | {}", observations(prior)),
+                );
+            }
+            _ => {
+                findings.ambiguous += 1;
+                note(&mut findings, key, "ambiguous identity (multiple records)");
+            }
+        }
+    }
+    for (key, action) in after
+        .actions
+        .iter()
+        .filter(|(key, _)| !before.actions.contains_key(*key))
+    {
+        if let Some(action) = action {
+            findings.after_only += 1;
+            note(
+                &mut findings,
+                key,
+                &format!("observed in after only | {}", observations(action)),
+            );
+        } else {
+            findings.ambiguous += 1;
+            note(&mut findings, key, "ambiguous identity (multiple records)");
+        }
+    }
+    format!(
+        "Bazel spawn log comparison\n\
+         Records before/after: {}/{} | unkeyed: {}/{} | explicitly noncacheable: {}/{}\n\
+         Keys matched: {} | changed: {} | incomplete evidence: {} | ambiguous: {} | before only: {} | after only: {}\n\
+         Remote lookup and upload outcomes require separate evidence.\n{}\
+         Detail rows omitted: {}\n",
+        before.records,
+        after.records,
+        before.unkeyed,
+        after.unkeyed,
+        before.noncacheable,
+        after.noncacheable,
+        findings.matched,
+        findings.changed,
+        findings.incomplete,
+        findings.ambiguous,
+        findings.before_only,
+        findings.after_only,
+        findings.details,
+        findings.omitted,
+    )
+}
+
+#[cfg(test)]
+#[path = "explain/tests.rs"]
+mod tests;
