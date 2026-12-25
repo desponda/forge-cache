@@ -19,6 +19,7 @@ service=native/service/target/release/forge-service
 "$service" prefill "$ACTION_DIR" 2 "$P1,$P2,$P3" 128 "$NEW1" "$NEW2" "$NEW3"
 "$service" grow "$ACTION_DIR" 2 "$P1,$P2,$P3" "$OLD1" "$OLD2" "$OLD3" "$NEW1" "$NEW2" "$NEW3"
 "$service" reconcile "$ACTION_DIR" 2 0 32 start
+"$service" scrub "$ACTION_DIR" 2 0 32 start
 "$service" reclaim preview "$ACTION_DIR" 2 "$SOURCE_PORT" 8 start "$OWNER1" "$OWNER2" "$OWNER3" "$OWNER4" "$OWNER5" "$OWNER6"
 "$service" maintenance preview "$OWNER_DIR" "$SHA256"
 "$service" maintenance evict "$OWNER_DIR" "$SHA256"
@@ -39,7 +40,7 @@ The checker discovers command names from the service usage text and uses this JS
 {
   "usageSource": "native/service/src/main.rs",
   "forms": [
-    { "id": "owner", "usage": "DIR PORT", "default": true, "prefix": [], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "scripts/native-reconcile.mjs", "text": "[dir, port]" }] },
+    { "id": "owner", "usage": "DIR PORT", "default": true, "prefix": [], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/reconcile_contract.rs", "text": "self.root.owner(&dir, port)" }] },
     { "id": "frontend", "usage": "frontend OWNER_PORT PORT", "prefix": ["frontend"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/ram_admission.rs", "text": "command.args([\"frontend\", &port.to_string(), \"0\"])" }] },
     { "id": "cluster", "usage": "cluster ACTION_DIR PORT P1,P2,P3 ...", "prefix": ["cluster"], "minArgs": 4, "maxArgs": null, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": ".arg(\"cluster\")" }] },
     { "id": "cluster-health", "usage": "cluster-health ACTION_DIR", "prefix": ["cluster-health"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": "command(\"cluster-health\", code)" }] },
@@ -52,8 +53,8 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "cluster-current", "usage": "cluster-current ACTION_DIR PORT", "prefix": ["cluster-current"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/strict_reopen.rs", "text": "cluster-current" }] },
     { "id": "grow-live", "usage": "grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3", "prefix": ["grow-live"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/live_growth.rs", "text": "grow-live" }] },
     { "id": "growth", "usage": "grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3", "prefix": ["grow"], "aliases": ["finish-growth"], "minArgs": 10, "maxArgs": null, "evidence": [{ "file": "scripts/native-cluster.mjs", "text": "live ? 'finish-growth' : 'grow'" }] },
-    { "id": "scrub", "usage": "scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR", "prefix": ["scrub"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "scripts/native-scrub.mjs", "text": "command('scrub', action" }] },
-    { "id": "reconcile", "usage": "reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR", "prefix": ["reconcile"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "scripts/native-reconcile.mjs", "text": "'reconcile', directory, String(generation)" }] },
+    { "id": "scrub", "usage": "scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR", "prefix": ["scrub"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "native/service/tests/scrub_contract.rs", "text": "cli.scrub(1, 0, 128, \"start\")" }] },
+    { "id": "reconcile", "usage": "reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR", "prefix": ["reconcile"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "native/service/tests/reconcile_contract/cli.rs", "text": ".arg(\"reconcile\")" }] },
     { "id": "reclaim", "usage": "reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS...", "prefix": ["reclaim"], "modes": ["preview", "apply"], "minArgs": 13, "maxArgs": null, "evidence": [{ "file": "native/service/tests/reclaim_lifecycle/fixture.rs", "text": "\"reclaim\"" }] },
     { "id": "reclaim-batch", "usage": "reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS...", "prefix": ["reclaim-batch"], "modes": ["preview", "apply"], "minArgs": 14, "maxArgs": null, "evidence": [{ "file": "native/service/tests/reclaim_lifecycle/fixture.rs", "text": "\"reclaim-batch\"" }] },
     { "id": "enroll", "usage": "enroll ACTION_DIR", "prefix": ["enroll"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "scripts/native-cluster.mjs", "text": "['enroll', join(root, 'actions')]" }] },
@@ -62,7 +63,7 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "check", "usage": "check", "prefix": ["check"], "minArgs": 1, "maxArgs": 1, "evidence": [] },
     { "id": "maintenance-preview", "usage": "maintenance preview DIR SHA256", "prefix": ["maintenance", "preview"], "minArgs": 4, "maxArgs": 4, "evidence": [] },
     { "id": "maintenance-evict", "usage": "maintenance evict DIR SHA256", "prefix": ["maintenance", "evict"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/service/tests/reclaim_lifecycle/single.rs", "text": "f.maintenance(\"evict\", 8)" }] },
-    { "id": "maintenance-trim", "usage": "maintenance trim DIR", "prefix": ["maintenance", "trim"], "minArgs": 3, "maxArgs": 3, "evidence": [] },
+    { "id": "maintenance-trim", "usage": "maintenance trim DIR", "prefix": ["maintenance", "trim"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/cluster_pressure/scenario.rs", "text": "&[\"maintenance\", \"trim\"]" }] },
     { "id": "maintenance-compact", "usage": "maintenance compact DIR", "prefix": ["maintenance", "compact"], "minArgs": 3, "maxArgs": 3, "evidence": [] }
   ]
 }
