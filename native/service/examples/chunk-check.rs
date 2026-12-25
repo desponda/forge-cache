@@ -58,7 +58,7 @@ impl Shape {
             Self::Prefix => 0x7284_4c75_3fda_901b,
         };
         let mut original = vec![0; SIZE];
-        for word_bytes in original.chunks_exact_mut(8) {
+        for word_bytes in original.as_chunks_mut::<8>().0 {
             word ^= word << 13;
             word ^= word >> 7;
             word ^= word << 17;
