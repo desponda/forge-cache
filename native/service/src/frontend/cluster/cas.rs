@@ -12,7 +12,7 @@ use crate::{
 use prost::bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     future::Future,
     time::Duration,
 };
@@ -658,6 +658,10 @@ impl ContentAddressableStorage for Cluster {
         };
         let (view, _) = self.routed()?;
         let route = view.as_ref();
+        let ram = route.ram.as_deref();
+        // Remember the first hit position or the miss for each published key.
+        // This also keeps cache observations independent of the wave setting.
+        let mut lookups = ram.map(|_| HashMap::<BlobKey, Option<usize>>::new());
         let mut groups: Vec<Vec<ReadJob>> = (0..route.shards.len()).map(|_| Vec::new()).collect();
         let mut outcomes = vec![Err(Code::NotFound); r.digests.len()];
         let mut aliases = Vec::new();
@@ -672,6 +676,22 @@ impl ContentAddressableStorage for Cluster {
                     continue;
                 }
                 Ok(key) => {
+                    if let (Some(cache), Some(lookups)) = (ram, &mut lookups) {
+                        let hit = match lookups.entry(key) {
+                            Entry::Occupied(entry) => {
+                                entry.get().map(|position| outcomes[position].clone())
+                            }
+                            Entry::Vacant(entry) => {
+                                let bytes = cache.lookup(key);
+                                entry.insert(bytes.as_ref().map(|_| i));
+                                bytes.map(Ok)
+                            }
+                        };
+                        if let Some(hit) = hit {
+                            outcomes[i] = hit;
+                            continue;
+                        }
+                    }
                     let group = &mut groups[route.shard(&key.0)];
                     if route.waves.is_some() {
                         let leader = *leaders.entry(key).or_insert(group.len());
@@ -715,7 +735,22 @@ impl ContentAddressableStorage for Cluster {
             }
         }
         for job in groups.into_iter().flatten() {
+            // Every successful owner outcome passed verify_read. Wait for
+            // all groups to complete before admitting any result from this RPC.
+            if let (Some(cache), Some(lookups), Ok(bytes)) = (ram, &mut lookups, &job.outcome) {
+                let key = parse(&r.digests[job.position]).expect("validated read job digest");
+                if lookups.remove(&key).is_some() {
+                    cache.admit_batch(key, bytes);
+                }
+            }
             outcomes[job.position] = job.outcome;
+        }
+        if let (Some(cache), Some(lookups)) = (ram, lookups) {
+            for (key, hit) in lookups {
+                if hit.is_none() {
+                    cache.fail_batch(key);
+                }
+            }
         }
         for (i, leader) in aliases {
             outcomes[i] = outcomes[leader].clone();
