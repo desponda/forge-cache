@@ -77,21 +77,41 @@ bootstrap.
 While the bridge is active, a moving upload must reach all three
 destination owners before the authority writes to the original triple.
 The background walk verifies the required destination copies and the
-authority checks action dependencies before publication. Foreground
-requests and the walk share transfer and scratch capacity. The copy rate
+authority checks action dependencies before publication. The copy rate
 accounts for logical input bytes. Destination traffic and verification
-reads add to that cost. Capacity contention, a timeout or a missing
-owner can stop growth. Old copies can remain after success.
+reads add to that cost. Old copies can remain after success.
 
-A failure before publication leaves the old placement authoritative
-and can leave completed copies on only some destination owners. Keep
-all volumes. Before retrying, confirm the original generation is serving
-and reuse the intended destination ports and identities. If the control
-connection closes without a result, establish which membership and action
-receipt survived through strict reopen before another append. Preserve the
-recorded base, the previous ordered list and the planned list so either
-committed state can be checked. See [live growth](LIVE_GROWTH.md) for the publication
-sequence and [pacing](LIVE_PACING.md) for the logical-rate model.
+### Deadlines and cancellation
+
+The control socket uses three-second handshake steps. The CLI then waits
+for the publication result. That wait has no overall command deadline.
+After the bridge starts, pre-transition requests have up to 35 seconds
+to drain before the first source inventory page.
+
+For an object above 16 MiB, each source fetch, destination upload and
+streamed readback in the copy has its own eight-second peer deadline.
+This includes terminal status and verification. Progress on the wire
+leaves the deadline unchanged. The eight-second limit also applies
+when the final action audit streams a large dependency and retains no
+payload. Objects through 16 MiB use the five-second payload deadline.
+These are per-peer operation limits. Admission waits, pacing and the
+remaining replicas add to elapsed time.
+
+Closing the control connection during planning cancels the async owner
+checks before installing a bridge. The authority aborts any queued
+placement load. If the blocking load has started, the authority waits
+for it to finish and release any placement lock before starting another
+append. A disconnect during copying or the action audit cancels the
+attempt if the authority has yet to claim publication. Completed
+destination copies can remain, and the old placement continues to serve.
+
+Once the authority claims publication, it can finish even if the control
+connection closes. A lost reply leaves the outcome unknown. Keep all
+volumes, the recorded base and both ordered port lists. Establish which
+membership and action receipt survived through strict reopen before
+another append. If the original generation remains active, retry with
+the intended destination ports and identities. See the
+[publication sequence](LIVE_GROWTH.md) and [logical pacing model](LIVE_PACING.md).
 
 ## Inspect large CAS metadata
 
@@ -110,13 +130,23 @@ transfer configuration at the limits described below.
 ## Capacity and failure behavior
 
 - Budget **two anonymous scratch files of up to 128 MiB each** per
-  authority, shared by large reads and uploads. Each owner has its own
-  two-file staging allowance in addition to its durable payload quota.
+  authority, shared by large reads, uploads and migration. Each owner has
+  its own two-file staging allowance in addition to its durable payload quota.
   A full authority spool carries 2,048 SHA-256 block digests, or
   **64 KiB of digests per file**. Budget for replay buffers, protocol
   buffers, filesystem page cache and index memory as well. The scratch
   allowance bounds logical file space. It does not reserve filesystem
   blocks or cap process memory.
+- Large migration waits up to two seconds for a transfer permit while
+  requiring a spare permit at admission. Scratch admission is independent.
+  One moving object can occupy one scratch file through its upload
+  replays and destination readbacks.
+  One other scratch-backed operation can overlap if it acquires the
+  remaining slot. Foreground reads and uploads compete for that slot.
+  Two foreground files can exhaust scratch before the walker starts
+  a fetch. A scratch refusal, transfer timeout or missing owner can stop
+  growth. After confirming the committed generation, reduce simultaneous
+  large transfers before retrying.
 - A large read reserves scratch before dispatch to a pinned owner.
   If scratch capacity is occupied, the router refuses with
   `RESOURCE_EXHAUSTED`. Even a short range requires a whole-object
@@ -127,7 +157,9 @@ transfer configuration at the limits described below.
   fresh read.
 - A large upload is staged and authenticated before forwarding to the
   selected triple. The router requires all three exact
-  acknowledgements. Every authority scratch replay verifies the full
+  acknowledgements. After staging, a foreground upload has one 25-second
+  replay deadline, shared across both triples for a moving upload during
+  growth. Every authority scratch replay verifies the full
   intersecting file-aligned 64 KiB block before releasing any bytes
   from that block. A bad block or short scratch read stops the transfer
   with an error even if a verified prefix has already been sent. A
@@ -189,6 +221,10 @@ CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/
   --bin forge-service replay_
 CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --bin forge-service scratch_cancel
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service frontend::cluster::live::planning_tests::
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service frontend::cluster::stream::tests::large_readback_uses_wire_work_even_when_it_retains_no_payload -- --exact
 CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test large_cluster growth::large_live_append_moves_exact_objects_and_reopens \
   -- --exact --ignored --test-threads=1
