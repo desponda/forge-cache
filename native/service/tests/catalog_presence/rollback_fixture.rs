@@ -2,8 +2,12 @@
 
 #[path = "rollback_fixture/active.rs"]
 mod active;
+#[path = "rollback_fixture/concurrent.rs"]
+mod concurrent;
 #[path = "rollback_fixture/identity.rs"]
 mod identity;
+#[path = "rollback_fixture/mixed.rs"]
+mod mixed;
 #[path = "rollback_fixture/upload.rs"]
 mod upload;
 
