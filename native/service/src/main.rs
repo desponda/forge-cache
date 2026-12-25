@@ -17,6 +17,8 @@ mod frontend;
 mod guest;
 mod incoming;
 mod inventory;
+#[cfg(target_os = "linux")]
+mod local_cluster;
 mod local_verify;
 mod metrics;
 mod migration;
@@ -398,7 +400,11 @@ fn open_serving_owner(
     dir: &str,
     require_existing: bool,
     large: bool,
+    pins: Option<[std::fs::File; 2]>,
 ) -> Result<Store, Box<dyn std::error::Error>> {
+    if pins.is_some() && (large || !require_existing) {
+        return Err("pinned owner requires strict standard recovery".into());
+    }
     if !require_existing && !large {
         return open_store(dir);
     }
@@ -417,6 +423,22 @@ fn open_serving_owner(
             limit("FORGE_MAX_PARTS", 262144)?,
             require_existing,
         )?
+    } else if let Some(files) = pins {
+        #[cfg(target_os = "linux")]
+        {
+            Store::open_pinned(
+                Path::new(dir),
+                limit("FORGE_MAX_BYTES", 1 << 30)?,
+                limit("FORGE_MAX_OBJECTS", 65536)?,
+                limit("FORGE_MAX_PARTS", 262144)?,
+                files,
+            )?
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            drop(files);
+            return Err("pinned owner requires Linux".into());
+        }
     } else {
         open_local_store_mode(dir, true)?
     };
@@ -438,6 +460,28 @@ fn existing_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
+    #[cfg(target_os = "linux")]
+    match args.as_slice() {
+        [_, cmd, dir, port, a, b, c] if cmd == "local-cluster" => {
+            return match local_cluster::run(dir, [port, a, b, c]).await {
+                Ok(()) => Ok(()),
+                Err(error) => local_cluster::fail(error),
+            };
+        }
+        [_, cmd, ..] if cmd == "local-cluster" => {
+            return Err(
+                "usage: forge-service local-cluster DIR PORT OWNER_PORT1 OWNER_PORT2 OWNER_PORT3"
+                    .into(),
+            );
+        }
+        [_, cmd, parent, rest @ ..] if cmd == "local-cluster-child" => {
+            return local_cluster::child(parent, rest).await;
+        }
+        [_, cmd] if cmd == "local-cluster-child" => {
+            return Err("invalid internal local-cluster role".into());
+        }
+        _ => {}
+    }
     if cluster_dashboard()? {
         if !(matches!(args.as_slice(), [_, cmd, _, _, ..] if cmd == "cluster")
             || matches!(args.as_slice(), [_, cmd, _, _] if cmd == "cluster-current"))
@@ -480,7 +524,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return frontend::cluster::quorum_router(file, port.parse()?).await;
         }
         [_, cmd, dir, port] if cmd == "guest-owner" => {
-            return serve_owner(dir, port, true).await;
+            return serve_owner(dir, port, true, None).await;
         }
         [_, cmd, dir] if cmd == "guest-health" => {
             guest::router();
@@ -737,15 +781,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
     let [_, dir, port] = args.as_slice() else {
-        return Err("usage: forge-service DIR PORT | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | quorum-init CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-router CONFIG PORT | quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-status CONFIG | quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION | quorum-resume CONFIG GENERATION WEIGHT P1,P2,P3 WORKER_REVISION | cluster-current ACTION_DIR PORT | cluster-edge ACTION_DIR PORT AUTHORITY_PORT | cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT | inspect-cluster ACTION_DIR | cluster-health ACTION_DIR | repair-status ACTION_DIR | plan-growth ACTION_DIR WEIGHT | estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3 | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS... | reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
+        return Err("usage: forge-service DIR PORT | local-cluster DIR PORT OWNER_PORT1 OWNER_PORT2 OWNER_PORT3 | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | quorum-init CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-router CONFIG PORT | quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-status CONFIG | quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION | quorum-resume CONFIG GENERATION WEIGHT P1,P2,P3 WORKER_REVISION | cluster-current ACTION_DIR PORT | cluster-edge ACTION_DIR PORT AUTHORITY_PORT | cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT | inspect-cluster ACTION_DIR | cluster-health ACTION_DIR | repair-status ACTION_DIR | plan-growth ACTION_DIR WEIGHT | estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3 | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS... | reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
     };
-    serve_owner(dir, port, false).await
+    serve_owner(dir, port, false, None).await
 }
 
 async fn serve_owner(
     dir: &str,
     port: &str,
     guest_owner: bool,
+    replacement: Option<([u8; 32], [std::fs::File; 2])>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "guest-lab"))]
     debug_assert!(!guest_owner);
@@ -798,8 +843,9 @@ async fn serve_owner(
         }
         _ => return Err("FORGE_LARGE_BLOBS must be 0 or 1".into()),
     };
+    let (expected_id, pins) = replacement.unzip();
     let mut store = startup.measure(Phase::VolumeOpen, || {
-        open_serving_owner(dir, require_existing, staging.is_some())
+        open_serving_owner(dir, require_existing, staging.is_some(), pins)
     })?;
     store.set_min_free_bytes(min_free_bytes);
     let replica = if policy.is_none() {
@@ -811,6 +857,9 @@ async fn serve_owner(
             } else {
                 store.ensure_member_id()?
             };
+            if expected_id.is_some_and(|expected| expected != id) {
+                return Err("supervised owner identity changed on restart".into());
+            }
             Ok::<_, Box<dyn std::error::Error>>(incoming::member_header(&id))
         })?)
     } else {

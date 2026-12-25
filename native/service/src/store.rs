@@ -126,6 +126,13 @@ enum StoreFormat {
     Large,
 }
 
+enum OpenMode {
+    CreateOrOpen,
+    Existing,
+    #[cfg(target_os = "linux")]
+    Pinned([File; 2]),
+}
+
 // End offsets order the segment, but an offset alone cannot identify
 // which physical extent a manifest reference is permitted to release.
 struct Extent {
@@ -234,7 +241,7 @@ impl Store {
             max_bytes,
             max_objects,
             max_parts,
-            false,
+            OpenMode::CreateOrOpen,
             StoreFormat::Standard,
         )
     }
@@ -251,7 +258,27 @@ impl Store {
             max_bytes,
             max_objects,
             max_parts,
-            true,
+            OpenMode::Existing,
+            StoreFormat::Standard,
+        )
+    }
+
+    /// Strict standard-owner recovery using live pins for the segment
+    /// and index, in that order. Neither file may be initialized.
+    #[cfg(target_os = "linux")]
+    pub fn open_pinned(
+        dir: &Path,
+        max_bytes: u64,
+        max_objects: u64,
+        max_parts: u64,
+        files: [File; 2],
+    ) -> io::Result<Self> {
+        Self::open_mode(
+            dir,
+            max_bytes,
+            max_objects,
+            max_parts,
+            OpenMode::Pinned(files),
             StoreFormat::Standard,
         )
     }
@@ -269,7 +296,11 @@ impl Store {
             max_bytes,
             max_objects,
             max_parts,
-            require_existing,
+            if require_existing {
+                OpenMode::Existing
+            } else {
+                OpenMode::CreateOrOpen
+            },
             StoreFormat::Large,
         )
     }
@@ -296,7 +327,7 @@ impl Store {
         max_bytes: u64,
         max_objects: u64,
         max_parts: u64,
-        require_existing: bool,
+        mode: OpenMode,
         format: StoreFormat,
     ) -> io::Result<Self> {
         for name in [
@@ -332,7 +363,7 @@ impl Store {
         let index = dir.join(index);
         let segment_metadata = store_file(&seg)?;
         let create = match (&segment_metadata, store_file(&index)?) {
-            (None, None) if !require_existing => true,
+            (None, None) if matches!(mode, OpenMode::CreateOrOpen) => true,
             (None, None) => {
                 return Err(Error::new(
                     ErrorKind::NotFound,
@@ -368,8 +399,26 @@ impl Store {
                 if segment_metadata.is_some_and(|metadata| metadata.len() > max_bytes) {
                     return Err(full());
                 }
-                let mut payload = Segment::open(&seg, max_bytes)?;
-                let db = builder.open(&index).map_err(Error::other)?;
+                let (mut payload, db) = match &mode {
+                    #[cfg(target_os = "linux")]
+                    OpenMode::Pinned([segment, database]) => {
+                        use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+                        let payload = Segment::open_pinned(&seg, max_bytes, segment)?;
+                        let named = index.symlink_metadata()?;
+                        let pin = database.metadata()?;
+                        if !pin.is_file() || (named.dev(), named.ino()) != (pin.dev(), pin.ino()) {
+                            return Err(Error::other("index file identity changed"));
+                        }
+                        // redb's strict opener takes a path. Reopen the pinned
+                        // descriptor so another rename cannot select a copy.
+                        let path = format!("/proc/self/fd/{}", database.as_raw_fd());
+                        (payload, builder.open(path).map_err(Error::other)?)
+                    }
+                    _ => (
+                        Segment::open(&seg, max_bytes)?,
+                        builder.open(&index).map_err(Error::other)?,
+                    ),
+                };
                 let tx = db.begin_read().map_err(Error::other)?;
                 member::read(&tx)?;
                 debt::audit(&tx)?;

@@ -116,9 +116,8 @@ pub(super) fn check(root: &Path) -> Result<String> {
     }
     let usage = sources
         .get(MAIN)
-        .and_then(|main| main.split_once("usage: forge-service "))
-        .and_then(|(_, rest)| rest.split_once('"'))
-        .map_or("", |(usage, _)| usage);
+        .and_then(|main| super::maintenance::service_usage(main))
+        .unwrap_or_default();
     let mut errors = Vec::new();
     let names = compare(
         &sources,

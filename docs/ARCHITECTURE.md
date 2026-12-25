@@ -224,6 +224,30 @@ A deadline failure creates a ten-second hint for a single pinned member. In two-
 
 Owners, frontends and routers register SIGTERM before store initialization or connection bootstrap. They check for pending shutdown before announcing service. Tonic sends GOAWAY and waits up to 30 seconds for existing RPCs. A drain timeout returns an error. Commit failure handling stays active during drain. Tokio signal support adds the locked signal-hook-registry dependency and avoids application signal handlers in unsafe code.
 
+On Linux, [`local-cluster`](LOCAL_CLUSTER.md) supervises one router and
+the original three owners under a leased root. The default three-ack
+mode stops the group on an unexpected managed exit. After readiness in
+opt-in two-ack mode, the same router and two surviving owners can serve
+while one managed owner is offline. Degraded CAS acknowledgements
+require durable repair debt.
+
+The launcher retains descriptors for the original owner directory,
+segment and index, and records its committed member ID. A replacement
+rechecks those file identities. It verifies the open segment descriptor
+before locking it and opens the pinned index through `/proc/self/fd`.
+Strict startup checks the member ID before serving on the original
+address. A failed attempt defers another check for 60 seconds, with at
+most one replacement start per owner in that window.
+
+The launcher monitors the root name against the leased inode, including
+while a replacement waits for readiness. Root identity loss cancels the
+replacement and stops the group. Router loss, startup failure and two
+simultaneously offline managed owners also stop it. SIGINT or SIGTERM
+can cancel startup or replacement. Cleanup retains and reaps a child
+that has yet to announce readiness. Appended owners remain externally
+managed. Cold reopen requires all committed owner identities to
+respond, including in two-ack mode.
+
 ## Scan-resistant RAM admission
 
 An optional [second-hit policy](RAM_ADMISSION.md) remembers up to 4,096 digest and size pairs after fully verified misses. It retains a payload only on a second verified fill while the marker survives. The default policy still admits the first verified reply when caching is enabled.

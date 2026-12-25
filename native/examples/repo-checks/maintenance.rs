@@ -20,6 +20,7 @@ const GUIDES: &[&str] = &[
     "docs/ESTIMATE.md",
     DOC,
     "docs/LIVE_GROWTH.md",
+    "docs/LOCAL_CLUSTER.md",
 ];
 // Standalone operator verbs. Keep recognition independent
 // of the usage and inventory so removing both still exposes stale examples.
@@ -44,6 +45,7 @@ const BARE_COMMANDS: &[&str] = &[
     "quorum-abort",
     "quorum-resume",
     "cluster-current",
+    "local-cluster",
     "grow",
     "finish-growth",
     "enroll",
@@ -449,6 +451,16 @@ fn fence_end(line: &str, marker: &str) -> bool {
     line.len() - trimmed.len() <= 3 && trimmed.starts_with(marker)
 }
 
+pub(super) fn service_usage(source: &str) -> Option<&str> {
+    // A verb-specific usage error can precede the complete command list.
+    source
+        .split("usage: forge-service ")
+        .skip(1)
+        .find(|text| text.starts_with("DIR PORT | "))?
+        .split_once('"')
+        .map(|(usage, _)| usage)
+}
+
 pub(super) fn check(root: &Path) -> Result<String> {
     let doc = read(&root.join(DOC))?;
     let (data, _) = inventory(
@@ -458,10 +470,7 @@ pub(super) fn check(root: &Path) -> Result<String> {
     )?;
     let usage_source = field(&data, "usageSource")?;
     let usage = read(&relative_file(root, usage_source)?)?;
-    let usage = usage
-        .split_once("usage: forge-service ")
-        .and_then(|(_, rest)| rest.split_once("\".into()"))
-        .map(|(text, _)| text)
+    let usage = service_usage(&usage)
         .ok_or_else(|| format!("could not read usage text from {usage_source}"))?;
     let mut scan = Scan {
         root,
@@ -492,6 +501,16 @@ pub(super) fn check(root: &Path) -> Result<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn selects_full_usage_after_launcher_specific_error() {
+        let launcher = "local-cluster DIR PORT OWNER_PORT1 OWNER_PORT2 OWNER_PORT3";
+        let full = format!("DIR PORT | {launcher} | check");
+        let launcher_error = format!(r#""usage: forge-service {launcher}""#);
+        let source = format!("{launcher_error}\n\"usage: forge-service {full}\"");
+        assert_eq!(service_usage(&source), Some(full.as_str()));
+        assert_eq!(service_usage(&launcher_error), None);
+    }
 
     #[test]
     fn distinguishes_build_targets_and_replay_inputs_from_commands() {
