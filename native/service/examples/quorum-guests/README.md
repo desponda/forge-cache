@@ -1,4 +1,6 @@
-# Seven-guest quorum receipt verifier
+# Quorum guest receipt verifier
+
+## Seven-guest fixed placement
 
 Run after the fresh and strict-reopen phases have finished. Supply the directory containing their saved logs.
 
@@ -14,6 +16,56 @@ The router log records the same `CONFIG_SHA256=<lowercase SHA-256>` in both phas
 Each owner log includes direct postflight probes on port 19090 after its serving phase. The first verifies the 24 original records on all three owners. The second verifies all 24 unpublished companion records on owners 1 and 2 and their absence on owner 3. Reopen requires three additional exact reads of eight records per range on each owner, covering every race payload. Each owner reports the original storage pin on strict reopen. Every direct pin must match the corresponding slot in the audited catalog configuration. These postflight rows establish exact local service reads from the pinned owner after its strict store restart. A future offline extent or block audit can emit a separate phase-and-slot receipt keyed by that owner pin and boot ID without extending the router probe sequence.
 
 The example reads only saved receipts and never starts guests or contacts a service. The launcher establishes fault timing and device assignments. This is evidence for the isolated local lab and does not establish behavior across physical hosts or power-loss durability.
+
+## Ten-guest owner and voter outage
+
+Use a capture from the [combined outage profile](../../../../test/guest/quorum-growth/vm/OUTAGE.md).
+Run the explicit `outage` subcommand after both phases finish.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo run --release --locked --offline \
+  --manifest-path native/service/Cargo.toml --example quorum-guests -- outage "$ROOT"
+```
+
+`ROOT` contains `fresh/` and `reopen/`, with `node1.log` through `node10.log`
+and `host.log` in each. Node 1 is the control guest, nodes 2–7 are owners
+and nodes 8–10 are voters. All 22 files must be regular files, with a final
+newline and at most 64 KiB each. Each guest log must begin with the same
+Linux ARM64 kernel preamble and end with `FORGE_VM_EXIT=0`. Every guest
+boot ID must be unique. `host.log` has exactly three `LAN sent=N dropped=N
+retries=N` rows in launcher order. The verifier requires nonzero sends and
+zero drops on each network and reports all three counters.
+
+Replay requires the exact fresh control event order and all 33 outage
+probe records. It checks the independent per-item identity, lane, CAS and
+action acknowledgements, opposite-router readback, and positive overlap
+between the first CAS writes. The catalog keeps six repair obligations
+across both router replacements at the same snapshot revision. After the
+owner returns, debt retires and all 27 active copies verify before voter
+rejoin. The returning role processes must have new process identities on
+their original guest boots. Voter identities must agree across both boots.
+
+Cold verification requires the nine `OUTAGE_DISK` receipts to name the
+correct role, slot and prior fresh boot. The fresh `OUTAGE_CATALOG` and
+`OUTAGE_COPIES` summaries bind the cold status and direct copy results to
+the exact CONFIG revision, accounting and ordered pins from the fresh
+run. The bootstrap hash must match, and both cold routes must verify the
+same nine objects and actions. Earlier captures from this outage profile
+lack those fresh summaries and disk witnesses and are rejected.
+
+A successful replay prints one JSON object with schema
+`forge-quorum-outage-guests-v1`, `unique_boots: 20`, `matched_role_disks: 9`,
+the kernel preamble, and `fresh_lan` and `reopen_lan` counter arrays. `audit`
+contains the bootstrap fingerprint, catalog revision, CAS overlap in
+microseconds, repair counts before and after router replacement and before
+voter rejoin, and verified object, action, route and copy counts. Invalid
+or incomplete evidence produces a diagnostic on stderr and a nonzero exit.
+
+The reader checks saved evidence offline. Disk matching checks the
+guest-written volume receipts. Keep the launcher's slot-to-image map for
+the actual attachment record. Timing establishes overlap between client
+CAS calls in the fixture. It cannot establish simultaneous disk writes,
+physical-device performance or independent-host recovery.
 
 ## Host replay with cached Rust crates
 
@@ -38,6 +90,8 @@ CARGO_BUILD_JOBS=1 cargo generate-lockfile --offline --manifest-path "$reader/Ca
 CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path "$reader/Cargo.toml"
 CARGO_BUILD_JOBS=1 cargo run --locked --offline --manifest-path "$reader/Cargo.toml" -- "$ROOT"
 ```
+
+Use `-- outage "$ROOT"` in the last command for the ten-guest capture.
 
 ## Saved local replay
 

@@ -195,6 +195,41 @@ second owner in the same triple, and sustained repair capacity require
 separate evidence. The receipt's overlap measurement establishes concurrent first
 writes in this cohort. [Probe contract](../native/service/examples/quorum-growth-probe/README.md) · [Production verification gates](PRODUCTION.md#evidence-required-before-release)
 
+### Ten-guest outage and cold replay
+
+Use the [ten-guest outage procedure](../test/guest/quorum-growth/vm/OUTAGE.md)
+to place the six owners, three voters and control on separate guest
+volumes. The fresh phase uses the same repair cohort. The host coordinates
+the owner and voter markers with guest receipts. After ordered recovery
+and clean shutdown, boot those volumes again in the original slots.
+
+From the repository root, supply the saved log directory as `ROOT`.
+It must contain `fresh/` and `reopen/`, each with `node1.log` through
+`node10.log` and `host.log`.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo run --release --locked --offline \
+  --manifest-path native/service/Cargo.toml --example quorum-guests -- outage "$ROOT"
+```
+
+Require exit zero and `forge-quorum-outage-guests-v1`. The offline replay
+requires both clean guest boots per slot, exact outage publication and
+verification receipts, and unchanged catalog status and ordered owner
+pins across reboot. It binds the nine owner and voter volume receipts
+to their fresh boot IDs. Earlier captures missing the fresh catalog and
+copy summaries or the cold volume receipts fail replay. The separate
+seven-guest profile still uses `quorum-guests ROOT`.
+[Verifier input and output](../native/service/examples/quorum-guests/README.md#ten-guest-owner-and-voter-outage)
+
+The complete capture passed with 20 unique boots, nine matched role
+volumes, six repairs before and after router replacement, and zero repairs
+before voter rejoin. CONFIG stayed at revision 7. The verifier accepted
+18 routed checks and 27 active copies across nine objects and actions.
+The 68,218-microsecond client CAS overlap and three drop-free switch
+networks per phase describe this single-host correctness run. Qualify
+physical-device costs, independent host failures and power-loss behavior
+separately.
+
 ## Limits and failure diagnosis
 
 The controller budgets 180 seconds for the normal run and 270 seconds
