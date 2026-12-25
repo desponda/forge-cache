@@ -1,6 +1,49 @@
 # Verification and benchmark protocol
 
-Run the [isolated guest protocol](GUEST_DISKS.md) for persistent disk, unavailable owner and independent replica checks. On Linux include `cargo test --locked --offline --manifest-path native/service/Cargo.toml --features guest-lab --tests --example guest-load --example disk-deltas --example disk-reopen --example disk-receipts` to cover guest dispatch and the evidence readers.
+Run the [isolated guest protocol](GUEST_DISKS.md) for persistent disk, unavailable owner and independent replica checks. On Linux from the repository root, run the guest-lab CI command:
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --features guest-lab \
+  --bin forge-service --test guest_cli --example guest-load --example guest-k3s \
+  --example disk-reopen --example disk-deltas --example disk-receipts --example pressure-reopen \
+  --example guest-usage --example guest-summary --example guest-cost \
+  --example guest-cost-replay --example guest-expansion-cost
+```
+
+The `guest-k3s` tests consume synthetic evidence offline. Run the
+[K3s lifecycle lab](K3S_REOPEN.md) separately in disposable guests and
+replay the private control console with `guest-k3s verdict chart` or
+`guest-k3s verdict distributed`. The [recorded candidate runs](K3S_REOPEN.md#recorded-candidate-runs)
+include both inline chart binding witnesses and the direct read on the
+returning owner. Use `distributed-routed` only for older routed-only logs.
+
+With Helm on PATH, run the offline mount and cleanup faults using
+`cargo run --locked --offline --manifest-path native/service/Cargo.toml --example guest-k3s-audit`.
+The fixture uses a local stand-in for kubectl. It renders the actual audit template
+and checks the container, writable root mount, claim identity and deletion rules.
+
+The [guest scale cost verifier](GUEST_SCALE.md#phase-cost-verifier) has
+a CLI replay using deterministic snapshots. Run it on Linux from the
+repository root. It exercises synthetic seed and hit phases and compares
+one 3/6/12-owner triplet. It retains both HWM samples when growth is
+unavailable due to a regression. The negative fixtures cover decreasing
+block and CPU counters, changed process identity or boot, incorrect HWM
+growth, impossible RPC timing, and substituted trial, range or owner
+evidence.
+
+```sh
+cargo build --offline --locked --manifest-path native/service/Cargo.toml \
+  --example disk-deltas --example guest-usage --example guest-cost \
+  --example guest-summary --example guest-cost-replay
+examples=native/service/target/debug/examples
+"$examples/guest-cost-replay" "$examples/disk-deltas" "$examples/guest-usage" \
+  "$examples/guest-cost" "$examples/guest-summary"
+```
+
+The `guest-load` example tests also cover the
+[routed read diagnostic](../native/service/examples/guest-load/ROUTING.md)
+with deterministic scheduling, reply validation and accounting fixtures.
+Keep that workload separate from the fixed guest scale series.
 
 On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --lib --test retained_replay --test retention --test retention_batch --test replica_admission --example refusal-cost --example retention-cost`. Compare [successful replacement](REFILL_COST.md) against [rejected replacement](REFUSAL_COST.md) and retain the [mixed workload](RETENTION_COST.md) as a separate latency check.
 
@@ -753,6 +796,8 @@ a wrong member or bad size. They require the hard error and zero writes
 on the original map. Another pair delays the source lookup beyond the
 write midpoint and checks both placements before the overall deadline.
 This evidence covers trusted loopback and process loss only.
+
+For persistent-volume replay, follow the [seven-guest append and cold per-owner audit](GUEST_EXPANSION.md). Preserve the recorded pre-publication progress predicate and verify both the retained copies on the original group and the expected final placement. Use the [scale sweep](GUEST_SCALE.md) for matched fixed-placement trials and the client calibration and phase accounting commands. These checks exercise virtual disks on one physical host.
 
 ### Weighted growth
 
