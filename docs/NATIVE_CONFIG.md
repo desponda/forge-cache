@@ -2,7 +2,7 @@
 
 This reference covers environment variables read by the native Rust service and its maintenance commands in this tree. Unset values use the defaults shown. Numeric values are unsigned decimal integers unless a smaller accepted range is shown. Invalid values fail startup or command execution. The gRPC service and optional HTTP listeners bind to loopback.
 
-[Cluster edges](EDGE.md) serve CAS directly from pinned owners. They accept the router read fallback, parallel and inventory settings. They require three acknowledgements by default. For two acknowledgements set both `FORGE_MIRROR_ACKS=2` and `FORGE_EDGE_REPAIR=1` on the edge and its authority. Store quotas apply at the owners and action authority only.
+[Static cluster edges](EDGE.md#static-edges) serve CAS directly from pinned owners. They accept the router read fallback, parallel and inventory settings. They require three acknowledgements by default. For two acknowledgements set both `FORGE_MIRROR_ACKS=2` and `FORGE_EDGE_REPAIR=1` on the edge and its authority. Store quotas apply at the owners and action authority only.
 
 ## Storage owner and router action store
 
@@ -61,12 +61,14 @@ The frontend rejects `FORGE_INVENTORY_PORT`, `FORGE_PREFILL_SOURCE`, `FORGE_TRAC
 | `FORGE_EDGE_REPAIR` | `0` | `0` or `1` | Enable on both the local authority and edges with `FORGE_MIRROR_ACKS=2` to [record degraded writes](EDGE.md). Ignored by standalone owners and frontends. |
 | `FORGE_CLUSTER_PARALLEL` | `0` | `0` or `1` | Cluster only. Allow [one upload wave and one lookup wave with up to two presence or batch read groups](REPLICA_BOUNDS.md) per router. Serial batch updates share the 100 ms unary admission window. |
 | `FORGE_CLUSTER_READ_FALLBACK` | `0` | `0` or `1` | Cluster ByteStream reads only. After 200 ms without a first frame, try other replicas before retrying the primary. |
-| `FORGE_MIRROR_ACKS` | `3` | `2` or `3` | Cluster authority and edges. Ignored by standalone owners and frontends. An edge also requires paired repair support for two acknowledgements. `2` allows one owner per shard to be unavailable for a write and records a durable repair obligation. Other values fail startup. |
+| `FORGE_MIRROR_ACKS` | `3` | `2` or `3` | Cluster authority and edges. Ignored by standalone owners and frontends. A static edge also requires paired repair support for two acknowledgements. `2` allows one owner per shard to be unavailable for a write and records a durable repair obligation. Other values fail startup. |
 | `FORGE_PREFILL_DEFER` | `0` | `0` or `1` | The prefill command can defer one unavailable source per group per invocation. Review deferred counts and repeat a strict sweep after recovery. |
 | `FORGE_PREFILL_MIB_PER_SECOND` | `64` | `1`–`4096` MiB/s | `prefill` command only; controls paced transfer. It is not read by a running owner, frontend or router. |
 | `FORGE_SCRUB_PARALLEL` | `0` (serial) | `0` or `1` | `scrub` command only. `1` reads one digest across three replicas concurrently when their payload buffers fit within 16 MiB. Larger digests use serial reads. |
 
 The cluster router rejects `FORGE_RETENTION`, `FORGE_TRACK_OWNERS`, `FORGE_SHARE_READS`, `FORGE_PREFILL_SOURCE` and `FORGE_MIN_FREE_BYTES` whenever present. It accepts `FORGE_MAX_*` for its local action store, `FORGE_MIRROR_ACKS` for mirror writes, and `FORGE_INVENTORY_PORT` for mirror metrics.
+
+[Live edges](EDGE.md#live-edges) use `cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT`. Match the authority's acknowledgement setting, leave edge repair disabled and keep local verification off on the edge. The authority handles every write, including degraded writes. Use the router read fallback, parallel and inventory settings for direct reads.
 
 Use [live growth](LIVE_GROWTH.md) with pinned inventories on every owner. Both acknowledgement modes support this operation on the local authority. Keep `FORGE_EDGE_REPAIR=0` and exclude static edges for this configuration. The `cluster-current` restart form always requires the existing layout and action store, even if the optional strict startup setting is unset. The offline prefill rate setting does not control the live worker.
 
@@ -94,7 +96,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
 
 ```json native-config-inventory
 {
-  "usageCommands": ["cluster-edge", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
+  "usageCommands": ["cluster-edge", "cluster-live-edge", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
   "variables": [
     { "name": "FORGE_MAX_BYTES", "role": "owner and cluster router local stores", "default": "1073741824 bytes", "accepted": "unsigned byte count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_OBJECTS", "role": "owner and cluster router local stores", "default": "65536", "accepted": "unsigned count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
