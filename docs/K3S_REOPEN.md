@@ -41,6 +41,40 @@ The [stock image recipe](../deploy/Dockerfile) uses a Debian runtime
 and does not include `guest-load`. The evidence uses local lab images.
 No image was published.
 
+## Foreground traffic and repair
+
+Run the [pod-loss drill](../test/k3s/traffic/README.md) on a fresh
+four-guest lab after staging the control tools. Keep this trial separate
+from the fixed 48-blob recovery fixture. The foreground client checks
+all acknowledged writes on a fresh channel, then exits before the router
+is replaced. Repair status alone cannot establish that any particular
+owner has the right bytes. The control guest checks each repaired owner
+over its own private link.
+
+The first traffic run acknowledged five writes and observed three
+outstanding repairs across restart. A busy status reader after the cold
+check prevented a final count. That trial remains incomplete. The next
+run allowed bounded retries of the busy response and recovered six of
+six writes. Adding the per-owner check produced the following results
+on a fresh volume set.
+
+| Check | Observed |
+| --- | --- |
+| Active traffic | 32 seed blobs of 128 KiB, six full seed sweeps, six write attempts, six exact acknowledgements, no client-reported outage |
+| Confirmed absence | One new write dispatched, acknowledged and read back after the owner-absence fence |
+| Router replacement | Four repairs pending on both sides of the planned gap, all 32 seeds and six writes readable with the owner absent |
+| Repair | Four obligations cleared, 38 exact reads per owner, 114 of 114 expected copies verified |
+| Return to traffic | One further sweep and one acknowledged write with a fresh final audit and zero repair debt |
+
+The Linux, K3s and containerd versions matched the recovery lab. The
+control guest used the client changes in `940fae6` and the driver in
+`f95dd1c`. The preloaded service was the earlier local recovery image.
+The host bridge counted 71,202 packets sent and zero dropped. A fence
+orders observations. A seed request can straddle it. These short,
+paced checks do not measure sustained throughput, independent host
+loss, continuous router availability or a distribution of outage times.
+
+
 ## Single-node chart reopen
 
 Render locally with Helm 3.18.6. The historical chart run used

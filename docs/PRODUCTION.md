@@ -1,5 +1,14 @@
 # Production requirements
 
+The [quorum lab](QUORUM.md) demonstrates metadata process replacement and
+recovery on a single machine. A production claim requires independent
+physical failure domains, concurrent foreground writes through loss and
+rejoin, bounded log and database growth, catalog backup and restore, pressure
+on the shared usage record, and agreement after a topology change. Include
+network, log, database and stranded owner bytes in amplification results.
+Test a client endpoint failover. Two running router processes alone do not
+establish client availability.
+
 The [128 MiB dedicated owner](LARGE_OBJECTS.md) isolates scratch space,
 append recovery and verified range reads on one filesystem. Before extending
 the envelope to a cluster, test concurrent transfers against a hard memory
@@ -38,6 +47,8 @@ Require [router range verification](ROUTER_MEMORY.md) to cover terminal errors, 
 Bound verification scratch and retained output independently. [Cold verification](COLD_RSS.md) must reject corrupt chunks outside a returned slice. An offline payload check must revalidate data after a warm proof.
 
 [Online expansion](LIVE_GROWTH.md) is a production requirement. Measure foreground availability, p99, disk and network load during the copy, publication and restart. Check new keys that sort behind the inventory cursor, every acknowledged moving key on all assigned replicas, interrupted publication and attempts to serve a stale layout. [Live edges](decisions/0016-live-edges.md) can continue reading across local placement changes. Qualify degraded writes and many simultaneous frontend transitions under sustained load across independent failure domains. The local tests leave these gates open.
+
+Require [paired expansion runs](GROWTH_TRIALS.md) with and without sustained write contention. Preserve failed attempts and inspect the old placement before retry. Report foreground refusals, tail latencies, transfers and physical writes alongside publication time. Recheck source inventory under simultaneous reader drain, member loss and a full queue. The guest file growth witness only orders the start of traffic relative to the first destination bytes.
 
 Offline expansion must reject a missing, wrong-size or corrupt moved dependency on any destination before publishing membership. Reuse a verification result only under continuous exclusive ownership of the unchanged stores. Test references beyond the bounded memo and measure [cutover work](GROWTH_ACTIONS.md) separately from end-to-end interruption.
 
@@ -79,6 +90,8 @@ For [multi-group presence](GROUP_LOAD.md), compare verified throughput at fixed 
 The owner must review these gates before issuing a production release. Existing tag CI packages source after tests and does not enforce licensing or certify production readiness. Do not create release tags autonomously. Record each tested revision, deployment profile, hardware, traces and limitations. A gate without evidence remains open.
 
 The [guest scale sweep](GUEST_SCALE.md) and [persistent live append](GUEST_EXPANSION.md) supply single-host controls for verified bytes, replica placement, latency and guest block traffic. The clean scale repeat reached 27.7% of linear throughput at 12 owners with two client lanes and a 64 MiB corpus. Before using a new run for the scale gate, demonstrate measured client headroom with the same corpus and agreed p99 and error budgets, report bridge drops and per-shard skew, and collect independent device and network counters. Separate fresh seeds, steady verified hits and mixed activity when accounting for storage writes.
+
+The [four-guest traffic drill](K3S_REOPEN.md#foreground-traffic-and-repair) uses one host and a planned router gap. Keep the foreground client running through router replacement on independent machines before claiming continuous availability. Match every acknowledgement to a readback on the repaired owners and report both refusal counts and unacknowledged attempts.
 
 ## Capacity planning
 

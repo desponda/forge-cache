@@ -1,0 +1,294 @@
+//! Exercise guest quorum preflight through the service binary. Rejection
+//! cases require a local diagnostic and run without metadata or owner peers.
+#![cfg(all(target_os = "linux", feature = "guest-lab"))]
+#![forbid(unsafe_code)]
+
+#[allow(dead_code)]
+mod support;
+
+use sha2::{Digest, Sha256};
+use std::{
+    fs, net::Ipv4Addr, os::unix::fs::MetadataExt, path::Path, process::Command, time::Duration,
+};
+use support::TestRoot;
+
+const START: Duration = Duration::from_secs(5);
+const VOTERS: [u16; 3] = [19201, 19202, 19203];
+const OWNERS: [u16; 3] = [19101, 19102, 19103];
+const SECOND_GROUP: [u16; 3] = [19104, 19105, 19106];
+
+fn service(mode: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
+    command.env_clear().arg(mode);
+    command
+}
+
+fn init(path: &Path) -> Command {
+    let mut command = service("guest-quorum-init");
+    command.arg(path);
+    command
+}
+
+fn router(path: &Path, port: &str) -> Command {
+    let mut command = service("guest-quorum-router");
+    command.arg(path).arg(port);
+    command
+}
+
+fn reject(root: &TestRoot, command: Command, reason: &str) {
+    let invocation = format!("{command:?}");
+    let Err(error) = root.start(command, START) else {
+        panic!("{invocation} reached readiness during local validation");
+    };
+    assert!(error.cleanup_error.is_none(), "{invocation}: {error}");
+    let exit = error
+        .exit
+        .as_ref()
+        .unwrap_or_else(|| panic!("{invocation}: {error}"));
+    assert_eq!(exit.status.code(), Some(1), "{invocation}: {error}");
+    assert!(exit.stdout.is_empty(), "{invocation}: {error}");
+    assert!(
+        exit.stderr.contains(reason),
+        "{invocation}: expected {reason:?}, got {error}"
+    );
+    assert!(
+        !exit.stderr.contains("metadata quorum unavailable"),
+        "{invocation} got as far as metadata discovery: {error}"
+    );
+}
+
+fn body(voters: [u16; 3], groups: &[[u16; 3]]) -> Vec<u8> {
+    // Independent encoding of the v1 fixture. No service bootstrap or
+    // production codec is used to generate the file under test.
+    let mut bytes = b"forge-catalog-config-v1\0".to_vec();
+    bytes.extend(41u64.to_le_bytes());
+    bytes.extend(1u64.to_le_bytes());
+    for (port, id) in voters.into_iter().zip([11u64, 12, 13]) {
+        bytes.extend(id.to_le_bytes());
+        bytes.extend(port.to_le_bytes());
+    }
+    bytes.push(groups.len() as u8);
+    for (index, port) in groups.iter().flatten().enumerate() {
+        bytes.extend(port.to_le_bytes());
+        bytes.extend([index as u8 + 101; 32]);
+    }
+    bytes
+}
+
+fn sealed(mut bytes: Vec<u8>) -> Vec<u8> {
+    let checksum = Sha256::digest(&bytes);
+    bytes.extend(checksum);
+    bytes
+}
+
+fn absent(path: &Path) {
+    assert_eq!(
+        path.symlink_metadata().unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
+fn reject_with_file(root: &TestRoot, path: &Path, bytes: &[u8], command: Command, reason: &str) {
+    fs::write(path, bytes).unwrap();
+    let before = fs::metadata(path).unwrap();
+    reject(root, command, reason);
+    let after = fs::metadata(path).unwrap();
+    assert_eq!(
+        (after.dev(), after.ino(), after.mode()),
+        (before.dev(), before.ino(), before.mode())
+    );
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn explicitly_guest_scoped_commands_reject_bad_arity_and_listener_ports() {
+    let root = TestRoot::new().unwrap();
+    let path = root.path().join("catalog.conf");
+    let config = path.to_str().unwrap();
+    for (mode, args) in [
+        ("guest-quorum-init", &[][..]),
+        ("guest-quorum-init", &[config, "19201,19202,19203"][..]),
+        (
+            "guest-quorum-init",
+            &[config, "19201,19202,19203", "19101,19102,19103"][..],
+        ),
+        ("guest-quorum-router", &[][..]),
+        ("guest-quorum-router", &[config][..]),
+        ("guest-quorum-router", &[config, "19000", "1"][..]),
+    ] {
+        let mut child = service(mode);
+        child.args(args);
+        reject(&root, child, "invalid guest command");
+        absent(&path);
+    }
+    for (port, reason) in [
+        ("", "Empty"),
+        ("localhost", "InvalidDigit"),
+        ("-1", "InvalidDigit"),
+        ("65536", "PosOverflow"),
+    ] {
+        reject(&root, router(&path, port), reason);
+        absent(&path);
+    }
+}
+
+#[test]
+fn guest_router_requires_the_fixed_ordered_voter_and_owner_layout() {
+    let root = TestRoot::new().unwrap();
+    let path = root.path().join("catalog.conf");
+    for (voters, groups) in [
+        ([19201, 19202, 19204], &[OWNERS][..]),
+        ([19202, 19201, 19203], &[OWNERS][..]),
+        (VOTERS, &[[19102, 19101, 19103]][..]),
+        (VOTERS, &[SECOND_GROUP][..]),
+        (VOTERS, &[OWNERS, SECOND_GROUP][..]),
+    ] {
+        reject_with_file(
+            &root,
+            &path,
+            &sealed(body(voters, groups)),
+            router(&path, "19000"),
+            "expected one guest owner triple and three fixed guest voters",
+        );
+    }
+
+    let valid = sealed(body(VOTERS, &[OWNERS]));
+    for port in VOTERS {
+        reject_with_file(
+            &root,
+            &path,
+            &valid,
+            router(&path, &port.to_string()),
+            "catalog ports must be distinct, nonzero and separate from owners and listener",
+        );
+    }
+    for port in OWNERS {
+        reject_with_file(
+            &root,
+            &path,
+            &valid,
+            router(&path, &port.to_string()),
+            "replica ports must be distinct, nonzero and external to the router",
+        );
+    }
+}
+
+#[test]
+fn malformed_local_configuration_is_rejected_before_contact() {
+    let root = TestRoot::new().unwrap();
+    let path = root.path().join("catalog.conf");
+    reject(&root, router(&path, "19000"), "No such file or directory");
+    absent(&path);
+
+    let good_body = body(VOTERS, &[OWNERS]);
+    let valid = sealed(good_body.clone());
+    let mut unknown = good_body.clone();
+    unknown[0] ^= 1;
+    for (bytes, reason) in [
+        (vec![], "invalid catalog configuration length"),
+        (
+            valid[..valid.len() - 1].to_vec(),
+            "invalid catalog configuration checksum",
+        ),
+        (
+            sealed(good_body[..good_body.len() - 1].to_vec()),
+            "invalid catalog owner record count",
+        ),
+        (sealed(unknown), "unsupported catalog configuration format"),
+    ] {
+        reject_with_file(&root, &path, &bytes, router(&path, "19000"), reason);
+        reject_with_file(
+            &root,
+            &path,
+            &bytes,
+            init(&path),
+            "catalog configuration already exists",
+        );
+    }
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn inherited_policy_is_validated_by_both_guest_quorum_commands() {
+    let root = TestRoot::new().unwrap();
+    let path = root.path().join("catalog.conf");
+    for (name, value, reason) in [
+        (
+            "FORGE_MIRROR_ACKS",
+            "2",
+            "quorum routers require three mirror acknowledgements",
+        ),
+        (
+            "FORGE_MIRROR_ACKS",
+            "4",
+            "quorum routers require three mirror acknowledgements",
+        ),
+        ("FORGE_MIRROR_ACKS", "bad", "InvalidDigit"),
+        (
+            "FORGE_CLUSTER_PARALLEL",
+            "0",
+            "FORGE_CLUSTER_PARALLEL is unsupported on quorum routers",
+        ),
+        (
+            "FORGE_CLUSTER_READ_FALLBACK",
+            "1",
+            "FORGE_CLUSTER_READ_FALLBACK is unsupported on quorum routers",
+        ),
+        (
+            "FORGE_EDGE_REPAIR",
+            "1",
+            "FORGE_EDGE_REPAIR is unsupported on quorum routers",
+        ),
+        (
+            "FORGE_REQUIRE_EXISTING_STORE",
+            "1",
+            "FORGE_REQUIRE_EXISTING_STORE is unsupported on quorum routers",
+        ),
+        (
+            "FORGE_LOCAL_VERIFY",
+            "1",
+            "quorum routers do not support local verification",
+        ),
+        (
+            "FORGE_LOCAL_VERIFY",
+            "2",
+            "FORGE_LOCAL_VERIFY must be 0 or 1",
+        ),
+    ] {
+        for mut command in [init(&path), router(&path, "19000")] {
+            command.env(name, value);
+            reject(&root, command, reason);
+            absent(&path);
+        }
+    }
+    let mut child = router(&path, "19000");
+    child
+        .env("FORGE_MIRROR_ACKS", "3")
+        .env("FORGE_LOCAL_VERIFY", "0");
+    reject(&root, child, "No such file or directory");
+    absent(&path);
+
+    let mut child = init(&path);
+    child
+        .env("FORGE_MIRROR_ACKS", "3")
+        .env("FORGE_LOCAL_VERIFY", "0");
+    reject_with_file(
+        &root,
+        &path,
+        b"existing",
+        child,
+        "catalog configuration already exists",
+    );
+}
+
+#[test]
+fn standard_owner_in_guest_build_still_binds_ipv4_loopback() {
+    let root = TestRoot::new().unwrap();
+    let dir = root.store("ordinary-owner").unwrap();
+    // This is an ordinary owner command. The process binds a disposable
+    // loopback port and announces readiness without dialing any peers.
+    let mut owner = root.start(root.owner(&dir, 0), START).unwrap();
+    assert_eq!(*owner.ready.address.ip(), Ipv4Addr::LOCALHOST);
+    let exit = owner.terminate(START).unwrap();
+    assert!(exit.status.success(), "{exit:?}");
+}

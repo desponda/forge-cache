@@ -34,8 +34,9 @@ mod tests {
     }
 
     #[test]
-    fn usage_requires_each_legacy_command() {
-        let usage = "repair-status estimate-growth reconcile reclaim-batch";
+    fn usage_requires_each_operator_command() {
+        let usage =
+            "quorum-init quorum-router repair-status estimate-growth reconcile reclaim-batch";
         assert!(validate_usage(&reply(Some(1), "", usage)).is_ok());
         for command in usage.split_whitespace() {
             assert!(validate_usage(&reply(Some(1), "", &usage.replace(command, ""))).is_err());
@@ -56,12 +57,18 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 fn validate_usage(output: &Output) -> Result<()> {
     output.require_code(1)?;
     for command in [
+        "quorum-init",
+        "quorum-router",
         "repair-status",
         "estimate-growth",
         "reconcile",
         "reclaim-batch",
     ] {
-        if !output.stderr.contains(command) {
+        if !output
+            .stderr
+            .split_ascii_whitespace()
+            .any(|word| word == command)
+        {
             return Err(format!("usage text is missing {command}: {output:?}").into());
         }
     }
@@ -115,8 +122,57 @@ fn edge(dir: &OsStr) -> [&OsStr; 4] {
     ]
 }
 
+fn reject_quorum_shape(fixture: &Fixture) -> Result<()> {
+    let dir = fixture.root.path().join("invalid-quorum");
+    fs::create_dir(&dir)?;
+    let config = dir.join("catalog.conf");
+    let voters = "19201,19202,19203";
+    let owners = "19101,19102,19103";
+    for (args, diagnostic) in [
+        (&["19201,19202", owners][..], "expected three replica ports"),
+        (
+            &[voters, "19101,19102,19103,19104"],
+            "expected exactly three replica ports",
+        ),
+        (&["0.0.0.0:19201,19202,19203", owners], "InvalidDigit"),
+        (
+            &[voters, "http://127.0.0.1:19101,19102,19103"],
+            "InvalidDigit",
+        ),
+        (
+            &[voters, owners, "19104,19105,19106", "19107,19108,19109"],
+            "expected 1, 2, 4 or 8 initial groups",
+        ),
+    ] {
+        let command: Vec<_> = [OsStr::new("quorum-init"), config.as_os_str()]
+            .into_iter()
+            .chain(args.iter().copied().map(OsStr::new))
+            .collect();
+        validate(
+            &fixture.capture(&command, &[], TIMEOUT)?,
+            diagnostic,
+            Some(""),
+        )
+        .map_err(|error| format!("{command:?}: {error}"))?;
+        no_entries(&dir)?;
+    }
+    let command = [
+        OsStr::new("quorum-router"),
+        config.as_os_str(),
+        OsStr::new("0.0.0.0:19000"),
+    ];
+    validate(
+        &fixture.capture(&command, &[], TIMEOUT)?,
+        "InvalidDigit",
+        Some(""),
+    )
+    .map_err(|error| format!("{command:?}: {error}"))?;
+    no_entries(&dir)
+}
+
 pub(super) fn exercise(fixture: &Fixture) -> Result<()> {
     validate_usage(&fixture.capture(&[], &[], TIMEOUT)?)?;
+    reject_quorum_shape(fixture)?;
     let reject =
         |args: &[&OsStr], env: &[(&str, &str)], diagnostic: &str, forbidden_stdout| -> Result<()> {
             validate(
@@ -201,6 +257,8 @@ pub(super) fn exercise(fixture: &Fixture) -> Result<()> {
         None,
     )?;
     no_entries(&router)?;
-    println!("Checked usage, malformed owner config and frontend/router role rejection.");
+    println!(
+        "Checked usage, malformed owner and quorum config, and frontend/router role rejection."
+    );
     Ok(())
 }

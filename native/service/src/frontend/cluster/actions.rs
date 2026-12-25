@@ -23,7 +23,13 @@ impl Cluster {
         // Keep one verified output at a time. Shared action validation caps
         // total distinct logical bytes and checks stdout and stderr too.
         let mut pending = Vec::new();
-        for (key, size) in dependencies(result)? {
+        let outputs = dependencies(result)?;
+        if let Some(catalog) = self.catalog() {
+            catalog
+                .require(&outputs.iter().copied().collect::<Vec<_>>())
+                .await?;
+        }
+        for (key, size) in outputs {
             if self.verify_dependency(key, size, publish).await? {
                 pending.push((key, size));
             }
@@ -49,24 +55,25 @@ impl ActionCache for Cluster {
         let r = request.into_inner();
         scope(&r.instance_name, r.digest_function, 0)?;
         let (key, size) = action_key(r.action_digest.as_ref())?;
-        let result = self
-            .local_actions()?
-            .run(move |store| {
-                let bytes = store
-                    .read()
-                    .map_err(|_| Status::internal("action store unavailable"))?
-                    .get_action(key, size)
-                    .map_err(storage_error)?
-                    .ok_or_else(|| Status::not_found("missing action"))?;
-                crate::codec::preflight::<ActionResult>(&bytes)?;
-                let result = ActionResult::decode(bytes.as_slice())
-                    .map_err(|_| Status::data_loss("invalid action"))?;
-                validate_result(&result)
-                    .map_err(|_| Status::data_loss("unsupported stored action"))?;
-                Ok(result)
-            })
-            .await?
-            .into_inner();
+        let bytes = if let Some(catalog) = self.catalog() {
+            catalog.action(key, size).await?
+        } else {
+            self.local_actions()?
+                .run(move |store| {
+                    store
+                        .read()
+                        .map_err(|_| Status::internal("action store unavailable"))?
+                        .get_action(key, size)
+                        .map_err(storage_error)?
+                        .ok_or_else(|| Status::not_found("missing action"))
+                })
+                .await?
+                .into_inner()
+        };
+        crate::codec::preflight::<ActionResult>(&bytes)?;
+        let result = ActionResult::decode(bytes.as_slice())
+            .map_err(|_| Status::data_loss("invalid action"))?;
+        validate_result(&result).map_err(|_| Status::data_loss("unsupported stored action"))?;
         self.verify_outputs(&result, false).await?;
         Ok(Response::new(result))
     }
@@ -88,6 +95,12 @@ impl ActionCache for Cluster {
         self.verify_outputs(&result, true)
             .await
             .map_err(publication_error)?;
+        if let Some(catalog) = self.catalog() {
+            catalog
+                .put_action(key, size, &result.encode_to_vec())
+                .await?;
+            return Ok(Response::new(result));
+        }
         self.local_actions()?
             .run(move |store| {
                 let bytes = result.encode_to_vec();

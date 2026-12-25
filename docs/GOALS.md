@@ -4,9 +4,17 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+The [shared catalog](QUORUM.md) now exercises independent action writers
+and metadata recovery on a fixed placement. The seven-guest run recovered
+24 records after reboot and agreed on eight conflicting updates. Keep the
+live expansion and two-ack profiles separate. Next measure catalog cost and
+failure behavior under concurrent load before joining these capabilities.
+
 [Live capacity expansion](LIVE_GROWTH.md) keeps a strict authority serving through two consecutive weighted appends on loopback. The [Linux tests](VERIFICATION.md#live-capacity-expansion) also cover interrupted copying, late writes and reopening the latest generation. Two-copy mode now covers rollback on destination loss, generation-fenced retirement and new-group repair across a router restart. [Live edges](EDGE.md#live-edges) follow appends without a stopped cutover. Measure read throughput and metadata contention while the authority handles writes and temporary fallback. Exercise concurrent cold edges, offline replacement, full-volume errors and independent host loss.
 
 A [seven-guest persistent-volume trial](GUEST_EXPANSION.md) added one triple during foreground reads and writes, reopened the committed layout and directly verified 2,832 copies across six owners. A fresh router read all 336 moved keys while the original three storage services stayed offline. All seven guests shared one physical host. Next qualify repeated appends and simultaneous failure during sustained foreground traffic on persistent volumes.
+
+The [wide expansion replay](GROWTH_TRIALS.md#wide-three-pair-replay) verified 2,624 objects per run after adding three owners. The paired median time to publish fell 15.1% while the foreground write phase took 3.7% longer. Reduce write contention without weakening acknowledgement or restart guarantees. Measure larger inventories and two-ack operation on independent hosts.
 
 The [Bazel smoke checks](VERIFICATION.md#bazel-smoke) use a portable Rust HTTP fixture and the native Linux gRPC service. Keep the [historical SQLite results](BOUNDED.md) tied to their original revision. [Rust operator fixtures](VERIFICATION.md#operator-checks) cover configuration, health, maintenance fences, inventory pins, filesystem reserve and SIGTERM. The [transport pressure](TRANSPORT_PRESSURE.md) and [telemetry](TELEMETRY_TESTS.md) targets now cover zero-window saturation, exact-byte recovery, mirror accounting and RAM coalescing in Rust. The [reclaim and repair process tests](VERIFICATION.md#reclaim-and-repair-contracts) cover cursor compatibility, partial commits, queue diagnostics and strict restart in Rust. Continue migrating the remaining clients after matching their workload and failure evidence.
 
@@ -135,7 +143,7 @@ Run separate clean output bases with disk caching disabled. Change a leaf input,
 | Permissions | Trusted writers | Enforce separate CAS read, presence and write privileges and separate action read and write privileges. Deny untrusted action publication and test redaction. |
 | Metrics | [BatchReadBlobs outcomes and ByteStream load sharing](decisions/0004-rust-reapi.md#local-read-metrics) | Reconcile per-method outcomes, bypasses, queue pressure, sync time, write categories and origin load under concurrency. Bound labels and measure collection overhead. |
 | Tracing | No export | Correlate sampled requests across frontend, storage and maintenance. Test exporter failure, bounded queues and privacy. |
-| Kubernetes | [One local replica with a CAS readiness check](../deploy/helm/forge-cache/README.md). The [isolated lifecycle lab](K3S_REOPEN.md) records strict chart reopen and four-guest repair on retained local-path claims. | Rerun the chart with both inline volume witnesses. Test missing and wrong volumes, pressure, upgrade and rollback. Gate a frontend Deployment and storage StatefulSet on authenticated transport, isolated claims and meaningful readiness. |
+| Kubernetes | [One local replica with a CAS readiness check](../deploy/helm/forge-cache/README.md). The [isolated lifecycle lab](K3S_REOPEN.md) records strict chart reopen and four-guest repair on retained local-path claims. | [Foreground pod loss](K3S_REOPEN.md#foreground-traffic-and-repair) recovered six writes and verified 114 copies directly on the owners. Keep traffic active through authority replacement and test separate hosts, missing volumes, pressure, upgrade and rollback. Gate a frontend Deployment and storage StatefulSet on authenticated transport, isolated claims and meaningful readiness. |
 
 The [optional dashboard](decisions/0004-rust-reapi.md#local-inventory) serves one expiring snapshot with indexed chunk bytes and interior gaps. A two-page fixture verifies stable totals during an upload. Measure startup scan time across catalog sizes. Measure foreground latency, index growth and failed page requests with inspection disabled, idle and active. Report unknown provenance explicitly.
 

@@ -164,7 +164,7 @@ pub(super) async fn write_peer(
     write_channel(channel, name, payload, Instant::now() + PEER_TIMEOUT).await
 }
 
-async fn write_channel(
+pub(super) async fn write_channel(
     channel: crate::frontend::RequestChannel,
     name: String,
     payload: &Arc<Upload>,
@@ -439,6 +439,9 @@ impl ByteStream for Cluster {
         request: Request<ReadRequest>,
     ) -> Result<Response<BoxStream<ReadResponse>>, Status> {
         let range = validate_read(request.get_ref())?;
+        if let Some(catalog) = self.catalog() {
+            catalog.require(&[(range.key, range.size)]).await?;
+        }
         let permit = self.stream_permit().await?;
         let deadline = Instant::now() + OWNER_TIMEOUT;
         let budget = self.early_fallback.then_some(FIRST_FRAME_BUDGET);
@@ -478,6 +481,14 @@ impl ByteStream for Cluster {
             return Err(Status::invalid_argument("upload digest mismatch"));
         }
         let committed_size = bytes.len() as i64;
+        let receipt = [(key, committed_size as u64)];
+        let publication = if let Some(catalog) = self.catalog()
+            && !catalog.preflight(&receipt).await?.is_empty()
+        {
+            Some(catalog)
+        } else {
+            None
+        };
         let payload = Arc::new(Upload {
             bytes,
             _transfer: permit,
@@ -502,6 +513,12 @@ impl ByteStream for Cluster {
         } else {
             self.write_upload(key, &name, &payload, None).await?;
         }
+        // Each HTTP/2 body retains its own reference until drained. Once
+        // the owners replied, metadata I/O needs only the digest and size.
+        drop(payload);
+        if let Some(catalog) = publication {
+            catalog.publish(&receipt).await?;
+        }
         Ok(Response::new(WriteResponse { committed_size }))
     }
 
@@ -511,6 +528,12 @@ impl ByteStream for Cluster {
     ) -> Result<Response<QueryWriteStatusResponse>, Status> {
         let request = request.into_inner();
         let (key, size) = resource(&request.resource_name, true)?;
+        if let Some(catalog) = self.catalog() {
+            // A receipt gates visibility. An offline eviction can remove a
+            // physical copy without changing any pinned owner identity.
+            // Require the same current owner status as a strict upload.
+            catalog.require(&[(key, size)]).await?;
+        }
         let group = self.shard(&key);
         if let Some(target) = self.destination()
             && target.shard(&key) != group

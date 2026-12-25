@@ -10,6 +10,8 @@ service=native/service/target/release/forge-service
 "$service" inspect-cluster "$ACTION_DIR"
 "$service" repair-status "$ACTION_DIR"
 "$service" cluster-current "$ACTION_DIR" "$PORT"
+"$service" quorum-init "$CONFIG" "$E1,$E2,$E3" "$P1,$P2,$P3"
+"$service" quorum-router "$CONFIG" "$PORT"
 "$service" grow-live "$ACTION_DIR" "$GENERATION" 2 "$P1,$P2,$P3"
 "$service" plan-growth "$ACTION_DIR" 2
 "$service" estimate-growth "$ACTION_DIR" 2 0 32 start
@@ -50,6 +52,8 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "estimate-growth", "usage": "estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR", "prefix": ["estimate-growth"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "native/service/tests/owner_capacity/estimate.rs", "text": ".arg(\"estimate-growth\")" }] },
     { "id": "prefill", "usage": "prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3", "prefix": ["prefill"], "minArgs": 8, "maxArgs": 8, "evidence": [{ "file": "native/service/tests/cluster_contract/growth.rs", "text": "self.transfer(\"prefill\", 2)" }] },
     { "id": "cluster-live-edge", "usage": "cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT", "prefix": ["cluster-live-edge"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/service/tests/live_growth/follow.rs", "text": "cluster-live-edge" }] },
+    { "id": "quorum-init", "usage": "quorum-init CONFIG E1,E2,E3 P1,P2,P3 ...", "prefix": ["quorum-init"], "minArgs": 4, "maxArgs": null, "evidence": [{ "file": "native/service/examples/quorum-drill/drill.rs", "text": "init_args(config: &Path, clients: [u16; 3], owners: [u16; 3])" }] },
+    { "id": "quorum-router", "usage": "quorum-router CONFIG PORT", "prefix": ["quorum-router"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/examples/quorum-drill/drill.rs", "text": "router_args(config: &Path, port: u16)" }] },
     { "id": "cluster-current", "usage": "cluster-current ACTION_DIR PORT", "prefix": ["cluster-current"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/strict_reopen.rs", "text": "cluster-current" }] },
     { "id": "grow-live", "usage": "grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3", "prefix": ["grow-live"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/live_growth.rs", "text": "grow-live" }] },
     { "id": "growth", "usage": "grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3", "prefix": ["grow"], "aliases": ["finish-growth"], "minArgs": 10, "maxArgs": null, "evidence": [{ "file": "native/service/tests/cluster_contract/growth.rs", "text": "let operation = if prefilled { \"finish-growth\" } else { \"grow\" };" }] },

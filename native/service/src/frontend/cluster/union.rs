@@ -6,6 +6,9 @@ use crate::wire::forge::migration::v1::{
 use forge_service::store::OBJECT_LIMIT;
 use std::{collections::BTreeMap, error::Error, time::Duration};
 
+#[cfg(test)]
+mod live_tests;
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Key = [u8; 32];
 type Page = (Vec<(Key, u64)>, bool);
@@ -14,6 +17,20 @@ const ROWS: usize = 128;
 /// Query the three pinned owners once each. Every call reads fresh store
 /// revisions, so inserts at or before the returned cursor require a new pass.
 pub(super) async fn page(peers: &[Frontend], after: Option<Key>, limit: usize) -> Result<Page> {
+    collect(peers, after, limit, false).await
+}
+
+/// Moving writes are already staged before reaching the source. A live
+/// walk can re-read just the contended owner at the same exclusive cursor.
+pub(super) async fn live_page(
+    peers: &[Frontend],
+    after: Option<Key>,
+    limit: usize,
+) -> Result<Page> {
+    collect(peers, after, limit, true).await
+}
+
+async fn collect(peers: &[Frontend], after: Option<Key>, limit: usize, live: bool) -> Result<Page> {
     let [a, b, c] = peers else {
         return Err("inventory union requires three owners".into());
     };
@@ -23,20 +40,42 @@ pub(super) async fn page(peers: &[Frontend], after: Option<Key>, limit: usize) -
     if peers.iter().any(|peer| peer.replica.is_none()) {
         return Err("inventory union requires pinned owner identities".into());
     }
-    let (a, b, c) = tokio::join!(fetch(a, after), fetch(b, after), fetch(c, after));
+    let (a, b, c) = tokio::join!(
+        fetch(a, after, live),
+        fetch(b, after, live),
+        fetch(c, after, live)
+    );
     merge([a?, b?, c?], after, limit)
 }
 
-async fn fetch(peer: &Frontend, after: Option<Key>) -> Result<ListResponse> {
+async fn fetch(peer: &Frontend, after: Option<Key>, live: bool) -> Result<ListResponse> {
     let request = ListRequest {
         after: after.map_or_else(Vec::new, |key| key.to_vec()),
     };
-    Ok(tokio::time::timeout(
-        Duration::from_secs(5),
-        MigrationClient::new(peer.unary_channel()?)
-            .max_decoding_message_size(8192)
-            .list_cas(request),
-    )
+    // Preserve the original per-owner deadline, including retries. Drop the
+    // call and channel before yielding so sleep cannot hold a unary permit.
+    Ok(tokio::time::timeout(Duration::from_secs(5), async {
+        let mut retries = 0;
+        loop {
+            let result = MigrationClient::new(peer.unary_channel()?)
+                .max_decoding_message_size(8192)
+                .list_cas(request.clone())
+                .await;
+            match result {
+                Err(error)
+                    if live
+                        && retries < 15
+                        && error.code() == tonic::Code::Unavailable
+                        && error.message() == crate::migration::STORE_BUSY =>
+                {
+                    let delay = 25 << retries.min(2);
+                    retries += 1;
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                other => return other,
+            }
+        }
+    })
     .await??
     .into_inner())
 }

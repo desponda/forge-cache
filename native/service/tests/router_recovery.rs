@@ -6,6 +6,8 @@
 mod boundary;
 #[path = "router_recovery/client.rs"]
 mod client;
+#[path = "router_recovery/combined.rs"]
+mod combined;
 #[allow(dead_code)]
 mod support;
 #[allow(dead_code, clippy::doc_lazy_continuation)]

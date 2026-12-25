@@ -8,6 +8,10 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
 
+// Existing wire response for a read that lost the race with a writer.
+// The live walker may repeat only this non-mutating operation.
+pub(crate) const STORE_BUSY: &str = "store busy";
+
 #[derive(Clone)]
 pub(crate) struct Catalog {
     cache: Cache,
@@ -54,7 +58,12 @@ impl Migration for Catalog {
                 let _slot = slot;
                 let page = db
                     .try_read()
-                    .map_err(|_| Status::unavailable("store busy"))?
+                    .map_err(|error| match error {
+                        std::sync::TryLockError::WouldBlock => Status::unavailable(STORE_BUSY),
+                        std::sync::TryLockError::Poisoned(_) => {
+                            Status::internal("store unavailable")
+                        }
+                    })?
                     .cas_page_after(after)
                     .map_err(storage_error)?;
                 Ok(ListResponse {
