@@ -1,6 +1,7 @@
 //! Server-rendered inventory views over bounded, read-only observations.
 use super::{
     super::placement::MAX_GROUPS,
+    hex,
     query::{self, View},
 };
 use serde_json::Value;
@@ -8,10 +9,6 @@ use std::fmt::Write;
 
 const CSS: &str = include_str!("dashboard.css");
 const ROWS: usize = 32;
-
-fn hex(key: &[u8; 32]) -> String {
-    format!("{:x}", sha2::digest::Output::<sha2::Sha256>::from(*key))
-}
 
 fn digest(row: &Value) -> Option<&str> {
     let hash = row["hash"].as_str()?;

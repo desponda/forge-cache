@@ -122,7 +122,7 @@ mod tests {
             );
         }
         assert_eq!(
-            parse(&format!("/?group={usize::MAX}")),
+            parse(&format!("/?group={}", usize::MAX)),
             Ok((View::Cas(usize::MAX, None), false))
         );
         assert_eq!(

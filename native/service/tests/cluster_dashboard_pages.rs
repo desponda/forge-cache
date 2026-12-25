@@ -278,7 +278,7 @@ async fn exercise() {
     let first = timeout(CALL, async {
         loop {
             let page = fetch(address, None).await;
-            if page["available"] == json!([true; 3]) {
+            if page["available"] == json!([true, true, true]) {
                 return page;
             }
             sleep(Duration::from_millis(10)).await;
