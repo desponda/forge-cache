@@ -19,6 +19,7 @@ mod oracle;
 const WEIGHT: u16 = 2;
 const QUOTA: usize = 64 << 20;
 const MIGRATION: Duration = Duration::from_secs(60);
+const LATE_SIZE: usize = BOUNDARY + 41;
 
 struct Blob {
     digest: api::Digest,
@@ -69,7 +70,7 @@ fn candidates() -> [Blob; 3] {
     // insertion before it, and a stationary survivor. Recheck the ordering
     // and placement with the reference model before starting the processes.
     let seed = large_digest(DEFAULT_SIZE);
-    let late = large_digest(98);
+    let late = large_digest(LATE_SIZE);
     let stationary = large_digest(259);
     let keys = [&seed, &late, &stationary].map(key);
     assert_eq!(keys.map(|key| before.route(&key)), [0, 0, 0]);
@@ -165,12 +166,37 @@ async fn large_append_bridges_late_key_while_copy_is_held() {
     // seen. Its first destination Write is still suspended. The incoming
     // key sorts before it and was absent when the page was fetched.
     stationary.read(&mut client, None).await;
-    late.write(&mut client).await;
-    late.read(&mut client, None).await;
-    assert_eq!(fs::read(&members_path).unwrap(), old_members);
-    release
-        .send(())
-        .expect("foreground must finish before the held copy is released");
+    let (late_arrived, release_late) = gate.arm();
+    {
+        let pending = late.write(&mut client);
+        tokio::pin!(pending);
+        tokio::select! {
+            exit = &mut result => panic!("grow-live exited before sealed foreground dispatch: {exit:?}"),
+            () = &mut pending => panic!("late Write acknowledged before reaching the destination"),
+            event = timeout(RPC, late_arrived) => {
+                assert_eq!(event.expect("late dispatch deadline").expect("armed foreground gate"), gate::WriteKind::Stream);
+            }
+        }
+        // The router seals the full foreground upload before it dispatches
+        // this RPC. Both Writes have reached the same destination while
+        // the original placement is still published. Release the owner
+        // promptly so six foreground commits do not run on the gate timer.
+        assert_eq!(fs::read(&members_path).unwrap(), old_members);
+        release_late
+            .send(())
+            .expect("release sealed foreground Write");
+        release
+            .send(())
+            .expect("copy must still be held at foreground dispatch");
+        pending.await;
+    }
+    check_status(
+        &mut client,
+        None,
+        &late.upload,
+        Some(late.digest.size_bytes),
+    )
+    .await;
 
     let exit = result
         .await
