@@ -125,6 +125,9 @@ impl Stream for Frames {
 }
 
 #[cfg(test)]
+mod read_cost;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{cas_dir::Dir, frontend::spool_lease::SpoolLease};

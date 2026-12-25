@@ -93,6 +93,42 @@ through the authority with the original `uploads/<id>/blobs/<sha256>/<size>` res
 absent, replay the same immutable payload from offset zero. For an
 interrupted read, discard the incomplete response and issue a fresh read.
 
+## Account for routed range reads
+
+For a successful large range, the authority requests offset zero and
+unlimited length from a single pinned owner. That owner's streamed
+response authenticates the whole object and then rereads every delivered
+extent. A unique-extent 128 MiB object therefore incurs 128 MiB of owner
+payload reads for authentication and another 128 MiB for delivery. The
+authority receives 128 MiB of payload and writes 128 MiB to scratch while
+checking the exact size and digest. It seals the scratch file after
+clean owner trailers and serves the client's requested range by reading
+each full intersecting 64 KiB proof block. For a short final block only
+the bytes through EOF are read.
+
+For a 128 MiB object, aligned first and last 128 KiB slices each read two
+proof blocks, or 131,072 bytes, from scratch. Shifting the head and tail
+ranges inward by 17 bytes, as in `large-range-cost routing`, touches three
+blocks and reads 196,608 bytes. These are logical payload bytes and
+positioned-read requests. The process counters also include unrelated
+process I/O and provide no device write count.
+
+The next bounded experiment is to retain at most 128 KiB of requested
+bytes while hashing the complete incoming owner stream. Keep the
+existing two-slot admission and deadlines. Start a new capture for
+every owner attempt. Open successful response headers only after exact
+length, whole digest and clean owner status agree. Hold the reservation
+and transfer permit through cancellation, running work and the last
+retained response slice. At two slots, captured payload would be bounded
+to 256 KiB. Larger requests can continue to use verified scratch replay.
+
+For either unaligned slice, a successful buffer-only attempt would
+remove 134,217,728 bytes of scratch writes and 196,608 bytes of scratch
+reads, for 134,414,336 fewer logical scratch bytes. The aligned saving
+would be 134,348,800 bytes. Owner verification and full payload transfer
+would still be required. Measure the effect on process I/O and
+first-byte latency separately from physical storage cost.
+
 ## Reopen and verify
 
 Stop the old processes and confirm that the intended volumes are mounted.
