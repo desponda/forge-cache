@@ -1,38 +1,43 @@
 # Shared-catalog owner health
 
-Use `quorum-health CONFIG` to check the pinned storage endpoints in the
-shared catalog. Pass the original bootstrap configuration and use the
-same acknowledgement policy as enrollment. The command reads the
-catalog and probes owners directly. It can run while routers are serving
-or stopped.
+Run `quorum-health CONFIG` on the trusted catalog host with the original
+bootstrap file from enrollment. The Linux command uses loopback and
+requires access to the pinned metadata cluster for linearizable reads.
+It probes owners directly while routers are serving or stopped.
 
 ```sh
 FORGE_MIRROR_ACKS=3 "$FORGE" quorum-health "$CONFIG"
 ```
 
-On a two-copy catalog, use `FORGE_MIRROR_ACKS=2` for both health and
-`quorum-status`. The standard Linux build uses loopback. In the isolated
-[quorum guest lab](../test/guest/quorum/GUEST.md), use the `guest-lab`
-binary from the router guest with the same enrolled policy:
+The default acknowledgement policy is three. If the catalog was enrolled
+with two, set `FORGE_MIRROR_ACKS=2` on both health and `quorum-status`.
+A mismatched policy fails before owner probing. Use an operator shell
+with owner and serving-router settings unset, including
+`FORGE_REQUIRE_EXISTING_STORE`, `FORGE_INVENTORY_PORT` and
+`FORGE_FRONTEND_RAM_BYTES`. Health is read-only and runs without opening
+a local cache store.
+
+For the isolated guest lab, use the `guest-lab` build in the router guest.
+It uses the lab's fixed voter and owner network layout and the same
+enrolled acknowledgement policy. See the [guest procedure](../test/guest/quorum/GUEST.md).
 
 ```sh
 FORGE_MIRROR_ACKS=2 "$FORGE" guest-quorum-health "$CONFIG"
 ```
 
-The command opens no local cache store, changes no catalog state and
-starts no repair or growth work. It checks Capabilities against the
-exact pinned identities in the active layout and any prepared
-destination. The owner probes share a two-second deadline within the
-20-second command budget. Before emitting a report, the command
-rechecks the catalog CONFIG revision. If the catalog read or recheck
-fails, or the revision changed during probing, it exits with an error
-and emits no report. In that case, make a separate invocation after
-checking status. The command does not repeat the probe round.
-
 ## Read the report and exit status
 
-Standard output contains a single JSON object when the revision check
-succeeds.
+The command reads CONFIG, probes every active and prepared owner with its
+exact enrolled identity, then reads CONFIG and the repair count again.
+All owner probes share one two-second deadline. The full observation,
+including catalog access and the final revision check, has a 20-second
+budget. Each invocation runs one probe round.
+
+| Process result | Standard output | Meaning |
+| --- | --- | --- |
+| Exit 0 | One JSON object | Every active and prepared owner probe passed. The catalog can still be copying or have repair tickets. |
+| Exit 1 with a report | One JSON object | At least one owner probe failed. Inspect owner statuses in both `groups` and `destination`. An owner probe timeout can appear here. |
+| Exit 1 before a report | Empty | Configuration, catalog access, topology validation, an exceeded observation deadline or a changed CONFIG revision prevented a report. Use standard error to distinguish them. |
 
 | Field | Meaning |
 | --- | --- |
@@ -41,44 +46,71 @@ succeeds.
 | `revision` | Modification revision of the catalog CONFIG record |
 | `generation` | Current active placement generation |
 | `acks` | Enrolled acknowledgement policy, either 2 or 3 |
-| `repairs` | Catalog-wide count of committed repair tickets at the sampled state |
-| `groups` | Current active groups in placement order |
-| `destination` | `null` in active state, or the one prepared group as it appears in the proposed appended placement |
+| `repairs` | Catalog-wide count of committed repair tickets from the final snapshot |
+| `groups` | Active groups and their bucket counts in the current placement |
+| `destination` | `null` when active, or the prepared group and its bucket count in the proposed placement |
 
-Each group uses the [cluster-health format](HEALTH.md#reading-the-result).
-It reports the group index, ordered ports, weight, bucket count,
-responding-member count, and owner status and elapsed time. A group
-status of `full` means all three probes passed. The other group statuses
-are `one_unavailable`, `two_unavailable` and `lost`.
+Each group reports its zero-based index, ordered ports, weight, bucket
+count, responding-member count, and each owner's status and elapsed
+milliseconds.
+Group statuses are `full`, `one_unavailable`, `two_unavailable` and `lost`.
+An owner returning `ok` accepted the pin and returned the matching
+identity with a complete successful Capabilities response. The JSON
+omits owner identities. See the [owner status definitions](HEALTH.md#reading-the-result).
 
-- **Exit zero with a report** means all active and destination probes
-  passed. The catalog can still be copying or have repair tickets.
-- **Nonzero with a report** means at least one pinned owner probe failed.
-  Inspect the failed owners in both `groups` and `destination`.
-- **Nonzero with no report** leaves owner health unconfirmed. Inspect
-  standard error for a configuration, catalog or revision error.
+In a `copying` report, the current groups and prepared destination show
+different placement maps. The current counts still cover the full
+active map. A responding destination can have an incomplete copy.
+A prepare or abort can advance CONFIG revision while leaving generation
+unchanged. A change to CONFIG during probing discards the whole report.
+Ordinary object and action writes can advance the catalog's overall
+revision without changing CONFIG. The repair count and owner observations
+can become stale immediately. See the [quorum growth protocol](QUORUM_GROWTH.md).
 
-A `copying` report describes a still-active placement and a separate
-prepared destination. A responding destination can have an incomplete
-copy. During copying, routing and write acknowledgement rules still
-follow the [quorum growth protocol](QUORUM_GROWTH.md). The revision check
-guards against mixing placement generations during probing. Owner
-responses and the repair count can become stale immediately. Use known
-payload reads and action checks to establish service behavior. Physical
-replica completeness, disk space, and data integrity remain outside the
-scope of a Capabilities probe.
+## Monitor and respond
 
-## Recover from a failed sample
+Capture stdout, stderr and the exit code separately so a degraded report
+survives the nonzero exit. For a single sample with `FORGE`, `CONFIG`
+and the enrolled `ACKS` set, run:
 
-1. With no report, verify the configuration path and enrolled policy.
-   Restore access to the intended pinned voter majority if needed. Run
-   `quorum-status` and rerun health. A revision change can reflect prepare,
-   activation or abort. Preserve the original configuration and stores.
-2. With a degraded report, check the named listener, volume and owner
-   logs. Restore the original pinned owner on its recorded port using
-   `FORGE_REQUIRE_EXISTING_STORE=1`. Run health again and verify known
-   acknowledged objects and actions through a healthy router.
-3. If repair tickets remain, follow the [shared repair procedure](QUORUM.md#observe-and-recover-the-shared-repair-backlog)
-   and verify repaired bytes. If the placement is still copying, use
-   `quorum-status` for the exact CONFIG and worker revisions and follow
-   the [interrupted append procedure](QUORUM_GROWTH.md#recover-an-interrupted-append).
+```sh
+(
+  umask 077
+  sample=$(mktemp -d) || exit 1
+  if FORGE_MIRROR_ACKS="$ACKS" "$FORGE" quorum-health "$CONFIG" \
+      >"$sample/health.json" 2>"$sample/stderr"; then
+    result=0
+  else
+    result=$?
+  fi
+  printf '%s\n' "$result" >"$sample/exit" || exit 1
+  printf '%s\n' "$sample"
+)
+```
+
+1. In automation, keep one sample in flight per catalog and set a bounded
+   retention period. Accept a report only if stdout contains exactly one
+   complete object of the expected schema. Preserve the exit code even
+   when JSON is present. Treat missing or malformed output as an
+   unconfirmed sample.
+2. For a missing report, check stderr, the bootstrap path and the
+   enrolled policy. Restore access to the original voter majority if
+   needed. Run `quorum-status` with the same CONFIG and policy before
+   taking a fresh sample. If the diagnostic names a changed placement,
+   use the new status to establish whether prepare, activation or abort
+   occurred. In the guest lab, use `guest-quorum-status`.
+3. For degraded JSON, inspect the named listener, volume and owner logs.
+   Reopen the original pinned owner on its recorded port with
+   `FORGE_REQUIRE_EXISTING_STORE=1` when restoring a stopped owner.
+   Rerun health and verify known acknowledged blobs and actions through
+   a client router. Follow the [repair procedure](QUORUM.md#observe-and-recover-the-shared-repair-backlog)
+   for outstanding tickets.
+4. For a placement still copying, use `quorum-status` to obtain the
+   exact CONFIG and worker revisions. Follow the
+   [interrupted append procedure](QUORUM_GROWTH.md#recover-an-interrupted-append)
+   before any mutation. Keep the original bootstrap file and volumes.
+
+A passing Capabilities sample establishes endpoint reachability and
+identity for the sampled placement. Router reachability, usable disk
+space, physical replica completeness and payload integrity require
+separate checks.
