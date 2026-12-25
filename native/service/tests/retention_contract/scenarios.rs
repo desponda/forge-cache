@@ -233,7 +233,10 @@ fn fenced_status(status: &Status) -> bool {
             let mut source = status.source();
             while let Some(cause) = source {
                 if let Some(io) = cause.downcast_ref::<std::io::Error>() {
-                    return io.kind() == std::io::ErrorKind::BrokenPipe;
+                    return matches!(
+                        io.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    );
                 }
                 source = cause.source();
             }
@@ -265,6 +268,18 @@ fn a_generic_internal_error_cannot_satisfy_the_fence_probe() {
         std::io::ErrorKind::BrokenPipe,
     )));
     assert!(fenced_status(&broken));
+    broken.set_source(std::sync::Arc::new(std::io::Error::other(
+        "connection reset",
+    )));
+    assert!(!fenced_status(&broken));
+    broken.set_source(std::sync::Arc::new(std::io::Error::from(
+        std::io::ErrorKind::ConnectionReset,
+    )));
+    assert!(fenced_status(&broken));
+    broken.set_source(std::sync::Arc::new(std::io::Error::from(
+        std::io::ErrorKind::TimedOut,
+    )));
+    assert!(!fenced_status(&broken));
     assert!(!fenced_status(&Status::internal("storage failure")));
     assert!(!fenced_status(&Status::internal(
         "h2 protocol error: stream error received: not a result of an error"
