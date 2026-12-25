@@ -22,7 +22,7 @@ mod codec {
 }
 
 use sha2::{Digest as _, Sha256};
-use std::{net::SocketAddrV4, path::Path, process::Command, time::Duration};
+use std::{fs::File, net::SocketAddrV4, path::Path, process::Command, time::Duration};
 use support::{Service, TestRoot};
 use tonic::{
     Code, Status,
@@ -212,6 +212,122 @@ async fn metrics(address: SocketAddrV4) -> [u64; 4] {
         assert!(rows.next().is_none(), "duplicate router RAM metric {name}");
         count
     })
+}
+
+async fn source_selections(address: SocketAddrV4) -> u64 {
+    let body = http::scrape(address).await;
+    let values: Vec<u64> = body
+        .lines()
+        .filter(|row| row.starts_with("forge_mirror_read_selected_items_total{group=\"0\","))
+        .map(|row| row.rsplit_once(' ').unwrap().1.parse().unwrap())
+        .collect();
+    assert_eq!(values.len(), 3, "expected all three authority peers");
+    values.into_iter().sum()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_edge_ram_honors_busy_placement_and_survives_route_refresh() {
+    let root = TestRoot::new().unwrap();
+    let original = triple(&root, "edge-original");
+    let added = triple(&root, "edge-added");
+    let old_ports = original.each_ref().map(|owner| owner.ready.address.port());
+    let new_ports = added.each_ref().map(|owner| owner.ready.address.port());
+    let actions = root.store("edge-actions").unwrap();
+    let mut authority = root.router(&actions, 0, &[old_ports]);
+    authority
+        .env("FORGE_INVENTORY_PORT", "0")
+        .env("TOKIO_WORKER_THREADS", "2");
+    let authority = root.start(authority, START).expect("start live authority");
+    let authority_metrics = authority.ready.inventory.expect("authority metrics");
+    let routed = channel(&authority);
+
+    let mut edge = Command::new(env!("CARGO_BIN_EXE_forge-service"));
+    edge.env_clear()
+        .env("FORGE_FRONTEND_RAM_BYTES", RAM.to_string())
+        .env("FORGE_INVENTORY_PORT", "0")
+        .env("TOKIO_WORKER_THREADS", "2")
+        .arg("cluster-live-edge")
+        .arg(&actions)
+        .arg("0")
+        .arg(authority.ready.address.port().to_string());
+    let edge = root
+        .start(edge, START)
+        .expect("start RAM-enabled live edge");
+    let edge_metrics = edge.ready.inventory.expect("edge metrics");
+    let reader = channel(&edge);
+    let hot = Blob::moving(b"ram-hot-1", 46762);
+    let cold = Blob::moving(b"ram-range-1", 45039);
+    let blobs = [&hot, &cold];
+    for blob in blobs {
+        put(&routed, blob).await;
+    }
+    stream(&reader, &hot, 0).await.unwrap();
+    batch(&reader, &hot).await;
+    let warm = metrics(edge_metrics).await;
+    assert_eq!(warm, [hot.bytes.len() as u64, 1, 1, 1]);
+
+    // Use the same exclusive placement lock as publication. Unchanged
+    // edge cache counters plus the authority's two verified owner selections
+    // distinguish delegation from a successful local RAM hit or direct read.
+    let placement = File::open(actions.join("placement.v1")).unwrap();
+    placement.try_lock().expect("hold publication lock");
+    let before = source_selections(authority_metrics).await;
+    batch(&reader, &hot).await;
+    stream(&reader, &hot, 7).await.unwrap();
+    assert_eq!(source_selections(authority_metrics).await, before + 2);
+    assert_eq!(metrics(edge_metrics).await, warm);
+    placement.unlock().expect("allow live append");
+
+    grow(&actions, new_ports).await;
+    for owner in &added {
+        let direct = channel(owner);
+        for blob in blobs {
+            stream(&direct, blob, 0).await.unwrap();
+        }
+    }
+    for owner in original {
+        stop(owner);
+    }
+    // Presence has no evidence left in the old group and must be delegated.
+    assert!(missing(&reader, blobs).await.unwrap().is_empty());
+    stop(authority);
+    assert_eq!(
+        missing(&reader, blobs).await.unwrap_err().code(),
+        Code::Unavailable
+    );
+    // This range was never requested from the edge. Only the refreshed
+    // placement can reach its active owners without a delegate.
+    stream(&reader, &cold, 7).await.unwrap();
+    assert_eq!(metrics(edge_metrics).await, warm);
+
+    for owner in added {
+        stop(owner);
+    }
+    batch(&reader, &hot).await;
+    stream(&reader, &hot, 7).await.unwrap();
+    assert_eq!(
+        stream(&reader, &cold, 7).await.unwrap_err().code(),
+        Code::Unavailable
+    );
+    assert_eq!(
+        metrics(edge_metrics).await,
+        [warm[0], warm[1], warm[2], warm[3] + 2]
+    );
+
+    placement
+        .try_lock()
+        .expect("hold publication lock during authority loss");
+    assert_eq!(
+        stream(&reader, &hot, 7).await.unwrap_err().code(),
+        Code::Unavailable
+    );
+    placement.unlock().expect("restore direct read lease");
+    stream(&reader, &hot, 7).await.unwrap();
+    assert_eq!(
+        metrics(edge_metrics).await,
+        [warm[0], warm[1], warm[2], warm[3] + 3]
+    );
+    stop(edge);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
