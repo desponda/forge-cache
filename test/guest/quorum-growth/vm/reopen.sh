@@ -10,7 +10,10 @@ export LC_ALL=C PATH=/bin:/sbin:/usr/bin:/usr/sbin
 fail() { printf 'QUORUM_GROWTH_REOPEN_FAIL %s\n' "$*" >&2; exit 1; }
 config=/data/catalog.conf
 a=18101 b=18102
-[ "$#" -eq 0 ] || fail 'usage: sh reopen.sh'
+case "$#:${1-}" in
+    0:|1:guest-batch-first|1:guest-stream-first) ;;
+    *) fail 'usage: sh reopen.sh [guest-batch-first|guest-stream-first]' ;;
+esac
 ack_env=
 # Pin the independent oracle to the selected fixture, never to observed totals.
 first=0 last=255 count=256 moved=128 routes=512 copies=768
@@ -214,6 +217,13 @@ start_router() {
 routers_alive() {
     live "$pa" "$ba" && live "$pb" "$bb" || fail 'a router exited before verification finished'
 }
+
+if [ "$#" -eq 1 ]; then
+    [ -n "$ack_env" ] || fail 'pending-loss reopen requires outage witnesses'
+    . /host/reopen-pending.sh
+    reopen_pending "$1"
+    exit 0
+fi
 
 revision=$(status_revision status-before)
 route_pins "$revision"

@@ -78,9 +78,23 @@ clocks cannot establish a total order. Timing establishes overlap between client
 CAS calls in the fixture. It cannot establish simultaneous disk writes,
 physical-device performance or independent-host recovery.
 
+## Ten-guest pending destination loss
+
+Use the [pending-loss launcher and audit instructions](../../../../test/guest/quorum-growth/vm/OUTAGE.md#pending-destination-loss-during-prepare).
+Run `quorum-guests pending ROOT` with both phase directories. The v2
+verdict matches the launcher boot IDs in slot order, the same ten image
+files across boots and the four role transition witnesses recorded before
+confirmation. It also checks the nine guest volume receipts and the
+controller's fresh and cold probes. The original launcher stdout is
+trusted input. Keep historical runs on `pending-legacy ROOT`; those
+captures lack the host-to-role provenance required by v2.
+
 ## Host replay with cached Rust crates
 
-On a non-Linux host such as macOS, use a small manifest pointing to the same reader source. This exercise needs only the already locked `serde_json` version and runs without a guest or service process. On Linux use the service manifest above, which also includes the file-opening dependency `rustix`.
+On a non-Linux host such as macOS, use a small manifest pointing to the
+same reader source with the locked `serde_json` and `sha2` versions. The
+reader runs without a guest or service process. On Linux use the service
+manifest above, which also includes `rustix` for opening files.
 
 ```sh
 reader=$(mktemp -d)
@@ -96,13 +110,15 @@ path = "$PWD/native/service/examples/quorum-guests.rs"
 
 [dependencies]
 serde_json = "=1.0.157"
+sha2 = "=0.10.9"
 EOF
 CARGO_BUILD_JOBS=1 cargo generate-lockfile --offline --manifest-path "$reader/Cargo.toml"
 CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path "$reader/Cargo.toml"
 CARGO_BUILD_JOBS=1 cargo run --locked --offline --manifest-path "$reader/Cargo.toml" -- "$ROOT"
 ```
 
-Use `-- outage "$ROOT"` in the last command for the ten-guest capture.
+Use `-- outage "$ROOT"` for the combined outage capture or
+`-- pending "$ROOT"` for a pending destination loss capture.
 
 ## Saved local replay
 
