@@ -25,6 +25,11 @@ struct Sources {
     locations: Vec<Location>,
 }
 
+struct VerifiedExtent<'a> {
+    location: &'a Location,
+    bytes: Vec<u8>,
+}
+
 impl Sources {
     fn resolve(objects: &Objects, chunks: &Chunks, declared: &[(Key, u64)]) -> io::Result<Self> {
         let empty = digest(&[]);
@@ -73,25 +78,47 @@ impl Sources {
         Ok(sources)
     }
 
-    fn stream(
-        &self,
+    fn stream<'a>(
+        &'a self,
         reader: &SegmentReader,
-        mut visit: impl FnMut(&[u8]) -> io::Result<()>,
-    ) -> io::Result<()> {
+        mut visit: impl FnMut(&VerifiedExtent<'a>) -> io::Result<()>,
+    ) -> io::Result<Option<VerifiedExtent<'a>>> {
+        let mut last: Option<VerifiedExtent<'_>> = None;
         let mut start = 0;
         for &(key, end) in &self.ends {
-            let mut hash = Sha256::new();
-            for loc in &self.locations[start..end] {
-                let bytes = reader.read(loc)?;
-                hash.update(&bytes);
-                visit(&bytes)?;
+            let locations = &self.locations[start..end];
+            // A single extent already authenticated the entire source when
+            // its digest is the source key. All other manifests need a
+            // separate ordered whole-source digest, even for repeated parts.
+            let mut hash = (!matches!(locations, [only] if only.digest == key)).then(Sha256::new);
+            for location in locations {
+                if !last
+                    .as_ref()
+                    .is_some_and(|extent| extent.location == location)
+                {
+                    // Keep one extent per pass. Drop the old allocation
+                    // before allocating a different one. Adjacent repeats
+                    // under this immutable snapshot reuse the verified bytes.
+                    drop(last.take());
+                    #[cfg(test)]
+                    tests::record_source_read(location.len as usize);
+                    last = Some(VerifiedExtent {
+                        location,
+                        bytes: reader.read(location)?,
+                    });
+                }
+                let extent = last.as_ref().expect("verified source extent");
+                if let Some(hash) = &mut hash {
+                    hash.update(&extent.bytes);
+                }
+                visit(extent)?;
             }
-            if Key::from(hash.finalize()) != key {
+            if hash.is_some_and(|hash| Key::from(hash.finalize()) != key) {
                 return Err(corrupt());
             }
             start = end;
         }
-        Ok(())
+        Ok(last)
     }
 }
 
@@ -117,8 +144,10 @@ impl Plan {
         let mut plan = Self::default();
         let mut whole = Sha256::new();
         let mut seen = HashMap::new();
-        let mut record = |bytes: &[u8], hash| {
+        let mut record = |bytes: &[u8], hash, proof: &VerifiedExtent<'_>| {
             let len = bytes.len() as u32;
+            #[cfg(test)]
+            tests::record_cut(bytes.len());
             let append = if let Some(prior_len) = seen.insert(hash, len) {
                 if prior_len != len {
                     return Err(corrupt());
@@ -126,14 +155,26 @@ impl Plan {
                 false
             } else if let Some(row) = chunks.get(&hash).map_err(Error::other)? {
                 let (offset, stored) = row.value();
-                if stored != len
-                    || reader.read(&Location {
-                        offset,
-                        len,
-                        digest: hash,
-                    })? != bytes
-                {
+                if stored != len {
                     return Err(corrupt());
+                }
+                let location = Location {
+                    offset,
+                    len,
+                    digest: hash,
+                };
+                // A canonical part can be the exact extent just read.
+                // A digest match alone cannot replace physical identity.
+                if proof.location == &location {
+                    if proof.bytes != bytes {
+                        return Err(corrupt());
+                    }
+                } else {
+                    #[cfg(test)]
+                    tests::record_reused_read(bytes.len());
+                    if reader.read(&location)? != bytes {
+                        return Err(corrupt());
+                    }
                 }
                 false
             } else {
@@ -144,14 +185,16 @@ impl Plan {
             Ok(())
         };
         let mut cutter = ChunkWindow::new();
-        sources.stream(reader, |bytes| {
-            whole.update(bytes);
-            cutter.push(bytes, &mut record)
+        let last = sources.stream(reader, |proof| {
+            whole.update(&proof.bytes);
+            cutter.push(&proof.bytes, |bytes, hash| record(bytes, hash, proof))
         })?;
         if Key::from(whole.finalize()) != key {
             return Err(invalid("mapping parent digest mismatch"));
         }
-        cutter.finish(record)?;
+        if let Some(proof) = last {
+            cutter.finish(|bytes, hash| record(bytes, hash, &proof))?;
+        }
         Ok(plan)
     }
 
@@ -163,6 +206,8 @@ impl Plan {
     ) -> io::Result<()> {
         let mut expected = self.parts.iter();
         let mut write = |bytes: &[u8], hash| {
+            #[cfg(test)]
+            tests::record_cut(bytes.len());
             let part = expected.next().ok_or_else(corrupt)?;
             if part.hash != hash || part.len as usize != bytes.len() {
                 return Err(corrupt());
@@ -173,7 +218,7 @@ impl Plan {
             Ok(())
         };
         let mut cutter = ChunkWindow::new();
-        sources.stream(reader, |bytes| cutter.push(bytes, &mut write))?;
+        drop(sources.stream(reader, |extent| cutter.push(&extent.bytes, &mut write))?);
         cutter.finish(write)?;
         if expected.next().is_some() {
             return Err(corrupt());
@@ -314,9 +359,49 @@ mod tests {
     use super::*;
     use crate::store::{cas_dir::Dir, failed_sync};
     use forge_storage::split;
-    use std::{collections::HashSet, fs, os::unix::fs::FileExt};
+    use std::{cell::Cell, collections::HashSet, fs, os::unix::fs::FileExt};
 
     const CHUNK: usize = 256 << 10;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct ReadWork {
+        source_calls: usize,
+        source_bytes: usize,
+        source_peak: usize,
+        reuse_calls: usize,
+        reuse_bytes: usize,
+        reuse_peak: usize,
+        cut_peak: usize,
+    }
+
+    thread_local! {
+        static WORK: Cell<ReadWork> = const { Cell::new(ReadWork {
+            source_calls: 0, source_bytes: 0, source_peak: 0,
+            reuse_calls: 0, reuse_bytes: 0, reuse_peak: 0, cut_peak: 0,
+        }) };
+    }
+
+    pub(super) fn record_source_read(bytes: usize) {
+        let mut work = WORK.get();
+        work.source_calls += 1;
+        work.source_bytes += bytes;
+        work.source_peak = work.source_peak.max(bytes);
+        WORK.set(work);
+    }
+
+    pub(super) fn record_reused_read(bytes: usize) {
+        let mut work = WORK.get();
+        work.reuse_calls += 1;
+        work.reuse_bytes += bytes;
+        work.reuse_peak = work.reuse_peak.max(bytes);
+        WORK.set(work);
+    }
+
+    pub(super) fn record_cut(bytes: usize) {
+        let mut work = WORK.get();
+        work.cut_peak = work.cut_peak.max(bytes);
+        WORK.set(work);
+    }
 
     fn object(bytes: &[u8]) -> (Key, u64) {
         (digest(bytes), bytes.len() as u64)
@@ -417,9 +502,20 @@ mod tests {
         let mut store = open(&dir, limits, false);
         store.put(digest(&source), &source).unwrap();
         let (key, size) = object(&combined);
+        WORK.set(ReadWork::default());
         store
             .register_chunk_mapping(key, size, &[object(&source); 2])
             .unwrap();
+        assert_eq!(
+            WORK.get(),
+            ReadWork {
+                source_calls: 1,
+                source_bytes: CHUNK,
+                source_peak: CHUNK,
+                cut_peak: CHUNK,
+                ..ReadWork::default()
+            }
+        );
         let stats = store.inventory_summary().unwrap();
         assert_eq!((stats.objects, stats.chunks, stats.cas_parts), (2, 1, 3));
         assert_eq!(
@@ -435,6 +531,91 @@ mod tests {
         drop(store);
         let store = open(&dir, limits, true);
         assert_eq!(store.get(key, size).unwrap(), Some(combined));
+    }
+
+    #[test]
+    fn mapping_register_repeated_noncanonical_sources_read_one_extent_per_pass() {
+        let dir = Dir::new();
+        let block = [7; 4096];
+        let (source_key, source_len) = object(&block);
+        let occurrences = 4096;
+        let mut digest = Sha256::new();
+        for _ in 0..occurrences {
+            digest.update(block);
+        }
+        let parent: Key = digest.finalize().into();
+        let size = (block.len() * occurrences) as u64;
+        let limits = [(CHUNK + block.len()) as u64, 2, 65];
+        let mut store = open(&dir, limits, false);
+        store.put(source_key, &block).unwrap();
+        let declared = vec![(source_key, source_len); occurrences];
+        WORK.set(ReadWork::default());
+        store
+            .register_chunk_mapping(parent, size, &declared)
+            .unwrap();
+        assert_eq!(
+            WORK.get(),
+            ReadWork {
+                source_calls: 2,
+                source_bytes: 8192,
+                source_peak: 4096,
+                cut_peak: CHUNK,
+                ..ReadWork::default()
+            }
+        );
+        let stats = store.inventory_summary().unwrap();
+        assert_eq!((stats.objects, stats.chunks, stats.cas_parts), (2, 2, 65));
+        assert_eq!(stats.committed_end, limits[0]);
+        assert!(store.verify(parent, size).unwrap());
+
+        // The one-extent proof is local to an individual pass and request.
+        let payload = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.0.join("payload.v1.seg"))
+            .unwrap();
+        payload.write_all_at(&[8], 0).unwrap();
+        assert_eq!(
+            store
+                .register_chunk_mapping(parent, size, &declared)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(store.inventory_summary().unwrap(), stats);
+    }
+
+    #[test]
+    fn mapping_register_rechecks_reused_extent_at_a_different_location() {
+        let dir = Dir::new();
+        let mut store = open(&dir, [64, 8, 8], false);
+        for bytes in [b"a".as_slice(), b"b", b"ab"] {
+            store.put(digest(bytes), bytes).unwrap();
+        }
+        let payload = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.0.join("payload.v1.seg"))
+            .unwrap();
+        payload.write_all_at(b"x", 2).unwrap();
+        WORK.set(ReadWork::default());
+        assert_eq!(
+            store
+                .register_chunk_mapping(digest(b"ab"), 2, &[object(b"a"), object(b"b")])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            WORK.get(),
+            ReadWork {
+                source_calls: 2,
+                source_bytes: 2,
+                source_peak: 1,
+                reuse_calls: 1,
+                reuse_bytes: 2,
+                reuse_peak: 2,
+                cut_peak: 2,
+            }
+        );
     }
 
     #[test]
