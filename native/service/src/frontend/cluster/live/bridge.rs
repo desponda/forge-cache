@@ -49,7 +49,7 @@ impl Decision {
 }
 
 pub(in crate::frontend::cluster) struct Bridge {
-    pub(in crate::frontend::cluster) target: Cluster,
+    target: Cluster,
     decision: Decision,
 }
 
@@ -77,12 +77,8 @@ impl Cluster {
         self.staging.as_ref().map(|bridge| &bridge.target)
     }
 
-    pub(in crate::frontend::cluster) fn rollback_for(&self, code: Code) -> bool {
+    pub(in crate::frontend::cluster) fn cancel_expansion(&self) -> bool {
         self.tolerate_one
-            && matches!(
-                code,
-                Code::Unavailable | Code::DeadlineExceeded | Code::ResourceExhausted
-            )
             && self
                 .staging
                 .as_ref()
@@ -108,7 +104,7 @@ impl Cluster {
             Err(error)
                 if (super::super::availability::transient(&error)
                     || error.code() == Code::ResourceExhausted)
-                    && self.rollback_for(error.code()) =>
+                    && self.cancel_expansion() =>
             {
                 Ok(None)
             }

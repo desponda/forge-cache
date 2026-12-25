@@ -68,7 +68,7 @@ The frontend rejects `FORGE_INVENTORY_PORT`, `FORGE_PREFILL_SOURCE`, `FORGE_TRAC
 
 The cluster router rejects `FORGE_RETENTION`, `FORGE_TRACK_OWNERS`, `FORGE_SHARE_READS`, `FORGE_PREFILL_SOURCE` and `FORGE_MIN_FREE_BYTES` whenever present. It accepts `FORGE_MAX_*` for its local action store, `FORGE_MIRROR_ACKS` for mirror writes, and `FORGE_INVENTORY_PORT` for mirror metrics.
 
-Use [live growth](LIVE_GROWTH.md) with the default three acknowledgements and pinned inventories on every owner. The `cluster-current` restart form always requires the existing layout and action store, even if the optional strict startup setting is unset. The offline prefill rate setting does not control the live worker.
+Use [live growth](LIVE_GROWTH.md) with pinned inventories on every owner. Both acknowledgement modes support this operation on the local authority. Keep `FORGE_EDGE_REPAIR=0` and exclude static edges for this configuration. The `cluster-current` restart form always requires the existing layout and action store, even if the optional strict startup setting is unset. The offline prefill rate setting does not control the live worker.
 
 ## Check the reference and CLI contract
 

@@ -432,23 +432,24 @@ impl ContentAddressableStorage for Cluster {
                 let mut missing = self.missing_groups(groups, &r, &keys, kind).await?;
                 for (group, mut positions) in moving.into_iter().enumerate() {
                     positions.retain(|&i| !missing.contains(&keys[i]));
-                    if !positions.is_empty() {
-                        if let Some(absent) = self
-                            .stage(
-                                until,
-                                target.missing_group(
-                                    group,
-                                    positions,
-                                    &r,
-                                    &keys,
-                                    LookupDispatch::Serial,
-                                    kind,
-                                ),
-                            )
-                            .await?
-                        {
-                            missing.extend(absent);
-                        }
+                    if positions.is_empty() {
+                        continue;
+                    }
+                    if let Some(absent) = self
+                        .stage(
+                            until,
+                            target.missing_group(
+                                group,
+                                positions,
+                                &r,
+                                &keys,
+                                LookupDispatch::Serial,
+                                kind,
+                            ),
+                        )
+                        .await?
+                    {
+                        missing.extend(absent);
                     }
                 }
                 Ok(missing)
@@ -520,7 +521,11 @@ impl ContentAddressableStorage for Cluster {
                 for group in &mut groups {
                     group.retain(|&i| {
                         let status = &mut responses[i].status;
-                        if self.rollback_for(code(status.as_ref())) {
+                        if matches!(
+                            code(status.as_ref()),
+                            Code::Unavailable | Code::DeadlineExceeded | Code::ResourceExhausted
+                        ) && self.cancel_expansion()
+                        {
                             *status = None;
                         }
                         status.is_none()

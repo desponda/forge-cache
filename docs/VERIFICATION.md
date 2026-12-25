@@ -707,7 +707,7 @@ On Linux run the focused recovery and wire tests from the repository root.
 
 ```sh
 cargo test --locked --manifest-path native/service/Cargo.toml --lib --bin forge-service \
-  --test live_growth --test strict_reopen --test membership_rollback \
+  --test live_growth --test live_quorum --test strict_reopen --test membership_rollback \
   --test authority_volume_recovery --test growth_dependencies
 ```
 
@@ -721,7 +721,17 @@ a single connection to a bounded RAM frontend across two appends, checks
 cache hits, queries fresh edges, reopens all nine owners, and reads the
 known bytes independently of frontend RAM. Store tests inject faults on
 both sides of the prepare, finalization and interrupted-prepare cleanup
-syncs. This evidence covers trusted loopback and process loss only.
+syncs.
+
+The two-acknowledgement test holds a copy, stops one new owner and
+requires a foreground batch containing both moving and stationary keys
+to succeed on the old map before the hold expires. It checks all three
+reopened stores directly and retries the append without restarting the
+router. A second test stops an owner after publication and checks repair
+on the newly selected triple with the same router, then repeats with a
+router kill and an on-disk check of the debt before recovery. A unit test
+rejects stale retirement against a newer receipt. This evidence covers
+trusted loopback and process loss only.
 
 ### Weighted growth
 

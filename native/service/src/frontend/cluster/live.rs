@@ -191,18 +191,23 @@ impl State {
         transition.cluster.staging = Some(bridge.clone());
         let previous = self.router.swap(Arc::new(transition));
         let mut byte = [0];
+        const RETAIN: &str = "destination unavailable, retaining original placement";
         let copied = tokio::select! {
             biased;
             _=client.read(&mut byte)=>Err("control connection closed or sent extra input".into()),
-            _=bridge.cancelled()=>Err("destination lost, retaining original placement".into()),
+            _=bridge.cancelled()=>Err(RETAIN.into()),
             result=migrate(&previous,&plan.route)=>result,
         };
-        let (report, actions) = match copied {
-            Ok(report) if bridge.publish() => report,
-            Ok(_) => {
-                self.retired = Arc::downgrade(&self.router.swap(previous));
-                return Ok(Err("destination lost, retaining original placement".into()));
+        // The select can finish on a different task from a failed write.
+        // Claim publication before any durable change to close that race.
+        let (report, actions) = match copied.and_then(|report| {
+            if bridge.publish() {
+                Ok(report)
+            } else {
+                Err(RETAIN.into())
             }
+        }) {
+            Ok(report) => report,
             Err(error) => {
                 self.retired = Arc::downgrade(&self.router.swap(previous));
                 return Ok(Err(error));
