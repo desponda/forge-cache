@@ -14,6 +14,60 @@ impl Store {
 }
 
 #[test]
+fn prepared_singletons_move_input_hashing_and_verify_each_stored_duplicate() {
+    for size in [4 << 10, 128 << 10] {
+        let dir = Dir::new();
+        let bytes = vec![7; size];
+        let key = digest(&bytes);
+        let mut wrong = bytes.clone();
+        wrong[0] ^= 1;
+        let mut store = Store::open(&dir.0, size as u64, 1, 8).unwrap();
+        store.put(key, &bytes).unwrap();
+        let segment = dir.0.join("payload.v1.seg");
+        let mut invalid = BatchInput::new(key, wrong);
+        invalid.prevalidate();
+        let prepared = || {
+            let mut input = BatchInput::new(key, bytes.clone());
+            input.prevalidate();
+            input
+        };
+
+        EXISTING_READS.set(0);
+        let before = store.input_work.snapshot();
+        store.put(key, &bytes).unwrap();
+        let legacy = store.input_work.snapshot();
+        assert_eq!(legacy[2] - before[2], size);
+        for _ in 0..2 {
+            store.put_input(&prepared()).unwrap();
+        }
+        assert_eq!(store.input_work.snapshot(), legacy);
+        assert_eq!(EXISTING_READS.get(), 3);
+
+        store.set_min_free_bytes(u64::MAX);
+        assert_eq!(
+            store.put_input(&invalid).unwrap_err().kind(),
+            ErrorKind::StorageFull
+        );
+        store.set_min_free_bytes(0);
+        let file = OpenOptions::new().write(true).open(&segment).unwrap();
+        file.write_all_at(&[8], 0).unwrap();
+        file.sync_data().unwrap();
+        assert_eq!(
+            store.put_input(&invalid).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(EXISTING_READS.get(), 3);
+        assert_eq!(
+            store.put_input(&prepared()).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(EXISTING_READS.get(), 4);
+        assert_eq!(store.input_work.snapshot(), legacy);
+        assert_eq!(file.metadata().unwrap().len(), size as u64);
+    }
+}
+
+#[test]
 fn repeated_existing_items_load_once_per_key_and_validate_every_input() {
     const REPEATS: usize = 12;
     let dir = Dir::new();

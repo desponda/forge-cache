@@ -26,7 +26,7 @@ pub enum Placement {
 pub const OBJECT_LIMIT: usize = 16 << 20;
 pub const LARGE_OBJECT_LIMIT: usize = 128 << 20;
 
-/// A queued item that owns its bytes and optionally records their validation.
+/// A buffered upload that owns its bytes and optionally records their validation.
 pub struct BatchInput {
     key: Key,
     data: Vec<u8>,
@@ -437,6 +437,12 @@ impl Store {
 
     pub fn put(&mut self, key: Key, data: &[u8]) -> io::Result<()> {
         self.admit(&[(key, data)], None)?.remove(0)
+    }
+
+    /// Admit one immutable upload, reusing any prepared input verdict.
+    /// The store still applies its current limits and verifies stored bytes.
+    pub fn put_input(&mut self, input: &BatchInput) -> io::Result<()> {
+        self.admit(&[input], None)?.remove(0)
     }
 
     fn require_clean_large_tail(&self, committed_end: u64) -> io::Result<()> {
