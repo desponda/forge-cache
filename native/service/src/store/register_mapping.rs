@@ -78,6 +78,51 @@ impl Sources {
         Ok(sources)
     }
 
+    // Every unvisited object and every unvisited chunk needs at least
+    // one part. A source may occur repeatedly in the requested sequence,
+    // but only its single stored manifest contributes to existing usage.
+    fn check_usage(
+        &self,
+        summary: &super::inventory::Summary,
+        parent: Option<(Key, &[Key])>,
+    ) -> io::Result<()> {
+        let mut objects = std::collections::HashSet::new();
+        let mut chunks = std::collections::HashSet::new();
+        let mut parts = 0;
+        let mut start = 0;
+        for &(key, end) in &self.ends {
+            if objects.insert(key) {
+                parts += end - start;
+                chunks.extend(self.locations[start..end].iter().map(|entry| entry.digest));
+            }
+            start = end;
+        }
+        if let Some((key, manifest)) = parent
+            && objects.insert(key)
+        {
+            parts += manifest.len();
+            chunks.extend(manifest.iter().copied());
+        }
+        let remaining = summary
+            .cas_parts
+            .checked_sub(parts as u64)
+            .ok_or_else(corrupt)?;
+        if summary
+            .objects
+            .checked_sub(objects.len() as u64)
+            .ok_or_else(corrupt)?
+            > remaining
+            || summary
+                .chunks
+                .checked_sub(chunks.len() as u64)
+                .ok_or_else(corrupt)?
+                > remaining
+        {
+            return Err(corrupt());
+        }
+        Ok(())
+    }
+
     fn stream<'a>(
         &'a self,
         reader: &SegmentReader,
@@ -288,8 +333,9 @@ impl Store {
                 if bytes != manifest.as_flattened() || plan.new_bytes != 0 {
                     return Err(corrupt());
                 }
-                return Ok(());
+                return sources.check_usage(&summary, Some((key, &manifest)));
             }
+            sources.check_usage(&summary, None)?;
             (sources, plan, manifest)
         };
 
@@ -415,6 +461,42 @@ mod tests {
         let tx = store.index().unwrap().begin_read().unwrap();
         let objects = tx.open_table(OBJECTS).unwrap();
         objects.get(&key).unwrap().unwrap().value().1.to_vec()
+    }
+
+    #[test]
+    fn mapping_registration_checks_distinct_sources_against_both_part_floors() {
+        let source = vec![31; 2 * CHUNK];
+        let parent = source.repeat(2);
+        let (key, size) = object(&parent);
+        for (sibling, reported) in [
+            (Vec::new(), 1),      // Only one physical extent, two references.
+            (vec![31; CHUNK], 2), // The extra object needs its own reference.
+            ([vec![32; CHUNK], vec![33; CHUNK]].concat(), 3), // Two unseen extents.
+        ] {
+            let dir = Dir::new();
+            let mut store = open(&dir, [4 << 20, 8, reported + 4], false);
+            store.put(digest(&source), &source).unwrap();
+            if !sibling.is_empty() {
+                store.put(digest(&sibling), &sibling).unwrap();
+            }
+            let end = store.payload.len();
+            let tx = store.index().unwrap().begin_write().unwrap();
+            tx.open_table(USAGE)
+                .unwrap()
+                .insert(0, (reported, end))
+                .unwrap();
+            tx.commit().unwrap();
+            let before = store.inventory_summary().unwrap();
+            assert_eq!(before.cas_parts, reported);
+            let error = store
+                .register_chunk_mapping(key, size, &[object(&source); 2])
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert_eq!(store.payload.len(), end);
+            assert_eq!(store.inventory_summary().unwrap().cas_parts, reported);
+            let tx = store.index().unwrap().begin_read().unwrap();
+            assert!(tx.open_table(OBJECTS).unwrap().get(&key).unwrap().is_none());
+        }
     }
 
     #[test]
