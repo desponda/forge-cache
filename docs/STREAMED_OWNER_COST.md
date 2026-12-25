@@ -55,6 +55,116 @@ For each 128 MiB unique write, duplicate and reopened replay, process `rchar` fe
 
 The results support lower process read work and shorter staged upload times for this fixture. The 16 MiB timings changed in both directions. The 128 MiB reopened full read regressed in one pair, and the 64 MiB + 37 byte reopened full read was 0.38–4.49% slower across the three pairs despite unchanged `rchar`. The unchanged read work and three observations per phase leave read latency differences unresolved. This comparison covers one direct owner per run on one physical host. It leaves concurrent traffic, independent hosts, physical storage cost and production tail latency unmeasured.
 
+## Staged transaction group sync
+
+Six pairs compared release owner `65fc18c` with `4dd01ce`. The candidate
+writes missing chunks in bounded groups and syncs the complete segment
+extent before committing the index and acknowledging. The control syncs
+individual append groups. Both arms used the same release driver from
+`4dd01ce`, which adds per-RPC block sampling to the driver at `1875e96`.
+
+Each pair used a fresh local ARM64 Linux guest with a 768 MiB image
+mounted as ext4 with `noatime` on guest `vda`. Both arms in a pair ran
+sequentially on that guest, with separate fresh owner stores for each
+case. The kernel was `7.3.9-0-virt`. Odd pairs ran candidate first and
+even pairs ran control first. Each arm ran `16+37` then `128`.
+All six guests exited zero and produced 24 complete case reports. For
+each case the driver required exact committed sizes, verified the
+262,181-byte range and full payload after SIGKILL and strict reopen,
+and checked the segment grew exactly once by the object length.
+
+The staged executable hashes matched across all six pairs.
+
+| Executable | SHA-256 |
+| --- | --- |
+| Control owner | `636ff81902fe85e12a2719e16db4c9c1f92b17638658afc202c1531def816997` |
+| Candidate owner | `a14b5dac1df3dde248d197ce993a79e2025bc3f33f69830d12e906698721ae8a` |
+| Shared driver | `63eef19658be22c0a8de2d116a552bd0eb1c0c0c4f969887279fa502a73ffb38` |
+
+Times are median [min, max] in milliseconds. The final column is the
+median [min, max] of the six within-pair percentage changes.
+
+| Case | Phase | Control ms | Candidate ms | Paired change % |
+| --- | --- | ---: | ---: | ---: |
+| 16 MiB + 37 bytes | Unique write | 101.51 [93.83, 104.88] | 69.25 [67.18, 75.90] | −31.35 [−35.57, −19.10] |
+| | Duplicate write | 46.19 [44.90, 48.12] | 45.96 [45.22, 47.38] | +0.26 [−6.04, +5.53] |
+| | Range read | 18.58 [18.51, 18.77] | 18.61 [18.58, 19.62] | +0.27 [−0.90, +5.75] |
+| | Reopened full read | 36.58 [36.18, 36.71] | 36.38 [36.22, 36.98] | −0.13 [−1.27, +1.10] |
+| | Reopened replay | 46.02 [45.80, 46.32] | 46.66 [45.56, 49.11] | +1.74 [−1.11, +6.43] |
+| 128 MiB | Unique write | 686.83 [653.90, 714.97] | 434.94 [423.11, 461.29] | −36.67 [−40.22, −30.91] |
+| | Duplicate write | 374.70 [365.63, 381.92] | 381.19 [365.89, 405.91] | +1.50 [−3.57, +11.02] |
+| | Range read | 144.30 [143.83, 144.57] | 144.66 [143.90, 164.14] | +0.24 [−0.21, +13.53] |
+| | Reopened full read | 287.49 [286.44, 289.03] | 287.48 [286.95, 290.87] | 0.00 [−0.68, +1.35] |
+| | Reopened replay | 359.95 [358.08, 365.42] | 360.64 [358.29, 363.07] | +0.36 [−1.22, +1.23] |
+
+Unique writes were faster in every pair. Duplicate and reopened replay
+timings moved in both directions. The 128 MiB range was slower in five
+pairs, with a worst observed change of +13.53%. Process `rchar` was
+unchanged in every phase relative to its paired control.
+
+| Unique write | Control guest write bytes | Candidate guest write bytes | Paired change in bytes | Guest flushes control → candidate |
+| --- | ---: | ---: | ---: | ---: |
+| 16 MiB + 37 bytes | 16,975,872 [16,973,824, 16,977,920] | 16,879,616 [16,875,520, 16,879,616] | −96,256 [−102,400, −94,208] | 12 → 4 |
+| 128 MiB | 135,245,824 [135,245,824, 135,245,824] | 134,467,584 [134,459,392, 134,467,584] | −778,240 [−786,432, −778,240] | 68 → 4 |
+
+The flush counts were identical within each arm and case. Across all
+sampled RPC windows, guest reads were zero. Duplicate, range, reopened
+full read and reopened replay also showed zero guest writes and flushes.
+Duplicate and replay still charged owner task writes for scratch, with
+matching cancelled-write bytes in the process counters.
+
+`guest_block` brackets each RPC with whole-device counters in 512-byte
+accounting sectors. The samples omit setup, explicit inter-case `sync`
+calls and I/O that completes outside the window. Traffic from other
+work or earlier phases can land inside it. Guest flush completions can
+differ from application sync calls and cannot establish host write
+amplification or device endurance. Strict reopen after process loss
+kept the guest page cache and physical failure domain. These serial
+pairs leave concurrency, tail latency at load, and power-loss recovery
+unmeasured.
+
+### Reproduce the grouped-sync pairs
+
+Build `forge-service` offline in checkouts at `65fc18c` and `4dd01ce`
+using the same release ARM64 Linux musl toolchain and locked dependencies.
+Build `streamed-owner-cost` once at `4dd01ce` with the same settings.
+
+```sh
+# Both owner revisions
+CARGO_BUILD_JOBS=1 cargo build --locked --offline --release \
+  --target aarch64-unknown-linux-musl --manifest-path native/service/Cargo.toml \
+  --bin forge-service
+# Driver at 4dd01ce
+CARGO_BUILD_JOBS=1 cargo build --locked --offline --release \
+  --target aarch64-unknown-linux-musl --manifest-path native/service/Cargo.toml \
+  --example streamed-owner-cost
+```
+
+Stage both executables and the shared driver on the read-only guest
+share. Boot each pair from a fresh image with the dedicated ext4 volume
+mounted at `/data`. Set `FIRST_OWNER` and `SECOND_OWNER` to the two
+owner executables in the order above and `DRIVER` to the shared driver.
+Keep the guest configuration matched and record the vCPU and memory
+settings alongside each guest log and exit status.
+
+```sh
+set -eu
+export TMPDIR=/data FORGE_COST_BLOCK_STAT=1
+for owner in "$FIRST_OWNER" "$SECOND_OWNER"; do
+  printf 'Owner %s\n' "$owner"
+  for size in 16+37 128; do
+    sync
+    "$DRIVER" "$owner" "--case=$size"
+  done
+done
+sync
+```
+
+Match the service hash in every workload row to the staged executable.
+Compare each case across arms within its guest pair. Keep the
+`guest_block.before` and `guest_block.after` arrays with the report so
+the reported byte and flush deltas can be checked.
+
 Run the deterministic fixture, CLI, and counter checks with:
 
 ```sh
