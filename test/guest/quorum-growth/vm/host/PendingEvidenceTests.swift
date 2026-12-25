@@ -93,6 +93,7 @@ struct PendingEvidenceTests {
         rows[9].append(rejoined[1])
         try model.advance(rows, publish: post)
         rows[0].append("CONTROL_COMPLETE phase=fresh boot=\(boots[0])")
+        rows[0].append("FORGE_VM_EXIT=0")
         try model.advance(rows, publish: post)
         precondition(published.map(\.0) == [
             "go", "offline", "offline-confirmed", "rejoin-owner", "owner-confirmed",
@@ -125,6 +126,17 @@ struct PendingEvidenceTests {
         premature = rows
         premature[6].append("FORGE_VM_EXIT=0")
         reject { try earlyOwner.advance(premature, publish: post) }
+        var reversedTerminal = cold
+        premature = rows
+        premature[0].append("FORGE_VM_EXIT=0")
+        premature[0].append("CONTROL_COMPLETE phase=reopen boot=\(boots[0])")
+        do {
+            try reversedTerminal.advance(premature, publish: post)
+            print("accepted a controller exit before its completion row")
+            exit(1)
+        } catch is PendingEvidence.Fault {
+            // Reversed terminal rows must never release the role guests.
+        }
         rows[0].append("CONTROL_COMPLETE phase=reopen boot=\(boots[0])")
         rows[0].append("FORGE_VM_EXIT=0")
         do {

@@ -119,11 +119,17 @@ struct PendingEvidence {
             let exits = rows.filter { $0.hasPrefix("FORGE_VM_EXIT=") }
             // The controller unmounts after completion. Only the owner
             // and voter roles wait for the host's stop marker.
-            let controlCompleted = index == 0 && boots.first.map {
-                rows.contains("CONTROL_COMPLETE phase=\(phase) boot=\($0)")
-            } == true
+            let mayExit = if index == 0 {
+                boots.first.map {
+                    rows.suffix(2).elementsEqual([
+                        "CONTROL_COMPLETE phase=\(phase) boot=\($0)", "FORGE_VM_EXIT=0",
+                    ])
+                } == true
+            } else {
+                markers.last == "stop"
+            }
             guard exits.isEmpty || (exits == ["FORGE_VM_EXIT=0"] &&
-                  (markers.last == "stop" || controlCompleted)) else {
+                  mayExit) else {
                 throw Fault.invalid("premature or failed guest exit")
             }
         }
