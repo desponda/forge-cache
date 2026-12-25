@@ -1,4 +1,16 @@
 //! The large-object case is a regression witness for streamed owner ingest.
+//! Per case, the client computes both digests in one pass, schedules four
+//! object-length bodies (initial, duplicate, failed hash, and valid retry),
+//! and verifies two full reads plus a middle range and a clipped tail.
+//! The interrupted connection forwards 256 KiB of wire data. Short and
+//! wrong-offset requests contain a single small frame each.
+//!
+//! Payload scratch is independent of object length. Hashing uses 64 KiB,
+//! upload generation works one frame at a time (under 64 KiB per frame),
+//! and read validation holds one frame plus 64 KiB of expected bytes.
+//! The cancellation relay uses an explicit 16 KiB buffer outbound plus
+//! Tokio's copy buffer inbound. Codec, HTTP/2, and socket buffers are
+//! additional. RSS and physical device costs require separate measurements.
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
@@ -59,6 +71,15 @@ fn fill(mut at: usize, mut output: &mut [u8]) {
     }
 }
 
+fn fill_payload(at: usize, output: &mut [u8], flip_at: Option<usize>) {
+    fill(at, output);
+    if let Some(index) = flip_at.and_then(|offset| offset.checked_sub(at))
+        && let Some(byte) = output.get_mut(index)
+    {
+        *byte ^= 1;
+    }
+}
+
 fn names(size: usize) -> (String, String) {
     let mut hash = Sha256::new();
     let mut buffer = [0; FRAME];
@@ -86,6 +107,7 @@ fn frames(
     name: String,
     size: usize,
     finish: bool,
+    flip_at: Option<usize>,
 ) -> impl Stream<Item = WriteRequest> + Send + 'static {
     let mut name = name;
     let mut at = 0;
@@ -96,7 +118,7 @@ fn frames(
         }
         let len = (size - at).min(FRAGMENTS[index % FRAGMENTS.len()]);
         let mut data = vec![0; len];
-        fill(at, &mut data);
+        fill_payload(at, &mut data, flip_at);
         let request = WriteRequest {
             resource_name: std::mem::take(&mut name),
             write_offset: at as i64,
@@ -138,8 +160,15 @@ fn owner(root: &TestRoot, dir: &Path, existing: bool) -> Service {
     root.start(command, START).expect("start fixture owner")
 }
 
-async fn upload(client: &mut Client, name: String, bytes: usize) -> Result<i64, Status> {
-    let reply = client.write(request(frames(name, bytes, true))).await?;
+async fn upload(
+    client: &mut Client,
+    name: String,
+    bytes: usize,
+    flip_at: Option<usize>,
+) -> Result<i64, Status> {
+    let reply = client
+        .write(request(frames(name, bytes, true, flip_at)))
+        .await?;
     Ok(reply.into_inner().committed_size)
 }
 
@@ -174,7 +203,14 @@ async fn absent(client: &mut Client, name: &str) {
     );
 }
 
-async fn read_exact(client: &mut Client, name: &str, start: usize, limit: i64, end: usize) {
+async fn read_exact(
+    client: &mut Client,
+    name: &str,
+    start: usize,
+    limit: i64,
+    end: usize,
+    flip_at: Option<usize>,
+) {
     let mut reply = client
         .read(request(ReadRequest {
             resource_name: name.to_owned(),
@@ -196,7 +232,7 @@ async fn read_exact(client: &mut Client, name: &str, start: usize, limit: i64, e
             len > 0 && len <= FRAME && len <= end - at,
             "invalid read frame at {at}: {len}"
         );
-        fill(at, &mut expected[..len]);
+        fill_payload(at, &mut expected[..len], flip_at);
         assert!(
             frame.data.as_ref() == &expected[..len],
             "wrong bytes at offset {at}"
@@ -247,7 +283,7 @@ async fn cancel_upload(owner: SocketAddrV4, name: &str) {
     };
     let write = async {
         let mut client = connect(address).await;
-        let prefix = frames(write_name("cancelled", name), 1 << 20, false);
+        let prefix = frames(write_name("cancelled", name), 1 << 20, false, None);
         client
             .write(request(prefix.chain(tokio_stream::pending())))
             .await
@@ -263,6 +299,20 @@ async fn cancel_upload(owner: SocketAddrV4, name: &str) {
     assert!(write.await.is_err(), "disconnected write must fail");
 }
 
+async fn reject_resume(client: &mut Client, name: &str) {
+    let frame = WriteRequest {
+        resource_name: write_name("cancelled", name),
+        write_offset: 1,
+        finish_write: false,
+        data: vec![0],
+    };
+    let error = client
+        .write(request(tokio_stream::once(frame)))
+        .await
+        .expect_err("a new attempt must start at offset zero");
+    assert_eq!(error.code(), Code::OutOfRange);
+}
+
 async fn exercise(size: usize) {
     let root = TestRoot::new().unwrap();
     let dir = root.store("owner").unwrap();
@@ -271,7 +321,7 @@ async fn exercise(size: usize) {
     let mut client = connect(address).await;
     let (blob, alternate) = names(size);
     query(&mut client, "valid", &blob, None).await;
-    let reply = upload(&mut client, write_name("valid", &blob), size)
+    let reply = upload(&mut client, write_name("valid", &blob), size, None)
         .await
         .unwrap_or_else(|error| {
             panic!("owner must accept streamed object of {size} bytes: {error}")
@@ -279,13 +329,26 @@ async fn exercise(size: usize) {
     assert_eq!(reply, size as i64);
     query(&mut client, "valid", &blob, Some(size)).await;
 
+    let segment = dir.join("payload.v1.seg");
+    let before = segment.metadata().unwrap().len();
+    let duplicate = upload(&mut client, write_name("duplicate", &blob), size, None)
+        .await
+        .expect("same-size duplicate must be acknowledged");
+    assert_eq!(duplicate, size as i64);
+    assert_eq!(
+        segment.metadata().unwrap().len(),
+        before,
+        "duplicate grew the payload segment"
+    );
+    query(&mut client, "duplicate", &blob, Some(size)).await;
+
     let start = size / 2 - 53;
     let width = (300 << 10) + 29;
-    read_exact(&mut client, &blob, start, width as i64, start + width).await;
+    read_exact(&mut client, &blob, start, width as i64, start + width, None).await;
 
     let (hash, _) = alternate.rsplit_once('/').unwrap();
     let wrong_size = format!("{hash}/{}", size + 1);
-    let error = upload(&mut client, write_name("short", &wrong_size), 31)
+    let error = upload(&mut client, write_name("short", &wrong_size), 31, None)
         .await
         .expect_err("finished stream with a false size must fail");
     assert_eq!(error.code(), Code::InvalidArgument);
@@ -295,12 +358,31 @@ async fn exercise(size: usize) {
     cancel_upload(address, &alternate).await;
     query(&mut client, "cancelled", &alternate, None).await;
     absent(&mut client, &alternate).await;
+    reject_resume(&mut client, &alternate).await;
+    query(&mut client, "cancelled", &alternate, None).await;
 
-    let error = upload(&mut client, write_name("wrong-hash", &alternate), size)
-        .await
-        .expect_err("full length with the wrong SHA-256 must fail");
+    let flipped_tail = Some(size - 1);
+    let error = upload(
+        &mut client,
+        write_name("wrong-hash", &blob),
+        size,
+        flipped_tail,
+    )
+    .await
+    .expect_err("same-size duplicate with a wrong SHA-256 must fail");
     assert_eq!(error.code(), Code::InvalidArgument);
-    query(&mut client, "wrong-hash", &alternate, None).await;
+    query(&mut client, "cancelled", &alternate, None).await;
+
+    let committed = upload(
+        &mut client,
+        write_name("cancelled", &alternate),
+        size,
+        flipped_tail,
+    )
+    .await
+    .expect("retry the same interrupted resource and session from offset zero");
+    assert_eq!(committed, size as i64);
+    query(&mut client, "cancelled", &alternate, Some(size)).await;
 
     drop(client);
     let exit = service.crash(START).expect("reap crashed owner");
@@ -308,13 +390,14 @@ async fn exercise(size: usize) {
     let mut service = owner(&root, &dir, true);
     let mut client = connect(service.ready.address).await;
     query(&mut client, "valid", &blob, Some(size)).await;
-    query(&mut client, "cancelled", &alternate, None).await;
+    query(&mut client, "duplicate", &blob, Some(size)).await;
+    query(&mut client, "cancelled", &alternate, Some(size)).await;
     query(&mut client, "short", &wrong_size, None).await;
-    absent(&mut client, &alternate).await;
     absent(&mut client, &wrong_size).await;
-    read_exact(&mut client, &blob, size - 53, i64::MAX, size).await;
-    read_exact(&mut client, &blob, size, 0, size).await;
-    read_exact(&mut client, &blob, 0, 0, size).await;
+    read_exact(&mut client, &blob, size - 53, i64::MAX, size, None).await;
+    read_exact(&mut client, &blob, size, 0, size, None).await;
+    read_exact(&mut client, &blob, 0, 0, size, None).await;
+    read_exact(&mut client, &alternate, 0, 0, size, flipped_tail).await;
     drop(client);
     let exit = service.terminate(START).unwrap();
     assert!(exit.status.success(), "{exit:?}");
