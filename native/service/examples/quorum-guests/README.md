@@ -17,7 +17,7 @@ The example reads only saved receipts and never starts guests or contacts a serv
 
 ## Host replay with cached Rust crates
 
-On a host without the Linux service build, use a small manifest pointing to the same reader source. This exercise needs only the already locked `serde_json` version and runs without a guest or service process.
+On a non-Linux host such as macOS, use a small manifest pointing to the same reader source. This exercise needs only the already locked `serde_json` version and runs without a guest or service process. On Linux use the service manifest above, which also includes the file-opening dependency `rustix`.
 
 ```sh
 reader=$(mktemp -d)

@@ -1,6 +1,9 @@
 //! Verify saved receipts from the fixed seven-guest catalog drill.
 #![forbid(unsafe_code)]
 
+#[path = "support/evidence_json.rs"]
+mod evidence;
+
 #[path = "quorum-guests/router.rs"]
 mod router;
 #[cfg(test)]

@@ -96,6 +96,25 @@ fn checksummed(mut body: Vec<u8>) -> Vec<u8> {
 }
 
 #[test]
+fn truncated_router_command_never_opens_a_standalone_store() {
+    truncated("quorum-router");
+}
+
+#[test]
+fn truncated_enrollment_never_opens_a_standalone_store() {
+    truncated("quorum-init");
+}
+
+fn truncated(mode: &str) {
+    let root = TestRoot::new().unwrap();
+    let dir = root.store(mode).unwrap();
+    // With a missing configuration argument, a numeric port can look
+    // exactly like the standalone DIR PORT form, even with a real DIR.
+    refuse(&root, command(mode, Path::new("0")), &["usage", "missing"]);
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+}
+
+#[test]
 fn quorum_commands_refuse_the_dedicated_owner_profile_before_discovery() {
     let root = TestRoot::new().unwrap();
     let path = root.path().join("unused.conf");

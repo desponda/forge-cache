@@ -18,7 +18,7 @@ pub(super) struct Audit {
 }
 
 fn json_row(line: &str) -> Result<Value> {
-    serde_json::from_str(line).map_err(|_| "expected a complete JSON receipt".into())
+    super::evidence::parse(line).map_err(|e| format!("expected a complete JSON receipt: {e}"))
 }
 
 fn take<'a>(remaining: &mut std::slice::Iter<'_, &'a str>) -> Result<&'a str> {

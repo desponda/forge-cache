@@ -32,7 +32,10 @@ or a partial file. Startup refuses missing, nonregular, malformed or
 catalog-mismatched files, unavailable metadata, and occupied or overlapping
 listener ports. These refusals exit with code 1, a diagnostic on stderr and no
 listener address on stdout. If `CONFIG` is missing, the router leaves it
-absent. Only the explicit initialization command can create it.
+absent. Only the explicit initialization command can create it. The exact
+names `quorum-router` and `quorum-init` are reserved at the command position.
+Use an explicit path such as `./quorum-router` for an owner directory with
+one of those names.
 
 Both commands accept `FORGE_MIRROR_ACKS` unset or `3` and
 `FORGE_LOCAL_VERIFY` unset or `0`. Unset the following variables for both

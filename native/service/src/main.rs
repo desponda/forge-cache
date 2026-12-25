@@ -560,6 +560,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         [_, cmd, file, port] if cmd == "quorum-router" => {
             return frontend::cluster::quorum_router(file, port.parse()?).await;
         }
+        // Reserve both quorum verbs before the standalone DIR PORT fallback.
+        // An omitted configuration must never start a different kind of node.
+        [_, cmd, ..] if matches!(cmd.as_str(), "quorum-router" | "quorum-init") => {
+            return Err(format!("missing or invalid {cmd} arguments").into());
+        }
         [_, cmd, dir, port] if cmd == "cluster-current" => {
             return frontend::cluster::current(dir, port.parse()?).await;
         }

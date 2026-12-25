@@ -332,6 +332,25 @@ fn refuses_incomplete_roles_changed_config_and_bad_direct_ownership() {
 }
 
 #[test]
+fn rejects_duplicate_fields_even_when_the_last_value_matches() {
+    let fixture = Fixture::new();
+    for key in [r#""verified_bytes""#, r#""verified_\u0062ytes""#] {
+        fixture.rejects(
+            "fresh/node1.log",
+            r#""verified_bytes":1991011"#,
+            &format!(r#"{key}:0,"verified_bytes":1991011"#),
+            "duplicate JSON field",
+        );
+    }
+    fixture.rejects(
+        "reopen/node1.log",
+        r#""action_bytes":5620"#,
+        r#""action_bytes":0,"action_bytes":5620"#,
+        "duplicate JSON field",
+    );
+}
+
+#[test]
 fn refuses_wrong_probe_totals_out_of_order_audit_race_and_host_counters() {
     let fixture = Fixture::new();
     fixture.rejects(
