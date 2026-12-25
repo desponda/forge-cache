@@ -232,7 +232,7 @@ impl ByteStream for Arc<Peer> {
 
 struct Fixture {
     _servers: JoinSet<()>,
-    sibling: Arc<Semaphore>,
+    budget: CopyBudget,
     source: [Frontend; 3],
     targets: [Frontend; 3],
     peers: [Arc<Peer>; 3],
@@ -271,7 +271,7 @@ impl Fixture {
         }
         Self {
             _servers: servers,
-            sibling: Arc::new(Semaphore::new(1)),
+            budget: CopyBudget::new(),
             source: [source.clone(), source.clone(), source],
             targets,
             peers,
@@ -286,7 +286,7 @@ impl Fixture {
             SIZE as u64,
             reserve(&self.source[0].transfers).await?,
             false,
-            background.then_some(&self.sibling),
+            background.then_some(&self.budget),
         )
         .await
     }
@@ -456,7 +456,7 @@ async fn surviving_body_from_a_previous_walk_forces_serial_dispatch() {
         Peer::default(),
     ])
     .await;
-    let previous = fixture.sibling.clone().try_acquire_owned().unwrap();
+    let previous = fixture.budget.sibling.clone().try_acquire_owned().unwrap();
     let observe = async {
         until(|| fixture.writes()[0] == 1).await;
         assert_eq!(fixture.writes(), [1, 0, 0]);
@@ -466,9 +466,9 @@ async fn surviving_body_from_a_previous_walk_forces_serial_dispatch() {
     let (result, ()) = tokio::join!(fixture.copy(true), observe);
     assert_eq!(result.unwrap(), 3);
     assert_eq!(fixture.writes(), [1; 3]);
-    assert_eq!(fixture.sibling.available_permits(), 0);
+    assert_eq!(fixture.budget.sibling.available_permits(), 0);
     drop(previous);
-    assert_eq!(fixture.sibling.available_permits(), 1);
+    assert_eq!(fixture.budget.sibling.available_permits(), 1);
 }
 
 #[tokio::test]
@@ -560,7 +560,8 @@ async fn stalled_growth_pair_leaves_room_for_every_remaining_foreground_transfer
             .clone()
             .try_acquire_owned()
             .expect("fanout may not displace the third foreground upload");
-        assert_eq!(fixture.sibling.available_permits(), 0);
+        assert_eq!(fixture.budget.sibling.available_permits(), 0);
+        assert!(fixture.budget.last.lock().unwrap().upgrade().is_some());
         assert!(foreground.clone().try_acquire_owned().is_err());
         assert_eq!(fixture.writes(), [1, 1, 0]);
         for peer in &fixture.peers {
@@ -595,7 +596,7 @@ async fn cancelled_wave_returns_the_one_shared_payload_permit() {
         assert!(foreground.is_ok());
     }
     assert_eq!(slots.available_permits(), capacity);
-    until(|| fixture.sibling.available_permits() == 1).await;
+    until(|| fixture.budget.sibling.available_permits() == 1).await;
 }
 
 #[tokio::test]

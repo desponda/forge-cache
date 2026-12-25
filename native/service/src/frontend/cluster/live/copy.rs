@@ -20,6 +20,35 @@ const PAGE_ROWS: usize = 128;
 const PERMIT_WAIT: Duration = Duration::from_secs(2);
 const PERMIT_POLL: Duration = Duration::from_millis(25);
 
+pub(super) struct CopyBudget {
+    sibling: Arc<Semaphore>,
+    last: std::sync::Mutex<std::sync::Weak<OwnedSemaphorePermit>>,
+}
+
+impl CopyBudget {
+    pub(super) fn new() -> Self {
+        Self {
+            sibling: Arc::new(Semaphore::new(1)),
+            last: std::sync::Mutex::default(),
+        }
+    }
+
+    // There is one walker per coordinator, with at most one common
+    // request and one sibling. Its cancelled requests can leave DATA
+    // frames in HTTP/2 after the source payload has gone away. Follow
+    // the same permit as those frames without extending its lifetime.
+    fn common(&self, pool: &Arc<Semaphore>, last_try: bool) -> Option<OwnedSemaphorePermit> {
+        if self.last.lock().ok()?.strong_count() != 0 {
+            return None;
+        }
+        if last_try {
+            pool.clone().try_acquire_owned().ok()
+        } else {
+            reserve_upload(pool)
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Report {
     pub(super) scanned: u64,
@@ -36,7 +65,7 @@ pub(super) async fn migrate(
     source: &Cluster,
     target: &Cluster,
     writers: &super::bridge::Writers,
-    copy_sibling: &Arc<Semaphore>,
+    copy_budget: &CopyBudget,
 ) -> Result<Report> {
     let new_group = validate_expansion(source, target)?;
     let destinations = &target.shards[new_group];
@@ -73,7 +102,7 @@ pub(super) async fn migrate(
                     size,
                     permit,
                     target.local_verify,
-                    Some(copy_sibling),
+                    Some(copy_budget),
                 )
                 .await?;
                 add(&mut report.moved, 1)?;
@@ -175,7 +204,7 @@ async fn check_identity(peer: &Frontend) -> Result<()> {
 
 async fn reserve(slots: &Arc<Semaphore>) -> std::result::Result<OwnedSemaphorePermit, Status> {
     wait_for_slot(
-        Some(slots),
+        || slots.clone().try_acquire_owned().ok(),
         || repair::background_permit(slots),
         "live migration transfer budget saturated",
     )
@@ -188,7 +217,7 @@ pub(super) async fn reserve_audit(
     slots: &Arc<Semaphore>,
 ) -> std::result::Result<OwnedSemaphorePermit, Status> {
     wait_for_slot(
-        None,
+        || None,
         || repair::background_permit(slots),
         "live migration transfer budget saturated",
     )
@@ -196,7 +225,7 @@ pub(super) async fn reserve_audit(
 }
 
 async fn wait_for_slot(
-    spare: Option<&Arc<Semaphore>>,
+    last_try: impl FnOnce() -> Option<OwnedSemaphorePermit>,
     mut attempt: impl FnMut() -> Option<OwnedSemaphorePermit>,
     exhausted: &'static str,
 ) -> std::result::Result<OwnedSemaphorePermit, Status> {
@@ -212,11 +241,7 @@ async fn wait_for_slot(
     // After giving foreground work the entire reserve interval, let a
     // serial copy use one idle slot. Do not join or jump the FIFO. A
     // queued waiter owns any permits already released to it.
-    .or_else(|_| {
-        spare
-            .and_then(|slots| slots.clone().try_acquire_owned().ok())
-            .ok_or_else(|| Status::resource_exhausted(exhausted))
-    })
+    .or_else(|_| last_try().ok_or_else(|| Status::resource_exhausted(exhausted)))
 }
 
 // An output can sort after the current page, or belong to an upload
@@ -266,7 +291,7 @@ async fn copy_object(
     size: u64,
     permit: OwnedSemaphorePermit,
     local_verify: bool,
-    copy_sibling: Option<&Arc<Semaphore>>,
+    copy_budget: Option<&CopyBudget>,
 ) -> std::result::Result<u64, Status> {
     // The inventory decoder bounds size. Keep one whole payload at a time.
     let mut bytes = Vec::with_capacity(size as usize);
@@ -295,7 +320,7 @@ async fn copy_object(
         &destinations[0].read_bodies
     };
     let uploads = &destinations[0].upload_bodies;
-    let background = copy_sibling.is_some();
+    let background = copy_budget.is_some();
     // Finish all three checks before dispatching any write.
     let missing = each_destination(background && has_room(checks, 3), |member| async move {
         match stream::check_peer(&destinations[member], key, size, local_verify).await {
@@ -316,20 +341,29 @@ async fn copy_object(
     let replicate = async |member: usize, reserved| {
         let peer = &destinations[member];
         let name = format!("uploads/growth/{}", stream::blob_name(key, size));
-        if background {
+        if let Some(budget) = copy_budget {
             let slot = match reserved {
                 Some(slot) => slot,
                 None => {
                     wait_for_slot(
-                        Some(uploads),
-                        || reserve_upload(uploads),
+                        || budget.common(uploads, true),
+                        || budget.common(uploads, false),
                         "live migration owner upload budget saturated",
                     )
                     .await?
                 }
             };
+            let shared = Arc::ptr_eq(slot.semaphore(), uploads);
+            let channel = peer.dispatch(slot)?;
+            if shared {
+                *budget
+                    .last
+                    .lock()
+                    .map_err(|_| Status::internal("growth upload unavailable"))? =
+                    Arc::downgrade(&channel.permit);
+            }
             stream::write_channel(
-                peer.dispatch(slot)?,
+                channel,
                 name,
                 &payload,
                 tokio::time::Instant::now() + stream::PEER_TIMEOUT,
@@ -341,12 +375,12 @@ async fn copy_object(
         stream::check_peer(peer, key, size, local_verify).await
     };
     let mut members = (0..3).filter(|&member| missing[member]);
-    if let Some(sibling) = copy_sibling
+    if let Some(budget) = copy_budget
         && count > 1
         && has_room(checks, 2)
         && has_room(uploads, 3)
-        && let Ok(second_slot) = sibling.clone().try_acquire_owned()
-        && let Some(first_slot) = reserve_upload(uploads)
+        && let Ok(second_slot) = budget.sibling.clone().try_acquire_owned()
+        && let Some(first_slot) = budget.common(uploads, false)
     {
         let first = members.next().unwrap();
         let second = members.next().unwrap();
