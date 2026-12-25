@@ -12,13 +12,16 @@ GET checks part order, offsets, lengths, chunk digests and the final object dige
 
 ## Run the local fixture
 
-Use Linux, Rust 1.89+, a C compiler and Node 24. From the repository root run
+Use Linux, Rust 1.89+ and `cc` on PATH. From the repository root run the reference crate tests and build the manual fixture:
 
     cargo test --locked --manifest-path native/Cargo.toml
     cargo build --locked --manifest-path native/Cargo.toml --bin forge-cas
-    node scripts/native-replay.mjs native/target/debug/forge-cas
 
-The replay compiles a C object, checks duplicate and invalid PUTs, restarts the server, verifies the retrieved bytes and links and runs a program. For manual checks run `native/target/debug/forge-cas DIR 0` with an existing empty private directory. Use the printed loopback address for GET or PUT at `/cas/<lowercase SHA-256>`. PUT requires Content-Length. httparse handles bounded header parsing. Two workers each accept a single connection at a time. Each has a read-only SQLite connection and shares the segment. PUTs serialize only after receiving the body. Two slow clients can occupy all workers until timeout. Keep the endpoint on a trusted machine.
+For just the process-level replay, run:
+
+    cargo test --locked --manifest-path native/Cargo.toml --features reference --test native_replay
+
+The Rust replay uses Cargo’s test-built `forge-cas`. It compiles a C object, checks duplicate and invalid PUTs, restarts the server, verifies the retrieved bytes, then links and runs a program. Results appear as Cargo test output. For manual checks run `native/target/debug/forge-cas DIR 0` with an existing empty private directory. Use the printed loopback address for GET or PUT at `/cas/<lowercase SHA-256>`. PUT requires Content-Length. httparse handles bounded header parsing. Two workers each accept a single connection at a time. Each has a read-only SQLite connection and shares the segment. PUTs serialize only after receiving the body. Two slow clients can occupy all workers until timeout. Keep the endpoint on a trusted machine.
 
 The fixture caps a logical object at 16 MiB, segment length at 64 MiB, objects at 65,536 and references at 262,144. At capacity it returns 507. Database, WAL and temporary files require additional space. This format is independent of the Node database. This fixture has no automatic eviction, interior compaction, action cache, REAPI listener or authentication. If first initialization stops between file creation and schema commit, preserve both files for diagnosis and use a new empty directory. Never delete an existing index to bypass an open error.
 

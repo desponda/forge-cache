@@ -23,13 +23,6 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        if: runner.os == 'Linux'
-        with:
-          node-version: '24'
-          package-manager-cache: false
-      - if: runner.os == 'Linux'
-        run: npm ci --ignore-scripts
       - name: Populate locked Cargo caches for offline verification
         if: runner.os == 'Linux'
         run: |
@@ -56,11 +49,10 @@ jobs:
         working-directory: native
         run: |
           rustc --version
-          cargo test --locked
-          cargo build --locked --bin forge-cas
+          # The reference suite includes native_replay and builds forge-cas for it.
+          cargo test --locked --offline --features reference
           cargo test --locked --no-default-features --example bazel-http
           cargo build --locked --no-default-features --example bazel-http
-          node ../scripts/native-replay.mjs target/debug/forge-cas
           cargo run --release --locked --no-default-features --example chunk_bench
       - name: Rust REAPI service
         if: runner.os == 'Linux'
@@ -85,7 +77,11 @@ jobs:
           timeout -k 5 30 target/debug/examples/guest-cost-replay target/debug/examples/disk-deltas target/debug/examples/guest-usage target/debug/examples/guest-cost target/debug/examples/guest-summary
           cargo run --locked --offline --example guest-k3s-audit
           cargo build --locked
-          cargo test --locked --offline --example bazel-evidence --example ram-load --example streamed-owner-cost --example large-trials --example forge-verify --example image-contract --example dependency-check
+          cargo test --locked --offline --example bazel-evidence --example ram-load \
+            --example replica-reads --example retention-replay --example retention-model \
+            --example prefill-replay --example reclaim-replay \
+            --example writer-wait-replay --example streamed-owner-cost --example large-trials \
+            --example forge-verify --example image-contract --example dependency-check
           cargo run --locked --offline --example dependency-check -- Cargo.toml
           cargo build --locked --offline --example bazel-evidence --example forge-verify
           target/debug/examples/forge-verify context --check-only
@@ -96,11 +92,11 @@ jobs:
           target/debug/examples/forge-verify native-health target/debug/forge-service
           target/debug/examples/forge-verify native-space target/debug/forge-service
           target/debug/examples/forge-verify native-cli target/debug/forge-service
-          cargo build --locked --example retention_bench
-          node ../../scripts/retention-model.mjs target/debug/examples/retention_bench
-          cargo build --locked --example writer_wait
+          cargo build --locked --offline --example retention_bench --example retention-model \
+            --example writer_wait --example writer-wait-replay
+          target/debug/examples/retention-model target/debug/examples/retention_bench
           timeout 120 target/debug/examples/writer_wait 1 continuous > "$RUNNER_TEMP/writer.jsonl"
-          node ../../scripts/writer-wait.mjs < "$RUNNER_TEMP/writer.jsonl"
+          target/debug/examples/writer-wait-replay < "$RUNNER_TEMP/writer.jsonl"
       - name: Linux Bazel gRPC and HTTP replay
         if: runner.os == 'Linux'
         run: |

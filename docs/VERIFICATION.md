@@ -328,12 +328,13 @@ For 512 survivors, tracked setup ranged from 75.68 to 175.51 ms. Per-trial media
 
 Test whether sustained verified reads delay exclusive access during repeated tail replacement. Separate time waiting for the write lock from time holding it through storage commits. Run on an otherwise idle Linux host. Use a private temporary directory on the filesystem under test and retain the raw samples.
 
-    cargo build --locked --release --manifest-path native/service/Cargo.toml --example writer_wait
+    cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+      --example writer_wait --example writer-wait-replay
     bin=native/service/target/release/examples/writer_wait
     timeout 600 "$bin" 6 continuous > continuous.jsonl
     timeout 600 "$bin" 6 paced > paced.jsonl
-    node scripts/writer-wait.mjs < continuous.jsonl
-    node scripts/writer-wait.mjs < paced.jsonl
+    native/service/target/release/examples/writer-wait-replay < continuous.jsonl
+    native/service/target/release/examples/writer-wait-replay < paced.jsonl
 
 Each fresh store starts with a stable object and one replaceable tail. All three possible objects are 256 KiB. The writer alternates two tail digests for 128 replacements under the same exclusive lock used by the service. Readers check the current tail and stable object and require the retired digest to be absent under a single shared lock. Count interior generations separately so reads made only before or after replacement cannot establish contention.
 
@@ -361,8 +362,8 @@ Run the same writer workload with the existing standard library lock and Tokio 1
     bin=native/service/target/release/examples/writer_wait
     timeout 1200 "$bin" 6 continuous paired > continuous-pair.jsonl
     timeout 1200 "$bin" 6 paced paired > paced-pair.jsonl
-    node scripts/writer-wait.mjs < continuous-pair.jsonl
-    node scripts/writer-wait.mjs < paced-pair.jsonl
+    native/service/target/release/examples/writer-wait-replay < continuous-pair.jsonl
+    native/service/target/release/examples/writer-wait-replay < paced-pair.jsonl
 
 On the same ARM64 Linux VM configuration as v1, no trial timed out. The table includes every trial when counting snapshots, finding the range of distinct interior generations per reader and computing median elapsed time for 128 replacements. Only trials with sufficient coverage contribute to the median of per-trial writer wait p99. All times are milliseconds.
 
@@ -521,10 +522,13 @@ The host had shared CPU and no concurrent project builds. Short synchronized bur
 
 Run on Linux from the repository root. The example uses private disposable stores and the service library. It never starts a server.
 
-    cd native/service
-    cargo build --locked --release --example retention_bench
-    cd ../..
-    node scripts/retention-model.mjs native/service/target/release/examples/retention_bench
+    cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+      --example retention_bench --example retention-model
+    native/service/target/release/examples/retention-model \
+      native/service/target/release/examples/retention_bench
+
+The model starts the benchmark separately for each policy. It prints one JSON
+row per policy after validating the complete benchmark report.
 
 The replay compares FIFO and second chance over the same 86 requests. A hit sets one volatile bit in second chance. When choosing a victim, clear a set bit and move that entry to the back. Stop at the first clear bit. New entries start cold. At most twelve entries fit and at most thirteen inspections select one victim. Both policies use offline eviction. Timings would include maintenance work that cannot run on the service request path.
 
@@ -545,7 +549,8 @@ Second chance saved four misses and invalidated four fewer actions. Its eight ro
 
 Use the same release build and ordered requests as v1. Run both policies against fresh stores with the shared profile.
 
-    node scripts/retention-model.mjs native/service/target/release/examples/retention_bench shared
+    native/service/target/release/examples/retention-model \
+      native/service/target/release/examples/retention_bench shared
 
 The 4 MiB segment holds sixteen 256 KiB blocks. Each object starts with a prefix shared by IDs with the same remainder modulo four. Even IDs then have two private blocks, odd IDs one. Synthetic direct action counts for IDs 0 through 3 are 3, 1, 1 and 3. Reserve a further 256 bytes for those action results.
 
@@ -566,8 +571,10 @@ Run on Linux from the repository root. Use a fresh temporary directory per polic
 
     cargo test --locked --manifest-path native/service/Cargo.toml --test admission
     cargo test --locked --manifest-path native/service/Cargo.toml --lib admission_fault
-    cargo build --locked --release --manifest-path native/service/Cargo.toml --example retention_bench
-    node scripts/retention-model.mjs native/service/target/release/examples/retention_bench tracked
+    cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+      --example retention_bench --example retention-model
+    native/service/target/release/examples/retention-model \
+      native/service/target/release/examples/retention_bench tracked
 
 Replay the v2 trace and layout with [bounded replacement](decisions/0005-offline-eviction.md#bounded-replacement). Keep ownership live across requests and protect direct action dependencies. Inspect up to four candidates per pressured miss, returning rejected entries to the back with the visited bit cleared. A bypass leaves the requested blob uncached. A fragmented rejection counts a failed initial placement when aggregate free bytes suffice, even if replacement then succeeds. The independent model recomputes block reachability from survivors, models one gap cursor and compares every phase counter and the final resident IDs. The Rust runner checks the reopened store and its actions.
 
@@ -589,7 +596,8 @@ Repeat the release build from [v3](#tracked-retention-v3). Change only the inter
     cargo test --locked --manifest-path native/service/Cargo.toml --test coalesced
     cargo test --locked --manifest-path native/service/Cargo.toml --lib interrupted_join
     cargo test --locked --manifest-path native/service/Cargo.toml --lib cursor_and_exclusive_runs
-    node scripts/retention-model.mjs native/service/target/release/examples/retention_bench joined
+    native/service/target/release/examples/retention-model \
+      native/service/target/release/examples/retention_bench joined
 
 The independent model marks eligible blocks after simulated removal. It selects the longest contiguous sequence and compares phase counters and final resident IDs with the Rust replay over the same 86 requests. The separate six-block bitmap test checks exact interval boundaries. ARM64 Linux release replay on tmpfs produced these results.
 
@@ -609,7 +617,8 @@ Run the Linux tests and build the release benchmark as in [v3](#tracked-retentio
     cargo test --locked --manifest-path native/service/Cargo.toml --test retention
     cargo test --locked --manifest-path native/service/Cargo.toml --lib failed_clock_refill
     cargo test --locked --manifest-path native/service/Cargo.toml --test store second_chance_marks
-    node scripts/retention-model.mjs native/service/target/release/examples/retention_bench volatile
+    native/service/target/release/examples/retention-model \
+      native/service/target/release/examples/retention_bench volatile
 
 The [library policy](decisions/0005-offline-eviction.md#volatile-victim-selection) owns victim selection and popularity. The benchmark mirrors membership for its byte accounting and checks each admission against the eight-inspection and four-candidate limits. The separate model chooses the oldest timestamp and charges every inspection, including hot rotations.
 
@@ -635,10 +644,17 @@ The Rust tests check protected skips at the inspection limit, cancellation of qu
 
 ### Service churn v1
 
-Build the release service on Linux as in [Rust REAPI service](#rust-reapi-service) and use Node 24. Put TMPDIR on the test filesystem. Capture complete paired trials in a local file.
+Build the release service and Rust driver on Linux with cached dependencies.
+Put `TMPDIR` on the test filesystem and retain complete paired trials as JSONL.
+The same executable checks captured rows on stdin and writes summary rows to
+stdout. Use one driver for all arms and record its revision with the logs.
+The service-load tables below retain the original Node client measurements.
 
-    node scripts/retention-churn.mjs native/service/target/release/forge-service 6 > churn.jsonl
-    node scripts/retention-churn-check.mjs < churn.jsonl
+    cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+      --bin forge-service --example retention-replay
+
+    native/service/target/release/examples/retention-replay churn native/service/target/release/forge-service 6 > churn.jsonl
+    native/service/target/release/examples/retention-replay churn-check < churn.jsonl
 
 Each trial starts fresh owners for one and four closed-loop readers. Compare FIFO then second chance with one reader and reverse that order with four. Reverse both pairs on even trials. Use one client channel and one sequential writer. All blobs share a 256 KiB prefix and have a distinct 256 KiB suffix. Start with eight residents, pin the first through one action, then replace 64 objects with 64 singleton batch calls. Readers continuously check the pinned blob. Warm each reader before timing. Include client overhead and byte checks. Exclude reads that finish after the writer, but verify their payloads too.
 
@@ -657,9 +673,13 @@ The four-reader p99 ranged from 17.35 to 19.32 ms for FIFO and 17.47 to 24.17 ms
 
 ### Concurrent retention pressure v1
 
-Use Node 24 after npm ci and a Linux release binary. Run the same script against both binaries. Build A from 83f4313 and B with the queue change. Run two trials per invocation in A B B A A B B A order.
+Use the `retention-replay` build from [service churn](#service-churn-v1) on
+Linux. For the recorded comparison, A was built from 83f4313 and B included the
+queue change. Run two trials per invocation in A B B A A B B A order, using the
+same driver against both release binaries.
 
-    node scripts/retention-pressure.mjs native/service/target/release/forge-service 2 > trial.jsonl
+    native/service/target/release/examples/retention-replay pressure native/service/target/release/forge-service 2 > trial.jsonl
+    native/service/target/release/examples/retention-replay pressure-check < trial.jsonl
 
 One channel sends 32 waves of four concurrent singleton BatchUpdateBlobs RPCs to a FIFO owner. Each 512 KiB blob shares a 256 KiB prefix and adds a private block. Seed eight blobs and pin the first with an 81-byte action. Alternate a full nine-block store and a 137-block append control, each with extra space for the action. Time only the waves, including client serialization and reply checks. Save all 128 outcomes and durations per trial. Check counters, exact bytes, misses, the pinned action and FIFO survivors by wave before reopening. Repeat the content checks after reopening and require identical survivors.
 
@@ -676,14 +696,14 @@ Under pressure, successful throughput rose about 25% while processing the fixed 
 
 #### Three-build comparison
 
-A second experiment adds C, the [singleton optimization](decisions/0005-offline-eviction.md#reusing-a-singleton-refusal). Use A as above, B from 11cbc5b and C from bc636be. A subsequent scheduling fix accounts for a refused sibling when a retry fills an existing gap. This fixture starts without gaps and uses singletons. Keep the client and checker from C for all runs. With the three release binaries in the current directory named A, B and C, start with a new results directory.
+A second experiment adds C, the [singleton optimization](decisions/0005-offline-eviction.md#reusing-a-singleton-refusal). Use A as above, B from 11cbc5b and C from bc636be. A subsequent scheduling fix accounts for a refused sibling when a retry fills an existing gap. This fixture starts without gaps and uses singletons. The recorded run used the Node client and checker from C for all three builds. For a fresh Rust comparison, use the same Rust executable for all runs. With the three release binaries in the current directory named A, B and C, start with a new results directory.
 
     mkdir results
     for build in A B C C B A B C A A C B C A B B A C; do
-        node scripts/retention-pressure.mjs "./$build" 2 >> "results/$build.jsonl" || exit 1
+        native/service/target/release/examples/retention-replay pressure "./$build" 2 >> "results/$build.jsonl" || exit 1
     done
     for build in A B C; do
-        node scripts/retention-pressure-check.mjs < "results/$build.jsonl" || exit 1
+        native/service/target/release/examples/retention-replay pressure-check < "results/$build.jsonl" || exit 1
     done
 
 The checker reconstructs wave membership, tail placements and inspections, validates the samples and reports ranges and medians for each build. It flags fewer than five pairs and fewer than 100 successful samples per run. Files must contain complete runs, up to 64 pairs and 1 MiB per build. As above, use all replies for these percentiles. A has too few successes per pressure run to compare successful-only tails.
@@ -701,10 +721,10 @@ Twelve trials per cell on the same VM. At capacity C completed 25% more successf
 
 ### Mixed load v1
 
-After npm ci, use Node 24 and a Linux release binary on the [concurrent pressure](#concurrent-retention-pressure-v1) setup. Repeat the full FIFO case in alternating order with zero and four readers on the writer channel. Each reader first verifies one pinned read, then loops on that same 512 KiB blob. Count only reads completed inside the 128-request writer interval. Verify any outstanding response before auditing the store. Take [upload counter](decisions/0004-rust-reapi.md#upload-queue-timing) deltas around the workload to exclude seeding. Linux VmHWM includes process startup and warmup through the workload, before the final audit.
+Use the same Linux release driver and service as in [concurrent pressure](#concurrent-retention-pressure-v1). Repeat the full FIFO case in alternating order with zero and four readers on the writer channel. Each reader first verifies one pinned read, then loops on that same 512 KiB blob. Count only reads completed inside the 128-request writer interval. Verify any outstanding response before auditing the store. Take [upload counter](decisions/0004-rust-reapi.md#upload-queue-timing) deltas around the workload to exclude seeding. Linux VmHWM includes process startup and warmup through the workload, before the final audit.
 
-    node scripts/retention-mixed.mjs native/service/target/release/forge-service 6 > mixed.jsonl
-    node scripts/retention-mixed-check.mjs < mixed.jsonl
+    native/service/target/release/examples/retention-replay mixed native/service/target/release/forge-service 6 > mixed.jsonl
+    native/service/target/release/examples/retention-replay mixed-check < mixed.jsonl
 
 The checker validates writer outcomes, survivor waves, FIFO costs, flush counts, clock bounds and paired order. It reports excluded pairs if a reader never completed a read between writer replies 1 and 128. Inspect those trials for stalls before interpreting rates. It flags fewer than five pairs or fewer than 100 latency samples and reports missing RSS. Limit each lane to 4,096 recorded reads and input to 12 pairs of 320 KiB per row.
 
@@ -721,12 +741,12 @@ With readers, trial write p99 ranged from 40.06 to 42.16 ms and read p99 from 42
 
 The original [mixed workload](#mixed-load-v1) exposed a race in scheduling. Run the Linux service tests filtered to `first_full_wave` and `tests::budget` to reproduce the controlled case. The queue test holds a reader until four callers are pending on a full store with a pinned action. The old scheduler returned StorageFull. The new test requires four successful flushes, exactly five candidate inspections and the expected eight survivors. Budget tests cover action growth, shrink, duplicate updates, capacity refusals, corruption, ambiguous sync failures, reopen and the difference between an interior hole and append space.
 
-Compare release binaries A from b83d100 and B with the [current append allowance](decisions/0005-offline-eviction.md#concurrent-upload-pressure). Use the same Linux VM and client as mixed load v1. In A B B A order, run these commands once per invocation, saving each pair of files separately.
+Compare release binaries A from b83d100 and B with the [current append allowance](decisions/0005-offline-eviction.md#concurrent-upload-pressure). Use a matching Linux VM and the same client for both builds. In A B B A order, run the commands below once per invocation, substituting the selected service binary for `./A` and saving each pair of files separately.
 
-    node scripts/retention-mixed.mjs ./A 4 > mixed.jsonl
-    node scripts/retention-mixed-check.mjs < mixed.jsonl
-    node scripts/retention-pressure.mjs ./A 2 > control.jsonl
-    node scripts/retention-pressure-check.mjs < control.jsonl
+    native/service/target/release/examples/retention-replay mixed ./A 4 > mixed.jsonl
+    native/service/target/release/examples/retention-replay mixed-check < mixed.jsonl
+    native/service/target/release/examples/retention-replay pressure ./A 2 > control.jsonl
+    native/service/target/release/examples/retention-replay pressure-check < control.jsonl
 
 All pairs passed the checkers. Across eight four-reader trials per build, A accepted 125, 126, 127, 125, 128, 128, 125 and 128 of 128 requests. All 12 refusals were in the first wave. B accepted all 1,024 requests. Readers completed 31–32 reads per lane between writer replies on A and 31 each on B. The zero-reader runs accepted every request. Medians across individual trials follow, including all replies in each p99.
 
@@ -909,18 +929,24 @@ Use the [planning report](GROWTH_PLANNING.md) before starting a transfer. Check 
 
 The static cluster contract distinguishes bytes on two surviving owners from a completed upload with durable repair debt. It checks degraded CAS and ByteStream writes, action publication, status and presence, refusal after a second outage, and verified reads from the single survivor. It kills the router before the missing member rejoins and verifies all acknowledged bytes directly on that owner before issuing another routed request. The rotation test checks two complete cycles of owner selections for both unary and stream reads, with exactly one owner serving each healthy request. The broader repair tests cover 65,536 repair entries, atomic overflow refusal, deduplication, checksums, failed sync and reopen. [Run the static cluster tests](#sharded-mirrors) [Two-ack recovery](decisions/0009-rolling-restarts.md)
 
-Run the separate load and Bazel replays from the root on Linux with a release binary and the Node and Bazel prerequisites.
+Run the separate replays from the repository root on Linux. The rolling load uses the Node prerequisites. The Bazel replay uses Bazel and Python. Build the Rust mirror driver with cached Cargo dependencies.
 
+    cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+      --bin forge-service --example replica-reads
     service=native/service/target/release/forge-service
     node scripts/native-rolling-load.mjs "$service" "$service"
-    node scripts/native-mirror-load.mjs "$service"
+    native/service/target/release/examples/replica-reads mirror "$service" > mirror.jsonl
     python3 test/bazel/check.py "$service" --rolling-restart
 
-The Bazel replay checks clean builds during a simultaneous outage of one owner in each of two groups, edits spanning both groups, warm reuse and restart.
+The Bazel replay checks clean builds during a simultaneous outage of one owner in each of two groups, edits spanning both groups, warm reuse and restart. The separate Rust [staggered restart](STAGGER.md) workload covers overlapping outages in four groups. [Read fallback](READ_FALLBACK.md#reproduce) covers a connected owner that stops responding.
 
 Rolling load v1 runs each policy with three successive owner stops. Each phase issues 40 waves with a hot read, a distinct 4096-byte write and an action lookup. Recheck every acknowledged payload on every owner before exiting. With only 40 samples the per-phase p99 is a maximum. In three paired release runs on a four-vCPU ARM64 Linux VM with tmpfs, each policy served all 360 outage reads and all 360 action lookups. Strict mode accepted 0/360 fresh writes during outages and 350/360 during the returning phases. Two-ack mode accepted 360/360 in each phase. The returning owners held the entire pre-restart ledger at observations 1581–1882 ms after starting recovery. Polling every 150 ms gives upper bounds. These results do not measure independent disks or sustained repair capacity.
 
-Mirror load v1 uses one 64 KiB digest, 24 warmups and 384 measured unary reads per case. Compare release builds at ddad381 and the rotation prototype on the same VM, three trials in baseline, candidate, candidate, baseline, baseline, candidate order. Each measured trial had zero errors. Healthy owner hit counts changed from 384/0/0 to 128/128/128. With the first owner offline the survivors changed from 384/0 to 192/192. The table shows medians across trials. Tail variance and slower cases preclude a general speedup claim.
+The Rust mirror driver emits one v1 JSON row with four cases. Inspect each
+case's error counts and owner hit deltas. A report can include measured RPC
+errors. [Paired mirror load](CLUSTER_LOAD.md#hot-mirror-read-comparison)
+
+Mirror load v1 uses one 64 KiB digest, 24 warmups and 384 measured unary reads per case. The historical Node comparison used release builds at ddad381 and the rotation prototype on the same VM, three trials in baseline, candidate, candidate, baseline, baseline, candidate order. Each measured trial had zero errors. Healthy owner hit counts changed from 384/0/0 to 128/128/128. With the first owner offline the survivors changed from 384/0 to 192/192. The table shows medians across trials. Tail variance and slower cases preclude a general speedup claim.
 
 | Owners | Clients | Baseline reads/s | Rotated reads/s | Baseline p95 ms | Rotated p95 ms | Baseline p99 ms | Rotated p99 ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

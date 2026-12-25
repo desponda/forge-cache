@@ -1,13 +1,15 @@
 # Staggered cluster restarts
 
-Run on a trusted Linux host with Node 24 and the repository dependencies installed. Use the same release binary for both policies. Put `TMPDIR` on a disposable test filesystem and record the service revision, build profile, CPU count, memory and filesystem with the JSONL.
+Run from the repository root on a trusted Linux host with the locked Cargo dependencies cached. Use the same release binary for both policies. Put `TMPDIR` on a disposable test filesystem and record the service revision, client driver, build profile, CPU count, memory and filesystem with the JSONL.
 
 ```sh
-cargo build --locked --release --manifest-path native/service/Cargo.toml
-node scripts/native-cluster-stagger.mjs native/service/target/release/forge-service > stagger.jsonl
+cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+  --bin forge-service --example replica-reads
+native/service/target/release/examples/replica-reads stagger \
+  native/service/target/release/forge-service > stagger.jsonl
 ```
 
-The optional second argument selects 4–24 waves per fixed block. The default is eight. Each case creates four groups of three, the smallest supported initial layout above two groups. Strict mode runs first on fresh stores, followed by two-ack mode on another set of fresh stores. The script reuses the existing rolling-load process and RPC helper, with a temporary launcher that passes four triple arguments to the router.
+The optional wave count after the service path accepts 4–24 waves per fixed block and defaults to eight. Each case creates four groups of three, the smallest supported initial layout above two groups. Strict mode runs first on fresh stores, followed by two-ack mode on another set of fresh stores. The Rust driver starts the router directly with four triples and uses Tonic for gRPC. [Workload contract](../native/service/examples/replica-reads/README.md)
 
 ## Schedule and payloads
 
@@ -23,7 +25,7 @@ During the first two-group overlap, the fixture compares the router's [repair-st
 
 ## Reading the output
 
-The JSONL row contains both cases, the ordered fault events, initial overlap and final queue samples, and each returning owner's checkpoint and observation times. Subtract a restart's `startedMs` from `checkpointVerifiedMs` for an observed upper bound on recovery. The checkpoint contains all writes acknowledged by that group before launch. The final audit also covers acknowledgements made while owners were returning.
+The `forge-stagger-v1` JSONL row contains both cases, the ordered fault events, initial overlap and final queue samples, and each returning owner's checkpoint and observation times. Subtract a restart's `startedMs` from `checkpointVerifiedMs` for an observed upper bound on recovery. The checkpoint contains all writes acknowledged by that group before launch. The final audit also covers acknowledgements made while owners were returning. Rust rows identify the client in `driver` and leave the legacy `node` field null.
 
 Each group's `byState` includes read and write success rates and p50, p95 and p99 for both all replies and successful replies. The state is the group's state at dispatch. `online` may include an outage in another group. Individual samples retain their wave and stage for filtering. A nearest-rank p99 from fewer than 100 samples is the maximum. Measurements are closed-loop and include gRPC and client verification time. Recovery rounds extend the next group's outage, so the two policies can offer different request counts. Use the stage and sample counts alongside the latency and availability summaries.
 
@@ -33,4 +35,4 @@ The fixture exercises process loss, immutable reads and write acknowledgements o
 
 ## Linux verification
 
-One run used Linux ARM64 7.3.9, four virtual CPUs, 4 GB RAM, tmpfs and Node 24.24.0. The default eight-wave schedule completed all 256 strict reads. It accepted 184 writes and rejected 72 with UNAVAILABLE. Two-ack mode completed all 756 reads and 756 writes including recovery traffic. The overlap snapshot counted 24 pending repairs and the final snapshot counted zero. Recovery extends the foreground loop, so totals across modes are unsuitable for throughput comparisons. Both cases verified acknowledged bytes after rejoin.
+The recorded run used the Node 24.24.0 driver on Linux ARM64 7.3.9 with four virtual CPUs, 4 GB RAM and tmpfs. The default eight-wave schedule completed all 256 strict reads. It accepted 184 writes and rejected 72 with UNAVAILABLE. Two-ack mode completed all 756 reads and 756 writes including recovery traffic. The overlap snapshot counted 24 pending repairs and the final snapshot counted zero. Recovery extends the foreground loop, so totals across modes are unsuitable for throughput comparisons. Both cases verified acknowledged bytes after rejoin.
