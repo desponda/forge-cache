@@ -43,11 +43,11 @@ pub(super) fn boot_id(delta: &Value) -> std::io::Result<&str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
-    fn delta() -> Value {
+    pub(crate) fn delta() -> Value {
         json!({
             "schema": "forge-guest-usage-delta-v1",
             "boot_id": "62f8cc50-75a7-49a0-8338-c68901a587d3",
@@ -110,23 +110,5 @@ mod tests {
             record["rss_delta_kib"] = json!(difference);
             assert!(boot_id(&record).is_err(), "{field}");
         }
-    }
-
-    #[test]
-    fn reports_unavailable_peak_without_losing_device_boot_binding() {
-        let usage = delta();
-        let mut device = json!({
-            "guest": 1, "role": "router", "device": "vda",
-            "boot_id": usage["boot_id"], "usage": usage,
-            "disk": {
-                "read_bytes": 512, "write_bytes": 1024, "flushes": 1,
-                "logical_bytes": 0, "write_amplification": null,
-            },
-        });
-        let report = crate::device_report(&crate::parse_device(&device).unwrap());
-        assert_eq!(report["usage"], usage);
-        assert_eq!(report["write_bytes"], 1024);
-        device["boot_id"] = json!("92f8cc50-75a7-49a0-8338-c68901a587d3");
-        assert!(crate::parse_device(&device).is_err());
     }
 }

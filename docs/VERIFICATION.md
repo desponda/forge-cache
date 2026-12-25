@@ -5,10 +5,11 @@ Run the [isolated guest protocol](GUEST_DISKS.md) for persistent disk, unavailab
 The [guest scale cost verifier](GUEST_SCALE.md#phase-cost-verifier) has
 a CLI replay using deterministic snapshots. Run it on Linux from the
 repository root. It exercises synthetic seed and hit phases and compares
-one 3/6/12-owner triplet. It also checks rejection of a decreasing block
-counter, a process snapshot across boots, a cost record linked to the
-wrong router boot, and a valid cost document substituted from another
-trial.
+one 3/6/12-owner triplet. It retains both HWM samples when growth is
+unavailable due to a regression. The negative fixtures cover decreasing
+block and CPU counters, changed process identity or boot, incorrect HWM
+growth, impossible RPC timing, and substituted trial, range or owner
+evidence.
 
 ```sh
 cargo build --offline --locked --manifest-path native/service/Cargo.toml \
@@ -18,6 +19,11 @@ examples=native/service/target/debug/examples
 "$examples/guest-cost-replay" "$examples/disk-deltas" "$examples/guest-usage" \
   "$examples/guest-cost" "$examples/guest-summary"
 ```
+
+The `guest-load` example tests also cover the
+[routed read diagnostic](../native/service/examples/guest-load/ROUTING.md)
+with deterministic scheduling, reply validation and accounting fixtures.
+Keep that workload separate from the fixed guest scale series.
 
 On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --lib --test retained_replay --test retention --test retention_batch --test replica_admission --example refusal-cost --example retention-cost`. Compare [successful replacement](REFILL_COST.md) against [rejected replacement](REFUSAL_COST.md) and retain the [mixed workload](RETENTION_COST.md) as a separate latency check.
 

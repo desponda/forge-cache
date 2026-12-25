@@ -162,19 +162,63 @@ fn device(
         })
     );
     let id = boot(groups, trial, guest);
-    let before_usage = scratch.save(
-        "usage-before",
-        process_snapshot(&id, measured, guest).to_string(),
-    )?;
-    let after_usage = scratch.save(
-        "usage-after",
-        process_snapshot(&id, measured + 1, guest).to_string(),
-    )?;
+    let first_linked_phase = (groups, trial, measured) == (1, 1, 1);
+    let before_process = process_snapshot(&id, measured, guest);
+    let mut after_process = process_snapshot(&id, measured + 1, guest);
+    let growth = match (first_linked_phase, guest) {
+        (true, 1) => {
+            after_process["hwm_kib"] = json!(40);
+            Value::Null
+        }
+        (true, 2) => {
+            after_process["hwm_kib"] = before_process["hwm_kib"].clone();
+            json!(0)
+        }
+        _ => json!(1),
+    };
+    let before_usage = scratch.save("usage-before", before_process.to_string())?;
+    let after_usage = scratch.save("usage-after", after_process.to_string())?;
     let usage = read(tools.usage, &[&before_usage, &after_usage])?;
+    assert_eq!(usage["pid"], 100 + guest);
+    assert_eq!(usage["start_ticks"], 12);
+    assert_eq!(usage["boot_id"], id);
+    assert_eq!(usage["user_ticks"], 1);
+    assert_eq!(usage["system_ticks"], 1);
     assert_eq!(usage["read_bytes"], guest);
     assert_eq!(usage["write_bytes"], guest * 2);
     assert_eq!(usage["rss_delta_kib"], -1);
-    assert_eq!(usage["hwm_growth_kib"], 1);
+    assert_eq!(usage["before_hwm_kib"], before_process["hwm_kib"]);
+    assert_eq!(usage["after_hwm_kib"], after_process["hwm_kib"]);
+    assert_eq!(usage["hwm_growth_kib"], growth);
+    if growth.is_null() {
+        for (field, replacement, diagnostic) in [
+            (
+                "user_ticks",
+                json!(1),
+                "cumulative counter moved backwards: user_ticks",
+            ),
+            (
+                "system_ticks",
+                json!(1),
+                "cumulative counter moved backwards: system_ticks",
+            ),
+            (
+                "start_ticks",
+                json!(13),
+                "snapshots identify different processes",
+            ),
+            (
+                "boot_id",
+                json!(boot(groups, trial + 1, guest)),
+                "different guest boots",
+            ),
+        ] {
+            let mut bad = after_process.clone();
+            bad[field] = replacement;
+            let path = scratch.save("bad-usage-with-hwm-regression", bad.to_string())?;
+            refuse(tools.usage, &[&before_usage, &path], diagnostic)?;
+        }
+    }
     if (groups, trial, guest, measured) == (1, 1, 1, 0) {
         let reset = scratch.save("disk-reset", disk_row(99, 101, 6))?;
         refuse(
@@ -242,8 +286,24 @@ fn replay_trial(scratch: &Scratch, tools: &Tools<'_>, groups: u64, trial: u64) -
     assert_eq!(phase["verified_bytes"], 2097152);
     assert_eq!(phase["stable_hit_items"], 16);
     assert!(phase["all_guests"]["write_bytes_per_unique_seed_byte"].is_null());
-    assert_eq!(phase["devices"][0]["usage"]["after_hwm_kib"], 42);
+    for (captured, reported) in hit_devices.iter().zip(phase["devices"].as_array().unwrap()) {
+        assert_eq!(reported["usage"], captured["usage"]);
+        assert_eq!(reported["boot_id"], captured["boot_id"]);
+    }
     if (groups, trial) == (1, 1) {
+        assert_eq!(phase["devices"][0]["usage"]["before_hwm_kib"], 41);
+        assert_eq!(phase["devices"][0]["usage"]["after_hwm_kib"], 40);
+        assert!(phase["devices"][0]["usage"]["hwm_growth_kib"].is_null());
+        assert_eq!(phase["devices"][1]["usage"]["hwm_growth_kib"], 0);
+        assert_eq!(phase["devices"][2]["usage"]["hwm_growth_kib"], 1);
+
+        for (device, replacement) in [(0, json!(0)), (1, Value::Null), (2, Value::Null)] {
+            let mut bad = manifest.clone();
+            bad["phases"][1]["devices"][device]["usage"]["hwm_growth_kib"] = replacement;
+            let path = scratch.save("bad-hwm-growth", bad.to_string())?;
+            refuse(tools.cost, &[&path], "guest-usage memory counters disagree")?;
+        }
+
         let mut impossible = manifest.clone();
         let mut verify = load("verify", 400);
         verify["count"] = json!(33);
@@ -305,6 +365,16 @@ fn main() -> Result<()> {
         1.0
     );
     let cost: Value = serde_json::from_slice(&fs::read(&baseline)?)?;
+    for (device, replacement) in [(0, json!(0)), (1, Value::Null), (2, Value::Null)] {
+        let mut tampered = cost.clone();
+        tampered["phases"][1]["devices"][device]["usage"]["hwm_growth_kib"] = replacement;
+        let wrong_growth = scratch.save("substituted-hwm-growth", tampered.to_string())?;
+        refuse(
+            tools.summary,
+            &[&wrong_growth, &middle, &widest],
+            "guest-usage memory counters disagree",
+        )?;
+    }
     let mut tampered = cost.clone();
     tampered["phases"][1]["loads"][0]["first"] = json!(1);
     let wrong_range = scratch.save("substituted-load-range", tampered.to_string())?;

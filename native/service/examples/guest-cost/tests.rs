@@ -64,6 +64,20 @@ fn idle_devices() -> Vec<Value> {
 }
 
 #[test]
+fn reports_unavailable_peak_without_losing_device_boot_binding() {
+    let usage = usage::tests::delta();
+    let mut device = device(1, 512, 1024, Some(1));
+    device["boot_id"] = usage["boot_id"].clone();
+    device["usage"] = usage.clone();
+    let report = device_report(&parse_device(&device).unwrap());
+    assert_eq!(report["usage"], usage);
+    assert_eq!(report["boot_id"], usage["boot_id"]);
+    assert_eq!(report["write_bytes"], 1024);
+    device["boot_id"] = json!("92f8cc50-75a7-49a0-8338-c68901a587d3");
+    assert!(parse_device(&device).is_err());
+}
+
+#[test]
 fn counts_original_payload_once_and_keeps_router_separate() {
     let mut devices = vec![
         device(4, 2048, 144_384, Some(3)),

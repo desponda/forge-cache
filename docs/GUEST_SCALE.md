@@ -172,6 +172,8 @@ work, and these comparisons alone cannot establish client spare capacity.
 Use this mode to choose a client configuration for a future versioned
 scale experiment. The saved sweep used two `scale verify` lanes.
 `guest-summary` expects the original `guest-load-scale-v1` verify format.
+The [routed read diagnostic](../native/service/examples/guest-load/ROUTING.md)
+varies frontend count independently in a separate loopback workload.
 
 ## Seed and direct-owner audit
 
@@ -344,6 +346,10 @@ guest-summary reports/pair1-3owners-cost.json reports/pair1-6owners-cost.json \
   reports/pair1-12owners-cost.json
 ```
 
+The summary rechecks the load range and each guest's usage against the
+boot ID retained in the cost output. Regenerate older linked outputs
+that omit those IDs. Both readers reject RPC percentiles that require
+more time than the declared client lanes could have supplied.
 The summary compares throughput and RPC latency from the linked pass.
 Use the cost report itself for per-phase block, network and process
 accounting. A structurally valid report cannot establish provenance on
