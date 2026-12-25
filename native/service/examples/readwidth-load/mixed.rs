@@ -452,7 +452,7 @@ impl MeasuredRun {
 async fn phase(
     router: SocketAddrV4,
     quick: bool,
-    measured: Option<oneshot::Sender<Instant>>,
+    measured: oneshot::Sender<Instant>,
 ) -> Result<MeasuredRun> {
     let corpus = Corpus::build(quick)?;
     let mut setup = workload::connect(router).await?;
@@ -495,7 +495,7 @@ async fn phase(
         async {
             // Run after the measured lanes have each been polled once. Setup
             // and readbacks cannot send the owner restart rendezvous.
-            measured.map_or(Ok(()), |sender| sender.send(clock))
+            measured.send(clock)
         },
     );
     start_signal.map_err(|_| "mixed restart observer cancelled")?;
@@ -528,22 +528,10 @@ async fn phase(
     })
 }
 
-pub(super) async fn run(router: SocketAddrV4, quick: bool) -> Result<Value> {
-    Ok(run_measured(router, quick, None).await?.report)
-}
-
 pub(super) async fn run_for_restart(
     router: SocketAddrV4,
     quick: bool,
     measured: oneshot::Sender<Instant>,
-) -> Result<MeasuredRun> {
-    run_measured(router, quick, Some(measured)).await
-}
-
-async fn run_measured(
-    router: SocketAddrV4,
-    quick: bool,
-    measured: Option<oneshot::Sender<Instant>>,
 ) -> Result<MeasuredRun> {
     if !router.ip().is_loopback() || router.port() == 0 {
         return Err("mixed workload requires an active IPv4 loopback address".into());

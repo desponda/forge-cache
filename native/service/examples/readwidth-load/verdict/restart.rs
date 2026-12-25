@@ -3,10 +3,10 @@ use super::{
     BUCKETS, Contents, MAX_BYTES, MAX_OBJECTS, MAX_PARTS, ModelSummary, Result, digest,
     model_summary, read_owner,
 };
-use forge_service::store::Store;
+
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const GROUPS: usize = 4;
 const MEMBERS: usize = 3;
@@ -139,12 +139,10 @@ pub fn verify_restart(
         .iter()
         .flat_map(|set| set.iter().copied())
         .collect();
-    if acknowledged.iter().any(|key| {
-        !all_candidates.contains(key)
-            && !model.seeds.iter().any(|seeds| seeds.contains(key))
-            && *key != model.sentinel.0
-    }) {
-        return Err("acknowledged write is outside the regenerated mixed corpus".into());
+    if acknowledged.len() != acknowledged_write_hashes.len()
+        || !acknowledged.is_subset(&all_candidates)
+    {
+        return Err("expected unique acknowledgements from measured writes".into());
     }
 
     let mut actual = Vec::with_capacity(GROUPS * MEMBERS);
@@ -216,6 +214,8 @@ pub fn verify_restart(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forge_service::store::Store;
+    use std::path::Path;
     use std::{
         fs,
         os::unix::fs::DirBuilderExt,
@@ -316,6 +316,9 @@ mod tests {
         let root = TestDir::new();
         let paths = make_stores(&root.0, &model, acked, None);
         let result = verify_restart(&paths, true, &[acked]).unwrap();
+        assert!(verify_restart(&paths, true, &[model.sentinel.0]).is_err());
+        assert!(verify_restart(&paths, true, &[*model.seeds[1].first().unwrap()]).is_err());
+        assert!(verify_restart(&paths, true, &[acked, acked]).is_err());
         assert_eq!(result["acknowledgedWrites"], 1);
         assert_eq!(result["partialCandidateKeys"], 1);
         assert_eq!(result["sentinelCopies"], MEMBERS);

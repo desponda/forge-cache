@@ -347,14 +347,18 @@ async fn exercise(binary: &Path, quick: bool, parallel: bool) -> Result<()> {
     })
     .await
     .map_err(|_| "restart repair did not drain")??;
+    let owners = owners
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or("missing owner after restart")?;
+    let memory = super::memory(&owners, &router)?;
     let group_start = RETURNING_GROUP * MEMBERS;
     for node in &owners[group_start..group_start + MEMBERS] {
-        let node = node.as_ref().ok_or("missing sentinel verification owner")?;
         sentinel.verify(node.address).await?;
     }
     router.server.running()?;
     router.server.stop().await?;
-    for mut node in owners.into_iter().flatten() {
+    for mut node in owners {
         node.server.running()?;
         node.server.stop().await?;
     }
@@ -363,7 +367,7 @@ async fn exercise(binary: &Path, quick: bool, parallel: bool) -> Result<()> {
     println!(
         "{}",
         json!({
-            "type":"restart", "passed":mixed_passed && !overlap.is_zero(),
+            "type":"restart", "memoryAfterDrain":memory, "passed":mixed_passed && !overlap.is_zero(),
             "ownerOfflineBeforeMixedMs":ms(mixed_started-stopped_at),
             "mixedStartToRestartLaunchMs":ms(launched-mixed_started),
             "measuredStartToRestartLaunchMs":ms(launched-measured_started),

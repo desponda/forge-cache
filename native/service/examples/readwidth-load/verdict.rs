@@ -160,10 +160,10 @@ fn model_summary(contents: &Contents) -> Result<ModelSummary> {
         for chunk in forge_storage::split(data) {
             parts += 1;
             let key = digest(chunk);
-            if let Some(previous) = chunks.insert(key, chunk.len() as u32) {
-                if previous != chunk.len() as u32 {
-                    return Err("independent chunk digest length conflict".into());
-                }
+            if let Some(previous) = chunks.insert(key, chunk.len() as u32)
+                && previous != chunk.len() as u32
+            {
+                return Err("independent chunk digest length conflict".into());
             }
         }
     }
