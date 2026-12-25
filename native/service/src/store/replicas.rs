@@ -2,10 +2,57 @@
 //! space, existing objects, reused chunks and durability independently.
 use super::{Error, ErrorKind, Key, OBJECT_LIMIT, Store, digest, io, split};
 
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct InputWork {
+    pub(super) split_bytes: std::sync::atomic::AtomicUsize,
+    pub(super) chunk_hash_bytes: std::sync::atomic::AtomicUsize,
+    pub(super) object_hash_bytes: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl InputWork {
+    // Count bytes in yielded CDC chunks. A capacity exit can stop the iterator.
+    pub(super) fn chunk(&self, len: usize, hashed: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.split_bytes.fetch_add(len, Relaxed);
+        if hashed {
+            self.chunk_hash_bytes.fetch_add(len, Relaxed);
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> [usize; 3] {
+        use std::sync::atomic::Ordering::Relaxed;
+        [
+            self.split_bytes.load(Relaxed),
+            self.chunk_hash_bytes.load(Relaxed),
+            self.object_hash_bytes.load(Relaxed),
+        ]
+    }
+}
+
 pub(super) trait Input {
     fn object(&self) -> (Key, &[u8]);
     fn valid(&self) -> bool;
     fn chunks(&self) -> impl Iterator<Item = (Key, &[u8])>;
+
+    #[cfg(test)]
+    fn valid_measured(&self, work: &InputWork) -> bool {
+        let len = self.object().1.len();
+        if len <= OBJECT_LIMIT {
+            work.object_hash_bytes
+                .fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.valid()
+    }
+
+    #[cfg(test)]
+    fn chunks_measured<'a>(
+        &'a self,
+        _work: &'a InputWork,
+    ) -> impl Iterator<Item = (Key, &'a [u8])> {
+        self.chunks()
+    }
 }
 
 impl Input for (Key, &[u8]) {
@@ -20,6 +67,12 @@ impl Input for (Key, &[u8]) {
     fn chunks(&self) -> impl Iterator<Item = (Key, &[u8])> {
         let (key, data) = *self;
         input_chunks(key, data)
+    }
+
+    #[cfg(test)]
+    fn chunks_measured<'a>(&'a self, work: &'a InputWork) -> impl Iterator<Item = (Key, &'a [u8])> {
+        self.chunks()
+            .inspect(move |(_, part)| work.chunk(part.len(), part.len() != self.1.len()))
     }
 }
 
@@ -65,6 +118,11 @@ impl Input for Prepared<'_> {
     }
     fn chunks(&self) -> impl Iterator<Item = (Key, &[u8])> {
         self.chunks.iter().copied()
+    }
+
+    #[cfg(test)]
+    fn valid_measured(&self, _work: &InputWork) -> bool {
+        self.valid()
     }
 }
 

@@ -58,6 +58,8 @@ impl Store {
         let mut seen = HashSet::new();
         for part in split(input.object.1) {
             let hash = digest(part);
+            #[cfg(test)]
+            self.input_work.chunk(part.len(), true);
             input.chunks.push((hash, part));
             demand.parts += 1;
             if !seen.insert(hash) {

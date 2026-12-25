@@ -126,6 +126,8 @@ pub struct Store {
     inventory_files: inventory::InventoryFiles,
     indexed_bytes: Option<u64>,
     owners: Option<Box<Owners>>,
+    #[cfg(test)]
+    input_work: replicas::InputWork,
 }
 
 impl Store {
@@ -260,6 +262,8 @@ impl Store {
             },
             indexed_bytes: None,
             owners: None,
+            #[cfg(test)]
+            input_work: replicas::InputWork::default(),
             verified: (0..4096).map(|_| Mutex::new(None)).collect(),
         })
     }
@@ -375,7 +379,11 @@ impl Store {
             let mut manifest = Vec::new();
             'items: for item in items {
                 let (key, data) = item.object();
-                if !item.valid() {
+                #[cfg(test)]
+                let valid = item.valid_measured(&self.input_work);
+                #[cfg(not(test))]
+                let valid = item.valid();
+                if !valid {
                     results.push(Err(Error::new(
                         ErrorKind::InvalidInput,
                         "invalid object length or digest",
@@ -401,7 +409,11 @@ impl Store {
                 let mut unique_bytes = 0u64;
                 seen.clear();
                 manifest.clear();
-                for (hash, part) in item.chunks() {
+                #[cfg(test)]
+                let input_chunks = item.chunks_measured(&self.input_work);
+                #[cfg(not(test))]
+                let input_chunks = item.chunks();
+                for (hash, part) in input_chunks {
                     if next_parts >= self.max_parts.saturating_sub(actions) {
                         missing.truncate(start);
                         results.push(Err(full()));
