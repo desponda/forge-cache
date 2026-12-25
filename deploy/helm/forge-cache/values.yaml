@@ -23,7 +23,7 @@ storage:
   accessMode: ReadWriteOnce   # ReadWriteOncePod requires a compatible CSI driver and Kubernetes 1.29+.
   reserveMiB: 1        # Minimum gap between the byte budget and the generated claim request.
   minFreeMiB: 0        # Runtime free-space brake for new writes. Zero disables it.
-  requireExistingStore: false  # Refuse to initialize an empty or incomplete volume.
+  requireExistingStore: false  # Run the init file check and require native strict reopen.
 
 probes:
   startupFailureThreshold: 0  # 0 disables startup probing. Each attempt is 5 seconds apart.

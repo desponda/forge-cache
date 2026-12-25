@@ -46,10 +46,22 @@ follow [the Helm procedure](OPERATIONS.md#reopening-a-volume).
 | Unexpected initialized directory | Preserve it and its logs. Confirm which volume the last known-good writer used before mounting or opening either directory. Keep the stores separate. |
 | Known-good stopped snapshot selected | Restore and verify it on an isolated volume. Keep the segment and index from the same stopped revision. For an authority, include the committed placement, membership, action index and repair obligations from a coordinated recovery point. Record which acknowledgements came after that point. |
 
-The Helm `storage.requireExistingStore` check helps reject empty or
-incomplete claims. Continue to check claim identity and mounted paths.
-See [native settings](NATIVE_CONFIG.md#storage-owner-and-router-action-store)
-for quotas. Use the last working quotas and feature settings on reopen.
+Set `FORGE_REQUIRE_EXISTING_STORE=1` when the serving owner or cluster
+authority must reopen an existing volume. With a compatible binary this
+requires both regular store files at every start. A standard owner also
+requires its persisted member ID. For an authority, committed
+`placement.v1` and `members.v1` must agree with the membership receipt in
+the action index. A legacy store without the required owner ID or a
+matching authority receipt fails strict startup. Keep the volume stopped
+and confirm its provenance before planning a separate migration or
+enrollment.
+
+For Helm, `storage.requireExistingStore=true` enables the read-only init
+check and sets the variable on the serving owner. Use an image with
+strict-open support and `/bin/sh`. The init check alone only verifies
+file presence and basic readability. Continue to check volume identity,
+mounted paths and known data. Use the last working quotas and feature
+settings on reopen. [Native settings](NATIVE_CONFIG.md#storage-owner-and-router-action-store)
 
 ## Recover from capacity refusal or a write fence
 
@@ -84,8 +96,10 @@ recovery copy before any mutation.
 ## Distinguish owner loss from authority loss
 
 - **Original owner volume available.** Reopen it with the same identity
-  and port. Restart a normal owner with `forge-service DIR PORT`, and
-  an authority with `forge-service cluster ACTION_DIR PORT P1,P2,P3 ...`
+  and port. Restart the owner with
+  `FORGE_REQUIRE_EXISTING_STORE=1 forge-service DIR PORT`. Restart the
+  authority with
+  `FORGE_REQUIRE_EXISTING_STORE=1 forge-service cluster ACTION_DIR PORT P1,P2,P3 ...`
   using the original ordered groups and flags. Start verified owners
   before their router when recovering a stopped cluster. A known
   returning owner can receive automatic repair for durable obligations
@@ -147,3 +161,56 @@ Process loss and [index sync fault tests](VERIFICATION.md#index-sync-failures)
 cover specific restart boundaries. Real filesystem exhaustion, power
 loss, independent physical failure domains and sustained recovery under
 load remain [production gates](PRODUCTION.md).
+
+## Full disk drill
+
+Use only a new, disposable guest data disk. Keep the boot disk, logs,
+binaries and all other data on separate filesystems. Never fill a live
+volume. The `pressure-reopen` Rust example drives the real Store API.
+The operator controls available space outside the binary.
+
+Build the example with the [verification commands](VERIFICATION.md#persistent-volume-recovery).
+Copy it to the guest's boot filesystem. In the recorded run, a dedicated
+64 MiB raw image was formatted as journaled ext4 with 4096-byte blocks,
+zero reserved percent and lazy inode and journal initialization disabled.
+Linux 7.3.9 on ARM64 mounted it with `noatime` at `/data`. The guest
+used an uncached virtual block attachment with full synchronization.
+Keep this same image through four cold boots. Sync and unmount the data
+filesystem before each shutdown.
+
+1. On the first boot create an empty `/data/store` and run
+   `pressure-reopen seed /data/store`. Keep the JSON report outside the
+   data disk. It records the member ID, 16 deterministic 128 KiB blobs
+   and an action referencing a seeded blob.
+2. On the next boot check the mount and the fixture marker
+   `/data/store/pressure-reopen.v1`. With no other writers, measure
+   available KiB using `df -k /data`. Write a new filler file alongside
+   the store with `floor((available_KiB - 1024) / 4)` full 4096-byte
+   blocks, sync and recheck free space. Run
+   `pressure-reopen refuse /data/store`. A successful append, an error
+   other than Linux ENOSPC or damage to the known data fails the drill.
+3. On the third boot truncate only the fixture filler file to zero,
+   sync and verify the headroom. Run `pressure-reopen recover /data/store`.
+   This checks the earlier data, trims the unpublished suffix and
+   retries the same 2 MiB payload.
+4. On a fourth boot run `pressure-reopen verify /data/store`. Compare
+   all four reports. Require the same member ID, exact payloads and
+   action and a writable handle after recovery.
+
+Two local runs gave the following byte counts.
+
+| Phase | Committed segment | Apparent segment | Reserved tail | Blobs | Actions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Seed | 2,097,152 | 2,097,152 | 0 | 16 | 1 |
+| Refuse | 2,097,152 | 3,145,728 | 2,097,152 | 16 | 1 |
+| Recover | 4,194,304 | 4,194,304 | 0 | 17 | 1 |
+| Verify | 4,194,304 | 4,194,304 | 0 | 17 | 1 |
+
+Exactly 1,048,576 bytes were available at refusal. The segment append
+returned errno 28 and fenced the handle against further appends. It
+charged the entire attempted append, even though only 1,048,576 bytes
+became visible beyond the committed boundary. The recovery step trimmed
+those 1,048,576 bytes. Different filesystems can expose a shorter or
+empty suffix. These are application and file lengths. Device write
+amplification, unclean power loss and cross-host recovery need separate
+measurements.

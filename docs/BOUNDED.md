@@ -1,6 +1,6 @@
 # Bounded storage in the Node reference
 
-Use Linux, Node.js 24.22.3 or newer in the 24.x line and Bazel 7.6.1 on PATH. Run from a clean checkout. For the Rust service, see [its separate storage contract](decisions/0004-rust-reapi.md#storage).
+Historical. These commands and storage guarantees describe the retired SQLite server. Use a separate checkout at `eac9d4df1af8419bfb9e1665631ddf665a0f9c28` to reproduce them. Use Linux, Node.js 24.22.3 or newer in the 24.x line and Bazel 7.6.1 on PATH. Run from a clean checkout. For the Rust service, see [its separate storage contract](decisions/0004-rust-reapi.md#storage).
 
     npm ci --ignore-scripts
     node --test
