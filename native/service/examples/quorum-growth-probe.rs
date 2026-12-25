@@ -11,6 +11,8 @@ mod direct;
 mod guest;
 #[path = "quorum-growth-probe/outage.rs"]
 mod outage;
+#[path = "quorum-growth-probe/pending_loss.rs"]
+mod pending_loss;
 #[path = "quorum-growth-probe/placement.rs"]
 mod placement;
 #[path = "quorum-growth-probe/rpc.rs"]
@@ -45,6 +47,7 @@ const PREFLIGHT_ITEMS: u64 = 32;
 const RUN_LIMIT: Duration = Duration::from_secs(600);
 const USAGE: &str = "usage: quorum-growth-probe seed|verify|traffic|restage ROUTER_A_PORT ROUTER_B_PORT FIRST COUNT\n\
     quorum-growth-probe outage ROUTER_A_PORT ROUTER_B_PORT\n\
+    quorum-growth-probe pending-loss PHASE ORDER ROUTER_A_PORT ROUTER_B_PORT BEFORE [AFTER]\n\
     quorum-growth-probe direct OLD_PORTS NEW_PORTS WEIGHT FIRST COUNT\n\
     quorum-growth-probe guest-direct WEIGHT FIRST COUNT (guest-lab only)\n\
     Direct takes two comma-separated triples of distinct owner ports. It\n\
@@ -61,6 +64,8 @@ const USAGE: &str = "usage: quorum-growth-probe seed|verify|traffic|restage ROUT
     resends only the CAS payload and checks both routes again.\n\
     Outage uses fresh IDs 256 through 263 after\n\
     one equal-weight append, with a 90-second workload deadline.\n\
+    Pending-loss phases are trigger, continue, audit and final. Final checks\n\
+    the committed status and all seven payloads and upload statuses on both routers.\n\
     Deadlines are 4 seconds per connection, 10 seconds per RPC and 600 seconds\n\
     for the workload. The collector must drain stdout. Confirm catalog identity\n\
     separately.";
@@ -122,11 +127,15 @@ enum Command {
     Routed(Options),
     Direct(direct::Options),
     Outage([u16; 2]),
+    PendingLoss(pending_loss::Options),
 }
 
 impl Command {
     fn parse(args: &[&str]) -> Result<Self> {
         match args {
+            ["pending-loss", rest @ ..] => {
+                Ok(Self::PendingLoss(pending_loss::Options::parse(rest)?))
+            }
             ["direct", rest @ ..] => Ok(Self::Direct(direct::Options::parse(rest)?)),
             ["outage", a, b] => Ok(Self::Outage(router_ports(a, b)?)),
             #[cfg(feature = "guest-lab")]
@@ -138,7 +147,7 @@ impl Command {
     }
 
     fn from_env() -> Result<Self> {
-        let raw: Vec<_> = env::args_os().skip(1).take(7).collect();
+        let raw: Vec<_> = env::args_os().skip(1).take(8).collect();
         let args = raw
             .iter()
             .map(|arg| arg.to_str().ok_or_else(|| failure(USAGE)))
@@ -151,6 +160,7 @@ impl Command {
             Self::Routed(options) => run(options).await,
             Self::Direct(options) => direct::run(options).await,
             Self::Outage(ports) => outage::run(ports).await,
+            Self::PendingLoss(options) => pending_loss::run(options).await,
         }
     }
 }

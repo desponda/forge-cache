@@ -34,13 +34,52 @@ degraded publication that wins the race leaves debt and blocks prepare.
 If prepare wins, a stale degraded writer cannot publish under the old
 route. After an unconfirmed transition, read status before retrying.
 
-Plan capacity and maintenance windows for full-replica writes throughout
-the prepared interval. If an owner goes away, writes needing that owner
-can fail while reads still use current verified copies. Restore the same
-owner to continue, or use the fenced abort below if the append must stop.
-Capacity added by the destination becomes active only after cutover.
-Keep space for the copies and for a retry that reuses partially staged
-data. Never clear the queue or edit CONFIG as a workaround.
+Plan for full-replica writes throughout the prepared interval. Reads still
+use current verified copies if an owner goes away. Destination capacity
+becomes active at cutover. Keep space for copies from interrupted attempts
+and preserve the catalog and stores while investigating.
+
+## Foreground writes during owner loss
+
+In an active two-copy placement, a write can tolerate one transient owner
+failure or cooldown omission. Acknowledgement requires the other two
+owners and a catalog transaction that records the immutable receipt and
+durable repair ticket. During prepare, stationary writes require the entire
+current triple, and moving writes require the entire destination triple
+first and the entire current triple second. A current-owner failure can
+refuse a write while the append remains prepared. Restore the current owner
+or explicitly abort if the append must stop.
+
+A moving `BatchUpdateBlobs` or ByteStream `Write` can trigger a foreground
+abort in a two-copy catalog when a destination owner RPC reports a
+transport error with a typed socket connection refusal or reset. A gRPC
+`Unavailable` reply, a timeout, a wrong pin, a bad acknowledgement, and
+local or owner `ResourceExhausted` all leave this automatic abort path
+ineligible. If an earlier destination reply refused a valid batch item,
+a later destination disconnect leaves the prepare intact. In two-copy
+mode, the batch preserves earlier item errors and reports `Unavailable`
+for the other valid items. No item receives an acknowledgement in that
+case. The three-copy policy requires an operator to abort.
+
+The router compares the exact prepared CONFIG bytes and revision and
+confirms the abort by reading the resulting CONFIG. The confirmed abort
+keeps the same generation and groups, advances `revision`, and increments
+`aborts`. In `quorum-status` it clears `destination`, `weight`, and the
+visible `worker_revision`. The old worker claim is fenced by CONFIG. An
+already admitted transfer can still finish copying bytes.
+
+The same request can then attempt the write on the original placement
+under the active two-copy policy, provided the router still observes
+that exact aborted revision. Overlapping writers can confirm the same
+abort. A router that already observed the exact successor of the
+admitted prepare makes a fresh catalog read without proposing another
+mutation. A subsequent prepare or abort invalidates that evidence.
+The abort itself supplies no write
+acknowledgement. If activation wins or a newer prepare supersedes the
+abort before fallback starts, inspect the current route and submit a
+fresh write for any object that still needs publication. A stale writer
+cannot cancel a later prepare, even if it uses the same ports and weight.
+An unconfirmed result calls for a status read before retrying.
 
 ## Prepare and grow
 
@@ -121,14 +160,11 @@ data. Never clear the queue or edit CONFIG as a workaround.
    "$PROBE" traffic 19000 19001 160 96
    ```
 
-   While copying, reads use the current placement. A moving write must
-   get all three destination acknowledgements first, then all three current
-   acknowledgements. Stationary writes require all three current owners. A
-   destination failure can refuse a moving write while preparation is
-   pending. There is no automatic abort or source-only acknowledgement in
-   the quorum profile. `QueryWriteStatus` checks the current triple for
-   receipts predating prepare. For a moving object published during prepare
-   it also checks the destination triple.
+   While copying, reads use the current placement. See
+   [foreground write behavior during owner loss](#foreground-writes-during-owner-loss).
+   `QueryWriteStatus` checks the current triple for receipts predating
+   prepare. For a moving object published during prepare it also checks
+   the destination triple.
 
 5. Confirm completion on the catalog, then audit both routes and the
    physical active copies. A successful cutover advances the generation
@@ -152,7 +188,7 @@ data. Never clear the queue or edit CONFIG as a workaround.
 1. Read `quorum-status` from the intended catalog after any timeout, lost
    response, process exit, or owner loss. It reports `state`, `generation`,
    current `groups`, `destination`, `weight`, the CONFIG modification
-   `revision`, `worker_revision`, `acks`, and `repairs`. Use the owners
+   `revision`, `worker_revision`, `aborts`, `acks`, and `repairs`. Use the owners
    and routed probes to check actual data separately from the status. A
    failed status read leaves the outcome unconfirmed. Restore a reachable
    voter majority and try the status read again.
@@ -165,7 +201,10 @@ data. Never clear the queue or edit CONFIG as a workaround.
 
 3. If the exact append remains `copying` and `worker_revision` is null, rerun
    the identical `quorum-grow` after checking the current and destination
-   owners. If it has a worker revision, first confirm the previous
+   owners. Run this command only if preparing the same append again is
+   acceptable. A foreground abort can win after the status read and
+   before `quorum-grow`, which can create another prepare at the same
+   generation. If it has a worker revision, first confirm the previous
    coordinator has stopped and disable any supervisor that could restart
    it. Read status again, then pass its exact **worker revision** to the
    takeover command. The new claim fences the old worker. Copying starts
@@ -189,18 +228,29 @@ data. Never clear the queue or edit CONFIG as a workaround.
    "$FORGE" quorum-status "$CONFIG"
    ```
 
-   Preserve all stores while investigating an interrupted or aborted
-   transfer. Copied bytes can remain on the target and consume capacity.
-   Once a cutover commits, historical copies can remain on the old owners.
-   This workflow leaves reclamation to a future procedure. A coordinator's
-   progress or direct owner bytes alone cannot establish receipt publication.
+5. After a confirmed foreground or operator abort, reap the old worker
+   before starting another. A new attempt uses a fresh prepare against the
+   current generation. Check the intended pins and available capacity.
+   Any durable repair tickets on the active placement block the new prepare
+   until [repair drains](QUORUM.md#observe-and-recover-the-shared-repair-backlog).
+   Prepare compares the zero ticket count in the same catalog transaction.
+   Preserve the queue and CONFIG.
 
-For an ambiguous CAS write response, check visibility and completion through a
-healthy router, then retry the same immutable bytes where needed. An ambiguous
-ActionCache update requires reading the authoritative result before choosing
-whether to write again. Blind replay can overwrite a newer action result.
-Treat an ambiguous growth mutation as an observation problem first. Confirm
-the exact route and worker claim before choosing a retry, takeover, or abort.
+   Partial target copies can remain and consume capacity. With the intended
+   owner pins, a subsequent scan can reuse verified bytes and fill definite
+   misses from the current placement. Verify all required copies for that
+   attempt. A coordinator's progress or direct owner bytes alone cannot
+   establish receipt publication. Once a cutover commits, historical
+   source copies may also remain. Reclamation is outside this procedure.
+
+For an ambiguous CAS write response, check the exact digest and size
+through a healthy router. For a batch, inspect each item and verify routed
+visibility. For ByteStream, query completion and check the expected
+committed size. If the receipt is absent or a required copy needs to be
+restored, submit the same immutable bytes in a fresh request against the
+observed placement. Begin a retried ByteStream upload at offset zero.
+Avoid replaying an ambiguous ActionCache update before reading the
+authoritative result, since it could overwrite a newer result.
 
 ## Verify copies at the destination owners
 
@@ -300,6 +350,16 @@ deadline nor a bound on physical I/O across the replicas. A transfer already
 admitted can still issue writes after abort or takeover. Stop and reap the
 old coordinator before starting a replacement to enforce an aggregate rate
 limit. The catalog fences prevent a stale worker from publishing the route.
+
+For a moving write, the destination attempt, any foreground abort
+confirmation, and the current-owner work share a five-second window.
+The window begins after preflight and, for ByteStream, after buffering and
+verifying the upload. Receipt publication can take additional time.
+`BatchUpdateBlobs` returns per-item outcomes when it can establish them.
+An RPC failure can leave earlier publication pages committed. ByteStream
+returns one committed size on success and an RPC error on refusal.
+Use the [publication limits](QUORUM.md#publication-and-limits) when sizing
+requests and interpreting a refused or ambiguous response.
 
 The [catalog limits](QUORUM.md#publication-and-limits) and per-owner quotas
 still apply. Budget space for destination copies, retained source data,

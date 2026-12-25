@@ -103,7 +103,8 @@ check](../test/guest/quorum-growth/vm/reopen.sh) requires 256 items verified
 on both routes and 768 copies verified on their active owners, including
 128 items assigned to the new triple. Use its receipts together with the
 retained bootstrap and catalog revision. The fixed-placement drill's
-`PASS quorum-drill` line covers the failure scenarios above.
+`PASS quorum-drill` line covers only the fixed-placement scenarios.
+Check the append receipts separately.
 [Growth probe receipt contract](../native/service/examples/quorum-growth-probe/README.md)
 
 ### Owner-local destination checks
@@ -176,6 +177,38 @@ prepared pins. Require both routed verifications and a direct audit of
 and `complete seeds=160 verified=160 copies=480`. The retained ARM64
 run recorded failed claim 328 followed by takeover claim 329 and a
 clean guest exit. This drill changes processes within one guest boot.
+
+### Pending destination loss and retry
+
+Use the [pending-loss guest setup](../test/guest/quorum-growth/README.md#pending-destination-loss-on-loopback)
+to run `sh /host/growth.sh batch-first` and `sh /host/growth.sh stream-first`
+on separate fresh guests and empty ext4 disks. Both modes enroll two-copy
+catalogs. The runner owns the fault and recovery sequence. Keep
+`/data/evidence`, the console and the exit status for each mode.
+
+| Phase | Required observation |
+| --- | --- |
+| Prepare and fault | Seed ID 255 supplies one blob and one action. The weight-one prepare is at generation 1 with zero repairs and no worker claim. The runner kills pending owner 5 on port 19105 and confirms exit 137 before the trigger. Both routers still verify the seed. |
+| Trigger | The first new write is CAS batch ID 256 in `batch-first` or ByteStream ID 257 in `stream-first`. `loss-trigger.out` records exactly one acknowledgement. Before any other write, `loss-trigger-status.out` records generation 1 active on the original triple, two objects, one action, one abort, and zero repairs. The CONFIG revision advanced. The runner issues no operator abort and starts no copy worker in this phase. |
+| Continue | The remaining five blobs publish on the active placement. IDs 256–261 are split by protocol, even IDs through CAS batch and odd IDs through ByteStream. `loss-written.out` records seven objects, one action, one abort, and zero repairs. |
+| Process reopen | The runner kills both routers and all three original owners, then reopens the same original stores and ports with pending owner 5 still down. The bootstrap hash, active CONFIG bytes and revision, and catalog status match the pre-reopen evidence. `loss-audit.out` checks 21 exact original copies for IDs 255–261 against the enrolled pins, all seven ByteStream reads through router B, and correct complete status and size for the three ByteStream uploads. The probe also rechecks the seed through both routers. |
+| Retry and cutover | The runner reopens owner 5 on its original store and retries growth with both routers running. Generation 2 activates with the original prepared pins. `direct-all.jsonl` checks all seven items on their assigned destination triple, 21 exact destination copies. `verify-seed.jsonl` rechecks the seed blob and action through the routers. `loss-final.out` records both triples, `acks=2`, seven objects, one action, one abort, and zero repairs. `loss-final-probe.out` checks the full status against the committed CONFIG revision. Both routers must return the correct bytes and complete upload status for all seven objects, totaling 14 reads and 14 status checks. |
+
+Require exit zero and the terminal `pending_loss_complete` marker in the
+console and timeline. Its suffix is
+`objects=7 source=21 destination=21 generation=2`. Match `order` to the
+requested mode and retain the trigger, continue, audit and final status
+receipts. A missing terminal marker or an inconsistent revision or pin
+invalidates the run.
+
+The recorded `batch-first` and `stream-first` runs each used one fresh
+Linux ARM64 guest with its own ext4 disk, six owners, three etcd 3.7.5
+voters, and two routers. Each recorded seven blobs, one action, one
+abort, zero repairs, 21 verified original copies, and 21 verified
+destination copies, with the seed action rechecked after cutover. These
+runs exercise process loss and strict store reopen within each running
+guest. Outage latency, cold reboot, and multi-host recovery are outside
+this evidence.
 
 ## Combined owner and voter outage after an append
 

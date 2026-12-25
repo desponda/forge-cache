@@ -15,6 +15,14 @@ were offline. All six tickets survived both router restarts. The owner
 returned first, all 27 copies verified with two voters, and a cold reboot
 preserved the nine objects and actions.
 
+In two [interrupted append trials](QUORUM_DRILL.md#pending-destination-loss-and-retry),
+a moving batch or stream upload restored the original route when a
+pending owner stopped. Each run verified 21 original copies after
+reopening the original stores and 21 destination copies after a live
+retry. Each used one guest on one host. Next interrupt a busy append
+across independent hosts, measuring refused writes, latency, orphan
+space, repair traffic and the time to restore full coverage.
+
 In three [paired growth trials](../test/guest/quorum-growth/vm/TRAFFIC.md#measured-transfer-cost)
 the copy worker used owner-local verification. Median control network traffic
 fell 42.6% with empty targets and 99.5% with existing copies. All 5,760

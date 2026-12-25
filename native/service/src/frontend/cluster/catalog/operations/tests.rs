@@ -2,6 +2,8 @@
 //! The fake binds only ephemeral loopback ports. It evaluates compares before
 //! applying a transaction at one revision and tracks every attempted mutation.
 
+mod abort_race;
+
 use super::*;
 use crate::frontend::cluster::{
     catalog::{
@@ -37,10 +39,34 @@ const ACTION_LIMIT: u64 = 16_384;
 const BYTE_LIMIT: u64 = 64 << 20;
 const FIXTURE_DEBT_KEY: &[u8] = b"/forge/v1/debt";
 const FIXTURE_DEBT_PREFIX: &[u8] = b"/forge/v1/d/";
+const FIXTURE_WORKER_KEY: &[u8] = b"/forge/v1/worker";
 
 fn queue_key(key: &[u8]) -> bool {
     key.strip_prefix(FIXTURE_DEBT_PREFIX)
         .is_some_and(|suffix| suffix.len() == 32 + size_of::<u64>())
+}
+
+fn worker_revisions(value: &[u8], fingerprint: &Key) -> (i64, i64) {
+    const PAYLOAD_BYTES: usize = 48;
+    assert_eq!(value.len(), 33 + PAYLOAD_BYTES, "worker record length");
+    assert_eq!(value[0], 1, "worker seal version");
+    let payload = &value[33..];
+    let digest = Sha256::new()
+        .chain_update(b"forge-catalog-record\0\x01")
+        .chain_update((FIXTURE_WORKER_KEY.len() as u64).to_be_bytes())
+        .chain_update(FIXTURE_WORKER_KEY)
+        .chain_update((PAYLOAD_BYTES as u64).to_be_bytes())
+        .chain_update(payload)
+        .finalize();
+    assert_eq!(value[1..33], digest[..], "worker seal digest");
+    assert_eq!(&payload[..32], fingerprint, "worker bootstrap binding");
+    let placement = i64::from_be_bytes(payload[32..40].try_into().unwrap());
+    let previous = i64::from_be_bytes(payload[40..48].try_into().unwrap());
+    assert!(
+        placement > 0 && previous >= 0,
+        "invalid worker revision payload"
+    );
+    (placement, previous)
 }
 
 // Decode the compare fields independently of the client constructors. An
@@ -62,6 +88,53 @@ struct Predicate {
 }
 
 impl Predicate {
+    fn assert_worker_claim(conditions: &[Self], placement: i64, previous: i64) {
+        let [config_value, config_revision, worker] = conditions else {
+            panic!("expected exact CONFIG and worker claim fences");
+        };
+        assert_eq!(
+            (
+                config_value.key.as_slice(),
+                config_value.comparison,
+                config_value.target
+            ),
+            (CONFIG, 0, 3)
+        );
+        assert!(
+            config_value
+                .value
+                .as_ref()
+                .is_some_and(|value| !value.is_empty())
+        );
+        assert_eq!((config_value.version, config_value.modified), (None, None));
+        assert_eq!(
+            (
+                config_revision.key.as_slice(),
+                config_revision.comparison,
+                config_revision.target
+            ),
+            (CONFIG, 0, 2)
+        );
+        assert_eq!(
+            (
+                config_revision.version,
+                config_revision.modified,
+                &config_revision.value
+            ),
+            (None, Some(placement), &None)
+        );
+        assert_eq!(
+            (worker.key.as_slice(), worker.comparison, &worker.value),
+            (FIXTURE_WORKER_KEY, 0, &None)
+        );
+        let expected = if previous == 0 {
+            (0, Some(0), None)
+        } else {
+            (2, None, Some(previous))
+        };
+        assert_eq!((worker.target, worker.version, worker.modified), expected);
+    }
+
     fn matches(&self, row: Option<&Entry>) -> bool {
         if self.comparison == 1 {
             assert_eq!(
@@ -245,6 +318,18 @@ impl Ledger {
             .into_iter()
             .map(|op| op.op.expect("fixture operation"))
             .collect();
+        let worker_claim = ops
+            .iter()
+            .find_map(|op| match op {
+                RequestOp::Put(put) if put.key == FIXTURE_WORKER_KEY => Some(&put.value),
+                _ => None,
+            })
+            .map(|value| {
+                assert_eq!(ops.len(), 1, "worker claim changed unrelated rows");
+                let (placement, previous) = worker_revisions(value, &self.fingerprint);
+                Predicate::assert_worker_claim(&predicates, placement, previous);
+                (placement, previous)
+            });
         let mut write = false;
         for op in &ops {
             match op {
@@ -319,6 +404,15 @@ impl Ledger {
         let responses = if !applied {
             Vec::new()
         } else if write {
+            if let Some((placement, previous)) = worker_claim {
+                assert_eq!(placement, self.rows[CONFIG].revision);
+                assert_eq!(
+                    previous,
+                    self.rows
+                        .get(FIXTURE_WORKER_KEY)
+                        .map_or(0, |row| row.revision)
+                );
+            }
             let responses = self.apply_mutations(ops);
             self.calls.committed += 1;
             if matches!(fault, Fault::LoseReply) {
@@ -395,6 +489,21 @@ impl Ledger {
                     self.fingerprint,
                     "repair obligation does not bind the bootstrap"
                 );
+            } else if key == FIXTURE_WORKER_KEY {
+                let (placement, previous) = worker_revisions(&row.value, &self.fingerprint);
+                let config = &self.rows[CONFIG];
+                assert_eq!(row.key, FIXTURE_WORKER_KEY);
+                assert_eq!(row.lease, 0);
+                assert!(config.created < row.created && row.created <= row.revision);
+                assert!(config.created < placement && placement <= config.revision);
+                assert!(placement < row.revision && row.revision <= self.revision);
+                assert_eq!(placement == config.revision, row.revision > config.revision);
+                assert!(row.version >= 1);
+                if row.version == 1 {
+                    assert_eq!((row.created, previous), (row.revision, 0));
+                } else {
+                    assert!(row.created <= previous && previous < row.revision);
+                }
             } else {
                 assert!(
                     key == CONFIG || key == USAGE_KEY || (self.two_copy && key == FIXTURE_DEBT_KEY),
