@@ -3,7 +3,7 @@
 //! never a reason to publish an object.
 use super::{
     super::{Ports, live, members::Members, prefill::Pacer},
-    CONFIG, Catalog, Config, base_router, bootstrap, layout,
+    CONFIG, Catalog, Config, Role, base_router, bootstrap, layout,
     record::{self, Key},
     routes::Routes,
     routing::Epoch,
@@ -233,17 +233,19 @@ async fn confirm_pins(base: &Config, members: &Members) -> Result<()> {
     Ok(())
 }
 
-async fn open(file: &str) -> Result<Arc<Catalog>> {
-    let base = bootstrap(Path::new(file))?;
+async fn open(file: &str, role: Role) -> Result<Arc<Catalog>> {
+    let policy = super::policy(role)?;
+    let base = bootstrap(Path::new(file), &policy)?;
     #[cfg(feature = "guest-lab")]
     crate::guest::validate_catalog(base.endpoints, &base.groups)?;
-    let catalog = Arc::new(Catalog::new(&base)?);
+    let mut catalog = Catalog::new(&base)?;
+    catalog.local_verify = policy.local_verify;
     catalog.client.check_membership().await?;
-    Ok(catalog)
+    Ok(Arc::new(catalog))
 }
 
 pub(crate) async fn status(file: &str) -> Result<()> {
-    let catalog = open(file).await?;
+    let catalog = open(file, Role::Operator).await?;
     let (snapshot, pending_repairs) = catalog.repair_snapshot().await?;
     let epoch = &snapshot.epoch;
     let worker = catalog.worker_revision(epoch).await?;
@@ -291,7 +293,11 @@ pub(crate) async fn grow(
         weight,
         ports: layout(&[triple.to_string()], 0)?[0],
     };
-    let catalog = open(file).await?;
+    let role = match operation {
+        Operation::Grow | Operation::Resume(_) => Role::CopyWorker,
+        Operation::Prepare | Operation::Abort(_) => Role::Operator,
+    };
+    let catalog = open(file, role).await?;
     // Cancellation does not require any destination to remain reachable.
     // Match the precise attempt even if a later one reuses the same ports.
     if let Operation::Abort(revision) = operation {

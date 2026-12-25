@@ -4,18 +4,24 @@ Size the Linux owner against a representative build trace and the intended persi
 
 ## Check a rendered candidate
 
-From the repository root, render the same values you plan to deploy. The resource checker uses Python 3 and PyYAML, reads only the supplied manifest and accepts maintenance mode. It recognizes one direct owner at ordinal zero, including optional inventory, ownership tracking or retention.
+From the repository root, render the same values you plan to deploy. Use the
+[locked Cargo cache for the offline Helm tools](TOOLING.md#offline-helm-checks).
+The resource checker reads only the supplied manifest and accepts maintenance
+mode. It recognizes one direct owner at ordinal zero, including optional
+inventory, ownership tracking or retention. Pass `-` to read standard input.
 
 ```bash
 set -o pipefail
 helm template build deploy/helm/forge-cache -f owner.yaml | \
-  python3 deploy/helm/check-owner-resources.py -
+  cargo run --locked --offline --manifest-path native/Cargo.toml --no-default-features \
+    --example helm-check -- resources -
 ```
 
 To compare the manifest with budgets from your workload and storage driver, pass the CPU and memory targets, verified PVC capacity and overhead allowance. The following values illustrate the syntax.
 
 ```bash
-python3 deploy/helm/check-owner-resources.py owner.rendered.yaml \
+cargo run --locked --offline --manifest-path native/Cargo.toml --no-default-features \
+  --example helm-check -- resources owner.rendered.yaml \
   --cpu-target 750m --memory-target 768Mi --pvc-capacity 8Gi --disk-overhead 2Gi
 ```
 
@@ -57,8 +63,10 @@ The generated claim request and any supplied `--pvc-capacity` must each exceed t
 ## Offline verification
 
 ```bash
-python3 deploy/helm/test_check_owner_resources.py
-python3 scripts/check-chart.py
+cargo test --locked --offline --manifest-path native/Cargo.toml --no-default-features \
+  --example helm-check
+cargo run --locked --offline --manifest-path native/Cargo.toml --no-default-features \
+  --example helm-check -- chart
 ```
 
 The sizing fixtures cover exact quantity arithmetic, bounded tracking estimates, warning and refusal behavior, and both claim forms. The chart fixtures cover render behavior. The memory estimate and headroom arithmetic provide configuration evidence. Container resource pressure, filesystem behavior and capacity under sustained workload require separate measurement.

@@ -82,6 +82,14 @@ impl Catalog {
             let ports = latest.ports(&self.base.groups).map_err(|_| invalid())?;
             crate::guest::validate(&ports).map_err(|_| invalid())?;
         }
+        if let Some((port, _)) = &self.observer {
+            // Bootstrap validation covers original peers and voters. A future
+            // append must not point at this router's local HTTP endpoint.
+            let latest = routes.next.as_ref().unwrap_or(&routes.current);
+            if latest.added.iter().any(|(ports, _)| ports.contains(port)) {
+                return Err(invalid());
+            }
+        }
         let observed = Arc::new(Epoch {
             origin,
             revision: row.revision,
@@ -103,6 +111,10 @@ impl Catalog {
                 std::cmp::Ordering::Less if observed.includes(known) => (),
                 _ => return Err(invalid()),
             }
+        }
+        if let Some((_, bank)) = &self.observer {
+            bank.show_committed(self.base.groups.len() + observed.routes.current.added.len())
+                .map_err(|_| invalid())?;
         }
         *cursor = Some(observed.clone());
         Ok(observed)
@@ -268,11 +280,68 @@ impl Cluster {
             current.tolerate_one = false;
             let mut target = next.attach(self);
             target.tolerate_one = false;
+            // An abort can reuse this group number for different owners.
+            // Never publish candidate I/O under committed group labels.
+            target.metrics = None;
             current.staging = Some(Bridge::new(target));
         }
         // A quorum append has no process-local rollback. Restoring the
         // two-copy policy requires a confirmed catalog transition.
         debug_assert!(current.staging.is_none() || !current.tolerate_one);
         Ok((Cow::Owned(current), epoch.revision))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{CONFIG, Config, Members, base_router};
+    use super::*;
+
+    #[tokio::test]
+    async fn prepared_route_inherits_worker_verification_in_both_views() {
+        for two_copy in [false, true] {
+            let base = Config {
+                two_copy,
+                cluster_id: 11,
+                member_ids: [12, 13, 14],
+                endpoints: [19201, 19202, 19203],
+                groups: vec![[19101, 19102, 19103]],
+                members: Members {
+                    ids: vec![[1; 32], [2; 32], [3; 32]],
+                    generation: 1,
+                    added: Vec::new(),
+                },
+            };
+            let active = Routes::decode(&base, &base.encode().unwrap(), 0).unwrap();
+            let prepared = active
+                .begin(&base, [19104, 19105, 19106], [[4; 32], [5; 32], [6; 32]], 1)
+                .unwrap();
+            for enabled in [false, true] {
+                let mut catalog = Catalog::new(&base).unwrap();
+                catalog.local_verify = enabled;
+                catalog
+                    .install(
+                        Entry {
+                            key: CONFIG.to_vec(),
+                            created: 1,
+                            revision: 2,
+                            version: 2,
+                            value: prepared.encode(&base).unwrap(),
+                            lease: 0,
+                        },
+                        1,
+                    )
+                    .unwrap();
+                let router = base_router(Arc::new(catalog)).unwrap();
+                let (current, revision) = router.routed().unwrap();
+                let next = current.destination().unwrap();
+                assert_eq!(revision, 2);
+                assert_eq!(current.shards.len(), 1);
+                assert_eq!(next.shards.len(), 2);
+                assert_eq!(current.local_verify, enabled);
+                assert_eq!(next.local_verify, enabled);
+                assert!(!current.tolerate_one && !next.tolerate_one);
+            }
+        }
     }
 }

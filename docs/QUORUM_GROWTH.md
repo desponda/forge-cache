@@ -243,6 +243,85 @@ observed placement. Begin a retried ByteStream upload at offset zero.
 Avoid replaying an ambiguous ActionCache update before reading the
 authoritative result, since it could overwrite a newer result.
 
+## Verify copies at the destination owners
+
+For the disposable loopback setup above, `quorum-grow` and `quorum-resume`
+can opt in to `FORGE_LOCAL_VERIFY=1`. Enable it on all three standard
+destination owners before starting the worker. For a fresh lab, start these
+in separate supervised processes in place of the destination commands above.
+
+```sh
+FORGE_LOCAL_VERIFY=1 "$FORGE" "$LAB/owner-4" 19104
+FORGE_LOCAL_VERIFY=1 "$FORGE" "$LAB/owner-5" 19105
+FORGE_LOCAL_VERIFY=1 "$FORGE" "$LAB/owner-6" 19106
+```
+
+When restarting enrolled owners to change this setting, preserve their
+directories and ports and also set `FORGE_REQUIRE_EXISTING_STORE=1`. Set
+`FORGE_LOCAL_VERIFY` on each worker invocation. The setting is per process
+and is never stored in CONFIG. Run the resume command only after confirming
+the prior worker has stopped and reading its exact worker revision as above.
+
+```sh
+FORGE_LOCAL_VERIFY=1 FORGE_PREFILL_MIB_PER_SECOND=4 \
+  "$FORGE" quorum-grow "$CONFIG" 1 1 19104,19105,19106
+
+FORGE_LOCAL_VERIFY=1 FORGE_PREFILL_MIB_PER_SECOND=4 \
+  "$FORGE" quorum-resume "$CONFIG" 1 1 19104,19105,19106 "$WORKER_REVISION"
+```
+
+Use a new or still-pending append with at least one moving object to
+exercise the verifier. Require a successful scan report with a positive
+`moving` count. An `already_committed=true` reply checks membership but
+skips the copy scan.
+
+Each destination check asks the pinned owner to freshly verify the full
+object against its digest and size in the local store. The worker checks the
+owner identity, the compact digest-and-size reply, and successful RPC
+completion. The default streams the full payload to the worker for
+verification. With either setting, three verified copies are required. A
+definite missing copy can trigger a verified ByteStream read from a current
+owner, an upload to each missing destination, and verification after each
+upload. The worker still streams source payloads when it needs to copy them.
+
+A destination that lacks the verifier, reports corruption, returns an invalid
+receipt, has the wrong identity, or cannot be reached prevents the worker
+from completing its checks. There is no automatic fallback to streamed
+verification for that error. Inspect `quorum-status` with the flag unset
+and follow the recovery procedure above. To return to streamed verification,
+stop and reap the worker, then retry or take over with the flag unset or `0`.
+Keep the setting unset or `0` on routers, init, status, prepare, and abort.
+Other values are rejected. This procedure uses standard loopback owners.
+In the isolated guest profile, standard owners accept the same setting.
+The ten-guest traffic trial enables it on all three destination owners
+for both comparison arms. Other guest runs keep it disabled.
+
+### Estimate transfer savings
+
+Both settings charge the same logical bytes at the same configured copy rate,
+including when all three destination copies already exist. For example, a
+successful scan of an already-copied object of size `B`, with healthy peers
+and no retry, streams `3 × B` of destination verification payload by default.
+Owner-local verification replaces those three payloads with compact replies.
+When copies are missing, source reads and destination uploads still carry
+payload. The savings are one object payload per successful destination check
+that would have streamed it, including checks after upload. A takeover can
+scan the same objects again and incur another round of checks.
+
+`logical_bytes` sums the sizes of moving receipts handled in the successful
+scan, once per receipt. Three times that total bounds object payload for one
+verification pass over all three replicas, with no retries. It excludes source
+reads, uploads, extra attempts and protocol overhead.
+
+The [paired ten-guest trial](../test/guest/quorum-growth/vm/TRAFFIC.md#measured-transfer-cost)
+moved 84 of 160 objects, each 128 KiB. With empty targets, the median
+of three paired reductions in total control network bytes was 42.6%.
+With every target already populated, it was 99.5%. Each arm used the
+same 4 MiB/s logical pacing. The bytes include packet overhead across
+three links during the copy window. The preloaded setup, final audits,
+owner CPU and device activity are outside this comparison. The separate
+recovery results below use the original streamed verification path.
+
 ## Operational bounds
 
 One append at a time adds one ordered triple with weight 1–256. The profile

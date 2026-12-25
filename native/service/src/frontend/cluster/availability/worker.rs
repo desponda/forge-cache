@@ -12,7 +12,7 @@ use tonic::Status;
 const STALL: Duration = Duration::from_millis(100);
 const BACKOFF: Duration = Duration::from_millis(100);
 const CAPACITY_RETRY: Duration = Duration::from_millis(100);
-type CopyResult = Result<usize, Status>;
+type CopyResult = Result<usize, repair::CopyFailure>;
 
 enum Retirement<'a> {
     Local(u64),
@@ -23,6 +23,7 @@ struct Worker<'a> {
     cluster: &'a Cluster,
     retirement: Retirement<'a>,
     retry_at: [Instant; MAX_GROUPS],
+    retry_first: [usize; MAX_GROUPS],
     deferred: [bool; MAX_GROUPS],
     completed: Vec<Item>,
     finished: u64,
@@ -36,6 +37,7 @@ impl<'a> Worker<'a> {
             cluster,
             retirement,
             retry_at: [Instant::now(); MAX_GROUPS],
+            retry_first: [0; MAX_GROUPS],
             deferred: [false; MAX_GROUPS],
             completed: Vec::new(),
             finished: 0,
@@ -78,6 +80,7 @@ pub(super) async fn run_catalog(cluster: &Cluster) {
     let mut sweep = 0usize;
     let mut last_warning = None;
     let mut retry_at = [Instant::now(); MAX_GROUPS];
+    let mut retry_first = [0; MAX_GROUPS];
     let mut warned = false;
     loop {
         if scan.after.is_none() || scan.retry {
@@ -114,12 +117,14 @@ pub(super) async fn run_catalog(cluster: &Cluster) {
         let mut worker = Worker::new(&route, Retirement::Catalog(&batch));
         worker.last_warning = last_warning;
         worker.retry_at = retry_at;
+        worker.retry_first = retry_first;
         worker.warned = warned;
         order_page(&mut page, sweep, Instant::now(), |key| {
             retry_at[route.shard(key)]
         });
         worker.process(page).await;
         retry_at = worker.retry_at;
+        retry_first = worker.retry_first;
         warned = worker.warned;
         last_warning = worker.last_warning;
     }
@@ -205,6 +210,7 @@ impl Worker<'_> {
                 size,
                 permit,
                 cluster.local_verify,
+                self.retry_first[group],
             );
             tokio::pin!(primary);
             // Timeout borrows the same future. Expiry never cancels or
@@ -276,6 +282,7 @@ impl Worker<'_> {
                 size,
                 permit,
                 cluster.local_verify,
+                self.retry_first[other],
             );
             tokio::pin!(helper);
             let result = tokio::select! {
@@ -323,7 +330,12 @@ impl Worker<'_> {
     }
 
     fn observe(&mut self, group: usize, item: Item, result: CopyResult) {
-        let Err(error) = result else {
+        let Err(repair::CopyFailure {
+            member,
+            status: error,
+        }) = result
+        else {
+            self.retry_first[group] = 0;
             self.completed.push(item);
             return;
         };
@@ -342,6 +354,10 @@ impl Worker<'_> {
             self.last_warning = Some(now);
         }
         if transient(&error) {
+            // Probe the failed slot first on the next attempt. This avoids
+            // downloading healthy copies on every sweep of a long outage.
+            // A successful repair still checks every original pin.
+            self.retry_first[group] = member;
             self.deferred[group] = true;
             self.retry_at[group] = now + BACKOFF;
         }

@@ -18,6 +18,32 @@ and exact route, action and replica agreement after a second boot. Also
 exercise cancellation when a prepared destination goes offline. Keep
 strict catalog results separate from the local two-copy profile.
 
+For [owner-local destination checks](QUORUM.md#verify-on-the-destination-owners),
+run these focused commands on Linux from the repository root.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --features guest-lab --test quorum_cli_lab local_verification_opt_in_is_reserved_for_quorum_copy_workers -- --exact
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service frontend::cluster::catalog::routing::tests::prepared_route_inherits_worker_verification_in_both_views -- --exact
+```
+
+The CLI fixture checks the normal and guest operator forms. The routing
+fixture checks that both prepared views inherit the worker choice while
+keeping all three acknowledgements in either bootstrap policy. Use the
+[four fresh guest plans](../test/guest/quorum-growth/vm/TRAFFIC.md) for a
+transfer comparison. Keep seeding, caller restage and the final replica
+audit outside the measurement window. Save the raw NIC samples and
+CONFIG receipts. The trial covers one physical host and does not measure
+CPU cost or physical storage I/O. Follow the [capture layout](../test/guest/quorum-growth/vm/TRAFFIC.md#replay-a-complete-measurement)
+and replay each quartet from its own root.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --example quorum-guests
+cargo run --locked --offline --release --manifest-path native/service/Cargo.toml \
+  --example quorum-guests -- traffic "$TRAFFIC_ROOT"
+```
+
 For the [opt-in shared two-copy policy](decisions/0020-catalog-repair.md)
 use both the [process exercise](QUORUM_DRILL.md#combined-owner-and-voter-outage-after-an-append)
 and the [ten-guest recovery procedure](../test/guest/quorum-growth/vm/OUTAGE.md).
@@ -41,6 +67,30 @@ six outstanding tickets on both sides of the router restart, a zero queue
 with the third voter still offline and identical catalog and replica
 identities after a full restart. The host checker assumes a trusted log
 collector. Preserve the source revision and disk map with the logs.
+
+### Quorum router metrics and repair retries
+
+Run these focused Linux tests from the repository root with locked
+dependencies cached. They use synthetic loopback peers and the real
+router process.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test catalog_presence metrics::quorum_metrics_show_only_the_committed_group_prefix_without_catalog_rpc -- --exact
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test catalog_presence repair_meter::
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service frontend::cluster::catalog::operations::tests::repair::
+```
+
+The metrics fixture requires independent router listeners, excludes
+prepared and aborted groups, and reveals each new group only after the
+corresponding router installs the commit. It checks zero group counters before
+traffic and makes repeated scrapes with the catalog unavailable while
+asserting no new catalog calls. The retirement tests require exact
+revision matching and no completion credit after a lost response.
+The [retry fixture results](QUORUM_DRILL.md#retry-ordering-and-metrics-fixtures)
+record the bounded source-read cases.
 
 Run the [isolated guest protocol](GUEST_DISKS.md) for persistent disk, unavailable owner and independent replica checks. On Linux from the repository root, run the guest-lab CI command:
 
@@ -302,9 +352,29 @@ See [Bazel smoke](#bazel-smoke) for the 5 MiB cold, warm and edited fixture agai
 
 ### Parallel Bazel action reuse
 
-Run `python3 test/bazel/check.py native/service/target/release/forge-service` with Bazel 7.6.1 on PATH on Linux. Use `--jobs=1` for the serialized control. The default uses three jobs. The fixture starts a fresh server, ignores Bazel configuration files, uses a new output base for every build and requests all output bytes. No disk cache is configured. Run without Python optimization so assertions remain enabled.
+Run the [Rust Bazel replay](../native/service/examples/bazel-evidence/README.md#live-replay)
+from the repository root on Linux. Set `BAZEL` to the installed standalone
+Bazel 7.6.1 binary and restrict the test environment to loopback.
+
+```sh
+cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+  --bin forge-service --example bazel-evidence
+native/service/target/release/examples/bazel-evidence run \
+  native/service/target/release/forge-service "$BAZEL"
+```
+
+Pass `--jobs=1` for the serialized control. The default uses three jobs.
+The fixture starts a fresh server, ignores Bazel configuration files, uses
+a new output base for every build, and requests all output bytes through
+the remote cache.
 
 The test checks execution logs and output bytes for three bundles. Two share an input. A separate output group adds three byte-count files. Expect zero of three remote hits cold, three of three warm, three of six on first requesting the group and six of six on repetition. Editing a leaf permits four of six hits. Editing the shared input permits two of six. A successful Bazel exit alone can hide failed uploads. Check the per-action results.
+
+An ARM64 Linux guest run with Bazel 7.6.1 passed the single-owner, strict
+cluster, rolling restart, weighted growth and mirror replacement scenarios.
+The restarted and replacement-only warm builds each returned six exact
+remote hits per build. This run used synthetic inputs and loopback services
+on one physical host. Repeat all five with the [live replay commands](../native/service/examples/bazel-evidence/README.md#live-replay).
 
 ## Native process loss
 
@@ -314,17 +384,19 @@ Every acknowledged upload must survive. The eight valid items in a single interr
 
 ## Persistent volume recovery
 
-Run on Linux from the repository root.
+Run on Linux from the repository root. For the offline chart check, use
+Helm 3 on `PATH` and [cache the locked Cargo dependencies](TOOLING.md#offline-helm-checks).
 
 ```sh
 cargo test --locked --manifest-path native/Cargo.toml --no-default-features --lib
 cargo test --locked --manifest-path native/service/Cargo.toml --lib --bin forge-service \
   --test strict_reopen --test authority_volume_recovery --test volume_pressure
 cargo build --locked --manifest-path native/service/Cargo.toml --example pressure-reopen
-python3 scripts/check-chart.py
+cargo run --locked --offline --manifest-path native/Cargo.toml --no-default-features \
+  --example helm-check -- chart
 ```
 
-The chart check requires Helm and PyYAML. The tests distinguish an uninitialized path from a committed volume, verify identity and receipt preservation, exercise missing and mismatched metadata, and check gRPC reserve refusals across restarts with and without retention. Run the [full disk drill](VOLUME_RECOVERY.md#full-disk-drill) separately on a disposable filesystem. The ordinary test suite never fills the host filesystem.
+The tests distinguish an uninitialized path from a committed volume, verify identity and receipt preservation, exercise missing and mismatched metadata, and check gRPC reserve refusals across restarts with and without retention. Run the [full disk drill](VOLUME_RECOVERY.md#full-disk-drill) separately on a disposable filesystem. The ordinary test suite never fills the host filesystem.
 
 ## Index sync failures
 
@@ -823,11 +895,15 @@ cargo test --offline --locked --manifest-path native/service/Cargo.toml --test c
 
 The two-shard wire test checks response order, duplicate and invalid items, cross-shard actions, exact placement on all six owners, and full and ranged ByteStream reads, including a range that ends at EOF. During an outage it requires verified reads, refusal of full-replica checks and writes, and preservation of the previous action result after a failed update. After the missing owner returns, a partial write stays readable and `FindMissingBlobs` lists it until an immutable retry succeeds. The test restarts owners on their original ports and corrupts stopped disposable replicas one at a time. It requires fallback while a healthy copy remains, refusal to repair corrupt copies, and zero data frames when every copy is damaged. [Assertion map](../native/service/tests/cluster_contract/README.md)
 
-For the separate Bazel replay, use Bazel 7.6.1 and build the service binary. The replay uses separate output bases for cold, warm, output group and edited-input builds.
+For the separate Bazel replay, set `BAZEL` to the installed standalone
+Bazel 7.6.1 binary on Linux. The replay uses separate output bases for
+cold, warm, output group and edited-input builds.
 
 ```sh
-cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin forge-service
-python3 test/bazel/check.py native/service/target/debug/forge-service --cluster
+cargo build --offline --locked --manifest-path native/service/Cargo.toml \
+  --bin forge-service --example bazel-evidence
+native/service/target/debug/examples/bazel-evidence run \
+  native/service/target/debug/forge-service "$BAZEL" --cluster
 ```
 
 For manual recovery of a known missing immutable blob on the [static layout](decisions/0007-sharded-mirrors.md), keep all owners running and use the existing action directory, exact lowercase SHA-256 and decimal size.
@@ -837,6 +913,10 @@ For manual recovery of a known missing immutable blob on the [static layout](dec
 The count reports verified repairs. A second run on three healthy copies prints `repaired=0`. The tool checks the placement file independently. Investigate a mismatched layout, unavailable peer or corrupt payload before repeating. Never remove the placement file to force a new layout.
 
 ### Replacing a mirror
+
+Run the [Bazel mirror replacement replay](BAZEL_REBUILD.md) for a client
+check during recovery. It includes a warm build with the replacement as
+the only available owner of the affected shard.
 
 The static cluster contract checks first boot with a missing owner, duplicate identities, re-enrollment refusal, live locks, wrong sources and rejection of both an unrecognized volume and the retired volume at the original port. The replacement must recover distinct partial writes from both survivors. Other Rust tests cover identity commit faults, membership sync failures on either side of rename, corrupt input, pagination and insufficient destination capacity. [Run the static cluster tests](#sharded-mirrors)
 
@@ -983,14 +1063,16 @@ Use the [planning report](GROWTH_PLANNING.md) before starting a transfer. Check 
 
 The static cluster contract distinguishes bytes on two surviving owners from a completed upload with durable repair debt. It checks degraded CAS and ByteStream writes, action publication, status and presence, refusal after a second outage, and verified reads from the single survivor. It kills the router before the missing member rejoins and verifies all acknowledged bytes directly on that owner before issuing another routed request. The rotation test checks two complete cycles of owner selections for both unary and stream reads, with exactly one owner serving each healthy request. The broader repair tests cover 65,536 repair entries, atomic overflow refusal, deduplication, checksums, failed sync and reopen. [Run the static cluster tests](#sharded-mirrors) [Two-ack recovery](decisions/0009-rolling-restarts.md)
 
-Run the separate replays from the repository root on Linux. Build the Rust rolling and mirror drivers with cached Cargo dependencies. The Bazel replay uses Bazel and Python.
+Run the separate replays from the repository root on Linux with cached
+Cargo dependencies. For the Bazel replay, set `BAZEL` to the installed
+standalone Bazel 7.6.1 binary and restrict the test environment to loopback.
 
     cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
-      --bin forge-service --example rolling-replay --example replica-reads
+      --bin forge-service --example rolling-replay --example replica-reads --example bazel-evidence
     service=native/service/target/release/forge-service
     native/service/target/release/examples/rolling-replay rolling "$service" "$service"
     native/service/target/release/examples/replica-reads mirror "$service" > mirror.jsonl
-    python3 test/bazel/check.py "$service" --rolling-restart
+    native/service/target/release/examples/bazel-evidence run "$service" "$BAZEL" --rolling-restart
 
 The two service paths select the strict and two-ack binaries in that order. For strict mode alone, run `native/service/target/release/examples/rolling-replay rolling --strict-only "$service"`. The Rust tonic client emits `forge-rolling-load-v1` rows with `driver: "rust"` and `node: null`. Use matching drivers when comparing timing samples.
 
@@ -1062,10 +1144,11 @@ See the [maintenance CLI fixture](CLI.md#executable-contract-check),
 [filesystem reserve](SPACE.md#verification), [shutdown check](#native-shutdown),
 [maintenance fences](MAINTENANCE_FENCES.md), and [inventory pins](CAPACITY.md#inventory-pin-lifetime)
 for exact assertions. The inventory pin fixture waits for the real 30-second lease.
-The [full build-context check](BUILD_CONTEXT.md) reconstructs the tracked COPY
-inputs and compiles the service in a temporary directory. Run
-`python3 scripts/check-chart.py` with Helm 3 and PyYAML for the chart checks.
-Build the service image separately to verify Docker behavior.
+The [build-context checks](BUILD_CONTEXT.md) cover the static Git allowlist
+with `service-context` and reconstruct the tracked COPY inputs with
+`forge-verify context` for an isolated service compile. Run
+the [offline chart checks](../deploy/helm/forge-cache/README.md#offline-checks) separately.
+Follow the [local service image check](IMAGE_SMOKE.md) for Docker behavior.
 
 The previous Node health and capacity fixtures passed in an ARM64 Linux VM alongside 198 Rust tests. Run the [Rust owner capacity and growth estimate tests](OWNER_CAPACITY_TESTS.md) for current coverage. See [probe interpretation](HEALTH.md) and [accounting](CAPACITY.md).
 
@@ -1134,11 +1217,23 @@ native/service/target/debug/examples/forge-verify native-shutdown native/service
 
 The fixture uses a disposable owner and IPv4 loopback. It holds back the final frame of a 1,048,611-byte upload until the owner reports draining and sends GOAWAY covering that stream. It sends SIGTERM again, requires a successful acknowledgement and clean exit, and reopens the store to verify every byte. It also checks idle frontend and router shutdown using three local owners.
 
-Run `python3 scripts/check-service-image.py --self-test` for offline image harness checks. Mocked Docker tests do not verify a built image.
+## Local service image
+
+Run the mocked Docker harness from the repository root with the storage
+crate's locked dependencies cached.
+
+```sh
+cargo run --offline --locked --manifest-path native/Cargo.toml \
+  --no-default-features --example service-image -- --self-test
+```
+
+Use the [live image smoke procedure](IMAGE_SMOKE.md) with a cached local
+image to verify container readiness, volume persistence through restart,
+and idle shutdown.
 
 ## Workload suite
 
-Reproduce the [cluster and frontend trials](CLUSTER_LOAD.md) with the release executable. The [RAM wire suite](RAM_ADMISSION_TESTS.md) checks the first-hit and second-hit owner-call counts. Run `python3 -m unittest discover -s test/bazel -p 'test_*.py'` for offline checks and follow [Bazel weighted growth](BAZEL_GROWTH.md) for the live replay.
+Reproduce the [cluster and frontend trials](CLUSTER_LOAD.md) with the release executable. The [RAM wire suite](RAM_ADMISSION_TESTS.md) checks the first-hit and second-hit owner-call counts. Run the [Rust Bazel offline tests](../native/service/examples/bazel-evidence/README.md#offline-tests) and follow [Bazel weighted growth](BAZEL_GROWTH.md) for the live replay.
 
 Run the native lifecycle replays from the repository root on Linux with cached Cargo dependencies. Use a private `TMPDIR` on the filesystem under test and run each workload separately.
 
@@ -1165,7 +1260,7 @@ Follow the [CLI contracts](CLI.md), [capacity fixture](CAPACITY.md), [reserve ch
 
 ## Maintenance and telemetry
 
-Run the [Rust repository checks](#operator-checks) and the [build-context fixtures and full check](BUILD_CONTEXT.md). Run `python3 deploy/helm/test_check_owner_resources.py` with PyYAML. Follow the [CLI inventory](MAINTENANCE_COMMANDS.md), [configuration reference](NATIVE_CONFIG.md), [maintenance locks](MAINTENANCE_FENCES.md), [batch reclaim](RECLAIM_BATCH.md), [scrub](SCRUB.md), [mirror metrics](MIRROR_METRICS.md) and [RAM metrics](RAM_METRICS.md) guides for executable checks. Reproduce the [mixed admission](RAM_LOAD.md) and [allocation](ALLOCATION_LOAD.md) experiments with the release service.
+Run the [Rust repository checks](#operator-checks), the [build-context fixtures and full check](BUILD_CONTEXT.md), and the [offline Helm sizing fixtures](SIZING.md#offline-verification). Follow the [CLI inventory](MAINTENANCE_COMMANDS.md), [configuration reference](NATIVE_CONFIG.md), [maintenance locks](MAINTENANCE_FENCES.md), [batch reclaim](RECLAIM_BATCH.md), [scrub](SCRUB.md), [mirror metrics](MIRROR_METRICS.md) and [RAM metrics](RAM_METRICS.md) guides for executable checks. Reproduce the [mixed admission](RAM_LOAD.md) and [allocation](ALLOCATION_LOAD.md) experiments with the release service.
 
 ## Read concurrency experiments
 
@@ -1196,6 +1291,7 @@ Run from the repository root on Linux with the locked dependencies cached.
     cargo test --offline --locked --manifest-path native/service/Cargo.toml --test inventory_expiry -- --ignored
     cargo test --offline --locked --manifest-path native/service/Cargo.toml --test transport_pressure --test telemetry -- --test-threads=1
     cargo test --offline --locked --manifest-path native/service/Cargo.toml --example bazel-evidence --example ram-load --example forge-verify --example image-contract --example dependency-check
+    cargo test --offline --locked --manifest-path native/Cargo.toml --no-default-features --example service-context --example service-image
     cargo run --offline --locked --manifest-path native/service/Cargo.toml --example dependency-check -- native/service/Cargo.toml
 
 The [inventory](INVENTORY_EXPIRY.md) and [slow replica](RUST_SLOW_REPLICA.md) checks use real time. Follow the [wire contract](WIRE_CONTRACT.md), [child lifecycle](RUST_PROCESS_HARNESS.md), [RAM workload](RAM_LOAD_RUST.md), [build context](TOOLING.md) and [Bazel replay](../native/service/examples/bazel-evidence/README.md) guides for detailed results and external tool requirements.
@@ -1204,7 +1300,7 @@ Linux CI includes the [transport pressure](TRANSPORT_PRESSURE.md) and
 [telemetry](TELEMETRY_TESTS.md) targets in the default service tests.
 The earlier Node clients remain available in Git history.
 
-Linux CI runs the [weighted-growth evidence tests](../native/service/examples/bazel-evidence/GROWTH.md), the [image contract mocks](../native/service/examples/image-contract/README.md), and the [dependency graph guard](../native/service/examples/dependency-check/README.md). The live Bazel growth replay and existing image checks continue to run. The Ubuntu job allows 25 minutes after the 10-minute limit cut off the Bazel replay. The Windows job retains 10 minutes.
+Linux CI runs the [Bazel evidence tests](../native/service/examples/bazel-evidence/README.md#offline-tests), the [image contract mocks](../native/service/examples/image-contract/README.md), and the [dependency graph guard](../native/service/examples/dependency-check/README.md).
 
 ## Retention fence transport race
 

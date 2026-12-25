@@ -37,6 +37,23 @@ if [ -e /host/outage-mode ] || [ -L /host/outage-mode ]; then
     mode=guest-repair
 fi
 
+if [ -e /host/traffic-plan ] || [ -L /host/traffic-plan ]; then
+    [ "$phase" = fresh ] && [ "$mode" = guest ] &&
+        [ -f /host/traffic-plan ] && [ ! -L /host/traffic-plan ] ||
+        fail 'traffic trial requires fresh guests and no outage marker'
+    [ "$(wc -c </host/traffic-plan)" = 10 ] || fail 'invalid traffic plan'
+    IFS= read -r plan </host/traffic-plan
+    case "$plan" in 'initial 0'|'initial 1'|'present 0'|'present 1') ;; *) fail 'unknown traffic plan' ;; esac
+    # Bind every guest to the same read-only workload before readiness.
+    # Only the plan differs within a quartet. No hashing during measurement.
+    hashes=$(cd /host && sha256sum forge-service quorum-growth-probe etcd etcdctl \
+        run.sh growth.sh owner.sh voter.sh traffic.sh traffic-trial.sh)
+    suite=$(printf '%s\n' "$hashes" | sha256sum)
+    printf 'TRAFFIC_GUEST id=%s cohort=%s local_verify=%s suite=%s\n' \
+        "$id" "${plan% *}" "${plan#* }" "${suite%% *}"
+    if [ "$id" = 1 ]; then printf '%s\n' "$hashes"; fi
+fi
+
 control() {
     [ ! -e /sys/class/net/eth3 ] || fail 'unexpected control interface'
     ip link set lo up
@@ -73,6 +90,20 @@ control() {
         fi
         sha256sum /data/catalog.conf
         cat /data/evidence/grow.out
+        if [ -f /host/traffic-plan ]; then
+            cat /data/evidence/traffic-before.nic /data/evidence/traffic-after.nic
+            for state in pending committed; do
+                label=/data/evidence/route-$state
+                printf 'TRAFFIC_ROUTE phase=%s revision=%s\n' "$state" "$(cat "$label.revision")"
+                sed -n '1,2p' "$label.pins"
+            done
+            if [ "${plan% *}" = present ]; then
+                cat /data/evidence/traffic-prestage.jsonl /data/evidence/traffic-prestaged.out
+            else
+                cat /data/evidence/traffic-empty.err
+            fi
+            cat /data/evidence/traffic-postflight.jsonl /data/evidence/traffic-direct.jsonl
+        fi
         if [ "$mode" = guest-repair ]; then
             # Bind the cold checks to the actual generation and ordered
             # owner identities that completed the fresh repair.

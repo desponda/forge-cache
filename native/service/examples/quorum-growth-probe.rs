@@ -45,7 +45,7 @@ const SCHEMA: &str = "forge-quorum-growth-probe-v1";
 const MAX_COUNT: u64 = 4096;
 const PREFLIGHT_ITEMS: u64 = 32;
 const RUN_LIMIT: Duration = Duration::from_secs(600);
-const USAGE: &str = "usage: quorum-growth-probe seed|verify|traffic ROUTER_A_PORT ROUTER_B_PORT FIRST COUNT\n\
+const USAGE: &str = "usage: quorum-growth-probe seed|verify|traffic|restage ROUTER_A_PORT ROUTER_B_PORT FIRST COUNT\n\
     quorum-growth-probe outage ROUTER_A_PORT ROUTER_B_PORT\n\
     quorum-growth-probe pending-loss PHASE ORDER ROUTER_A_PORT ROUTER_B_PORT BEFORE [AFTER]\n\
     quorum-growth-probe direct OLD_PORTS NEW_PORTS WEIGHT FIRST COUNT\n\
@@ -60,7 +60,9 @@ const USAGE: &str = "usage: quorum-growth-probe seed|verify|traffic ROUTER_A_POR
     writes each blob and action through the router selected by ID parity and\n\
     verifies both routers. Verify only reads both routers. Traffic verifies\n\
     each write on the opposite router and flushes per-ID JSONL. Use disjoint\n\
-    ranges for seed and traffic. Outage uses fresh IDs 256 through 263 after\n\
+    ranges for seed and traffic. Restage verifies an existing cohort,\n\
+    resends only the CAS payload and checks both routes again.\n\
+    Outage uses fresh IDs 256 through 263 after\n\
     one equal-weight append, with a 90-second workload deadline.\n\
     Deadlines are 4 seconds per connection, 10 seconds per RPC and 600 seconds\n\
     for the workload. The collector must drain stdout. Confirm catalog identity\n\
@@ -69,6 +71,7 @@ const USAGE: &str = "usage: quorum-growth-probe seed|verify|traffic ROUTER_A_POR
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Seed,
+    Restage,
     Verify,
     Traffic,
 }
@@ -78,6 +81,7 @@ impl Mode {
         match self {
             Self::Seed => "seed",
             Self::Verify => "verify",
+            Self::Restage => "restage",
             Self::Traffic => "traffic",
         }
     }
@@ -98,6 +102,7 @@ impl Options {
         let mode = match mode {
             "seed" => Mode::Seed,
             "verify" => Mode::Verify,
+            "restage" => Mode::Restage,
             "traffic" => Mode::Traffic,
             _ => return Err(failure(USAGE).into()),
         };
@@ -218,8 +223,18 @@ async fn run(options: Options) -> Result<()> {
     let [a, b] = options.ports;
     let (a, b) = tokio::try_join!(Router::connect(a), Router::connect(b))?;
     let mut routers = [a, b];
-    if options.mode != Mode::Verify {
-        require_fresh(&options, &mut routers).await?;
+    match options.mode {
+        Mode::Seed | Mode::Traffic => require_fresh(&options, &mut routers).await?,
+        Mode::Restage => {
+            // Admit no writes until both routes have proved the entire existing
+            // cohort, including its actions. Never reuse a fresh seed receipt.
+            let [a, b] = &mut routers;
+            for offset in 0..options.count {
+                let record = Record::new(options.first + offset);
+                tokio::try_join!(a.verify(&record), b.verify(&record))?;
+            }
+        }
+        Mode::Verify => {}
     }
 
     for offset in 0..options.count {
@@ -273,8 +288,10 @@ async fn exercise(
     if options.mode != Mode::Verify {
         routers[writer].write_blob(record).await?;
         cas_ack_us = micros(started);
-        routers[writer].write_action(record).await?;
-        action_ack_us = micros(started);
+        if options.mode != Mode::Restage {
+            routers[writer].write_action(record).await?;
+            action_ack_us = micros(started);
+        }
     }
 
     if options.mode == Mode::Traffic {
@@ -392,6 +409,15 @@ mod tests {
         ] {
             assert!(Command::parse(args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn restage_is_an_explicit_existing_cohort_operation() {
+        let options = Options::parse(&["restage", "19000", "19001", "0", "160"]).unwrap();
+        assert_eq!(options.mode, Mode::Restage);
+        assert_eq!(options.mode.name(), "restage");
+        assert_eq!((options.first, options.count), (0, 160));
+        assert!(Options::parse(&["restage", "19000", "19000", "0", "1"]).is_err());
     }
 
     #[test]

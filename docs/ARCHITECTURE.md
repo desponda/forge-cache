@@ -18,6 +18,25 @@ Prepare and the insertion of the first outstanding ticket are mutually
 exclusive. The pending placement requires all three owners in each
 participating group until activation or abort.
 
+The [repair worker](decisions/0021-repair-retry-order.md) remembers one
+transiently unavailable member per group and checks it first on retry.
+A hint changes the order of reads. Each successful pass still verifies
+all three pinned members and compares the exact ticket revision at
+retirement. [Loopback metrics](QUORUM.md#loopback-router-metrics) on
+serving routers expose a bounded counter bank for the locally observed
+committed groups. Scraping never calls owners or voters. Consult
+`quorum-status` for authoritative outstanding debt.
+
+The [copy worker](QUORUM_GROWTH.md#verify-copies-at-the-destination-owners)
+can request fresh digest verification on the pinned destination owners.
+This replaces three complete readbacks with compact replies while leaving
+the source read, destination writes, verification count and activation
+fences intact. The worker checks the serving identity and terminal RPC
+status. It stops on an unsupported verifier or bad proof. A deployment can
+keep streamed readback, the default, when the worker must inspect each byte.
+[Matched traffic trials](../test/guest/quorum-growth/vm/TRAFFIC.md#measured-transfer-cost)
+cover the network tradeoff on one host.
+
 For large artifacts a [dedicated Linux owner](decisions/0017-large-owner.md)
 can stage uploads to a private scratch file, verify content before publication
 and stream reads with a bounded chunk window. This profile uses a distinct

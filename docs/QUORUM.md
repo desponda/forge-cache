@@ -172,16 +172,17 @@ before choosing whether to write again.
    before interpreting the count.
 2. Restore the same pinned owner on its original volume and port with
    `FORGE_REQUIRE_EXISTING_STORE=1`. Keep a matching two-copy router
-   running or start one from the original bootstrap file. Each such
-   router can pick up outstanding work after restart. Router-local
-   progress is disposable. The tickets and counter persist in etcd.
+   running or start one from the original bootstrap file. Each router
+   can pick up outstanding work after restart in pages of up to 64
+   tickets. The tickets and counter persist in etcd.
 3. Watch the count and router logs while verifying acknowledged data.
    Repair streams a verified source, checks the existing copies, fills
-   definite misses and verifies the new copies. It leaves the obligation
-   pending on unavailable or corrupt peers, failed verification, or an
-   unconfirmed metadata update. Retirement compares the placement and
-   exact ticket revision and removes the ticket and decrements the count
-   together. Concurrent routers can duplicate the verification work.
+   definite misses and verifies the new copies. Unavailable or corrupt
+   peers prevent retirement. Retirement compares the placement and exact
+   ticket revision, then removes the ticket and decrements the count
+   together. If etcd commits but the response is lost, check
+   `quorum-status` to resolve the queue state. Concurrent routers can
+   duplicate the verification work.
 4. If debt stalls, reduce incoming work and check owner space, identity,
    health and voter connectivity. Background repair defers when it cannot
    reserve capacity while leaving a foreground transfer slot free. At
@@ -195,6 +196,54 @@ their active owners before relying on restored redundancy. Zero describes
 tracked obligations at the sampled revision. Continue checking payloads,
 action outputs and space separately. Never clear tickets or reset the
 counter to admit writes or force growth.
+
+After a transient owner failure, the worker remembers the failed slot for
+that placement group and tries it first on the next attempt. This avoids
+streaming healthy copies again while the slot stays unavailable. Only
+`Unavailable` and `DeadlineExceeded` can set the hint, with wrong-member
+replies excluded. A successful copy check restores the usual slot order.
+Every successful pass checks all three pinned members. The retry hints
+are bounded by the group limit and reset on router restart.
+
+### Loopback router metrics
+
+Set `FORGE_INVENTORY_PORT=0` on a serving `quorum-router` to enable
+Prometheus counters. Use the loopback address after `inventory=` on the
+startup line for `GET /metrics`. The default leaves the listener and
+counter bank disabled and prints just the gRPC address. The endpoint uses
+the same [HTTP limits and loopback request checks](MIRROR_METRICS.md) as
+the local mirror listener. Keep the variable scoped to the serving
+process. Commands such as `quorum-status` reject it even at zero. Plan a
+port disjoint from current and future owner and voter ports. A later route
+that overlaps the local listener will be rejected by that router.
+
+The listener allows four simultaneous connections,
+an 8 KiB HTTP buffer, a 16 KiB report and five seconds per connection.
+The router serves no inventory APIs on this listener.
+
+A scrape reads process-local counters and the last installed committed
+group set without contacting the catalog or owners. Prepared destinations
+have no series. A group becomes visible once that router observes the
+commit, so two routers can show different group sets during cutover.
+Existing counters survive route changes within a process and reset on
+restart. Scrapes can still work during voter loss. Use a successful
+`quorum-status` for the latest catalog-wide repair count and revision.
+Group and peer labels are zero-based positions in the committed layout.
+
+| Labels | `forge_mirror_` counter suffixes |
+| --- | --- |
+| `group`, `peer` | `read_attempts_total`, `read_selected_items_total`, `deadline_failures_total`, `skipped_calls_total` |
+| `group` | `degraded_write_items_total`, `repair_completions_total`, `repair_failures_total`, `repair_transfer_deferrals_total` |
+
+Degraded writes count published items carrying durable repair obligations,
+including renewed tickets. A disconnected client may miss the acknowledgement.
+Repair completions count only
+confirmed exact ticket deletions by that router. A stale or already removed
+ticket earns no credit. A retirement call with an error earns no credit,
+even if etcd applied a deletion. Failure and deferral counters describe
+attempts and transfer admission. They can rise more than once per ticket.
+See the [loopback retry fixture](QUORUM_DRILL.md#retry-ordering-and-metrics-fixtures)
+for the measured source read budget.
 
 ## Placement during online growth
 
@@ -249,6 +298,43 @@ that record, older routers fail the catalog configuration check. An abort
 also advances its revision and records history, even
 if generation 1 remains active. Keep those older binaries out of service
 after a placement transition and preserve the catalog and bootstrap together.
+
+### Verify on the destination owners
+
+Run `quorum-grow` or `quorum-resume` with `FORGE_LOCAL_VERIFY=1` on
+trusted loopback after enabling it on all three standard destination
+owners. Use `guest-quorum-grow` or `guest-quorum-resume` with the same
+setting on the isolated links in a `guest-lab` build. Preserve the
+destinations' enrolled volumes and ports during any restart. Keep the
+flag unset or `0` for quorum init, router, status, prepare and abort.
+Quorum-serving reads, action validation and background repair retain
+their streamed checks.
+
+This process-local choice works with strict and two-copy catalogs.
+Keep `FORGE_MIRROR_ACKS` matched to the immutable enrollment. Every append
+still verifies all three pinned destination copies, paces the same
+logical bytes and checks the same placement and worker fences. Objects
+remain limited to 16 MiB. The owner freshly verifies the whole object's digest and
+length and returns one compact receipt with its pinned identity and
+successful terminal status. Definite misses trigger a verified source
+ByteStream read, uploads to missing destinations and a check of each
+new copy. The worker uses compact receipts for destination checks and
+ByteStream for transfers.
+
+A missing verifier, malformed receipt, wrong owner, corrupt object or
+unavailable peer stops the worker's checks before it can commit the
+successor. The worker does not fall back automatically to streaming.
+Inspect `quorum-status` with the flag unset or `0`. Confirm the same
+append is still pending. To switch to streamed verification, keep the
+flag unset or `0` on the replacement worker. Run `quorum-grow` when
+`worker_revision` is null. If the claim exists, stop and reap the
+previous worker and use `quorum-resume` with its exact recorded revision. [Worker commands and operational limits](QUORUM_GROWTH.md#verify-copies-at-the-destination-owners)
+
+The [four-plan guest traffic trial](../test/guest/quorum-growth/vm/TRAFFIC.md)
+uses otherwise identical strict catalogs and opt-in destination owners
+with the worker toggled between compact receipts and streamed checks.
+Its paired NIC snapshots cover source, destination and voter traffic
+across one worker interval on a single physical host.
 
 ## Reproduce
 

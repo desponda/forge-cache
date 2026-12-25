@@ -233,6 +233,16 @@ fn check_ports(
     Ok(())
 }
 
+async fn metrics_listener() -> Result<Option<TcpListener>, Box<dyn Error>> {
+    match std::env::var("FORGE_INVENTORY_PORT") {
+        Ok(value) => Ok(Some(
+            TcpListener::bind((Ipv4Addr::LOCALHOST, value.parse::<u16>()?)).await?,
+        )),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Error>> {
     let require_existing =
         crate::require_existing_store()? || matches!(role, Role::Authority(None));
@@ -278,11 +288,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let address = listener.local_addr()?;
     let root = Path::new(dir);
-    let inventory = match std::env::var("FORGE_INVENTORY_PORT") {
-        Ok(value) => Some(TcpListener::bind((Ipv4Addr::LOCALHOST, value.parse::<u16>()?)).await?),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(error) => return Err(error.into()),
-    };
+    let inventory = metrics_listener().await?;
     let metrics_port = inventory
         .as_ref()
         .map(TcpListener::local_addr)
