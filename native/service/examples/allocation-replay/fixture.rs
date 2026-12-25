@@ -117,9 +117,14 @@ pub(super) fn command(binary: &Path, dir: &Path) -> Command {
     command
 }
 
-pub(super) fn stop(mut owner: Service) -> Result<()> {
-    owner.signal_terminate(Duration::from_secs(1))?;
-    let exit = owner.wait(Duration::from_secs(3))?;
+pub(super) async fn stop(mut owner: Service) -> Result<()> {
+    // The caller dropped its channel. Keep the current-thread runtime free
+    // to drive the transport worker while the owner drains the connection.
+    let exit = tokio::task::spawn_blocking(move || {
+        owner.signal_terminate(Duration::from_secs(1))?;
+        owner.wait(Duration::from_secs(3))
+    })
+    .await??;
     if !exit.status.success() && exit.status.signal() != Some(15) {
         return Err(format!("owner shutdown {}: {}", exit.status, exit.stderr).into());
     }

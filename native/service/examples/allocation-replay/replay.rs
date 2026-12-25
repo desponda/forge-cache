@@ -106,7 +106,7 @@ pub(crate) async fn run(binary: &Path, corpus: &Corpus, pinned: bool) -> Result<
             json!({"tailReplacements": CYCLES, "pinnedCursor": pinned}),
         );
         drop(client);
-        stop(owner)?;
+        stop(owner).await?;
     }
 
     let stopped = Files::read(&dir)?;
@@ -122,7 +122,7 @@ pub(crate) async fn run(binary: &Path, corpus: &Corpus, pinned: bool) -> Result<
     report["readyMs"] = json!(ready_ms);
     records.add("reopened", report);
     drop(client);
-    stop(owner)?;
+    stop(owner).await?;
 
     let before_evict = Files::read(&dir)?;
     let evict_started = Instant::now();
@@ -168,7 +168,7 @@ pub(crate) async fn run(binary: &Path, corpus: &Corpus, pinned: bool) -> Result<
     report["readyMs"] = json!(ready_ms);
     records.add("reopened-after-evict", report);
     drop(client);
-    stop(owner)?;
+    stop(owner).await?;
 
     let summarize =
         |bytes| allocation_summary(&churn, stopped, reopened, before_evict, after_evict, bytes);

@@ -153,13 +153,21 @@ async fn measure(
     }))
 }
 
-fn stop(service: &mut Service) -> Result<()> {
-    match service.wait(Duration::ZERO) {
-        Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
-        Err(error) => return Err(error.into()),
-        Ok(exit) => return Err(format!("service exited before shutdown: {exit:?}").into()),
-    }
-    let exit = service.terminate(Duration::from_secs(3))?;
+async fn stop(mut service: Service) -> Result<()> {
+    // Let the dropped channels' transport workers run during server drain.
+    let exit = tokio::task::spawn_blocking(move || {
+        match service.wait(Duration::ZERO) {
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
+            Err(error) => return Err(error),
+            Ok(exit) => {
+                return Err(io::Error::other(format!(
+                    "service exited before shutdown: {exit:?}"
+                )));
+            }
+        }
+        service.terminate(Duration::from_secs(3))
+    })
+    .await??;
     if !exit.status.success() && exit.status.signal() != Some(15) {
         return Err(format!("unexpected service shutdown: {exit:?}").into());
     }
@@ -180,7 +188,7 @@ pub async fn run(binary: &Path) -> Result<Value> {
         .arg(&store)
         .arg("0")
         .env("FORGE_INVENTORY_PORT", "0");
-    let mut owner = root.start(owner_cmd, START)?;
+    let owner = root.start(owner_cmd, START)?;
     let address = owner
         .ready
         .inventory
@@ -200,7 +208,7 @@ pub async fn run(binary: &Path) -> Result<Value> {
     if let Some(value) = std::env::var_os("FORGE_SHARE_READS") {
         frontend_cmd.env("FORGE_SHARE_READS", value);
     }
-    let mut frontend = root.start(frontend_cmd, START)?;
+    let frontend = root.start(frontend_cmd, START)?;
     if frontend.ready.inventory.is_some() {
         return Err("frontend announced an unexpected inventory listener".into());
     }
@@ -219,8 +227,10 @@ pub async fn run(binary: &Path) -> Result<Value> {
             cells.push(measure(&cas, address, set, SIZE[i], same).await?);
         }
     }
-    stop(&mut frontend)?;
-    stop(&mut owner)?;
+    drop(cas);
+    drop(direct);
+    stop(frontend).await?;
+    stop(owner).await?;
     // Historical burst reports contain timings and owner metrics. CPU samples
     // from the separate owner + frontend harness are outside this schema.
     Ok(json!({
@@ -232,6 +242,49 @@ pub async fn run(binary: &Path) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_keeps_the_client_runtime_running_during_drain() -> Result<()> {
+        let root = TestRoot::new()?;
+        let dir = root.store("shutdown")?;
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(
+                r#"
+                trap '
+                    touch "$1/draining" || exit 1
+                    i=0
+                    while [ "$i" -lt 100 ]; do
+                        [ ! -f "$1/client-closed" ] || exit 0
+                        i=$((i+1))
+                        sleep .02
+                    done
+                    exit 1
+                ' TERM
+                printf '127.0.0.1:12345\n'
+                while :; do sleep .02; done
+                "#,
+            )
+            .arg("shutdown-fixture")
+            .arg(&dir);
+        // The mock announces readiness but opens no socket. It only exits
+        // successfully after a runtime task responds to its drain marker.
+        let child = root.start(command, START)?;
+        let client = tokio::spawn(async move {
+            timeout(Duration::from_secs(3), async {
+                while !dir.join("draining").exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                std::fs::write(dir.join("client-closed"), b"")
+            })
+            .await
+            .map_err(io::Error::other)?
+        });
+        stop(child).await?;
+        client.await??;
+        Ok(())
+    }
 
     #[test]
     fn burst_payload_stream_continues_across_sizes() {
