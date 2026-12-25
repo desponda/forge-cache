@@ -209,10 +209,26 @@ impl ContentAddressableStorage for Cache {
             let db = db
                 .read()
                 .map_err(|_| Status::internal("store unavailable"))?;
+            // Keep singleton lookups on Store::contains. Open a shared view
+            // only when a multi-item request reaches its first indexed digest.
+            let indexed_limit = if r.blob_digests.len() > 1 {
+                db.object_limit() as u64
+            } else {
+                0
+            };
+            let mut index: Option<forge_service::store::PresenceIndex<'_>> = None;
             let mut missing_blob_digests = vec![];
             for d in r.blob_digests {
                 let (key, n) = parse(&d)?;
-                if !db.contains(key, n).map_err(storage_error)? {
+                let present = match &mut index {
+                    Some(view) => view.contains(key, n),
+                    slot if n != 0 && n <= indexed_limit => slot
+                        .insert(db.presence_index().map_err(storage_error)?)
+                        .contains(key, n),
+                    _ => db.contains(key, n),
+                }
+                .map_err(storage_error)?;
+                if !present {
                     missing_blob_digests.push(d);
                 }
             }
