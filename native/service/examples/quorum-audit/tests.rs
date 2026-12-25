@@ -1,0 +1,253 @@
+use super::*;
+use sha2::{Digest as _, Sha256};
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut result = String::new();
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        result.push(ALPHABET[(first >> 2) as usize] as char);
+        result.push(ALPHABET[(((first & 3) << 4) | (second >> 4)) as usize] as char);
+        result.push(if chunk.len() >= 2 {
+            ALPHABET[(((second & 15) << 2) | (third >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        result.push(if chunk.len() == 3 {
+            ALPHABET[(third & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    result
+}
+
+fn seal(key: &[u8], payload: &[u8]) -> Vec<u8> {
+    let digest = Sha256::new()
+        .chain_update(b"forge-catalog-record\0")
+        .chain_update([1])
+        .chain_update((key.len() as u64).to_be_bytes())
+        .chain_update(key)
+        .chain_update((payload.len() as u64).to_be_bytes())
+        .chain_update(payload)
+        .finalize();
+    [&[1][..], &digest[..], payload].concat()
+}
+
+fn configuration() -> Vec<u8> {
+    let mut config = format::MAGIC.to_vec();
+    config.extend(101u64.to_le_bytes());
+    config.extend(1u64.to_le_bytes());
+    for id in 201u64..204 {
+        config.extend(id.to_le_bytes());
+        config.extend((id as u16).to_le_bytes());
+    }
+    config.push(1);
+    for i in 1u8..4 {
+        config.extend((9090 + u16::from(i)).to_le_bytes());
+        config.extend([i; 32]);
+    }
+    config.extend(Sha256::digest(&config));
+    config
+}
+
+fn row(key: &[u8], value: &[u8], version: u64) -> Value {
+    json!({
+        "key": base64(key),
+        "value": base64(value),
+        "create_revision": 1,
+        "mod_revision": version,
+        "version": version,
+    })
+}
+
+fn fixture() -> (Vec<u8>, Value) {
+    let config = configuration();
+    let fingerprint = Sha256::digest(&config);
+    let (blobs, actions) = corpus::expected();
+    let mut rows = vec![row(CONFIG, &config, 1)];
+    for (hash, size) in blobs {
+        let key = [BLOB, &hash[..], &size.to_be_bytes()].concat();
+        rows.push(row(&key, &seal(&key, &fingerprint), 1));
+    }
+    let mut action_bytes = 0;
+    for ((hash, size), payload) in actions {
+        let key = [ACTION, &hash[..], &size.to_be_bytes()].concat();
+        rows.push(row(&key, &seal(&key, &payload), 2));
+        action_bytes += payload.len() as u64;
+    }
+    let usage = [72, 24, action_bytes].map(u64::to_be_bytes).concat();
+    rows.push(row(USAGE, &seal(USAGE, &usage), 150));
+    let document = json!({
+        "header": {"cluster_id": 101, "member_id": 202, "revision": 150, "raft_term": 5},
+        "count": rows.len(),
+        "kvs": rows,
+    });
+    (config, document)
+}
+
+fn check(config: &[u8], snapshot: &Value) -> Result<Value> {
+    audit(&serde_json::to_vec(snapshot).unwrap(), config)
+}
+
+fn rejects(config: &[u8], snapshot: &Value, label: &str) {
+    let message = check(config, snapshot).unwrap_err();
+    assert!(message.contains(label), "expected {label}, got {message}");
+}
+
+#[test]
+fn expected_probe_keys_match_the_pinned_first_record() {
+    let hex = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let (blobs, actions) = corpus::expected();
+    let valid_blobs: BTreeSet<_> = blobs
+        .into_iter()
+        .map(|(hash, size)| (hex(&hash), size))
+        .collect();
+    for (hash, size) in [
+        (
+            "8633d1d22692163e3ed044c38e229a0ffe7e605778daf266286080dab0b38b7a",
+            64,
+        ),
+        (
+            "8f18fef122d75b7109eb8e2a5a1905e3bce903f453df26be957656ba33fe6bfc",
+            131_089,
+        ),
+        (
+            "18f763c6421c42ef4cfc90938c86bef7cf2f5807b944b09d38d2ba5ce40cb9e6",
+            73,
+        ),
+    ] {
+        assert!(valid_blobs.contains(&(hash.into(), size)));
+    }
+    let first_action = actions
+        .iter()
+        .find_map(|((hash, size), payload)| {
+            (hex(hash) == "b0bbb8231c3dcabb57911f7ed1d81959c80cd3fb7c7e151e8f308c130a20a132"
+                && *size == 30)
+                .then_some(payload)
+        })
+        .expect("pinned record zero action");
+    assert_eq!(first_action.len(), 232);
+    assert_eq!(
+        hex(&Sha256::digest(first_action)),
+        "cec79ba402bd68268eaa7d43f8c1ec9690fdce31ea44db23e7133efea2af9105"
+    );
+}
+
+#[test]
+fn exact_snapshot_accepts_both_omitted_and_explicit_zero_leases() {
+    let (config, mut document) = fixture();
+    document["kvs"][1]["lease"] = json!(0);
+    document["more"] = json!(false);
+    document["kvs"].as_array_mut().unwrap().reverse();
+    let parsed = check(&config, &document).unwrap();
+    assert_eq!(
+        parsed,
+        json!({"revision": 150, "records": 24, "blob_keys": 72,
+        "action_keys": 24, "action_bytes": 5620})
+    );
+}
+
+#[test]
+fn incomplete_extra_malformed_and_wrong_cluster_snapshots_fail() {
+    let (config, valid) = fixture();
+    let mut document = valid.clone();
+    document["count"] = json!(97);
+    rejects(&config, &document, "complete catalog rows");
+    document = valid.clone();
+    document["more"] = json!(true);
+    rejects(&config, &document, "complete catalog rows");
+    document = valid.clone();
+    document["kvs"].as_array_mut().unwrap().pop();
+    rejects(&config, &document, "complete catalog rows");
+    document = valid.clone();
+    document["kvs"][2] = document["kvs"][1].clone();
+    rejects(&config, &document, "duplicate catalog key");
+    document = valid.clone();
+    document["kvs"][1] = row(
+        b"/forge/v1/x/readonly",
+        &seal(b"/forge/v1/x/readonly", b""),
+        1,
+    );
+    rejects(&config, &document, "unexpected catalog key prefix");
+    document = valid.clone();
+    document["header"]["cluster_id"] = json!(0);
+    rejects(&config, &document, "pinned catalog");
+    document["header"]["cluster_id"] = json!(101);
+    document["header"]["member_id"] = json!(300);
+    rejects(&config, &document, "pinned catalog");
+    let valid_wire = serde_json::to_vec(&valid).unwrap();
+    assert!(audit(&valid_wire[..valid_wire.len() - 1], &config).is_err());
+    assert!(bounded(&[0u8; 5][..], 4).is_err());
+}
+
+#[test]
+fn misbound_config_receipts_and_action_values_fail_even_with_valid_checksums() {
+    let (config, valid) = fixture();
+    let mut document = valid.clone();
+    let mut bad_config = config.clone();
+    let body_len = bad_config.len() - 32;
+    bad_config[body_len - 1] ^= 1;
+    rejects(&bad_config, &valid, "configuration checksum");
+    let digest = Sha256::digest(&bad_config[..body_len]);
+    bad_config[body_len..].copy_from_slice(&digest);
+    document["kvs"][0] = row(CONFIG, &bad_config, 1);
+    rejects(&config, &document, "configuration differs");
+
+    let blob_key = encoded(&valid["kvs"][1], "key", 60).unwrap();
+    document = valid.clone();
+    document["kvs"][1] = row(&blob_key, &seal(&blob_key, &[0; 32]), 1);
+    rejects(&config, &document, "blob fingerprint");
+    let mut wrong_size = blob_key.clone();
+    let last = wrong_size.last_mut().unwrap();
+    *last ^= 1;
+    document["kvs"][1] = row(&wrong_size, &seal(&wrong_size, &Sha256::digest(&config)), 1);
+    rejects(
+        &config,
+        &document,
+        "unexpected blob digest or declared size",
+    );
+
+    document = valid.clone();
+    document["kvs"][1]["version"] = json!(2);
+    document["kvs"][1]["mod_revision"] = json!(2);
+    rejects(&config, &document, "immutable catalog key");
+    document = valid.clone();
+    document["kvs"][1]["lease"] = json!(5);
+    rejects(&config, &document, "nonzero lease");
+    document = valid.clone();
+    document["kvs"][1]["mod_revision"] = json!(151);
+    rejects(&config, &document, "invalid catalog key revision");
+
+    let key = encoded(&valid["kvs"][73], "key", 60).unwrap();
+    let mut value = encoded(&valid["kvs"][73], "value", MAX_CONFIG).unwrap();
+    *value.last_mut().unwrap() ^= 1;
+    document = valid.clone();
+    document["kvs"][73] = row(&key, &value, 2);
+    rejects(&config, &document, "record checksum");
+    document["kvs"][73] = row(&key, &seal(&key, &value[33..]), 2);
+    rejects(&config, &document, "final committed result");
+
+    document = valid;
+    let usage = [72u64, 24, 1000].map(u64::to_be_bytes).concat();
+    document["kvs"][ROWS - 1] = row(USAGE, &seal(USAGE, &usage), 150);
+    rejects(&config, &document, "usage does not match");
+}
+
+#[test]
+fn decoder_rejects_noncanonical_padding_and_bounds() {
+    assert_eq!(format::base64("Zg==", 1).unwrap(), b"f");
+    assert_eq!(format::base64("Zm8=", 2).unwrap(), b"fo");
+    assert_eq!(format::base64("Zm9v", 3).unwrap(), b"foo");
+    for bad in ["Zg=", "Zh==", "Zm9=", "Zg==AAAA", "Zg=-", "====", "AAA!"] {
+        assert!(format::base64(bad, 12).is_err(), "{bad}");
+    }
+    assert!(format::base64("Zm9v", 2).is_err());
+}
