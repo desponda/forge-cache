@@ -59,6 +59,21 @@ async fn transfer_reserve_leaves_a_slot_and_releases_its_own() {
 }
 
 #[tokio::test]
+async fn sustained_pressure_allows_one_transfer_only_after_yielding() {
+    let slots = Arc::new(Semaphore::new(4));
+    let foreground = slots.clone().try_acquire_many_owned(3).unwrap();
+    let started = Instant::now();
+    let copy = timeout(PERMIT_WAIT + LIMIT, reserve(&slots))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(started.elapsed() >= PERMIT_WAIT);
+    assert_eq!(slots.available_permits(), 0);
+    drop((copy, foreground));
+    assert_eq!(slots.available_permits(), 4);
+}
+
+#[tokio::test]
 async fn cancelling_a_saturated_wait_does_not_claim_the_spare_slot() {
     let slots = Arc::new(Semaphore::new(1));
     {

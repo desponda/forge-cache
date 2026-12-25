@@ -48,7 +48,7 @@ pub(super) async fn migrate(
     for (group, peers) in source.shards.iter().enumerate() {
         let mut cursor = None;
         loop {
-            let (rows, more) = union::page(peers, cursor, PAGE_ROWS).await?;
+            let (rows, more) = union::live_page(peers, cursor, PAGE_ROWS).await?;
             let last = rows.last().map(|&(key, _)| key);
             for (key, size) in rows {
                 add(&mut report.scanned, 1)?;
@@ -170,10 +170,22 @@ async fn check_identity(peer: &Frontend) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn reserve(
+async fn reserve(slots: &Arc<Semaphore>) -> std::result::Result<OwnedSemaphorePermit, Status> {
+    wait_for_slot(
+        Some(slots),
+        || repair::background_permit(slots),
+        "live migration transfer budget saturated",
+    )
+    .await
+}
+
+// Final action verification uses the original foreground reserve. Unlike
+// copying, each dependency can keep the permit over three serial reads.
+pub(super) async fn reserve_audit(
     slots: &Arc<Semaphore>,
 ) -> std::result::Result<OwnedSemaphorePermit, Status> {
     wait_for_slot(
+        None,
         || repair::background_permit(slots),
         "live migration transfer budget saturated",
     )
@@ -181,6 +193,7 @@ pub(super) async fn reserve(
 }
 
 async fn wait_for_slot(
+    spare: Option<&Arc<Semaphore>>,
     mut attempt: impl FnMut() -> Option<OwnedSemaphorePermit>,
     exhausted: &'static str,
 ) -> std::result::Result<OwnedSemaphorePermit, Status> {
@@ -193,7 +206,14 @@ async fn wait_for_slot(
         }
     })
     .await
-    .map_err(|_| Status::resource_exhausted(exhausted))
+    // After giving foreground work the entire reserve interval, let a
+    // serial copy use one idle slot. Do not join or jump the FIFO. A
+    // queued waiter owns any permits already released to it.
+    .or_else(|_| {
+        spare
+            .and_then(|slots| slots.clone().try_acquire_owned().ok())
+            .ok_or_else(|| Status::resource_exhausted(exhausted))
+    })
 }
 
 // An output can sort after the current page, or belong to an upload
@@ -297,6 +317,7 @@ async fn copy_object(
                 Some(slot) => slot,
                 None => {
                     wait_for_slot(
+                        Some(uploads),
                         || reserve_uploads(uploads, 1),
                         "live migration owner upload budget saturated",
                     )

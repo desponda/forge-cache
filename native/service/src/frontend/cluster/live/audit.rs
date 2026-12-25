@@ -93,7 +93,7 @@ async fn verify_dependency(target: &Cluster, digest: [u8; 32], size: u64) -> Res
     // Budget all three checks. Verify only, with no retained payload and no
     // degraded-write allowance, repair or cache of previously checked bytes.
     reconcile::pace(size * peers.len() as u64).await;
-    let _permit = super::copy::reserve(&target.transport().transfers).await?;
+    let _permit = super::copy::reserve_audit(&target.transport().transfers).await?;
     for peer in peers {
         stream::check_peer(peer, digest, size, target.local_verify).await?;
     }
