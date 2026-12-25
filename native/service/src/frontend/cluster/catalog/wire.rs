@@ -1,8 +1,9 @@
 //! Minimal client-side representation of the etcd v3 KV transaction and
 //! linearizable membership APIs. Field numbers follow etcd v3.7.5
 //! https://github.com/etcd-io/etcd/tree/v3.7.5/api/{etcdserverpb,mvccpb}.
-//! The client only sends exact-key operations and equality comparisons.
-//! No leases, serializable reads, ranges, deletes or recursive messages.
+//! Exact-key operations use the default range fields. Receipt paging adds a
+//! bounded key range. No leases, serializable reads, historical reads, deletes
+//! or recursive messages.
 use prost::{Message, Oneof};
 
 #[derive(Clone, Message)]
@@ -59,6 +60,12 @@ pub(super) struct Entry {
 pub(super) struct Range {
     #[prost(bytes = "vec", tag = "1")]
     pub key: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub end: Vec<u8>,
+    #[prost(int64, tag = "3")]
+    pub limit: i64,
+    #[prost(int32, tag = "5")]
+    pub order: i32,
 }
 
 #[derive(Clone, Message)]
@@ -86,7 +93,10 @@ pub(super) enum RequestOp {
 impl Op {
     pub fn get(key: &[u8]) -> Self {
         Self {
-            op: Some(RequestOp::Get(Range { key: key.to_vec() })),
+            op: Some(RequestOp::Get(Range {
+                key: key.to_vec(),
+                ..Default::default()
+            })),
         }
     }
     pub fn put(key: Vec<u8>, value: Vec<u8>) -> Self {

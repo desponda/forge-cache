@@ -423,10 +423,24 @@ mod transport {
             if let Answer::Refusal(code) = self.answer {
                 return ready(Err(Status::new(code, "scripted response after receipt")));
             }
+            let range = request
+                .ops
+                .iter()
+                .any(|op| matches!(&op.op, Some(RequestOp::Get(get)) if !get.end.is_empty()));
+            let applied = !range
+                || request.conditions.len() == 1
+                    && request.conditions[0].encode_to_vec()
+                        == Compare::revision(super::super::super::CONFIG, REVISION).encode_to_vec();
             let responses = request
                 .ops
                 .iter()
+                .filter(|_| applied)
                 .map(|op| match &op.op {
+                    Some(RequestOp::Get(get)) if !get.end.is_empty() => {
+                        let key = super::super::super::record::object_key([7; 32], 1);
+                        let sealed = super::super::super::record::seal(&key, &[3; 32]);
+                        read((key >= get.key).then(|| entry(&key, &sealed)))
+                    }
                     Some(RequestOp::Get(get)) => read(Some(entry(&get.key, b"verified response"))),
                     Some(RequestOp::Put(_)) => written(),
                     None => panic!("malformed fixture request"),
@@ -434,7 +448,7 @@ mod transport {
                 .collect();
             let reply = TxnReply {
                 header: Some(header(self.member)),
-                applied: true,
+                applied,
                 responses,
             };
             let messages = match self.answer {
@@ -687,5 +701,77 @@ mod transport {
             );
             assert_eq!(fixture.counts(), [1, 0, 0]);
         }
+    }
+
+    #[tokio::test]
+    async fn page_uses_the_read_permit_and_retries_the_same_guard_on_another_voter() {
+        let fixture = Fixture::new([Some(Code::Unavailable), None, None]);
+        let permits = fixture.client.slots.try_acquire_many(4).unwrap();
+        assert_eq!(
+            fixture
+                .client
+                .receipt_page(REVISION, None)
+                .await
+                .unwrap_err()
+                .code(),
+            Code::ResourceExhausted
+        );
+        assert_eq!(fixture.counts(), [0, 0, 0]);
+        drop(permits);
+
+        assert_eq!(
+            fixture
+                .client
+                .receipt_page(REVISION, Some(b"invalid"))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(fixture.counts(), [0, 0, 0]);
+
+        let page_request = page::request(REVISION, None).unwrap();
+        assert_eq!(
+            fixture
+                .client
+                .transact(page_request.clone())
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Internal
+        );
+        assert_eq!(fixture.counts(), [0, 0, 0]);
+
+        let (rows, more) = fixture.client.receipt_page(REVISION, None).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!more);
+        assert_eq!(fixture.counts(), [1, 1, 0]);
+        assert_eq!(
+            fixture.observed[0].first_bytes(),
+            fixture.observed[1].first_bytes()
+        );
+        assert_eq!(
+            fixture.observed[1].first_bytes(),
+            page_request.encode_to_vec()
+        );
+
+        let (terminal, more) = fixture
+            .client
+            .receipt_page(REVISION, Some(&rows[0].key))
+            .await
+            .unwrap();
+        assert!(terminal.is_empty() && !more);
+        assert_eq!(fixture.counts(), [1, 2, 0]);
+
+        assert_eq!(
+            fixture
+                .client
+                .receipt_page(REVISION - 1, None)
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Aborted
+        );
+        assert_eq!(fixture.counts(), [1, 3, 0]);
     }
 }
