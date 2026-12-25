@@ -408,10 +408,10 @@ and recovery at scale remain open [production gates](PRODUCTION.md).
 
 The [single-guest drill](QUORUM_DRILL.md#pending-destination-loss-and-retry)
 verified 21 source copies after reopening the original owner stores and
-21 destination copies after retry. The later
+21 destination copies after retry. On December 25, 2026, the v2
 [pending-loss drill](../test/guest/quorum-growth/vm/OUTAGE.md#pending-destination-loss-during-prepare)
-ran each order on a separate set of ten persistent Linux ARM64 guests.
-All guests shared one physical host.
+passed each order on a separate set of ten persistent Linux ARM64 guests.
+Both trials shared one physical host.
 
 In each trial the sixth owner and third voter stopped while the prepare
 had no worker claim. With both services down, the first moving upload
@@ -430,11 +430,13 @@ pins. Across both reopened routers, the audit verified 14 exact object
 reads, 14 completed upload-status replies and two seed action reads.
 All three voters returned, and the catalog had zero outstanding repair
 tickets.
-The historical v1 captures check 20 distinct boot IDs and nine same-slot
-volume receipt pairs per order. The trial used orderly shutdown before
-cold boot. The association of those pairs with the controller's timeline
-depends on the original capture. For new runs, the
-[v2 capture audit](../test/guest/quorum-growth/vm/OUTAGE.md#audit-the-capture)
-requires the trusted launcher's live slot, disk attachment and outage
-observations.
-An independent-host outage during sustained foreground writes remains open.
+
+The v2 audit matched ten original image files in their assigned slots
+across the orderly cold reboot of each trial. Each run also matched nine
+guest-written volume receipts and four launcher-observed role transitions
+in handshake order. The two captures contained 40 distinct guest boot IDs.
+Historical v1 captures have only the guest-written role volume pairs and
+the controller's network receipts. See the
+[recorded builds and prior launcher failure](../test/guest/quorum-growth/vm/OUTAGE.md#recorded-v2-trials).
+An independent-host outage, power interruption and sustained foreground
+availability remain open.

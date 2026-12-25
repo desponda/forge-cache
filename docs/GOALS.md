@@ -41,6 +41,8 @@ when the first BatchUpdateBlobs or ByteStream write triggered the abort.
 Both trials used ten persistent guests on one physical host. After the
 append retry and an orderly cold boot, each verified seven objects on all
 21 assigned copies and the seed action through both reopened routers.
+The v2 audit bound each trial to its ten original image files and
+matched 40 distinct boot IDs across both trials.
 Next repeat the outage across independent hosts under sustained writes
 and measure foreground refusals and p99 latency through recovery.
 

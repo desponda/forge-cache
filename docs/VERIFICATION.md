@@ -114,6 +114,8 @@ each cold audit. Require 10 launcher-bound slots, 10 matching image
 identities and four matched outage witnesses. Retain both phases' serial
 logs and the trusted launcher's original stdout. `pending-legacy`
 replays historical v1 captures with guest receipt checks only.
+The [recorded v2 trials](../test/guest/quorum-growth/vm/OUTAGE.md#recorded-v2-trials)
+passed both protocol orders and matched 40 distinct boot IDs across runs.
 
 ### Quorum router metrics and repair retries
 

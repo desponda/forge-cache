@@ -361,3 +361,57 @@ claims the prepare, foreground abort and retry, and an orderly cold boot.
 The copies counted on the source and destination are separate checks.
 The trial provides no power-loss, independent-host, or sustained
 availability evidence.
+
+### Recorded v2 trials
+
+Both protocol orders passed on December 25, 2026. They used separate
+ten-guest ext4 image sets on one physical ARM64 host with Linux
+`7.3.9-0-virt` guests. The offline Linux replay passed all 54 verifier
+tests and accepted both captures. It matched all ten original image files,
+nine guest-written prior-boot receipts and four outage witnesses per
+order. Across the two captures, 40 guest boot IDs were distinct. All
+twelve phase-and-network receipts reported positive sends and zero drops.
+An offline substitution check swapped both logs for owner 6, then both
+logs for each of the three voters, between trials. With the original
+host receipts, strict replay refused each substitution in both directions.
+The [object and catalog results](../../../../docs/QUORUM_GROWTH.md#pending-destination-and-voter-loss)
+cover the original assignment after router replacement, the append retry
+and the cold readback.
+
+The prior v2 stream-first attempt used the pre-fix launcher. Its fresh
+console recorded four role witnesses followed by the controller's
+completion and clean exit. The launcher rejected the early controller exit
+before publishing `stop`, so that attempt produced no complete fresh
+receipt and counts as a failed capture. The launcher used for the passing
+runs accepts matching controller completion and exit in that order while
+requiring the owner and voter roles to wait for `stop`. Historical v1
+captures remain separate.
+
+Build the four native executables from
+`62c4f53124ea736fe27787c81a77035f0ea554ad` using the service manifest.
+Build and sign the host `scale` launcher from
+`1476811ba39f938eed8a4dec9eec41e01c1a0e0d` using the
+[staging instructions](#stage-both-phases-for-one-order).
+
+```sh
+CARGO_BUILD_JOBS=1 cargo build --release --locked --offline \
+  --target aarch64-unknown-linux-musl --features guest-lab \
+  --manifest-path native/service/Cargo.toml --bin forge-service \
+  --example quorum-growth-probe --example quorum-probe --example quorum-guests
+```
+
+`quorum-guests` audited the saved logs in a separate Linux guest.
+`quorum-probe` was staged with the growth probe. The recorded executable
+and boot image SHA-256 digests identify the measured inputs.
+
+| Input | SHA-256 |
+| --- | --- |
+| `forge-service` | `5f18e0b984f6379bee3df31af4d176cd020527cbe18723a14e9716765bd77c52` |
+| `quorum-growth-probe` | `19f2dd06f6b614891112cbf33f6ae2f236b0083ba4571ee4e6bda5f0c98fae4c` |
+| `quorum-probe` | `e2f04bf0fb5d27a4bee1d435e62a0e671af4b1eac11c79d1d3bec5791cb27862` |
+| `quorum-guests` | `37accfb840eb955c79ebc63d9a9f4447944f7d23ac48523f852926470debb557` |
+| `etcd` | `f9e274cfa45b4b4166165ea62972e2d3efb431de92befb0c57ad4c198649c648` |
+| `etcdctl` | `7b27da84f32edb3bcb388d04fec30a771de586120d2df98470d120f05dd0a532` |
+| `scale` | `db1d8612fd2d00a82966e9f56704af95d5dff81a85f73a6854b4aa66199b665b` |
+| `Image` | `9704c5270982d8e4fabf85a9aa3a0457c130c582be47ec1b8396e784486a779a` |
+| `initrd` | `6a19c41a1bf19195d0aef728cea9907b80e181084be5648ed009f7e9c9045a1b` |
