@@ -1,12 +1,20 @@
 #![forbid(unsafe_code)]
 
+#[path = "../prefill-load/audit.rs"]
+mod audit;
 #[path = "../../../tests/support/cas_dir.rs"]
 mod cas_dir;
 #[path = "../../src/codec.rs"]
 mod codec;
+#[path = "../prefill-load/cost.rs"]
+mod cost;
 mod fixture;
+#[path = "../prefill-load/oracle.rs"]
+mod oracle;
 mod process;
 mod traffic;
+#[path = "../prefill-load/window.rs"]
+mod window;
 #[allow(clippy::doc_lazy_continuation)] // Upstream protobuf comments.
 pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/api.rs"));
@@ -45,10 +53,11 @@ struct Cluster {
     root: cas_dir::Dir,
     authority: PathBuf,
     owners: Vec<PathBuf>,
+    strict: bool,
 }
 
 impl Cluster {
-    fn new(binary: PathBuf) -> io::Result<Self> {
+    fn new(binary: PathBuf, strict: bool) -> io::Result<Self> {
         let root = cas_dir::Dir::new();
         fs::set_permissions(&root.0, fs::Permissions::from_mode(0o700))?;
         let authority = root.0.join("authority");
@@ -61,6 +70,7 @@ impl Cluster {
             root,
             authority,
             owners,
+            strict,
         })
     }
 
@@ -88,7 +98,7 @@ impl Cluster {
         assert!(remainder.is_empty());
         let mut command = self.command();
         command
-            .env("FORGE_MIRROR_ACKS", "2")
+            .env("FORGE_MIRROR_ACKS", if self.strict { "3" } else { "2" })
             .arg("cluster")
             .arg(&self.authority)
             .arg(port.to_string())
@@ -110,6 +120,26 @@ impl Cluster {
             .arg("2")
             .arg(triple(incoming));
         command
+    }
+
+    async fn verify_membership(&self, ports: &[u16]) -> Result<()> {
+        let mut cmd = self.command();
+        cmd.arg("inspect-cluster").arg(&self.authority);
+        let mut child = Process::start(&mut cmd, &self.root.0)?;
+        let observed = timeout(START, child.wait()).await??;
+        let placement = oracle::Placement::initial(2)?.append(2)?;
+        let mut expected = String::from("generation=2\n");
+        for (i, count) in placement.bucket_counts().into_iter().enumerate() {
+            let addresses = triple(&ports[i * 3..i * 3 + 3]);
+            let weight = placement.weights()[i];
+            expected.push_str(&format!(
+                "group={i} ports={addresses} weight={weight} buckets={count}\n"
+            ));
+        }
+        if observed.trim() != expected.trim() {
+            return Err(format!("wrong membership after resume: {observed}").into());
+        }
+        Ok(())
     }
 
     async fn finish(&self, incoming: &[u16]) -> Result<String> {
@@ -275,9 +305,9 @@ fn window(lanes: &[Lane], start: Instant, end: Instant, require_success: bool) -
     json!({"elapsed_ns": ns(start, end), "lanes": reports})
 }
 
-async fn run(binary: PathBuf, degraded: bool) -> Result<Value> {
+async fn run(binary: PathBuf, degraded: bool, resume: bool) -> Result<Value> {
     let fixture = Arc::new(Fixture::new());
-    let cluster = Cluster::new(binary)?;
+    let cluster = Cluster::new(binary, resume)?;
     let mut owners = Vec::new();
     let mut ports = Vec::new();
     for i in 0..6 {
@@ -330,7 +360,54 @@ async fn run(binary: PathBuf, degraded: bool) -> Result<Value> {
         timeout(START, owners[0].wait()).await??;
     }
     let owner_stopped = Instant::now();
-    let copy = cluster.prefill(&ports[6..], degraded).await?;
+    let mut passes = Vec::new();
+    let copy = if resume {
+        let pids: Vec<_> = owners.iter().map(Process::pid).collect();
+        let segment = cluster.owners[6].join("payload.v1.seg");
+        for _ in 0..2 {
+            let mut command = cluster.migration("prefill", &ports[6..]);
+            command
+                .env("FORGE_PREFILL_MIB_PER_SECOND", "2")
+                .arg("128")
+                .args(&cluster.owners[6..]);
+            let pass = window::run(
+                &mut command,
+                &cluster.root.0,
+                &segment,
+                router.pid(),
+                &pids,
+                PREFILL_LIMIT,
+            )
+            .await?;
+            if field(&pass.report, "copied")? != 128
+                || !pass
+                    .report
+                    .split_ascii_whitespace()
+                    .any(|v| v == "budget_exhausted=true")
+            {
+                return Err(format!("expected bounded continuation: {}", pass.report).into());
+            }
+            passes.push(pass);
+        }
+        let [a, b] = passes.as_slice() else {
+            unreachable!()
+        };
+        if a.initial_bytes != 0 || b.initial_bytes < a.last.1 {
+            return Err("stage length regressed between passes".into());
+        }
+        CopyWindow {
+            started: a.started,
+            first: a.first,
+            last: b.last,
+            ended: b.ended,
+            report: format!(
+                "copied=256 logical_bytes={}",
+                field(&a.report, "logical_bytes")? + field(&b.report, "logical_bytes")?
+            ),
+        }
+    } else {
+        cluster.prefill(&ports[6..], degraded).await?
+    };
     let deferred_sources = if degraded {
         let count = field(&copy.report, "deferred_sources")?;
         assert_eq!(count, 1, "prefill did not defer exactly the stopped source");
@@ -339,7 +416,7 @@ async fn run(binary: PathBuf, degraded: bool) -> Result<Value> {
         0
     };
     let copied = field(&copy.report, "copied")?;
-    assert!((1..=PREFILL_BUDGET).contains(&copied));
+    assert!((1..=if resume { 256 } else { PREFILL_BUDGET }).contains(&copied));
     let prefill_bytes = field(&copy.report, "logical_bytes")?;
     assert!(
         (copied * fixture::FRESH_BYTES..=copied * fixture::SEED_BYTES).contains(&prefill_bytes)
@@ -397,6 +474,18 @@ async fn run(binary: PathBuf, degraded: bool) -> Result<Value> {
     let cutover_started = Instant::now();
     stop_all(&mut router, &mut owners).await?;
     let stopped = Instant::now();
+    let audit = if resume {
+        // The two unused rows exercise both a moving and a stationary key.
+        Some(audit::before(
+            &fixture,
+            &lanes,
+            &cluster.owners,
+            [Some(254), Some(255)],
+        )?)
+    } else {
+        None
+    };
+    let audited = Instant::now();
     let finish_report = cluster.finish(&ports[6..]).await?;
     let finished = Instant::now();
     let known_moves = acknowledged.iter().filter(|blob| blob.moves).count();
@@ -418,6 +507,19 @@ async fn run(binary: PathBuf, degraded: bool) -> Result<Value> {
     assert!((fixture.late.len()..=moved).contains(&caught_up));
     assert_eq!(copied + caught_up, moved, "prefill and finish disagree");
 
+    if let Some(audit) = &audit {
+        let expected = &audit.counters;
+        if field(&finish_report, "scanned_entries")? != expected.scanned_entries
+            || moved != expected.moved_objects
+            || moved_bytes != expected.logical_bytes
+            || caught_up != expected.caught_up
+        {
+            return Err("cutover counters disagree with the stopped source union".into());
+        }
+    }
+    if resume {
+        cluster.verify_membership(&ports).await?;
+    }
     drop(reservations);
     for (i, &port) in ports.iter().enumerate() {
         let owner = cluster.owner(i, port, false).await?.0;
@@ -432,7 +534,37 @@ async fn run(binary: PathBuf, degraded: bool) -> Result<Value> {
     let available = Instant::now();
 
     verify_after_growth(router_port, &ports, &acknowledged).await?;
+    if let Some(audit) = &audit {
+        let mut after = client(router_port);
+        if !audit.postcutover().any(|probe| probe.moves) {
+            return Err("missing a fresh probe routed to the new triple".into());
+        }
+        for probe in audit.postcutover() {
+            put(&mut after, probe).await?;
+            get(&mut after, probe).await?;
+        }
+    }
     stop_all(&mut router, &mut owners).await?;
+    if let Some(audit) = audit {
+        let verified = audit.verify_after(&cluster.owners)?;
+        let reports: Vec<_> = passes
+            .iter()
+            .map(|p| {
+                json!({
+                    "initial_bytes":p.initial_bytes, "first_bytes":p.first.1, "last_bytes":p.last.1,
+                    "elapsed_ns":ns(p.started,p.ended), "report":p.report,
+                    "foreground":window(&lanes,p.first.0,p.last.0,true), "cost":p.cost
+                })
+            })
+            .collect();
+        return Ok(json!({
+            "workload":"growth-resume-v1","passes":reports,"verified_owner_copies":verified,
+            "baseline":baseline,"overall":overall,"resumed":resumed,"finish":finish_report.trim(),
+            "shutdown_ns":ns(cutover_started,stopped),"audit_ns":ns(stopped,audited),
+            "finish_ns":ns(audited,finished),"startup_and_probe_ns":ns(finished,available),
+            "downtime_including_audit_ns":ns(cutover_started,available)
+        }));
+    }
 
     Ok(json!({
         "schema_version": 1,
@@ -470,15 +602,16 @@ async fn run(binary: PathBuf, degraded: bool) -> Result<Value> {
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let (binary, degraded) = match args.as_slice() {
-        [binary] => (binary, true),
-        [binary, mode] if mode == "--healthy-control" => (binary, false),
-        _ => return Err("usage: growth-load FORGE_SERVICE [--healthy-control]".into()),
+    let (binary, degraded, resume) = match args.as_slice() {
+        [binary] => (binary, true, false),
+        [binary, mode] if mode == "--healthy-control" => (binary, false, false),
+        [binary, mode] if mode == "--resume" => (binary, false, true),
+        _ => return Err("usage: growth-load FORGE_SERVICE [--healthy-control|--resume]".into()),
     };
     let binary = Path::new(binary).canonicalize()?;
     let mut terminate = signal(SignalKind::terminate())?;
     let report = tokio::select! {
-        report = timeout(Duration::from_secs(75), run(binary, degraded)) => report??,
+        report = timeout(Duration::from_secs(75), run(binary, degraded, resume)) => report??,
         _ = terminate.recv() => return Err("interrupted by SIGTERM".into()),
         result = tokio::signal::ctrl_c() => {
             result?;
