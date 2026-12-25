@@ -13,9 +13,14 @@ physical machine. A [combined outage trial](../test/guest/quorum-growth/vm/OUTAG
 after an append recorded six missing copies while one owner and one voter
 were offline. All six tickets survived both router restarts. The owner
 returned first, all 27 copies verified with two voters, and a cold reboot
-preserved the nine objects and actions. Next measure redundant repair
-traffic when several routers see the same page, verify foreground tail
-latency during catch-up and repeat across physical failure domains.
+preserved the nine objects and actions.
+
+In three [paired growth trials](../test/guest/quorum-growth/vm/TRAFFIC.md#measured-transfer-cost)
+the copy worker used owner-local verification. Median control network traffic
+fell 42.6% with empty targets and 99.5% with existing copies. All 5,760
+postflight copies verified on one physical host. Next measure owner CPU,
+device reads and foreground tails under concurrent load, quantify duplicate
+repair reads across routers and test independent host loss during an append.
 
 The final [Rust workload drivers](TOOLING.md#migration-inventory) cover
 allocation, restart, growth, rolling recovery, repair, reconciliation, scrub,

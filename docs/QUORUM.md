@@ -257,10 +257,11 @@ ByteStream for transfers.
 A missing verifier, malformed receipt, wrong owner, corrupt object or
 unavailable peer stops the worker's checks before it can commit the
 successor. The worker does not fall back automatically to streaming.
-Inspect `quorum-status` with the flag unset or `0`. To resume with
-streamed verification, stop and reap the old worker first, then invoke
-`quorum-resume` with the exact recorded worker revision and the flag
-unset or `0` for the pending append. [Worker commands and operational limits](QUORUM_GROWTH.md#verify-copies-at-the-destination-owners)
+Inspect `quorum-status` with the flag unset or `0`. Confirm the same
+append is still pending. To switch to streamed verification, keep the
+flag unset or `0` on the replacement worker. Run `quorum-grow` when
+`worker_revision` is null. If the claim exists, stop and reap the
+previous worker and use `quorum-resume` with its exact recorded revision. [Worker commands and operational limits](QUORUM_GROWTH.md#verify-copies-at-the-destination-owners)
 
 The [four-plan guest traffic trial](../test/guest/quorum-growth/vm/TRAFFIC.md)
 uses otherwise identical strict catalogs and opt-in destination owners

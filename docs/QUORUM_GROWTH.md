@@ -229,6 +229,11 @@ FORGE_LOCAL_VERIFY=1 FORGE_PREFILL_MIB_PER_SECOND=4 \
   "$FORGE" quorum-resume "$CONFIG" 1 1 19104,19105,19106 "$WORKER_REVISION"
 ```
 
+Use a new or still-pending append with at least one moving object to
+exercise the verifier. Require a successful scan report with a positive
+`moving` count. An `already_committed=true` reply checks membership but
+skips the copy scan.
+
 Each destination check asks the pinned owner to freshly verify the full
 object against its digest and size in the local store. The worker checks the
 owner identity, the compact digest-and-size reply, and successful RPC
@@ -265,11 +270,16 @@ scan the same objects again and incur another round of checks.
 `logical_bytes` sums the sizes of moving receipts handled in the successful
 scan, once per receipt. Three times that total bounds object payload for one
 verification pass over all three replicas, with no retries. It excludes source
-reads, uploads, readbacks after uploads, and protocol overhead. A paired trial
-should hold the corpus, pre-existing copies, and pacing constant, and measure
-worker read and write payloads separately from verifier RPCs, foreground
-traffic, network overhead, owner CPU, and device reads. The recovery results
-below are from the existing fixture and provide no opt-in comparison.
+reads, uploads, extra attempts and protocol overhead.
+
+The [paired ten-guest trial](../test/guest/quorum-growth/vm/TRAFFIC.md#measured-transfer-cost)
+moved 84 of 160 objects, each 128 KiB. With empty targets, the median
+of three paired reductions in total control network bytes was 42.6%.
+With every target already populated, it was 99.5%. Each arm used the
+same 4 MiB/s logical pacing. The bytes include packet overhead across
+three links during the copy window. The preloaded setup, final audits,
+owner CPU and device activity are outside this comparison. The separate
+recovery results below use the original streamed verification path.
 
 ## Operational bounds
 

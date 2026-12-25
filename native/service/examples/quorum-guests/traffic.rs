@@ -177,7 +177,7 @@ impl Quartet {
         let nic = traffic_nic::check(&lines, boot, cohort, local)?;
         let mut timeline = timeline.to_vec();
         timeline.push(done);
-        traffic_clock::check(&timeline, cohort, local, &nic)?;
+        let timing = traffic_clock::check(&timeline, cohort, local, &nic)?;
         let total = wire_bytes(&nic.deltas, cohort, local)?;
         let [p, old, new, c, first, second, pre @ .., postflight, copies] = tail else {
             return Err("incomplete route receipts".into());
@@ -200,7 +200,7 @@ impl Quartet {
         Ok((
             boot.into(),
             json!({
-                "cohort":cohort,"local_verify":local,"control_boot":boot,
+                "timing_centiseconds":timing,"cohort":cohort,"local_verify":local,"control_boot":boot,
                 "config_sha256":config,"pending_revision":pending,"committed_revision":committed,
                 "logical_bytes":LOGICAL,"direct_copies":480,"network_bytes":total,"links":nic.deltas
             }),

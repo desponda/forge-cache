@@ -35,7 +35,14 @@ keeping all three acknowledgements in either bootstrap policy. Use the
 transfer comparison. Keep seeding, caller restage and the final replica
 audit outside the measurement window. Save the raw NIC samples and
 CONFIG receipts. The trial covers one physical host and does not measure
-CPU cost or physical storage I/O.
+CPU cost or physical storage I/O. Follow the [capture layout](../test/guest/quorum-growth/vm/TRAFFIC.md#replay-a-complete-measurement)
+and replay each quartet from its own root.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --example quorum-guests
+cargo run --locked --offline --release --manifest-path native/service/Cargo.toml \
+  --example quorum-guests -- traffic "$TRAFFIC_ROOT"
+```
 
 For the [opt-in shared two-copy policy](decisions/0020-catalog-repair.md)
 use both the [process exercise](QUORUM_DRILL.md#combined-owner-and-voter-outage-after-an-append)

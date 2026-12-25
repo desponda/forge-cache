@@ -4,6 +4,7 @@ use super::{
     Result, require,
     traffic_nic::{Measurement, centiseconds},
 };
+use serde_json::{Value, json};
 
 const PREFIX: [&str; 8] = [
     "router_ready role=router-a-initial port=19000",
@@ -16,7 +17,7 @@ const PREFIX: [&str; 8] = [
     "probe_complete role=verify-pending mode=verify first=0 count=160",
 ];
 
-pub(super) fn check(rows: &[&str], cohort: &str, local: bool, nic: &Measurement) -> Result<()> {
+pub(super) fn check(rows: &[&str], cohort: &str, local: bool, nic: &Measurement) -> Result<Value> {
     require(
         matches!(cohort, "initial" | "present"),
         "invalid traffic timeline cohort",
@@ -58,7 +59,23 @@ pub(super) fn check(rows: &[&str], cohort: &str, local: bool, nic: &Measurement)
             && done <= nic.after.0
             && nic.after.1 <= postflight,
         "NIC samples did not bracket the worker",
-    )
+    )?;
+    // Evidence acceptance is stricter than process cleanup. Never include
+    // an arbitrarily long wait in a claimed transfer-only measurement.
+    require(timeline.last <= 31000, "launcher lifetime exceeded")?;
+    require(done - start <= 12000, "worker elapsed budget exceeded")?;
+    require(
+        start - ready <= 100 && nic.after.1 - done <= 100,
+        "sampling overhead exceeded one second",
+    )?;
+    Ok(json!({
+        "before_sample":nic.before.1-nic.before.0,
+        "before_idle":start-nic.before.1,
+        "worker":done-start,
+        "after_idle":nic.after.0-done,
+        "after_sample":nic.after.1-nic.after.0,
+        "outer":nic.after.1-nic.before.0,
+    }))
 }
 
 struct Timeline<'a> {
@@ -121,9 +138,48 @@ mod tests {
     }
 
     #[test]
+    fn rejects_elapsed_time_inflation_even_when_events_remain_ordered() {
+        let delay = |from: usize, extra: u64| {
+            let rows: Vec<_> = INITIAL
+                .iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    if i < from {
+                        return row.to_string();
+                    }
+                    let (time, event) = row
+                        .strip_prefix("QUORUM_GROWTH ")
+                        .unwrap()
+                        .split_once(' ')
+                        .unwrap();
+                    let (seconds, cs) = time.split_once('.').unwrap();
+                    format!(
+                        "QUORUM_GROWTH {}.{cs} {event}",
+                        seconds.parse::<u64>().unwrap() + extra
+                    )
+                })
+                .collect();
+            let rows: Vec<_> = rows.iter().map(String::as_str).collect();
+            let mut nic = measurement();
+            nic.after.0 += extra * 100;
+            nic.after.1 += extra * 100;
+            check(&rows, "initial", true, &nic).is_err()
+        };
+        assert!(delay(10, 1000), "clock beyond launcher lifetime");
+        assert!(delay(10, 117), "worker beyond acceptance window");
+        assert!(delay(9, 2), "delay after initial counters");
+        assert!(delay(11, 2), "delay before final counters");
+    }
+
+    #[test]
     fn accepts_both_cohorts_and_inclusive_sample_markers() {
         let raw = measurement();
-        check(&INITIAL, "initial", true, &raw).unwrap();
+        let timing = check(&INITIAL, "initial", true, &raw).unwrap();
+        assert_eq!(
+            timing,
+            json!({"before_sample":3,"before_idle":0,"worker":397,
+            "after_idle":0,"after_sample":100,"outer":500})
+        );
         let mut present: Vec<_> = INITIAL
             .iter()
             .map(|row| {

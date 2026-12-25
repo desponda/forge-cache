@@ -137,3 +137,94 @@ the empty or prestaged preflight, and both postflight receipts
 (`traffic-postflight.jsonl` and `traffic-direct.jsonl`). The serial
 capture also carries the before/after samples and final direct receipt.
 The trial covers one host, one bounded corpus and an idle worker window.
+
+## Replay a complete measurement
+
+Capture launcher stdout in `host.log` and stderr separately. The host writes
+three switch rows after the last clean exit. Use the same format as the
+[ten-guest outage verifier](../../../../native/service/examples/quorum-guests/README.md#ten-guest-owner-and-voter-outage)
+with phase `fresh`, the UUID of this control boot and slots 1 through 3 in
+network order. The reference command is `./scale 3 >host.log 2>launcher.err`.
+Keep the ten serial logs and `host.log` together. Place the four sets
+directly under `initial0/`, `initial1/`, `present0/` and `present1/` in one
+trial directory. From the repository root on Linux run
+
+```sh
+CARGO_BUILD_JOBS=1 cargo run --locked --offline --release \
+  --manifest-path native/service/Cargo.toml --example quorum-guests -- traffic "$TRAFFIC_ROOT"
+```
+
+The [reader](../../../../native/service/examples/quorum-guests/traffic.rs)
+prints one `forge-quorum-traffic-guests-v1` document only after verifying
+all 44 files, 40 distinct boots, 24 distinct storage pins and three voter
+identities per plan. Each guest hashes the same ten files before readiness,
+including `boot.sh` staged as `run.sh` and the controller staged as `growth.sh`.
+Compare `files` and `workload_sha256` across repeats. Hold the launcher,
+kernel, initrd, volume map and resource assignments fixed separately.
+These inputs remain the responsibility of the launcher.
+
+Replay requires exact seed and prepare events, a miss from one of the
+three targets for moving ID 105 on the initial plan or all 480 direct
+checks on the present plan, then the active receipt, newer CONFIG revision
+with unchanged pins, 320 routed checks and 480 direct checks. One miss
+alone cannot demonstrate empty storage. Retain fresh-volume provenance.
+The reader subtracts every raw counter independently and checks that the
+result can account for the required uncompressed payload. A slower or more
+expensive run still reports its actual traffic.
+
+For the measurement to count, all samples on each side must bracket the
+worker in the correct order. The interval from worker launch through
+collection must be positive and at most 120 seconds. Allow at most one
+second from readiness through launch and one from collection through the
+last counter. Require the final control event within the 310-second
+launcher budget. `timing_centiseconds` reports both snapshot widths, gaps
+between samples and worker, the worker span and the complete outer
+interval. These acceptance limits include orchestration overhead.
+Earlier runs without the timing, plan and hash rows cannot pass replay.
+
+## Measured transfer cost
+
+Three complete trials used the same ARM64 service and probe on one host
+with separate disposable ext4 volumes. Each trial ran all four plans.
+The order was initial 0, initial 1, present 1, present 0 in trial 1,
+present 0, present 1, initial 1, initial 0 in trial 2 and initial 1,
+initial 0, present 0, present 1 in trial 3. Every plan passed offline
+replay. Across the 12 plans, 120 distinct guest boots completed and the
+postflight audits checked 5,760 assigned copies. The outer counter
+intervals extended past the worker spans by at most 20 ms in total.
+
+Each total sums the three control links in both directions, in bytes.
+Destination RX is included in the total. The reduction is measured
+within the same pair.
+
+| Trial | Targets | Stream total | Local total | Stream destination RX | Local destination RX | Reduction |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Initial | 81,352,670 | 46,694,601 | 34,786,052 | 217,245 | 42.60% |
+| 1 | Present | 34,857,391 | 185,827 | 34,632,577 | 58,758 | 99.47% |
+| 2 | Initial | 81,344,509 | 46,686,695 | 34,778,227 | 213,727 | 42.61% |
+| 2 | Present | 34,850,979 | 186,354 | 34,631,460 | 58,956 | 99.47% |
+| 3 | Initial | 81,352,025 | 46,688,762 | 34,785,613 | 212,884 | 42.61% |
+| 3 | Present | 34,835,008 | 186,729 | 34,629,435 | 58,959 | 99.46% |
+
+The three missing copies still required source reads and three uploads
+on the initial plan. Both plans avoided returning 33,030,144 bytes of
+payload to the worker when the destinations verified locally. Protocol
+framing also changed. The setup and full direct audit stay outside the
+interval. These runs do not establish owner CPU cost, device savings or
+build speed.
+
+The historical kernel and initrd match the [parent setup](../README.md#stage-and-boot-each-phase).
+The external launcher was updated to label switch receipts. SHA-256
+identifies the measured inputs.
+
+| Input | SHA-256 |
+| --- | --- |
+| Launcher | `f97567154d7f13aaf5343377b90be050a47ab0cc40f033ea5809f31e0e955732` |
+| Service | `4d11acea5b33ee9a75660d569109bb19ed8bc42e7572379b3c92a0a488176a05` |
+| Growth probe | `5e29abcc8608f88ce2769fa687370093588081ebed2a2f45e3d20cfbaed9ec86` |
+| Ten-file workload | `909a97c24b1a843bf341bb7f2a356c8408e7a15384902017a4a5d993f397063f` |
+
+An earlier preloaded run failed before the copy interval because it
+attempted to seed existing keys. The current `restage` mode verifies
+both routes before re-sending CAS data. Preliminary runs without all
+timing and identity records are excluded from the table.
