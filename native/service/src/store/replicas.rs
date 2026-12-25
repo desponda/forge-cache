@@ -52,7 +52,8 @@ impl Input for Prepared<'_> {
 impl Store {
     /// Copy one growth batch to exactly three independent stores in order.
     /// Validate the complete input before writing. A storage error may leave
-    /// a partial batch on any visited store. Retry the same inputs to finish.
+    /// a partial batch on any visited store. Reopen after an uncertain commit
+    /// before retrying the same inputs on a resumable stage.
     pub fn put_replicas(targets: &mut [Store], items: &[(Key, &[u8])]) -> io::Result<()> {
         if targets.len() != 3
             || items.len() > 128

@@ -63,3 +63,42 @@ and range of per-trial results by case and method, retaining all rows.
 - A write, inventory, or byte mismatch fails the invocation. Crash recovery
   and partial-copy retry behavior belong to fault tests. This fixture
   measures healthy sequential writes on one host.
+
+## End-to-end growth
+
+Compare the release service from `2f75342` against `800afcb` using the
+[paired growth workload](GROWTH_ACTIONS.md) with the baseline first,
+then `--compare` and the candidate binary. Run once with `--full` and
+once with `--wide`. Linux 7.3.9 ARM64, four virtual CPUs, 4 GiB RAM,
+tmpfs. Both versions already reuse the final destination scan.
+
+| Profile and references | Trials per version | Baseline median ms | Shared preparation median ms |
+| --- | ---: | ---: | ---: |
+| Full disjoint | 5 | 1,318 | 950 |
+| Full shared | 5 | 1,313 | 952 |
+| Wide disjoint | 2 | 631 | 519 |
+| Wide shared | 2 | 621 | 481 |
+
+All 28 trials verified every moved copy and action. Full disjoint includes
+slow runs of 2,453 and 1,691 ms respectively. Other builds ran on the host.
+Median sampled process high-water marks were within 100 KiB between
+versions in every row. Reported character counts were identical within
+each profile across versions. Full read and write counts were 279,436,601
+and 216,555,438 bytes. This is a CPU optimization with no demonstrated
+device write savings. Measure persistent disks and live prefill under
+foreground load separately.
+
+## Isolated store comparison
+
+On the same ARM64 VM, release build `a1b0de9`, rustc 1.101.0,
+aarch64-unknown-linux-musl, five default alternating pairs per case.
+Trace `069bb9cdd55fa8404533504c049f8584d1714a938c9bb6c07a860a3c39379f3f`.
+Median and range of logical MiB/s and worker CPU milliseconds per trial,
+rounded. CPU samples were coarse for the small case. The worker
+verified all three stores after every trial.
+
+| Case | Ordinary MiB/s | Shared MiB/s | Ordinary CPU ms | Shared CPU ms |
+| --- | ---: | ---: | ---: | ---: |
+| Unique small | 137.6 (128–138.3) | 250.3 (238–256.9) | 15 (14–15) | 8 (8–9) |
+| Large CDC | 89.4 (88.4–89.7) | 252 (249.5–253.6) | 157 (156–159) | 55 (55–56) |
+| Shifted reuse | 58.9 (58.8–59) | 104.3 (104.1–105.1) | 102 (101–102) | 57 (57–58) |
