@@ -1,7 +1,7 @@
 # Large objects on a dedicated native owner
 
 The opt-in Linux profile serves trusted clients over loopback, directly or
-through a [fixed large-object authority](LARGE_ROUTER.md).
+through a [large-object authority](LARGE_ROUTER.md).
 Set [`FORGE_LARGE_BLOBS=1`](NATIVE_CONFIG.md#owner-only-settings) on a
 direct standard owner to advertise a maximum CAS blob size of 128 MiB
 (134,217,728 bytes). The default profile advertises 16 MiB. Both
@@ -9,7 +9,7 @@ profiles enforce a 3 MiB aggregate limit for batch reads and updates.
 Transfer larger blobs using ByteStream with identity encoding, a
 SHA-256 digest and the default instance.
 
-The direct owner and the fixed authority apply the same ActionCache limit
+The direct owner and the large authority apply the same ActionCache limit
 of **64 MiB total** across distinct file, stdout and stderr dependencies
 in a result. Repeated references count once.
 For example, a 128 MiB CAS artifact can use direct ByteStream transfer,
@@ -32,10 +32,13 @@ manifest metadata. The persisted member ID supports strict reopen and
 is advertised separately for pinned large-owner enrollment. Ordinary
 cluster enrollment uses the standard owner identity header. Guest owners
 and the stock Helm chart use standard volumes. Use the large volume with
-the direct-owner recovery procedure or the fixed large-object authority.
-Offline maintenance, repair, scrub, reclaim and growth use standard volumes.
+the direct-owner recovery procedure or the large-object authority.
+For online expansion with large owners, enable `FORGE_LARGE_INVENTORY=1`
+and follow the [large-cluster runbook](LARGE_CLUSTER.md#append-a-triple-while-serving).
+The standard offline maintenance, repair, scrub, reclaim and growth
+tools use standard volumes.
 Single-owner frontends advertise a 16 MiB ceiling. Use a direct connection
-or the fixed large-object authority for larger transfers.
+or the large-object authority for larger transfers.
 
 ## Capacity and transfer cost
 

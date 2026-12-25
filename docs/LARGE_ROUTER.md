@@ -1,8 +1,10 @@
 # Operating a large-object router
 
 Use this profile for SHA-256 CAS objects up to **128 MiB** in the default
-instance on a trusted Linux loopback installation. It uses one fixed
-`cluster` authority and 1, 2, 4, or 8 triples of dedicated storage owners.
+instance on a trusted Linux loopback installation. It uses one local
+`cluster` authority and starts with 1, 2, 4, or 8 triples of dedicated
+storage owners. Use the [large-cluster runbook](LARGE_CLUSTER.md) to
+prepare and append a triple with live growth.
 Each digest maps to one triple. The authority keeps the action index locally.
 [Dedicated owner setup](LARGE_OBJECTS.md)
 
@@ -34,9 +36,9 @@ Keep `FORGE_LARGE_BLOBS` and `FORGE_LARGE_INVENTORY` out of the router
 environment. Leave router `FORGE_LOCAL_VERIFY`,
 `FORGE_CLUSTER_READ_FALLBACK`, and `FORGE_EDGE_REPAIR` unset or `0`. The
 router uses serial mirror calls by default. Use the explicit `cluster`
-command with the original ordered triples on restart. This placement
-excludes `cluster-current`, edges, shared-catalog routers, two-copy
-writes, growth, and standard offline repair, scrub and reclaim tools.
+command with the full committed list of triples in order on restart.
+This placement excludes `cluster-current`, edges, shared-catalog routers,
+two-copy writes, and standard offline repair, scrub and reclaim tools.
 
 Budget **two 128 MiB scratch files** on the router, shared by large reads
 and writes, and **another two 128 MiB files per owner** on its store
@@ -56,7 +58,8 @@ assigned triple even when RAM caching is enabled.
 ## Inspect the indexes
 
 The large CAS dashboard is optional and disabled by default. Add
-`FORGE_LARGE_INVENTORY=1` to each large owner's command. Add
+`FORGE_LARGE_INVENTORY=1` to each large owner's command if it is not
+already enabled for live growth. Add
 `FORGE_CLUSTER_DASHBOARD=1 FORGE_INVENTORY_PORT=18080` to the authority
 command, using a free port distinct from the gRPC ports. On the router
 host, run `curl -fsS --max-time 6 'http://127.0.0.1:18080/api/cluster?group=0'`.
@@ -92,8 +95,11 @@ interrupted read, discard the incomplete response and issue a fresh read.
 
 Stop the old processes and confirm that the intended volumes are mounted.
 Keep all owner files and the authority's placement, membership, and action
-database intact. Reuse the startup commands with the original ports and
-ordered triples and set `FORGE_REQUIRE_EXISTING_STORE=1` on both roles.
+database intact. Reuse the owner startup commands with their original
+ports and flags. Start the authority with its original spool and the
+full committed ordered list, including any appended triples. Set
+`FORGE_REQUIRE_EXISTING_STORE=1` on both roles. Use the
+[strict reopen command](LARGE_CLUSTER.md#reopen-and-verify) after an append.
 Start all three pinned owners per triple when possible. A strict authority
 reopen can proceed with **one disconnected endpoint** across the entire
 placement. The qualifying failure is a socket-level connection refusal or
@@ -106,11 +112,9 @@ After reopening with an owner offline, the router can read from a verified
 survivor. New writes to that triple fail until all three can acknowledge.
 Restore the missing owner on its original volume and port. The router
 uses the same profile-bound pin when that endpoint reconnects. A standard
-owner with the same ID rejects that pin. Older large owners expect the
-previous raw pin, and an older router sends that raw pin to owners that
-now require the profile-bound form. Upgrade the router and owners
-together during a planned stop, preserve their durable files, and
-validate a full triple before returning it to service.
+owner with the same ID rejects that pin. Use matching authority and
+owner binaries. For unpublished development formats, follow the
+[fresh-directory procedure](LARGE_CLUSTER.md#reopen-and-verify).
 
 A large-owner reopen can audit the committed prefix and recover an
 unpublished suffix. [Volume verification and recovery](VOLUME_RECOVERY.md#verify-the-mount-before-opening-a-store)

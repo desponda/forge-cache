@@ -21,10 +21,26 @@ Give the action authority its own existing, absolute scratch directory
 with exclusive use. The scratch filesystem must support `O_TMPFILE`
 and read-only reopening via `/proc/self/fd`. Start every owner with
 `FORGE_LARGE_INVENTORY=1` so its pinned CAS inventory is available for
-live growth. Start the owners before
-the router. Run each command below as a separate supervised process
-on a disposable Linux host or guest, with the paths rooted in your
-private test directory.
+live growth. On a disposable Linux host or guest, set `TEST_VOLUME`
+to the absolute path of an existing writable directory on the intended
+mounted filesystem. Create the fixture as the user who will run the
+authority and its control command.
+
+```sh
+umask 077
+LAB=$(mktemp -d "${TEST_VOLUME:?set TEST_VOLUME}/forge-large.XXXXXXXX") || exit 1
+ACTIONS="$LAB/actions"
+SCRATCH="$LAB/scratch"
+OWNER1="$LAB/owner-1"
+OWNER2="$LAB/owner-2"
+OWNER3="$LAB/owner-3"
+mkdir "$ACTIONS" "$SCRATCH" "$OWNER1" "$OWNER2" "$OWNER3" || exit 1
+```
+
+Save these paths for all supervised processes and restarts. Keep logs
+outside the owner, action and scratch directories so initialization
+sees empty directories. Start the three owners as separate supervised
+processes and wait for readiness before starting the authority.
 
 ```sh
 FORGE_LARGE_BLOBS=1 FORGE_LARGE_INVENTORY=1 FORGE_REQUIRE_EXISTING_STORE=0 \
@@ -60,19 +76,42 @@ traffic. Use the same release build across the authority and owners.
 
 Run the control command on the authority host as its user. Use the current
 committed generation and a weight from 1 through 256. A fresh placement
-starts at generation 1. This example adds one triple to the initial
-placement above with weight 2.
+starts at generation 1. For the first append in this example, prepare
+the destination directories:
+
+```sh
+umask 077
+OWNER4="${LAB:?use the original fixture root}/owner-4"
+OWNER5="$LAB/owner-5"
+OWNER6="$LAB/owner-6"
+mkdir "$OWNER4" "$OWNER5" "$OWNER6" || exit 1
+```
+
+Start each destination owner as a separate supervised process:
+
+```sh
+FORGE_LARGE_BLOBS=1 FORGE_LARGE_INVENTORY=1 FORGE_REQUIRE_EXISTING_STORE=0 \
+  forge-service "$OWNER4" 19201
+FORGE_LARGE_BLOBS=1 FORGE_LARGE_INVENTORY=1 FORGE_REQUIRE_EXISTING_STORE=0 \
+  forge-service "$OWNER5" 19202
+FORGE_LARGE_BLOBS=1 FORGE_LARGE_INVENTORY=1 FORGE_REQUIRE_EXISTING_STORE=0 \
+  forge-service "$OWNER6" 19203
+```
+
+After all three are ready, record the requested generation, weight and
+ordered destination triple before submitting the append.
 
 ```sh
 env -u FORGE_CLUSTER_SPOOL_DIR -u FORGE_CLUSTER_DASHBOARD \
   forge-service grow-live "$ACTIONS" 1 2 19201,19202,19203
 ```
 
-Record the returned generation and append the new triple to the saved
-ordered startup list. The base in `placement.v1` stays byte-for-byte the
-same. Live appends can produce intermediate counts such as three groups,
-up to eight total. The initial 1, 2, 4 or 8 restriction applies at
-bootstrap.
+Require exit zero and `generation=2` for this append. Record the new
+generation and append the destination triple to the saved ordered
+startup list. Use generation 2 as the input for a subsequent append.
+The base in `placement.v1` stays byte-for-byte the same. Live appends
+can produce intermediate counts such as three groups, up to eight
+total. The initial 1, 2, 4 or 8 restriction applies at bootstrap.
 
 While the bridge is active, a moving upload must reach all three
 destination owners before the authority writes to the original triple.
@@ -106,12 +145,36 @@ attempt if the authority has yet to claim publication. Completed
 destination copies can remain, and the old placement continues to serve.
 
 Once the authority claims publication, it can finish even if the control
-connection closes. A lost reply leaves the outcome unknown. Keep all
-volumes, the recorded base and both ordered port lists. Establish which
-membership and action receipt survived through strict reopen before
-another append. If the original generation remains active, retry with
-the intended destination ports and identities. See the
+connection closes. A lost reply leaves the outcome unknown. See the
 [publication sequence](LIVE_GROWTH.md) and [logical pacing model](LIVE_PACING.md).
+
+### Recover a failed or interrupted append
+
+1. Preserve the action volume, original and destination owner volumes,
+   and both ordered port lists. On a confirmed pre-publication refusal
+   from the running authority, the old placement stays active. Resolve
+   the specific failure before retrying. For capacity pressure, allow
+   active scratch work to release its reservations. For a failed owner,
+   restore the same volume, identity and port with strict owner reopen.
+   Keep completed destination copies for verification on retry.
+2. After a lost reply or authority exit, suspend other placement changes.
+   Stop and reap any previous authority before opening its directories.
+   Start or restore the original owners and the proposed destination
+   owners on their saved ports. Try the full proposed list with the
+   [strict restart command](#reopen-and-verify). Readiness confirms
+   that the proposed membership matches the durable action receipt.
+   If startup refuses specifically because the groups differ from
+   committed membership, try the previous list with the same strict
+   settings. For any other error, preserve the diagnostic and resolve
+   the pin, volume or receipt problem before proceeding. Keep
+   `placement.v1`, `members.v1`, and any `members.pending` file intact.
+3. Verify known acknowledged blobs and actions through the reopened
+   authority and check their assigned replicas directly. If the
+   successor is active, record it and use its generation for future
+   appends. If the previous placement is active, retry the same
+   generation, weight, ports and destination identities. The retry
+   performs another verified scan. Partial destination data and a
+   previous copy report alone do not establish publication.
 
 ## Inspect large CAS metadata
 
@@ -176,8 +239,10 @@ transfer configuration at the limits described below.
 
 ## Reopen and verify
 
-Stop the original processes and verify the intended mounts before
-restarting. Preserve each owner's `payload.v1.seg`, `index.large.v1.redb`
+Stop and reap the original processes and verify the intended mounts
+before restarting. A transport drain deadline can expire while a
+filesystem worker still holds the scratch lease. Preserve each owner's
+`payload.v1.seg`, `index.large.v1.redb`
 and member identity. Keep the action directory intact, including
 `placement.v1`, the profile-bound `members.v1` and the action database
 with its placement receipt. Use fresh private owner, action and scratch
@@ -185,11 +250,20 @@ directories when moving from unpublished development prototypes. Their
 on-disk formats have no supported migration.
 
 Restart owners with their original ports and flags, including large
-inventory, and set `FORGE_REQUIRE_EXISTING_STORE=1`. Restart the authority
+inventory, and set `FORGE_REQUIRE_EXISTING_STORE=1`. For example, use
+these settings for the first owner and each of the other five on its
+own path and port:
+
+```sh
+FORGE_LARGE_BLOBS=1 FORGE_LARGE_INVENTORY=1 FORGE_REQUIRE_EXISTING_STORE=1 \
+  forge-service "$OWNER1" 19101
+```
+
+After the owners report readiness, restart the authority
 with the same spool settings and the **full committed list in order**.
 List the original triples first, then each appended triple in publication
 order, keeping the member order within each triple. For the two-triple
-result of the preceding example, run:
+generation-2 result of the preceding example, run:
 
 ```sh
 FORGE_CLUSTER_SPOOL_DIR="$SCRATCH" FORGE_MIRROR_ACKS=3 \
@@ -197,8 +271,10 @@ FORGE_CLUSTER_SPOOL_DIR="$SCRATCH" FORGE_MIRROR_ACKS=3 \
   19101,19102,19103 19201,19202,19203
 ```
 
-Strict reopen checks the saved base, committed membership, action
-receipt and original large-owner identities and capabilities. It can
+The restart command takes the ordered triples as arguments. It loads
+the generation from the persisted membership. Strict reopen checks the
+saved base, committed membership, action receipt and original large-owner
+identities and capabilities. It can
 start with one disconnected owner across the placement. Writes to
 that owner's triple still need all three acknowledgements. Inspect the
 startup error and restore the intended owner or mount if a pin or
