@@ -1,4 +1,4 @@
-//! Weighted offline growth with exact Bazel and returning-owner evidence.
+//! Weighted growth with exact Bazel and returning-owner evidence.
 use crate::{
     dashboard,
     evidence::{Report, Result},
@@ -26,8 +26,16 @@ const DASHBOARD_TIMEOUT: Duration = Duration::from_secs(5);
 const REPAIR_POLL: Duration = Duration::from_millis(100);
 
 pub(crate) fn run(root: &Path, owner: &Path, bazel: &Path, jobs: u8) -> Result<()> {
+    run_mode(root, owner, bazel, jobs, false)
+}
+
+pub(crate) fn run_live(root: &Path, owner: &Path, bazel: &Path, jobs: u8) -> Result<()> {
+    run_mode(root, owner, bazel, jobs, true)
+}
+
+fn run_mode(root: &Path, owner: &Path, bazel: &Path, jobs: u8, live: bool) -> Result<()> {
     let mut fleet = Fleet::new(root, owner);
-    let result = exercise(root, bazel, jobs, &mut fleet);
+    let result = exercise(root, bazel, jobs, &mut fleet, live);
     let cleanup = fleet.stop_all();
     match (result, cleanup) {
         (Ok(()), result) | (result, Ok(())) => result,
@@ -35,16 +43,20 @@ pub(crate) fn run(root: &Path, owner: &Path, bazel: &Path, jobs: u8) -> Result<(
     }
 }
 
-fn exercise(root: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<'_>) -> Result<()> {
+fn exercise(root: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<'_>, live: bool) -> Result<()> {
     let mut ports = [0; OWNERS.len()];
     for (&name, slot) in OWNERS[..RETURNING].iter().zip(&mut ports) {
-        *slot = fleet.start(name, 0, None, &[], false)?.port();
+        let endpoint = if live {
+            fleet.start_source(name, 0, None)?
+        } else {
+            fleet.start(name, 0, None, &[], false)?
+        };
+        *slot = endpoint.port();
     }
     let mut shards = vec![triple(&ports[..3]), triple(&ports[3..RETURNING])];
-    let router = fleet.start(ROUTER, 0, None, &shards, false)?;
+    let router = fleet.start(ROUTER, 0, None, &shards, live)?;
 
     // Hold distinct future ports while all the old endpoints are bound.
-    // Offline growth publishes their addresses without opening listeners.
     let new_owners = [
         ReservedPort::new()?,
         ReservedPort::new()?,
@@ -61,27 +73,30 @@ fn exercise(root: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<'_>) -> Resul
     let cold = build(&replay, fleet, &layout, Phase::Cold)?;
     build(&replay, fleet, &layout, Phase::Warm)?;
 
-    for name in &OWNERS[RETURNING..] {
-        let dir = root.join(name);
-        DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .map_err(|error| format!("{}: {error}", dir.display()))?;
-    }
     require_running(fleet, &layout, LiveSet::Initial)?;
-    fleet.stop(ROUTER)?;
-    fleet.stop_all()?;
-    require_running(fleet, &layout, LiveSet::Stopped)?;
     let added = triple(&ports[RETURNING..]);
-    let mut grow = ["grow", ROUTER, "2", &added].map(str::to_owned).to_vec();
-    grow.extend(OWNERS.map(str::to_owned));
-    let moved = fleet.maintenance(&grow, 0)?;
-    let placement = fleet.maintenance(&["inspect-cluster".into(), ROUTER.into()], 0)?;
-    layout.verify_growth(&moved, &placement)?;
-    println!("{}", moved.trim());
+    let inspect = ["inspect-cluster".into(), ROUTER.into()];
+    if !live {
+        for name in &OWNERS[RETURNING..] {
+            let dir = root.join(name);
+            DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .map_err(|error| format!("{}: {error}", dir.display()))?;
+        }
+        fleet.stop(ROUTER)?;
+        fleet.stop_all()?;
+        require_running(fleet, &layout, LiveSet::Stopped)?;
+        let mut grow = ["grow", ROUTER, "2", &added].map(str::to_owned).to_vec();
+        grow.extend(OWNERS.map(str::to_owned));
+        let moved = fleet.maintenance(&grow, 0)?;
+        let placement = fleet.maintenance(&inspect, 0)?;
+        layout.verify_growth(&moved, &placement)?;
+        println!("{}", moved.trim());
 
-    for (&name, &port) in OWNERS[..RETURNING].iter().zip(&ports) {
-        fleet.start(name, port, None, &[], false)?;
+        for (&name, &port) in OWNERS[..RETURNING].iter().zip(&ports) {
+            fleet.start(name, port, None, &[], false)?;
+        }
     }
     let [first_dashboard, second_dashboard] = dashboards;
     for ((&name, reservation), dashboard) in OWNERS[RETURNING..].iter().zip(new_owners).zip([
@@ -92,10 +107,27 @@ fn exercise(root: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<'_>) -> Resul
         // Release only the endpoints needed for this start. A contested
         // handoff must fail startup at the requested port.
         let inventory = dashboard.map(ReservedPort::release);
-        fleet.start(name, reservation.release(), inventory, &[], false)?;
+        let port = reservation.release();
+        if live {
+            fleet.start_source(name, port, inventory)?;
+        } else {
+            fleet.start(name, port, inventory, &[], false)?;
+        }
+    }
+    if live {
+        // Neither this branch nor the maintenance commands replace any
+        // registered process. Fleet checks liveness throughout both commands.
+        require_running(fleet, &layout, LiveSet::Expanded)?;
+        let grow = ["grow-live", ROUTER, "1", "2", &added].map(str::to_owned);
+        let moved = fleet.maintenance(&grow, 0)?;
+        let placement = fleet.maintenance(&inspect, 0)?;
+        layout.verify_live_growth(&moved, &placement)?;
+        println!("{}", moved.trim());
     }
     shards.push(added);
-    fleet.start(ROUTER, router.port(), None, &shards, true)?;
+    if !live {
+        fleet.start(ROUTER, router.port(), None, &shards, true)?;
+    }
     require_running(fleet, &layout, LiveSet::Expanded)?;
 
     fleet.stop(OWNERS[RETURNING])?;
@@ -126,13 +158,24 @@ fn exercise(root: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<'_>) -> Resul
     build(&replay, fleet, &layout, Phase::DegradedEditedWarm)?;
     require_running(fleet, &layout, LiveSet::Degraded)?;
     let returning_dashboard = repair_dashboard.address;
-    fleet.start(
-        OWNERS[RETURNING],
-        ports[RETURNING],
-        Some(repair_dashboard.release()),
-        &[],
-        false,
-    )?;
+    let returning_inventory = Some(repair_dashboard.release());
+    if live {
+        fleet.restart_existing(
+            OWNERS[RETURNING],
+            ports[RETURNING],
+            returning_inventory,
+            &[],
+            false,
+        )?;
+    } else {
+        fleet.start(
+            OWNERS[RETURNING],
+            ports[RETURNING],
+            returning_inventory,
+            &[],
+            false,
+        )?;
+    }
 
     // Poll the returning owner directly. No Bazel call occurs between this
     // restart and observing both edited CAS rows in the same snapshot.
@@ -153,6 +196,24 @@ fn exercise(root: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<'_>) -> Resul
     }
     println!("restarted owner has both edited CAS digests and sizes");
     build(&replay, fleet, &layout, Phase::RestartedWarm)?;
+    if live {
+        fleet.stop(ROUTER)?;
+        fleet.stop_all()?;
+        require_running(fleet, &layout, LiveSet::Stopped)?;
+        let mut inventory_ports = [None; OWNERS.len()];
+        inventory_ports[RETURNING] = returning_inventory;
+        for (slot, address) in inventory_ports[FIRST_DASHBOARD_OWNER..]
+            .iter_mut()
+            .zip(dashboard_addresses)
+        {
+            *slot = Some(address.port());
+        }
+        for ((name, port), inventory) in OWNERS.into_iter().zip(ports).zip(inventory_ports) {
+            fleet.restart_existing(name, port, inventory, &[], false)?;
+        }
+        fleet.restart_existing(ROUTER, router.port(), None, &shards, true)?;
+        build(&replay, fleet, &layout, Phase::ReopenedWarm)?;
+    }
     Ok(())
 }
 
@@ -172,7 +233,7 @@ fn build(
             Phase::DegradedWarm | Phase::DegradedEdit | Phase::DegradedEditedWarm => {
                 LiveSet::Degraded
             }
-            Phase::RestartedWarm => LiveSet::Expanded,
+            Phase::RestartedWarm | Phase::ReopenedWarm => LiveSet::Expanded,
         };
         require_running(fleet, layout, live)
     };
@@ -193,7 +254,11 @@ fn misses(phase: Phase) -> &'static [&'static str] {
             "shop.sources",
         ],
         Phase::DegradedEdit => &["admin.bundle", "admin.sources"],
-        Phase::Warm | Phase::DegradedWarm | Phase::DegradedEditedWarm | Phase::RestartedWarm => &[],
+        Phase::Warm
+        | Phase::DegradedWarm
+        | Phase::DegradedEditedWarm
+        | Phase::RestartedWarm
+        | Phase::ReopenedWarm => &[],
     }
 }
 
@@ -268,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn phase_expectations_preserve_the_two_edited_actions_and_four_warm_builds() {
+    fn phase_expectations_keep_the_two_edited_actions_and_all_warm_builds() {
         assert_eq!(misses(Phase::Cold).len(), 6);
         assert_eq!(
             misses(Phase::DegradedEdit),
@@ -279,6 +344,7 @@ mod tests {
             Phase::DegradedWarm,
             Phase::DegradedEditedWarm,
             Phase::RestartedWarm,
+            Phase::ReopenedWarm,
         ] {
             assert!(misses(phase).is_empty(), "{}", phase.name());
         }
