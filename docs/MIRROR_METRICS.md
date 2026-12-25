@@ -26,13 +26,15 @@ Labels are zero-based ordinals in the committed group and port order. Use [clust
 
 ## Verification
 
-From a clean checkout on Linux with Rust and Node 24, run:
+From a clean checkout on Linux with the locked Cargo dependencies cached:
 
 ```sh
-cargo test --locked --manifest-path native/service/Cargo.toml mirror_metrics
-cargo build --locked --manifest-path native/service/Cargo.toml
-npm ci --ignore-scripts
-node scripts/native-mirror-metrics.mjs native/service/target/debug/forge-service
+cargo test --offline --locked --manifest-path native/service/Cargo.toml mirror_metrics
+CARGO_BUILD_JOBS=1 cargo test --offline --locked \
+  --manifest-path native/service/Cargo.toml --test telemetry -- mirror::
 ```
+
+See the [telemetry fixture guide](TELEMETRY_TESTS.md) for prerequisites
+and assertion coverage.
 
 The fixture checks zeroed series, both groups, duplicate read positions, replica rotation and a verified ByteStream read. It stops a connected owner to trigger a deadline, confirms fallback and cooldown skipping, and checks degraded upload and repair counters against known bytes. It restores the owner and reads repaired bytes directly from the complete triple. It also checks HTTP restrictions, stalled scrape connections, process counter reset and startup with metrics disabled.

@@ -68,9 +68,10 @@ jobs:
         run: |
           cargo test --locked --manifest-path ../Cargo.toml --no-default-features
           cargo test --locked
-          cargo test --locked --offline --features guest-lab --bin forge-service --test guest_cli --example guest-load --example disk-reopen --example disk-deltas --example disk-receipts --example pressure-reopen --example guest-usage --example guest-summary --example guest-cost --example guest-cost-replay --example guest-expansion-cost
+          cargo test --locked --offline --features guest-lab --bin forge-service --test guest_cli --example guest-load --example guest-k3s --example disk-reopen --example disk-deltas --example disk-receipts --example pressure-reopen --example guest-usage --example guest-summary --example guest-cost --example guest-cost-replay --example guest-expansion-cost
           cargo build --locked --offline --example disk-deltas --example guest-usage --example guest-cost --example guest-summary --example guest-cost-replay
           timeout -k 5 30 target/debug/examples/guest-cost-replay target/debug/examples/disk-deltas target/debug/examples/guest-usage target/debug/examples/guest-cost target/debug/examples/guest-summary
+          cargo run --locked --offline --example guest-k3s-audit
           cargo build --locked
           cargo test --locked --offline --example bazel-evidence --example ram-load --example forge-verify --example image-contract --example dependency-check
           cargo run --locked --offline --example dependency-check -- Cargo.toml
@@ -78,23 +79,15 @@ jobs:
           target/debug/examples/forge-verify context --check-only
           python3 ../../scripts/check-build-context.py
           target/debug/examples/forge-verify native-config target/debug/forge-service
-          node ../../scripts/native-mirror-metrics.mjs target/debug/forge-service
-          node ../../scripts/native-ram-metrics.mjs target/debug/forge-service
-          node ../../scripts/native-ram-coalescing.mjs target/debug/forge-service
           node ../../scripts/native-scrub.mjs target/debug/forge-service
           target/debug/examples/forge-verify native-maintenance-fences target/debug/forge-service
           node ../../scripts/native-reclaim-batch.mjs target/debug/forge-service
           node ../../scripts/native-grpc.mjs target/debug/forge-service
           target/debug/examples/forge-verify native-shutdown target/debug/forge-service
-          node ../../scripts/native-admission.mjs target/debug/forge-service
           node ../../scripts/native-frontend.mjs target/debug/forge-service
-          node ../../scripts/native-ram.mjs target/debug/forge-service
-          node ../../scripts/native-ram-admission.mjs target/debug/forge-service
           target/debug/examples/forge-verify native-health target/debug/forge-service
-          node ../../scripts/native-capacity.mjs target/debug/forge-service
           target/debug/examples/forge-verify native-space target/debug/forge-service
           node ../../scripts/native-repair-status.mjs target/debug/forge-service
-          node ../../scripts/native-estimate.mjs target/debug/forge-service
           node ../../scripts/native-matrix.mjs target/debug/forge-service
           node ../../scripts/native-cluster-pressure.mjs target/debug/forge-service
           target/debug/examples/forge-verify native-cli target/debug/forge-service
@@ -105,10 +98,7 @@ jobs:
           node ../../scripts/native-reclaim.mjs target/debug/forge-service
           node ../../scripts/native-reconcile.mjs target/debug/forge-service
           node ../../scripts/native-stall.mjs target/debug/forge-service
-          node ../../scripts/native-crash.mjs target/debug/forge-service
-          node ../../scripts/native-evict.mjs target/debug/forge-service
           node ../../scripts/native-retention.mjs target/debug/forge-service
-          node ../../scripts/native-fsize.mjs target/debug/forge-service
           cargo build --locked --example retention_bench
           node ../../scripts/retention-model.mjs target/debug/examples/retention_bench
           cargo build --locked --example writer_wait
