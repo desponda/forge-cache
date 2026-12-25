@@ -215,7 +215,7 @@ mod tests {
     use super::*;
     use crate::store::{cas_dir::Dir, digest};
     use forge_storage::segment::Segment;
-    use std::{fs::OpenOptions, os::unix::fs::FileExt, path::Path};
+    use std::{cell::Cell, fs::OpenOptions, os::unix::fs::FileExt, path::Path};
 
     // Pinned by running CDC v1's published rolling rule on the xorshift
     // sequence. This is a natural boundary before the maximum chunk size.
@@ -344,6 +344,55 @@ mod tests {
         let mut eof = fixture.range(SIZE..SIZE).unwrap().unwrap();
         assert!(eof.next_chunk().unwrap().is_none());
         assert!(eof.next_chunk().unwrap().is_none());
+    }
+
+    #[test]
+    fn interrupts_verification_within_repeated_extents() {
+        let fixture = Fixture::new();
+        let range = 0..7;
+        let checks = Cell::new(0);
+        let mut reader = fixture
+            .store
+            .large_read_while(fixture.key, SIZE as u64, range.clone(), || {
+                checks.set(checks.get() + 1);
+                true
+            })
+            .unwrap()
+            .unwrap();
+        assert!(
+            checks.get() >= REPEATS,
+            "four distinct extents must still check each repeated digest input"
+        );
+        assert_eq!(
+            reader.next_chunk().unwrap().unwrap(),
+            prefix()[range.clone()]
+        );
+        assert!(reader.next_chunk().unwrap().is_none());
+        drop(reader);
+
+        // The corrupt tail is outside the requested range and follows the
+        // repeat run. A check per distinct extent cannot reach this budget.
+        fixture.overwrite(3, 0);
+        checks.set(0);
+        let stop_at = REPEATS / 2;
+        let error = fixture
+            .store
+            .large_read_while(fixture.key, SIZE as u64, range.clone(), || {
+                let next = checks.get() + 1;
+                checks.set(next);
+                next < stop_at
+            })
+            .err()
+            .expect("cancelled verification returned a result");
+        assert_eq!(error.kind(), ErrorKind::Interrupted, "{error}");
+        assert_eq!(checks.get(), stop_at, "checked again after cancellation");
+
+        let error = fixture
+            .store
+            .large_read_while(fixture.key, SIZE as u64, range, || true)
+            .err()
+            .expect("live verification accepted a corrupt tail");
+        assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
     }
 
     #[test]
