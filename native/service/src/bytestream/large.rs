@@ -22,8 +22,16 @@ pub(super) fn scratch_error(error: io::Error) -> Status {
     }
 }
 
-// The job owns both the scratch reservation and the transfer permit. If the
-// RPC is cancelled, its result drops scratch before releasing the transfer.
+struct AbortQueued<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortQueued<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+// Cancellation skips queued jobs. A running job still owns both the scratch
+// reservation and the transfer permit, with scratch first in its result.
 pub(super) async fn blocking<T: Send + 'static>(
     transfer: &mut Option<OwnedSemaphorePermit>,
     job: impl FnOnce() -> io::Result<T> + Send + 'static,
@@ -31,7 +39,8 @@ pub(super) async fn blocking<T: Send + 'static>(
     let permit = transfer
         .take()
         .ok_or_else(|| Status::internal("missing upload transfer permit"))?;
-    let (result, permit) = tokio::task::spawn_blocking(move || (job(), permit))
+    let mut worker = AbortQueued(tokio::task::spawn_blocking(move || (job(), permit)));
+    let (result, permit) = (&mut worker.0)
         .await
         .map_err(|_| Status::internal("upload worker failed"))?;
     *transfer = Some(permit);
@@ -127,3 +136,83 @@ impl Stream for Frames {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn scratch_cancel_skips_queued_upload_and_keeps_running_transfer_charged() {
+    use crate::cas_dir::Dir;
+    use std::{future::poll_fn, sync::mpsc};
+    use tokio::{
+        runtime,
+        sync::{Semaphore, oneshot},
+        time::timeout,
+    };
+
+    let dir = Dir::new();
+    let late_write = dir.0.join("late-write");
+    let budget = Duration::from_secs(15);
+    runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let running_pool = Arc::new(Semaphore::new(1));
+            let queued_pool = Arc::new(Semaphore::new(1));
+            let mut running_permit = Some(running_pool.clone().try_acquire_owned().unwrap());
+            let mut queued_permit = Some(queued_pool.clone().try_acquire_owned().unwrap());
+            let (entered, started) = oneshot::channel();
+            let (release, finish) = mpsc::channel();
+            let running = tokio::spawn(async move {
+                blocking(&mut running_permit, move || {
+                    entered.send(()).unwrap();
+                    finish.recv_timeout(budget).unwrap();
+                    Ok(())
+                })
+                .await
+            });
+            timeout(budget, started).await.unwrap().unwrap();
+
+            let path = late_write.clone();
+            let mut queued = Box::pin(blocking(&mut queued_permit, move || {
+                std::fs::write(path, b"queued upload ran")
+            }));
+            poll_fn(|cx| {
+                assert!(queued.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            drop(queued);
+            assert!(
+                queued_permit.is_none(),
+                "the queued job did not take its permit"
+            );
+            running.abort();
+            assert!(
+                timeout(budget, running)
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .is_cancelled()
+            );
+            assert_eq!(running_pool.available_permits(), 0);
+
+            release.send(()).unwrap();
+            drop(
+                timeout(budget, running_pool.acquire())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+            drop(
+                timeout(budget, queued_pool.acquire())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+            assert_eq!(
+                late_write.symlink_metadata().unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        });
+}

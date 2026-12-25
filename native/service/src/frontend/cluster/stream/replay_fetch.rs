@@ -11,7 +11,7 @@ use crate::{
 };
 use forge_service::store::LARGE_OBJECT_LIMIT;
 use std::{error::Error, fmt, future::Future, io, sync::Arc};
-use tokio::{sync::OwnedSemaphorePermit, time::Instant};
+use tokio::{sync::OwnedSemaphorePermit, task::JoinHandle, time::Instant};
 use tonic::{Request, Response, Status};
 
 const MAX_FRAMES: usize = 16_384;
@@ -51,6 +51,15 @@ fn scratch_timeout() -> Status {
     scratch_error(io::ErrorKind::TimedOut.into())
 }
 
+struct AbortQueued<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortQueued<T> {
+    fn drop(&mut self) {
+        // Abort before the job starts. A running job keeps its own charge.
+        self.0.abort();
+    }
+}
+
 async fn blocking<T: Send + 'static>(
     transfer: &Arc<OwnedSemaphorePermit>,
     until: Instant,
@@ -60,7 +69,7 @@ async fn blocking<T: Send + 'static>(
         return Err(scratch_timeout());
     }
     let transfer = Arc::clone(transfer);
-    let task = tokio::task::spawn_blocking(move || {
+    let mut task = AbortQueued(tokio::task::spawn_blocking(move || {
         // A cancelled waiter cannot release scratch or its transfer slot
         // while this job still has a writer or an outstanding syscall.
         let _transfer = transfer;
@@ -68,8 +77,8 @@ async fn blocking<T: Send + 'static>(
             return Err(scratch_timeout());
         }
         job()
-    });
-    let result = tokio::time::timeout_at(until, task)
+    }));
+    let result = tokio::time::timeout_at(until, &mut task.0)
         .await
         .map_err(|_| scratch_timeout())?
         .map_err(|err| scratch_error(io::Error::other(err)))?;
@@ -187,8 +196,10 @@ pub(super) async fn fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::mpsc, time::Duration};
+    use crate::cas_dir::Dir;
+    use std::{future::poll_fn, sync::mpsc, task::Poll, time::Duration};
     use tokio::{
+        runtime,
         sync::{Semaphore, oneshot},
         time::timeout_at,
     };
@@ -231,6 +242,55 @@ mod tests {
         assert!(is_local_failure(&seal_error(io::Error::from_raw_os_error(
             rustix::io::Errno::INVAL.raw_os_error()
         ))));
+    }
+
+    #[test]
+    fn scratch_cancel_skips_queued_replay_before_its_deadline() {
+        let dir = Dir::new();
+        let late_write = dir.0.join("late-write");
+        let budget = Duration::from_secs(15);
+        runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (entered, started) = oneshot::channel();
+                let (release, finish) = mpsc::channel();
+                let blocker = tokio::task::spawn_blocking(move || {
+                    entered.send(()).unwrap();
+                    finish.recv_timeout(budget).unwrap();
+                });
+                let until = Instant::now() + budget;
+                timeout_at(until, started).await.unwrap().unwrap();
+
+                let pool = Arc::new(Semaphore::new(1));
+                let transfer = Arc::new(pool.clone().try_acquire_owned().unwrap());
+                let path = late_write.clone();
+                let mut queued = Box::pin(blocking(&transfer, until, move || {
+                    std::fs::write(path, b"queued replay ran").map_err(scratch_error)
+                }));
+                poll_fn(|cx| {
+                    assert!(queued.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+                assert_eq!(Arc::strong_count(&transfer), 2);
+                drop(queued);
+                drop(transfer);
+
+                release.send(()).unwrap();
+                timeout_at(until, blocker).await.unwrap().unwrap();
+                drop(timeout_at(until, pool.acquire()).await.unwrap().unwrap());
+                assert!(
+                    Instant::now() < until,
+                    "deadline could mask a late replay write"
+                );
+                assert_eq!(
+                    late_write.symlink_metadata().unwrap_err().kind(),
+                    io::ErrorKind::NotFound
+                );
+            });
     }
 
     #[tokio::test]
