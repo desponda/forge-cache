@@ -73,6 +73,15 @@ data in memory for one run. It binds an ephemeral loopback port, serves
 one request at a time, caps retained bytes and entry counts, and uses
 absolute request deadlines. Persistent HTTP serving is outside its scope.
 
+The early rejection regression sends 16 KiB with duplicate lengths before
+reading the response. It requires a complete 400 reply, EOF and no cache
+entry. On macOS, closing the connection with unread input reset the
+client in 20 of 20 reproductions. The fixture now closes its write half
+after replying and discards at most 64 KiB of in-flight input within
+250 ms and the original request deadline. Both the original rejection
+case and this regression passed 500 consecutive local runs each. A
+larger or slower sender can still see a reset when the drain ends.
+
 The Linux launcher gives each build 120 seconds by default. Set
 `FORGE_SMOKE_BUILD_SECONDS` to an integer from 1 to 120 for a shorter
 budget. The launcher sends TERM and then KILL to its owned process groups
