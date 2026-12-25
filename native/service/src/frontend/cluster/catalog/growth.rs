@@ -103,12 +103,21 @@ impl Catalog {
         if !self.base.two_copy || revision <= 0 {
             return Ok(None);
         }
-        let Some(before) = self
-            .installed()?
-            .filter(|epoch| epoch.revision == revision && epoch.routes.next.is_some())
-        else {
+        let Some(before) = self.installed()? else {
             return Ok(None);
         };
+        if before.aborted_from == Some(revision) {
+            // Another request already observed this exact rollback. Confirm
+            // it is still authoritative without submitting a second change.
+            let latest = self.snapshot(&[]).await?.epoch;
+            return Ok(
+                (latest.revision == before.revision && latest.bytes == before.bytes)
+                    .then_some(latest.revision),
+            );
+        }
+        if before.revision != revision || before.routes.next.is_none() {
+            return Ok(None);
+        }
         let after = before
             .routes
             .abort()

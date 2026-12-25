@@ -137,6 +137,53 @@ async fn delayed_foreground_abandon_cannot_clear_an_identical_new_prepare() {
 }
 
 #[tokio::test]
+async fn installed_abort_is_not_reusable_after_another_prepare_or_abort() {
+    for abort_again in [false, true] {
+        let fixture = Fixture::start_two_copy([0; 3]).await;
+        let writer = &fixture.catalog;
+        let active = writer.snapshot(&[]).await.unwrap().epoch;
+        let pending = prepare(writer, &active).await;
+        let stopped = writer
+            .abandon_pending(pending.revision)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // The local cache still shows the exact successor, but a different
+        // router has already prepared the same ports, possibly canceled too.
+        let controller = Catalog::new(&writer.base).unwrap();
+        let restored = controller.snapshot(&[]).await.unwrap().epoch;
+        let again = prepare(&controller, &restored).await;
+        let latest = if abort_again {
+            controller
+                .advance(&again, &again.routes.abort().unwrap(), None)
+                .await
+                .unwrap()
+        } else {
+            again
+        };
+        assert_eq!(writer.installed().unwrap().unwrap().revision, stopped);
+        let writes = mutations(&fixture.ledger());
+        assert_eq!(
+            writer.abandon_pending(pending.revision).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            writer.installed().unwrap().unwrap().revision,
+            latest.revision
+        );
+        assert_eq!(
+            writer.abandon_pending(pending.revision).await.unwrap(),
+            None
+        );
+        let ledger = fixture.ledger();
+        assert_eq!(mutations(&ledger), writes);
+        assert_eq!(ledger.rows[CONFIG].value, latest.bytes);
+        ledger.assert_accounting([0; 3]);
+    }
+}
+
+#[tokio::test]
 async fn lost_foreground_abort_reply_is_confirmed_without_mutation_replay() {
     let fixture = Fixture::start_two_copy([0; 3]).await;
     let writer = &fixture.catalog;
@@ -158,6 +205,15 @@ async fn lost_foreground_abort_reply_is_confirmed_without_mutation_replay() {
     assert!(stopped.routes.next.is_none());
     assert_eq!(stopped.routes.aborts, 1);
     assert_eq!(writer.worker_revision(&stopped).await.unwrap(), None);
+
+    // A second upload on this same router was admitted before the abort.
+    // It may confirm the exact successor, but must never try another put.
+    let reads = fixture.ledger().calls.reads;
+    assert_eq!(
+        writer.abandon_pending(pending.revision).await.unwrap(),
+        Some(stopped.revision)
+    );
+    assert!(fixture.ledger().calls.reads > reads);
     {
         let ledger = fixture.ledger();
         assert_eq!(mutations(&ledger), (attempted + 1, committed + 1));

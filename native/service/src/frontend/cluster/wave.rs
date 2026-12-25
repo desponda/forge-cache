@@ -7,6 +7,9 @@ use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::Status;
 
+#[cfg(test)]
+mod disconnect_tests;
+
 #[derive(Clone, Copy)]
 pub(super) enum WaveKind {
     Upload,
