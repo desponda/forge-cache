@@ -67,8 +67,9 @@ single scan checks the length and SHA-256 and records chunk boundaries
 and digests before taking the store writer lock. Under that lock the
 owner resolves the plan against the current index, verifies reused
 stored chunks, and rereads and checks only missing chunks from scratch.
-It syncs missing chunks in groups of up to 4 MiB and 64 chunks, then
-commits the index before acknowledging. A fully unique payload incurs
+It writes missing chunks in groups of up to 4 MiB and 64 chunks, then
+syncs the entire appended extent once. It commits the redb index before
+acknowledging. A fully unique payload incurs
 a full scratch write, a full preparation read, and another read and
 write for segment admission. Deduplication reduces segment writes and
 scratch replay. These counts describe file operations. Page cache,
@@ -81,7 +82,10 @@ toward host memory use. Large reads authenticate the whole object
 before returning bytes, even for a short or empty range. They reread
 and check the intersecting chunks and send frames up to 64 KiB.
 Whole-object verification affects first-byte latency. Use matched
-workloads to measure throughput, tails and resource costs.
+workloads to measure throughput, tails and resource costs. The
+[paired grouped-sync replay](STREAMED_OWNER_COST.md#staged-transaction-group-sync)
+covers serial 16 MiB + 37 byte and 128 MiB uploads, with separate range
+and process-reopen phases.
 
 ## Recover a stopped owner
 
@@ -134,15 +138,14 @@ a large volume's verified unpublished suffix. Reopen can fail before
 auditing if the physical segment and action charges exceed the
 configured quota.
 
-During serving, a failure writing or syncing the segment, or an
-unpublished suffix from interrupted admission, blocks further appends
-until reopen. After an append failure, verified reads can still use
-immutable chunks within the indexed prefix that preceded the failed
-append. A failed or unavailable index still prevents a read.
-redb I/O failures during index mutation fence the index
-and request a restart, including errors before commit. An interrupted
-RPC can still have committed. Check the ledger after strict reopen
-before retrying.
+During serving, a failure after the first append attempt, including a
+failure in the final payload sync, fences reuse and charges the full
+reservation until reopen. A surviving suffix remains unpublished.
+Verified reads can still use the preceding indexed prefix while the
+index is healthy. A redb I/O error during mutation fences the index and
+requests a restart, including errors before commit. A lost reply after a
+successful index commit can leave a complete object. Check the ledger
+after strict reopen before retrying.
 
 ## Roll back to a standard owner
 
@@ -183,3 +186,5 @@ to truncate over committed corruption and successful strict recovery
 and retry at exact quota. Library fixtures cover format separation,
 prepared plans, index failure fencing and recovery checks. These local
 tests leave power-loss durability and sustained mixed-load costs open.
+See [grouped append verification](VERIFICATION.md#grouped-payload-appends)
+for the shared segment transaction and buffered-owner failure cases.

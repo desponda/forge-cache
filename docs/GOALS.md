@@ -8,7 +8,15 @@ In six [Linux ARM64 owner trials](ARM_OWNER.md), runtime CPU selection
 raised four-lane throughput from 5,475 to 9,431 warm reads/s and from
 2,021 to 5,672 duplicate uploads/s. Both builds verified each other's
 stored bytes and action results. The workload fits in page cache. Next
-measure a larger working set and isolate sync time on fresh uploads.
+measure a larger working set.
+
+In six [staged group-sync pairs](STREAMED_OWNER_COST.md#staged-transaction-group-sync),
+one final payload sync per append cut median paired unique-write time
+31.35% at 16 MiB + 37 bytes and 36.67% at 128 MiB. The 128 MiB range read
+slowed in five pairs, by up to 13.53%. These serial trials used one physical
+host. Next isolate the range slowdown and measure writer hold time, foreground
+p99, and writeback on nearly full persistent volumes with concurrent readers.
+Power-loss recovery remains open.
 
 The [shared catalog](QUORUM.md) supports independent routers during
 [online expansion](QUORUM_GROWTH.md). The seven-guest run recovered 24
