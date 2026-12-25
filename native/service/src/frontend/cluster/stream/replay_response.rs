@@ -42,6 +42,29 @@ pub(super) fn stream(
     timed(Box::pin(frames), transfer, deadline)
 }
 
+pub(super) fn buffered(
+    mut data: Bytes,
+    mut offset: u64,
+    transfer: Arc<OwnedSemaphorePermit>,
+    deadline: Instant,
+) -> BoxStream<ReadResponse> {
+    let frames = std::iter::from_fn(move || {
+        if data.is_empty() {
+            return None;
+        }
+        let len = frame_len(offset, data.len() as u64);
+        offset += len as u64;
+        Some(Ok(ReadResponse {
+            data: data.split_to(len),
+        }))
+    });
+    timed(Box::pin(tokio_stream::iter(frames)), transfer, deadline)
+}
+
+fn frame_len(offset: u64, remaining: u64) -> usize {
+    remaining.min(FRAME as u64 - offset % FRAME as u64) as usize
+}
+
 struct Frames {
     spool: Arc<SpoolFile>,
     range: Range<u64>,
@@ -99,8 +122,7 @@ impl Stream for Frames {
         if self.read.is_none() {
             // Align later frames to the checked windows, even after a
             // partial first response. Interior windows need no extra copy.
-            let next = FRAME as u64 - self.range.start % FRAME as u64;
-            let len = (self.range.end - self.range.start).min(next) as usize;
+            let len = frame_len(self.range.start, self.range.end - self.range.start);
             self.read = Some(self.start_read(len, read_frame));
         }
         let read = self.read.as_mut().expect("spool read started");

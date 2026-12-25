@@ -31,6 +31,8 @@ struct Inner {
     max_files: usize,
     max_bytes: u64,
     usage: Mutex<Usage>,
+    #[cfg(test)]
+    files_created: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Clone)]
@@ -97,6 +99,8 @@ impl SpoolLease {
                 root,
                 max_files,
                 max_bytes,
+                #[cfg(test)]
+                files_created: std::sync::atomic::AtomicUsize::new(0),
                 usage: Mutex::new(Usage {
                     files: 0,
                     bytes: 0,
@@ -180,6 +184,13 @@ impl SpoolLease {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn files_created(&self) -> usize {
+        self.inner
+            .files_created
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(crate) fn create(&self, len: u64) -> io::Result<SpoolWriter> {
         self.reserve(len)?.create()
     }
@@ -189,6 +200,10 @@ impl Reservation {
     pub(super) fn create(self) -> io::Result<SpoolWriter> {
         let len = self.bytes;
         let file = temporary(&self.inner.root)?;
+        #[cfg(test)]
+        self.inner
+            .files_created
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(SpoolWriter {
             file,
             reservation: self,

@@ -498,23 +498,29 @@ impl Cluster {
                 metrics.peers[member].read_attempts.add(1);
             }
             let deadline = until.min(Instant::now() + payload_peer_timeout(range.size));
-            match replay_fetch::fetch(
+            match replay_fetch::foreground(
                 peer,
                 range.key,
                 range.size,
                 lease,
                 transfer.clone(),
                 deadline,
-                replay_fetch::Purpose::Foreground,
+                range.start..range.end,
             )
             .await
             {
-                Ok(spool) => {
+                Ok(payload) => {
                     if let Some(metrics) = self.mirror_metrics(group) {
                         metrics.peers[member].read_selected_items.add(1);
                     }
-                    let output =
-                        replay_response::stream(spool, range.start..range.end, transfer, until);
+                    let output = match payload {
+                        replay_fetch::ReadPayload::Spooled(spool) => {
+                            replay_response::stream(spool, range.start..range.end, transfer, until)
+                        }
+                        replay_fetch::ReadPayload::Buffered(bytes) => {
+                            replay_response::buffered(bytes, range.start, transfer, until)
+                        }
+                    };
                     return Ok(Response::new(output));
                 }
                 Err(error) if replay_fetch::is_local_failure(&error) => return Err(error),
