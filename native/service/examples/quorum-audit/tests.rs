@@ -53,12 +53,12 @@ fn configuration() -> Vec<u8> {
     config
 }
 
-fn row(key: &[u8], value: &[u8], version: u64) -> Value {
+fn row(key: &[u8], value: &[u8], modified: u64, version: u64) -> Value {
     json!({
         "key": base64(key),
         "value": base64(value),
-        "create_revision": 1,
-        "mod_revision": version,
+        "create_revision": modified - (version - 1),
+        "mod_revision": modified,
         "version": version,
     })
 }
@@ -67,19 +67,23 @@ fn fixture() -> (Vec<u8>, Value) {
     let config = configuration();
     let fingerprint = Sha256::digest(&config);
     let (blobs, actions) = corpus::expected();
-    let mut rows = vec![row(CONFIG, &config, 1)];
-    for (hash, size) in blobs {
+    let mut rows = vec![row(CONFIG, &config, 54, 1)];
+    // Model 48 publication transactions for 72 blobs, followed by two
+    // consecutive mutations per action. Each transaction also updates usage.
+    for (i, (hash, size)) in blobs.into_iter().enumerate() {
         let key = [BLOB, &hash[..], &size.to_be_bytes()].concat();
-        rows.push(row(&key, &seal(&key, &fingerprint), 1));
+        let i = i as u64;
+        let revision = 55 + if i < 48 { i / 2 } else { i - 24 };
+        rows.push(row(&key, &seal(&key, &fingerprint), revision, 1));
     }
     let mut action_bytes = 0;
-    for ((hash, size), payload) in actions {
+    for (i, ((hash, size), payload)) in actions.into_iter().enumerate() {
         let key = [ACTION, &hash[..], &size.to_be_bytes()].concat();
-        rows.push(row(&key, &seal(&key, &payload), 2));
+        rows.push(row(&key, &seal(&key, &payload), 104 + 2 * i as u64, 2));
         action_bytes += payload.len() as u64;
     }
     let usage = [72, 24, action_bytes].map(u64::to_be_bytes).concat();
-    rows.push(row(USAGE, &seal(USAGE, &usage), 150));
+    rows.push(row(USAGE, &seal(USAGE, &usage), 150, 97));
     let document = json!({
         "header": {"cluster_id": 101, "member_id": 202, "revision": 150, "raft_term": 5},
         "count": rows.len(),
@@ -158,6 +162,35 @@ fn exact_snapshot_accepts_both_omitted_and_explicit_zero_leases() {
 }
 
 #[test]
+fn usage_and_config_revisions_fence_every_published_row() {
+    let (config, valid) = fixture();
+    let mut stale_usage = valid.clone();
+    stale_usage["kvs"][97]["mod_revision"] = json!(149);
+    stale_usage["kvs"][97]["version"] = json!(96);
+    rejects(&config, &stale_usage, "newer than the usage revision");
+
+    let mut late_blob = valid.clone();
+    late_blob["header"]["revision"] = json!(151);
+    late_blob["kvs"][1]["create_revision"] = json!(151);
+    late_blob["kvs"][1]["mod_revision"] = json!(151);
+    rejects(&config, &late_blob, "newer than the usage revision");
+
+    let mut wrong_origin = valid.clone();
+    wrong_origin["kvs"][97]["create_revision"] = json!(55);
+    wrong_origin["kvs"][97]["version"] = json!(96);
+    rejects(
+        &config,
+        &wrong_origin,
+        "configuration and usage creation revisions",
+    );
+
+    let mut early_blob = valid;
+    early_blob["kvs"][1]["create_revision"] = json!(54);
+    early_blob["kvs"][1]["mod_revision"] = json!(54);
+    rejects(&config, &early_blob, "created before or with the catalog");
+}
+
+#[test]
 fn incomplete_extra_malformed_and_wrong_cluster_snapshots_fail() {
     let (config, valid) = fixture();
     let mut document = valid.clone();
@@ -176,6 +209,7 @@ fn incomplete_extra_malformed_and_wrong_cluster_snapshots_fail() {
     document["kvs"][1] = row(
         b"/forge/v1/x/readonly",
         &seal(b"/forge/v1/x/readonly", b""),
+        55,
         1,
     );
     rejects(&config, &document, "unexpected catalog key prefix");
@@ -200,17 +234,22 @@ fn misbound_config_receipts_and_action_values_fail_even_with_valid_checksums() {
     rejects(&bad_config, &valid, "configuration checksum");
     let digest = Sha256::digest(&bad_config[..body_len]);
     bad_config[body_len..].copy_from_slice(&digest);
-    document["kvs"][0] = row(CONFIG, &bad_config, 1);
+    document["kvs"][0] = row(CONFIG, &bad_config, 54, 1);
     rejects(&config, &document, "configuration differs");
 
     let blob_key = encoded(&valid["kvs"][1], "key", 60).unwrap();
     document = valid.clone();
-    document["kvs"][1] = row(&blob_key, &seal(&blob_key, &[0; 32]), 1);
+    document["kvs"][1] = row(&blob_key, &seal(&blob_key, &[0; 32]), 55, 1);
     rejects(&config, &document, "blob fingerprint");
     let mut wrong_size = blob_key.clone();
     let last = wrong_size.last_mut().unwrap();
     *last ^= 1;
-    document["kvs"][1] = row(&wrong_size, &seal(&wrong_size, &Sha256::digest(&config)), 1);
+    document["kvs"][1] = row(
+        &wrong_size,
+        &seal(&wrong_size, &Sha256::digest(&config)),
+        55,
+        1,
+    );
     rejects(
         &config,
         &document,
@@ -219,7 +258,7 @@ fn misbound_config_receipts_and_action_values_fail_even_with_valid_checksums() {
 
     document = valid.clone();
     document["kvs"][1]["version"] = json!(2);
-    document["kvs"][1]["mod_revision"] = json!(2);
+    document["kvs"][1]["mod_revision"] = json!(56);
     rejects(&config, &document, "immutable catalog key");
     document = valid.clone();
     document["kvs"][1]["lease"] = json!(5);
@@ -232,14 +271,14 @@ fn misbound_config_receipts_and_action_values_fail_even_with_valid_checksums() {
     let mut value = encoded(&valid["kvs"][73], "value", MAX_CONFIG).unwrap();
     *value.last_mut().unwrap() ^= 1;
     document = valid.clone();
-    document["kvs"][73] = row(&key, &value, 2);
+    document["kvs"][73] = row(&key, &value, 104, 2);
     rejects(&config, &document, "record checksum");
-    document["kvs"][73] = row(&key, &seal(&key, &value[33..]), 2);
+    document["kvs"][73] = row(&key, &seal(&key, &value[33..]), 104, 2);
     rejects(&config, &document, "final committed result");
 
     document = valid;
     let usage = [72u64, 24, 1000].map(u64::to_be_bytes).concat();
-    document["kvs"][97] = row(USAGE, &seal(USAGE, &usage), 150);
+    document["kvs"][97] = row(USAGE, &seal(USAGE, &usage), 150, 97);
     rejects(&config, &document, "usage does not match");
 }
 
@@ -250,20 +289,25 @@ fn post_race_fixture() -> (Vec<u8>, Value) {
     let fingerprint = Sha256::digest(&config);
     let rows = document["kvs"].as_array_mut().unwrap();
     rows.pop();
-    for (hash, size) in new_blobs {
+    for (i, (hash, size)) in new_blobs.into_iter().enumerate() {
         let key = [BLOB, &hash[..], &size.to_be_bytes()].concat();
-        rows.push(row(&key, &seal(&key, &fingerprint), 1));
+        rows.push(row(&key, &seal(&key, &fingerprint), 151 + i as u64, 1));
     }
     let mut action_bytes = 5620;
     for ((hash, size), action) in race {
         let key = [ACTION, &hash[..], &size.to_be_bytes()].concat();
         let payload = &action.candidates[action.round % 2];
         action_bytes += payload.len() as u64;
-        rows.push(row(&key, &seal(&key, payload), 3));
+        rows.push(row(
+            &key,
+            &seal(&key, payload),
+            225 + 3 * action.round as u64,
+            3,
+        ));
     }
     assert_eq!(action_bytes, 7493);
     let usage = [144, 32, action_bytes].map(u64::to_be_bytes).concat();
-    rows.push(row(USAGE, &seal(USAGE, &usage), 246));
+    rows.push(row(USAGE, &seal(USAGE, &usage), 246, 193));
     document["count"] = json!(rows.len());
     document["header"]["revision"] = json!(246);
     (config, document)
@@ -288,7 +332,8 @@ fn post_race_snapshot_requires_exact_rows_and_winner_values() {
     let key = encoded(&snapshot["kvs"][race_index], "key", 60).unwrap();
     let wrong = encoded(&snapshot["kvs"][race_index + 1], "value", MAX_CONFIG).unwrap();
     mutated = snapshot.clone();
-    mutated["kvs"][race_index] = row(&key, &seal(&key, &wrong[33..]), 3);
+    let modified = number(&snapshot["kvs"][race_index], "mod_revision").unwrap();
+    mutated["kvs"][race_index] = row(&key, &seal(&key, &wrong[33..]), modified, 3);
     assert!(check(&mutated).unwrap_err().contains("either exact winner"));
 
     mutated = snapshot.clone();

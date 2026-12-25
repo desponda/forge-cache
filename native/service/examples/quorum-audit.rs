@@ -98,7 +98,10 @@ fn audit(snapshot: &[u8], expected_config: &[u8], post_race: bool) -> Result<Val
 
     let mut seen = BTreeSet::new();
     let mut counted = [0u64; 3];
+    let mut config_origin = None;
     let mut usage = None;
+    let mut earliest_publication = revision;
+    let mut latest_publication = 0;
     let mut winners = [0; corpus::RACE_ROUNDS];
     for row in rows {
         let key = encoded(row, "key", BLOB.len() + 40)?;
@@ -127,6 +130,7 @@ fn audit(snapshot: &[u8], expected_config: &[u8], post_race: bool) -> Result<Val
             if value != expected_config {
                 return Err("catalog configuration differs from the canonical file".into());
             }
+            config_origin = Some(create);
             continue;
         }
         let payload = format::payload(&key, &value)?;
@@ -140,8 +144,12 @@ fn audit(snapshot: &[u8], expected_config: &[u8], post_race: bool) -> Result<Val
             if !fields.is_empty() {
                 return Err("invalid usage record length".into());
             }
-            usage = Some(counters);
-        } else if let Some(suffix) = key.strip_prefix(BLOB) {
+            usage = Some((create, modified, counters));
+            continue;
+        }
+        earliest_publication = earliest_publication.min(create);
+        latest_publication = latest_publication.max(modified);
+        if let Some(suffix) = key.strip_prefix(BLOB) {
             let digest = format::digest_key(suffix)?;
             if !blobs.remove(&digest) {
                 return Err("unexpected blob digest or declared size".into());
@@ -181,10 +189,22 @@ fn audit(snapshot: &[u8], expected_config: &[u8], post_race: bool) -> Result<Val
     if !seen.contains(CONFIG) || !blobs.is_empty() || !actions.is_empty() || !races.is_empty() {
         return Err("missing expected configuration, blob or action keys".into());
     }
-    if usage != Some(counted) {
+    let (usage_origin, usage_revision, counters) = usage.ok_or("missing catalog usage row")?;
+    if counters != counted {
         return Err(
             "usage does not match the observed catalog counts or logical action bytes".into(),
         );
+    }
+    // Bootstrap creates CONFIG and usage together. Every later publication
+    // updates usage in the same transaction as the receipt or action row.
+    if config_origin != Some(usage_origin) {
+        return Err("configuration and usage creation revisions differ".into());
+    }
+    if earliest_publication <= usage_origin {
+        return Err("publication was created before or with the catalog".into());
+    }
+    if latest_publication > usage_revision {
+        return Err("publication is newer than the usage revision".into());
     }
     let mut receipt = json!({
         "revision": revision,

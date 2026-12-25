@@ -511,12 +511,10 @@ fn stop(service: &mut Service) {
     assert!(exit.status.success(), "{exit:?}");
 }
 
-fn refused(phase: &str, result: Result<Digests, Status>, wrong: bool) {
+fn refused(phase: &str, result: Result<Digests, Status>) {
     let error = result.expect_err(phase);
-    let code = error.code();
     assert!(
-        matches!(code, Code::Unavailable | Code::DeadlineExceeded)
-            || wrong && matches!(code, Code::FailedPrecondition | Code::DataLoss),
+        matches!(error.code(), Code::Unavailable | Code::DeadlineExceeded),
         "{phase}: {error}"
     );
 }
@@ -595,8 +593,6 @@ async fn catalog_readiness_requires_two_available_pinned_owners() {
         [probe_digest()]
     );
 
-    stop(&mut owners[1]);
-    let two_down = probe(&router).await;
     let replacement = root.store("wrong-owner").unwrap();
     let mut wrong = root
         .start(root.owner(&replacement, owner_ports[2]), START)
@@ -609,10 +605,19 @@ async fn catalog_readiness_requires_two_available_pinned_owners() {
             .digests,
         [probe_digest()]
     );
-    // This router has never served a read, so it cannot reuse connections
-    // or positive presence evidence from before the replacement.
-    let wrong_identity = probe(&cold_router).await;
+    // Both correctly pinned owners remain responsive. An ordinary missing
+    // third owner is tolerable, but a third owner with the wrong pin is fatal.
+    let (live_first, live_second) = tokio::join!(pin(&owners[0]), pin(&owners[1]));
+    assert_eq!([live_first, live_second], [first_pin, second_pin]);
+    // The cold router has no cached connections or cooldown on that port.
+    let wrong_identity = probe(&cold_router)
+        .await
+        .expect_err("two healthy owners must not mask a wrong storage member");
+    assert_eq!(wrong_identity.code(), Code::Unavailable);
+    assert_eq!(wrong_identity.message(), "wrong storage member");
     stop(&mut wrong);
+    stop(&mut owners[1]);
+    let two_down = probe(&router).await;
     stop(&mut owners[0]);
     let three_down = probe(&router).await;
 
@@ -632,7 +637,6 @@ async fn catalog_readiness_requires_two_available_pinned_owners() {
     stop(&mut cold_router);
     metadata.tasks.shutdown().await;
 
-    refused("two stopped pinned owners", two_down, false);
-    refused("all pinned owners stopped", three_down, false);
-    refused("wrong pin plus only one valid owner", wrong_identity, true);
+    refused("two stopped pinned owners", two_down);
+    refused("all pinned owners stopped", three_down);
 }
