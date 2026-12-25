@@ -394,9 +394,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             guest::router();
             return frontend::cluster::health(dir).await;
         }
-        [_, cmd, dir] if cmd == "guest-router" => {
+        [_, cmd, dir, count @ ..] if cmd == "guest-router" => {
+            let groups = guest::layout(count)?;
             guest::router();
-            return frontend::cluster::run(dir, 19000, &["19101,19102,19103".to_owned()]).await;
+            return frontend::cluster::run(dir, 19000, &groups).await;
         }
         [_, cmd, ..] if cmd.starts_with("guest-") => return Err("invalid guest command".into()),
         _ => {}
@@ -617,10 +618,10 @@ async fn serve_owner(
     let bind = std::net::Ipv4Addr::LOCALHOST;
     #[cfg(feature = "guest-lab")]
     let bind = if guest_owner {
-        if policy.is_some() || local_verify || prefill || inventory_port.is_some() {
+        if policy.is_some() || local_verify || inventory_port.is_some() {
             return Err("expected a standard guest owner".into());
         }
-        guest::owner(port).ok_or("expected guest port 19101 through 19103")?
+        guest::owner(port).ok_or("expected guest port 19101 through 19112")?
     } else {
         bind
     };
