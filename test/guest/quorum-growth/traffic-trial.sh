@@ -71,7 +71,7 @@ growth_traffic_trial() {
     if [ "$traffic_cohort" = present ]; then
         # Replay the immutable fixtures under prepare, then audit every
         # destination byte and pin before the measurement begins.
-        probe traffic-prestage seed 0 160
+        probe traffic-prestage restage 0 160
         launch_direct traffic-prestaged 0 160
         complete traffic-prestaged 120 4096
         direct_receipt traffic-prestaged 0 160 84 route-pending
