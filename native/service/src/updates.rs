@@ -185,6 +185,8 @@ impl Queue {
                         pending.draining = true;
                         break Turn(self);
                     }
+                    #[cfg(test)]
+                    fallback_commit_replies::before_follower_wait();
                     pending = self.changed.wait(pending).map_err(|_| unavailable())?;
                 }
             };
@@ -236,6 +238,8 @@ impl Queue {
         let (Backend::Standard(owner), [input]) = (db, inputs) else {
             return Err(unavailable());
         };
+        #[cfg(test)]
+        fallback_commit_replies::before_singleton(input);
         Ok(vec![owner.put_input(input)])
     }
 
@@ -681,6 +685,8 @@ mod tests {
 
 #[cfg(test)]
 mod dispatch_wake_oracle;
+#[cfg(test)]
+mod fallback_commit_replies;
 #[cfg(test)]
 mod first_wave;
 
