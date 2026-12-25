@@ -10,10 +10,16 @@ fail() { printf 'QUORUM_GROWTH_FAIL %s\n' "$*" >&2; exit 1; }
 
 # In guest mode a separate launcher supervises owner and voter lifetimes.
 # Its control VM can only reach the fixed lab links.
+repair=0
+magic=666f7267652d636174616c6f672d636f6e6669672d763100
 case "$#:${1:-}" in
     0:) remote=0 prefix= first_voter=127.0.0.1 abort_count=0200000000000000 ;;
     1:guest) remote=1 prefix=guest- first_voter=198.51.100.2 abort_count=0000000000000000 ;;
-    *) fail 'usage: sh run.sh [guest]' ;;
+    1:repair)
+        remote=0 repair=1 prefix= first_voter=127.0.0.1 abort_count=0000000000000000
+        magic=666f7267652d636174616c6f672d636f6e6669672d326100
+        ;;
+    *) fail 'usage: sh run.sh [guest|repair]' ;;
 esac
 [ -r /proc/uptime ] || fail 'expected Linux procfs'
 awk '$2 == "/data" {
@@ -146,6 +152,11 @@ trap 'fail "received a termination signal"' HUP INT TERM
 launch() {
     launch_name=$1 launch_cap=$2
     shift 2
+    # Only catalog participants use the opt-in policy. Keep it out of
+    # owner, client, and etcd environments.
+    if [ "$repair" = 1 ] && [ "$1" = /host/forge-service ]; then
+        case "$2" in quorum-*) set -- env FORGE_MIRROR_ACKS=2 "$@" ;; esac
+    fi
     [ ! -e "$jobs/$launch_name" ] || fail "duplicate job $launch_name"
     mkfifo "$out/$launch_name.out.pipe" "$out/$launch_name.err.pipe"
     interrupted=0
@@ -328,9 +339,9 @@ bootstrap_pins() {
     [ -f "$config" ] && [ ! -L "$config" ] && [ "$(wc -c <"$config")" -eq 205 ] ||
         fail 'invalid initial CONFIG size'
     bootstrap_hex=$(record_hex "$config") || fail 'cannot read bootstrap config'
-    printf '%s\n' "$bootstrap_hex" | awk '
+    printf '%s\n' "$bootstrap_hex" | awk -v magic="$magic" '
         function at(off, len) { return substr($0, 2 * off + 1, 2 * len) }
-        length($0) == 410 && at(0, 24) == "666f7267652d636174616c6f672d636f6e6669672d763100" &&
+        length($0) == 410 && at(0, 24) == magic &&
         at(32, 8) == "0100000000000000" && at(70, 1) == "01" &&
         at(71, 2) == "9d4a" && at(105, 2) == "9e4a" && at(139, 2) == "9f4a" {
             printf "\"%s\",\"%s\",\"%s\"\n", at(73, 32), at(107, 32), at(141, 32)
@@ -511,6 +522,13 @@ complete init 30 4096
 bootstrap_pins
 start_router router-a-initial "$router_a"
 start_router router-b-initial "$router_b"
+if [ "$repair" = 1 ]; then
+    . /host/faults.sh
+    . /host/debt.sh
+    . /host/repair.sh
+    repair_trial
+    exit 0
+fi
 probe seed seed 0 160
 probe verify-seed verify 0 160
 if [ "$remote" = 0 ]; then
