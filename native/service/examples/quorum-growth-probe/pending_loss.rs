@@ -20,7 +20,7 @@ use std::{
 use tokio::time::timeout;
 use tonic::{Request, transport::Endpoint};
 
-const USAGE: &str = "pending-loss trigger|continue|audit batch-first|stream-first|guest-batch-first|guest-stream-first ROUTER_A ROUTER_B BEFORE_STATUS [AFTER_STATUS]";
+const USAGE: &str = "pending-loss trigger|continue|audit|final batch-first|stream-first|guest-batch-first|guest-stream-first ROUTER_A ROUTER_B BEFORE_STATUS [AFTER_STATUS]";
 const SEED: u64 = 255;
 const FIRST: u64 = 256;
 const COUNT: usize = 6;
@@ -56,6 +56,7 @@ enum Phase {
     Trigger,
     Continue(PathBuf),
     Audit(PathBuf),
+    Final(PathBuf),
 }
 
 #[derive(Debug)]
@@ -85,6 +86,7 @@ impl Options {
             ("trigger", []) => Phase::Trigger,
             ("continue", [path]) if !path.is_empty() => Phase::Continue(PathBuf::from(*path)),
             ("audit", [path]) if !path.is_empty() => Phase::Audit(PathBuf::from(*path)),
+            ("final", [path]) if !path.is_empty() => Phase::Final(PathBuf::from(*path)),
             _ => return Err(failure(USAGE).into()),
         };
         let ports = router_ports(a, b)?;
@@ -118,7 +120,17 @@ fn status(path: &Path) -> Result<Value> {
     if bytes.len() > STATUS_LIMIT {
         return Err(failure("quorum-status receipt exceeds the capture limit").into());
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    parse_status(&bytes)
+}
+
+fn parse_status(bytes: &[u8]) -> Result<Value> {
+    let json = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let parsed: Value = serde_json::from_slice(json)?;
+    // The CLI emits compact serde_json. Round-trip to reject duplicate keys.
+    if serde_json::to_vec(&parsed)?.as_slice() != json {
+        return Err(failure("expected one compact quorum-status receipt").into());
+    }
+    Ok(parsed)
 }
 
 fn revision(status: &Value) -> Result<i64> {
@@ -153,6 +165,19 @@ fn check_after(before: i64, after: &Value, objects: usize) -> Result<i64> {
             "expected one abort on the original placement: {after}"
         ))
         .into());
+    }
+    Ok(rev)
+}
+
+fn check_committed(before: i64, committed: &Value) -> Result<i64> {
+    let rev = revision(committed)?;
+    let expected = json!({
+        "state": "active", "revision": rev, "generation": 2, "groups": [SOURCE, TARGET],
+        "aborts": 1, "destination": null, "weight": null, "worker_revision": null,
+        "repairs": 0, "acks": 2, "objects": 1 + COUNT, "actions": 1,
+    });
+    if rev <= before || committed != &expected {
+        return Err(failure(format!("unexpected committed placement: {committed}")).into());
     }
     Ok(rev)
 }
@@ -235,6 +260,27 @@ async fn verify_stream(
         Ok(())
     })
     .await?
+}
+
+async fn verify_write_status(
+    client: &mut ByteStreamClient<tonic::transport::Channel>,
+    record: &Record,
+) -> Result<()> {
+    let mut request = Request::new(QueryWriteStatusRequest {
+        resource_name: record.upload(),
+    });
+    request.set_timeout(RPC);
+    let reply = timeout(RPC, client.query_write_status(request))
+        .await??
+        .into_inner();
+    if !reply.complete || reply.committed_size != record.digest.size_bytes {
+        return Err(failure(format!(
+            "incomplete or mis-sized ByteStream status for {}",
+            record.digest.hash
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 async fn transfer(
@@ -339,20 +385,9 @@ async fn audit(
         })?;
     }
     for record in records.iter().skip(Protocol::Stream.offset()).step_by(2) {
-        let mut request = Request::new(QueryWriteStatusRequest {
-            resource_name: record.upload(),
-        });
-        request.set_timeout(RPC);
-        let reply = timeout(RPC, stream.query_write_status(request))
-            .await??
-            .into_inner();
-        if !reply.complete || reply.committed_size != record.digest.size_bytes {
-            return Err(failure(format!(
-                "secondary router returned incomplete ByteStream status for {}",
-                record.digest.hash
-            ))
-            .into());
-        }
+        verify_write_status(&mut stream, record)
+            .await
+            .map_err(|err| failure(format!("pending-loss secondary upload status: {err}")))?;
     }
     emit(json!({
         "event": "summary", "mode": "pending-loss", "phase": "audit",
@@ -362,6 +397,54 @@ async fn audit(
         "aborts": 1, "acks": 2, "repairs": 0, "source_ports": SOURCE, "source_owner_ids": pins,
         "first": SEED, "count": 1 + COUNT, "source_copies": 3 * (1 + COUNT),
         "secondary_verified_bytes": (1 + COUNT) * BYTES, "passed": true,
+    }))
+}
+
+async fn verify_committed_router(
+    port: u16,
+    records: &[Record; COUNT],
+    seed: &Record,
+) -> Result<()> {
+    let mut stream = stream_client(port).await?;
+    for (offset, record) in std::iter::once(seed).chain(records).enumerate() {
+        verify_stream(&mut stream, record).await.map_err(|err| {
+            failure(format!(
+                "router {port} final read ID {}: {err}",
+                SEED + offset as u64
+            ))
+        })?;
+        // The status is digest-scoped. Include objects written through batch.
+        verify_write_status(&mut stream, record)
+            .await
+            .map_err(|err| {
+                failure(format!(
+                    "router {port} final upload status ID {}: {err}",
+                    SEED + offset as u64
+                ))
+            })?;
+    }
+    Ok(())
+}
+
+async fn verify_committed(
+    options: &Options,
+    records: &[Record; COUNT],
+    before: i64,
+    committed: i64,
+) -> Result<()> {
+    let [a, b] = options.ports;
+    let seed = Record::new(SEED);
+    tokio::try_join!(
+        verify_committed_router(a, records, &seed),
+        verify_committed_router(b, records, &seed),
+    )?;
+    let checks = options.ports.len() * (1 + COUNT);
+    emit(json!({
+        "event": "summary", "mode": "pending-loss", "phase": "final",
+        "router_ports": options.ports, "first_protocol": options.first.name(),
+        "pending_revision": before, "committed_revision": committed,
+        "first": SEED, "count": 1 + COUNT, "verified_routes": checks,
+        "verified_bytes": checks * BYTES, "verified_write_statuses": checks, "passed": true,
     }))
 }
 
@@ -378,6 +461,10 @@ pub(super) async fn run(options: Options) -> Result<()> {
             Phase::Audit(path) => {
                 let after = check_after(before, &status(path)?, 1 + COUNT)?;
                 audit(&options, &records, before, after).await
+            }
+            Phase::Final(path) => {
+                let committed = check_committed(before, &status(path)?)?;
+                verify_committed(&options, &records, before, committed).await
             }
         }
     })
@@ -425,13 +512,53 @@ mod tests {
     }
 
     #[test]
+    fn requires_the_full_committed_catalog_after_retry() {
+        let committed = json!({
+            "aborts":1, "acks":2, "actions":1, "destination":null, "generation":2,
+            "groups":[[19101,19102,19103],[19104,19105,19106]], "objects":7,
+            "repairs":0, "revision":15, "state":"active", "weight":null, "worker_revision":null,
+        });
+        assert_eq!(check_committed(5, &committed).unwrap(), 15);
+        assert!(check_committed(15, &committed).is_err());
+        for (field, value) in [
+            (
+                "groups",
+                json!([[19101, 19102, 19103], [19105, 19104, 19106]]),
+            ),
+            ("destination", json!([19104, 19105, 19106])),
+            ("weight", json!(1)),
+            ("worker_revision", json!(14)),
+            ("repairs", json!(1)),
+        ] {
+            let mut wrong = committed.clone();
+            wrong[field] = value;
+            assert!(
+                check_committed(5, &wrong).is_err(),
+                "accepted wrong {field}"
+            );
+        }
+        let mut missing = committed.clone();
+        missing.as_object_mut().unwrap().remove("worker_revision");
+        assert!(check_committed(5, &missing).is_err());
+    }
+
+    #[test]
+    fn rejects_a_duplicate_status_field() {
+        assert!(parse_status(br#"{"revision":5,"revision":15}"#).is_err());
+        assert_eq!(
+            parse_status(b"{\"revision\":15}\n").unwrap(),
+            json!({"revision":15})
+        );
+    }
+
+    #[test]
     fn accepts_only_the_fixed_workload_and_disjoint_router_ports() {
         assert!(cohort().is_ok());
         let parsed =
             Options::parse(&["trigger", "batch-first", "19000", "19001", "before"]).unwrap();
         assert_eq!(parsed.first, Protocol::Batch);
         assert!(matches!(parsed.phase, Phase::Trigger));
-        for phase in ["continue", "audit"] {
+        for phase in ["continue", "audit", "final"] {
             assert!(
                 Options::parse(&[phase, "stream-first", "19000", "19001", "before", "after"])
                     .is_ok()

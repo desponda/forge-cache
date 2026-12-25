@@ -11,20 +11,28 @@ loss_status() {
 loss_probe() {
     phase=$1
     shift
-    launch "loss-$phase" 4096 /host/quorum-growth-probe pending-loss "$phase" "$loss_order" \
+    loss_job=loss-$phase
+    if [ "$phase" = final ]; then loss_job=loss-final-probe; fi
+    launch "$loss_job" 4096 /host/quorum-growth-probe pending-loss "$phase" "$loss_order" \
         "$router_a" "$router_b" "$out/loss-before.out" "$@"
-    complete "loss-$phase" 105 4096
-    receipt=$out/loss-$phase.out
+    complete "$loss_job" 105 4096
+    receipt=$out/$loss_job.out
     [ "$(line_count "$receipt")" = 1 ] &&
         grep -F '"schema":"forge-quorum-growth-probe-v1"' "$receipt" |
         grep -F '"mode":"pending-loss"' | grep -F "\"phase\":\"$phase\"" |
         grep -F "\"first_protocol\":\"${loss_order%-first}\"" |
         grep -E "\"pending_revision\":$pending_revision[,}]" |
         grep -F '"passed":true' >/dev/null || fail "missing $phase receipt"
-    if [ "$phase" != trigger ]; then
-        grep -Eq "\"active_revision\":$active_revision[,}]" "$receipt" ||
-            fail "changed abort revision at $phase"
-    fi
+    case "$phase" in
+        continue|audit)
+            grep -Eq "\"active_revision\":$active_revision[,}]" "$receipt" ||
+                fail "changed abort revision at $phase"
+            ;;
+        final)
+            grep -Eq "\"committed_revision\":$committed_revision[,}]" "$receipt" ||
+                fail 'final status disagrees with committed CONFIG'
+            ;;
+    esac
     mark "pending_loss order=$loss_order phase=$phase"
 }
 
@@ -87,19 +95,15 @@ pending_loss() {
     abort_count=0100000000000000
     snapshot_config route-committed
     route_pins route-committed committed
-    [ "$(cat "$out/route-committed.revision")" -gt "$active_revision" ] ||
+    committed_revision=$(cat "$out/route-committed.revision")
+    [ "$committed_revision" -gt "$active_revision" ] ||
         fail 'growth did not advance CONFIG after abort'
     [ "$(sed -n '1,2p' "$out/route-pending.pins")" = "$(sed -n '1,2p' "$out/route-committed.pins")" ] ||
         fail 'retry changed the owner pins'
     direct_probe direct-all 255 7 7
     probe verify-seed verify 255 1
     loss_status loss-final
-    grep -F '"state":"active"' "$out/loss-final.out" |
-        grep -E '"generation":2[,}]' | grep -E '"acks":2[,}]' |
-        grep -E '"objects":7[,}]' | grep -E '"actions":1[,}]' |
-        grep -E '"aborts":1[,}]' | grep -E '"repairs":0[,}]' |
-        grep -E "\"revision\":$(cat "$out/route-committed.revision")[,}]" >/dev/null ||
-        fail 'wrong catalog state after retry'
+    loss_probe final "$out/loss-final.out"
 
     stop_server router-a-restored TERM 0
     stop_server router-b-restored TERM 0

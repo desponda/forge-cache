@@ -64,6 +64,8 @@ const USAGE: &str = "usage: quorum-growth-probe seed|verify|traffic|restage ROUT
     resends only the CAS payload and checks both routes again.\n\
     Outage uses fresh IDs 256 through 263 after\n\
     one equal-weight append, with a 90-second workload deadline.\n\
+    Pending-loss phases are trigger, continue, audit and final. Final checks\n\
+    the committed status and all seven payloads and upload statuses on both routers.\n\
     Deadlines are 4 seconds per connection, 10 seconds per RPC and 600 seconds\n\
     for the workload. The collector must drain stdout. Confirm catalog identity\n\
     separately.";
