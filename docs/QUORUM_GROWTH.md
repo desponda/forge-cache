@@ -218,12 +218,17 @@ later publications. Of the 160 seeds, 84 moved (11,010,048 logical bytes).
 Generation 2 survived a cold boot of every guest with the same bootstrap,
 CONFIG revision 418, 256 objects and 256 actions. Both fresh routers
 verified every item (512 routes). Direct verification checked 768 active
-copies including 128 items placed on the incoming group. The three
-guest networks recorded 1,262,004 sends across both phases with no drops
-or retries in the host bridge. The loopback drill separately verified
-cancellation with an unavailable destination and stale abort rejection.
-These measures establish ordering and recovery in this fixture. Bridge
-sends do not measure device writes or independent network loss.
+copies including 128 items placed on the incoming group. The loopback
+drill separately verified cancellation with an unavailable destination
+and stale abort rejection.
+
+The ten-guest run is historical evidence. A clean checkout provides the
+guest programs, assertions and topology. Repeating that run requires an
+external launcher and guest images. The original host bridge counted
+1,262,004 sends across both phases with no retries or drops. That count
+cannot be reproduced independently from this checkout and is excluded
+from the verification criteria. It measures neither device I/O nor
+network loss across physical hosts.
 
 Sustained growth under contention, independent host loss, storage costs,
 and recovery at scale remain open [production gates](PRODUCTION.md).
