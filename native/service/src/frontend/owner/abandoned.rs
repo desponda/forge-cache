@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use std::{convert::Infallible, net::Ipv4Addr, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    sync::{OwnedSemaphorePermit, mpsc},
     task::JoinSet,
     time::timeout,
 };
