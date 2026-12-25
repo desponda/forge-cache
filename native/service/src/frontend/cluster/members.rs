@@ -2,6 +2,8 @@
 //! snapshot lets live single-object repair share the same member fence.
 use super::{Frontend, Ports, connect, layout, manifest, placement::Placement, read_layout};
 use crate::{api, frontend::CapabilitiesClient, incoming};
+use forge_service::store::LARGE_OBJECT_LIMIT;
+use hyper::header::HeaderValue;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
@@ -17,6 +19,56 @@ const FILE: &str = "members.v1";
 const MAGIC: &[u8] = b"forge-members-v1\0";
 const GROWN: &[u8] = b"forge-members-v2\0";
 const MAX_BYTES: usize = 1024;
+
+async fn capabilities(peer: &Frontend) -> Result<tonic::Response<api::ServerCapabilities>> {
+    let mut client = CapabilitiesClient::new(peer.unary_channel()?).max_decoding_message_size(4096);
+    Ok(tokio::time::timeout(
+        Duration::from_secs(3),
+        client.get_capabilities(api::GetCapabilitiesRequest::default()),
+    )
+    .await??)
+}
+
+fn verify_large_member(
+    pin: &HeaderValue,
+    response: &tonic::Response<api::ServerCapabilities>,
+) -> Result<()> {
+    let identities = response.metadata().get_all(incoming::REPLICA);
+    let mut identities = identities.iter();
+    if identities.next().map(|id| id.as_encoded_bytes()) != Some(pin.as_bytes())
+        || identities.next().is_some()
+    {
+        return Err("large owner identity mismatch".into());
+    }
+    if response
+        .get_ref()
+        .cache_capabilities
+        .as_ref()
+        .map(|cas| cas.max_cas_blob_size_bytes)
+        != Some(LARGE_OBJECT_LIMIT as i64)
+    {
+        return Err("large owner must advertise the exact large CAS blob limit".into());
+    }
+    Ok(())
+}
+
+pub(super) async fn require_large_members(peers: &[[Frontend; 3]]) -> Result<()> {
+    if peers.is_empty() || peers.len() > super::placement::MAX_GROUPS {
+        return Err("invalid large owner group count".into());
+    }
+    for (position, peer) in peers.iter().flatten().enumerate() {
+        require_large_member(peer)
+            .await
+            .map_err(|error| format!("large owner at position {}: {error}", position + 1))?;
+    }
+    Ok(())
+}
+
+async fn require_large_member(peer: &Frontend) -> Result<()> {
+    // Check the returned identity as well as sending the pin with the request.
+    let pin = peer.replica.as_ref().ok_or("owner is not pinned")?;
+    verify_large_member(pin, &capabilities(peer).await?)
+}
 
 pub(super) fn lock(dir: &Path, shared: bool) -> Result<File> {
     let path = dir.join("placement.v1");
@@ -62,13 +114,7 @@ impl Members {
         let mut ids = Vec::new();
         for group in connect(ports.to_vec())? {
             for peer in group {
-                let mut client =
-                    CapabilitiesClient::new(peer.unary_channel()?).max_decoding_message_size(4096);
-                let response = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    client.get_capabilities(api::GetCapabilitiesRequest::default()),
-                )
-                .await??;
+                let response = capabilities(&peer).await?;
                 let id = response
                     .metadata()
                     .get(incoming::REPLICA)
@@ -322,6 +368,65 @@ mod tests {
 
     const BASE: [Ports; 1] = [[9101, 9102, 9103]];
     const EXPANDED: [Ports; 2] = [BASE[0], [9201, 9202, 9203]];
+
+    #[test]
+    fn large_capability_requires_one_matching_identity() {
+        let pin = incoming::member_header(&[1; 32]);
+        let mut response = large_capabilities(Some(LARGE_OBJECT_LIMIT as i64));
+        assert!(verify_large_member(&pin, &response).is_err());
+
+        let wrong = incoming::member_header(&[2; 32]);
+        response.metadata_mut().insert(
+            incoming::REPLICA,
+            tonic::metadata::MetadataValue::try_from(wrong.as_bytes()).unwrap(),
+        );
+        assert!(verify_large_member(&pin, &response).is_err());
+
+        let identity = tonic::metadata::MetadataValue::try_from(pin.as_bytes()).unwrap();
+        response
+            .metadata_mut()
+            .insert(incoming::REPLICA, identity.clone());
+        assert!(verify_large_member(&pin, &response).is_ok());
+        response.metadata_mut().append(incoming::REPLICA, identity);
+        assert!(verify_large_member(&pin, &response).is_err());
+    }
+
+    #[test]
+    fn large_capability_requires_the_exact_advertised_limit() {
+        let pin = incoming::member_header(&[1; 32]);
+        let limit = LARGE_OBJECT_LIMIT as i64;
+        let standard = forge_service::store::OBJECT_LIMIT as i64;
+        for max in [
+            None,
+            Some(0),
+            Some(-1),
+            Some(standard),
+            Some(limit - 1),
+            Some(limit + 1),
+        ] {
+            let mut response = large_capabilities(max);
+            response.metadata_mut().insert(
+                incoming::REPLICA,
+                tonic::metadata::MetadataValue::try_from(pin.as_bytes()).unwrap(),
+            );
+            assert!(verify_large_member(&pin, &response).is_err(), "{max:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn large_membership_rejects_an_empty_owner_list() {
+        assert!(require_large_members(&[]).await.is_err());
+    }
+
+    fn large_capabilities(max: Option<i64>) -> tonic::Response<api::ServerCapabilities> {
+        tonic::Response::new(api::ServerCapabilities {
+            cache_capabilities: max.map(|max_cas_blob_size_bytes| api::CacheCapabilities {
+                max_cas_blob_size_bytes,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
 
     fn initial_members() -> Members {
         Members {
