@@ -110,14 +110,43 @@ fn memoize_verified(
     }
 }
 
-pub(super) fn check_growth_actions(
-    actions: &Store,
-    targets: &[Store],
-    group: usize,
-    next: &Placement,
-) -> Result<()> {
-    let targets = <&[Store; 3]>::try_from(targets).map_err(|_| "expected three growth targets")?;
-    check_growth_actions_with(actions, targets, group, next, verify_action_dependency)
+/// A complete scan of these exact offline stores. The immutable borrow
+/// prevents writes between payload verification and dependency lookups.
+pub(super) struct VerifiedGrowth<'a>(&'a [Store; 3]);
+
+impl<'a> VerifiedGrowth<'a> {
+    pub(super) fn scan(
+        targets: &'a [Store],
+        mut inspect: impl FnMut(usize, Entry) -> Result<()>,
+    ) -> Result<Self> {
+        let targets =
+            <&[Store; 3]>::try_from(targets).map_err(|_| "expected three growth targets")?;
+        for (slot, target) in targets.iter().enumerate() {
+            scan(target, |entry| {
+                if entry.kind != Kind::Cas || !target.verify(entry.digest, entry.size)? {
+                    return Err("migration verification failed".into());
+                }
+                inspect(slot, entry)
+            })?;
+        }
+        Ok(Self(targets))
+    }
+
+    pub(super) fn check_actions(
+        &self,
+        actions: &Store,
+        group: usize,
+        next: &Placement,
+    ) -> Result<()> {
+        // Every stored payload was checked above. Exact membership still
+        // matters for absent keys, wrong lengths and the implicit empty blob.
+        check_growth_actions_with(actions, self.0, group, next, |store, (key, size)| {
+            if !store.contains(key, size)? {
+                return Err("missing action dependency on rebuilt shard".into());
+            }
+            Ok(())
+        })
+    }
 }
 
 fn check_growth_actions_with(
@@ -128,7 +157,7 @@ fn check_growth_actions_with(
     mut verify: impl FnMut(&Store, Dependency) -> Result<()>,
 ) -> Result<()> {
     // Offline ownership keeps the actions and targets stable for this scan.
-    // Remember a dependency only after all three reads verify its exact size.
+    // Remember a dependency only after all three stores confirm its exact size.
     scan_action_dependencies(
         actions,
         group,
@@ -305,6 +334,9 @@ mod tests {
         for target in &mut targets {
             target.put(moved.0, &bytes).unwrap();
         }
+        let check_growth_actions = |actions: &Store, targets: &[Store], group, next: &Placement| {
+            VerifiedGrowth::scan(targets, |_, _| Ok(()))?.check_actions(actions, group, next)
+        };
         assert!(check_growth_actions(&actions, &targets[..2], 1, &next).is_err());
 
         let mut reads = [0; 3];
