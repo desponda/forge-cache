@@ -9,13 +9,16 @@ use crate::{
     },
 };
 use prost::bytes::Bytes;
+use replay_fetch::Purpose;
 use sha2::{Digest, Sha256};
 use std::{
+    future::{Future, poll_fn},
     net::Ipv4Addr,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
+    task::Poll,
     time::Duration,
 };
 use tokio::{
@@ -114,11 +117,50 @@ async fn spool_pressure_refuses_before_owner_io_and_recovers() {
     let upload = lease.create(size).unwrap().append(0, &data[..3]).unwrap();
     let upload_transfer = transfer();
 
-    // Wait less than the owner deadline so an owner timeout cannot pass this
-    // assertion. The peer also rejects any premature call explicitly.
+    let held_transfers = peer.transfers.available_permits();
+    let owner_slots = peer.read_bodies.available_permits();
+    let growth_read = || {
+        replay_fetch::fetch(
+            &peer,
+            key,
+            size,
+            &lease,
+            transfer(),
+            Instant::now() + WAIT,
+            Purpose::Growth,
+        )
+    };
+    let mut cancelled = Box::pin(growth_read());
+    let mut resumed = Box::pin(growth_read());
+
+    // Poll both reads while the two reservations are still held. A pending
+    // owner RPC would also yield, so check its channel budget before freeing
+    // scratch as well as checking the owner's independent call count.
+    poll_fn(|cx| {
+        assert!(cancelled.as_mut().poll(cx).is_pending());
+        assert!(resumed.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert_eq!(peer.read_bodies.available_permits(), owner_slots);
+    assert_eq!(visits.reads.load(SeqCst), 0);
+    assert!(lease.create(1).is_err());
+    drop(cancelled);
+    assert_eq!(peer.transfers.available_permits(), held_transfers - 1);
+
+    // Foreground still refuses with both slots held and Growth waiting.
+    // The local error and zero calls distinguish refusal from owner timeout.
     let Err(refused) = timeout(
         WAIT / 2,
-        replay_fetch::fetch(&peer, key, size, &lease, transfer(), until),
+        replay_fetch::fetch(
+            &peer,
+            key,
+            size,
+            &lease,
+            transfer(),
+            until,
+            Purpose::Foreground,
+        ),
     )
     .await
     .expect("spool pressure did not refuse promptly") else {
@@ -128,14 +170,31 @@ async fn spool_pressure_refuses_before_owner_io_and_recovers() {
     assert!(replay_fetch::is_local_failure(&refused));
     assert_eq!(visits.reads.load(SeqCst), 0);
 
-    drop(held_response);
     visits.available.store(true, SeqCst);
+    drop(held_response);
+    let growth_spool = timeout(WAIT, resumed)
+        .await
+        .expect("growth did not acquire the released scratch slot")
+        .expect("growth could not fetch from its pinned owner");
+    assert_eq!(growth_spool.len(), size);
+    assert_eq!(visits.reads.load(SeqCst), 1);
+    assert!(lease.create(1).is_err());
+    drop(growth_spool);
+
     let until = Instant::now() + WAIT;
     let permit = transfer();
-    let spool = replay_fetch::fetch(&peer, key, size, &lease, permit.clone(), until)
-        .await
-        .unwrap();
-    assert_eq!(visits.reads.load(SeqCst), 1);
+    let spool = replay_fetch::fetch(
+        &peer,
+        key,
+        size,
+        &lease,
+        permit.clone(),
+        until,
+        Purpose::Foreground,
+    )
+    .await
+    .unwrap();
+    assert_eq!(visits.reads.load(SeqCst), 2);
 
     let mut response = replay_response::stream(spool, 0..size, permit, until);
     for expected in data.chunks(FRAME) {
