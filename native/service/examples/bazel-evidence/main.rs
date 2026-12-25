@@ -20,6 +20,8 @@ mod fleet;
 #[cfg_attr(not(test), allow(dead_code))]
 // Retain the independent phase-verification entrypoint for fixtures.
 mod growth;
+#[cfg(all(test, target_os = "linux"))]
+mod live_tests;
 #[cfg(unix)]
 mod process;
 #[cfg(target_os = "linux")]
