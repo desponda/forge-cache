@@ -1,0 +1,521 @@
+//! Two-pass admission for a sealed, seekable upload on a standard owner.
+
+use super::{
+    CHUNKS, Key, OBJECT_LIMIT, OBJECTS, Store, USAGE, action_usage, chunk_window::ChunkWindow,
+    corrupt, digest, full,
+};
+use redb::{Durability, ReadableTable, ReadableTableMetadata};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    io::{self, Error, ErrorKind, Read, Seek, SeekFrom},
+};
+
+const LARGE_LIMIT: u64 = 128 << 20;
+const FRAME: usize = 64 << 10;
+const GROUP_BYTES: usize = 4 << 20;
+const GROUP_CHUNKS: usize = 64;
+
+struct Missing {
+    hash: Key,
+    offset: u64,
+    len: usize,
+}
+
+#[derive(Default)]
+struct Plan {
+    manifest: Vec<Key>,
+    missing: Vec<Missing>,
+    missing_bytes: u64,
+}
+
+impl Store {
+    /// Verify and append a sealed scratch object, replaying only missing chunks.
+    /// The reader must allow absolute seeks and the input must stay immutable.
+    /// An error after append starts may leave a charged, unpublished suffix.
+    pub fn put_large(
+        &mut self,
+        key: Key,
+        size: u64,
+        mut reader: impl Read + Seek,
+    ) -> io::Result<()> {
+        if self.owners.is_some() {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "large put requires append-only store",
+            ));
+        }
+        if size <= OBJECT_LIMIT as u64 || size > LARGE_LIMIT {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid large object length",
+            ));
+        }
+        self.payload.ensure_writable()?;
+        let start = self.payload.len();
+        let mut tx = self.index()?.begin_write().map_err(Error::other)?;
+        tx.set_durability(Durability::Immediate);
+        {
+            let mut objects = tx.open_table(OBJECTS).map_err(Error::other)?;
+            let mut usage = tx.open_table(USAGE).map_err(Error::other)?;
+            let mut chunks = tx.open_table(CHUNKS).map_err(Error::other)?;
+            let (actions, action_bytes) = action_usage(&usage)?;
+            let (parts, committed_end) = usage
+                .get(0)
+                .map_err(Error::other)?
+                .ok_or_else(corrupt)?
+                .value();
+            if committed_end > start {
+                return Err(corrupt());
+            }
+            let plan = self.plan_large(key, size, &mut reader, &chunks, committed_end)?;
+            self.check_space(|| (plan.missing_bytes, 0))?;
+            if let Some(existing) = objects.get(&key).map_err(Error::other)? {
+                let (len, manifest) = existing.value();
+                if u64::from(len) != size
+                    || manifest != plan.manifest.as_flattened()
+                    || !plan.missing.is_empty()
+                {
+                    return Err(corrupt());
+                }
+                return Ok(());
+            }
+            if objects.len().map_err(Error::other)? >= self.max_objects.saturating_sub(actions) {
+                return Err(full());
+            }
+            let next_parts = parts
+                .checked_add(plan.manifest.len() as u64)
+                .filter(|&n| n <= self.max_parts.saturating_sub(actions))
+                .ok_or_else(full)?;
+            let end = start
+                .checked_add(plan.missing_bytes)
+                .filter(|&n| {
+                    n <= self.max_bytes.saturating_sub(action_bytes) && n <= i64::MAX as u64
+                })
+                .ok_or_else(full)?;
+            append_missing(&mut self.payload, &mut reader, &plan, &mut chunks)?;
+            objects
+                .insert(&key, (size as u32, plan.manifest.as_flattened()))
+                .map_err(Error::other)?;
+            // A fully deduplicated object must not publish an unrelated tail.
+            let committed_end = if plan.missing.is_empty() {
+                committed_end
+            } else {
+                end
+            };
+            usage
+                .insert(0, (next_parts, committed_end))
+                .map_err(Error::other)?;
+        }
+        let inserted = self.payload.len() - start;
+        let indexed = self.indexed_bytes.take();
+        self.commit(tx)?;
+        self.indexed_bytes = indexed.and_then(|n| n.checked_add(inserted));
+        Ok(())
+    }
+
+    fn plan_large(
+        &self,
+        key: Key,
+        size: u64,
+        reader: &mut (impl Read + Seek),
+        chunks: &impl ReadableTable<&'static Key, (u64, u32)>,
+        committed_end: u64,
+    ) -> io::Result<Plan> {
+        seek(reader, 0)?;
+        let mut object = Sha256::new();
+        let mut window = ChunkWindow::new();
+        let mut frame = vec![0; FRAME];
+        let mut plan = Plan::default();
+        let mut seen = HashMap::new();
+        let mut offset = 0;
+        let mut chunk = |bytes: &[u8], hash: Key| {
+            let len = bytes.len();
+            plan.manifest.push(hash);
+            if let Some(previous) = seen.insert(hash, len) {
+                if previous != len {
+                    return Err(corrupt());
+                }
+            } else if let Some(row) = chunks.get(&hash).map_err(Error::other)? {
+                let location = row.value();
+                if location
+                    .0
+                    .checked_add(u64::from(location.1))
+                    .is_none_or(|end| end > committed_end)
+                {
+                    return Err(corrupt());
+                }
+                self.verify_reused(hash, bytes, location)?;
+            } else {
+                plan.missing.push(Missing { hash, offset, len });
+                plan.missing_bytes += len as u64;
+            }
+            offset += len as u64;
+            Ok(())
+        };
+        let mut remaining = size;
+        while remaining != 0 {
+            let take = remaining.min(FRAME as u64) as usize;
+            let frame = &mut frame[..take];
+            reader.read_exact(frame)?;
+            object.update(&*frame);
+            window.push(frame, &mut chunk)?;
+            remaining -= take as u64;
+        }
+        loop {
+            match reader.read(&mut frame[..1]) {
+                Ok(0) => break,
+                Ok(_) => {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "excess large object data",
+                    ));
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        if Key::from(object.finalize()) != key {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "large object digest mismatch",
+            ));
+        }
+        window.finish(chunk)?;
+        Ok(plan)
+    }
+}
+
+fn seek(reader: &mut impl Seek, offset: u64) -> io::Result<()> {
+    if reader.seek(SeekFrom::Start(offset))? != offset {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "incorrect large object scratch offset",
+        ));
+    }
+    Ok(())
+}
+
+fn append_missing(
+    segment: &mut forge_storage::segment::Segment,
+    reader: &mut (impl Read + Seek),
+    plan: &Plan,
+    chunks: &mut redb::Table<'_, &'static Key, (u64, u32)>,
+) -> io::Result<()> {
+    let mut buffer = vec![0; (plan.missing_bytes as usize).min(GROUP_BYTES)];
+    let mut pending = plan.missing.as_slice();
+    while !pending.is_empty() {
+        let mut size = 0;
+        let count = pending
+            .iter()
+            .take(GROUP_CHUNKS)
+            .take_while(|chunk| {
+                if size + chunk.len > GROUP_BYTES {
+                    return false;
+                }
+                size += chunk.len;
+                true
+            })
+            .count();
+        let (group, rest) = pending.split_at(count);
+        let mut staging = &mut buffer[..size];
+        for chunk in group {
+            let (bytes, tail) = staging.split_at_mut(chunk.len);
+            seek(reader, chunk.offset)?;
+            reader.read_exact(bytes)?;
+            if digest(bytes) != chunk.hash {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "large object scratch changed",
+                ));
+            }
+            staging = tail;
+        }
+        let mut staging = &buffer[..size];
+        let slices: Vec<_> = group
+            .iter()
+            .map(|chunk| {
+                let (bytes, tail) = staging.split_at(chunk.len);
+                staging = tail;
+                bytes
+            })
+            .collect();
+        let mut offset = segment.append_slices(&slices)?;
+        for chunk in group {
+            chunks
+                .insert(&chunk.hash, (offset, chunk.len as u32))
+                .map_err(Error::other)?;
+            offset += chunk.len as u64;
+        }
+        pending = rest;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::cas_dir::Dir;
+    use forge_storage::{segment::Location, split};
+    use std::{fs::OpenOptions, io::Cursor, os::unix::fs::FileExt};
+
+    const CHUNK: usize = 256 << 10;
+    const SIZE: usize = OBJECT_LIMIT + 1;
+
+    fn inventory(store: &Store, key: Key) -> (Option<Vec<u8>>, u64, (u64, u64)) {
+        let tx = store.db.begin_read().unwrap();
+        let objects = tx.open_table(OBJECTS).unwrap();
+        let chunks = tx.open_table(CHUNKS).unwrap();
+        let usage = tx.open_table(USAGE).unwrap();
+        let object = objects.get(&key).unwrap().map(|row| {
+            let (size, manifest) = row.value();
+            assert_eq!(size, SIZE as u32);
+            manifest.to_vec()
+        });
+        (
+            object,
+            chunks.len().unwrap(),
+            usage.get(0).unwrap().unwrap().value(),
+        )
+    }
+
+    #[test]
+    fn rejects_bad_digest_or_length_before_any_append() {
+        let dir = Dir::new();
+        let mut store = Store::open(&dir.0, 64 << 20, 2, 128).unwrap();
+        let data = vec![7; SIZE];
+        let key = digest(&data);
+        for (key, size, error) in [
+            ([0; 32], SIZE as u64, ErrorKind::InvalidInput),
+            (key, SIZE as u64 + 1, ErrorKind::UnexpectedEof),
+            (key, SIZE as u64 - 1, ErrorKind::InvalidInput),
+            (key, LARGE_LIMIT + 1, ErrorKind::InvalidInput),
+        ] {
+            assert_eq!(
+                store
+                    .put_large(key, size, Cursor::new(&data))
+                    .unwrap_err()
+                    .kind(),
+                error
+            );
+            assert_eq!(store.payload.len(), 0);
+            assert_eq!(inventory(&store, key), (None, 0, (0, 0)));
+        }
+        // A valid declared size above the small limit with trailing data.
+        let mut overlong = data;
+        overlong.push(7);
+        assert_eq!(
+            store
+                .put_large(key, SIZE as u64, Cursor::new(overlong))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(store.payload.len(), 0);
+        assert_eq!(inventory(&store, key), (None, 0, (0, 0)));
+    }
+
+    #[test]
+    fn charges_every_reference_but_writes_only_new_unique_chunks() {
+        let dir = Dir::new();
+        let data = vec![7; SIZE];
+        let key = digest(&data);
+        let result = digest(&data[..CHUNK]);
+        let mut store = Store::open(&dir.0, CHUNK as u64 + 4, 4, 70).unwrap();
+        store.put(result, &data[..CHUNK]).unwrap();
+        store.indexed_bytes = Some(CHUNK as u64);
+        store.put_action(result, CHUNK as u64, b"ac").unwrap();
+        store
+            .put_large(key, SIZE as u64, Cursor::new(&data))
+            .unwrap();
+        let expected: Vec<_> = split(&data).map(digest).collect();
+        assert_eq!(expected.len(), 65);
+        let end = CHUNK as u64 + 1;
+        assert_eq!(store.payload.len(), end);
+        assert_eq!(store.indexed_bytes, Some(end));
+        assert_eq!(
+            inventory(&store, key),
+            (Some(expected.as_flattened().to_vec()), 2, (66, end))
+        );
+        drop(store);
+
+        let mut reopened = Store::open_existing(&dir.0, CHUNK as u64 + 4, 4, 70).unwrap();
+        reopened
+            .put_large(key, SIZE as u64, Cursor::new(&data))
+            .unwrap();
+        assert_eq!(reopened.payload.len(), end);
+        assert_eq!(
+            reopened.get_action(result, CHUNK as u64).unwrap(),
+            Some(b"ac".to_vec())
+        );
+        let file = OpenOptions::new()
+            .write(true)
+            .open(dir.0.join("payload.v1.seg"))
+            .unwrap();
+        file.write_all_at(b"x", end - 1).unwrap();
+        assert_eq!(
+            reopened
+                .put_large(key, SIZE as u64, Cursor::new(&data))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+        file.write_all_at(&[7], end - 1).unwrap();
+
+        let tx = reopened.db.begin_write().unwrap();
+        {
+            let mut objects = tx.open_table(OBJECTS).unwrap();
+            let mut reordered = expected;
+            reordered.rotate_right(1);
+            objects
+                .insert(&key, (SIZE as u32, reordered.as_flattened()))
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        assert_eq!(
+            reopened
+                .put_large(key, SIZE as u64, Cursor::new(&data))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn refusal_preserves_payload_and_all_charges() {
+        let data = vec![7; SIZE];
+        let key = digest(&data);
+        for (bytes, objects, parts, reserve) in [
+            (CHUNK as u64 + 1, 2, 66, 0),
+            (CHUNK as u64 + 2, 1, 66, 0),
+            (CHUNK as u64 + 2, 2, 65, 0),
+            (CHUNK as u64 + 2, 2, 66, u64::MAX),
+        ] {
+            let dir = Dir::new();
+            let mut store = Store::open(&dir.0, bytes, objects, parts).unwrap();
+            store.put_action([3; 32], 1, b"a").unwrap();
+            store.set_min_free_bytes(reserve);
+            assert_eq!(
+                store
+                    .put_large(key, SIZE as u64, Cursor::new(&data))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::StorageFull
+            );
+            assert_eq!(store.payload.len(), 0);
+            assert_eq!(inventory(&store, key), (None, 0, (0, 0)));
+            assert_eq!(store.get_action([3; 32], 1).unwrap(), Some(b"a".to_vec()));
+        }
+    }
+
+    #[test]
+    fn fully_shared_object_keeps_unrelated_tail_unpublished() {
+        let dir = Dir::new();
+        let data = vec![7; SIZE];
+        let key = digest(&data);
+        let mut store = Store::open(&dir.0, CHUNK as u64 + 8, 3, 67).unwrap();
+        for part in [&data[..CHUNK], &data[CHUNK..CHUNK + 1]] {
+            store.put(digest(part), part).unwrap();
+        }
+        let committed = CHUNK as u64 + 1;
+        store.payload.append(b"tail").unwrap();
+        store.indexed_bytes = Some(committed);
+        store
+            .put_large(key, SIZE as u64, Cursor::new(&data))
+            .unwrap();
+        assert_eq!(store.payload.len(), committed + 4);
+        assert_eq!(store.indexed_bytes, Some(committed));
+        let (manifest, chunks, usage) = inventory(&store, key);
+        assert_eq!(manifest.unwrap().len(), 65 * 32);
+        assert_eq!((chunks, usage), (2, (67, committed)));
+    }
+
+    struct ChangedScratch<'a> {
+        input: Cursor<&'a [u8]>,
+        passes: u8,
+    }
+
+    impl Seek for ChangedScratch<'_> {
+        fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+            if from == SeekFrom::Start(0) {
+                self.passes += 1;
+            }
+            self.input.seek(from)
+        }
+    }
+
+    impl Read for ChangedScratch<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            let change = self.passes > 1 && self.input.position() == GROUP_BYTES as u64;
+            let read = self.input.read(bytes)?;
+            if change && read > 0 {
+                bytes[0] ^= 1;
+            }
+            Ok(read)
+        }
+    }
+
+    #[test]
+    fn second_pass_failure_leaves_only_an_unpublished_suffix() {
+        let mut data = vec![7; SIZE];
+        for (index, chunk) in data.chunks_mut(CHUNK).enumerate() {
+            chunk[0] = index as u8;
+        }
+        assert!(
+            split(&data)
+                .map(<[u8]>::len)
+                .eq([CHUNK; 64].into_iter().chain([1]))
+        );
+        let key = digest(&data);
+        let dir = Dir::new();
+        let mut store = Store::open(&dir.0, 32 << 20, 2, 66).unwrap();
+        let prior = digest(b"prior");
+        store.put(prior, b"prior").unwrap();
+        store.indexed_bytes = Some(5);
+        let broken = ChangedScratch {
+            input: Cursor::new(&data),
+            passes: 0,
+        };
+        assert_eq!(
+            store
+                .put_large(key, SIZE as u64, broken)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+        let charged = GROUP_BYTES as u64 + 5;
+        assert_eq!(store.payload.len(), charged);
+        assert_eq!(store.indexed_bytes, Some(5));
+        assert_eq!(inventory(&store, key), (None, 1, (1, 5)));
+        drop(store);
+
+        let mut reopened = Store::open_existing(&dir.0, 32 << 20, 2, 66).unwrap();
+        assert_eq!(reopened.payload.len(), charged);
+        assert_eq!(inventory(&reopened, key), (None, 1, (1, 5)));
+        assert_eq!(reopened.get(prior, 5).unwrap(), Some(b"prior".to_vec()));
+        reopened
+            .put_large(key, SIZE as u64, Cursor::new(&data))
+            .unwrap();
+        let (manifest, count, (parts, end)) = inventory(&reopened, key);
+        assert_eq!((count, parts, end), (66, 66, charged + SIZE as u64));
+        let txn = reopened.db.begin_read().unwrap();
+        let chunks = txn.open_table(CHUNKS).unwrap();
+        let mut reconstructed = Sha256::new();
+        let manifest = manifest.unwrap();
+        assert_eq!(manifest.len(), 65 * 32);
+        for (hash, expected) in manifest.as_chunks::<32>().0.iter().zip(split(&data)) {
+            let (offset, len) = chunks.get(hash).unwrap().unwrap().value();
+            let bytes = reopened
+                .payload
+                .read(&Location {
+                    offset,
+                    len,
+                    digest: *hash,
+                })
+                .unwrap();
+            assert_eq!(bytes, expected);
+            reconstructed.update(bytes);
+        }
+        assert_eq!(Key::from(reconstructed.finalize()), key);
+    }
+}
