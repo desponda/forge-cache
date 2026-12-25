@@ -2,9 +2,7 @@ use super::*;
 use crate::wire::build::bazel::remote::execution::v2::{ActionResult, Digest};
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use std::{
-    io::{ErrorKind, PipeWriter, Read, Write, pipe},
-    process::{Child, Stdio},
-    thread,
+    io::{ErrorKind, PipeWriter, Write, pipe},
     time::Instant,
 };
 use wire_client::{action_result, digest};
@@ -281,8 +279,8 @@ async fn exercise(prefilled: bool, closed_report: bool) {
         .collect();
     if closed_report {
         blocked_report(transfer, &growth, &owner_paths, ports[0][0], 2, operation).await;
-        broken_report(growth.inspect());
-        broken_report(growth.plan());
+        broken_report(&root, growth.inspect());
+        broken_report(&root, growth.plan());
     } else {
         let expected = if prefilled {
             "generation=2 scanned_entries=17 moved_objects=5 logical_bytes=24 copies=3 caught_up=1\n"
@@ -420,42 +418,10 @@ async fn exercise(prefilled: bool, closed_report: bool) {
     }
 }
 
-struct ChildGuard(Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn spawn_report(mut cmd: Command, writer: PipeWriter) -> ChildGuard {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::from(writer))
-        .stderr(Stdio::piped());
-    ChildGuard(cmd.spawn().expect("start isolated report producer"))
-}
-
-fn assert_report_failure(mut child: ChildGuard, expected: Option<(&str, u64)>) {
-    let deadline = Instant::now() + CLI;
-    let status = loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            break status;
-        }
-        assert!(Instant::now() < deadline, "closed report did not terminate");
-        thread::sleep(Duration::from_millis(10));
-    };
-    let mut bytes = Vec::new();
-    child
-        .0
-        .stderr
-        .take()
-        .unwrap()
-        .take(LOG as u64 + 1)
-        .read_to_end(&mut bytes)
-        .unwrap();
-    assert!(bytes.len() <= LOG);
-    let stderr = String::from_utf8(bytes).unwrap();
+fn assert_report_failure(child: support::Report, expected: Option<(&str, u64)>) {
+    let exit = child.wait(CLI).expect("closed report did not terminate");
+    let (status, stderr) = (exit.status, exit.stderr);
+    assert!(stderr.len() <= LOG, "report diagnostics exceeded budget");
     assert_eq!(status.code(), Some(1), "{stderr}");
     assert!(
         stderr.contains("Broken pipe") || stderr.contains("BrokenPipe"),
@@ -470,7 +436,7 @@ fn assert_report_failure(mut child: ChildGuard, expected: Option<(&str, u64)>) {
     }
 }
 
-fn broken_report(cmd: Command) {
+fn broken_report(root: &TestRoot, cmd: Command) {
     let (reader, mut writer) = pipe().unwrap();
     drop(reader);
     // Verify that the inherited descriptor really is disconnected.
@@ -478,7 +444,7 @@ fn broken_report(cmd: Command) {
         writer.write(b"probe").unwrap_err().kind(),
         ErrorKind::BrokenPipe
     );
-    assert_report_failure(spawn_report(cmd, writer), None);
+    assert_report_failure(root.start_report(cmd, writer).unwrap(), None);
 }
 
 fn fill(writer: &mut PipeWriter) {
@@ -510,20 +476,11 @@ async fn blocked_report(
     fill(&mut writer);
     let receipt = growth.actions.join("members.v1");
     let previous = std::fs::read(&receipt).unwrap();
-    let mut child = spawn_report(cmd, writer);
+    let mut child = growth.root.start_report(cmd, writer).unwrap();
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            let mut errors = String::new();
-            child
-                .0
-                .stderr
-                .take()
-                .unwrap()
-                .take(LOG as u64)
-                .read_to_string(&mut errors)
-                .unwrap();
-            panic!("{operation} exited before the lock probe: {status}, {errors}");
+        if let Some(exit) = child.try_wait().unwrap() {
+            panic!("{operation} exited before the lock probe: {exit:?}");
         }
         // Preview takes the same exclusive locks. Starting it before the
         // maintenance process has acquired them can abort the real command.
@@ -572,7 +529,7 @@ async fn blocked_report(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
-        child.0.try_wait().unwrap().is_none(),
+        child.try_wait().unwrap().is_none(),
         "{operation} was not blocked on output"
     );
     drop(reader);

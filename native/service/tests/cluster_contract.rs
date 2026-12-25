@@ -50,20 +50,25 @@ async fn run_case(scenario: impl Future<Output = ()>) {
     use tokio::signal::unix::{SignalKind, signal};
     let mut interrupt = signal(SignalKind::interrupt()).unwrap();
     let mut terminate = signal(SignalKind::terminate()).unwrap();
-    let work = async {
-        let _guard = CASE.lock().await;
-        assert!(!STOPPED.load(Ordering::SeqCst), "fixture interrupted");
-        scenario.await;
-        tokio::task::yield_now().await;
+    let stop = || -> ! {
+        STOPPED.store(true, Ordering::SeqCst);
+        panic!("cluster fixture interrupted");
     };
+    // Hold the lock through publication of STOPPED. Otherwise a queued
+    // libtest thread could launch the next topology during cancellation.
+    let _guard = tokio::select! {
+        biased;
+        _ = interrupt.recv() => stop(),
+        _ = terminate.recv() => stop(),
+        guard = CASE.lock() => guard,
+    };
+    assert!(!STOPPED.load(Ordering::SeqCst), "fixture interrupted");
     tokio::select! {
         biased;
-        _ = interrupt.recv() => (),
-        _ = terminate.recv() => (),
-        () = work => return,
+        _ = interrupt.recv() => stop(),
+        _ = terminate.recv() => stop(),
+        () = async { scenario.await; tokio::task::yield_now().await; } => (),
     }
-    STOPPED.store(true, Ordering::SeqCst);
-    panic!("cluster fixture interrupted");
 }
 
 fn command(root: &TestRoot) -> Command {
