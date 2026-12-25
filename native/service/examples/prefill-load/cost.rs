@@ -76,6 +76,18 @@ impl Phase {
         Ok(())
     }
 
+    /// A live `/proc` state lets the supervisor drain output without reaping.
+    /// If the state is unavailable, fall back to the normal child poll.
+    pub fn growth_may_have_exited(&self) -> bool {
+        self.growth.as_ref().is_none_or(|growth| {
+            let path = self.root.join(growth.pid.to_string()).join("stat");
+            read(&path)
+                .ok()
+                .and_then(|text| stat(&text))
+                .is_none_or(|record| record.exited)
+        })
+    }
+
     /// Retain final growth CPU/I/O only when procfs still lists a matching
     /// zombie. Call before reaping. A live or missing process returns false.
     pub fn capture_growth_exit(&mut self) -> bool {
@@ -408,8 +420,10 @@ mod tests {
         let mut phase = Phase::at(&root.0, 1, &[], None).unwrap();
         root.put(2, 7, 'S', 3, 6, 20);
         phase.start_growth(2).unwrap();
+        assert!(!phase.growth_may_have_exited());
         assert!(!phase.capture_growth_exit());
         root.put(2, 7, 'Z', 9, 0, 90);
+        assert!(phase.growth_may_have_exited());
         assert!(phase.capture_growth_exit());
         fs::remove_dir_all(root.0.join("2")).unwrap();
         let report = phase.finish();
