@@ -1,15 +1,18 @@
 # Serial and parallel live scrub under foreground reads
 
-The v2 load driver compares serial and parallel [scrub](SCRUB.md) on the same healthy inventory. Each mode has its own equal-duration foreground-only control. The fixture also exercises incomplete replica coverage and simultaneous owner loss from a saved cursor. Run the load driver on Linux with Node 24 and a release service build.
+The Rust v2 load driver compares serial and parallel [scrub](SCRUB.md) on the same healthy inventory. Each mode has its own equal-duration foreground-only control. The fixture also exercises incomplete replica coverage and simultaneous owner loss from a saved cursor. Run from the repository root on Linux with cached Cargo dependencies and release builds.
 
 ```sh
-npm ci --ignore-scripts
-cargo build --locked --release --manifest-path native/service/Cargo.toml
-node scripts/native-scrub-load.mjs native/service/target/release/forge-service serial-first
-node scripts/native-scrub-load.mjs native/service/target/release/forge-service parallel-first
+cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+  --bin forge-service --example scrub-replay
+service=native/service/target/release/forge-service
+native/service/target/release/examples/scrub-replay "$service" serial-first
+native/service/target/release/examples/scrub-replay "$service" parallel-first
 ```
 
 One invocation emits one `native-scrub-load-v2` JSON row after both modes and the fault checks pass. The fixture uses one strict three-owner group, one router, trusted loopback and private temporary directories under `TMPDIR`. Each store has a 32 MiB logical byte quota. The run has a 90-second ceiling. Alternate the two orders on fresh runs to observe cache-warmth and run-order effects.
+
+Record the driver with each row. The Rust client uses tonic, and page durations include the supervisor's polling time to observe child exit. Compare timings collected with the same driver.
 
 ## Opt-in and bounds
 
@@ -41,7 +44,7 @@ The fixture requires identical first-page reports and cursors from serial and pa
 
 The fault run exercises local process loss and a stable partial inventory. A digest absent everywhere remains invisible. Test concurrent insertions, independent host failures and persistent-volume contention before using these results to size a scrub schedule.
 
-## Linux measurements
+## Historical Node v2 measurements
 
 The two recorded v2 runs in opposite orders used the [shared-fill test environment](RAM_LOAD.md#linux-shared-fill-measurements). Serial scrub verified 95.8 and 170.9 objects/s. Parallel scrub verified 188.0 and 191.6 objects/s. Foreground p99 with serial scrub varied from 4.23 to 24.57 ms and with parallel scrub from 4.47 to 4.95 ms. The large order effect and short windows limit the comparison. Both modes passed interrupted cursor recovery. Keep parallel reads opt-in until measured on persistent storage.
 

@@ -1,14 +1,13 @@
 # Native owner restart cost
 
-Run the benchmark against a Linux release build with Node 24. Set `TMPDIR` to a private directory on the filesystem under test. The default matrix uses 16 fresh stores and seeds 34 MiB in total.
+From the repository root on Linux, build the release owner and the Rust replay driver. Set `TMPDIR` to a private directory on the filesystem under test. The default matrix uses 16 fresh stores and seeds 34 MiB in total.
 
 ```sh
-cargo build --locked --release --manifest-path native/service/Cargo.toml
-npm ci --ignore-scripts
-node scripts/native-restart-load.mjs native/service/target/release/forge-service > restart.jsonl
+cargo build --locked --release --manifest-path native/service/Cargo.toml --bin forge-service --example restart-replay
+native/service/target/release/examples/restart-replay native/service/target/release/forge-service > restart.jsonl
 ```
 
-The default cells cross 64 and 1,024 objects, four owner profiles, and two shutdown paths. The script emits one JSON line per completed cell. Use `--objects 64,1024,4096`, `--object-bytes 16384`, and `--trials 3` to vary occupancy, payload size, and repetitions. The maximum is four distinct counts, five trials, 64 MiB seeded per cell, and 4 GiB across the matrix. The runner has a four-minute budget and deletes each disposable store after its cell. It reverses both the count and treatment order on even trials. Record the tested revision, compiler, filesystem, and volume configuration alongside the JSONL.
+The default cells cross 64 and 1,024 objects, four owner profiles, and two shutdown paths. The driver emits one JSON line per completed cell. Use `--objects 64,1024,4096`, `--object-bytes 16384`, and `--trials 3` to vary occupancy, payload size, and repetitions. The maximum is four distinct counts, five trials, 64 MiB seeded per cell, and 4 GiB across the matrix. The runner has a four-minute budget and deletes each disposable store after its cell. It reverses both the count and treatment order on even trials. Record the tested revision, driver revision, compiler, filesystem, and volume configuration alongside the JSONL. Use the same release replay driver for both owner revisions in a timing comparison.
 
 | Profile | Settings |
 | --- | --- |
@@ -55,10 +54,10 @@ The benchmark enables this flag on restarts and includes the validated record as
 
 ## Synchronous startup work
 
-These counts follow the source path for this fixture. Each object fits within the CDC minimum chunk size, so $N$ objects of size $S$ create $N$ unique chunk rows and $N$ manifest references. The fixture seeds no actions or repair obligations. Run the deterministic model without a service binary or Node dependencies.
+These counts follow the source path for this fixture. Each object fits within the CDC minimum chunk size, so $N$ objects of size $S$ create $N$ unique chunk rows and $N$ manifest references. The fixture seeds no actions or repair obligations. Run the deterministic model without building or launching an owner.
 
 ```sh
-node scripts/native-restart-load.mjs --model-only
+cargo run --locked --release --manifest-path native/service/Cargo.toml --example restart-replay -- --model-only
 ```
 
 | Path | Modeled startup work above the common reopen |
@@ -76,6 +75,6 @@ The model and fixture checks establish expected work and recovery assertions. Pe
 
 ## Linux verification
 
-One run used Linux ARM64 7.3.9, four virtual CPUs, 4 GB RAM, tmpfs and Node 24.24.0. At 1,024 objects of 4 KiB the default profile took 3.8 ms from spawn to the first verified read after SIGTERM and 4.7 ms after SIGKILL. Inventory took 4.4 and 8.0 ms, tracked inventory 20.3 and 21.0 ms, and FIFO 21.2 and 23.9 ms respectively. Every cell verified the full corpus. The one-trial timings include scheduling and process startup and cannot establish a recovery deadline.
+The historical Node driver used Linux ARM64 7.3.9, four virtual CPUs, 4 GB RAM, tmpfs and Node 24.24.0. At 1,024 objects of 4 KiB the default profile took 3.8 ms from spawn to the first verified read after SIGTERM and 4.7 ms after SIGKILL. Inventory took 4.4 and 8.0 ms, tracked inventory 20.3 and 21.0 ms, and FIFO 21.2 and 23.9 ms respectively. Every cell verified the full corpus. The one-trial timings include scheduling and process startup and cannot establish a recovery deadline.
 
-A separate instrumented run on the same VM measured 1,024-object SIGKILL recovery. The ownership audit took 16.67 ms of 18.30 ms measured inside tracked inventory startup and 16.40 ms of 18.27 ms inside FIFO startup. All 16 cells passed phase coverage and full byte verification. These internal totals exclude process launch and client work.
+A separate instrumented run with the Node driver on the same VM measured 1,024-object SIGKILL recovery. The ownership audit took 16.67 ms of 18.30 ms measured inside tracked inventory startup and 16.40 ms of 18.27 ms inside FIFO startup. All 16 cells passed phase coverage and full byte verification. These internal totals exclude process launch and client work.
