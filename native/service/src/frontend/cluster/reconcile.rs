@@ -21,6 +21,20 @@ pub(super) enum ReplicaWalk {
 }
 
 impl ReplicaWalk {
+    pub(super) async fn inventory(
+        self,
+        peers: &[Frontend],
+        after: Option<Key>,
+        budget: usize,
+    ) -> Result<union::Page> {
+        match self {
+            // A repair may own the returning member's writer lock even
+            // when its next admission will be declined for lack of space.
+            Self::Scrub => union::live_page(peers, after, budget).await,
+            Self::Reconcile => union::page(peers, after, budget).await,
+        }
+    }
+
     fn domain(self) -> &'static [u8] {
         match self {
             Self::Reconcile => b"forge-reconcile-v1",
@@ -99,21 +113,24 @@ pub(super) async fn replica_page(
         Some(key)
     };
     let peers = members.connect(&base)?.swap_remove(group);
-    let (rows, more) = union::page(&peers, after, budget).await.map_err(|error| {
-        if let ReplicaWalk::Scrub = walk {
-            if let Some(status) = error.downcast_ref::<Status>() {
-                return format!(
-                    "scrub inventory RPC failed for group {group}: {:?}",
-                    status.code()
-                )
-                .into();
+    let (rows, more) = walk
+        .inventory(&peers, after, budget)
+        .await
+        .map_err(|error| {
+            if let ReplicaWalk::Scrub = walk {
+                if let Some(status) = error.downcast_ref::<Status>() {
+                    return format!(
+                        "scrub inventory RPC failed for group {group}: {:?}",
+                        status.code()
+                    )
+                    .into();
+                }
+                if error.is::<tokio::time::error::Elapsed>() {
+                    return format!("scrub inventory RPC timed out for group {group}").into();
+                }
             }
-            if error.is::<tokio::time::error::Elapsed>() {
-                return format!("scrub inventory RPC timed out for group {group}").into();
-            }
-        }
-        error
-    })?;
+            error
+        })?;
     // Only a previous assignment can justify skipping a non-current copy.
     // Reconstruct history after encoding the cursor scope and connecting peers.
     let history = members.placements(&base)?;

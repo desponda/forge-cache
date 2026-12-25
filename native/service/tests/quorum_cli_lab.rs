@@ -20,8 +20,9 @@ const SECOND_GROUP: [u16; 3] = [19104, 19105, 19106];
 const ACKS: &str = "FORGE_MIRROR_ACKS";
 const ACK_RANGE: &str = "quorum routers require two or three mirror acknowledgements";
 const ACK_MISMATCH: &str = "FORGE_MIRROR_ACKS must match the immutable catalog configuration";
-const OPERATORS: [(&str, usize); 5] = [
+const OPERATORS: [(&str, usize); 6] = [
     ("status", 0),
+    ("health", 0),
     ("prepare", 3),
     ("grow", 3),
     ("abort", 4),
@@ -188,7 +189,7 @@ fn guest_operator_aliases_reserve_their_arity_without_creating_a_store() {
             refuse(&args[..tail], &diagnostic);
             refuse(&["0"], &diagnostic);
         } else {
-            // The status form takes a file path, including one named "0".
+            // The status and health forms take a file path, including "0".
             refuse(&["0"], "No such file or directory");
         }
         let correct = &args[..=tail];
@@ -196,6 +197,47 @@ fn guest_operator_aliases_reserve_their_arity_without_creating_a_store() {
         refuse(&extra, &diagnostic);
         refuse(correct, "No such file or directory");
     }
+}
+
+#[test]
+fn quorum_health_rejects_bad_arguments_and_config_without_serving() {
+    let root = TestRoot::new().unwrap();
+    reject(
+        &root,
+        service("unknown-command"),
+        " | guest-quorum-health CONFIG",
+    );
+    let config = root.path().join("health.conf");
+    for mode in ["quorum-health", "guest-quorum-health"] {
+        // A numeric CONFIG could otherwise be interpreted as PORT for
+        // the existing directory named after the verb.
+        let fallback = root.store(mode).unwrap();
+        let command = |args: &[&str]| {
+            let mut child = service(mode);
+            child.args(args);
+            child
+        };
+        let arity = "missing or invalid quorum-health arguments";
+        reject(&root, command(&[]), arity);
+        reject(&root, command(&["health.conf", "0"]), arity);
+        reject(&root, command(&["0"]), "No such file or directory");
+        reject(
+            &root,
+            command(&["health.conf"]),
+            "No such file or directory",
+        );
+        absent(&config);
+        reject_with_file(
+            &root,
+            &config,
+            b"",
+            command(&["health.conf"]),
+            "invalid catalog configuration length",
+        );
+        fs::remove_file(&config).unwrap();
+        assert_eq!(fs::read_dir(&fallback).unwrap().count(), 0);
+    }
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
 }
 
 #[test]

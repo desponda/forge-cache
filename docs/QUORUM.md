@@ -86,6 +86,20 @@ writes to validate the resulting service. Changing the setting on an
 existing catalog is unsupported. Preserve the original file and metadata
 together. A policy mismatch calls for correcting the process configuration.
 
+## Check owner and client availability
+
+Run [`quorum-health CONFIG`](QUORUM_HEALTH.md) with the enrolled policy
+to inspect owner identities in the active and prepared placements.
+`quorum-status` reports the catalog state and repair count. Neither
+command exercises a build client or reads the indexed payloads.
+
+The [endpoint drills](../native/service/examples/quorum-drill/ENDPOINT.md)
+test one stable client address across a router replacement. The client
+opens a new TCP connection to the same address. An interrupted read must
+return a terminal error and restart from byte zero. The test relay runs
+only in the disposable fixture. Plan and qualify endpoint failover
+separately for each deployment.
+
 ## Publication and limits
 
 * A nonempty object becomes visible when the router commits a receipt for
