@@ -17,13 +17,13 @@ for pair in 1 2 3 4 5 6 7 8 9 10; do
     set -- "$candidate" "$prior"
   fi
   for service in "$@"; do
-    echo "$pair $service"
-    "$driver" mirror "$service"
+    printf 'pair %s %s\n' "$pair" "$service" >&2
+    "$driver" mirror "$service" || exit 1
   done
-done
+done > mirror-pairs.jsonl
 ```
 
-Each invocation of `mirror` measures one hot 64 KiB object with one or four request lanes, first with three owners and then with one stopped. Each case has 24 warmup reads and 384 measured reads. The Rust lanes use a shared Tonic channel. Use the median of the ten per-run p95 values in milliseconds and the median of the ten successful read rates. Keep failures in the report and compare each pair with the same driver.
+Each invocation of `mirror` measures one hot 64 KiB object with one or four request lanes, first with three owners and then with one stopped. Each case has 24 warmup reads and 384 measured reads. The Rust lanes use a shared Tonic channel. Use the median of the ten per-run p95 values in milliseconds and the median of the ten successful read rates. The driver writes one JSON row per invocation with four cases. Check measured errors, warmup errors and owner hit deltas within each case. Keep failures in the report and compare each pair with the same driver.
 
 The historical comparison used the Node driver and `2e2dd3d` and `3a680b7` release builds on ARM64 Linux with four virtual CPUs, 4 GiB RAM and memory-backed storage. Three pairs ran in the first VM boot and seven in the second. Pair order alternated throughout. All 30,720 measured reads succeeded.
 
