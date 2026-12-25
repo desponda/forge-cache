@@ -2,6 +2,7 @@
 use super::{
     operator::rpc::{RPC_TIMEOUT, rpc_deadline},
     support::{Service, TestRoot},
+    watchdog::FIXTURE_TIMEOUT,
 };
 use crate::wire::build::bazel::remote::execution::v2::{
     self as api, content_addressable_storage_client::ContentAddressableStorageClient,
@@ -15,7 +16,7 @@ use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Command,
     time::{Duration, Instant},
 };
 use tonic::{
@@ -25,63 +26,19 @@ use tonic::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Snapshot = BTreeMap<OsString, ([u8; 32], u64)>;
-const FIXTURE_TIMEOUT: Duration = Duration::from_secs(180);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 const FILE_LIMIT: u64 = 16 << 20;
 
-pub fn run(args: impl Iterator<Item = OsString>) -> std::result::Result<(), String> {
-    let binary = binary_arg(args)?;
-    let scratch = TestRoot::new().map_err(|error| format!("create CLI scratch root: {error}"))?;
-    let verifier = std::env::current_exe().map_err(|error| format!("locate verifier: {error}"))?;
-    let output = supervise(
-        Command::new(verifier)
-            .env_clear()
-            .env("TMPDIR", scratch.path())
-            .arg("--native-cli-worker")
-            .arg(binary),
-        FIXTURE_TIMEOUT,
-    )?;
-    if !output.status.success() {
-        let message = String::from_utf8_lossy(&output.stderr);
-        return Err(format!(
-            "native CLI worker ({}): {}",
-            output.status,
-            message.trim_end()
-        ));
-    }
-    println!("Native maintenance and membership CLI contracts passed");
-    Ok(())
-}
-
-fn supervise(command: &mut Command, budget: Duration) -> std::result::Result<Output, String> {
-    let deadline = Instant::now() + budget;
-    super::process::output_until(command, budget, deadline, 1 << 20)
-}
-
-fn binary_arg(args: impl Iterator<Item = OsString>) -> std::result::Result<PathBuf, String> {
-    let args: Vec<_> = args.take(2).collect();
-    let [binary] = args.as_slice() else {
-        return Err("usage: forge-verify native-cli FORGE_SERVICE".into());
-    };
-    let binary =
-        fs::canonicalize(binary).map_err(|error| format!("open service binary: {error}"))?;
-    if !binary.is_file() {
-        return Err("expected a regular service executable".into());
-    }
-    Ok(binary)
-}
-
-pub(super) fn run_worker(args: impl Iterator<Item = OsString>) -> std::result::Result<(), String> {
-    let binary = binary_arg(args)?;
+pub(super) fn run_worker(binary: &Path) -> std::result::Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|err| err.to_string())?;
     let deadline = Instant::now() + FIXTURE_TIMEOUT;
     runtime.block_on(async {
-        tokio::time::timeout_at(deadline.into(), exercise(&binary, deadline))
+        tokio::time::timeout_at(deadline.into(), exercise(binary, deadline))
             .await
             .map_err(|_| "native CLI fixture deadline".to_owned())?
             .map_err(|error| error.to_string())
@@ -89,6 +46,7 @@ pub(super) fn run_worker(args: impl Iterator<Item = OsString>) -> std::result::R
     if Instant::now() >= deadline {
         return Err("native CLI fixture deadline".into());
     }
+    println!("Native maintenance and membership CLI contracts passed");
     Ok(())
 }
 
@@ -511,20 +469,6 @@ async fn exercise(binary: &Path, deadline: Instant) -> Result<()> {
 #[cfg(test)]
 mod deadline_tests {
     use super::*;
-
-    #[test]
-    fn outer_watchdog_stops_a_blocked_worker_and_its_inherited_group() {
-        let root = TestRoot::new().unwrap();
-        let mut child = Command::new("/bin/sh");
-        child
-            .current_dir(root.path())
-            .args(["-c", "( /bin/sleep 1; : > late-child ) & : > started; wait"]);
-        let error = supervise(&mut child, Duration::from_millis(300)).unwrap_err();
-        assert!(error.contains("deadline"), "{error}");
-        assert!(root.path().join("started").exists());
-        std::thread::sleep(Duration::from_secs(1));
-        assert!(!root.path().join("late-child").exists());
-    }
 
     #[test]
     fn consecutive_synchronous_commands_share_one_deadline() {

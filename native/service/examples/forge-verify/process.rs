@@ -46,17 +46,7 @@ pub(super) fn output(
     capture_output(command, timeout, None, output_limit, true)
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn output_until(
-    command: &mut Command,
-    timeout: Duration,
-    deadline: Instant,
-    output_limit: usize,
-) -> Result<std::process::Output, String> {
-    capture_output(command, timeout, Some(deadline), output_limit, true)
-}
-
-/// The CLI worker already runs in a private process group. A per-command
+/// The operator worker already runs in a private process group. A per-command
 /// timeout kills just its direct child, leaving the outer watchdog in charge
 /// of the whole group.
 #[cfg(target_os = "linux")]

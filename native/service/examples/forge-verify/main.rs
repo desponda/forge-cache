@@ -9,6 +9,8 @@ mod process;
 #[path = "../../tests/support/mod.rs"]
 mod support;
 #[cfg(target_os = "linux")]
+mod watchdog;
+#[cfg(target_os = "linux")]
 #[allow(dead_code, clippy::doc_lazy_continuation)]
 mod wire {
     tonic::include_proto!("api");
@@ -111,20 +113,13 @@ fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
     let result = match args.peek().and_then(|arg| arg.to_str()) {
         #[cfg(target_os = "linux")]
-        Some("--native-cli-worker") => {
+        Some("--operator-worker") => {
             args.next();
-            Some(native_cli::run_worker(args.by_ref()))
-        }
-        Some("native-cli") => {
-            args.next();
-            #[cfg(target_os = "linux")]
-            let result = native_cli::run(args.by_ref());
-            #[cfg(not(target_os = "linux"))]
-            let result = Err("native-cli requires Linux".into());
-            Some(result)
+            Some(watchdog::run_worker(args.by_ref()))
         }
         Some(
-            command @ ("native-config"
+            command @ ("native-cli"
+            | "native-config"
             | "native-health"
             | "native-space"
             | "native-shutdown"
@@ -134,7 +129,7 @@ fn main() -> ExitCode {
             let command = command.to_owned();
             args.next();
             #[cfg(target_os = "linux")]
-            let result = operator::run(&command, args.by_ref()).map_err(|error| error.to_string());
+            let result = watchdog::run(&command, args.by_ref());
             #[cfg(not(target_os = "linux"))]
             let result = Err(format!("{command} requires Linux"));
             Some(result)

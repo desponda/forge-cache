@@ -21,6 +21,13 @@ fixture uses `start_watching_stderr` to observe the exact drain diagnostic and
 checks wire GOAWAY separately. It uses `signal_terminate` to confirm delivery
 before waiting for the actual exit status.
 
+Standalone operator commands add a Linux supervisor around the fixture worker.
+Its private process group includes the worker's fixture children. The
+supervisor observes worker exit without reaping it, signals the group while the
+worker PID is still reserved, then reaps the direct worker. Interrupts and the
+shared deadline use the same cleanup path. Integration tests using the
+process harness directly keep their existing direct-child lifecycle.
+
 The supervisor uses nonblocking pipes, limits each drain so noisy output cannot starve shutdown, and keeps the last 8 KiB of raw output per stream. Its final drain is capped at 1 MiB per stream and avoids waiting for inherited pipe handles. Captured bytes are decoded lossily for failure diagnostics. The harness polls every five milliseconds while it supervises a running child. Startup and shutdown use explicit status and deadlines.
 
 ## Coverage

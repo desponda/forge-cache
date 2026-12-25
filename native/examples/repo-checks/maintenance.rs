@@ -17,6 +17,29 @@ const GUIDES: &[&str] = &[
     DOC,
     "docs/LIVE_GROWTH.md",
 ];
+// Bare spellings from the previous checker. Keep recognition independent
+// of the usage and inventory so removing both still exposes stale examples.
+const BARE_COMMANDS: &[&str] = &[
+    "maintenance",
+    "scrub",
+    "reconcile",
+    "reclaim",
+    "reclaim-batch",
+    "inspect-cluster",
+    "cluster-health",
+    "repair-status",
+    "plan-growth",
+    "estimate-growth",
+    "prefill",
+    "grow-live",
+    "cluster-current",
+    "grow",
+    "finish-growth",
+    "enroll",
+    "repair",
+    "rebuild",
+    "check",
+];
 static TOKENS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""([^"]*)"|'([^']*)'|([^\s]+)"#).unwrap());
 static ASSIGNMENT: LazyLock<Regex> =
@@ -170,7 +193,9 @@ impl<'a> Scan<'a> {
         }) {
             self.invocation(&tokens[i + 1..], file);
         } else if tokens.first().is_some_and(|first| {
-            self.in_service_usage(first) || self.forms.iter().any(|form| named(form, first))
+            BARE_COMMANDS.contains(first)
+                || self.in_service_usage(first)
+                || self.forms.iter().any(|form| named(form, first))
         }) {
             self.invocation(&tokens, file);
         }
@@ -265,7 +290,9 @@ impl<'a> Scan<'a> {
                     .filter(|form| named(form, first))
                     .peekable();
                 if matching.peek().is_none() {
-                    tokens.len() > 1 && self.in_service_usage(first)
+                    let prefix_len = if first == "maintenance" { 2 } else { 1 };
+                    tokens.len() > prefix_len
+                        && (BARE_COMMANDS.contains(&first) || self.in_service_usage(first))
                 } else {
                     // Ignore prose mentions without arguments.
                     matching.any(|form| {
@@ -369,6 +396,25 @@ pub(super) fn check(root: &Path) -> Result<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn recognizes_stale_bare_commands_without_usage_or_inventory_entries() {
+        let mut scan = Scan {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")),
+            forms: &[],
+            usage: "DIR PORT | cluster-health ACTION_DIR",
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.guide(
+            "Read with `scrub ACTION_DIR 1 0 128 start`. Mention `scrub` and `maintenance preview`.\n\n```sh\nscrub ACTION_DIR 1 0 128 start\n```",
+            "guide.md",
+        );
+        assert_eq!(
+            scan.errors,
+            ["guide.md: unknown forge-service command scrub"; 2]
+        );
+    }
 
     #[test]
     fn finds_stale_forms_short_commands_and_broken_paths() {
