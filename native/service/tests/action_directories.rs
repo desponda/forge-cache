@@ -2,8 +2,14 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
+#[path = "action_directories/both.rs"]
+mod both;
 #[path = "action_directories/cluster.rs"]
 mod cluster;
+#[path = "action_directories/damage.rs"]
+mod damage;
+#[path = "action_directories/growth.rs"]
+mod growth;
 #[path = "action_directories/eviction.rs"]
 mod eviction;
 #[path = "action_directories/retention.rs"]
@@ -142,6 +148,7 @@ impl Corpus {
 
 async fn owner(root: &TestRoot, path: &Path, existing: bool) -> (Service, Client) {
     let mut command = root.owner(path, 0);
+    command.env("FORGE_DIRECTORY_OUTPUTS", "1");
     command
         .env("FORGE_MAX_BYTES", MAX_BYTES.to_string())
         .env("FORGE_MAX_OBJECTS", MAX_OBJECTS.to_string())
@@ -163,6 +170,45 @@ async fn stop(mut service: Service, client: Client) {
         .unwrap()
         .expect("direct owner shutdown");
     assert!(exit.status.success(), "{exit:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_publication_requires_opt_in_but_reads_survive_disable() {
+    let root = TestRoot::new().unwrap();
+    let path = root.store("rollout").unwrap();
+    let corpus = Corpus::new();
+    let tree = corpus.tree(&corpus.leaf, |_| {});
+    let result = corpus.result(&tree);
+    let key = digest(b"upgrade proof");
+    let ordinary = digest(b"unaffected file action");
+    let mut blobs = corpus.blobs().to_vec();
+    blobs.push(&tree);
+    let service = root.start(root.owner(&path, 0), OPEN).unwrap();
+    let client = Client::connect(&service).await.unwrap();
+    client.put(&blobs).await.unwrap();
+    expect_code(client.update(&key, &result).await, Code::Unimplemented).unwrap();
+    expect_code(client.action(&key).await, Code::NotFound).unwrap();
+    let file = ActionResult {
+        output_files: result.output_files.clone(),
+        ..Default::default()
+    };
+    assert_eq!(client.update(&ordinary, &file).await.unwrap(), file);
+    stop(service, client).await;
+
+    let (service, client) = owner(&root, &path, true).await;
+    assert_eq!(client.action(&ordinary).await.unwrap(), file);
+    assert_eq!(client.update(&key, &result).await.unwrap(), result);
+    stop(service, client).await;
+
+    let mut command = root.owner(&path, 0);
+    command.env("FORGE_REQUIRE_EXISTING_STORE", "1");
+    let service = root.start(command, OPEN).unwrap();
+    let client = Client::connect(&service).await.unwrap();
+    assert_eq!(client.action(&key).await.unwrap(), result);
+    expect_code(client.update(&key, &result).await, Code::Unimplemented).unwrap();
+    assert_eq!(client.action(&key).await.unwrap(), result);
+    assert_eq!(client.action(&ordinary).await.unwrap(), file);
+    stop(service, client).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
