@@ -2,6 +2,8 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
+#[path = "cluster_dashboard/capacity.rs"]
+mod capacity;
 #[allow(dead_code)]
 #[path = "router_recovery/client.rs"]
 mod client;

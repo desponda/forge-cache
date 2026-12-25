@@ -3,7 +3,7 @@ use hyper::StatusCode;
 use std::str::FromStr;
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
-const MAX_PATH: usize = "/api/actions".len();
+const MAX_PATH: usize = "/api/capacity".len();
 // The longest form is group=<20 digits>&after=<64 hex digits>.
 const MAX_QUERY: usize = "group=".len() + 20 + "&after=".len() + 64;
 
@@ -12,6 +12,7 @@ pub(super) enum View {
     Cas(usize, Option<[u8; 32]>),
     Hot(Option<([u8; 32], u64)>),
     Actions(Option<([u8; 32], u64)>),
+    Capacity,
     Lookup([u8; 32]),
 }
 
@@ -19,6 +20,7 @@ enum Page {
     Cas,
     Hot,
     Actions,
+    Capacity,
     Lookup,
 }
 
@@ -36,6 +38,8 @@ fn page(path: &str) -> Option<(Page, bool)> {
         "/api/hot" => (Page::Hot, true),
         "/actions" => (Page::Actions, false),
         "/api/actions" => (Page::Actions, true),
+        "/capacity" => (Page::Capacity, false),
+        "/api/capacity" => (Page::Capacity, true),
         "/lookup" => (Page::Lookup, false),
         "/api/lookup" => (Page::Lookup, true),
         _ => return None,
@@ -66,7 +70,9 @@ pub(super) fn parse(target: &str) -> Result<(View, bool), StatusCode> {
                 "group" if group.is_none() && matches!(page, Page::Cas) => {
                     group = Some(decimal(value)?);
                 }
-                "after" if after.is_none() && !matches!(page, Page::Lookup) => {
+                "after"
+                    if after.is_none() && matches!(page, Page::Cas | Page::Hot | Page::Actions) =>
+                {
                     after = Some(value);
                 }
                 "hash" if lookup.is_none() && matches!(page, Page::Lookup) => {
@@ -81,6 +87,7 @@ pub(super) fn parse(target: &str) -> Result<(View, bool), StatusCode> {
         Page::Cas => View::Cas(group.unwrap_or(0), after.map(hash).transpose()?),
         Page::Hot => View::Hot(after.map(sized_cursor).transpose()?),
         Page::Actions => View::Actions(after.map(sized_cursor).transpose()?),
+        Page::Capacity => View::Capacity,
         Page::Lookup => View::Lookup(lookup.ok_or(BAD)?),
     };
     Ok((view, json))

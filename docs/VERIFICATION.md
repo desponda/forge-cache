@@ -505,6 +505,20 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test cluster_dashboard_actions --test cluster_dashboard_policy
 ```
 
+For [capacity inspection](CAPACITY.md#committed-local-cluster), run the
+owner protocol, placement and supervisor tests on Linux.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test pinned_capacity --test cluster_capacity --test local_cluster
+```
+
+Compare the CLI with the router's JSON and HTML views. One fixture fills
+one owner to 96 bytes, leaving the other two at 64 bytes. Require zero
+remaining bytes, unknown headroom while the full owner is down and zero
+again after its volume returns. The CLI must print its partial result and
+exit nonzero during the outage. A healthy sibling group must stay visible.
+
 Run from the repository root on Linux with procfs mounted, a
 disposable writable temp directory and the locked dependencies cached.
 

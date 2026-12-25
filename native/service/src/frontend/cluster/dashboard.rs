@@ -4,15 +4,16 @@ mod actions;
 mod html;
 mod query;
 
-use super::{Cluster, Frontend, live, union};
+use super::{Cluster, Frontend, capacity, live, placement::MAX_GROUPS, union};
 use crate::frontend::metrics_http::Rendered;
 use hyper::StatusCode;
 use query::View;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 const PAGE: usize = 32;
+const REQUESTS: usize = 3 * MAX_GROUPS;
 const BUSY: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const HTML: &str = "text/html; charset=utf-8";
 type Key = ([u8; 32], u64);
@@ -30,7 +31,7 @@ impl Dashboard {
         Self {
             routes,
             observations: Arc::new(Semaphore::new(1)),
-            requests: Arc::new(Semaphore::new(3)),
+            requests: Arc::new(Semaphore::new(REQUESTS)),
             actions: Arc::new(Semaphore::new(1)),
         }
     }
@@ -51,6 +52,7 @@ impl Dashboard {
             View::Actions(after) => actions::page(cluster, self.actions.clone(), after, PAGE)
                 .await
                 .map(|page| keys(page.rows, page.more)),
+            View::Capacity => self.capacity(cluster).await,
         };
         let generation = route.generation;
         let groups = cluster.shards.len();
@@ -77,13 +79,7 @@ impl Dashboard {
         limit: usize,
     ) -> Result<union::Observation, StatusCode> {
         let members = cluster.shards.get(group).ok_or(StatusCode::BAD_REQUEST)?;
-        let _lease = self.observations.try_acquire().map_err(|_| BUSY)?;
-        // Preserve the current owner pins and channel lifecycle. Charge queued
-        // outbound bytes to a dedicated pool across all groups and generations,
-        // including bytes still draining after cancellation of an observation.
-        if self.requests.available_permits() != members.len() {
-            return Err(BUSY);
-        }
+        let _lease = self.observation()?;
         let peers = members.each_ref().map(|member| Frontend {
             unary: self.requests.clone(),
             ..member.clone()
@@ -113,6 +109,24 @@ impl Dashboard {
             "available":page.available, "complete":page.available.iter().all(|&ok| ok),
             "rows":rows, "next":next
         }))
+    }
+
+    fn observation(&self) -> Result<SemaphorePermit<'_>, StatusCode> {
+        let lease = self.observations.try_acquire().map_err(|_| BUSY)?;
+        // Preserve the current owner pins and channel lifecycle. Charge queued
+        // outbound bytes to a dedicated pool across all groups and generations,
+        // including bytes still draining after cancellation of an observation.
+        if self.requests.available_permits() != REQUESTS {
+            return Err(BUSY);
+        }
+        Ok(lease)
+    }
+
+    async fn capacity(&self, cluster: &Cluster) -> Result<Value, StatusCode> {
+        let _lease = self.observation()?;
+        capacity::observe(&cluster.shards, &self.requests)
+            .await
+            .map_err(|_| BUSY)
     }
 }
 

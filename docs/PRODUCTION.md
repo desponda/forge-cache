@@ -151,6 +151,13 @@ Limit [reclamation](RECLAIM.md) to offline, small dedicated CAS stores with orig
 
 ## Online inventory limits
 
+Before adding load, check [per-owner capacity](CAPACITY.md#committed-local-cluster).
+Treat partial reports and write fences as unknown group headroom. Monitor
+physical free space separately. A shared disk can appear in several rows.
+Exercise a stalled filesystem query, concurrent live growth and an owner
+restart under sustained traffic. Verify that probes stay bounded and that
+a full or silent owner cannot be mistaken for available storage.
+
 The [cluster digest view](CLUSTER_DASHBOARD.md) is a point observation of
 up to three indexes. During a move, keep its generation with the result.
 Only answering members can provide negative evidence. Check content
