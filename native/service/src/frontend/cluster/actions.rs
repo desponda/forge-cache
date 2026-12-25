@@ -4,14 +4,13 @@ use super::{
 };
 use crate::{
     Backend,
-    actions::{action_key, dependencies, validate_result},
+    actions::{Closure, Stored, action_key, validate_publication},
     api::{
         ActionResult, GetActionResultRequest, UpdateActionResultRequest,
         action_cache_server::ActionCache,
     },
     scope, storage_error,
 };
-use prost::Message;
 use std::sync::Arc;
 use tokio::time::{Instant, timeout_at};
 use tonic::{Code, Request, Response, Status};
@@ -29,32 +28,87 @@ impl Cluster {
         &self,
         result: &ActionResult,
         publish: bool,
-    ) -> Result<(i64, Option<Arc<ReplacementWrite>>), Status> {
-        // Keep one verified output at a time. Shared action validation caps
-        // total distinct logical bytes and checks stdout and stderr too.
+    ) -> Result<(i64, Closure, Option<Arc<ReplacementWrite>>), Status> {
+        let call = self.check_outputs(result, publish);
+        if result.output_directories.is_empty() {
+            return call.await;
+        }
+        // Many tiny leaves must not multiply the owner deadline by the
+        // entire graph. No action has been published at this point.
+        tokio::time::timeout(std::time::Duration::from_secs(30), call)
+            .await
+            .map_err(|_| Status::deadline_exceeded("directory output verification timed out"))?
+    }
+
+    async fn check_outputs(
+        &self,
+        result: &ActionResult,
+        publish: bool,
+    ) -> Result<(i64, Closure, Option<Arc<ReplacementWrite>>), Status> {
         let mut pending = Vec::new();
-        let outputs = dependencies(result)?;
+        let mut outputs = Closure::new(result)?;
+        let descriptors = outputs.descriptors();
+        // Reading an unpublished descriptor must never reveal its leaves.
+        // For file-only actions preserve the single receipt query.
         if let Some(catalog) = self.catalog() {
-            catalog
-                .require(&outputs.iter().copied().collect::<Vec<_>>())
-                .await?;
+            if descriptors.is_empty() {
+                catalog
+                    .require(&outputs.payloads().collect::<Vec<_>>())
+                    .await?;
+            } else {
+                catalog.require(&descriptors).await?;
+            }
         }
         let (view, revision) = self.routed()?;
         let route = view.as_ref();
-        let group = route
-            .replacement_group()
-            .filter(|&group| publish && outputs.iter().any(|(key, _)| route.shard(key) == group));
-        let replacement = group.map(|_| route.admit_replacement_write()).transpose()?;
+        let replacement_group = route.replacement_group().filter(|_| publish);
+        let replaces = |key| replacement_group.is_some_and(|group| route.shard(&key) == group);
+        for &(key, size) in &descriptors {
+            // For a replaced group, get the exact descriptor from the live
+            // source. The complete successor proof runs under the mutation
+            // guard below, before any dependency can be recorded.
+            let (bytes, degraded) = route
+                .verified_tree(key, size, publish && !replaces(key))
+                .await?;
+            outputs.expand((key, size), &bytes)?;
+            if degraded {
+                pending.push((key, size));
+            }
+        }
+        if !descriptors.is_empty()
+            && let Some(catalog) = self.catalog()
+        {
+            catalog
+                .require(&outputs.payloads().collect::<Vec<_>>())
+                .await?;
+            if self.routed()?.1 != revision {
+                return Err(Status::aborted(
+                    "placement changed while resolving directory outputs",
+                ));
+            }
+        }
+        // Discover affected dependencies after expansion. A Tree may be
+        // outside the replaced group even when a nested leaf is inside it.
+        let edges = || descriptors.iter().copied().chain(outputs.payloads());
+        let replacement = if replacement_group.is_some() && edges().any(|(key, _)| replaces(key)) {
+            Some(route.admit_replacement_write()?)
+        } else {
+            None
+        };
         let verify = async {
-            for (key, size) in outputs {
+            for (key, size) in edges() {
                 if let Some(replacement) = &replacement
-                    && group == Some(route.shard(&key))
+                    && replaces(key)
                 {
                     replacement.verify_output(key, size).await?;
                     pending.push((key, size));
                     continue;
                 }
-                if route.verify_dependency(key, size, publish).await? {
+                // The initial Tree fetch already checked unaffected
+                // descriptors. Payloads still need their own owner proof.
+                if !outputs.is_descriptor((key, size))
+                    && route.verify_dependency(key, size, publish).await?
+                {
                     pending.push((key, size));
                 }
                 if publish && let Some(target) = route.destination() {
@@ -75,7 +129,7 @@ impl Cluster {
         } else {
             verify.await?;
         }
-        Ok((revision, replacement))
+        Ok((revision, outputs, replacement))
     }
 }
 
@@ -106,12 +160,10 @@ impl ActionCache for Cluster {
                 .await?
                 .into_inner()
         };
-        crate::codec::preflight::<ActionResult>(&bytes)?;
-        let result = ActionResult::decode(bytes.as_slice())
-            .map_err(|_| Status::data_loss("invalid action"))?;
-        validate_result(&result).map_err(|_| Status::data_loss("unsupported stored action"))?;
-        self.verify_outputs(&result, false).await?;
-        Ok(Response::new(result))
+        let stored = Stored::decode(&bytes)?;
+        let (_, verified, _) = self.verify_outputs(&stored.result, false).await?;
+        verified.check(stored.edges.as_deref())?;
+        Ok(Response::new(stored.result))
     }
 
     async fn update_action_result(
@@ -127,16 +179,16 @@ impl ActionCache for Cluster {
         let result = r
             .action_result
             .ok_or_else(|| Status::invalid_argument("missing action result"))?;
-        validate_result(&result)?;
+        validate_publication(&result)?;
         if let Some(catalog) = self.catalog() {
-            let encoded = result.encode_to_vec();
             // A confirmed placement mismatch invalidates the owner proofs.
             // Re-check the outputs. A lost transaction reply is never retried.
             for _ in 0..3 {
-                let (revision, _) = self
+                let (revision, outputs, _) = self
                     .verify_outputs(&result, true)
                     .await
                     .map_err(publication_error)?;
+                let encoded = outputs.encode(&result)?;
                 if catalog
                     .put_action_at(key, size, &encoded, Some(revision))
                     .await?
@@ -148,7 +200,7 @@ impl ActionCache for Cluster {
                 "placement changed repeatedly during action publication",
             ));
         }
-        let (_, replacement) = self
+        let (_, outputs, replacement) = self
             .verify_outputs(&result, true)
             .await
             .map_err(publication_error)?;
@@ -156,7 +208,7 @@ impl ActionCache for Cluster {
         self.local_actions()?
             .run(move |store| {
                 let _snapshot = snapshot;
-                let bytes = result.encode_to_vec();
+                let bytes = outputs.encode(&result)?;
                 let mut store = store
                     .write()
                     .map_err(|_| Status::internal("action store unavailable"))?;

@@ -227,7 +227,7 @@ pub async fn owner_reads(address: SocketAddrV4) -> Result<[u64; 2]> {
     read_counters(&metrics(address, false).await?)
 }
 
-async fn metrics(address: SocketAddrV4, retry_busy: bool) -> Result<String> {
+pub(crate) async fn metrics(address: SocketAddrV4, retry_busy: bool) -> Result<String> {
     timeout(CALL_TIMEOUT, async {
         loop {
             if let Some(body) = scrape(address, retry_busy).await? {
@@ -280,7 +280,7 @@ async fn scrape(address: SocketAddrV4, retry_busy: bool) -> Result<Option<String
     Ok(Some(body.to_owned()))
 }
 
-fn counter(body: &str, prefix: &str) -> Result<u64> {
+pub(crate) fn counter(body: &str, prefix: &str) -> Result<u64> {
     let mut samples = body.lines().filter_map(|line| line.strip_prefix(prefix));
     let value = samples
         .next()

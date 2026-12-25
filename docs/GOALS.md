@@ -4,6 +4,11 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+[Directory outputs](DIRECTORY_OUTPUTS.md) extend file action reuse to a
+bounded set of nested outputs. Keep publication opt-in through the reader
+upgrade. Verify repair and restart with the complete file and directory
+closure before enabling it on a shared build cache.
+
 [Live scrub](SCRUB.md) can retry a contended owner inventory during repair.
 Measure refusals and latency at higher writer pressure and keep transport
 failures distinct from missing copies.
@@ -99,6 +104,18 @@ with a refusal. Next test the same operating point under slow readers and
 sustained disk pressure. Preserve all failed attempts in the comparison.
 
 [Live capacity expansion](LIVE_GROWTH.md) keeps a strict authority serving through two consecutive weighted appends on loopback. The [Linux tests](VERIFICATION.md#live-capacity-expansion) also cover interrupted copying, late writes and reopening the latest generation. Two-copy mode now covers rollback on destination loss, generation-fenced retirement and new-group repair across a router restart. [Live edges](EDGE.md#live-edges) follow appends without a stopped cutover. Measure read throughput and metadata contention while the authority handles writes and temporary fallback. Exercise concurrent cold edges, offline replacement, full-volume errors and independent host loss.
+
+The [large-object cluster](LARGE_CLUSTER.md#append-a-triple-while-serving)
+can append one weighted triple while a local three-ack authority serves
+ByteStream objects up to 128 MiB. The [manual Linux drills](VERIFICATION.md#large-cluster-live-append)
+check exact destination copies, a sealed foreground upload behind the
+inventory scan and strict reopen with the ordered committed list.
+Nine separate drills passed on a disposable Linux ext4 guest at
+`8d35ad94`, including a 128 MiB transfer, a moving nested Tree output,
+loss of a destination after acknowledgement and a quota refusal followed
+by a retry. The guest used a single host.
+Next quantify foreground tail latency and refusals when migration and
+clients contend for scratch on nearly full persistent volumes.
 
 A [seven-guest persistent-volume trial](GUEST_EXPANSION.md) added one triple during foreground reads and writes, reopened the committed layout and directly verified 2,832 copies across six owners. A fresh router read all 336 moved keys while the original three storage services stayed offline. All seven guests shared one physical host. Next qualify repeated appends and simultaneous failure during sustained foreground traffic on persistent volumes.
 
@@ -238,7 +255,7 @@ The [tail reuse tests](decisions/0005-offline-eviction.md#verification) cover pa
 | Capability | Current limit | Evidence to close |
 | --- | --- | --- |
 | ByteStream | Buffered up to 16 MiB by default. The [dedicated owner](LARGE_OBJECTS.md) stages up to 128 MiB with two scratch slots and retry from zero. | Bound replicated staging and verified reads across owner restart. Measure memory, filesystem traffic and tail latency under concurrent transfers. |
-| Directory results | File outputs only | Rebuild nested trees after a clean hit. Withhold one child and verify a safe miss. Include empty directories and missing logs. |
+| Directory results | [Opt-in Tree results](DIRECTORY_OUTPUTS.md) with full dependency checks. Bazel 7.6.1 rebuilt nested output and its consumer from a clean output base. | Repeat the two-shard build with shared metadata, independent owner failures and concurrent pressure. Root-only results and symlinks remain open. |
 | Compression | Identity only | Negotiate Zstandard. Bound decompressed bytes, reject malformed streams and compare CPU to wire savings. |
 | Instances | Default only | Issue identical keys in two namespaces. Prove tenant isolation through storage, admission and cached reads. |
 | Digest selection | SHA-256 only | Select additional functions from client demand. Exercise explicit negotiation, ambiguous lengths and key separation. |
@@ -256,6 +273,14 @@ Run separate clean output bases with disk caching disabled. Change a leaf input,
 | Metrics | [BatchReadBlobs outcomes and ByteStream load sharing](decisions/0004-rust-reapi.md#local-read-metrics) | Reconcile per-method outcomes, bypasses, queue pressure, sync time, write categories and origin load under concurrency. Bound labels and measure collection overhead. |
 | Tracing | No export | Correlate sampled requests across frontend, storage and maintenance. Test exporter failure, bounded queues and privacy. |
 | Kubernetes | [One local replica with a CAS readiness check](../deploy/helm/forge-cache/README.md). The [isolated lifecycle lab](K3S_REOPEN.md) records strict chart reopen and four-guest repair on retained local-path claims. | [Foreground pod loss](K3S_REOPEN.md#foreground-traffic-and-repair) recovered six writes and verified 114 copies directly on the owners. Keep traffic active through authority replacement and test separate hosts, missing volumes, pressure, upgrade and rollback. Gate a frontend Deployment and storage StatefulSet on authenticated transport, isolated claims and meaningful readiness. |
+
+The [cluster dashboard](CLUSTER_DASHBOARD.md) can now locate an exact CAS
+digest on its assigned triple without scanning other shards. The [capacity command](CAPACITY.md#committed-local-cluster)
+and dashboard identify the limiting owner by byte, object and part quota.
+A missing answer suppresses group headroom. Test foreground latency during
+concurrent inspection, expansion and repair on independent volumes.
+Use the [first build](FIRST_BUILD.md) to connect reported metadata to
+actual Bazel hits after a restart.
 
 The [optional dashboard](decisions/0004-rust-reapi.md#local-inventory) serves one expiring snapshot with indexed chunk bytes and interior gaps. A two-page fixture verifies stable totals during an upload. Measure startup scan time across catalog sizes. Measure foreground latency, index growth and failed page requests with inspection disabled, idle and active. Report unknown provenance explicitly.
 

@@ -2,6 +2,8 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
+#[path = "local_cluster/capacity.rs"]
+mod capacity;
 #[path = "local_cluster/config.rs"]
 mod config;
 #[path = "local_cluster/delayed_return.rs"]
@@ -10,6 +12,9 @@ mod delayed_return;
 mod drain;
 #[path = "local_cluster/growth.rs"]
 mod growth;
+#[allow(dead_code)]
+#[path = "telemetry/http.rs"]
+mod http;
 #[path = "local_cluster/inventory.rs"]
 mod inventory;
 #[path = "local_cluster/lifecycle.rs"]

@@ -25,6 +25,7 @@ const MEMBERS: [[u8; 32]; 3] = [[1; 32], [2; 32], [3; 32]];
 
 fn membership() -> Members {
     Members {
+        large: false,
         generation: 1,
         ids: MEMBERS.to_vec(),
         added: vec![],
@@ -178,6 +179,7 @@ async fn exercise(masked: usize, parallel: bool) {
         usize::from(record.intent.plan.slot),
     );
     let route = Cluster {
+        spool: None,
         staging: None,
         shards: Arc::new(members.connect_masked(&base, Some(slot)).unwrap()),
         actions: Authority::Local(Cache::new(store)),

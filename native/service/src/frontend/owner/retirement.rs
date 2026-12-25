@@ -146,7 +146,12 @@ impl Future for ResponseFuture {
         };
         let response = ready!(Pin::new(future).poll(cx));
         let (_, lease) = self.inner.take().unwrap();
-        Poll::Ready(response.map(|reply| reply.map(|body| track(body, lease))))
+        Poll::Ready(response.map(|reply| {
+            // Inspect the original envelope before tonic can discard an
+            // initial failure or duplicate trailers. Keep the same lease on
+            // the surviving response body.
+            super::super::completion::inspect(reply).map(|body| track(body, lease))
+        }))
     }
 }
 

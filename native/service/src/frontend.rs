@@ -7,6 +7,9 @@ mod owner;
 mod ram;
 mod ram_metrics;
 mod stream;
+mod upload_bodies;
+
+pub(crate) mod spool_lease;
 
 use crate::api::{
     self, action_cache_client::ActionCacheClient, action_cache_server::ActionCache,
@@ -21,6 +24,7 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
 };
 use tonic::{Code, Request, Response, Status, transport::Channel};
+use upload_bodies::UploadBodies;
 
 #[derive(Clone)]
 struct Frontend {
@@ -32,7 +36,7 @@ struct Frontend {
     ram: Option<Arc<ram::Cache>>,
     transfers: Arc<Semaphore>,
     transfer_waiters: Arc<Semaphore>,
-    upload_bodies: Arc<Semaphore>,
+    upload_bodies: Arc<UploadBodies>,
     read_bodies: Arc<Semaphore>,
 }
 
@@ -52,6 +56,7 @@ pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
         "FORGE_MIN_FREE_BYTES",
         "FORGE_REQUIRE_EXISTING_STORE",
         "FORGE_LARGE_BLOBS",
+        "FORGE_LARGE_INVENTORY",
     ] {
         if std::env::var_os(name).is_some() {
             return Err(format!("{name} applies only to storage").into());
@@ -114,7 +119,7 @@ impl Frontend {
             ram: None,
             transfers: Arc::new(Semaphore::new(4)),
             transfer_waiters: Arc::new(Semaphore::new(16)),
-            upload_bodies: Arc::new(Semaphore::new(4)),
+            upload_bodies: Arc::new(UploadBodies::new(4)),
             read_bodies: Arc::new(Semaphore::new(8)),
         }
     }
@@ -133,6 +138,12 @@ impl Frontend {
             .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted(busy))?;
         self.dispatch(permit)
+    }
+
+    fn upload_slot(&self) -> Result<OwnedSemaphorePermit, Status> {
+        self.upload_bodies
+            .try_acquire()
+            .ok_or_else(|| Status::resource_exhausted("owner upload queue full"))
     }
 
     fn dispatch(&self, permit: OwnedSemaphorePermit) -> Result<RequestChannel, Status> {

@@ -604,6 +604,7 @@ impl Fixture {
             groups: vec![[1, 2, 3]],
             two_copy,
             members: Members {
+                large: false,
                 ids: vec![[1; 32], [2; 32], [3; 32]],
                 generation: 1,
                 added: Vec::new(),
@@ -1243,3 +1244,101 @@ mod repair_pages;
 mod scan;
 mod status;
 mod worker;
+
+#[tokio::test]
+async fn tree_action_replacements_keep_payload_accounting_and_legacy_encoding() {
+    let fixture = Fixture::start([0; 3]).await;
+    let key = record::action_key(ACTION, 1);
+    let flat = b"\x20\x07";
+    let tree = crate::action_record::encode_tree(b"\x1a\0", &[(FIRST.0, FIRST.1)]).unwrap();
+    fixture.catalog.put_action(ACTION, 1, flat).await.unwrap();
+    fixture.catalog.put_action(ACTION, 1, &tree).await.unwrap();
+    assert_eq!(fixture.catalog.action(ACTION, 1).await.unwrap(), tree);
+    {
+        let ledger = fixture.ledger();
+        ledger.assert_accounting([0, 1, tree.len() as u64]);
+        assert_eq!(ledger.rows[&key].value[0], 2);
+        // The old writer uses this exact open operation before constructing
+        // a transaction to replace the prior row.
+        assert_eq!(
+            record::open(&key, &ledger.rows[&key].value)
+                .unwrap_err()
+                .message(),
+            "unsupported catalog record version"
+        );
+    }
+    fixture.catalog.put_action(ACTION, 1, &tree).await.unwrap();
+    assert_eq!(fixture.ledger().calls.writes, [2, 0, 0]);
+    fixture.catalog.put_action(ACTION, 1, flat).await.unwrap();
+    assert_eq!(fixture.catalog.action(ACTION, 1).await.unwrap(), flat);
+    let ledger = fixture.ledger();
+    ledger.assert_accounting([0, 1, flat.len() as u64]);
+    assert_eq!(ledger.rows[&key].value, record::seal(&key, flat));
+    assert_eq!(ledger.calls.writes, [3, 0, 0]);
+}
+
+#[tokio::test]
+async fn unsupported_prior_action_refuses_both_replacements_and_preserves_usage() {
+    let fixture = Fixture::start([0; 3]).await;
+    let key = record::action_key(ACTION, 1);
+    let flat = b"\x20\x07";
+    let tree = crate::action_record::encode_tree(b"\x1a\0", &[(FIRST.0, FIRST.1)]).unwrap();
+    fixture.catalog.put_action(ACTION, 1, flat).await.unwrap();
+
+    let mut unsupported = record::seal_action(&key, &tree).unwrap();
+    unsupported[0] = 99;
+    // A competing writer installs the unsupported row after our original
+    // snapshot. The compare must lose, then the re-read must refuse it.
+    fixture.fault(Fault::Concurrent(vec![
+        put(&key, unsupported.clone()),
+        put(USAGE_KEY, usage([0, 1, tree.len() as u64])),
+    ]));
+    assert_eq!(
+        fixture
+            .catalog
+            .put_action(ACTION, 1, b"\x20\x08")
+            .await
+            .unwrap_err()
+            .code(),
+        Code::DataLoss
+    );
+    assert_eq!(
+        fixture
+            .catalog
+            .put_action(ACTION, 1, &tree)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::DataLoss
+    );
+    assert_eq!(
+        fixture.catalog.action(ACTION, 1).await.unwrap_err().code(),
+        Code::DataLoss
+    );
+
+    let misversioned = {
+        let mut ledger = fixture.ledger();
+        assert_eq!(ledger.rows[&key].value, unsupported);
+        assert_eq!(ledger.calls.writes, [2, 0, 0]);
+        assert_eq!(ledger.calls.committed, 1);
+        ledger.assert_accounting([0, 1, tree.len() as u64]);
+        // A physically valid v1 row containing a Tree predates the version
+        // fence. New readers and writers must reject that mismatched format.
+        let misversioned = record::seal(&key, &tree);
+        ledger.write([put(&key, misversioned.clone())]);
+        misversioned
+    };
+    assert_eq!(
+        fixture
+            .catalog
+            .put_action(ACTION, 1, flat)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::DataLoss
+    );
+    let ledger = fixture.ledger();
+    assert_eq!(ledger.rows[&key].value, misversioned);
+    assert_eq!(ledger.calls.writes, [2, 0, 0]);
+    ledger.assert_accounting([0, 1, tree.len() as u64]);
+}

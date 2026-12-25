@@ -9,6 +9,7 @@ const BASE: [Ports; 1] = [[19101, 19102, 19103]];
 
 fn membership() -> Members {
     Members {
+        large: false,
         ids: vec![[1; 32], [2; 32], [3; 32]],
         generation: 1,
         added: vec![],

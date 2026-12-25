@@ -8,9 +8,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::{fs, net::SocketAddrV4};
 
-#[allow(dead_code)]
-#[path = "../telemetry/http.rs"]
-mod http;
+use super::http;
 
 const DASHBOARD: &str = "FORGE_CLUSTER_DASHBOARD";
 const INVENTORY: &str = "FORGE_INVENTORY_PORT";

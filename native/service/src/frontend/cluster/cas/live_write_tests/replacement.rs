@@ -66,6 +66,7 @@ async fn replacement(
     masked[0][1].owner = connect_owner_masked(ports[1], true).unwrap();
     masked[0][1].replica = Some(crate::incoming::member_header(&[2; 32]));
     let mut router = Cluster {
+        spool: None,
         shards: Arc::new(masked),
         actions: Authority::Local(crate::Cache::new(store)),
         staging: None,

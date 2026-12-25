@@ -13,6 +13,7 @@ const TICKET: ([u8; 32], u64) = ([41; 32], 11);
 
 fn members() -> Members {
     Members {
+        large: false,
         generation: 8,
         ids: (1..=6).map(|id| [id; 32]).collect(),
         added: vec![(ADDED, 2)],

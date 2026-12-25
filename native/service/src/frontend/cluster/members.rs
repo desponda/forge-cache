@@ -3,7 +3,13 @@
 use super::{
     Frontend, Ports, connect, connect_masked, layout, manifest, placement::Placement, read_layout,
 };
-use crate::{api, frontend::CapabilitiesClient, incoming};
+use crate::{
+    api,
+    frontend::{CapabilitiesClient, completion, disconnected, owner_unavailable},
+    incoming,
+};
+use forge_service::store::LARGE_OBJECT_LIMIT;
+use hyper::header::HeaderValue;
 use rustix::fs::{Mode, OFlags, open};
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,6 +27,143 @@ const MAGIC: &[u8] = b"forge-members-v1\0";
 const GROWN: &[u8] = b"forge-members-v2\0";
 pub(super) const MAX_BYTES: usize = 1024;
 
+async fn capabilities(peer: &Frontend) -> Result<tonic::Response<api::ServerCapabilities>> {
+    let mut client = CapabilitiesClient::new(peer.unary_channel()?).max_decoding_message_size(4096);
+    Ok(tokio::time::timeout(
+        Duration::from_secs(3),
+        client.get_capabilities(api::GetCapabilitiesRequest::default()),
+    )
+    .await??)
+}
+
+fn verify_large_member(
+    pin: &HeaderValue,
+    response: &tonic::Response<api::ServerCapabilities>,
+) -> std::result::Result<(), &'static str> {
+    if response.metadata().contains_key(incoming::REPLICA) {
+        return Err("large owner advertises a conflicting standard identity");
+    }
+    let identities = response.metadata().get_all(incoming::LARGE_REPLICA);
+    let mut identities = identities.iter();
+    let identity = identities
+        .next()
+        .and_then(|id| HeaderValue::from_bytes(id.as_encoded_bytes()).ok())
+        .ok_or("missing large owner identity")?;
+    if incoming::large_member_pin(&identity) != pin || identities.next().is_some() {
+        return Err("large owner identity mismatch");
+    }
+    if response
+        .get_ref()
+        .cache_capabilities
+        .as_ref()
+        .map(|cas| cas.max_cas_blob_size_bytes)
+        != Some(LARGE_OBJECT_LIMIT as i64)
+    {
+        return Err("large owner must advertise the exact large CAS blob limit");
+    }
+    Ok(())
+}
+
+pub(super) async fn require_large_members(
+    peers: &mut [[Frontend; 3]],
+    require_existing: bool,
+) -> Result<()> {
+    if peers.is_empty() || peers.len() > super::placement::MAX_GROUPS {
+        return Err("invalid large owner group count".into());
+    }
+    // Permit one missing endpoint in the entire persisted placement. This
+    // affects startup admission only. Owner requests retain the typed pins
+    // and the router still requires three acknowledgements for writes.
+    let mut offline = false;
+    for (position, peer) in peers.iter_mut().flatten().enumerate() {
+        match require_large_member(peer).await {
+            Ok(()) => {}
+            Err(error) if require_existing && !offline && disconnected(&error) => offline = true,
+            Err(error) => {
+                return Err(format!("large owner at position {}: {error}", position + 1).into());
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn require_large_member(peer: &mut Frontend) -> std::result::Result<(), tonic::Status> {
+    // The probe uses the same profile-bound pin as future owner calls,
+    // while the response must still advertise the exact persisted identity.
+    let identity = peer
+        .replica
+        .take()
+        .ok_or_else(|| tonic::Status::failed_precondition("owner is not pinned"))?;
+    peer.replica = Some(incoming::large_member_pin(&identity));
+    check_large_pin(peer).await
+}
+
+// Revalidate a live destination without replacing its typed request pin.
+pub(super) async fn check_large_pin(peer: &Frontend) -> std::result::Result<(), tonic::Status> {
+    let pin = peer
+        .replica
+        .as_ref()
+        .ok_or_else(|| tonic::Status::failed_precondition("owner is not pinned"))?;
+    let response = tokio::time::timeout(Duration::from_secs(3), large_capabilities(peer))
+        .await
+        .map_err(|_| tonic::Status::deadline_exceeded("owner capabilities timed out"))??;
+    verify_large_member(pin, &response).map_err(tonic::Status::data_loss)
+}
+
+async fn large_capabilities(
+    peer: &Frontend,
+) -> std::result::Result<tonic::Response<api::ServerCapabilities>, tonic::Status> {
+    let mut client =
+        tonic::client::Grpc::new(peer.unary_channel()?).max_decoding_message_size(4096);
+    client
+        .ready()
+        .await
+        .map_err(|_| tonic::Status::unavailable("owner channel unavailable"))?;
+    let response = client
+        .server_streaming(
+            tonic::Request::new(api::GetCapabilitiesRequest::default()),
+            hyper::http::uri::PathAndQuery::from_static(
+                "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities",
+            ),
+            tonic_prost::ProstCodec::default(),
+        )
+        .await
+        .map_err(large_probe_error)?;
+    // Once headers arrive, an interrupted or malformed response can never
+    // be classified as an offline owner. Require exactly one response.
+    let metadata = response.metadata().clone();
+    let mut body = completion::body(response)?;
+    let malformed = || tonic::Status::data_loss("invalid large owner capabilities response");
+    let capabilities = body.message().await?.ok_or_else(malformed)?;
+    if body.message().await?.is_some() {
+        return Err(malformed());
+    }
+    let trailers = completion::finish(&mut body).await?;
+    if trailers.contains_key(incoming::REPLICA) || trailers.contains_key(incoming::LARGE_REPLICA) {
+        return Err(malformed());
+    }
+    Ok(tonic::Response::from_parts(
+        metadata,
+        capabilities,
+        Default::default(),
+    ))
+}
+
+fn large_probe_error(error: tonic::Status) -> tonic::Status {
+    if !matches!(
+        error.code(),
+        tonic::Code::Unknown | tonic::Code::Cancelled | tonic::Code::Unavailable
+    ) {
+        return error;
+    }
+    let unavailable = owner_unavailable(&error);
+    if disconnected(&unavailable) {
+        unavailable
+    } else {
+        error
+    }
+}
+
 pub(super) fn lock(dir: &Path, shared: bool) -> Result<File> {
     let path = dir.join("placement.v1");
     if !path.symlink_metadata()?.is_file() {
@@ -37,6 +180,9 @@ pub(super) fn lock(dir: &Path, shared: bool) -> Result<File> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Members {
+    // The base ports alone cannot distinguish the two CAS profiles. Bind
+    // the selected profile to every checksum, action receipt and route pin.
+    pub(super) large: bool,
     pub(super) ids: Vec<[u8; 32]>,
     pub(super) generation: u64,
     pub(super) added: Vec<(Ports, u16)>,
@@ -62,24 +208,35 @@ impl Members {
     }
 
     pub(super) async fn discover(ports: &[Ports]) -> Result<Self> {
+        Self::discover_profile(ports, false).await
+    }
+
+    pub(super) async fn discover_profile(ports: &[Ports], large: bool) -> Result<Self> {
         let mut ids = Vec::new();
         for group in connect(ports.to_vec())? {
             for peer in group {
-                let mut client =
-                    CapabilitiesClient::new(peer.unary_channel()?).max_decoding_message_size(4096);
-                let response = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    client.get_capabilities(api::GetCapabilitiesRequest::default()),
-                )
-                .await??;
-                let id = response
-                    .metadata()
-                    .get(incoming::REPLICA)
-                    .ok_or("expected a standard storage member")?;
-                ids.push(crate::parse_hash(id.to_str()?)?);
+                let response = capabilities(&peer).await?;
+                let id = if large {
+                    response
+                        .metadata()
+                        .get(incoming::LARGE_REPLICA)
+                        .ok_or("expected a dedicated large storage member")?
+                } else {
+                    response
+                        .metadata()
+                        .get(incoming::REPLICA)
+                        .ok_or("expected a standard storage member")?
+                };
+                let id = crate::parse_hash(id.to_str()?)?;
+                if large {
+                    let pin = incoming::large_member_pin(&incoming::member_header(&id));
+                    verify_large_member(&pin, &response)?;
+                }
+                ids.push(id);
             }
         }
         Ok(Self {
+            large,
             ids,
             generation: 1,
             added: vec![],
@@ -119,7 +276,10 @@ impl Members {
     fn validated_ports(&self, base: &[Ports]) -> Result<Vec<Ports>> {
         let ports = self.ports(base)?;
         let mut unique = HashSet::new();
+        // Large authorities have no member-replacement operation. Each
+        // generation after enrollment must correspond to exactly one append.
         if self.generation <= self.added.len() as u64
+            || (self.large && self.generation != 1 + self.added.len() as u64)
             || self.ids.len() != ports.len() * 3
             || self
                 .ids
@@ -149,9 +309,12 @@ impl Members {
         for id in &self.ids {
             buf.extend(id);
         }
-        let mut checksum = Sha256::new()
-            .chain_update(manifest(base)?)
-            .chain_update(&buf);
+        let placement = if self.large {
+            super::large::manifest(base)?
+        } else {
+            manifest(base)?
+        };
+        let mut checksum = Sha256::new().chain_update(placement).chain_update(&buf);
         if grown {
             // Bind every intermediate map used to validate historical copies.
             // A change in rounding, partition ordering or ranking fails closed.
@@ -167,6 +330,10 @@ impl Members {
     }
 
     pub(super) fn decode(bytes: &[u8], base: &[Ports]) -> Result<Self> {
+        Self::decode_profile(bytes, base, false)
+    }
+
+    fn decode_profile(bytes: &[u8], base: &[Ports], large: bool) -> Result<Self> {
         if bytes.len() > MAX_BYTES || bytes.len() < MAGIC.len() + 8 + 32 {
             return Err("invalid membership length".into());
         }
@@ -196,6 +363,7 @@ impl Members {
             return Err("invalid membership length".into());
         }
         let members = Self {
+            large,
             ids: ids.to_vec(),
             generation,
             added,
@@ -207,19 +375,23 @@ impl Members {
     }
 
     pub(super) fn load(dir: &Path, base: &[Ports]) -> Result<Self> {
-        let (members, file) = Self::read(dir, base)?;
+        Self::load_profile(dir, base, false)
+    }
+
+    pub(super) fn load_profile(dir: &Path, base: &[Ports], large: bool) -> Result<Self> {
+        let (members, file) = Self::read(dir, base, large)?;
         file.sync_all()?;
         File::open(dir)?.sync_all()?;
         Ok(members)
     }
 
     pub(super) fn snapshot(dir: &Path, base: &[Ports]) -> Result<Self> {
-        Ok(Self::read(dir, base)?.0)
+        Ok(Self::read(dir, base, false)?.0)
     }
 
-    fn read(dir: &Path, base: &[Ports]) -> Result<(Self, File)> {
+    fn read(dir: &Path, base: &[Ports], large: bool) -> Result<(Self, File)> {
         let (bytes, file) = read_bytes(dir, MAX_BYTES)?;
-        let members = Self::decode(&bytes, base)?;
+        let members = Self::decode_profile(&bytes, base, large)?;
         Ok((members, file))
     }
 
@@ -297,16 +469,22 @@ pub(super) async fn open_authority(
     dir: &Path,
     base: &[Ports],
     requested: &[Ports],
+    large: bool,
 ) -> Result<(Members, File)> {
     if dir.join(FILE).try_exists()? {
         let guard = lock(dir, true)?;
-        return Ok((Members::load(dir, base)?, guard));
+        return Ok((Members::load_profile(dir, base, large)?, guard));
     }
     let guard = lock(dir, false)?;
-    Ok((bootstrap(dir, base, requested).await?, guard))
+    Ok((bootstrap(dir, base, requested, large).await?, guard))
 }
 
-pub(super) async fn bootstrap(dir: &Path, ports: &[Ports], requested: &[Ports]) -> Result<Members> {
+async fn bootstrap(
+    dir: &Path,
+    ports: &[Ports],
+    requested: &[Ports],
+    large: bool,
+) -> Result<Members> {
     if !dir.join(FILE).try_exists()? {
         // A failed first discovery may have persisted just the base map.
         // Reject stale arguments before binding any owner identities.
@@ -318,9 +496,11 @@ pub(super) async fn bootstrap(dir: &Path, ports: &[Ports], requested: &[Ports]) 
                 "missing membership on an existing cluster, inspect before enrollment".into(),
             );
         }
-        Members::discover(ports).await?.publish(dir, ports)?;
+        Members::discover_profile(ports, large)
+            .await?
+            .publish(dir, ports)?;
     }
-    Members::load(dir, ports)
+    Members::load_profile(dir, ports, large)
 }
 
 pub(crate) async fn enroll(dir: &str) -> Result<()> {
@@ -351,8 +531,96 @@ mod tests {
     const BASE: [Ports; 1] = [[9101, 9102, 9103]];
     const EXPANDED: [Ports; 2] = [BASE[0], [9201, 9202, 9203]];
 
+    #[test]
+    fn large_capability_requires_one_matching_identity() {
+        let raw = incoming::member_header(&[1; 32]);
+        let pin = incoming::large_member_pin(&raw);
+        let mut response = large_capabilities(Some(LARGE_OBJECT_LIMIT as i64));
+        assert!(verify_large_member(&pin, &response).is_err());
+
+        let wrong = incoming::member_header(&[2; 32]);
+        response.metadata_mut().insert(
+            incoming::LARGE_REPLICA,
+            tonic::metadata::MetadataValue::try_from(wrong.as_bytes()).unwrap(),
+        );
+        assert!(verify_large_member(&pin, &response).is_err());
+
+        let identity = tonic::metadata::MetadataValue::try_from(raw.as_bytes()).unwrap();
+        response
+            .metadata_mut()
+            .insert(incoming::LARGE_REPLICA, identity.clone());
+        assert!(verify_large_member(&raw, &response).is_err());
+        assert!(verify_large_member(&pin, &response).is_ok());
+        response
+            .metadata_mut()
+            .append(incoming::LARGE_REPLICA, identity);
+        assert!(verify_large_member(&pin, &response).is_err());
+    }
+
+    #[test]
+    fn large_capability_requires_the_exact_advertised_limit() {
+        let raw = incoming::member_header(&[1; 32]);
+        let pin = incoming::large_member_pin(&raw);
+        let limit = LARGE_OBJECT_LIMIT as i64;
+        let standard = forge_service::store::OBJECT_LIMIT as i64;
+        for max in [
+            None,
+            Some(0),
+            Some(-1),
+            Some(standard),
+            Some(limit - 1),
+            Some(limit + 1),
+        ] {
+            let mut response = large_capabilities(max);
+            response.metadata_mut().insert(
+                incoming::LARGE_REPLICA,
+                tonic::metadata::MetadataValue::try_from(raw.as_bytes()).unwrap(),
+            );
+            assert!(verify_large_member(&pin, &response).is_err(), "{max:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn large_membership_rejects_an_empty_owner_list() {
+        assert!(require_large_members(&mut [], true).await.is_err());
+    }
+
+    #[test]
+    fn large_probe_requires_socket_failure_to_count_as_offline() {
+        use std::{io, sync::Arc};
+        use tonic::Status;
+
+        for refusal in [
+            Status::unavailable(incoming::WRONG_MEMBER),
+            Status::unavailable("owner unavailable"),
+            Status::not_found("owner not found"),
+            Status::deadline_exceeded("owner capabilities timed out"),
+            Status::data_loss("invalid large owner capabilities response"),
+            Status::resource_exhausted("owner unary queue full"),
+        ] {
+            let code = refusal.code();
+            let actual = large_probe_error(refusal);
+            assert_eq!(actual.code(), code);
+            assert!(!disconnected(&actual));
+        }
+        let mut failure = Status::unknown("socket unavailable");
+        failure.set_source(Arc::new(io::Error::from(io::ErrorKind::ConnectionRefused)));
+        assert!(disconnected(&large_probe_error(failure)));
+    }
+
+    fn large_capabilities(max: Option<i64>) -> tonic::Response<api::ServerCapabilities> {
+        tonic::Response::new(api::ServerCapabilities {
+            cache_capabilities: max.map(|max_cas_blob_size_bytes| api::CacheCapabilities {
+                max_cas_blob_size_bytes,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+
     fn initial_members() -> Members {
         Members {
+            large: false,
             ids: vec![[1; 32], [2; 32], [3; 32]],
             generation: 1,
             added: vec![],
@@ -361,9 +629,54 @@ mod tests {
 
     fn grown_members() -> Members {
         Members {
+            large: false,
             ids: (1..=6).map(|n| [n; 32]).collect(),
             generation: 2,
             added: vec![(EXPANDED[1], 1)],
+        }
+    }
+
+    #[tokio::test]
+    async fn large_reopen_matches_the_expanded_membership_against_its_original_base() {
+        use super::super::{bind_manifest, large, profile_manifest};
+
+        let dir = Dir::new();
+        let expected = profile_manifest(&BASE, "forge-large-static-v1").unwrap();
+        bind_manifest(&dir.0, expected.clone(), File::sync_all).unwrap();
+        let mut large_members = grown_members();
+        large_members.large = true;
+        large_members.publish(&dir.0, &BASE).unwrap();
+        let membership = fs::read(dir.0.join(FILE)).unwrap();
+        for strict in [true, false] {
+            assert!(large::enroll(&dir.0, &BASE, strict).await.is_err());
+            let mut wrong = EXPANDED;
+            wrong[1].swap(0, 1);
+            assert!(large::enroll(&dir.0, &wrong, strict).await.is_err());
+            assert!(large::enroll(&dir.0, &EXPANDED, strict).await.is_ok());
+        }
+        assert_eq!(
+            fs::read_to_string(dir.0.join("placement.v1")).unwrap(),
+            expected
+        );
+        assert_eq!(fs::read(dir.0.join(FILE)).unwrap(), membership);
+        assert!(read_layout(dir.0.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_profile_change_invalidates_membership_and_the_action_receipt() {
+        for mut members in [initial_members(), grown_members()] {
+            let ordinary = members.encode(&BASE).unwrap();
+            let fingerprint = members.fingerprint(&BASE).unwrap();
+            assert!(Members::decode_profile(&ordinary, &BASE, true).is_err());
+            members.large = true;
+            let large = members.encode(&BASE).unwrap();
+            assert_ne!(fingerprint, members.fingerprint(&BASE).unwrap());
+            assert!(Members::decode(&large, &BASE).is_err());
+            assert!(Members::decode_profile(&large, &BASE, true).is_ok());
+            members.generation += 1;
+            assert!(members.encode(&BASE).is_err());
+            members.large = false;
+            assert!(members.encode(&BASE).is_ok());
         }
     }
 
@@ -457,7 +770,7 @@ mod tests {
                 assert_eq!(&fs::read(&committed).unwrap(), expected_bytes);
                 let _guard = lock(&dir.0, false).unwrap();
                 let base = read_layout(dir.0.to_str().unwrap()).unwrap();
-                let reopened = bootstrap(&dir.0, &base, requested).await.unwrap();
+                let reopened = bootstrap(&dir.0, &base, requested, false).await.unwrap();
                 assert_eq!(reopened.generation, expected.generation);
                 assert_eq!(reopened.ids, expected.ids);
                 assert_eq!(reopened.ports(&base).unwrap(), requested);
@@ -493,7 +806,7 @@ mod tests {
             members.publish(&dir.0, &BASE).unwrap();
         }
         let _guard = lock(&dir.0, false).unwrap();
-        let reopened = bootstrap(&dir.0, &BASE, &EXPANDED).await.unwrap();
+        let reopened = bootstrap(&dir.0, &BASE, &EXPANDED, false).await.unwrap();
         assert_eq!(reopened.generation, 3);
         assert_eq!(reopened.ids, members.ids);
         assert_eq!(reopened.ports(&BASE).unwrap(), EXPANDED);
@@ -541,7 +854,7 @@ mod tests {
             old.publish(&dir.0, &BASE).unwrap();
             backup = fs::read(&committed).unwrap();
             grown.publish(&dir.0, &BASE).unwrap();
-            let active = bootstrap(&dir.0, &BASE, &EXPANDED).await.unwrap();
+            let active = bootstrap(&dir.0, &BASE, &EXPANDED, false).await.unwrap();
             let history = active.placements(&BASE).unwrap();
             assert_eq!(active.generation, 2);
             assert_eq!(active.ports(&BASE).unwrap(), EXPANDED);
@@ -558,7 +871,7 @@ mod tests {
             fs::write(&committed, backup).unwrap();
         }
         let _guard = lock(&dir.0, false).unwrap();
-        let reopened = bootstrap(&dir.0, &BASE, &BASE).await.unwrap();
+        let reopened = bootstrap(&dir.0, &BASE, &BASE, false).await.unwrap();
         assert_eq!(reopened.generation, 1);
         assert_eq!(reopened.ids, old.ids);
         assert_eq!(reopened.ports(&BASE).unwrap(), BASE);
@@ -572,6 +885,7 @@ mod tests {
     fn membership_format_and_map_checksums_are_stable() {
         let base = [[1, 2, 3]];
         let mut members = Members {
+            large: false,
             ids: vec![[1; 32], [2; 32], [3; 32]],
             generation: 1,
             added: vec![],
@@ -601,6 +915,7 @@ mod tests {
         let dir = crate::cas_dir::Dir::new();
         let base = [[1, 2, 3], [4, 5, 6]];
         let mut members = Members {
+            large: false,
             ids: (1..=12).map(|i| [i; 32]).collect(),
             generation: 3,
             added: vec![([7, 8, 9], 256), ([10, 11, 12], 3)],
@@ -642,6 +957,7 @@ mod tests {
         let dir = crate::cas_dir::Dir::new();
         let ports = [[1, 2, 3]];
         let mut members = Members {
+            large: false,
             ids: vec![[1; 32], [2; 32], [3; 32]],
             generation: 1,
             added: vec![],

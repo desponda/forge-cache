@@ -1,17 +1,59 @@
-//! A read can seed other clients' replies. Verify its terminal status separately
-//! from the payload, before publishing any bytes or range proofs.
+//! Verify terminal status independently before publishing a read, a range
+//! proof or an acknowledgement from an owner.
 use super::RequestChannel;
 use crate::{
     api::{BatchReadBlobsRequest, BatchReadBlobsResponse},
     codec::BatchCodec,
+    wire::google::bytestream::{WriteRequest, WriteResponse},
 };
 use http_body_util::BodyExt;
 use hyper::body::{Body as _, Frame};
+use std::{
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+};
+use tokio_stream::StreamExt as _;
 use tonic::{Request, Response, Status, Streaming, body::Body, metadata::MetadataMap};
-use tower::ServiceExt;
+use tower::ServiceExt as _;
+
+#[cfg(test)]
+mod tests;
 
 fn malformed() -> Status {
-    Status::data_loss("invalid owner read completion")
+    Status::data_loss("invalid owner RPC completion")
+}
+
+// Tonic can report the first status before handing a response or trailers to
+// its caller. Inspect the wire envelope once for all forwarded owner calls.
+pub(super) fn inspect(reply: hyper::Response<Body>) -> hyper::Response<Body> {
+    let values = reply.headers().get_all("grpc-status");
+    let mut statuses = values.iter();
+    let first = statuses.next().is_some();
+    let ended = reply.body().is_end_stream();
+    if first && (!ended || statuses.next().is_some()) {
+        return malformed().into_http();
+    }
+    if ended {
+        return reply;
+    }
+    reply.map(|body| {
+        Body::new(body.map_frame(|frame| match frame.into_trailers() {
+            Ok(mut trailers) => {
+                if trailers.get_all("grpc-status").iter().nth(1).is_some() {
+                    trailers.clear();
+                    malformed()
+                        .add_header(&mut trailers)
+                        .expect("fixed gRPC status is valid");
+                }
+                Frame::trailers(trailers)
+            }
+            Err(data) => data,
+        }))
+    })
 }
 
 pub(super) fn body<T>(reply: Response<Streaming<T>>) -> Result<Streaming<T>, Status> {
@@ -68,38 +110,6 @@ where
     B: Send + Sync + 'static,
     C: tonic::codec::Codec<Encode = A, Decode = B>,
 {
-    // Tonic discards the raw trailers when their first status is a failure.
-    // Classify duplicate statuses before decoding so order cannot turn a
-    // malformed reply into an ordinary availability failure.
-    let channel = channel.map_response(|mut reply: hyper::Response<Body>| {
-        // A status in initial headers is valid only for a trailers-only response.
-        let count = reply
-            .headers()
-            .get_all("grpc-status")
-            .iter()
-            .take(2)
-            .count();
-        if count > 1 || (count == 1 && !reply.body().is_end_stream()) {
-            reply.headers_mut().remove("grpc-status");
-            malformed()
-                .add_header(reply.headers_mut())
-                .expect("fixed gRPC status is valid");
-        }
-        reply.map(|body| {
-            Body::new(body.map_frame(|frame| match frame.into_trailers() {
-                Ok(mut trailers) => {
-                    if trailers.get_all("grpc-status").iter().nth(1).is_some() {
-                        trailers.clear();
-                        malformed()
-                            .add_header(&mut trailers)
-                            .expect("fixed gRPC status is valid");
-                    }
-                    Frame::trailers(trailers)
-                }
-                Err(data) => data,
-            }))
-        })
-    });
     let mut client = tonic::client::Grpc::new(channel).max_decoding_message_size(limit);
     client
         .ready()
@@ -112,6 +122,107 @@ where
             codec,
         )
         .await?;
+    single(reply, after_reply).await
+}
+
+// Keep the request streamed. Inspect the response as a stream too, since
+// the generated client otherwise discards extra acknowledgements.
+pub(super) async fn write(
+    channel: RequestChannel,
+    frames: impl tokio_stream::Stream<Item = WriteRequest> + Send + 'static,
+) -> Result<Response<WriteResponse>, Status> {
+    let progress = Arc::new(WriteProgress::default());
+    let frame_progress = progress.clone();
+    let frames = frames.map(move |frame| {
+        if frame.finish_write {
+            frame_progress.finish_frame.store(true, Ordering::Release);
+        }
+        frame
+    });
+    let body_progress = progress.clone();
+    let channel = channel.map_request(move |request: hyper::Request<Body>| {
+        request.map(|body| {
+            Body::new(WriteBody {
+                body,
+                progress: body_progress.clone(),
+            })
+        })
+    });
+    let mut client = tonic::client::Grpc::new(channel).max_decoding_message_size(128);
+    client
+        .ready()
+        .await
+        .map_err(|_| Status::unavailable("owner unavailable"))?;
+    let reply = client
+        .streaming(
+            Request::new(frames),
+            hyper::http::uri::PathAndQuery::from_static("/google.bytestream.ByteStream/Write"),
+            tonic_prost::ProstCodec::default(),
+        )
+        .await?;
+    let mut input = body(reply)?;
+    let response = input.message().await?.ok_or_else(malformed)?;
+    // Sample at the first acknowledgement. Later upload progress cannot
+    // authorize it retroactively while we drain the reply's trailers.
+    if !progress.request_end.load(Ordering::Acquire) {
+        return Err(Status::data_loss(
+            "owner acknowledged before upload request completion",
+        ));
+    }
+    if input.message().await.map_err(|_| malformed())?.is_some() {
+        return Err(malformed());
+    }
+    finish(&mut input).await.map_err(|_| malformed())?;
+    Ok(Response::new(response))
+}
+
+#[derive(Default)]
+struct WriteProgress {
+    finish_frame: AtomicBool,
+    request_end: AtomicBool,
+}
+
+struct WriteBody {
+    body: Body,
+    progress: Arc<WriteProgress>,
+}
+
+impl hyper::body::Body for WriteBody {
+    type Data = prost::bytes::Bytes;
+    type Error = Status;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let frame = Pin::new(&mut this.body).poll_frame(cx);
+        let ended = match &frame {
+            Poll::Ready(None) => true,
+            Poll::Ready(Some(Ok(_))) => this.body.is_end_stream(),
+            _ => false,
+        };
+        // Tonic can poll the source ahead of the HTTP/2 writer. Only the
+        // encoded body's final poll counts. DATA can still be locally queued.
+        if ended && this.progress.finish_frame.load(Ordering::Acquire) {
+            this.progress.request_end.store(true, Ordering::Release);
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+async fn single<T>(
+    reply: Response<Streaming<T>>,
+    after_reply: fn(Status) -> Status,
+) -> Result<T, Status> {
     let mut input = body(reply)?;
     let response = input.message().await?.ok_or_else(malformed)?;
     if input.message().await.map_err(after_reply)?.is_some() {

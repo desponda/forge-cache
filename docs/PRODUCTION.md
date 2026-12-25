@@ -27,11 +27,18 @@ ticket is renewed. Measure client-visible interruptions during router
 replacement. The short drill pauses traffic while both routers are down.
 
 The [128 MiB dedicated owner](LARGE_OBJECTS.md) isolates scratch space,
-append recovery and verified range reads on one filesystem. Before extending
-the envelope to a cluster, test concurrent transfers against a hard memory
-budget and nearly full devices. Interrupt each replica during admission and
-verify acknowledgement, repair and retry behavior after cold reopen. Include
-scratch, page cache, index growth, network and device writes in the cost record.
+append recovery and verified range reads on one filesystem. The
+[large-object cluster](LARGE_CLUSTER.md) uses one local action authority,
+profile-bound owner pins and strict three-copy acknowledgements during
+live appends. Its absolute scratch directory supports two files of up to
+128 MiB each across foreground reads, writes and copying. Account for
+owner staging and durable copies separately. Qualify concurrent transfers
+against a hard memory budget and nearly full devices. Interrupt each
+replica during admission and verify acknowledgements and retries after
+cold reopen. Measure foreground refusals and p99 through append and
+reopen. Include scratch, page cache, index growth, network and device
+writes in the cost record. Independent failure-domain and authority-loss
+qualification remains open.
 
 [Guest kernels on one machine](GUEST_DISKS.md) exercise separate page caches, block queues and network timeouts. They share a physical failure domain. Require independent hosts, durable metadata quorum, physical storage counters and sustained churn before drawing deployment conclusions.
 
@@ -42,6 +49,15 @@ The [static cluster experiment](decisions/0007-sharded-mirrors.md) checks proces
 For [volume recovery](VOLUME_RECOVERY.md), verify the external mount identity and recheck the store on every start. Require an independently recorded acknowledgement ledger, tests for partial writes and uncertain index commits, fencing of the prior writer, and a recovery trial on the intended storage class. The local ext4 drill covers capacity exhaustion across clean reboots. Power loss and attachment on a different host remain open.
 
 ## Data contract
+
+Enable [directory publication](DIRECTORY_OUTPUTS.md) only after upgrading
+every action reader, writer and maintenance tool. Keep a consistent backup
+of the old deployment for rollback. Turning the setting off preserves the
+new records and the store format marker. Require a cold restart with no
+uploads, exact materialized files, mode checks, a missing child and a
+damaged replica drill. Verify both descriptors and descendants across
+placement changes. A single-host replay leaves independent-host recovery
+and tail latency under load open.
 
 Measure [successful refills](REFILL_COST.md), [capacity refusals](REFUSAL_COST.md) and [mixed churn](RETENTION_COST.md) separately. Require identical admission outcomes and exact surviving data after reopen. A committed eviction can survive an interrupted refill.
 
@@ -141,6 +157,19 @@ Limit [reclamation](RECLAIM.md) to offline, small dedicated CAS stores with orig
 [Frontend](FRONTEND_RAM.md) and [router RAM](ROUTER_RAM.md) default off. Verified copies can outlive owner eviction or access changes. Restart every caching frontend and router to purge them. Preserve publication checks on every quorum hit. Test owner loss, cold misses and warm responses separately. A hit cannot establish the existence of a durable copy. Include in-flight reads, encoded buffers and allocator overhead when sizing memory. Validate sustained RSS and mixed workloads independently.
 
 ## Online inventory limits
+
+Before adding load, check [per-owner capacity](CAPACITY.md#committed-local-cluster).
+Treat partial reports and write fences as unknown group headroom. Monitor
+physical free space separately. A shared disk can appear in several rows.
+Exercise a stalled filesystem query, concurrent live growth and an owner
+restart under sustained traffic. Verify that probes stay bounded and that
+a full or silent owner cannot be mistaken for available storage.
+
+The [cluster digest view](CLUSTER_DASHBOARD.md) is a point observation of
+up to three indexes. During a move, keep its generation with the result.
+Only answering members can provide negative evidence. Check content
+integrity separately and measure the impact of concurrent inventory
+traffic on build latency before opening the view to many operators.
 
 A [live sweep](RECONCILE.md) observes independent owner revisions. Test concurrent member loss, foreground pressure and restart on persistent devices. Keep concurrency under operator control until shared maintenance admission is available.
 

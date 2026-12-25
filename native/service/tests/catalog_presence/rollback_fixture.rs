@@ -4,6 +4,8 @@
 mod active;
 #[path = "rollback_fixture/concurrent.rs"]
 mod concurrent;
+#[path = "rollback_fixture/directory.rs"]
+mod directory;
 #[path = "rollback_fixture/disconnect.rs"]
 mod disconnect;
 #[path = "rollback_fixture/health.rs"]

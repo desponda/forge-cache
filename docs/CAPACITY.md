@@ -46,6 +46,19 @@ Opening a sample uses a fixed set of index metadata lookups and reads the in-mem
 
 Each sample makes one file metadata lookup and, on Linux, up to one filesystem space query per file path outside the store lock. The dashboard shares one sampling slot across new snapshots and capacity polls. A continuation carries the original observations without another filesystem query. The startup occupancy scan or existing ownership audit supplies the initial unique byte count. The owner maintains that count through committed mutations. See the [inventory design](decisions/0004-rust-reapi.md#local-inventory) for scan limits and the [production requirements](PRODUCTION.md) for the remaining physical quota and recovery gates.
 
+## Committed local cluster
+
+Run `forge-service cluster-capacity "$ACTION_DIR"` on the cluster host. For [a supervised cluster](LOCAL_CLUSTER.md), use `ACTION_DIR="$root/actions"`. The supervisor enables the pinned inventory service automatically, even with the dashboard disabled. On independently launched standard owners, set `FORGE_PREFILL_SOURCE=1` on each owner. The command reads the same committed placement and membership files as [cluster health](HEALTH.md) and can run with the router stopped. It holds the shared placement lock while it probes up to 24 local owners in parallel under one two-second network deadline. Quorum, guest links and large owners are outside this command's scope.
+
+The report contains `generation`, `complete` and `groups`. Each group contains its zero-based `group`, `ports`, `owners` and `quota_headroom` in the committed placement order. Each owner reports `port`, `status` and `capacity`. An `ok` capacity contains the three quotas, logical byte charges, `segment_writable` and optional per-path measurements. Quantities use exact decimal strings. Unknown measurements are `null`. An owner that times out, refuses the probe, lacks the RPC or supplies invalid evidence has `capacity: null`. The command prints any partial report and exits nonzero if any owner failed. An invalid configuration or unavailable placement lock fails before the report.
+
+`quota_headroom` is the minimum of each remaining quota across the three owners. It is `null` if an owner failed the probe or any sample reports a write fence, even when the other owners have spare quota. Each owner samples independently. Per-path filesystem readings can refer to the same pool, and logical headroom cannot predict free disk space or guarantee admission of a future write. The generation identifies the observed manifest, which can differ from the running router after a manual restore.
+
+For [large clusters](LARGE_CLUSTER.md#inspect-large-cas-metadata), use the
+authority dashboard with `FORGE_LARGE_INVENTORY=1` on all three members per
+group. The dashboard binds capacity probes to the large profile. The CLI
+requires a standard placement.
+
 ## Inventory pin lifetime
 
 One pageable revision can be pinned per owner. Its fixed 30-second deadline starts when the owner begins opening the revision. Continue with the returned single-use cursor before the deadline. A fresh inventory snapshot replaces the previous pin. Completing the final page releases it. An expired, replaced, already used, or pre-restart cursor returns HTTP 410 when processed. A fresh request opens the current revision after restart.

@@ -1,4 +1,4 @@
-use super::{Frontend, forward_until, ram};
+use super::{Frontend, RequestChannel, forward_until, ram};
 use crate::bytestream::{FRAME, ReadRange, timed, transfer, upload, validate_read};
 use crate::wire::google::bytestream::{
     QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse, WriteRequest,
@@ -115,6 +115,24 @@ impl Frontend {
     }
 }
 
+pub(super) async fn owner_write_status(
+    channel: RequestChannel,
+    request: QueryWriteStatusRequest,
+) -> Result<Response<QueryWriteStatusResponse>, Status> {
+    super::completion::unary(
+        channel,
+        request,
+        "/google.bytestream.ByteStream/QueryWriteStatus",
+        tonic_prost::ProstCodec::<QueryWriteStatusRequest, QueryWriteStatusResponse>::default(),
+        128,
+        // A refusal before any reply can be genuine. After an observation,
+        // any failure contradicts that observation and cannot be omitted.
+        |_| Status::data_loss("invalid owner upload status completion"),
+    )
+    .await
+    .map(Response::new)
+}
+
 #[tonic::async_trait]
 impl ByteStream for Frontend {
     async fn read(
@@ -134,11 +152,7 @@ impl ByteStream for Frontend {
         request: Request<Streaming<WriteRequest>>,
     ) -> Result<Response<WriteResponse>, Status> {
         let permit = transfer(&self.transfers, &self.transfer_waiters).await?;
-        let slot = self
-            .upload_bodies
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("owner upload queue full"))?;
+        let slot = self.upload_slot()?;
         // A generated client stream cannot express decode errors. Validate
         // through clean EOF before forwarding a potentially committing frame.
         let (_, name, bytes) = upload(request.into_inner()).await?;
@@ -150,8 +164,9 @@ impl ByteStream for Frontend {
         // frame that may outlive the source iterator.
         let channel = self.dispatch(slot)?;
         let body = tokio_stream::iter(frames(name, &payload));
-        let mut client = ByteStreamClient::new(channel);
-        let response = self.forward(client.write(body)).await?;
+        let response = self
+            .forward(super::completion::write(channel, body))
+            .await?;
         if response.get_ref().committed_size != payload.bytes.len() as i64 {
             return Err(Status::data_loss("unexpected owner acknowledgement"));
         }
@@ -162,9 +177,11 @@ impl ByteStream for Frontend {
         &self,
         request: Request<QueryWriteStatusRequest>,
     ) -> Result<Response<QueryWriteStatusResponse>, Status> {
-        let mut client = ByteStreamClient::new(self.unary_channel()?);
-        self.forward(client.query_write_status(request.into_inner()))
-            .await
+        self.forward(owner_write_status(
+            self.unary_channel()?,
+            request.into_inner(),
+        ))
+        .await
     }
 }
 

@@ -7,6 +7,7 @@ const CANDIDATE: [u8; 32] = [9; 32];
 
 fn predecessor() -> Members {
     Members {
+        large: false,
         generation: 7,
         ids: vec![[1; 32], [2; 32], [3; 32]],
         added: vec![],

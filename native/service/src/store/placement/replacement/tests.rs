@@ -369,7 +369,7 @@ fn replacement_never_reuses_candidate_after_an_intervening_abort() {
 #[test]
 fn replacement_candidate_budget_refuses_without_starting_or_forgetting_history() {
     let dir = Dir::new();
-    let mut store = seeded(&dir);
+    let store = seeded(&dir);
     let last = ReplacementRecord {
         intent: ReplacementIntent {
             id: MAX_ATTEMPTS,

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use forge_service::action_record;
 use forge_service::store::{BatchInput, Store};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -8,6 +9,9 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 mod actions;
 mod backend;
+mod tree;
+mod tree_budget;
+mod tree_paths;
 use backend::Backend;
 mod bytestream;
 mod codec;
@@ -118,6 +122,16 @@ impl Cache {
         &self,
         work: impl FnOnce(&RwLock<Backend>) -> Result<T, Status> + Send + 'static,
     ) -> Result<Response<T>, Status> {
+        self.start_work(work)?
+            .await
+            .map_err(|_| Status::internal("storage worker failed"))?
+            .map(Response::new)
+    }
+
+    fn start_work<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&RwLock<Backend>) -> Result<T, Status> + Send + 'static,
+    ) -> Result<tokio::task::JoinHandle<Result<T, Status>>, Status> {
         // Cancellation of the RPC must not free a slot while sync I/O is in progress.
         let slot = self
             .slots
@@ -125,12 +139,10 @@ impl Cache {
             .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted("storage busy"))?;
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || {
+        Ok(tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            work(&store).map(Response::new)
-        })
-        .await
-        .map_err(|_| Status::internal("storage worker failed"))?
+            work(&store)
+        }))
     }
 }
 
@@ -460,6 +472,18 @@ fn existing_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
+    if std::env::var_os("FORGE_CLUSTER_SPOOL_DIR").is_some()
+        && !matches!(args.as_slice(), [_, command, _, _, _, ..] if command == "cluster")
+    {
+        return Err("FORGE_CLUSTER_SPOOL_DIR requires the explicit cluster command".into());
+    }
+    let directory_outputs = match std::env::var_os("FORGE_DIRECTORY_OUTPUTS").as_deref() {
+        None => false,
+        Some(value) if value == "0" => false,
+        Some(value) if value == "1" => true,
+        _ => return Err("FORGE_DIRECTORY_OUTPUTS must be 0 or 1".into()),
+    };
+    actions::configure_directory_outputs(directory_outputs);
     #[cfg(target_os = "linux")]
     match args.as_slice() {
         [_, cmd, dir, port, a, b, c] if cmd == "local-cluster" => {
@@ -642,6 +666,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         [_, cmd, dir] if cmd == "cluster-health" => return frontend::cluster::health(dir).await,
+        [_, cmd, dir] if cmd == "cluster-capacity" => {
+            return frontend::cluster::capacity(dir).await;
+        }
+        [_, cmd, ..] if cmd == "cluster-capacity" => {
+            return Err("usage: forge-service cluster-capacity ACTION_DIR".into());
+        }
         [_, cmd, dir] if cmd == "repair-status" => {
             return frontend::cluster::repair_status(dir).await;
         }
@@ -829,7 +859,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             ""
         };
-        return Err(format!("usage: forge-service DIR PORT | local-cluster DIR PORT OWNER_PORT1 OWNER_PORT2 OWNER_PORT3 | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | quorum-init CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-router CONFIG PORT | quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-status CONFIG | quorum-health CONFIG | quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION | quorum-resume CONFIG GENERATION WEIGHT P1,P2,P3 WORKER_REVISION | cluster-current ACTION_DIR PORT | cluster-edge ACTION_DIR PORT AUTHORITY_PORT | cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT | inspect-cluster ACTION_DIR | cluster-health ACTION_DIR | repair-status ACTION_DIR | plan-growth ACTION_DIR WEIGHT | estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR | replacement-preflight ACTION_DIR AUTHORITY_PORT GENERATION MISSING_PORT MAX_ROWS CURSOR | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3 | replace-live ACTION_DIR OPERATION GENERATION ATTEMPT OWNER_PORT CANDIDATE | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS... | reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR{guest_health}").into());
+        return Err(format!("usage: forge-service DIR PORT | local-cluster DIR PORT OWNER_PORT1 OWNER_PORT2 OWNER_PORT3 | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | quorum-init CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-router CONFIG PORT | quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-status CONFIG | quorum-health CONFIG | quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION | quorum-resume CONFIG GENERATION WEIGHT P1,P2,P3 WORKER_REVISION | cluster-current ACTION_DIR PORT | cluster-edge ACTION_DIR PORT AUTHORITY_PORT | cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT | inspect-cluster ACTION_DIR | cluster-health ACTION_DIR | cluster-capacity ACTION_DIR | repair-status ACTION_DIR | plan-growth ACTION_DIR WEIGHT | estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR | replacement-preflight ACTION_DIR AUTHORITY_PORT GENERATION MISSING_PORT MAX_ROWS CURSOR | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3 | replace-live ACTION_DIR OPERATION GENERATION ATTEMPT OWNER_PORT CANDIDATE | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS... | reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR{guest_health}").into());
     };
     serve_owner(dir, port, false, None).await
 }
@@ -877,6 +907,15 @@ async fn serve_owner(
     };
     let min_free_bytes = limit("FORGE_MIN_FREE_BYTES", 0)
         .map_err(|_| "FORGE_MIN_FREE_BYTES must be an unsigned byte count")?;
+    let large_inventory = match std::env::var_os("FORGE_LARGE_INVENTORY").as_deref() {
+        None => false,
+        Some(v) if v == "0" => false,
+        Some(v) if v == "1" => true,
+        _ => return Err("FORGE_LARGE_INVENTORY must be 0 or 1".into()),
+    };
+    if large_inventory && !std::env::var_os("FORGE_LARGE_BLOBS").is_some_and(|value| value == "1") {
+        return Err("FORGE_LARGE_INVENTORY=1 requires FORGE_LARGE_BLOBS=1".into());
+    }
     let staging = match std::env::var_os("FORGE_LARGE_BLOBS").as_deref() {
         None => None,
         Some(v) if v == "0" => None,
@@ -951,9 +990,12 @@ async fn serve_owner(
         Backend::Retaining(db, _) => Some(db.monitor()),
     };
     let mut cache = Cache::new(store);
-    // Retain the persisted identity for strict volume reopen but do not
-    // allow a 16 MiB cluster to enroll this owner as a storage replica.
-    let replica = replica.filter(|_| staging.is_none());
+    let admission = incoming::AdmissionLayer::new(replica.clone());
+    let admission = if staging.is_some() {
+        admission.for_large_owner()
+    } else {
+        admission
+    };
     cache.staging = staging;
     let address = listener.local_addr()?;
     if let Some(value) = inventory_port {
@@ -984,19 +1026,20 @@ async fn serve_owner(
         println!("{address}");
     }
     let services = OwnerServices {
-        catalog: prefill.then(|| migration::Catalog::new(cache.clone())),
+        catalog: if large_inventory {
+            Some(migration::Catalog::new(
+                cache.clone(),
+                migration::Profile::Large,
+            ))
+        } else {
+            prefill.then(|| migration::Catalog::new(cache.clone(), migration::Profile::Standard))
+        },
         verifier: replica
             .as_ref()
             .filter(|_| local_verify)
             .map(|id| local_verify::Verifier::new(cache.clone(), id.clone())),
     };
-    let server = serve(
-        shutdown,
-        listener,
-        cache,
-        incoming::AdmissionLayer::new(replica),
-        Some(services),
-    );
+    let server = serve(shutdown, listener, cache, admission, Some(services));
     // A listening socket would keep passing TCP readiness on an unusable index.
     tokio::select! {
         result = server => result,

@@ -44,6 +44,7 @@ fn masked(dir: &Dir, port: u16) -> (Route, ReplacementIntent) {
     }
     let route = Route {
         cluster: Cluster {
+            spool: None,
             shards: Arc::new(peers),
             staging: None,
             actions: Authority::Local(Cache::new(Store::open(&dir.0, 4096, 16, 16).unwrap())),
@@ -225,8 +226,8 @@ async fn retries_preserve_the_candidate_socket_and_share_the_authority_budgets()
     assert!(Arc::ptr_eq(&route.cluster.placement, &retry.placement));
 
     let uploads = &route.cluster.transport().upload_bodies;
-    let all = uploads.clone().try_acquire_many_owned(4).unwrap();
-    assert!(peer.upload_bodies.clone().try_acquire_owned().is_err());
+    let all = uploads.try_acquire_many(4).unwrap();
+    assert!(peer.upload_bodies.try_acquire().is_none());
     drop(all);
     assert_eq!(peer.upload_bodies.available_permits(), 4);
 

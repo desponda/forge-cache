@@ -47,6 +47,66 @@ fn request() -> Request<Body> {
 }
 
 #[tokio::test]
+async fn retirement_response_future_inspects_wire_status_before_decoding() {
+    for (initial, terminal, expected) in [
+        (None, &["0"][..], "0"),
+        (None, &["14", "0"][..], "15"),
+        (None, &["0", "14"][..], "15"),
+        (Some("14"), &["0"][..], "15"),
+    ] {
+        let (listener, frontend) = fixture().await;
+        let mut server = JoinSet::new();
+        server.spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _ = http2::Builder::new(TokioExecutor::new())
+                .serve_connection(
+                    TokioIo::new(socket),
+                    service_fn(move |_: Request<Incoming>| async move {
+                        let mut trailers = hyper::HeaderMap::new();
+                        for &status in terminal {
+                            trailers.append("grpc-status", status.parse().unwrap());
+                        }
+                        let frames = tokio_stream::iter([
+                            Ok::<_, Infallible>(Frame::data(Bytes::from_static(PREFIX))),
+                            Ok(Frame::trailers(trailers)),
+                        ]);
+                        let mut reply =
+                            Response::builder().header("content-type", "application/grpc");
+                        if let Some(status) = initial {
+                            reply = reply.header("grpc-status", status);
+                        }
+                        Ok::<_, Infallible>(reply.body(Body::new(StreamBody::new(frames))).unwrap())
+                    }),
+                )
+                .await;
+        });
+        timeout(WAIT, async {
+            let reply = frontend
+                .unary_channel()
+                .unwrap()
+                .oneshot(request())
+                .await
+                .unwrap();
+            if initial.is_some() {
+                assert_eq!(reply.headers()["grpc-status"], expected);
+                assert!(reply.into_body().frame().await.is_none());
+            } else {
+                assert!(!reply.headers().contains_key("grpc-status"));
+                let body = reply.into_body().collect().await.unwrap();
+                let values = body.trailers().unwrap().get_all("grpc-status");
+                let mut statuses = values.iter();
+                assert_eq!(statuses.next().unwrap().as_bytes(), expected.as_bytes());
+                assert!(statuses.next().is_none());
+                assert_eq!(body.to_bytes().as_ref(), PREFIX);
+            }
+            server.shutdown().await;
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn captured_channel_cannot_reconnect_and_retirement_waits_for_response_body() {
     let (listener, frontend) = fixture().await;
     let listener = Arc::new(listener);

@@ -334,7 +334,10 @@ pub(super) mod tests {
                             },
                         ))
                         .add_service(CapabilitiesServer::new(cache.clone()))
-                        .add_service(MigrationServer::new(Catalog::new(cache.clone())))
+                        .add_service(MigrationServer::new(Catalog::new(
+                            cache.clone(),
+                            crate::migration::Profile::Standard,
+                        )))
                         .add_service(ByteStreamServer::new(cache))
                         .serve_with_incoming(TcpListenerStream::new(listener))
                         .await

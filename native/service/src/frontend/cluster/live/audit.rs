@@ -2,11 +2,37 @@
 
 use super::super::{Cluster, reconcile, stream};
 use crate::{Backend, actions::stored_dependencies, storage_error};
-use forge_service::store::{OBJECT_LIMIT, Store};
+use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT, Store};
 use std::{error::Error, sync::RwLock};
 use tonic::Status;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+#[derive(Clone, Copy)]
+enum Profile {
+    Standard { local_verify: bool },
+    Large,
+}
+
+impl Profile {
+    fn for_target(target: &Cluster) -> std::result::Result<Self, Status> {
+        if target.spool.is_none() {
+            return Ok(Self::Standard {
+                local_verify: target.local_verify,
+            });
+        }
+        if target.tolerate_one
+            || target.local_verify
+            || target.early_fallback
+            || target.debt.is_some()
+        {
+            return Err(Status::failed_precondition(
+                "large live action audit requires strict streaming verification",
+            ));
+        }
+        Ok(Self::Large)
+    }
+}
 
 /// Check the action rows visible during a bounded keyset walk. Call after
 /// draining old-route handlers and before publication, with the bridge still
@@ -27,6 +53,7 @@ pub(in crate::frontend::cluster) async fn verify_group(
 
 async fn walk(target: &Cluster, group: Option<usize>) -> Result<u64> {
     let actions = target.local_actions()?;
+    let profile = Profile::for_target(target)?;
     let mut after = None;
     let mut checked = 0u64;
     // Dedicated pinned owners do not evict during the walk. Remember only
@@ -66,7 +93,7 @@ async fn walk(target: &Cluster, group: Option<usize>) -> Result<u64> {
                 let index =
                     usize::from(u16::from_le_bytes([digest[0], digest[1]])) % verified.len();
                 if verified[index] != Some((digest, size)) {
-                    verify_dependency(target, digest, size).await?;
+                    verify_dependency(target, profile, digest, size).await?;
                     verified[index] = Some((digest, size));
                 }
             }
@@ -96,20 +123,42 @@ pub(in crate::frontend::cluster) fn read<T>(
     inspect(store)
 }
 
-async fn verify_dependency(target: &Cluster, digest: [u8; 32], size: u64) -> Result<()> {
-    if size > OBJECT_LIMIT as u64 {
+async fn verify_dependency(
+    target: &Cluster,
+    profile: Profile,
+    digest: [u8; 32],
+    size: u64,
+) -> Result<()> {
+    let (limit, local_verify) = match profile {
+        Profile::Standard { local_verify } => (OBJECT_LIMIT, local_verify),
+        Profile::Large => (LARGE_OBJECT_LIMIT, false),
+    };
+    if size > limit as u64 {
         return Err(Status::data_loss("stored dependency exceeds owner limit").into());
     }
     let peers = &target.shards[target.shard(&digest)];
     if peers.iter().any(|peer| peer.replica.is_none()) {
         return Err(Status::failed_precondition("live action audit requires pinned owners").into());
     }
+    if matches!(profile, Profile::Large)
+        && peers.iter().any(|peer| {
+            !peer
+                .replica
+                .as_ref()
+                .is_some_and(|pin| pin.as_bytes().starts_with(b"large-v1."))
+        })
+    {
+        return Err(Status::failed_precondition(
+            "large live action audit requires large owner pins",
+        )
+        .into());
+    }
     // Budget all three checks. Verify only, with no retained payload and no
     // degraded-write allowance, repair or cache of previously checked bytes.
     reconcile::pace(size * peers.len() as u64).await;
     let _permit = super::copy::reserve_audit(&target.transport().transfers).await?;
     for peer in peers {
-        stream::check_peer(peer, digest, size, target.local_verify).await?;
+        stream::check_peer(peer, digest, size, local_verify).await?;
     }
     Ok(())
 }

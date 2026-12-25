@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
+    fs::File,
     io::{self, Write},
+    net::Ipv4Addr,
     path::Path,
     time::Duration,
 };
@@ -23,13 +25,38 @@ use tonic::{
 };
 use tower::ServiceExt;
 
-const PROBE_LIMIT: Duration = Duration::from_secs(2);
+pub(super) const PROBE_LIMIT: Duration = Duration::from_secs(2);
 
-pub(crate) async fn health(dir: &str) -> Result<(), Box<dyn Error>> {
+pub(super) struct Topology {
+    pub guard: File,
+    pub members: members::Members,
+    pub base: Vec<Ports>,
+}
+
+pub(super) fn snapshot(dir: &str) -> Result<Topology, Box<dyn Error>> {
     let root = Path::new(dir);
     let guard = members::lock(root, true)?;
     let base = read_layout(dir)?;
     let members = members::Members::snapshot(root, &base)?;
+    Ok(Topology {
+        guard,
+        members,
+        base,
+    })
+}
+
+pub(super) fn endpoint(ip: Ipv4Addr, port: u16) -> Result<Endpoint, tonic::transport::Error> {
+    Ok(Endpoint::from_shared(format!("http://{ip}:{port}"))?
+        .buffer_size(1)
+        .http2_max_header_list_size(4096))
+}
+
+pub(crate) async fn health(dir: &str) -> Result<(), Box<dyn Error>> {
+    let Topology {
+        guard,
+        members,
+        base,
+    } = snapshot(dir)?;
     let (full, groups, _) = observe(&members, &base, None).await?;
     drop(guard);
 
@@ -52,7 +79,10 @@ struct Plan<'a> {
     destination: Option<(u16, usize)>,
 }
 
-fn checked_ports(members: &members::Members, base: &[Ports]) -> Result<Vec<Ports>, Box<dyn Error>> {
+pub(super) fn checked_ports(
+    members: &members::Members,
+    base: &[Ports],
+) -> Result<Vec<Ports>, Box<dyn Error>> {
     let ports = members.ports(base)?;
     let mut seen = HashSet::with_capacity(ports.len() * 3);
     if members.generation <= members.added.len() as u64
@@ -123,9 +153,7 @@ pub(super) async fn observe(
         let ip = std::net::Ipv4Addr::LOCALHOST;
         #[cfg(feature = "guest-lab")]
         let ip = crate::guest::destination(port)?;
-        let endpoint = Endpoint::from_shared(format!("http://{ip}:{port}"))?
-            .buffer_size(1)
-            .http2_max_header_list_size(4096);
+        let endpoint = endpoint(ip, port)?;
         probes.spawn(async move {
             let started = Instant::now();
             let status = probe(endpoint, id, deadline).await;
@@ -290,6 +318,7 @@ mod tests {
 
     fn initial() -> members::Members {
         members::Members {
+            large: false,
             ids: vec![[1; 32], [2; 32], [3; 32]],
             generation: 1,
             added: Vec::new(),

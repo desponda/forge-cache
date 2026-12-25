@@ -12,6 +12,8 @@ mod copy;
 mod follow;
 mod lease;
 pub(super) use follow::{Follower, exclusive, follower_pin};
+#[cfg(test)]
+mod planning_tests;
 mod replacement;
 mod restore;
 mod route;
@@ -23,7 +25,7 @@ pub(super) use route::{Route, Router};
 use super::{
     Cluster, Frontend, Ports, action_pin, connect_owner, layout,
     members::{self, Members},
-    read_layout, repair_status, rotation, union,
+    repair_status, rotation, union,
 };
 use crate::{
     Backend,
@@ -32,6 +34,7 @@ use crate::{
 use std::{
     error::Error,
     fs::File,
+    future::Future,
     io,
     path::{Path, PathBuf},
     sync::{Arc, Weak},
@@ -40,10 +43,12 @@ use std::{
 use tokio::{
     io::AsyncReadExt,
     net::UnixStream,
+    task::JoinHandle,
     time::{sleep, timeout},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const CONTROL_END: &str = "control connection closed or sent extra input";
 
 pub(super) struct Coordinator {
     socket: control::Socket,
@@ -111,7 +116,7 @@ struct Plan {
 }
 
 impl State {
-    async fn plan(&self, request: control::Request) -> Result<Plan> {
+    async fn plan(&self, request: control::Request, client: &mut UnixStream) -> Result<Plan> {
         if self.replacement_lease.is_some() || self.pending_start.is_some() {
             return Err("finish mirror replacement before growing the placement".into());
         }
@@ -129,11 +134,13 @@ impl State {
         {
             return Err("new owner overlaps router listener".into());
         }
+        check_control(client)?;
         // Edges retain their shared lock until all of their requests drain.
         let root = self.root.clone();
         let base = self.base.clone();
+        let large = current.cluster.spool.is_some();
         let store = current.cluster.local_actions()?.store.clone();
-        let (guard, mut next) = tokio::task::spawn_blocking(move || -> io::Result<_> {
+        let load = tokio::task::spawn_blocking(move || -> io::Result<_> {
             let load = || -> Result<_> {
                 let guard = follow::exclusive(&root)?;
                 {
@@ -145,14 +152,30 @@ impl State {
                         return Err("an unresolved mirror replacement fences live growth".into());
                     }
                 }
-                if read_layout(root.to_str().ok_or("invalid action path")?)? != base {
+                let encode = if large {
+                    super::large::manifest
+                } else {
+                    super::manifest
+                };
+                if super::read_base(&root, encode)? != base {
                     return Err("base layout changed".into());
                 }
-                Ok((guard, Members::load(&root, &base)?))
+                Ok((guard, Members::load_profile(&root, &base, large)?))
             };
             load().map_err(|e| io::Error::other(e.to_string()))
-        })
-        .await??;
+        });
+        let (guard, next) = await_placement_load(client, load).await?;
+        await_inventory_plan(client, self.inventory_plan(request, current, guard, next)).await
+    }
+
+    async fn inventory_plan(
+        &self,
+        request: control::Request,
+        current: Arc<Route>,
+        guard: File,
+        mut next: Members,
+    ) -> Result<Plan> {
+        let large = current.cluster.spool.is_some();
         if next.generation != current.generation
             || repair_status::fingerprint(&next, &self.base)? != current.fingerprint
         {
@@ -167,7 +190,9 @@ impl State {
         let groups = next.ports(&self.base)?;
         #[cfg(feature = "guest-lab")]
         crate::guest::validate(&groups)?;
-        let ids = Members::discover(&[request.ports]).await?.ids;
+        let ids = Members::discover_profile(&[request.ports], large)
+            .await?
+            .ids;
         next.ids.extend_from_slice(&ids);
         let fingerprint = repair_status::fingerprint(&next, &self.base)?;
         let action_pin = action_pin(&self.root, &self.base, &next, self.port)?;
@@ -182,8 +207,16 @@ impl State {
         }
         // Also require an inventory-capable destination so a subsequent
         // expansion can enumerate this group without restarting its owners.
-        union::live_page(&triple, None, 1).await?;
-        shards.push(triple.try_into().map_err(|_| "incomplete new group")?);
+        let mut triple: [Frontend; 3] = triple.try_into().map_err(|_| "incomplete new group")?;
+        if large {
+            // Never extend the startup allowance for one absent owner to a
+            // newly discovered triple. Require all typed pins before staging.
+            members::require_large_members(std::slice::from_mut(&mut triple), false).await?;
+            union::live_profile_page(&triple, None, 1, crate::migration::Profile::Large).await?;
+        } else {
+            union::live_page(&triple, None, 1).await?;
+        }
+        shards.push(triple);
         let cluster = Cluster {
             shards: Arc::new(shards),
             placement: Arc::new(current.cluster.placement.append(request.weight)?),
@@ -220,7 +253,10 @@ impl State {
         request: control::Request,
         client: &mut UnixStream,
     ) -> Result<Result<String>> {
-        let plan = match self.plan(request).await {
+        let plan = match self.plan(request, client).await.and_then(|plan| {
+            check_control(client)?;
+            Ok(plan)
+        }) {
             Ok(plan) => plan,
             Err(error) => return Ok(Err(error)),
         };
@@ -232,7 +268,7 @@ impl State {
         const RETAIN: &str = "destination unavailable, retaining original placement";
         let copied = tokio::select! {
             biased;
-            _=client.read(&mut byte)=>Err("control connection closed or sent extra input".into()),
+            _=client.read(&mut byte)=>Err(CONTROL_END.into()),
             _=bridge.cancelled()=>Err(RETAIN.into()),
             result=migrate(&previous,&plan.route,&bridge.writers,&self.copy_budget)=>result,
         };
@@ -292,6 +328,45 @@ impl State {
             "generation={generation} scanned={} moved={} bytes={} writes={} actions={actions}",
             report.scanned, report.moved, report.bytes, report.writes
         )))
+    }
+}
+
+fn check_control(client: &UnixStream) -> Result<()> {
+    match client.try_read(&mut [0]) {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        _ => Err(CONTROL_END.into()),
+    }
+}
+
+async fn await_placement_load<T>(
+    client: &mut UnixStream,
+    mut load: JoinHandle<io::Result<T>>,
+) -> Result<T> {
+    let mut byte = [0];
+    tokio::select! {
+        biased;
+        _ = client.read(&mut byte) => {
+            // Abort a queued load. Join even on disconnect if the job has
+            // started so no detached load can hold the placement lock.
+            load.abort();
+            let _ = load.await;
+            Err(CONTROL_END.into())
+        }
+        loaded = &mut load => Ok(loaded??),
+    }
+}
+
+async fn await_inventory_plan<T>(
+    client: &mut UnixStream,
+    plan: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    // This phase owns the placement guard and performs no publication. Drop
+    // it on a control read before installing any bridge.
+    let mut byte = [0];
+    tokio::select! {
+        biased;
+        _ = client.read(&mut byte) => Err(CONTROL_END.into()),
+        result = plan => result,
     }
 }
 

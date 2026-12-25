@@ -252,6 +252,26 @@ On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo
 
 On Linux run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service --test wave_overlap --test wave_failure --test wave_pressure --test wave_integrity --test wave_missing --example wave-load`. Use the [paired release workload](WAVE_LOAD.md) for throughput and [replica bounds](REPLICA_BOUNDS.md) for remaining stress cases.
 
+## Directory results
+
+Run the [Tree client replay and old-binary test](DIRECTORY_OUTPUTS.md)
+on Linux. Use fresh output bases. Require two local actions in the control,
+cold and edited phases and two remote hits for warm and strict reopen.
+After the final stop, compare both directory versions and all file bytes
+directly on all three assigned mirrors. For `--tree-shards`, require
+off-group absence as well. The six-owner guest replay checked 15 positive
+and 15 negative placements on both sides of the restart. Run the synthetic
+cross-shard and catalog cases as well. They exercise missing, damaged and separately advertised
+directories, bounded graph expansion, repair after a two-copy acknowledgement,
+retention, growth and refusal of an incompatible volume.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --lib --bin forge-service --test action_directories --test catalog_presence \
+  --test reopen_action_eviction --test growth_dependencies --test closure_stream \
+  --test verify_live --test retention --example bazel-evidence
+```
+
 ## Bazel smoke
 
 Build the test-only HTTP cache and deterministic payload generator on
@@ -352,6 +372,112 @@ Each phase records process CPU microseconds, endpoint RSS in bytes and Linux [pr
 Historical. In the [reference checkout](BOUNDED.md) on Linux with Node 24, Python 3, Rust 1.89+, a C compiler and procfs, install dependencies with `npm ci --ignore-scripts`. Run `python3 scripts/http_pair.py > /tmp/forge-http.json`. Set TMPDIR to select the filesystem. The runner builds the locked release, alternates five pairs of fresh stores and checks every response. It binds both implementations to loopback on ephemeral ports.
 
 Each 64 MiB store gets 16 warmup PUT/GET pairs, then 128 distinct 60 KiB PUTs each followed by an immediate GET. This tests low occupancy and warm reads. The client includes TCP connection setup in latency. GET validation falls outside request latency but inside elapsed time. Server CPU covers the measured loop. Peak process RSS includes startup. Node also starts an idle gRPC listener. Both use SQLite WAL/FULL. Rust separately syncs segments and limits physical segment length. Node limits live unique payload. Do not extrapolate to eviction, concurrent load or equal device writes.
+
+## Large-object authorities
+
+Use the [large-cluster setup and recovery guide](LARGE_CLUSTER.md) for the
+strict loopback profile. Run these focused Linux checks from the repository
+root with the locked dependencies cached.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_router_policy --test large_cluster --test large_cluster_action
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service spool
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service frontend::cluster::stream::replay_
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service scratch_cancel_skips_queued_replay_before_its_deadline
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --lib store::large_read::tests::interrupts_verification_within_repeated_extents -- --exact
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service bytestream::large::tests::cancelled_verification_waiting_on_store_lock_skips_payload_scan -- --exact
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_router_interruption interrupted_final_large_replica_cannot_ack_and_retry_restores_all_copies -- --exact
+```
+
+Require startup refusal for incompatible roles, profiles, scratch leases and
+owner identities. Check exact 16 MiB plus 37 byte readback through the router
+and on all three owners after strict restart. Exercise scratch exhaustion
+before owner I/O, cancellation and response framing, and reject action
+publication when a required large replica fails verification.
+
+The scan regression cancels during hashing after manifest validation and
+requires `Interrupted` without a reader. With cancellation disabled, its
+range read must still detect damage outside the range. The worker
+regression cancels after the worker enters but before it takes the store
+lock. It requires the worker to skip payload verification after the lock
+is released and return both permits. The interrupted-write fixture also
+checks scratch reuse, a strict missing status, and exact copies after
+retrying the original upload from offset zero.
+
+With router RAM enabled, the large-cluster fixture warms a small object,
+then verifies exact bytes above the 4 MiB RAM ceiling and above the
+16 MiB buffered limit. Both sizes must reach the assigned nonzero group
+without publishing a RAM entry. The full and ranged scratch replays
+must also leave RAM lookup counters unchanged.
+
+The large-cluster outage test holds a real owner's response after a
+partial transfer. It kills and reaps that owner before cutting the
+reply, then checks that the same request completes from a verified
+survivor. With all owners down, the large read must fail before
+exposing a stream while the small RAM hit still succeeds. Reopening
+the original owner store must restore verified large reads.
+
+For the two ignored exact-limit cases, use a private `TMPDIR` on an
+isolated ext4 test volume with space for three copies, indexes and scratch.
+Run one at a time using the [serial ceiling procedure](LARGE_CLUSTER.md#run-the-serial-ceiling-tests).
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster large_cluster_accepts_exactly_128_mib -- --ignored --exact --test-threads=1
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster outage::exact_128_mib_read_recovers_from_owner_loss -- --ignored --exact --test-threads=1
+```
+
+These checks cover a single physical failure domain. Follow the
+[production requirements](PRODUCTION.md) for independent hosts, disk
+failure, and sustained resource qualification.
+
+### Large-cluster live append
+
+Use a private `TMPDIR` on a disposable Linux filesystem that supports
+`O_TMPFILE`, with room for six or nine owner stores and their staging files
+plus the authority spool. Run the ignored drills individually from the
+repository root. See the [setup and capacity guide](LARGE_CLUSTER.md#capacity-and-failure-behavior).
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster growth::large_live_append_moves_exact_objects_and_reopens \
+  -- --ignored --exact --test-threads=1
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster overlap::large_append_bridges_late_key_while_copy_is_held \
+  -- --ignored --exact --test-threads=1
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster two_to_three::large_live_two_to_three_requires_committed_cli_order \
+  -- --ignored --exact --test-threads=1
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster tree_move::nested_large_tree_leaf_uses_new_placement_after_live_growth_and_reopen \
+  -- --ignored --exact --test-threads=1
+```
+
+- The one-to-two drill checks moved and stationary objects, action
+  dependencies, strict write refusal with one target owner offline, and
+  exact copies after strict reopen and retry.
+- The overlap drill holds a migration write while the original connection
+  serves a stationary read and dispatches a sealed moving write that
+  sorts behind the scan. It checks the exact acknowledgement and requires
+  `moved=1`. After stopping the original owners, it checks both moving
+  objects through the same connection and directly on all three destinations.
+- The two-to-three drill preserves the original base manifest, refuses a
+  reordered explicit startup list, and checks the published receipt,
+  exact bytes and action dependencies after strict reopen in committed order.
+- The Tree drill keeps the descriptor on the original owners and moves
+  a large nested file. It checks the missing-file refusal, exact restored
+  action and separate placement of descriptor and leaf after strict reopen.
+
+The drills exercise a single action authority on loopback. Capacity and
+latency under sustained load require separate measurement.
 
 ## Rust REAPI service
 
@@ -459,6 +585,45 @@ On Linux, run the [durable append fault target](DURABLE_FAULTS.md). Use a local 
 Every acknowledged upload must survive. The eight valid items in a single interrupted batch must be either all visible or all absent. Unacknowledged singletons may commit independently. File notifications can arrive after a commit. These tests cover process loss and cannot distinguish individual sync boundaries or establish power-loss safety.
 
 ## Supervised local cluster
+
+Run the [first build](FIRST_BUILD.md) with the managed launcher. Expect
+three local actions, then three remote hits before and after strict
+reopen. Warm builds disable uploads. Try [digest lookup](CLUSTER_DASHBOARD.md)
+with a bundle hash from the result. The Linux dashboard tests check
+index hits, gaps, unreachable owners, terminal errors and the new assigned
+group after a live append. To separate a local execution from an unavailable
+remote or a missing payload, use the [diagnosis guide](CACHE_DIAGNOSIS.md).
+
+In a single ARM64 Linux guest on ext4, Bazel 7.6.1 as an unprivileged user
+produced 0/3, 3/3 and 3/3 remote hits in those phases. The 43-byte admin
+bundle was indexed on all three owners. In the separate [owner lifecycle
+drill](OWNER_LIFECYCLE.md), two acknowledgements admitted all eight new
+blobs during one outage and queued eight repairs. Strict mode refused the
+seed until the owner returned. Both runs verified 16 blobs after a stopped
+replacement and 24 after live expansion, including 15 that changed groups.
+The final scrub found no errors. These are process and guest disk checks
+on one host. Repeat the [device measurement](MEASURING_WRITES.md) on the
+intended storage before drawing conclusions about physical write costs.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service --test cluster_dashboard --test cluster_dashboard_pages \
+  --test cluster_dashboard_actions --test cluster_dashboard_policy
+```
+
+For [capacity inspection](CAPACITY.md#committed-local-cluster), run the
+owner protocol, placement and supervisor tests on Linux.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test pinned_capacity --test cluster_capacity --test local_cluster
+```
+
+Compare the CLI with the router's JSON and HTML views. One fixture fills
+one owner to 96 bytes, leaving the other two at 64 bytes. Require zero
+remaining bytes, unknown headroom while the full owner is down and zero
+again after its volume returns. The CLI must print its partial result and
+exit nonzero during the outage. A healthy sibling group must stay visible.
 
 Run from the repository root on Linux with procfs mounted, a
 disposable writable temp directory and the locked dependencies cached.

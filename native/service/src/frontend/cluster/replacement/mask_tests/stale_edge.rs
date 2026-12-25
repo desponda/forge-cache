@@ -64,6 +64,7 @@ impl Fixture {
             follower_pin: Some(follower_pin),
             follower: Some(Arc::new(follower)),
             cluster: Cluster {
+                spool: None,
                 staging: None,
                 shards: Arc::new(layout),
                 actions: Authority::Remote(Arc::new(owner)),

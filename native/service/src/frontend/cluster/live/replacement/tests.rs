@@ -67,6 +67,7 @@ impl Fixture {
             .map(|socket| socket.local_addr().unwrap().port())];
         let ids = [[1; 32], [2; 32], [3; 32]];
         let membership = members::Members {
+            large: false,
             generation: 1,
             ids: ids.to_vec(),
             added: vec![],
@@ -90,6 +91,7 @@ impl Fixture {
             follower_pin: Some("stale-follower".into()),
             follower: None,
             cluster: Cluster {
+                spool: None,
                 staging: None,
                 shards: Arc::new(peers),
                 actions: Authority::Local(cache.clone()),

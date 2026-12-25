@@ -7,6 +7,7 @@ These local commands use the Rust service binary from the same checkout. Keep th
 ```bash
 service=native/service/target/release/forge-service
 "$service" cluster-health "$ACTION_DIR"
+"$service" cluster-capacity "$ACTION_DIR"
 "$service" inspect-cluster "$ACTION_DIR"
 "$service" repair-status "$ACTION_DIR"
 "$service" cluster-current "$ACTION_DIR" "$PORT"
@@ -106,6 +107,7 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "frontend", "usage": "frontend OWNER_PORT PORT", "prefix": ["frontend"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/ram_admission.rs", "text": "command.args([\"frontend\", &port.to_string(), \"0\"])" }] },
     { "id": "cluster", "usage": "cluster ACTION_DIR PORT P1,P2,P3 ...", "prefix": ["cluster"], "minArgs": 4, "maxArgs": null, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": ".arg(\"cluster\")" }] },
     { "id": "cluster-health", "usage": "cluster-health ACTION_DIR", "prefix": ["cluster-health"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": "command(\"cluster-health\", code)" }] },
+    { "id": "cluster-capacity", "usage": "cluster-capacity ACTION_DIR", "prefix": ["cluster-capacity"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/support/capacity_report.rs", "text": ".arg(\"cluster-capacity\")" }] },
     { "id": "repair-status", "usage": "repair-status ACTION_DIR", "prefix": ["repair-status"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/repair_contracts/cli.rs", "text": ".arg(\"repair-status\")" }] },
     { "id": "inspect-cluster", "usage": "inspect-cluster ACTION_DIR", "prefix": ["inspect-cluster"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/cluster_contract/growth.rs", "text": ".arg(\"inspect-cluster\").arg(&self.actions)" }] },
     { "id": "plan-growth", "usage": "plan-growth ACTION_DIR WEIGHT", "prefix": ["plan-growth"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/cluster_contract/growth.rs", "text": ".arg(\"plan-growth\").arg(&self.actions).arg(\"2\")" }] },
