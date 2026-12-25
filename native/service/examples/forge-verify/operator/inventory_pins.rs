@@ -86,7 +86,8 @@ impl Inventory {
                 let status = reply.status().as_u16();
                 let bytes = Limited::new(reply.into_body(), 64 << 10)
                     .collect()
-                    .await?
+                    .await
+                    .map_err(std::io::Error::other)?
                     .to_bytes();
                 Ok::<_, Box<dyn std::error::Error>>((status, bytes))
             };
@@ -171,17 +172,28 @@ fn accounting(
     payload_bytes: usize,
 ) -> Result<Value> {
     let allocated = blocks.checked_mul(512).ok_or("index allocation overflow")?;
-    if report["observedFileLengths"]["indexBytes"] != len.to_string()
-        || report["observedStorage"]["index"]["allocatedBytes"] != allocated.to_string()
-        || report["charges"]["actionResultBytes"] != action_bytes.to_string()
-        || report["admission"]["bytes"]["used"] != (action_bytes + payload_bytes).to_string()
+    let length = len.to_string();
+    let index_allocated = allocated.to_string();
+    let actions = action_bytes.to_string();
+    let bytes_used = (action_bytes + payload_bytes).to_string();
+    if [
+        (&report["observedFileLengths"]["indexBytes"], &length),
+        (
+            &report["observedStorage"]["index"]["allocatedBytes"],
+            &index_allocated,
+        ),
+        (&report["charges"]["actionResultBytes"], &actions),
+        (&report["admission"]["bytes"]["used"], &bytes_used),
+    ]
+    .into_iter()
+    .any(|(actual, expected)| actual.as_str() != Some(expected))
     {
         return Err(format!("capacity disagrees with index length {len}, allocated bytes {allocated}, action bytes {action_bytes} or payload bytes {payload_bytes}: {report}").into());
     }
     Ok(json!({
-        "indexBytes": len.to_string(),
-        "indexAllocatedBytes": allocated.to_string(),
-        "actionBytes": report["charges"]["actionResultBytes"],
+        "indexBytes": length,
+        "indexAllocatedBytes": index_allocated,
+        "actionBytes": actions,
         "quota": report["admission"]["bytes"],
     }))
 }
