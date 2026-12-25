@@ -11,6 +11,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod restart;
+#[allow(unused_imports)] // The caller is wired by the restart workstream.
+pub(super) use restart::verify_restart;
+
 const SEED: u32 = 42;
 const BUCKETS: usize = 4;
 const STORED_PER_BUCKET: usize = 12;
