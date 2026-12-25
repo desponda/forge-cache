@@ -3,7 +3,7 @@
 
 use forge_service::store::{Placement, RetainingStore, RetentionPolicy, Store, inventory::Kind};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, io, path::Path};
+use std::{collections::BTreeSet, fs, io, path::Path};
 
 #[path = "../../tests/support/cas_dir.rs"]
 mod cas_dir;
@@ -230,4 +230,59 @@ fn insufficient_rewrite_room_preserves_victim_and_protected_sibling() {
     verify(&db, &live, &[&incoming], 3);
     drop(db);
     verify(&open(&dir.0, 3), &live, &[&incoming], 3);
+}
+
+#[test]
+fn four_candidates_refuse_a_four_mib_refill_without_changing_the_store() {
+    const SEGMENT_BLOCKS: usize = 18;
+    let dir = cas_dir::Dir::new();
+    let mut db = open(&dir.0, SEGMENT_BLOCKS);
+    let victims = [
+        Blob::new(&[1, 2, 3, 15]),
+        Blob::new(&[4, 5, 6, 16]),
+        Blob::new(&[7, 8, 9, 10, 17]),
+        Blob::new(&[11, 12, 13, 14, 18]),
+    ];
+    let incoming = Blob::new(&[19, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 20]);
+    assert_eq!(incoming.bytes.len(), 4 << 20);
+    let live = victims.each_ref();
+    let resident = chunks(&live);
+    let needed = chunks(&[&incoming]);
+    assert_eq!(resident.len(), SEGMENT_BLOCKS);
+    assert_eq!(needed.len(), 16);
+    let initially_missing = needed.difference(&resident).count();
+    assert_eq!(initially_missing, 2);
+    for excluded in 0..live.len() {
+        let survivors = chunks(&[&live[..excluded], &live[excluded + 1..]].concat());
+        let released = resident.difference(&survivors).count();
+        let refill = needed.difference(&survivors).count();
+        // Every release fits the two new chunks. Losing this victim's
+        // exclusive references makes the actual refill one block too large.
+        assert!(initially_missing <= released);
+        assert_eq!(refill, released + 1);
+    }
+
+    seed(&mut db, &live);
+    verify(&db, &live, &[&incoming], SEGMENT_BLOCKS);
+    let segment = dir.0.join("payload.v1.seg");
+    let before = fs::read(&segment).unwrap();
+    let result = db.put(incoming.key, &incoming.bytes).unwrap();
+    assert_eq!(result.placement, Placement::Full);
+    assert_eq!((result.attempts, result.rotations), (4, 0));
+    let counts = db.monitor().snapshot();
+    assert_eq!((counts.candidates, counts.inspections), (4, 4));
+    assert_eq!((counts.full, counts.tail, counts.gap), (1, 0, 0));
+    verify(&db, &live, &[&incoming], SEGMENT_BLOCKS);
+    assert!(
+        fs::read(&segment).unwrap() == before,
+        "refusal changed segment bytes"
+    );
+
+    drop(db);
+    let reopened = open(&dir.0, SEGMENT_BLOCKS);
+    verify(&reopened, &live, &[&incoming], SEGMENT_BLOCKS);
+    assert!(
+        fs::read(&segment).unwrap() == before,
+        "reopen changed segment bytes"
+    );
 }
