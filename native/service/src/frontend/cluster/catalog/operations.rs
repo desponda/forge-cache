@@ -211,3 +211,6 @@ impl Catalog {
         Err(contention())
     }
 }
+
+#[cfg(test)]
+mod tests;
