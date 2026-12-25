@@ -6,10 +6,6 @@ use std::io::{self, Read};
 use tokio::net::TcpStream;
 use tower::service_fn;
 
-#[allow(dead_code)]
-#[path = "../../examples/prefill-load/oracle.rs"]
-mod oracle;
-
 fn inventory_owner(root: &TestRoot, name: &str, large: bool) -> Service {
     let dir = root.store(name).unwrap();
     let mut command = root.owner(&dir, 0);

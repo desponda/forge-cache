@@ -4,11 +4,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::{io::Read as _, process::Command};
 
-#[allow(dead_code)]
-#[path = "../../examples/prefill-load/oracle.rs"]
-mod oracle;
-
-const WEIGHT: u16 = 2;
+pub(super) const WEIGHT: u16 = 2;
 const QUOTA: usize = 96 << 20;
 const GROWTH: Duration = Duration::from_secs(90);
 type Actions = api::action_cache_client::ActionCacheClient<Channel>;
@@ -94,6 +90,19 @@ fn objects() -> [Object; 3] {
         moving.next().expect("moving seed digest"),
         moving.next().expect("moving foreground digest"),
     ]
+}
+
+pub(super) fn overlap_digests() -> [api::Digest; 3] {
+    let [stationary, first, second] = objects().map(|row| row.digest);
+    // Both moving objects exceed the ordinary envelope. The foreground
+    // insertion must sort strictly behind the already consumed cursor.
+    let [early, late] = if first.hash < second.hash {
+        [second, first]
+    } else {
+        [first, second]
+    };
+    assert!(late.hash < early.hash);
+    [early, late, stationary]
 }
 
 fn start_owner(root: &TestRoot, dir: &Path, port: u16, reopen: bool) -> Service {

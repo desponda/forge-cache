@@ -14,6 +14,9 @@ mod growth_fault;
 #[allow(dead_code)]
 #[path = "telemetry/http.rs"]
 mod http;
+#[allow(dead_code)]
+#[path = "../examples/prefill-load/oracle.rs"]
+mod oracle;
 #[path = "large_cluster/outage.rs"]
 mod outage;
 #[path = "large_cluster/overlap.rs"]

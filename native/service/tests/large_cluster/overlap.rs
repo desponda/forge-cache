@@ -12,14 +12,9 @@ use tower::service_fn;
 #[allow(dead_code)]
 #[path = "../live_growth/gate.rs"]
 mod gate;
-#[allow(dead_code, clippy::duplicate_mod)]
-#[path = "../../examples/prefill-load/oracle.rs"]
-mod oracle;
-
-const WEIGHT: u16 = 2;
+use super::growth::WEIGHT;
 const QUOTA: usize = 64 << 20;
 const MIGRATION: Duration = Duration::from_secs(60);
-const LATE_SIZE: usize = BOUNDARY + 41;
 
 struct Blob {
     digest: api::Digest,
@@ -57,26 +52,6 @@ impl Blob {
         read_exact(client, pin, &self.name, 0, 0, self.size()).await;
         check_status(client, pin, &self.upload, Some(self.digest.size_bytes)).await;
     }
-}
-
-fn candidates() -> [Blob; 3] {
-    fn key(digest: &api::Digest) -> [u8; 32] {
-        std::array::from_fn(|i| u8::from_str_radix(&digest.hash[2 * i..2 * i + 2], 16).unwrap())
-    }
-    let before = oracle::Placement::initial(1).unwrap();
-    let after = before.append(WEIGHT).unwrap();
-
-    // Fixed synthetic sizes chosen for one moving large seed, a moving
-    // insertion before it, and a stationary survivor. Recheck the ordering
-    // and placement with the reference model before starting the processes.
-    let seed = large_digest(DEFAULT_SIZE);
-    let late = large_digest(LATE_SIZE);
-    let stationary = large_digest(259);
-    let keys = [&seed, &late, &stationary].map(key);
-    assert_eq!(keys.map(|key| before.route(&key)), [0, 0, 0]);
-    assert_eq!(keys.map(|key| after.route(&key)), [1, 1, 0]);
-    assert!(keys[1] < keys[0]);
-    [seed, late, stationary].map(Blob::new)
 }
 
 fn owners(root: &TestRoot, group: &str) -> [Service; 3] {
@@ -121,7 +96,7 @@ async fn original_channel(address: SocketAddrV4) -> Channel {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "manual Linux scratch drill with six persistent large owners"]
 async fn large_append_bridges_late_key_while_copy_is_held() {
-    let [seed, late, stationary] = candidates();
+    let [seed, late, stationary] = super::growth::overlap_digests().map(Blob::new);
     let root = TestRoot::new().unwrap();
     let authority = root.store("authority").unwrap();
     let spool = root.store("scratch").unwrap().canonicalize().unwrap();

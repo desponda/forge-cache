@@ -3,10 +3,6 @@
 use super::*;
 use std::{io::Read as _, process::Command};
 
-#[allow(dead_code)]
-#[path = "../../examples/prefill-load/oracle.rs"]
-mod oracle;
-
 const WEIGHT: u16 = 2;
 const GROWTH: Duration = Duration::from_secs(90);
 type Actions = api::action_cache_client::ActionCacheClient<Channel>;

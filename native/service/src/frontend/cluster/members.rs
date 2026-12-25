@@ -46,7 +46,7 @@ fn verify_large_member(
         .next()
         .and_then(|id| HeaderValue::from_bytes(id.as_encoded_bytes()).ok())
         .ok_or("missing large owner identity")?;
-    if &incoming::large_member_pin(&identity) != pin || identities.next().is_some() {
+    if incoming::large_member_pin(&identity) != pin || identities.next().is_some() {
         return Err("large owner identity mismatch");
     }
     if response
