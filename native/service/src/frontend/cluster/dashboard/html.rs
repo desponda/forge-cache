@@ -44,6 +44,75 @@ fn availability(page: &Value) -> [Option<bool>; 3] {
     std::array::from_fn(|slot| page["available"][slot].as_bool())
 }
 
+fn lookup_form(out: &mut String, hash: Option<&str>) {
+    // The value, when present, was formatted from the typed lookup key.
+    let value = hash.unwrap_or_default();
+    let _ = write!(
+        out,
+        "<form class=lookup-form action=\"/lookup\" method=\"get\"><div class=lookup-field><label for=lookup-hash>SHA-256 digest</label><input id=lookup-hash name=hash type=text value=\"{value}\" minlength=64 pattern=\"[0-9a-f]{{64}}\" title=\"64 lowercase hexadecimal characters\" autocomplete=off autocapitalize=off spellcheck=false required></div><button class=button type=submit>Look up</button></form>"
+    );
+}
+
+fn lookup_unavailable(out: &mut String, hash: &str) {
+    let _ = write!(
+        out,
+        "<aside class=\"observation partial\"><strong>Lookup unavailable</strong><p>No usable observation from the assigned shard. Retry shortly.</p></aside><nav class=pager aria-label=\"Lookup navigation\"><a class=button href=\"/lookup?hash={hash}\">Retry lookup</a></nav>"
+    );
+}
+
+fn lookup(out: &mut String, hash: &str, page: &Value) {
+    let group = page["group"].as_u64();
+    let groups = page["groups"].as_u64().unwrap_or(0).min(MAX_GROUPS as u64);
+    let owners = availability(page);
+    let copies: [Option<bool>; 3] = std::array::from_fn(|slot| {
+        if owners[slot] == Some(true) {
+            page["copies"][slot].as_bool()
+        } else {
+            None
+        }
+    });
+    let answered = copies.iter().flatten().count();
+    let indexed = copies.iter().filter(|&&copy| copy == Some(true)).count();
+    let size = page["size"].as_u64();
+    let Some(group) = group.filter(|&group| group < groups) else {
+        lookup_unavailable(out, hash);
+        return;
+    };
+    if digest(page) != Some(hash) || answered == 0 || size.is_some() != (indexed > 0) {
+        lookup_unavailable(out, hash);
+        return;
+    }
+
+    let (class, state) = if answered < 3 || page["complete"].as_bool() != Some(true) {
+        (" partial", "Partial observation")
+    } else if indexed == 0 {
+        ("", "No matching index entry")
+    } else {
+        ("", "Found in owner indexes")
+    };
+    let _ = write!(
+        out,
+        "<aside class=\"observation{class}\"><strong>{state}</strong><span>{answered} of 3 owners answered</span></aside><dl class=lookup-details><div><dt>Digest</dt><dd><code class=digest>{hash}</code></dd></div><div><dt>Assigned shard</dt><dd><a href=\"/?group={group}\">Shard {group}</a></dd></div>"
+    );
+    if let Some(size) = size {
+        let _ = write!(out, "<div><dt>Indexed size</dt><dd>{size} B</dd></div>");
+    }
+    out.push_str("</dl><ul class=lookup-owners aria-label=\"Owner index results\">");
+    for (slot, copy) in copies.into_iter().enumerate() {
+        let (class, label) = match copy {
+            Some(true) => ("present", "Indexed"),
+            Some(false) => ("missing", "No matching row"),
+            None => ("unknown", "Unavailable"),
+        };
+        let _ = write!(
+            out,
+            "<li><strong>Owner {}</strong><span class=\"state {class}\">{label}</span></li>",
+            slot + 1
+        );
+    }
+    out.push_str("</ul><p class=note>Each result comes from an owner index on the assigned shard. Payload integrity and action results require separate verification.</p>");
+}
+
 fn shards(out: &mut String, group: usize, count: u64) {
     let count = count.min(MAX_GROUPS as u64);
     if count != 0 {
@@ -155,6 +224,7 @@ fn table(out: &mut String, page: &Value, view: &View, heading: &str) {
             View::Hot(_) => "No resident keys in this observation.",
             View::Actions(_) => "No action entries on this page.",
             View::Capacity => unreachable!("capacity renders its own table"),
+            View::Lookup(_) => unreachable!("lookup uses an owner status list"),
         };
         let columns = if cas { 6 } else { 2 };
         let _ = write!(
@@ -206,6 +276,11 @@ fn render_page(view: &View, content: Content<'_>) -> String {
                 .map(|(key, size)| format!("{}-{size}", hex(key))),
         ),
         View::Capacity => ("Owner capacity", "/capacity", "/api/capacity", None, None),
+        View::Lookup(_) => ("Digest lookup", "/lookup", "/api/lookup", None, None),
+    };
+    let hash = match view {
+        View::Lookup(key) => Some(hex(key)),
+        _ => None,
     };
     let mut out = String::with_capacity(match content {
         Content::Data(_) => 16 << 10,
@@ -233,11 +308,23 @@ fn render_page(view: &View, content: Content<'_>) -> String {
         Content::Unavailable { generation, .. } => Some(generation),
     }
     .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
-    let json = target(api, group, cursor.as_deref());
+    let json = match &hash {
+        Some(hash) => format!("{api}?hash={hash}"),
+        None => target(api, group, cursor.as_deref()),
+    };
     let _ = write!(
         out,
         "</nav></div></header><main class=shell><div class=heading><div><h1>{heading}</h1><p>Placement generation {generation}</p></div><a class=button href=\"{json}\">View JSON</a></div>"
     );
+    lookup_form(&mut out, hash.as_deref());
+    if let Some(hash) = hash {
+        match content {
+            Content::Data(page) => lookup(&mut out, &hash, page),
+            Content::Unavailable { .. } => lookup_unavailable(&mut out, &hash),
+        }
+        out.push_str("</main></body></html>");
+        return out;
+    }
     let page = match content {
         Content::Data(page) => page,
         Content::Unavailable { groups, .. } => {
@@ -261,6 +348,7 @@ fn render_page(view: &View, content: Content<'_>) -> String {
             out.push_str("</main></body></html>");
             return out;
         }
+        View::Lookup(_) => unreachable!("lookup is rendered before inventory pages"),
     }
     table(&mut out, page, view, heading);
     out.push_str("<nav class=pager aria-label=\"Inventory pagination\">");
@@ -370,6 +458,104 @@ mod tests {
         assert!(hot.contains("Router RAM cache is disabled."));
         assert!(hot.contains("href=\"/api/hot\""));
         assert!(!hot.contains("rel=next"));
+    }
+
+    #[test]
+    fn lookup_form_uses_canonical_get_parameters_on_inventory_pages() {
+        let html = render(&View::Cas(0, None), &json!({}));
+        assert!(html.contains("action=\"/lookup\" method=\"get\""));
+        assert!(html.contains("for=lookup-hash"));
+        assert!(html.contains("name=hash type=text value=\"\""));
+        // A maxlength attribute silently truncates pasted input before
+        // pattern validation. Reject an overlong value as a whole.
+        assert!(!html.contains("maxlength="));
+        assert!(html.contains("minlength=64 pattern=\"[0-9a-f]{64}\""));
+        assert!(html.contains("spellcheck=false required"));
+        assert!(html.contains("href=\"/actions\""));
+        assert!(!html.contains("<script"));
+    }
+
+    #[test]
+    fn lookup_distinguishes_indexed_missing_and_unanswered_slots() {
+        let view = View::Lookup([0xff; 32]);
+        let hash = hex(&[0xff; 32]);
+        let mut page = json!({
+            "generation": 7, "groups": 4, "group": 2, "hash": &hash, "size": 4096,
+            "available": [true, false, true], "copies": [true, null, false], "complete": false,
+        });
+        let html = render(&view, &page);
+        assert!(html.contains("Placement generation 7"));
+        assert!(html.contains("href=\"/?group=2\">Shard 2</a>"));
+        assert!(html.contains(&format!("href=\"/api/lookup?hash={hash}\"")));
+        assert!(html.contains(&format!("value=\"{hash}\"")));
+        assert!(html.contains("Partial observation"));
+        assert!(html.contains("2 of 3 owners answered"));
+        assert!(html.contains("<dt>Indexed size</dt><dd>4096 B</dd>"));
+        for (slot, class, label) in [
+            (1, "present", "Indexed"),
+            (2, "unknown", "Unavailable"),
+            (3, "missing", "No matching row"),
+        ] {
+            assert!(html.contains(&format!(
+                "<strong>Owner {slot}</strong><span class=\"state {class}\">{label}</span>"
+            )));
+        }
+        assert!(!html.contains("rel=next"));
+        assert!(
+            html.contains("Payload integrity and action results require separate verification.")
+        );
+
+        page["available"] = json!([true, true, true]);
+        page["copies"] = json!([true, false, true]);
+        page["complete"] = json!(true);
+        assert!(render(&view, &page).contains("Found in owner indexes"));
+
+        page["size"] = Value::Null;
+        page["copies"] = json!([false, false, false]);
+        let absent = render(&view, &page);
+        assert!(absent.contains("No matching index entry"));
+        assert!(!absent.contains("Indexed size"));
+
+        page["available"] = json!([true, false, true]);
+        page["copies"] = json!([false, null, false]);
+        page["complete"] = json!(false);
+        let inconclusive = render(&view, &page);
+        assert!(inconclusive.contains("Partial observation"));
+        assert!(!inconclusive.contains("No matching index entry"));
+    }
+
+    #[test]
+    fn unavailable_lookup_retries_typed_key_and_displays_no_copy_evidence() {
+        let view = View::Lookup([0; 32]);
+        let hash = hex(&[0; 32]);
+        for html in [
+            unavailable(&view, 7, 1),
+            render(
+                &view,
+                &json!({
+                    "generation": 7, "group": 0, "groups": 1, "hash": &hash, "size": null,
+                    "available": [false, false, false], "copies": [null, null, null],
+                    "complete": false,
+                }),
+            ),
+            render(
+                &view,
+                &json!({
+                    "generation": 7, "group": 0, "groups": 1,
+                    "hash": "\" onclick=\"unsafe", "size": 1,
+                    "available": [true, true, true], "copies": [true, true, true],
+                    "complete": true,
+                }),
+            ),
+        ] {
+            assert!(html.contains("Lookup unavailable"));
+            assert!(html.contains("Placement generation 7"));
+            assert!(html.contains(&format!("href=\"/lookup?hash={hash}\">Retry lookup")));
+            assert!(html.contains(&format!("value=\"{hash}\"")));
+            assert!(html.contains("href=\"/hot\""));
+            assert!(!html.contains("Owner 1") && !html.contains("onclick"));
+            assert!(!html.contains("No matching index entry"));
+        }
     }
 
     #[test]

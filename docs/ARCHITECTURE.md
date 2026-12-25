@@ -66,6 +66,15 @@ flowchart TD
   M --> I[Optional inventory dashboard]
 ```
 
+## Observing shared placement
+
+[Quorum health](QUORUM_HEALTH.md) resolves one catalog epoch and probes
+every active and prepared owner under a shared two-second deadline.
+Each call must match the enrolled identity. A second catalog read samples
+repair debt and checks the placement revision. If the revision changed,
+discard the observation. Probe responses describe independent instants,
+so a healthy report cannot authorize a write or establish payload integrity.
+
 ## Reopening a volume
 
 When configured for [strict reopen](decisions/0014-reopen.md), the serving process requires both existing store files. A standard owner must recover its durable member identity. An authority must recover the committed layout, member identities and matching action-store receipt. The default still supports initializing a new store. After segment I/O failure, a handle stops appending and charges the attempted reservation until reopen. A [full disk drill](VOLUME_RECOVERY.md#full-disk-drill) separates this charge from the visible file length and the committed data boundary.
@@ -254,11 +263,20 @@ An optional [second-hit policy](RAM_ADMISSION.md) remembers up to 4,096 digest a
 
 ## Live operator views
 
+An [exact digest lookup](CLUSTER_DASHBOARD.md) takes one active placement
+snapshot. The router maps the digest to a triple and requests one page
+from each pinned member in parallel. The exclusive cursor is the immediate
+bytewise predecessor or the start of the key space. This makes the first
+merged key sufficient. A larger neighbor establishes that the requested
+row is missing on the responding owners. Unanswered slots stay unknown.
+The lookup shares the dashboard's admission limits and returns no neighbor
+data or payload bytes.
+
 [Repair status](REPAIR_STATUS.md) uses a local Unix socket and a bounded snapshot of the active authority. [Growth estimates](ESTIMATE.md) reuse the ordered three-owner inventory merge and placement history. File allocation and available filesystem bytes are sampled separately from revision-bound logical quota. An optional [owner reserve](SPACE.md) checks space before new writes.
 
 ## Replica inspection and offline batching
 
-[Scrub](SCRUB.md) shares the bounded union walk with reconciliation. Its separate cursor prevents a read-only pass from advancing a repair job. It requires a reachable inventory on every member and verifies payloads without publishing repairs. [Batch reclamation](RECLAIM_BATCH.md) holds the offline locks across at most 16 pages and 64 victims. It reuses one audited reference map, commits each removal separately and drops locks before writing the report. A lost report requires retry from the original input cursor.
+[Scrub](SCRUB.md) shares the bounded union walk with reconciliation. Its separate cursor prevents a read-only pass from advancing a repair job. It requires a reachable inventory on every member and verifies payloads without publishing repairs. A busy owner's inventory can retry at the original cursor under the existing five-second deadline. Reconciliation still attempts each inventory once. [Batch reclamation](RECLAIM_BATCH.md) holds the offline locks across at most 16 pages and 64 victims. It reuses one audited reference map, commits each removal separately and drops locks before writing the report. A lost report requires retry from the original input cursor.
 
 [Mirror](MIRROR_METRICS.md) and [frontend](RAM_METRICS.md) counters share one loopback HTTP implementation with four connections per listener, fixed series and a 16 KiB response ceiling. A router must leave all configured member ports available during restarts.
 

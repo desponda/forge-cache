@@ -6,8 +6,12 @@ physical failure domains, concurrent foreground writes through loss and
 rejoin, bounded log and database growth, catalog backup and restore, pressure
 on the shared usage record, and agreement after a topology change. Include
 network, log, database and stranded owner bytes in amplification results.
-Test a client endpoint failover. Two running router processes alone do not
-establish client availability.
+The [loopback endpoint drills](QUORUM_DRILL.md) check a switch between
+requests and an interrupted read. Require an explicit failed first RPC,
+a verified whole read through the standby and a successful cold audit.
+Repeat against the deployment's actual load balancer with concurrent
+clients. Monitor [owner health](QUORUM_HEALTH.md), reachability of the
+catalog majority, client latency and failed requests independently.
 
 The [online catalog expansion](QUORUM_GROWTH.md) drill covers interrupted
 copying and cold restart in ten guests. Still require independent disks and
@@ -137,6 +141,12 @@ Limit [reclamation](RECLAIM.md) to offline, small dedicated CAS stores with orig
 [Frontend](FRONTEND_RAM.md) and [router RAM](ROUTER_RAM.md) default off. Verified copies can outlive owner eviction or access changes. Restart every caching frontend and router to purge them. Preserve publication checks on every quorum hit. Test owner loss, cold misses and warm responses separately. A hit cannot establish the existence of a durable copy. Include in-flight reads, encoded buffers and allocator overhead when sizing memory. Validate sustained RSS and mixed workloads independently.
 
 ## Online inventory limits
+
+The [cluster digest view](CLUSTER_DASHBOARD.md) is a point observation of
+up to three indexes. During a move, keep its generation with the result.
+Only answering members can provide negative evidence. Check content
+integrity separately and measure the impact of concurrent inventory
+traffic on build latency before opening the view to many operators.
 
 A [live sweep](RECONCILE.md) observes independent owner revisions. Test concurrent member loss, foreground pressure and restart on persistent devices. Keep concurrency under operator control until shared maintenance admission is available.
 

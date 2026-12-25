@@ -2,6 +2,18 @@
 
 ## Shared metadata
 
+Run the [owner identity and placement checks](QUORUM_HEALTH.md) and the
+[two endpoint drills](../native/service/examples/quorum-drill/ENDPOINT.md).
+Check both the process result and the evidence for the interrupted and
+reissued read. The controller must reject an unexpected response,
+connection count or unverified prefix. These drills run on loopback.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test catalog_presence --test quorum_contract \
+  --example quorum-drill --example quorum-probe
+```
+
 Use the [catalog checks and recovery commands](QUORUM.md#reproduce) for
 the fixed three-voter profile. CI runs the in-process transaction fixtures,
 real router and owner tests, guest configuration refusals, evidence readers
@@ -209,6 +221,10 @@ On Linux run `CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path n
 On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test recovery_transfers --example rejoin-load --bin forge-service` and the [foreground repair workload](REJOIN_PRESSURE.md). Verify progress while two uploads hold slots, deferral with three held, and every copy after completion.
 
 On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --bin forge-service --test recovery_progress --example rejoin-load` before the [repair isolation comparison](REJOIN_ISOLATION.md). Confirm the exact remaining digests and lengths across router restarts.
+
+Use the [scrub checks](SCRUB.md#verification) to verify the exact busy-owner
+retry, unchanged peer cursors and single-attempt reconciliation. Keep the
+quota-limited repair worker live while checking the partial inventory.
 
 Run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --lib --test rejoin_concurrent --test edge_debt_batch --test edge_debt_live --test outage_scrub --example rejoin-load -- --show-output` on Linux. Check the completion test output for index write bytes and sync calls. Follow the [restart load procedure](REJOIN_LOAD.md) to measure acknowledgement rates and inspect all assigned copies.
 
@@ -443,6 +459,31 @@ On Linux, run the [durable append fault target](DURABLE_FAULTS.md). Use a local 
 Every acknowledged upload must survive. The eight valid items in a single interrupted batch must be either all visible or all absent. Unacknowledged singletons may commit independently. File notifications can arrive after a commit. These tests cover process loss and cannot distinguish individual sync boundaries or establish power-loss safety.
 
 ## Supervised local cluster
+
+Run the [first build](FIRST_BUILD.md) with the managed launcher. Expect
+three local actions, then three remote hits before and after strict
+reopen. Warm builds disable uploads. Try [digest lookup](CLUSTER_DASHBOARD.md)
+with a bundle hash from the result. The Linux dashboard tests check
+index hits, gaps, unreachable owners, terminal errors and the new assigned
+group after a live append. To separate a local execution from an unavailable
+remote or a missing payload, use the [diagnosis guide](CACHE_DIAGNOSIS.md).
+
+In a single ARM64 Linux guest on ext4, Bazel 7.6.1 as an unprivileged user
+produced 0/3, 3/3 and 3/3 remote hits in those phases. The 43-byte admin
+bundle was indexed on all three owners. In the separate [owner lifecycle
+drill](OWNER_LIFECYCLE.md), two acknowledgements admitted all eight new
+blobs during one outage and queued eight repairs. Strict mode refused the
+seed until the owner returned. Both runs verified 16 blobs after a stopped
+replacement and 24 after live expansion, including 15 that changed groups.
+The final scrub found no errors. These are process and guest disk checks
+on one host. Repeat the [device measurement](MEASURING_WRITES.md) on the
+intended storage before drawing conclusions about physical write costs.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service --test cluster_dashboard --test cluster_dashboard_pages \
+  --test cluster_dashboard_actions --test cluster_dashboard_policy
+```
 
 Run from the repository root on Linux with procfs mounted, a
 disposable writable temp directory and the locked dependencies cached.

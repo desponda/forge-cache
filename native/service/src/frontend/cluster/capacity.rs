@@ -35,9 +35,11 @@ pub(crate) async fn capacity(config: &str) -> Result<(), Box<dyn Error>> {
     let health::Topology {
         guard,
         members,
-        ports,
-        ..
+        base,
     } = health::snapshot(config)?;
+    let ports = health::checked_ports(&members, &base)?;
+    #[cfg(feature = "guest-lab")]
+    crate::guest::validate(&ports)?;
     let deadline = Instant::now() + health::PROBE_LIMIT;
     let mut pending = JoinSet::new();
     for (&port, identity) in ports.iter().flatten().zip(members.ids) {

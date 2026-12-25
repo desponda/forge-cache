@@ -8,13 +8,21 @@ and contain metadata only. [Production requirements](PRODUCTION.md)
 
 ## Start a disposable mirror group
 
+For the supervised launcher, follow [Start and verify](LOCAL_CLUSTER.md#start-and-verify).
+The same `FORGE_CLUSTER_DASHBOARD=1 FORGE_INVENTORY_PORT=0` settings enable
+the router's dashboard under `local-cluster`. The launcher enables pinned
+inventory on its three managed owners. Leave `FORGE_PREFILL_SOURCE` unset
+in the launcher environment.
+
+To manage the owner processes and router separately, use the following steps.
+
 1. From the repository root on Linux, build the service and prepare private
    directories. Use fresh shells without inherited `FORGE_*` settings and
    choose unused loopback ports for the three owners and the router.
 
    ```sh
    CARGO_BUILD_JOBS=1 cargo build --offline --locked \
-     --manifest-path native/service/Cargo.toml --bin forge-service
+     --manifest-path native/service/Cargo.toml --target-dir native/service/target --bin forge-service
    service="$PWD/native/service/target/debug/forge-service"
    umask 077
    demo=$(mktemp -d /tmp/forge-dashboard.XXXXXXXX) || exit 1
@@ -63,6 +71,7 @@ clear when the router restarts. [Native configuration](NATIVE_CONFIG.md)
 | View | HTML GET | JSON GET | Contents |
 | --- | --- | --- | --- |
 | CAS | `/` | `/api/cluster` | Indexed digests and sizes from one mirror group, copy observations in owner order and the assigned group in the displayed placement generation. Use `?group=N` for a zero-based group. The default is `0`. |
+| Digest lookup | `/lookup?hash=H` | `/api/lookup?hash=H` | One CAS digest in its assigned group on the current active placement. |
 | Hot CAS | `/hot` | `/api/hot` | Digest-and-size keys currently resident in this router's RAM. An empty page is normal with caching disabled or before a verified fill. |
 | Actions | `/actions` | `/api/actions` | Indexed action digests and declared input sizes, ordered by digest then size. An indexed action can still miss in ActionCache if an output is unavailable. |
 | Capacity | `/capacity` | `/api/capacity` | A fresh report for all active groups. Each group lists its owners by zero-based slot and shows its remaining logical quota headroom when all three samples qualify. |
@@ -117,14 +126,63 @@ unknown optional file observations. Headroom describes configured quotas.
 Disk space, reclaimability and future admissions require separate evidence.
 [Capacity measurements](CAPACITY.md)
 
+## Look up one CAS digest
+
+Send exactly one `hash` parameter with 64 lowercase hexadecimal characters.
+All-zero and all-`f` values are valid inputs. The router chooses the group.
+Supply only the hash, without a size, group or pagination cursor.
+
+For a populated example, use the `guest-load` binary built by the
+[launcher instructions](LOCAL_CLUSTER.md#start-and-verify) to seed fixture 42
+through the example router on gRPC port 19092. Set `PORT` to the port printed
+after `inventory=`. Open the printed lookup URL in a browser.
+
+```sh
+load="$PWD/native/service/target/debug/examples/guest-load"
+hash=426a3050f1b617195d0a949b9959657475350659ee68740521506d3db8ce973a
+"$load" seed 19092 42 1 &&
+  printf '%s\n' "http://127.0.0.1:${PORT:?set the printed inventory port}/lookup?hash=$hash" &&
+  curl -fsS --max-time 6 "http://127.0.0.1:$PORT/api/lookup?hash=$hash"
+```
+
+This JSON shows the expected result for that seed on a fresh, healthy
+one-group cluster.
+
+```json
+{"generation":1,"group":0,"groups":1,"hash":"426a3050f1b617195d0a949b9959657475350659ee68740521506d3db8ce973a","size":131072,"copies":[true,true,true],"available":[true,true,true],"complete":true}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `generation` | Active placement generation used for the observation. |
+| `group`, `groups` | Zero-based assigned group and total active group count. |
+| `hash` | The queried digest. |
+| `size` | Indexed size in bytes, or `null` when no answering owner reports the digest. |
+| `copies` | Three values in committed owner order. `true` means indexed, `false` means no matching row on an answering owner, and `null` means unknown. |
+| `available` | Three booleans in the same order, indicating which member inventories answered. |
+| `complete` | All three members answered. An incomplete lookup can still show positive copy observations. |
+
+The empty blob is implicit in CAS and has no inventory row. Its digest
+can show three negative observations even while the empty read succeeds.
+
+The lookup requests one pinned inventory page per member of that group.
+Each of the three responses contains at most 128 metadata rows. Only
+the requested key appears in the result.
+The owner cursor is strictly exclusive, so the router starts just before the
+digest in key order and uses the initial page for the lowest key. The lookup
+has no continuation. It reads index metadata only, leaves inventory and
+growth state unchanged, and gives no guarantee of a CAS read or ActionCache
+hit. It ignores historical copies and groups that are still being staged.
+During growth, compare the reported generation with committed membership
+and repeat the lookup after activation if placement changed.
+
 ## Diagnose an incomplete view
 
 - With `FORGE_CLUSTER_DASHBOARD` unset or `0`, an enabled inventory listener
   serves `/metrics` and returns `404` for dashboard routes. Without
   `FORGE_INVENTORY_PORT` the listener is off. Dashboard enablement requires
-  a valid inventory port and `cluster`, `cluster-current` or
-  `local-cluster`. Edges, quorum
-  routers and standalone services have no cluster dashboard.
+  a valid inventory port and `local-cluster`, `cluster` or `cluster-current`.
+  Edges, quorum routers and standalone services have no cluster dashboard.
 - Use a compatible service build across the router and owners. An older
   owner without the pinned inventory RPC, an identity mismatch or a malformed
   reply can fail the page while ordinary service RPCs still work. Check the
@@ -139,6 +197,19 @@ Disk space, reclaimability and future admissions require separate evidence.
   `"$service" cluster-health "$demo/actions"` to check endpoint response and
   identity. Check inventory support and stored bytes separately.
   [Health diagnostics](HEALTH.md)
+
+For digest lookup, an unanswered owner gives an unknown copy. If every
+owner is unanswered or the observation is invalid, the lookup returns
+`503`. For a persistent unknown, run `cluster-health` against the router's
+action directory (`"$root/actions"` under `local-cluster`). Check the
+committed owner order, restore the original owner identity on its assigned
+port, then retry using the current dashboard address. Follow the
+[launcher recovery guide](LOCAL_CLUSTER.md#recover-from-a-managed-owner-exit)
+for managed owners. If an answering owner reports a missing copy or
+corruption is suspected, use the bounded [scrub](SCRUB.md) walk for the
+reported generation and group to verify stored bytes. Keep its cursor
+separate from dashboard `after` cursors. Choose a recovery procedure only
+after verifying the findings.
 
 The inventory listener shares four HTTP connections with metrics and limits
 connection lifetime to five seconds. CAS inventory and capacity share one
