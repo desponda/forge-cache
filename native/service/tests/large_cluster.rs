@@ -5,6 +5,8 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
+#[path = "large_cluster/cancel.rs"]
+mod cancel;
 #[allow(dead_code)]
 #[path = "telemetry/http.rs"]
 mod http;
