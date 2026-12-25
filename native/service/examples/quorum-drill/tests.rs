@@ -75,6 +75,8 @@ fn exact_forge_and_probe_commands() {
         (Probe::Seed, "seed", 12, 12),
         (Probe::Verify, "verify", 0, 24),
         (Probe::Unavailable, "unavailable", 24, 4),
+        (Probe::Missing, "missing", 24, 4),
+        (Probe::Missing, "missing", COMPANION_FIRST, 24),
         (Probe::ReadOnly, "read-only", 0, 24),
     ] {
         assert_eq!(
@@ -87,6 +89,93 @@ fn exact_forge_and_probe_commands() {
             ]
         );
     }
+}
+
+#[test]
+fn receipts_bind_both_recovery_ranges_and_the_router_port() {
+    const MINORITY_MISSING: &str = concat!(
+        r#"{"count":4,"first":24,"missing_records":4,"mode":"missing","port":3214,"refused_action_reads":0,"refused_action_updates":0,"refused_blob_writes":0,"refused_first":null,"retryable_presence_probes":0,"schema":"forge-quorum-probe-v1","verified_bytes":0,"verified_records":0}"#,
+        "\n"
+    );
+    const COMPANION_MISSING: &str = concat!(
+        r#"{"count":24,"first":2147483648,"missing_records":24,"mode":"missing","port":3215,"refused_action_reads":0,"refused_action_updates":0,"refused_blob_writes":0,"refused_first":null,"retryable_presence_probes":0,"schema":"forge-quorum-probe-v1","verified_bytes":0,"verified_records":0}"#,
+        "\n"
+    );
+    let check = |input: &str, port, first, count| {
+        Probe::Missing.receipt(input.as_bytes(), port, first, count)
+    };
+    assert!(check(MINORITY_MISSING, 3214, 24, 4).is_ok());
+    assert!(check(COMPANION_MISSING, 3215, COMPANION_FIRST, 24).is_ok());
+    assert!(check(MINORITY_MISSING, 3214, 24, 3).is_err());
+    assert!(check(COMPANION_MISSING, 3214, COMPANION_FIRST, 24).is_err());
+    assert!(check(COMPANION_MISSING, 3215, 0, 24).is_err());
+    assert!(
+        check(
+            &COMPANION_MISSING.replace(r#""missing_records":24"#, r#""missing_records":23"#),
+            3215,
+            COMPANION_FIRST,
+            24
+        )
+        .is_err()
+    );
+    assert!(check(&format!("noise\n{MINORITY_MISSING}"), 3214, 24, 4).is_err());
+    assert!(check(MINORITY_MISSING.trim_end(), 3214, 24, 4).is_err());
+}
+
+#[test]
+fn receipts_require_exact_verified_bytes_and_refusal_counts() {
+    const VERIFY: &str = concat!(
+        r#"{"count":24,"first":0,"missing_records":0,"mode":"verify","port":3215,"refused_action_reads":0,"refused_action_updates":0,"refused_blob_writes":0,"refused_first":null,"retryable_presence_probes":0,"schema":"forge-quorum-probe-v1","verified_bytes":4052147,"verified_records":24}"#,
+        "\n"
+    );
+    const READ_ONLY: &str = concat!(
+        r#"{"count":24,"first":0,"missing_records":0,"mode":"read-only","port":3214,"refused_action_reads":0,"refused_action_updates":24,"refused_blob_writes":72,"refused_first":2147483648,"retryable_presence_probes":96,"schema":"forge-quorum-probe-v1","verified_bytes":4052147,"verified_records":24}"#,
+        "\n"
+    );
+    const UNAVAILABLE: &str = concat!(
+        r#"{"count":4,"first":24,"missing_records":0,"mode":"unavailable","port":3214,"refused_action_reads":4,"refused_action_updates":4,"refused_blob_writes":12,"refused_first":24,"retryable_presence_probes":0,"schema":"forge-quorum-probe-v1","verified_bytes":0,"verified_records":0}"#,
+        "\n"
+    );
+    assert!(
+        Probe::ReadOnly
+            .receipt(READ_ONLY.as_bytes(), 3214, 0, 24)
+            .is_ok()
+    );
+    assert!(
+        Probe::Unavailable
+            .receipt(UNAVAILABLE.as_bytes(), 3214, 24, 4)
+            .is_ok()
+    );
+    assert!(
+        Probe::Verify
+            .receipt(VERIFY.as_bytes(), 3215, 0, 24)
+            .is_ok()
+    );
+    assert!(
+        Probe::Verify
+            .receipt(VERIFY.as_bytes(), 3215, 1, 24)
+            .is_err()
+    );
+    for (from, to) in [
+        ("4052147", "4052146"),
+        ("2147483648", "2147483649"),
+        (r#""refused_blob_writes":72"#, r#""refused_blob_writes":71"#),
+        (
+            r#""retryable_presence_probes":96"#,
+            r#""retryable_presence_probes":97"#,
+        ),
+    ] {
+        assert!(
+            Probe::ReadOnly
+                .receipt(READ_ONLY.replace(from, to).as_bytes(), 3214, 0, 24)
+                .is_err()
+        );
+    }
+    assert!(
+        Probe::Verify
+            .receipt(READ_ONLY.as_bytes(), 3214, 0, 24)
+            .is_err()
+    );
 }
 
 #[test]

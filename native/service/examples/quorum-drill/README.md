@@ -22,15 +22,20 @@ health checks or probes. A conflicting bind fails the run. The probe receives
 a mode, router port, starting index and count, in that order. It must return
 zero only when all assertions for that mode hold, including protocol-level
 refusal in `unavailable` mode. The harness treats a nonzero probe exit or a
-timeout as failure in every mode.
+timeout as failure in every mode. It also requires exactly one
+`forge-quorum-probe-v1` JSON receipt on stdout and checks the mode, port,
+range, record counts, verified payload bytes and refusal evidence. The
+validated receipt is emitted on a `quorum-probe-receipt` line.
 
 The independent probe checks 12 committed records through a second router,
 then 12 more with one etcd process stopped. Both sets must survive router
 replacement. With two etcd processes stopped, the probe must observe
 unavailability for four fresh records. The same etcd directories and ports
-are used on restart, all members must pass health, and the second router must
-verify all 24 acknowledged records. With one storage owner stopped, the
+are used on restart and all members must pass health. Through the second
+router, `missing` checks IDs 24–27 for definitive absence before `verify`
+checks the 24 acknowledged records. With one storage owner stopped, the
 restarted router must pass the probe's read-only checks for those records.
+That phase attempts new writes to the reserved companion range.
 
 Append `--cold-recovery` to also exercise a full process shutdown and reopen.
 
@@ -46,11 +51,13 @@ The three etcd members reopen their original directories and must pass health.
 All three owners, including the one stopped in the preceding trial, reopen
 their original directories with strict existing-store checks. The controller
 checks directory, index and segment device and inode identities and compares the
-quorum configuration against the bytes saved after initialization. Two new
-router processes then each verify all 24 acknowledged records via independent
-probe invocations. A passing result includes `cold_verified_per_router=24`.
-This variant checks process recovery and routed integrity. A separate direct
-audit is needed to establish the contents of each individual owner.
+quorum configuration against the bytes saved after initialization. Through
+each of the two new routers, `missing` checks the entire 24-record companion
+range starting at ID 2147483648, and `verify` checks all 24 original records
+including their final action results. A passing result includes
+`cold_verified_per_router=24`. These checks establish router-visible absence
+and integrity. A direct owner audit is needed to determine whether a refused
+write left partial bytes on an individual owner.
 
 The controller gives foreground work 180 seconds overall. Individual probe
 and initialization calls have a 30-second deadline, listeners have 15 seconds
