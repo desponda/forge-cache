@@ -13,30 +13,32 @@ struct Failure: Error, CustomStringConvertible {
     init(_ message: String) { description = message }
 }
 
-func boundedRead(_ url: URL, limit: Int) throws -> String {
+func boundedBytes(_ url: URL, limit: Int) throws -> Data {
     let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
     guard fd >= 0 else { throw Failure("cannot open \(url.lastPathComponent)") }
     let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     var info = stat()
     guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-          let bytes = try file.read(upToCount: limit + 1), bytes.count <= limit,
-          let text = String(data: bytes, encoding: .utf8) else {
-        if info.st_mode & S_IFMT == S_IFREG && info.st_size == 0 { return "" }
+          info.st_size <= limit else {
         throw Failure("invalid or oversized \(url.lastPathComponent)")
+    }
+    let bytes = try file.read(upToCount: limit + 1) ?? Data()
+    guard bytes.count <= limit else {
+        throw Failure("oversized \(url.lastPathComponent)")
+    }
+    return bytes
+}
+
+func boundedRead(_ url: URL, limit: Int) throws -> String {
+    guard let text = String(data: try boundedBytes(url, limit: limit), encoding: .utf8) else {
+        throw Failure("invalid UTF-8 in \(url.lastPathComponent)")
     }
     return text
 }
 
-func serial() throws -> [[String]] {
+func serial() throws -> [PendingConsole] {
     try (1...guestCount).map { node in
-        var text = try boundedRead(local("node\(node).log"), limit: bound)
-        // The guest may be in the middle of writing a line.
-        if let last = text.lastIndex(where: \.isNewline) {
-            text.removeSubrange(text.index(after: last)..<text.endIndex)
-        } else {
-            return []
-        }
-        return text.split(whereSeparator: \.isNewline).map(String.init)
+        try PendingConsole(boundedBytes(local("node\(node).log"), limit: bound))
     }
 }
 
@@ -103,6 +105,8 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
     let diskURLs: [URL]
     var guests: [VZVirtualMachine] = []
     var stopped = Set<ObjectIdentifier>()
+    var controlStopDeadline: DispatchTime?
+    var serialDeadline: DispatchTime?
     var evidence: PendingEvidence
     var failing = false
 
@@ -123,31 +127,53 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
     func virtualMachine(_ vm: VZVirtualMachine, didStopWithError error: Error) { fail(error) }
 
     func guestDidStop(_ vm: VZVirtualMachine) {
+        guard !failing else { return }
+        if evidence.markers.last != "stop" {
+            guard vm === guests.first else {
+                fail(Failure("owner or voter stopped before the stop marker"))
+                return
+            }
+            controlStopDeadline = .now() + 2
+        }
         stopped.insert(ObjectIdentifier(vm))
-        guard !failing && stopped.count == guestCount else { return }
-        do {
-            guard evidence.markers.last == "stop",
-                  try serial().allSatisfy({ $0.last == "FORGE_VM_EXIT=0" }),
-                  try diskURLs.map(diskID) == evidence.disks else {
-                throw Failure("incomplete terminal evidence or changed disk attachment")
+        if stopped.count == guestCount && serialDeadline == nil {
+            // Delegate notification and delivery to the serial file are
+            // separate. Use the normal bounded monitor to drain the tail.
+            serialDeadline = .now() + 2
+        }
+    }
+
+    private func finish() throws -> Never {
+        guard try diskURLs.map(diskID) == evidence.disks else {
+            throw Failure("disk image changed after attachment")
+        }
+        for (i, lan) in networks.enumerated() {
+            lan.queue.sync {
+                print("LAN phase=\(evidence.phase) boot=\(evidence.boots[0]) slot=\(i + 1) sent=\(lan.sent) dropped=\(lan.dropped) retries=\(lan.retries)")
             }
-            for (i, lan) in networks.enumerated() {
-                lan.queue.sync {
-                    print("LAN phase=\(evidence.phase) boot=\(evidence.boots[0]) slot=\(i + 1) sent=\(lan.sent) dropped=\(lan.dropped) retries=\(lan.retries)")
-                }
-            }
-            exit(0)
-        } catch { fail(error) }
+        }
+        exit(0)
     }
 
     func monitor() {
         guard !failing else { return }
         do {
-            try evidence.advance(serial()) { marker, receipts in
+            let consoles = try serial()
+            try evidence.advance(consoles.map(\.lines)) { marker, receipts in
                 for row in receipts { print(row) }
                 // Flush the observations before signalling the waiting guest.
                 fflush(stdout)
                 try Data().write(to: local("bin/\(marker)"), options: [.withoutOverwriting])
+            }
+            if let deadline = serialDeadline {
+                if consoles.allSatisfy(\.ended) { try finish() }
+                guard DispatchTime.now() < deadline else {
+                    throw Failure("terminal serial receipt deadline")
+                }
+            }
+            if let deadline = controlStopDeadline, evidence.markers.last != "stop",
+               DispatchTime.now() >= deadline {
+                throw Failure("controller stopped without matching completion")
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: monitor)
         } catch { fail(error) }

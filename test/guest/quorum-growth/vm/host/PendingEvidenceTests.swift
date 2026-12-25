@@ -41,6 +41,15 @@ struct PendingEvidenceTests {
     }
 
     static func main() throws {
+        let partialExit = Data("CONTROL_COMPLETE phase=fresh boot=uuid\r\nFORGE_VM_EXIT=0\r".utf8)
+        let truncated = try PendingConsole(partialExit)
+        precondition(truncated.lines == ["CONTROL_COMPLETE phase=fresh boot=uuid"] && !truncated.ended)
+        let finished = try PendingConsole(partialExit + Data([0x0a]))
+        precondition(finished.ended && finished.lines.last == "FORGE_VM_EXIT=0")
+        let trailing = try PendingConsole(partialExit + Data([0x0a, 0xe2, 0x82]))
+        precondition(!trailing.ended && trailing.lines == finished.lines)
+        reject { _ = try PendingConsole(Data([0xe2, 0x82, 0x0a])) }
+
         var model = PendingEvidence(phase: "fresh", order: order, disks: disks)
         var rows = ready("fresh")
         var published: [(String, [String])] = []
@@ -106,8 +115,24 @@ struct PendingEvidenceTests {
         var wrongPhase = cold
         reject { try wrongPhase.advance(rows, publish: post) }
         rows[0].removeLast()
+        // The controller prints completion and exits after unmount. Its
+        // final exit can arrive in the same poll as the completion row.
+        var earlyControl = cold
+        var premature = rows
+        premature[0].append("FORGE_VM_EXIT=0")
+        reject { try earlyControl.advance(premature, publish: post) }
+        var earlyOwner = cold
+        premature = rows
+        premature[6].append("FORGE_VM_EXIT=0")
+        reject { try earlyOwner.advance(premature, publish: post) }
         rows[0].append("CONTROL_COMPLETE phase=reopen boot=\(boots[0])")
-        try cold.advance(rows, publish: post)
+        rows[0].append("FORGE_VM_EXIT=0")
+        do {
+            try cold.advance(rows, publish: post)
+        } catch {
+            print("controller exited cleanly before the host polled completion: \(error)")
+            exit(1)
+        }
         precondition(published.map(\.0) == ["go", "stop"])
         precondition(published[0].1[0] == "HOST_PENDING phase=reopen order=guest-stream-first")
         print("pending launcher observations passed")

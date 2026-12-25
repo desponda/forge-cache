@@ -255,6 +255,16 @@ Copies and APFS clones have different file identities and are refused.
 The launcher checks the fresh attachment receipts before cold boot.
 The cold phase uses no outage handshake markers.
 
+Each phase has a 310-second launcher deadline and up to five additional
+seconds for failure teardown. The control guest receives three vCPUs and
+1,536 MiB. Each of the nine role guests receives one vCPU and at least
+640 MiB, rising to the platform minimum if needed. With 640 MiB role
+guests, the total guest allocation is 7,296 MiB before launcher and host
+overhead. The controller can unmount and exit as soon as its completion
+line is visible. The owners and voters wait for `stop`. After the VMs
+stop, the launcher allows up to two seconds for complete terminal
+console lines within the phase deadline.
+
 To check the launcher state machine on macOS with synthetic events and
 without starting guests, run the following from the repository root.
 

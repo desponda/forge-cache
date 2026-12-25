@@ -1,5 +1,29 @@
 import Foundation
 
+struct PendingConsole {
+    let lines: [String]
+    let complete: Bool
+
+    init(_ bytes: Data) throws {
+        // A bare CR may be the first half of the Linux serial CRLF.
+        // Decode only complete lines, even if a partial UTF-8 sequence follows.
+        complete = bytes.last == 0x0a
+        lines = try bytes.split(separator: 0x0a, omittingEmptySubsequences: false)
+            .dropLast()
+            .map { row in
+                let text = row.last == 0x0d ? row.dropLast() : row
+                guard let line = String(bytes: text, encoding: .utf8) else {
+                    throw PendingEvidence.Fault.invalid("invalid serial UTF-8")
+                }
+                return line
+            }
+    }
+
+    var ended: Bool {
+        complete && lines.last == "FORGE_VM_EXIT=0"
+    }
+}
+
 // A marker may be published only after the corresponding observation.
 struct PendingEvidence {
     let phase: String
@@ -91,9 +115,15 @@ struct PendingEvidence {
         publish: (String, [String]) throws -> Void
     ) throws {
         precondition(lines.count == 10 && disks.count == 10)
-        for rows in lines {
+        for (index, rows) in lines.enumerated() {
             let exits = rows.filter { $0.hasPrefix("FORGE_VM_EXIT=") }
-            guard exits.isEmpty || (markers.last == "stop" && exits == ["FORGE_VM_EXIT=0"]) else {
+            // The controller unmounts after completion. Only the owner
+            // and voter roles wait for the host's stop marker.
+            let controlCompleted = index == 0 && boots.first.map {
+                rows.contains("CONTROL_COMPLETE phase=\(phase) boot=\($0)")
+            } == true
+            guard exits.isEmpty || (exits == ["FORGE_VM_EXIT=0"] &&
+                  (markers.last == "stop" || controlCompleted)) else {
                 throw Fault.invalid("premature or failed guest exit")
             }
         }
