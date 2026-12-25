@@ -325,6 +325,8 @@ impl Capabilities for Cache {
                 minor: 13,
                 ..Default::default()
             });
+            // In v2.12 the same bit promises the obsolete SplitBlob RPC.
+            reply.low_api_version.clone_from(&reply.high_api_version);
             if let Some(cas) = reply.cache_capabilities.as_mut() {
                 cas.split_blob_support = true;
             }
@@ -416,16 +418,23 @@ fn cluster_dashboard() -> Result<bool, Box<dyn std::error::Error>> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnerProfile {
+    Standard,
+    Large,
+    Mapping,
+}
+
 fn open_serving_owner(
     dir: &str,
     require_existing: bool,
-    large: bool,
+    profile: OwnerProfile,
     pins: Option<[std::fs::File; 2]>,
 ) -> Result<Store, Box<dyn std::error::Error>> {
-    if pins.is_some() && (large || !require_existing) {
+    if pins.is_some() && (profile != OwnerProfile::Standard || !require_existing) {
         return Err("pinned owner requires strict standard recovery".into());
     }
-    if !require_existing && !large {
+    if !require_existing && profile == OwnerProfile::Standard {
         return open_store(dir);
     }
     for name in ["placement.v1", "members.v1"] {
@@ -435,8 +444,13 @@ fn open_serving_owner(
             Ok(_) => return Err("use cluster mode for an action directory".into()),
         }
     }
-    let store = if large {
-        Store::open_large(
+    let store = if profile != OwnerProfile::Standard {
+        let open = if profile == OwnerProfile::Mapping {
+            Store::open_mapping
+        } else {
+            Store::open_large
+        };
+        open(
             Path::new(dir),
             limit("FORGE_MAX_BYTES", 1 << 30)?,
             limit("FORGE_MAX_OBJECTS", 65536)?,
@@ -895,9 +909,16 @@ async fn serve_owner(
         }
         _ => return Err("FORGE_LARGE_BLOBS must be 0 or 1".into()),
     };
+    let profile = if chunk_mapping {
+        OwnerProfile::Mapping
+    } else if staging.is_some() {
+        OwnerProfile::Large
+    } else {
+        OwnerProfile::Standard
+    };
     let (expected_id, pins) = replacement.unzip();
     let mut store = startup.measure(Phase::VolumeOpen, || {
-        open_serving_owner(dir, require_existing, staging.is_some(), pins)
+        open_serving_owner(dir, require_existing, profile, pins)
     })?;
     store.set_min_free_bytes(min_free_bytes);
     let replica = if policy.is_none() {
@@ -957,7 +978,7 @@ async fn serve_owner(
     let mut cache = Cache::new(store);
     // Keep the volume identity for strict reopen. Dedicated profiles are
     // ineligible for placement and cannot publish aliases behind a router.
-    let replica = replica.filter(|_| staging.is_none() && !chunk_mapping);
+    let replica = replica.filter(|_| profile == OwnerProfile::Standard);
     cache.chunk_mapping = chunk_mapping;
     cache.staging = staging;
     let address = listener.local_addr()?;

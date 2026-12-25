@@ -11,7 +11,7 @@ impl Store {
     /// Verify a standard blob and make its ordered chunks independently
     /// readable as CAS objects. New aliases reuse only committed extents.
     pub fn chunk_mapping(&mut self, key: Key, size: u64) -> io::Result<Option<Vec<(Key, u64)>>> {
-        if self.format != StoreFormat::Standard || self.owners.is_some() {
+        if self.format != StoreFormat::Mapping || self.owners.is_some() {
             return Err(Error::new(
                 ErrorKind::Unsupported,
                 "chunk mapping requires an untracked standard store",
@@ -223,6 +223,66 @@ mod tests {
     }
 
     #[test]
+    fn index_renames_cannot_change_mapping_volume_role() {
+        use std::fs;
+
+        for mapping in [false, true] {
+            let dir = Dir::new();
+            let ordinary = dir.0.join(StoreFormat::Standard.index_name());
+            let dedicated = dir.0.join(StoreFormat::Mapping.index_name());
+            let open = |mapping: bool| {
+                if mapping {
+                    Store::open_mapping(&dir.0, 1 << 20, 8, 8, false)
+                } else {
+                    Store::open(&dir.0, 1 << 20, 8, 8)
+                }
+            };
+            let mut owner = open(mapping).unwrap();
+            let pin = owner.ensure_member_id().unwrap();
+            let bytes = b"persistent owner data";
+            owner.put(digest(bytes), bytes).unwrap();
+            drop(owner);
+            let (before, after) = if mapping {
+                (dedicated, ordinary)
+            } else {
+                (ordinary, dedicated)
+            };
+            fs::rename(&before, &after).unwrap();
+            assert!(open(!mapping).is_err());
+            fs::rename(&after, &before).unwrap();
+            let owner = open(mapping).unwrap();
+            assert_eq!(owner.member_id().unwrap(), Some(pin));
+            assert_eq!(
+                owner
+                    .get(digest(bytes), bytes.len() as u64)
+                    .unwrap()
+                    .unwrap(),
+                bytes
+            );
+        }
+    }
+
+    #[test]
+    fn standard_member_never_publishes_aliases() {
+        let dir = Dir::new();
+        let mut member = Store::open(&dir.0, 1 << 20, 8, 8).unwrap();
+        let pin = member.ensure_member_id().unwrap();
+        let bytes = vec![27u8; 512 << 10];
+        let parent = digest(&bytes);
+        member.put(parent, &bytes).unwrap();
+        let error = member
+            .chunk_mapping(parent, bytes.len() as u64)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert_eq!(member.member_id().unwrap(), Some(pin));
+        assert!(
+            !member
+                .contains(digest(&bytes[..256 << 10]), 256 << 10)
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn mapping_same_max_blob_concurrently_commits_once_and_reopens_at_full_quota() {
         const CHUNK: usize = 256 << 10;
         const REPEATS: usize = OBJECT_LIMIT / CHUNK - 1;
@@ -241,7 +301,7 @@ mod tests {
         let physical = [&repeated[..], &tail].concat();
         let limit = physical.len() as u64;
         let parts = (expected.len() + 2) as u64;
-        let mut store = Store::open(&dir.0, limit, 3, parts).unwrap();
+        let mut store = Store::open_mapping(&dir.0, limit, 3, parts, false).unwrap();
         store.put(key, &parent).unwrap();
         drop(parent);
 
@@ -270,7 +330,7 @@ mod tests {
         assert_eq!(trace.io_counts(), published);
         drop(store);
 
-        let mut store = Store::open_existing(&dir.0, limit, 3, parts).unwrap();
+        let mut store = Store::open_mapping(&dir.0, limit, 3, parts, true).unwrap();
         let trace = inject(&mut store, &dir.0);
         let before = trace.io_counts();
         assert_eq!(
@@ -301,7 +361,7 @@ mod tests {
         let data = b"already a whole object";
         let key = digest(data);
         let size = data.len() as u64;
-        let mut store = Store::open(&dir.0, size, 1, 1).unwrap();
+        let mut store = Store::open_mapping(&dir.0, size, 1, 1, false).unwrap();
         store.put(key, data).unwrap();
         let trace = inject(&mut store, &dir.0);
         let before = trace.io_counts();
@@ -328,7 +388,7 @@ mod tests {
             ([vec![32; CHUNK], b"sibling".to_vec()].concat(), 3),
         ] {
             let dir = Dir::new();
-            let mut store = Store::open(&dir.0, 1 << 20, 8, 8).unwrap();
+            let mut store = Store::open_mapping(&dir.0, 1 << 20, 8, 8, false).unwrap();
             store.put(key, &parent).unwrap();
             store.put(digest(&sibling), &sibling).unwrap();
             let end = store.payload.len();
@@ -378,7 +438,7 @@ mod tests {
         ];
         let physical = [&repeated[..], TAIL].concat();
         let max_bytes = (physical.len() + ACTION.len()) as u64;
-        let mut store = Store::open(&dir.0, max_bytes, 4, 6).unwrap();
+        let mut store = Store::open_mapping(&dir.0, max_bytes, 4, 6, false).unwrap();
         store.put(key, &bytes).unwrap();
         store.put_action([7; 32], 1, ACTION).unwrap();
         store.enable_occupancy().unwrap();
@@ -426,7 +486,7 @@ mod tests {
         );
         drop(store);
 
-        let store = Store::open_existing(&dir.0, max_bytes, 4, 6).unwrap();
+        let store = Store::open_mapping(&dir.0, max_bytes, 4, 6, true).unwrap();
         assert_eq!(store.get(chunk, CHUNK as u64).unwrap().unwrap(), repeated);
         assert_eq!(store.get(tail, TAIL.len() as u64).unwrap().unwrap(), TAIL);
         assert_eq!(store.get(key, size).unwrap().unwrap(), bytes);

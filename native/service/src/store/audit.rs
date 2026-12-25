@@ -152,7 +152,7 @@ impl Store {
         self.payload.validate_for_maintenance()?;
         let tx = self.index()?.begin_read().map_err(Error::other)?;
         use redb::TableHandle;
-        member::read(&tx)?;
+        member::read_for(&tx, self.format)?;
         placement::read(&tx)?;
         debt::audit(&tx)?;
         let known = [

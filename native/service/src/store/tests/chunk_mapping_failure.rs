@@ -57,7 +57,8 @@ impl Case {
     }
 
     fn seed(&self, dir: &Dir, objects: u64, parts: u64) -> (Store, Key) {
-        let mut store = Store::open(&dir.0, self.byte_limit(), objects, parts).unwrap();
+        let mut store =
+            Store::open_mapping(&dir.0, self.byte_limit(), objects, parts, false).unwrap();
         let member = store.ensure_member_id().unwrap();
         store.put(digest(&self.parent), &self.parent).unwrap();
         store.put_action(ACTION_KEY, ACTION_SIZE, ACTION).unwrap();
@@ -157,7 +158,7 @@ fn chunk_mapping_sync_uncertainty_recovers_whole_alias_set_or_none() {
         drop(store);
 
         let reopened =
-            Store::open_existing(&dir.0, case.byte_limit(), 5, case.part_limit()).unwrap();
+            Store::open_mapping(&dir.0, case.byte_limit(), 5, case.part_limit(), true).unwrap();
         let aliases = case.aliases.each_ref().map(|bytes| {
             reopened
                 .contains(digest(bytes), bytes.len() as u64)
@@ -195,7 +196,8 @@ fn chunk_mapping_quota_decline_does_not_publish_a_fitting_prefix() {
         assert_eq!(trace.io_counts(), before);
         case.assert_revision(&store, member, [false; 3]);
         drop(store);
-        let reopened = Store::open_existing(&dir.0, case.byte_limit(), objects, parts).unwrap();
+        let reopened =
+            Store::open_mapping(&dir.0, case.byte_limit(), objects, parts, true).unwrap();
         case.assert_revision(&reopened, member, [false; 3]);
         assert_eq!(
             fs::read(dir.0.join("payload.v1.seg")).unwrap(),

@@ -113,6 +113,8 @@ async fn capabilities(channel: &Channel, enabled: bool) {
     assert_eq!(cache.split_blob_support, enabled);
     assert!(!cache.splice_blob_support);
     if enabled {
+        let lowest = reply.low_api_version.unwrap();
+        assert_eq!((lowest.major, lowest.minor), (2, 13));
         let highest = reply.high_api_version.unwrap();
         assert_eq!((highest.major, highest.minor), (2, 13));
         assert!(cache.digest_functions.contains(&SHA256));

@@ -295,13 +295,17 @@ impl Capabilities for Frontend {
                     .get_capabilities(request.into_inner()),
             )
             .await?;
-        cap_upload_size(reply.get_mut());
+        limit_frontend_capabilities(reply.get_mut());
         Ok(reply)
     }
 }
 
-fn cap_upload_size(reply: &mut api::ServerCapabilities) {
+fn limit_frontend_capabilities(reply: &mut api::ServerCapabilities) {
     if let Some(cache) = &mut reply.cache_capabilities {
+        // Upstream may offer digest streaming. The forwarding surface
+        // only implements the ordinary CAS RPCs and ByteStream.
+        cache.split_blob_support = false;
+        cache.splice_blob_support = false;
         let size = &mut cache.max_cas_blob_size_bytes;
         // Frontend uploads still use the standard in-memory bound. A zero
         // owner value means unlimited uploads in REAPI.
@@ -383,13 +387,13 @@ mod tests {
                 }),
                 ..Default::default()
             };
-            cap_upload_size(&mut reply);
+            limit_frontend_capabilities(&mut reply);
             let cache = reply.cache_capabilities.unwrap();
             assert_eq!(cache.max_cas_blob_size_bytes, proxy);
             assert_eq!(cache.max_batch_total_size_bytes, 3 << 20);
         }
         let mut reply = api::ServerCapabilities::default();
-        cap_upload_size(&mut reply);
+        limit_frontend_capabilities(&mut reply);
         assert!(reply.cache_capabilities.is_none());
     }
 }
