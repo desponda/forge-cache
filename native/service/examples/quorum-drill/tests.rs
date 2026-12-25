@@ -5,22 +5,47 @@ use std::ffi::OsStr;
 fn exact_positional_contract() {
     let args = |raw: &[&str]| raw.iter().map(OsString::from).collect::<Vec<_>>();
     assert_eq!(
-        paths(args(&[
+        invocation(args(&[
             "./etcd",
             "bin/etcdctl",
             "path with spaces/forge",
             "./probe"
         ]))
-        .unwrap(),
+        .unwrap()
+        .0,
         ["./etcd", "bin/etcdctl", "path with spaces/forge", "./probe"].map(PathBuf::from)
+    );
+    assert!(
+        !invocation(args(&["etcd", "etcdctl", "forge", "probe"]))
+            .unwrap()
+            .1
+    );
+    assert!(
+        invocation(args(&[
+            "etcd",
+            "etcdctl",
+            "forge",
+            "probe",
+            "--cold-recovery"
+        ]))
+        .unwrap()
+        .1
     );
     for bad in [
         vec![],
         vec!["etcd", "etcdctl", "forge"],
         vec!["etcd", "etcdctl", "forge", ""],
         vec!["etcd", "etcdctl", "forge", "probe", "extra"],
+        vec![
+            "etcd",
+            "etcdctl",
+            "forge",
+            "probe",
+            "--cold-recovery",
+            "--cold-recovery",
+        ],
     ] {
-        assert_eq!(paths(args(&bad)).unwrap_err().to_string(), USAGE);
+        assert_eq!(invocation(args(&bad)).unwrap_err().to_string(), USAGE);
     }
 }
 
@@ -38,11 +63,11 @@ fn exact_forge_and_probe_commands() {
         .map(OsString::from)
     );
     assert_eq!(
-        owner_args(Path::new("/tmp/private root/owner-1")),
+        owner_args(Path::new("/tmp/private root/owner-1"), 0),
         ["/tmp/private root/owner-1", "0"].map(OsString::from)
     );
     assert_eq!(
-        router_args(config),
+        router_args(config, 0),
         ["quorum-router", "/tmp/private root/quorum.conf", "0"].map(OsString::from)
     );
     for (mode, name, first, count) in [
@@ -62,6 +87,42 @@ fn exact_forge_and_probe_commands() {
             ]
         );
     }
+}
+
+#[test]
+fn cold_reopen_uses_the_original_ports_as_positionals() {
+    let data = Path::new("/tmp/private root/owner-1");
+    let config = Path::new("/tmp/private root/quorum.conf");
+    assert_eq!(owner_args(data, 104), [data.as_os_str(), OsStr::new("104")]);
+    assert_eq!(
+        router_args(config, 107),
+        [
+            OsStr::new("quorum-router"),
+            config.as_os_str(),
+            OsStr::new("107")
+        ]
+    );
+}
+
+#[test]
+fn cold_evidence_rejects_replaced_store_files_and_unbounded_config() {
+    let root = Root::new().unwrap();
+    let store = root.store("owner").unwrap();
+    let config = root.0.join("quorum.conf");
+    assert!(config_bytes(&config).is_err());
+    fs::write(&config, [0; 4097]).unwrap();
+    assert!(config_bytes(&config).is_err());
+    fs::write(&config, b"expected config").unwrap();
+    assert_eq!(config_bytes(&config).unwrap(), b"expected config");
+
+    let index = store.join("index.v1.redb");
+    fs::write(&index, []).unwrap();
+    assert!(owner_files(&store).is_err());
+    fs::write(store.join("payload.v1.seg"), []).unwrap();
+    let original = owner_files(&store).unwrap();
+    fs::rename(&index, store.join("retired-index")).unwrap();
+    fs::write(&index, []).unwrap();
+    assert_ne!(owner_files(&store).unwrap(), original);
 }
 
 #[test]

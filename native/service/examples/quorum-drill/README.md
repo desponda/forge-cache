@@ -32,6 +32,26 @@ are used on restart, all members must pass health, and the second router must
 verify all 24 acknowledged records. With one storage owner stopped, the
 restarted router must pass the probe's read-only checks for those records.
 
+Append `--cold-recovery` to also exercise a full process shutdown and reopen.
+
+```sh
+native/service/target/debug/examples/quorum-drill \
+  "$ETCD" "$ETCDCTL" "$FORGE" "$PROBE" --cold-recovery
+```
+
+After the storage-owner outage, the controller kills and reaps both routers,
+the two remaining storage owners and all three etcd members before starting
+any replacements. All replacement listeners use their pre-shutdown ports.
+The three etcd members reopen their original directories and must pass health.
+All three owners, including the one stopped in the preceding trial, reopen
+their original directories with strict existing-store checks. The controller
+checks directory, index and segment device and inode identities and compares the
+quorum configuration against the bytes saved after initialization. Two new
+router processes then each verify all 24 acknowledged records via independent
+probe invocations. A passing result includes `cold_verified_per_router=24`.
+This variant checks process recovery and routed integrity. A separate direct
+audit is needed to establish the contents of each individual owner.
+
 The controller gives foreground work 180 seconds overall. Individual probe
 and initialization calls have a 30-second deadline, listeners have 15 seconds
 to announce readiness, and each etcd health phase has a 20-second budget
@@ -39,7 +59,8 @@ apart from an in-flight check of at most three seconds. It reaps its direct
 children on completion or error and keeps at most 8 KiB per output stream for
 diagnostics. These bounds assume the supplied executables stay in their
 original processes and the kernel can reap them after SIGKILL. The final
-PASS line requires all phases to succeed.
+PASS line requires all phases to succeed. The cold variant has a 270-second
+overall budget and uses the same per-operation deadlines.
 
 This single-host exercise checks process-loss behavior over loopback.
 Network partition, power-loss durability, multi-host recovery and

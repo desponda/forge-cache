@@ -220,6 +220,16 @@ impl Fleet {
             .ok_or_else(|| invalid("missing process"))
     }
 
+    pub fn require_empty(&mut self) -> Result<()> {
+        self.check()?;
+        if self.active.iter().any(Option::is_some) {
+            return Err(invalid(
+                "cold restart requires every previous child to be reaped",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn stop(&mut self, slot: usize) -> Result<()> {
         self.check()?;
         let mut process = self.active[slot]

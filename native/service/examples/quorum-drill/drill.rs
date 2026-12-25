@@ -7,17 +7,18 @@ mod tests;
 use self::process::{Fleet, Result, invalid, owns_listener};
 use std::{
     ffi::OsString,
-    fs::{self, DirBuilder},
-    io,
+    fs::{self, DirBuilder, File},
+    io::{self, Read},
     net::{Ipv4Addr, TcpListener},
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const USAGE: &str = "quorum-drill ETCD ETCDCTL FORGE PROBE";
+const USAGE: &str = "quorum-drill ETCD ETCDCTL FORGE PROBE [--cold-recovery]";
 const RUN: Duration = Duration::from_secs(180);
+const COLD_RUN: Duration = Duration::from_secs(270);
 const READY: Duration = Duration::from_secs(15);
 const COMMAND: Duration = Duration::from_secs(30);
 const HEALTH: Duration = Duration::from_secs(20);
@@ -31,7 +32,7 @@ struct Tools {
     probe: PathBuf,
 }
 
-fn paths(args: impl IntoIterator<Item = OsString>) -> Result<[PathBuf; 4]> {
+fn invocation(args: impl IntoIterator<Item = OsString>) -> Result<([PathBuf; 4], bool)> {
     let mut args = args.into_iter();
     let mut paths = [const { PathBuf::new() }; 4];
     for path in &mut paths {
@@ -43,14 +44,16 @@ fn paths(args: impl IntoIterator<Item = OsString>) -> Result<[PathBuf; 4]> {
             return Err(invalid(USAGE));
         }
     }
-    if args.next().is_some() {
-        return Err(invalid(USAGE));
-    }
-    Ok(paths)
+    let cold = match args.next() {
+        None => false,
+        Some(flag) if flag == "--cold-recovery" && args.next().is_none() => true,
+        Some(_) => return Err(invalid(USAGE)),
+    };
+    Ok((paths, cold))
 }
 
 impl Tools {
-    fn resolve(args: impl IntoIterator<Item = OsString>) -> Result<Self> {
+    fn resolve([etcd, etcdctl, forge, probe]: [PathBuf; 4]) -> Result<Self> {
         fn executable(path: PathBuf) -> Result<PathBuf> {
             let canonical = path.canonicalize()?;
             let metadata = canonical.metadata()?;
@@ -62,7 +65,6 @@ impl Tools {
             }
             Ok(canonical)
         }
-        let [etcd, etcdctl, forge, probe] = paths(args)?;
         Ok(Self {
             etcd: executable(etcd)?,
             etcdctl: executable(etcdctl)?,
@@ -125,7 +127,15 @@ fn endpoint(port: u16) -> String {
     format!("http://127.0.0.1:{port}")
 }
 fn bind(port: u16) -> Result<TcpListener> {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("reserve loopback port {port}: {error}"),
+        )
+    })
+}
+fn reserve_member(member: Member) -> Result<[TcpListener; 2]> {
+    Ok([bind(member.client)?, bind(member.peer)?])
 }
 fn ports(ports: [u16; 3]) -> String {
     ports.map(|port| port.to_string()).join(",")
@@ -212,15 +222,15 @@ fn init_args(config: &Path, clients: [u16; 3], owners: [u16; 3]) -> [OsString; 4
     ]
 }
 
-fn owner_args(data: &Path) -> [OsString; 2] {
-    [data.as_os_str().to_owned(), "0".into()]
+fn owner_args(data: &Path, port: u16) -> [OsString; 2] {
+    [data.as_os_str().to_owned(), port.to_string().into()]
 }
 
-fn router_args(config: &Path) -> [OsString; 3] {
+fn router_args(config: &Path, port: u16) -> [OsString; 3] {
     [
         "quorum-router".into(),
         config.as_os_str().to_owned(),
-        "0".into(),
+        port.to_string().into(),
     ]
 }
 
@@ -255,7 +265,32 @@ struct Drill<'a> {
     tools: Tools,
     members: [Member; 3],
     etcd_dirs: [PathBuf; 3],
+    owner_dirs: [PathBuf; 3],
     config: PathBuf,
+}
+
+fn config_bytes(path: &Path) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(4097).read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() > 4096 {
+        return Err(invalid(
+            "expected a populated quorum configuration of at most 4096 bytes",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn owner_files(directory: &Path) -> Result<[(u64, u64); 3]> {
+    let directory_meta = directory.symlink_metadata()?;
+    let index = directory.join("index.v1.redb").symlink_metadata()?;
+    let payload = directory.join("payload.v1.seg").symlink_metadata()?;
+    if !directory_meta.is_dir() || !index.is_file() || !payload.is_file() {
+        return Err(invalid(format!(
+            "expected native store files in {}",
+            directory.display()
+        )));
+    }
+    Ok([directory_meta, index, payload].map(|metadata| (metadata.dev(), metadata.ino())))
 }
 
 impl Drill<'_> {
@@ -279,8 +314,7 @@ impl Drill<'_> {
     }
 
     fn restart_member(&mut self, index: usize) -> Result<()> {
-        let member = self.members[index];
-        self.start_member(index, [bind(member.client)?, bind(member.peer)?])
+        self.start_member(index, reserve_member(self.members[index])?)
     }
 
     fn health(&mut self, indexes: &[usize]) -> Result<()> {
@@ -316,15 +350,37 @@ impl Drill<'_> {
         Ok(())
     }
 
-    fn forge_listener(&mut self, slot: usize, name: &str, args: &[OsString]) -> Result<u16> {
+    fn forge_listener(
+        &mut self,
+        slot: usize,
+        name: &str,
+        args: &[OsString],
+        reservation: Option<TcpListener>,
+    ) -> Result<u16> {
         let mut command = self.root.command(&self.tools.forge);
         command
             .args(args)
             .env("FORGE_MAX_BYTES", (16 << 20).to_string())
             .env("FORGE_MAX_OBJECTS", "1024")
             .env("FORGE_MAX_PARTS", "4096");
+        let fixed_port = reservation
+            .as_ref()
+            .map(TcpListener::local_addr)
+            .transpose()?
+            .map(|address| address.port());
+        if fixed_port.is_some() && slot < ROUTER_A {
+            command.env("FORGE_REQUIRE_EXISTING_STORE", "1");
+        }
+        drop(reservation);
         self.fleet.start(slot, name, command, true)?;
         let port = self.fleet.readiness(slot, READY)?;
+        if let Some(expected) = fixed_port {
+            if port != expected {
+                return Err(invalid(format!(
+                    "{name} reopened on {port}, expected {expected}"
+                )));
+            }
+        }
         if !owns_listener(self.fleet.pid(slot)?, port)? {
             return Err(invalid(format!(
                 "{name} does not own announced port {port}"
@@ -334,7 +390,7 @@ impl Drill<'_> {
     }
 
     fn router(&mut self, slot: usize, name: &str) -> Result<u16> {
-        self.forge_listener(slot, name, &router_args(&self.config))
+        self.forge_listener(slot, name, &router_args(&self.config, 0), None)
     }
 
     fn probe(&mut self, mode: Probe, slot: usize, port: u16, first: u8, count: u8) -> Result<()> {
@@ -358,7 +414,7 @@ impl Drill<'_> {
         Ok(())
     }
 
-    fn exercise(&mut self, reservation: [[TcpListener; 2]; 3]) -> Result<()> {
+    fn exercise(&mut self, reservation: [[TcpListener; 2]; 3], cold: bool) -> Result<()> {
         for (index, pair) in reservation.into_iter().enumerate() {
             self.start_member(index, pair)?;
         }
@@ -366,8 +422,8 @@ impl Drill<'_> {
         let mut owners = [0; 3];
         for (index, port) in owners.iter_mut().enumerate() {
             let name = format!("owner-{}", index + 1);
-            let data = self.root.store(&name)?;
-            *port = self.forge_listener(3 + index, &name, &owner_args(&data))?;
+            let args = owner_args(&self.owner_dirs[index], 0);
+            *port = self.forge_listener(3 + index, &name, &args, None)?;
         }
         let mut init = self.root.command(&self.tools.forge);
         init.args(init_args(
@@ -378,6 +434,7 @@ impl Drill<'_> {
         self.fleet
             .command("forge quorum-init", init, COMMAND)?
             .require_success()?;
+        let original_config = cold.then(|| config_bytes(&self.config)).transpose()?;
 
         let a = self.router(ROUTER_A, "router-a")?;
         let b = self.router(ROUTER_B, "router-b")?;
@@ -404,16 +461,79 @@ impl Drill<'_> {
         self.fleet.stop(3)?;
         println!("fault owner=1 stopped");
         self.probe(Probe::ReadOnly, ROUTER_A, a, 0, 24)?;
+        if let Some(config) = original_config {
+            self.cold_recovery(owners, [a, b], &config)?;
+        }
         self.fleet.check()
+    }
+
+    fn cold_recovery(&mut self, owners: [u16; 3], routers: [u16; 2], config: &[u8]) -> Result<()> {
+        let stores = self
+            .owner_dirs
+            .iter()
+            .map(|path| owner_files(path))
+            .collect::<Result<Vec<_>>>()?;
+        // Owner 1 was already killed and reaped by the preceding trial.
+        for slot in [ROUTER_A, ROUTER_B, 4, 5, 0, 1, 2] {
+            self.fleet.stop(slot)?;
+        }
+        self.fleet.require_empty()?;
+        println!("fault cold-cluster all children stopped");
+        if config_bytes(&self.config)? != config {
+            return Err(invalid("quorum configuration changed before cold reopen"));
+        }
+
+        // Hold every original port until its replacement is ready to spawn.
+        let [m1, m2, m3] = self.members.map(reserve_member);
+        let etcd_ports = [m1?, m2?, m3?];
+        let [owner_1, owner_2, owner_3] = owners.map(bind);
+        let owner_ports = [owner_1?, owner_2?, owner_3?];
+        let [router_a, router_b] = routers.map(bind);
+        let (router_a, router_b) = (router_a?, router_b?);
+        for (index, reserve) in etcd_ports.into_iter().enumerate() {
+            self.start_member(index, reserve)?;
+        }
+        self.health(&[0, 1, 2])?;
+        for (index, reserve) in owner_ports.into_iter().enumerate() {
+            let data = &self.owner_dirs[index];
+            let args = owner_args(data, owners[index]);
+            self.forge_listener(
+                3 + index,
+                &format!("owner-{}-cold", index + 1),
+                &args,
+                Some(reserve),
+            )?;
+            if owner_files(&self.owner_dirs[index])? != stores[index] {
+                return Err(invalid(format!(
+                    "owner {} store files changed identity",
+                    index + 1
+                )));
+            }
+        }
+        for (slot, name, port, reserve) in [
+            (ROUTER_A, "router-a-cold", routers[0], router_a),
+            (ROUTER_B, "router-b-cold", routers[1], router_b),
+        ] {
+            let args = router_args(&self.config, port);
+            self.forge_listener(slot, name, &args, Some(reserve))?;
+        }
+        for (slot, port) in [(ROUTER_A, routers[0]), (ROUTER_B, routers[1])] {
+            self.probe(Probe::Verify, slot, port, 0, 24)?;
+        }
+        if config_bytes(&self.config)? != config {
+            return Err(invalid("quorum configuration changed during cold recovery"));
+        }
+        Ok(())
     }
 }
 
 pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<()> {
-    let tools = Tools::resolve(args)?;
+    let (paths, cold) = invocation(args)?;
+    let tools = Tools::resolve(paths)?;
     let root = Root::new()?;
     let (members, reservation) = bootstrap_members()?;
     let mut drill = Drill {
-        fleet: Fleet::new(RUN),
+        fleet: Fleet::new(if cold { COLD_RUN } else { RUN }),
         root: &root,
         tools,
         members,
@@ -422,11 +542,23 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<()> {
             root.store("etcd-2")?,
             root.store("etcd-3")?,
         ],
+        owner_dirs: [
+            root.store("owner-1")?,
+            root.store("owner-2")?,
+            root.store("owner-3")?,
+        ],
         config: root.0.join("quorum.conf"),
     };
-    drill.exercise(reservation)?;
+    drill.exercise(reservation, cold)?;
     drop(drill);
     fs::remove_dir_all(&root.0)?;
-    println!("PASS quorum-drill acknowledged=24 minority_rejected=4 read_only_verified=24");
+    let cold_result = if cold {
+        " cold_verified_per_router=24"
+    } else {
+        ""
+    };
+    println!(
+        "PASS quorum-drill acknowledged=24 minority_rejected=4 read_only_verified=24{cold_result}"
+    );
     Ok(())
 }
