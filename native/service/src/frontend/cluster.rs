@@ -355,7 +355,8 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         .map(|a| a.port());
     let check_ports =
         |groups: &[Ports], authority| check_ports(groups, authority, address.port(), metrics_port);
-    let spool = large::configure(root, tolerate_one, local_verify, early_fallback)?;
+    let spool = large::configure(root, edge_repair, local_verify, early_fallback)?;
+    let large_repair = spool.is_some() && tolerate_one;
     let mut lease = None;
     let (ports, membership, guard, authority_port) = match role {
         Role::Authority(Layout::Exact(groups)) if spool.is_some() => {
@@ -459,7 +460,20 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     let mut debt = None;
     let (actions, recover, admission) = match role {
         Role::Authority(_) => {
-            let mut store = crate::open_local_store_mode(dir, require_existing)?;
+            // Only explicit large authorities have verified their dedicated
+            // membership and typed pins above. Their action index stays
+            // standard. An ordinary or strict opener must reject large debt.
+            let mut store = if large_repair {
+                forge_service::store::Store::open_large_authority(
+                    root,
+                    crate::limit("FORGE_MAX_BYTES", 1 << 30)?,
+                    crate::limit("FORGE_MAX_OBJECTS", 65536)?,
+                    crate::limit("FORGE_MAX_PARTS", 262144)?,
+                    require_existing,
+                )?
+            } else {
+                crate::open_local_store_mode(dir, require_existing)?
+            };
             if require_existing {
                 membership.require_receipt(&ports, &mut store)?;
             } else {
@@ -474,7 +488,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
                 server = Some((endpoint, socket));
             }
             let recover = tolerate_one || !store.pending_repairs(None)?.is_empty();
-            if spool.is_some() && recover {
+            if spool.is_some() && !large_repair && recover {
                 return Err("large cluster cannot admit pending repairs".into());
             }
             let admission = crate::incoming::AdmissionLayer::default()
@@ -550,7 +564,9 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     });
     let mut growth = None;
     if matches!(role, Role::Authority(_)) {
-        if !edge_repair {
+        // Keep one fixed placement until all large repairs are complete.
+        // A strict reopen with an empty ledger can grow the placement.
+        if !edge_repair && !large_repair {
             growth = Some(live::Coordinator::bind(
                 root,
                 &ports,
@@ -560,7 +576,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
                 &admission,
             )?);
         }
-        if router.spool.is_none()
+        if (router.spool.is_none() || large_repair)
             && let Err(error) = repair_status::start(root, &routes)
         {
             eprintln!("repair status listener unavailable ({error})");
