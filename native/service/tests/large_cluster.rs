@@ -7,6 +7,8 @@
 
 #[path = "large_cluster/cancel.rs"]
 mod cancel;
+#[path = "large_cluster/capacity.rs"]
+mod capacity;
 #[path = "large_cluster/envelope.rs"]
 mod envelope;
 #[allow(dead_code)]
