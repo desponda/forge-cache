@@ -58,11 +58,11 @@ fn disk(events: &mut Vec<&str>, id: usize, first: &str) -> Result<()> {
     Ok(())
 }
 
-fn controller(fresh: &mut Vec<&str>, cold: &[&str]) -> Result<(String, String, Value)> {
+fn controller(fresh: &[&str], cold: &[&str]) -> Result<(String, String, Value)> {
     // Both fresh summaries are emitted after the final router shutdown.
     // Validate the cold summaries independently before comparing them.
     let (second, config, revision) = outage_cold::check(cold)?;
-    let [.., state, copies, _] = fresh.as_slice() else {
+    let [initial @ .., state, copies, complete] = fresh else {
         return Err("missing fresh placement evidence".into());
     };
     let state = state
@@ -76,8 +76,9 @@ fn controller(fresh: &mut Vec<&str>, cold: &[&str]) -> Result<(String, String, V
         "catalog revision, accounting or placement changed during reboot",
     )?;
     compare_copies(copies, cold.get(3).ok_or("missing cold copies")?)?;
-    fresh.drain(fresh.len() - 3..fresh.len() - 1);
-    let (first, fingerprint, overlap) = outage_control::check(fresh)?;
+    let mut timeline = initial.to_vec();
+    timeline.push(complete);
+    let (first, fingerprint, overlap) = outage_control::check(&timeline)?;
     require(fingerprint == config, "bootstrap changed during reboot")?;
     Ok((
         first,
@@ -111,6 +112,24 @@ pub(super) fn networks(log: &str, phase: Phase, boot: &str) -> Result<[Value; 3]
 }
 
 pub(super) fn check(root: &Path) -> Result<Value> {
+    check_boots(root, "forge-quorum-outage-guests-v1", controller)
+}
+
+pub(super) fn pending(root: &Path) -> Result<Value> {
+    check_boots(
+        root,
+        "forge-quorum-pending-guests-v1",
+        super::pending::controller,
+    )
+}
+
+// Both drills run the same nine owner/voter disks, two boots and physical
+// outage sequence. Only the control guest's catalog and copy proof differs.
+fn check_boots(
+    root: &Path,
+    schema: &str,
+    control: impl Fn(&[&str], &[&str]) -> Result<(String, String, Value)>,
+) -> Result<Value> {
     let mut kernel = String::new();
     let mut boots = BTreeSet::new();
     let mut voters = BTreeSet::new();
@@ -124,10 +143,10 @@ pub(super) fn check(root: &Path) -> Result<Value> {
         let name = format!("node{id}.log");
         let a = log(Phase::Fresh, &name)?;
         let b = log(Phase::Reopen, &name)?;
-        let mut first = events(&a, &mut kernel)?;
+        let first = events(&a, &mut kernel)?;
         let mut cold = events(&b, &mut kernel)?;
         let (u, v) = if id == 1 {
-            let (u, v, summary) = controller(&mut first, &cold)?;
+            let (u, v, summary) = control(&first, &cold)?;
             receipt = Some((
                 summary,
                 networks(&log(Phase::Fresh, "host.log")?, Phase::Fresh, &u)?,
@@ -157,11 +176,9 @@ pub(super) fn check(root: &Path) -> Result<Value> {
     }
     require(voters.len() == 3, "missing voter identity")?;
     let (audit, fresh, reopened) = receipt.ok_or("missing controller")?;
-    Ok(
-        json!({"schema":"forge-quorum-outage-guests-v1","unique_boots":boots.len(),
+    Ok(json!({"schema":schema,"unique_boots":boots.len(),
         "kernel":kernel,"matched_role_disks":9,"audit":audit,
-        "fresh_lan":fresh,"reopen_lan":reopened}),
-    )
+        "fresh_lan":fresh,"reopen_lan":reopened}))
 }
 
 #[cfg(test)]
