@@ -1,5 +1,24 @@
 use super::*;
 
+// Demand needs chunk hashes even if every candidate is refused. Defer the
+// refill's whole-object check until a candidate actually frees space.
+struct Refill<'a> {
+    object: (Key, &'a [u8]),
+    chunks: Vec<(Key, &'a [u8])>,
+}
+
+impl Input for Refill<'_> {
+    fn object(&self) -> (Key, &[u8]) {
+        self.object
+    }
+    fn valid(&self) -> bool {
+        self.object.valid()
+    }
+    fn chunks(&self) -> impl Iterator<Item = (Key, &[u8])> {
+        self.chunks.iter().copied()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Demand {
     parts: u64,
@@ -28,10 +47,7 @@ impl Demand {
 }
 
 impl Store {
-    fn replacement_demand(&self, data: &[u8]) -> io::Result<Option<Demand>> {
-        if data.len() > 4 << 20 {
-            return Ok(None);
-        }
+    fn replacement_demand(&self, input: &mut Refill<'_>) -> io::Result<Option<Demand>> {
         let owners = self.owners.as_ref().ok_or(ErrorKind::Unsupported)?;
         owners.actions.as_ref().ok_or(ErrorKind::Unsupported)?;
         let snapshot = self.index()?.begin_read().map_err(Error::other)?;
@@ -40,9 +56,12 @@ impl Store {
         let (_, action_bytes) = action_usage(&usage)?;
         let mut demand = Demand::default();
         let mut seen = HashSet::new();
-        for part in split(data) {
-            demand.parts += 1;
+        for part in split(input.object.1) {
             let hash = digest(part);
+            #[cfg(test)]
+            self.input_work.chunk(part.len(), true);
+            input.chunks.push((hash, part));
+            demand.parts += 1;
             if !seen.insert(hash) {
                 continue;
             }
@@ -122,14 +141,23 @@ impl Store {
         candidates: impl IntoIterator<Item = Key>,
         join: bool,
     ) -> io::Result<Placement> {
-        let Some(demand) = self.replacement_demand(data)? else {
+        if data.len() > 4 << 20 {
+            return Ok(Placement::Full);
+        }
+        // Only the input is immutable across eviction. Reuse its CDC work,
+        // never a decision about which chunks are still resident.
+        let mut input = Refill {
+            object: (key, data),
+            chunks: Vec::new(),
+        };
+        let Some(demand) = self.replacement_demand(&mut input)? else {
             return Ok(Placement::Full);
         };
         for candidate in candidates.into_iter().take(4) {
             if let Some((_, placement)) =
                 self.evict_tracked(candidate, demand.missing, Target::Admission(&demand, join))?
             {
-                self.put_reusing_gap(key, data)?;
+                self.refill_gap(input)?;
                 return Ok(placement);
             }
         }
