@@ -277,6 +277,15 @@ An optional [second-hit policy](RAM_ADMISSION.md) remembers up to 4,096 digest a
 
 ## Live operator views
 
+An [exact digest lookup](CLUSTER_DASHBOARD.md) takes one active placement
+snapshot. The router maps the digest to a triple and requests one page
+from each pinned member in parallel. The exclusive cursor is the immediate
+bytewise predecessor or the start of the key space. This makes the first
+merged key sufficient. A larger neighbor establishes that the requested
+row is missing on the responding owners. Unanswered slots stay unknown.
+The lookup shares the dashboard's admission limits and returns no neighbor
+data or payload bytes.
+
 [Repair status](REPAIR_STATUS.md) uses a local Unix socket and a bounded snapshot of the active authority. [Growth estimates](ESTIMATE.md) reuse the ordered three-owner inventory merge and placement history. File allocation and available filesystem bytes are sampled separately from revision-bound logical quota. An optional [owner reserve](SPACE.md) checks space before new writes.
 
 ## Replica inspection and offline batching
