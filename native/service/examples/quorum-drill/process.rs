@@ -44,6 +44,7 @@ struct Capture {
     tail: VecDeque<u8>,
     ready: Option<Vec<u8>>,
     port: Option<u16>,
+    truncated: bool,
 }
 
 impl Capture {
@@ -57,6 +58,7 @@ impl Capture {
                 tail: VecDeque::new(),
                 ready: want_ready.then(Vec::new),
                 port: None,
+                truncated: false,
             },
             Stdio::from(output),
         ))
@@ -73,7 +75,9 @@ impl Capture {
                 Err(error) => return Err(error),
             };
             self.tail.extend(bytes);
-            self.tail.drain(..self.tail.len().saturating_sub(LOG_BYTES));
+            let excess = self.tail.len().saturating_sub(LOG_BYTES);
+            self.truncated |= excess > 0;
+            self.tail.drain(..excess);
             if let Some(line) = &mut self.ready {
                 let newline = bytes.iter().position(|&byte| byte == b'\n');
                 let count = newline.unwrap_or(bytes.len());
@@ -289,6 +293,16 @@ impl Completed {
     pub fn failure(&mut self) -> io::Error {
         self.job.error(self.status)
     }
+
+    pub fn success_stdout(mut self) -> Result<Vec<u8>> {
+        if !self.success() {
+            return Err(self.failure());
+        }
+        if self.job.stdout.truncated {
+            return Err(self.job.error("stdout exceeded the receipt capture limit"));
+        }
+        Ok(std::mem::take(&mut self.job.stdout.tail).into())
+    }
 }
 
 // On Linux, confirm an ephemeral port belongs to the exact direct child before
@@ -344,6 +358,7 @@ mod tests {
                 tail: VecDeque::new(),
                 ready: ready.then(Vec::new),
                 port: None,
+                truncated: false,
             },
             output,
         )
@@ -364,6 +379,7 @@ mod tests {
         }
         let tail = capture.text();
         assert_eq!(tail.len(), LOG_BYTES);
+        assert!(capture.truncated);
         assert_eq!(tail[..4096].as_bytes(), &[b'B'; 4096]);
         assert_eq!(tail[4096..].as_bytes(), &[b'C'; 4096]);
     }

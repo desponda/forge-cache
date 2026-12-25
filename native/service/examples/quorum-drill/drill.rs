@@ -1,9 +1,12 @@
+#[path = "probe.rs"]
+mod probe;
 #[path = "process.rs"]
 mod process;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
 
+use self::probe::{COMPANION_FIRST, Probe};
 use self::process::{Fleet, Result, invalid, owns_listener};
 use std::{
     ffi::OsString,
@@ -24,6 +27,10 @@ const COMMAND: Duration = Duration::from_secs(30);
 const HEALTH: Duration = Duration::from_secs(20);
 const ROUTER_A: usize = 6;
 const ROUTER_B: usize = 7;
+const SEED_BATCH: u8 = 12;
+const ACKNOWLEDGED: u8 = 2 * SEED_BATCH;
+const MINORITY_FIRST: u32 = ACKNOWLEDGED as u32;
+const MINORITY_COUNT: u8 = 4;
 
 struct Tools {
     etcd: PathBuf,
@@ -234,31 +241,6 @@ fn router_args(config: &Path, port: u16) -> [OsString; 3] {
     ]
 }
 
-#[derive(Clone, Copy)]
-enum Probe {
-    Seed,
-    Verify,
-    Unavailable,
-    ReadOnly,
-}
-
-impl Probe {
-    fn args(self, port: u16, first: u8, count: u8) -> [String; 4] {
-        let mode = match self {
-            Self::Seed => "seed",
-            Self::Verify => "verify",
-            Self::Unavailable => "unavailable",
-            Self::ReadOnly => "read-only",
-        };
-        [
-            mode.into(),
-            port.to_string(),
-            first.to_string(),
-            count.to_string(),
-        ]
-    }
-}
-
 struct Drill<'a> {
     fleet: Fleet,
     root: &'a Root,
@@ -393,7 +375,7 @@ impl Drill<'_> {
         self.forge_listener(slot, name, &router_args(&self.config, 0), None)
     }
 
-    fn probe(&mut self, mode: Probe, slot: usize, port: u16, first: u8, count: u8) -> Result<()> {
+    fn probe(&mut self, mode: Probe, slot: usize, port: u16, first: u32, count: u8) -> Result<()> {
         self.fleet.check()?;
         if !owns_listener(self.fleet.pid(slot)?, port)? {
             return Err(invalid(
@@ -403,9 +385,15 @@ impl Drill<'_> {
         let args = mode.args(port, first, count);
         let mut command = self.root.command(&self.tools.probe);
         command.args(&args);
-        self.fleet
-            .command(&format!("probe {}", args.join(" ")), command, COMMAND)?
-            .require_success()?;
+        let label = format!("probe {}", args.join(" "));
+        let receipt = self
+            .fleet
+            .command(&label, command, COMMAND)?
+            .success_stdout()?;
+        let receipt = mode
+            .receipt(&receipt, port, first, count)
+            .map_err(|error| invalid(format!("{label}: {error}")))?;
+        println!("quorum-probe-receipt {receipt}");
         println!(
             "probe {} first={first} count={count} router={}",
             args[0],
@@ -438,29 +426,36 @@ impl Drill<'_> {
 
         let a = self.router(ROUTER_A, "router-a")?;
         let b = self.router(ROUTER_B, "router-b")?;
-        self.probe(Probe::Seed, ROUTER_A, a, 0, 12)?;
-        self.probe(Probe::Verify, ROUTER_B, b, 0, 12)?;
+        self.probe(Probe::Seed, ROUTER_A, a, 0, SEED_BATCH)?;
+        self.probe(Probe::Verify, ROUTER_B, b, 0, SEED_BATCH)?;
 
         self.fleet.stop(0)?;
         println!("fault etcd=m1 stopped");
         self.health(&[1, 2])?;
-        self.probe(Probe::Seed, ROUTER_A, a, 12, 12)?;
-        self.probe(Probe::Verify, ROUTER_B, b, 0, 24)?;
+        self.probe(Probe::Seed, ROUTER_A, a, SEED_BATCH.into(), SEED_BATCH)?;
+        self.probe(Probe::Verify, ROUTER_B, b, 0, ACKNOWLEDGED)?;
 
         self.fleet.stop(ROUTER_A)?;
         let a = self.router(ROUTER_A, "router-a-restarted")?;
-        self.probe(Probe::Verify, ROUTER_A, a, 0, 24)?;
+        self.probe(Probe::Verify, ROUTER_A, a, 0, ACKNOWLEDGED)?;
         self.fleet.stop(1)?;
         println!("fault etcd=m1,m2 stopped");
-        self.probe(Probe::Unavailable, ROUTER_A, a, 24, 4)?;
+        self.probe(
+            Probe::Unavailable,
+            ROUTER_A,
+            a,
+            MINORITY_FIRST,
+            MINORITY_COUNT,
+        )?;
 
         self.restart_member(0)?;
         self.restart_member(1)?;
         self.health(&[0, 1, 2])?;
-        self.probe(Probe::Verify, ROUTER_B, b, 0, 24)?;
+        self.probe(Probe::Missing, ROUTER_B, b, MINORITY_FIRST, MINORITY_COUNT)?;
+        self.probe(Probe::Verify, ROUTER_B, b, 0, ACKNOWLEDGED)?;
         self.fleet.stop(3)?;
         println!("fault owner=1 stopped");
-        self.probe(Probe::ReadOnly, ROUTER_A, a, 0, 24)?;
+        self.probe(Probe::ReadOnly, ROUTER_A, a, 0, ACKNOWLEDGED)?;
         if let Some(config) = original_config {
             self.cold_recovery(owners, [a, b], &config)?;
         }
@@ -518,7 +513,8 @@ impl Drill<'_> {
             self.forge_listener(slot, name, &args, Some(reserve))?;
         }
         for (slot, port) in [(ROUTER_A, routers[0]), (ROUTER_B, routers[1])] {
-            self.probe(Probe::Verify, slot, port, 0, 24)?;
+            self.probe(Probe::Missing, slot, port, COMPANION_FIRST, ACKNOWLEDGED)?;
+            self.probe(Probe::Verify, slot, port, 0, ACKNOWLEDGED)?;
         }
         if config_bytes(&self.config)? != config {
             return Err(invalid("quorum configuration changed during cold recovery"));
