@@ -11,6 +11,10 @@ flowchart TD
   M --> I[Optional inventory dashboard]
 ```
 
+## Reopening a volume
+
+When configured for [strict reopen](decisions/0014-reopen.md), the serving process requires both existing store files. A standard owner must recover its durable member identity. An authority must recover the committed layout, member identities and matching action-store receipt. The default still supports initializing a new store. After segment I/O failure, a handle stops appending and charges the attempted reservation until reopen. A [full disk drill](VOLUME_RECOVERY.md#full-disk-drill) separates this charge from the visible file length and the committed data boundary.
+
 ## Static cluster mode
 
 The optional [guest lab](GUEST_DISKS.md) compiles a fixed three-link topology for isolated test VMs. Only explicit guest commands select it. One router owns action metadata, membership and repair debt on its own volume. Three owners use distinct ext4 filesystems. The port triple uniquely determines the three private links within the experiment. Normal commands stay on loopback. Address checks depend on trusted point-to-point links. Keep lab volumes separate from other deployments.

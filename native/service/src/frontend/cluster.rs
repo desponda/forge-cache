@@ -191,6 +191,7 @@ fn action_pin(
 }
 
 async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Error>> {
+    let require_existing = crate::require_existing_store()?;
     let mut shutdown = crate::shutdown::Shutdown::install()?;
     for key in [
         "FORGE_RETENTION",
@@ -260,7 +261,14 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         Role::Authority(groups) => {
             let requested = layout(groups, address.port())?;
             check_ports(&requested, address.port())?;
-            let ports = if root.join("placement.v1").try_exists()? {
+            // Strict startup takes the lock on an existing layout before
+            // reading placement and never enters a publication path.
+            let existing_guard = if require_existing {
+                Some(members::lock(root, true)?)
+            } else {
+                None
+            };
+            let ports = if existing_guard.is_some() || root.join("placement.v1").try_exists()? {
                 read_layout(dir)?
             } else {
                 Placement::initial(requested.len())?;
@@ -268,8 +276,13 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
             };
             #[cfg(feature = "guest-lab")]
             crate::guest::validate(&ports)?;
-            bind_layout(root, &ports)?;
-            let (membership, guard) = members::open_authority(root, &ports, &requested).await?;
+            let (membership, guard) = if let Some(guard) = existing_guard {
+                guard.sync_all()?;
+                (members::Members::load(root, &ports)?, guard)
+            } else {
+                bind_layout(root, &ports)?;
+                members::open_authority(root, &ports, &requested).await?
+            };
             if membership.ports(&ports)? != requested {
                 return Err("cluster groups differ from committed membership".into());
             }
@@ -299,8 +312,12 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     let mut debt = None;
     let (actions, recover, admission) = match role {
         Role::Authority(_) => {
-            let mut store = crate::open_local_store(dir)?;
-            membership.accept(&ports, &mut store)?;
+            let mut store = crate::open_local_store_mode(dir, require_existing)?;
+            if require_existing {
+                membership.require_receipt(&ports, &store)?;
+            } else {
+                membership.accept(&ports, &mut store)?;
+            }
             store.on_commit_failure(move || {
                 let _ = notify.send(());
             });
