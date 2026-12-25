@@ -3,9 +3,9 @@ use super::{
     cas::{check_live_write_time, live_lookup, live_write},
     ranges::Plan,
 };
-use crate::bytestream::{FRAME, resource, timed, transfer, upload, validate_read};
+use crate::bytestream::{FRAME, ReadRange, resource, timed, transfer, upload, validate_read};
 use crate::frontend::{
-    Frontend, OWNER_TIMEOUT, forward_until,
+    Frontend, OWNER_TIMEOUT, forward_until, ram,
     stream::{Upload, frames},
 };
 use crate::wire::google::bytestream::{
@@ -434,6 +434,59 @@ impl Cluster {
         }
         Err(failure)
     }
+
+    async fn read_frames(
+        &self,
+        range: &ReadRange,
+        deadline: Instant,
+    ) -> Result<BoxStream<ReadResponse>, Status> {
+        let budget = self.early_fallback.then_some(FIRST_FRAME_BUDGET);
+        if let Some(cache) = &self.ram {
+            if let Some(bytes) = cache.get(range) {
+                return Ok(ram::frames(bytes, range));
+            }
+            if cache.can_fill(range) {
+                // Candidate selection still verifies the complete object.
+                // A partial range proof cannot populate the RAM cache.
+                let bytes = if cache.coalesces() {
+                    let route = self.clone();
+                    let fill_cache = cache.clone();
+                    cache
+                        .coalesce(range, deadline, move |range| async move {
+                            let plan = Plan::whole(range.key, range.size);
+                            fill_cache
+                                .fill_verified(
+                                    &range,
+                                    deadline,
+                                    route.fetch_verified(&plan, budget),
+                                )
+                                .await
+                        })
+                        .await?
+                } else {
+                    let plan = Plan::whole(range.key, range.size);
+                    cache
+                        .fill_verified(range, deadline, self.fetch_verified(&plan, budget))
+                        .await?
+                };
+                return Ok(ram::frames(bytes, range));
+            }
+        }
+        let plan = self.proofs.streaming(range);
+        let bytes = self.fetch_verified(&plan, budget).await?;
+        let base = plan.offset + plan.retain.start;
+        let mut data =
+            Bytes::from(bytes).slice(range.start as usize - base..range.end as usize - base);
+        let stream = tokio_stream::iter(std::iter::from_fn(move || {
+            if data.is_empty() {
+                return None;
+            }
+            Some(Ok(ReadResponse {
+                data: data.split_to(data.len().min(FRAME)),
+            }))
+        }));
+        Ok(Box::pin(stream))
+    }
 }
 
 #[tonic::async_trait]
@@ -461,24 +514,11 @@ impl ByteStream for Cluster {
         let route = view.as_ref();
         let permit = route.stream_permit().await?;
         let deadline = Instant::now() + OWNER_TIMEOUT;
-        let budget = route.early_fallback.then_some(FIRST_FRAME_BUDGET);
         if range.size > OBJECT_LIMIT as u64 {
             return Err(Status::not_found("blob exceeds owner limit"));
         }
-        let plan = route.proofs.streaming(&range);
-        let bytes = route.fetch_verified(&plan, budget).await?;
-        let base = plan.offset + plan.retain.start;
-        let mut data =
-            Bytes::from(bytes).slice(range.start as usize - base..range.end as usize - base);
-        let stream = tokio_stream::iter(std::iter::from_fn(move || {
-            if data.is_empty() {
-                return None;
-            }
-            Some(Ok(ReadResponse {
-                data: data.split_to(data.len().min(FRAME)),
-            }))
-        }));
-        Ok(Response::new(timed(Box::pin(stream), permit, deadline)))
+        let stream = route.read_frames(&range, deadline).await?;
+        Ok(Response::new(timed(stream, permit, deadline)))
     }
 
     async fn write(
