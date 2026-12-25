@@ -1,7 +1,6 @@
 //! Exercise the write guard through real HTTP/2 with an independently held request body.
 use super::*;
 use std::task::Poll;
-use tokio_stream::StreamExt as _;
 
 const WRITE: &str = "/google.bytestream.ByteStream/Write";
 const NAME: &str = "uploads/progress/blobs/test/size";
