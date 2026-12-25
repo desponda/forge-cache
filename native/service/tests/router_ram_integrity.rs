@@ -275,7 +275,7 @@ async fn cancel_pending(
     .expect("router did not drop the cancelled fill");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn router_ram_requires_two_verified_reads_after_corruption_and_cancellation() {
     let root = TestRoot::new().unwrap();
     let good = Blob::new("corrupt primary with verified fallback", 17);

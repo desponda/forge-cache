@@ -315,8 +315,7 @@ async fn transfer_pressure(addr: SocketAddrV4, client: Channel, seed: &Fixture) 
     )
     .await
     .unwrap()
-    .err()
-    .expect("a fifth live stream source must be refused");
+    .expect_err("a fifth live stream source must be refused");
     assert_refused(status, "transfer capacity exhausted");
     assert_parked(&blocked, TRANSFERS);
     seed.assert_batch(&batch_call(client.clone(), seed).await.unwrap());

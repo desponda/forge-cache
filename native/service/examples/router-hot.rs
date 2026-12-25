@@ -71,7 +71,7 @@ fn corpus() -> Arc<[Blob; KEYS]> {
     Arc::new(std::array::from_fn(|index| {
         let mut state = 0x453f_219d_768b_1240 + index as u64;
         let mut data = vec![0; OBJECT];
-        for word in data.chunks_exact_mut(8) {
+        for word in data.as_chunks_mut::<8>().0 {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
