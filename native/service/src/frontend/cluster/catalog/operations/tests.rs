@@ -72,6 +72,7 @@ enum Fault {
     None,
     Concurrent(Vec<Put>),
     BumpUsage,
+    LoseReads,
     LoseReply,
 }
 
@@ -169,6 +170,9 @@ impl Ledger {
             self.calls.writes[index] += 1;
         } else {
             self.calls.reads += 1;
+            if matches!(self.fault, Fault::LoseReads) {
+                return Err(Status::unavailable("fixture read quorum unavailable"));
+            }
         }
         let fault = if write {
             match std::mem::take(&mut self.fault) {
@@ -250,6 +254,11 @@ impl Ledger {
             [reported.blobs, reported.actions, reported.action_bytes],
             expected
         );
+    }
+
+    fn assert_read_only(&self) {
+        assert_eq!(self.calls.writes, [0; 3], "unexpected mutation attempt");
+        assert_eq!(self.calls.committed, 0);
     }
 }
 
@@ -629,4 +638,177 @@ async fn ambiguous_mutation_response_does_not_replay_and_explicit_retry_is_idemp
     assert_eq!(ledger.calls.writes, [1, 0, 0]);
     assert_eq!(ledger.calls.committed, 1);
     ledger.assert_accounting([0, 1, 9]);
+}
+
+fn distinct_fixtures(count: usize) -> Vec<Blob> {
+    (0..count)
+        .map(|index| {
+            let data = format!("catalog quota preflight fixture {index}");
+            (Sha256::digest(data.as_bytes()).into(), data.len() as u64)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn preflight_prices_the_whole_request_across_publication_and_snapshot_boundaries() {
+    // The first pair crosses the number of puts per publication page.
+    // The second also crosses the number of gets per catalog snapshot.
+    for room in [60, 64] {
+        let baseline = [OBJECT_LIMIT - room as u64, 0, 0];
+        let fixture = Fixture::start(baseline).await;
+        let items = distinct_fixtures(room + 1);
+        fixture.catalog.preflight(&items[..room]).await.unwrap();
+        let failure = fixture.catalog.preflight(&items).await.unwrap_err();
+        assert_eq!(failure.code(), Code::ResourceExhausted);
+
+        let ledger = fixture.ledger();
+        ledger.assert_read_only();
+        assert_eq!(ledger.rows.len(), 2);
+        ledger.assert_accounting(baseline);
+    }
+}
+
+#[tokio::test]
+async fn preflight_counts_distinct_new_objects_and_allows_published_retries_at_capacity() {
+    let fixture = Fixture::start([OBJECT_LIMIT - 1, 0, 0]).await;
+    let empty = (Sha256::digest([]).into(), 0);
+    // Duplicates across page boundaries still cost one slot in total.
+    let mut requested = vec![FIRST; 65];
+    requested.extend([empty, empty]);
+    fixture.catalog.preflight(&requested).await.unwrap();
+    fixture.ledger().assert_accounting([OBJECT_LIMIT - 1, 0, 0]);
+
+    let key = object(FIRST);
+    fixture.ledger().write([
+        put(&key, record::seal(&key, &fixture.catalog.fingerprint)),
+        put(USAGE_KEY, usage([OBJECT_LIMIT, 0, 0])),
+    ]);
+
+    fixture.catalog.preflight(&[empty]).await.unwrap();
+    fixture.catalog.preflight(&requested).await.unwrap();
+    requested.push(SECOND);
+    assert_eq!(
+        fixture
+            .catalog
+            .preflight(&requested)
+            .await
+            .unwrap_err()
+            .code(),
+        Code::ResourceExhausted
+    );
+    let ledger = fixture.ledger();
+    ledger.assert_read_only();
+    assert!(!ledger.rows.contains_key(&object(empty)));
+    assert!(!ledger.rows.contains_key(&object(SECOND)));
+    ledger.assert_accounting([OBJECT_LIMIT, 0, 0]);
+}
+
+#[tokio::test]
+async fn preflight_rejects_one_digest_reported_with_conflicting_lengths() {
+    let fixture = Fixture::start([0; 3]).await;
+    let mut items = distinct_fixtures(64);
+    // Keep the contradiction on the far side of either internal page size.
+    items.insert(0, FIRST);
+    items.push((FIRST.0, FIRST.1 + 1));
+    for request in [&items[..], &[items[65], items[0]][..]] {
+        assert_eq!(
+            fixture.catalog.preflight(request).await.unwrap_err().code(),
+            Code::InvalidArgument
+        );
+    }
+    let ledger = fixture.ledger();
+    ledger.assert_read_only();
+    ledger.assert_accounting([0; 3]);
+}
+
+#[tokio::test]
+async fn preflight_rejects_missing_usage_and_a_corrupt_receipt_after_the_first_page() {
+    let fixture = Fixture::start([0; 3]).await;
+    fixture.ledger().rows.remove(USAGE_KEY);
+    assert_eq!(
+        fixture
+            .catalog
+            .preflight(&[FIRST])
+            .await
+            .unwrap_err()
+            .code(),
+        Code::DataLoss
+    );
+
+    let items = distinct_fixtures(65);
+    let key = object(items[64]);
+    fixture.ledger().write([
+        put(
+            &key,
+            record::seal(&object(SECOND), &fixture.catalog.fingerprint),
+        ),
+        put(USAGE_KEY, usage([1, 0, 0])),
+    ]);
+    assert_eq!(
+        fixture.catalog.preflight(&items).await.unwrap_err().code(),
+        Code::DataLoss
+    );
+
+    let ledger = fixture.ledger();
+    ledger.assert_read_only();
+    assert_eq!(ledger.rows.len(), 3);
+    ledger.assert_accounting([1, 0, 0]);
+}
+
+#[tokio::test]
+async fn unavailable_read_quorum_stops_admission_and_publication_before_any_mutation() {
+    let fixture = Fixture::start([0; 3]).await;
+    fixture.fault(Fault::LoseReads);
+    assert_eq!(
+        fixture
+            .catalog
+            .preflight(&[FIRST])
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Unavailable
+    );
+    assert_eq!(fixture.ledger().calls.reads, VOTERS.len());
+    assert_eq!(
+        fixture.catalog.publish(&[FIRST]).await.unwrap_err().code(),
+        Code::Unavailable
+    );
+    let ledger = fixture.ledger();
+    assert_eq!(ledger.calls.reads, 2 * VOTERS.len());
+    ledger.assert_read_only();
+    ledger.assert_accounting([0; 3]);
+}
+
+#[tokio::test]
+async fn publication_rechecks_quota_when_a_concurrent_mutation_wins_after_preflight() {
+    let fixture = Fixture::start([OBJECT_LIMIT - 1, 0, 0]).await;
+    fixture.catalog.preflight(&[FIRST]).await.unwrap();
+    fixture.ledger().assert_read_only();
+    let preflight_reads = fixture.ledger().calls.reads;
+
+    let winner = object(SECOND);
+    fixture.fault(Fault::Concurrent(vec![
+        put(&winner, record::seal(&winner, &fixture.catalog.fingerprint)),
+        put(USAGE_KEY, usage([OBJECT_LIMIT, 0, 0])),
+    ]));
+    assert_eq!(
+        fixture.catalog.publish(&[FIRST]).await.unwrap_err().code(),
+        Code::ResourceExhausted
+    );
+
+    let ledger = fixture.ledger();
+    assert_eq!(
+        ledger.calls,
+        Calls {
+            reads: preflight_reads + 2,
+            writes: [1, 0, 0],
+            committed: 0
+        }
+    );
+    assert!(!ledger.rows.contains_key(&object(FIRST)));
+    assert_eq!(
+        ledger.rows[&winner].value,
+        record::seal(&winner, &fixture.catalog.fingerprint)
+    );
+    ledger.assert_accounting([OBJECT_LIMIT, 0, 0]);
 }
