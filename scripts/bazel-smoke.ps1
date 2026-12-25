@@ -16,18 +16,25 @@ try {
     Set-Content BUILD 'genrule(name="copy",srcs=["in.txt"],outs=["out.txt"],cmd_bat="copy /Y $(location in.txt) $@ >nul")'
     Set-Content in.txt $nonce
     $expected = (Get-FileHash in.txt).Hash
-    foreach ($pass in 'cold','warm') {
+    foreach ($pass in 'cold','warm','edited') {
+        if ($pass -eq 'edited') {
+            Add-Content in.txt 'edited'
+            $expected = (Get-FileHash in.txt).Hash
+        }
         $log = & $Bazel --ignore_all_rc_files --batch "--output_user_root=$root/u" "--output_base=$root/$pass" build `
             --noenable_bzlmod --repository_disable_download --color=no --noshow_progress `
+            --disk_cache= --remote_download_outputs=all `
             --noexperimental_remote_cache_async "--remote_cache=$Url" //:copy 2>&1 | Out-String
         Write-Host $log
         if ($LASTEXITCODE -ne 0) { throw "$pass build failed" }
-        if (($log -match '\b1 remote cache hit\b') -ne ($pass -eq 'warm')) {
+        if (($pass -eq 'warm' -and $log -notmatch '\b1 remote cache hit\b') -or
+            ($pass -ne 'warm' -and $log -match '\bremote cache hits?\b')) {
             throw "Unexpected remote cache result on $pass build"
         }
         if ((Get-FileHash bazel-bin/out.txt).Hash -ne $expected) { throw "$pass output mismatch" }
+        Write-Host "$pass output SHA-256 $expected"
     }
-    Write-Host "PASS: cold build, warm remote hit, both outputs SHA-256 $expected"
+    Write-Host 'PASS: cold miss, warm remote hit, edited miss, and exact output hashes'
 } finally {
     Pop-Location
     if ([IO.Path]::GetDirectoryName($root) -eq [IO.Path]::TrimEndingDirectorySeparator($base) -and
