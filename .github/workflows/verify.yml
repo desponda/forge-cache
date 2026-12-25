@@ -24,11 +24,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: runner.os == 'Linux'
         with:
           node-version: '24'
           package-manager-cache: false
-      - run: npm ci --ignore-scripts
-      - run: node --test
+      - if: runner.os == 'Linux'
+        run: npm ci --ignore-scripts
+      - name: Capacity planning arithmetic
+        run: cargo test --locked --manifest-path native/Cargo.toml --no-default-features --example capacity
       - name: Render the Kubernetes chart offline
         if: runner.os == 'Linux'
         run: |
@@ -48,6 +51,8 @@ jobs:
           rustc --version
           cargo test --locked
           cargo build --locked --bin forge-cas
+          cargo test --locked --no-default-features --example bazel-http
+          cargo build --locked --no-default-features --example bazel-http
           node ../scripts/native-replay.mjs target/debug/forge-cas
           cargo run --release --locked --no-default-features --example chunk_bench
       - name: Rust REAPI service
@@ -103,10 +108,11 @@ jobs:
       - name: Linux Bazel gRPC and HTTP replay
         if: runner.os == 'Linux'
         run: |
+          bash scripts/test-linux-smoke.sh
           curl -fsSL https://releases.bazel.build/7.6.1/release/bazel-7.6.1-linux-x86_64 -o "$RUNNER_TEMP/bazel"
           echo "ac6249d1192aea9feaf49dfee2ab50c38cee2454b00cf29bbec985a11795c025  $RUNNER_TEMP/bazel" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/bazel"
-          PATH="$RUNNER_TEMP:$PATH" npm run smoke:linux
+          PATH="$RUNNER_TEMP:$PATH" bash scripts/linux-smoke.sh --http
           PATH="$RUNNER_TEMP:$PATH" bash scripts/linux-smoke.sh native/service/target/debug/forge-service
           PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/check.py native/service/target/debug/forge-service
           native/service/target/debug/examples/bazel-evidence run native/service/target/debug/forge-service "$RUNNER_TEMP/bazel"
@@ -115,17 +121,17 @@ jobs:
           python3 -m unittest discover -s test/bazel -p "test_*.py"
           PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/check.py native/service/target/debug/forge-service --weighted-growth
           PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/rebuild.py native/service/target/debug/forge-service
-      - run: npm run replay
-      - run: npm run demo
-      - run: npm run benchmark -- --ci
-      - name: Verify cold and warm Bazel builds
+      - name: Verify cold, warm and edited Bazel HTTP builds
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $exe = Join-Path $env:RUNNER_TEMP 'bazel.exe'
           Invoke-WebRequest https://releases.bazel.build/7.6.1/release/bazel-7.6.1-windows-x86_64.exe -OutFile $exe
           if ((Get-FileHash $exe).Hash -ne '1c7a1609700e085d6a707a444a97e03bad593a99475bb91ff4945868d295dc96') { throw 'Unexpected Bazel digest' }
-          node scripts/smoke.mjs -Bazel $exe
+          cargo test --locked --manifest-path native/Cargo.toml --no-default-features --example bazel-http
+          if ($LASTEXITCODE -ne 0) { throw 'HTTP fixture tests failed' }
+          cargo run --locked --manifest-path native/Cargo.toml --no-default-features --example bazel-http -- --bazel $exe
+          if ($LASTEXITCODE -ne 0) { throw 'Bazel HTTP smoke failed' }
   release:
     needs: verify
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')

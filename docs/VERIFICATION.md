@@ -42,16 +42,58 @@ On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo
 
 On Linux run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service --test wave_overlap --test wave_failure --test wave_pressure --test wave_integrity --test wave_missing --example wave-load`. Use the [paired release workload](WAVE_LOAD.md) for throughput and [replica bounds](REPLICA_BOUNDS.md) for remaining stress cases.
 
+## Bazel smoke
+
+Build the test-only HTTP cache and deterministic payload generator on
+Linux or Windows from the repository root.
+
+    cargo test --locked --manifest-path native/Cargo.toml --no-default-features --example bazel-http
+    cargo build --locked --manifest-path native/Cargo.toml --no-default-features --example bazel-http
+
+On Linux with Bazel 7.6.1 on PATH, run one smoke per transport.
+
+    bash scripts/linux-smoke.sh --http
+    bash scripts/linux-smoke.sh native/service/target/release/forge-service
+
+The second command uses the built Linux service and may take an optional
+`--frontend` argument. The shell helper uses the debug HTTP example by
+default. Set `FORGE_BAZEL_HTTP` to an absolute executable path to use a
+different build. The example generates the same 5 MiB input for each
+transport as the historical shell fixture. New output bases check
+cold and edited misses, a warm remote hit, and exact output bytes.
+
+On Windows with PowerShell 7 and Bazel 7.6.1, run the existing PowerShell
+smoke through the fixture. Substitute the local executable for `BAZEL`.
+
+    cargo run --locked --manifest-path native/Cargo.toml --no-default-features --example bazel-http -- --bazel BAZEL
+
+The harness also requires an HTTP action upload and a successful GET
+whose referenced CAS files and logs are present. This test cache keeps
+data in memory for one run. It binds an ephemeral loopback port, serves
+one request at a time, caps retained bytes and entry counts, and uses
+absolute request deadlines. Persistent HTTP serving is outside its scope.
+
+The Linux launcher gives each build 120 seconds by default. Set
+`FORGE_SMOKE_BUILD_SECONDS` to an integer from 1 to 120 for a shorter
+budget. The launcher sends TERM and then KILL to its owned process groups
+and limits its reaping wait. Run `bash scripts/test-linux-smoke.sh` for
+normal exit with a lingering descendant and for TERM-resistant build,
+frontend and owner processes. The check uses synthetic commands and
+temporary directories.
+
+On Windows the Rust launcher gives the PowerShell script five minutes.
+The script enrolls its dedicated process in a kill-on-close Job Object
+before starting Bazel. If Windows refuses the assignment, the smoke
+stops before starting a build. Termination covers processes in that job.
+A forced launcher exit can leave its disposable scratch directory.
+
 ## Node reference baseline
 
-Use Linux x86-64, Node.js 24.22.3 or newer in the 24.x line and Bazel 7.6.1. Use the same Node version for the test clients below. The workflow pins the Linux Bazel binary by SHA-256.
-
-    npm ci --ignore-scripts
-    node --test
-    npm run replay
-    npm run smoke:linux
-
-The replay compares SQLite database and WAL contents around verified reads. It cannot detect identical rewrites. The smoke test runs a 5 MiB fixture with separate Bazel output bases and checks both transports.
+Historical. The retired SQLite server and its original Bash and Node
+commands are available in the [reference checkout](BOUNDED.md). Its
+replay compared SQLite database and WAL contents around verified reads.
+Those checks could not detect identical rewrites. Keep that result
+separate from current Rust service evidence.
 
 ## M1 verification workloads
 
@@ -78,7 +120,7 @@ Report insert, metadata, journal and maintenance writes separately where observa
 
 ## Benchmark v2
 
-Run `node tools/benchmark.mjs > /tmp/forge.json` on Linux from a clean checkout. Add `--ci` for one pair. Compare phases with matching `requestHash`, the SHA-256 of concatenated compact JSON arrays for fixed requests. Each put includes the operation, kind, key and content digest. Each get includes the operation, kind and key. The mixed phase pins 384 requests independently of any cache misses. The separate `operationHash` includes repair puts and get outcomes. Phase time includes both hashes, validation and repairs. Avoid pooling v1 and v2 timings.
+Historical. In the [reference checkout](BOUNDED.md), run `node tools/benchmark.mjs > /tmp/forge.json` on Linux. Add `--ci` for one pair. Compare phases with matching `requestHash`, the SHA-256 of concatenated compact JSON arrays for fixed requests. Each put includes the operation, kind, key and content digest. Each get includes the operation, kind and key. The mixed phase pins 384 requests independently of any cache misses. The separate `operationHash` includes repair puts and get outcomes. Phase time includes both hashes, validation and repairs. Avoid pooling v1 and v2 timings.
 
 Each phase records process CPU microseconds, endpoint RSS in bytes and Linux [process I/O](https://man7.org/linux/man-pages/man5/proc_pid_io.5.html) around replay. These include harness work and sampling overhead. RSS endpoints can miss peaks. The `close` map measures each store close separately, including any final checkpoint. Setup, audits and cleanup fall outside both intervals.
 
@@ -88,7 +130,7 @@ Each phase records process CPU microseconds, endpoint RSS in bytes and Linux [pr
 
 ## HTTP pair v1
 
-On a clean Linux checkout with Node 24, Python 3, Rust 1.89+, a C compiler and procfs, install dependencies with `npm ci --ignore-scripts`. Run `python3 scripts/http_pair.py > /tmp/forge-http.json`. Set TMPDIR to select the filesystem. The runner builds the locked release, alternates five pairs of fresh stores and checks every response. It binds both implementations to loopback on ephemeral ports.
+Historical. In the [reference checkout](BOUNDED.md) on Linux with Node 24, Python 3, Rust 1.89+, a C compiler and procfs, install dependencies with `npm ci --ignore-scripts`. Run `python3 scripts/http_pair.py > /tmp/forge-http.json`. Set TMPDIR to select the filesystem. The runner builds the locked release, alternates five pairs of fresh stores and checks every response. It binds both implementations to loopback on ephemeral ports.
 
 Each 64 MiB store gets 16 warmup PUT/GET pairs, then 128 distinct 60 KiB PUTs each followed by an immediate GET. This tests low occupancy and warm reads. The client includes TCP connection setup in latency. GET validation falls outside request latency but inside elapsed time. Server CPU covers the measured loop. Peak process RSS includes startup. Node also starts an idle gRPC listener. Both use SQLite WAL/FULL. Rust separately syncs segments and limits physical segment length. Node limits live unique payload. Do not extrapolate to eviction, concurrent load or equal device writes.
 
@@ -144,7 +186,7 @@ For manual checks use an empty private directory and an available local port.
 
 Use the same directory on restart. A fresh directory starts a new cache. See [decision 0004](decisions/0004-rust-reapi.md) for supported methods and persistence guarantees.
 
-With Python 3 and Bazel 7.6.1 on PATH, run `bash scripts/linux-smoke.sh native/service/target/release/forge-service`. Separate output bases exercise a 5 MiB cold build, a warm gRPC hit and an edited-input rebuild. Each pass checks exact bytes. Python generates the deterministic input using only its standard library. The native smoke test runs without Node. Omit the binary argument to test both transports with the Node reference server.
+See [Bazel smoke](#bazel-smoke) for the 5 MiB cold, warm and edited fixture against this service.
 
 ### Parallel Bazel action reuse
 
