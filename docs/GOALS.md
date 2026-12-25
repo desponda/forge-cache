@@ -190,6 +190,10 @@ These are objectives. Use the [production gates](PRODUCTION.md) to evaluate them
 
 ## Active work
 
+The [replacement preflight fixture](VERIFICATION.md#replacing-a-mirror)
+covers bounded survivor inventory during a local owner outage. Online copy,
+replacement publication, and admission through cutover remain open.
+
 In the [Linux foreground cluster](LOCAL_CLUSTER.md), the router kept
 serving with two healthy copies while one managed volume was missing.
 Restoring the original directory and files allowed a scheduled rejoin

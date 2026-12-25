@@ -16,6 +16,7 @@ service=native/service/target/release/forge-service
 "$service" grow-live "$ACTION_DIR" "$GENERATION" 2 "$P1,$P2,$P3"
 "$service" plan-growth "$ACTION_DIR" 2
 "$service" estimate-growth "$ACTION_DIR" 2 0 32 start
+"$service" replacement-preflight "$ACTION_DIR" "$AUTHORITY_PORT" "$GENERATION" "$MISSING_PORT" 128 start
 "$service" enroll "$LEGACY_ACTION_DIR"
 "$service" repair "$ACTION_DIR" "$SHA256" "$SIZE"
 "$service" rebuild "$ACTION_DIR" "$PORT" "$SOURCE_A" "$SOURCE_B" "$EMPTY_DIR"
@@ -32,6 +33,18 @@ service=native/service/target/release/forge-service
 ```
 
 `reconcile` accepts 1–128 inventory rows and returns a cursor bound to group and membership. Repeat a successful page with its `next_cursor` until `done`; restart at `start` after a membership change. `reclaim` accepts 1–8 victims per page and requires every current owner directory in the exact membership order. Preview and apply both check current replicas. An apply can have committed earlier victims before a later error; preserve the failed page's input cursor for retry.
+
+`replacement-preflight` samples the two surviving standard owners while the
+local action authority is running. Enable `FORGE_PREFILL_SOURCE=1` on both
+survivors. The selected missing port must refuse a loopback connection. Each
+call shares a two-second RPC and connection budget. Each survivor reads up to
+128 rows plus one existence check. The report covers up to 128 union rows
+and counts logical bytes observed on one or both survivors. A conflicting size
+for the same digest fails the page. Use `next_cursor` at the same generation and
+missing port. `done` exhausts the observed suffix. A fresh pass is required
+to see inserts behind the cursor. The command checks indexes and membership.
+Payload integrity, missing-owner contents, action closure and capacity remain
+unverified. Actual replacement still uses the offline `rebuild` command.
 
 `maintenance preview` is read-only with respect to cache entries. `evict` removes one manifest and invalidates dependent action results; repeating it is safe. `trim` reclaims only an audited unpublished suffix. `compact` moves verified live chunks into bounded interior gaps. Keep the owner stopped for all four maintenance operations and reopen it to verify retained content after an error.
 
@@ -89,6 +102,7 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "inspect-cluster", "usage": "inspect-cluster ACTION_DIR", "prefix": ["inspect-cluster"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/cluster_contract/growth.rs", "text": ".arg(\"inspect-cluster\").arg(&self.actions)" }] },
     { "id": "plan-growth", "usage": "plan-growth ACTION_DIR WEIGHT", "prefix": ["plan-growth"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/cluster_contract/growth.rs", "text": ".arg(\"plan-growth\").arg(&self.actions).arg(\"2\")" }] },
     { "id": "estimate-growth", "usage": "estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR", "prefix": ["estimate-growth"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "native/service/tests/owner_capacity/estimate.rs", "text": ".arg(\"estimate-growth\")" }] },
+    { "id": "replacement-preflight", "usage": "replacement-preflight ACTION_DIR AUTHORITY_PORT GENERATION MISSING_PORT MAX_ROWS CURSOR", "prefix": ["replacement-preflight"], "minArgs": 7, "maxArgs": 7, "evidence": [{ "file": "native/service/tests/owner_capacity/replacement.rs", "text": ".arg(\"replacement-preflight\")" }] },
     { "id": "prefill", "usage": "prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3", "prefix": ["prefill"], "minArgs": 8, "maxArgs": 8, "evidence": [{ "file": "native/service/tests/cluster_contract/growth.rs", "text": "self.transfer(\"prefill\", 2)" }] },
     { "id": "cluster-live-edge", "usage": "cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT", "prefix": ["cluster-live-edge"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/service/tests/live_growth/follow.rs", "text": "cluster-live-edge" }] },
     { "id": "quorum-init", "usage": "quorum-init CONFIG E1,E2,E3 P1,P2,P3 ...", "prefix": ["quorum-init"], "minArgs": 4, "maxArgs": null, "evidence": [{ "file": "native/service/examples/quorum-drill/drill.rs", "text": "init_args(config: &Path, clients: [u16; 3], owners: [u16; 3])" }] },

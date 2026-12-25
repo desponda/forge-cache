@@ -74,6 +74,11 @@ The [offline K3s lifecycle lab](K3S_REOPEN.md) exercises two isolated layouts us
 
 ## Static cluster mode
 
+The [replacement preflight](MAINTENANCE_COMMANDS.md#command-examples) checks
+the live local authority against the committed map and merges one index page
+from each surviving pinned owner. It leaves all publication and replacement to
+the existing offline procedure.
+
 The optional [guest lab](GUEST_DISKS.md) assigns up to four ordered triples of private point-to-point links to isolated test VMs. One router owns action metadata, membership and repair debt on its own volume. Each owner has its own ext4 filesystem. The owner port selects a fixed link, and restart checks enforce the committed layout and pinned identities. The ordinary service listeners bind loopback. The explicit guest topology supports the [fixed-placement scale sweep](GUEST_SCALE.md) and [live append with direct replica audit](GUEST_EXPANSION.md). Its address checks assume trusted links and all guests share a physical failure domain.
 
 [Repair scheduling](decisions/0013-repair-completion.md#progress-past-a-connected-stall) uses one paced job in the normal path. After a job runs for 100 ms, the worker can also pace and process work from one ready group on the same page. At most two repairs run at once, in different groups. A page with no eligible second group or spare transfer capacity waits for the active job.

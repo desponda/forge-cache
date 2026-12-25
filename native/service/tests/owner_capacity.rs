@@ -8,6 +8,8 @@ mod estimate;
 #[path = "../examples/forge-verify/process.rs"]
 #[allow(dead_code)]
 mod process;
+#[path = "owner_capacity/replacement.rs"]
+mod replacement;
 #[path = "../examples/forge-verify/operator/rpc.rs"]
 #[allow(dead_code)]
 mod rpc;

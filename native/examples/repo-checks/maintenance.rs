@@ -35,6 +35,7 @@ const BARE_COMMANDS: &[&str] = &[
     "repair-status",
     "plan-growth",
     "estimate-growth",
+    "replacement-preflight",
     "prefill",
     "grow-live",
     "quorum-init",

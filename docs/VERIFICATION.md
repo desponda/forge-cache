@@ -1115,6 +1115,21 @@ the only available owner of the affected shard.
 
 The static cluster contract checks first boot with a missing owner, duplicate identities, re-enrollment refusal, live locks, wrong sources and rejection of both an unrecognized volume and the retired volume at the original port. The replacement must recover distinct partial writes from both survivors. Other Rust tests cover identity commit faults, membership sync failures on either side of rename, corrupt input, pagination and insufficient destination capacity. [Run the static cluster tests](#sharded-mirrors)
 
+Run the live [replacement preflight](MAINTENANCE_COMMANDS.md#command-examples)
+fixture on Linux with locked dependencies cached.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test owner_capacity replacement_preflight
+```
+
+The fixture walks the two surviving inventories with overlapping and unequal
+pages. It checks exact union and disagreement totals by digest order, rejects
+a reachable missing port, wrong generation, changed cursor and wrong owner
+identity, and resumes the same cursor after the pinned owner returns. It also
+checks that missing-owner-only keys never enter the report and that placement,
+membership and both survivors' CAS contents are preserved.
+
 For a fresh cluster, start all owners before the router. To upgrade a known port-only cluster, stop the router and upgrade all owners together. Inspect each store and confirm the original port assignments. With every owner running, execute the following once from the repository root.
 
     service=native/service/target/release/forge-service
