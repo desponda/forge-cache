@@ -20,8 +20,9 @@ const SECOND_GROUP: [u16; 3] = [19104, 19105, 19106];
 const ACKS: &str = "FORGE_MIRROR_ACKS";
 const ACK_RANGE: &str = "quorum routers require two or three mirror acknowledgements";
 const ACK_MISMATCH: &str = "FORGE_MIRROR_ACKS must match the immutable catalog configuration";
-const OPERATORS: [(&str, usize); 5] = [
+const OPERATORS: [(&str, usize); 6] = [
     ("status", 0),
+    ("health", 0),
     ("prepare", 3),
     ("grow", 3),
     ("abort", 4),
@@ -188,7 +189,7 @@ fn guest_operator_aliases_reserve_their_arity_without_creating_a_store() {
             refuse(&args[..tail], &diagnostic);
             refuse(&["0"], &diagnostic);
         } else {
-            // The status form takes a file path, including one named "0".
+            // The status and health forms take a file path, including "0".
             refuse(&["0"], "No such file or directory");
         }
         let correct = &args[..=tail];
@@ -256,7 +257,7 @@ fn guest_operator_aliases_reject_a_sealed_non_guest_topology() {
     voters.sort_unstable_by(|left, right| right.cmp(left));
     let fixture = sealed(body(voters, &[[a, b, c], [d, e, f]]));
     let target = format!("{x},{y},{z}");
-    for (operator, tail) in OPERATORS.into_iter().chain([("health", 0)]) {
+    for (operator, tail) in OPERATORS {
         let mut child = service(&format!("guest-quorum-{operator}"));
         child.arg(&path).args(&["1", "1", &target, "42"][..tail]);
         reject_with_file(

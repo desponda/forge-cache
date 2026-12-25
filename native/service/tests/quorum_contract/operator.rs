@@ -4,8 +4,9 @@ use super::{
 };
 use std::{fs, path::Path, process::Command};
 
-const OPERATORS: [&str; 5] = [
+const OPERATORS: [&str; 6] = [
     "quorum-status",
+    "quorum-health",
     "quorum-prepare",
     "quorum-grow",
     "quorum-abort",
@@ -42,7 +43,8 @@ fn malformed_operator_arity_never_falls_back_to_a_standalone_owner() {
     // Make that directory real and empty so a fallback is observable even
     // when the service fails before announcing readiness.
     let stores = OPERATORS.map(|verb| root.store(verb).unwrap());
-    let tails: [&[&str]; 5] = [
+    let tails: [&[&str]; 6] = [
+        &["absent.conf"],
         &["absent.conf"],
         &["absent.conf", "1", "1", "19101,19102,19103"],
         &["absent.conf", "1", "1", "19101,19102,19103"],
@@ -65,10 +67,9 @@ fn malformed_operator_arity_never_falls_back_to_a_standalone_owner() {
         }
         refuse_clean(&extra, &diagnostic);
 
-        // Status takes exactly one argument, so "0" names a missing file.
-        // For every other verb it is an arity error. Both paths must win
-        // over the standalone DIR PORT interpretation.
-        let zero_error = if verb == "quorum-status" {
+        // Status and health take one argument, so "0" names a missing
+        // file. The standalone DIR PORT fallback must never serve it.
+        let zero_error = if complete.len() == 1 {
             "no such file or directory"
         } else {
             &diagnostic
@@ -77,6 +78,23 @@ fn malformed_operator_arity_never_falls_back_to_a_standalone_owner() {
         refuse_clean(complete, "no such file or directory");
         assert_absent(&root.path().join("0"));
         assert_absent(&root.path().join("absent.conf"));
+    }
+}
+
+#[cfg(not(feature = "guest-lab"))]
+#[test]
+fn guest_quorum_health_requires_the_guest_feature() {
+    let root = TestRoot::new().unwrap();
+    let verb = "guest-quorum-health";
+    let fallback = root.store(verb).unwrap();
+    for args in [&[][..], &["0"][..], &["missing.conf", "extra"][..]] {
+        refuse(
+            &root,
+            invoke(verb, args),
+            &["guest-quorum-health requires the guest-lab feature"],
+        );
+        assert_eq!(fs::read_dir(&fallback).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
 }
 
