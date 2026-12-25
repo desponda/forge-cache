@@ -137,6 +137,7 @@ reject() {
         printf 'Expected rejection of %s\n' "$*" >&2
         exit 1
     fi
+    [ ! -s "$scratch/invalid.out" ]
 }
 line() {
     grep -nF "$1" "$scratch/full" | grep -E "\"index\":$2[,}]" | sed -n '1s/:.*//p'
@@ -150,6 +151,25 @@ line() {
 } >"$scratch/expected"
 check final "$fence" "$scratch/full" >"$scratch/actual"
 cmp "$scratch/expected" "$scratch/actual"
+
+# Retain the underlying event stream and forge one summary field at a time.
+for counter in rounds foreground_seed_sweeps acknowledged_bytes outages read_recoveries; do
+    sed "\$s/\"$counter\":[0-9][0-9]*/\"$counter\":0/" "$scratch/full" >"$scratch/wrong-counter"
+    reject final "$fence" "$scratch/wrong-counter"
+    sed "\$s/,\"$counter\":[0-9][0-9]*//" "$scratch/full" >"$scratch/missing-counter"
+    reject final "$fence" "$scratch/missing-counter"
+done
+sed '$s/"outage_open_at_traffic_stop":false/"outage_open_at_traffic_stop":true/' \
+    "$scratch/full" >"$scratch/wrong-outage-state"
+reject final "$fence" "$scratch/wrong-outage-state"
+sed '$s/,"outage_open_at_traffic_stop":false//' "$scratch/full" >"$scratch/missing-outage-state"
+reject final "$fence" "$scratch/missing-outage-state"
+sed '$s/,"failure":null//' "$scratch/full" >"$scratch/missing-failure"
+reject final "$fence" "$scratch/missing-failure"
+sed '$s/"write":{"ok":{"count":2/"write":{"ok":{"count":3/' "$scratch/full" >"$scratch/wrong-rpc-count"
+reject final "$fence" "$scratch/wrong-rpc-count"
+sed '$s/"write":{"ok":{"count":2,/"write":{"ok":{/' "$scratch/full" >"$scratch/missing-rpc-count"
+reject final "$fence" "$scratch/missing-rpc-count"
 
 # The last audit batch contains one receipt. The clean summary has zero
 # unacknowledged writes, including the fourth column of the CSV header.

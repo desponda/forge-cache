@@ -8,8 +8,11 @@ use std::io::{BufRead, BufReader, Read, Write};
 const MAX_RECORDS: u64 = 1200;
 const MAX_LINE: usize = 8192;
 const MAX_WRITES: u64 = 128;
+const MAX_ROUNDS: u64 = 180;
 const OBJECT_BYTES: usize = 128 << 10;
 const BATCH: usize = 16;
+const TRAFFIC_OPS: [&str; 4] = ["connect", "seed_read", "write", "readback"];
+const OUTCOME_BUCKETS: [&str; 3] = ["ok", "late", "failed"];
 
 pub(super) fn ledger(
     mode: &str,
@@ -114,6 +117,18 @@ impl Outcome {
     fn acknowledged(self) -> bool {
         matches!(self, Self::Ok | Self::Late)
     }
+
+    fn is_outage(self) -> bool {
+        matches!(self, Self::Deadline | Self::Transport)
+    }
+
+    fn bucket(self) -> usize {
+        match self {
+            Self::Ok => 0,
+            Self::Late => 1,
+            _ => 2,
+        }
+    }
 }
 
 struct WriteReceipt {
@@ -128,15 +143,18 @@ struct Readback {
 }
 
 enum Next {
+    SeedStart,
+    SeedTail,
     Write(WriteReceipt),
     Receipt(WriteReceipt, Outcome),
+    ReadbackAttempt,
     Readback,
 }
 
 impl Next {
     fn label(&self) -> &'static str {
         match self {
-            Self::Write(_) => "attempt",
+            Self::SeedStart | Self::SeedTail | Self::Write(_) | Self::ReadbackAttempt => "attempt",
             Self::Receipt(_, outcome) if outcome.acknowledged() => "ack",
             Self::Receipt(..) => "unacknowledged",
             Self::Readback => "readback",
@@ -149,6 +167,10 @@ struct Ledger {
     timestamp: u64,
     startup_steps: usize,
     ready: bool,
+    connected: bool,
+    rounds: u64,
+    seed_sweeps: u64,
+    rpc_counts: [[u64; 3]; 4],
     begins: u64,
     uncertain: u64,
     fenced_acks: u64,
@@ -159,6 +181,7 @@ struct Ledger {
     seed_head: Option<u64>,
     seed_sweep: Option<u64>,
     outage: bool,
+    outages: u64,
     recoveries: u64,
     witness: Option<u64>,
     stopped: bool,
@@ -207,6 +230,7 @@ impl Ledger {
                     "wrong ready record or incomplete startup",
                 )?;
                 self.ready = true;
+                self.connected = true;
             }
             "attempt" => self.attempt(value, row)?,
             "write_begin" => self.begin(value, first, fence)?,
@@ -222,6 +246,7 @@ impl Ledger {
                 number(value, "outage_us")?;
                 self.outage = false;
                 self.recoveries += 1;
+                self.expect_pending_readback();
             }
             "traffic_stopped" => {
                 check(
@@ -241,9 +266,6 @@ impl Ledger {
         let index = field(value, "index")?;
         number(value, "latency_us")?;
         let outcome = Outcome::parse(value)?;
-        if matches!(self.next, Some(Next::Write(_))) {
-            check(op == "write", "expected immediate write RPC")?;
-        }
         match string(value, "phase")? {
             "startup" if !self.ready => {
                 check(
@@ -278,19 +300,58 @@ impl Ledger {
             outcome != Outcome::Late || op == "write",
             "unexpected late outcome",
         )?;
-        self.outage |= matches!(outcome, Outcome::Deadline | Outcome::Transport);
+        let index = TRAFFIC_OPS
+            .iter()
+            .position(|name| *name == op)
+            .ok_or("unknown foreground RPC")?;
+        self.rpc_counts[index][outcome.bucket()] += 1;
+        check(
+            match self.next.as_ref() {
+                Some(Next::SeedStart) => op == "seed_read" && number(value, "index")? == 0,
+                Some(Next::SeedTail) => op == "seed_read" && number(value, "index")? == 16,
+                Some(Next::Write(_)) => op == "write",
+                Some(Next::ReadbackAttempt) => op == "readback",
+                None => matches!(op, "connect" | "seed_read"),
+                _ => false,
+            },
+            "unexpected foreground RPC for this round",
+        )?;
+        check(
+            self.connected == (op != "connect"),
+            "expected foreground reconnect before using the channel",
+        )?;
+        if outcome.is_outage() {
+            if !self.outage {
+                self.outages += 1;
+            }
+            self.outage = true;
+            self.connected = false;
+        }
         match op {
             "seed_read" => {
                 let seed = number(value, "index")?;
                 check(matches!(seed, 0 | 16), "unexpected seed index")?;
+                if seed == 0 && self.next.is_none() {
+                    self.start_round()?;
+                }
+                let head = self.seed_head.take();
                 check(
-                    seed == 0 || self.seed_head.is_some_and(|head| row == head + 1),
-                    "second seed RPC must immediately follow the successful first RPC",
+                    seed == 0 || head.is_some(),
+                    "second seed RPC has no successful first RPC",
                 )?;
-                self.seed_sweep = self
-                    .seed_head
-                    .filter(|head| outcome == Outcome::Ok && seed == 16 && row == head + 1);
-                self.seed_head = (outcome == Outcome::Ok && seed == 0).then_some(row);
+                self.next = None;
+                self.seed_sweep = None;
+                if outcome == Outcome::Ok && seed == 0 {
+                    self.seed_head = Some(row);
+                    self.next = Some(Next::SeedTail);
+                }
+                if outcome == Outcome::Ok && seed == 16 {
+                    self.seed_sweep = head;
+                    self.seed_sweeps += 1;
+                    if !self.outage {
+                        self.expect_pending_readback();
+                    }
+                }
             }
             "write" => {
                 let Some(Next::Write(write)) = self.next.take() else {
@@ -311,6 +372,7 @@ impl Ledger {
                 if outcome == Outcome::Ok {
                     self.next = Some(Next::Readback);
                 } else {
+                    self.next = None;
                     self.seed_head = None;
                     self.seed_sweep = None;
                 }
@@ -320,12 +382,27 @@ impl Ledger {
                     field(value, "index")?.is_null(),
                     "connect RPC must have null index",
                 )?;
+                check(outcome != Outcome::Pressure, "unexpected connect pressure")?;
+                self.start_round()?;
+                self.connected = outcome == Outcome::Ok;
+                self.next = self.connected.then_some(Next::SeedStart);
                 self.seed_head = None;
                 self.seed_sweep = None;
             }
-            _ => return Err("unknown foreground RPC".into()),
+            _ => unreachable!("checked traffic operation"),
         }
         Ok(())
+    }
+
+    fn start_round(&mut self) -> Result<()> {
+        self.rounds += 1;
+        check(self.rounds <= MAX_ROUNDS, "too many foreground rounds")
+    }
+
+    fn expect_pending_readback(&mut self) {
+        if self.pending_readback.is_some() {
+            self.next = Some(Next::ReadbackAttempt);
+        }
     }
 
     fn begin(&mut self, value: &Value, first: u64, fence: u64) -> Result<()> {
@@ -374,6 +451,7 @@ impl Ledger {
                 index: write.index,
                 qualifies: write.fenced && outcome == Outcome::Ok,
             });
+            self.expect_pending_readback();
             self.acknowledged.push(write);
         } else {
             check(
@@ -434,27 +512,41 @@ impl Ledger {
             self.stopped
                 && self.audit_steps == 3 + self.acknowledged.len().div_ceil(BATCH)
                 && field(value, "passed")?.as_bool() == Some(true)
-                && value.get("failure").is_none_or(Value::is_null)
+                && field(value, "failure")?.is_null()
                 && string(value, "stop")? == "marker"
-                && self.begins == acks + self.uncertain
-                && number(value, "writes_attempted")? == self.begins
-                && number(value, "writes_unacknowledged")? == self.uncertain
-                && number(value, "writes_acknowledged")? == acks
-                && number(value, "writes_read_back_in_traffic")? == self.readbacks
-                && number(value, "writes_verified_in_final_audit")? == acks,
+                && self.begins == acks + self.uncertain,
             "incomplete final audit or inconsistent summary",
         )?;
-        if let Some(recoveries) = value.get("read_recoveries") {
+        for (name, expected) in [
+            ("rounds", self.rounds),
+            ("foreground_seed_sweeps", self.seed_sweeps),
+            ("writes_attempted", self.begins),
+            ("writes_unacknowledged", self.uncertain),
+            ("writes_acknowledged", acks),
+            ("writes_read_back_in_traffic", self.readbacks),
+            ("writes_verified_in_final_audit", acks),
+            ("acknowledged_bytes", acks * OBJECT_BYTES as u64),
+            ("outages", self.outages),
+            ("read_recoveries", self.recoveries),
+        ] {
             check(
-                recoveries.as_u64() == Some(self.recoveries),
-                "summary recovery count disagrees with attempts",
+                number(value, name)? == expected,
+                format_args!("summary {name} disagrees with replay"),
             )?;
         }
-        if let Some(outage) = value.get("outage_open_at_traffic_stop") {
-            check(
-                outage.as_bool() == Some(self.outage),
-                "summary outage state disagrees with attempts",
-            )?;
+        check(
+            field(value, "outage_open_at_traffic_stop")?.as_bool() == Some(self.outage),
+            "summary outage state disagrees with replay",
+        )?;
+        let rpc = field(value, "traffic_rpc_latency")?;
+        for (op, counts) in TRAFFIC_OPS.into_iter().zip(self.rpc_counts) {
+            let operation = field(rpc, op)?;
+            for (bucket, expected) in OUTCOME_BUCKETS.into_iter().zip(counts) {
+                check(
+                    number(field(operation, bucket)?, "count")? == expected,
+                    format_args!("summary RPC count for {op}/{bucket} disagrees with replay"),
+                )?;
+            }
         }
         self.summarized = true;
         Ok(())
@@ -523,6 +615,7 @@ mod tests {
     fn transcript() -> Vec<Value> {
         let connect = |phase| attempt(phase, "connect", None, "ok", None);
         let seed = |phase, op, index| attempt(phase, op, Some(index), "ok", None);
+        let counts = |ok, late, failed| json!({"ok":{"count":ok}, "late":{"count":late}, "failed":{"count":failed}});
         vec![
             connect("startup"),
             seed("startup", "seed_read", 0),
@@ -540,15 +633,23 @@ mod tests {
             json!({"event":"write_begin", "index":1025, "sha256":LATE_HASH}),
             attempt("traffic", "write", Some(1025), "late", None),
             json!({"event":"ack", "index":1025, "sha256":LATE_HASH, "bytes":131072}),
+            attempt("traffic", "readback", Some(1025), "deadline", Some(4)),
             json!({"event":"traffic_stopped", "reason":"marker"}),
             connect("audit"),
             seed("audit", "audit_seed", 0),
             seed("audit", "audit_seed", 16),
             seed("audit", "audit_ack", 1024),
             json!({
-                "event":"summary", "passed":true, "stop":"marker", "writes_attempted":2,
+                "event":"summary", "passed":true, "stop":"marker", "failure":null,
+                "rounds":2, "foreground_seed_sweeps":2, "writes_attempted":2,
                 "writes_unacknowledged":0, "writes_acknowledged":2,
                 "writes_read_back_in_traffic":1, "writes_verified_in_final_audit":2,
+                "acknowledged_bytes":262144, "outages":1, "read_recoveries":0,
+                "outage_open_at_traffic_stop":true,
+                "traffic_rpc_latency":{
+                    "connect":counts(0,0,0), "seed_read":counts(4,0,0),
+                    "write":counts(1,1,0), "readback":counts(1,0,1),
+                },
             }),
         ]
     }
@@ -590,11 +691,18 @@ mod tests {
             4,
             attempt("traffic", "seed_read", Some(0), "deadline", Some(4)),
         );
+        rows.insert(5, attempt("traffic", "connect", None, "ok", None));
         let marker = json!({"event":"read_recovered", "number":1, "outage_us":120});
         assert!(verdict("final", 4, &rows).is_err());
-        rows.insert(7, marker.clone());
+        rows.insert(8, marker.clone());
+        let summary = rows.last_mut().unwrap();
+        summary["rounds"] = json!(3);
+        summary["outages"] = json!(2);
+        summary["read_recoveries"] = json!(1);
+        summary["traffic_rpc_latency"]["connect"]["ok"]["count"] = json!(1);
+        summary["traffic_rpc_latency"]["seed_read"]["failed"]["count"] = json!(1);
         assert!(verdict("final", 4, &rows).is_ok());
-        rows[7]["number"] = json!(2);
+        rows[8]["number"] = json!(2);
         assert!(verdict("final", 4, &rows).is_err());
 
         let mut unsolicited = transcript();
@@ -608,8 +716,40 @@ mod tests {
         forged[6]["sha256"] = json!(LATE_HASH);
         forged[8]["sha256"] = json!(LATE_HASH);
         assert!(verdict("final", 4, &forged).is_err());
-        for row in [4, 9, 10, 17, 20] {
+        for row in [4, 9, 10, 16, 18, 21] {
             let mut omitted = transcript();
+            omitted.remove(row);
+            assert!(verdict("final", 4, &omitted).is_err());
+        }
+    }
+
+    #[test]
+    fn a_late_pending_readback_retries_only_after_reconnect_and_recovery() {
+        let mut rows = transcript();
+        rows.splice(
+            17..17,
+            [
+                attempt("traffic", "connect", None, "ok", None),
+                attempt("traffic", "seed_read", Some(0), "ok", None),
+                attempt("traffic", "seed_read", Some(16), "ok", None),
+                json!({"event":"read_recovered", "number":1, "outage_us":120}),
+                attempt("traffic", "readback", Some(1025), "ok", None),
+                json!({"event":"readback", "index":1025}),
+            ],
+        );
+        let summary = rows.last_mut().unwrap();
+        summary["rounds"] = json!(3);
+        summary["foreground_seed_sweeps"] = json!(3);
+        summary["writes_read_back_in_traffic"] = json!(2);
+        summary["read_recoveries"] = json!(1);
+        summary["outage_open_at_traffic_stop"] = json!(false);
+        summary["traffic_rpc_latency"]["connect"]["ok"]["count"] = json!(1);
+        summary["traffic_rpc_latency"]["seed_read"]["ok"]["count"] = json!(6);
+        summary["traffic_rpc_latency"]["readback"]["ok"]["count"] = json!(2);
+        assert!(verdict("final", 4, &rows).is_ok());
+        assert_eq!(verdict("witness", 4, &rows).unwrap(), "1024\n");
+        for row in [17, 18, 20, 21] {
+            let mut omitted = rows.clone();
             omitted.remove(row);
             assert!(verdict("final", 4, &omitted).is_err());
         }
@@ -629,15 +769,56 @@ mod tests {
     }
 
     #[test]
-    fn witness_also_enforces_the_transcript_record_cap() {
+    fn witness_also_enforces_the_producer_round_cap() {
         let rows = transcript();
         let mut prefix = rows[..11].to_vec();
         prefix.resize(
-            MAX_RECORDS as usize,
-            attempt("traffic", "connect", None, "ok", None),
+            10 + MAX_ROUNDS as usize,
+            attempt("traffic", "seed_read", Some(0), "pressure", Some(8)),
         );
         assert_eq!(verdict("witness", 0, &prefix).unwrap(), "1024\n");
-        prefix.push(attempt("traffic", "connect", None, "ok", None));
+        prefix.push(attempt(
+            "traffic",
+            "seed_read",
+            Some(0),
+            "pressure",
+            Some(8),
+        ));
         assert!(verdict("witness", 0, &prefix).is_err());
+    }
+
+    #[test]
+    fn summary_rejects_bad_or_missing_event_counts() {
+        let rows = transcript();
+        assert!(verdict("final", 4, &rows).is_ok());
+        for key in [
+            "rounds",
+            "foreground_seed_sweeps",
+            "acknowledged_bytes",
+            "outages",
+            "read_recoveries",
+            "outage_open_at_traffic_stop",
+            "failure",
+            "traffic_rpc_latency",
+        ] {
+            let mut bad = rows.clone();
+            bad.last_mut().unwrap().as_object_mut().unwrap().remove(key);
+            assert!(verdict("final", 4, &bad).is_err(), "{key}");
+        }
+        for key in [
+            "rounds",
+            "foreground_seed_sweeps",
+            "acknowledged_bytes",
+            "outages",
+            "read_recoveries",
+        ] {
+            let mut bad = rows.clone();
+            let counter = &mut bad.last_mut().unwrap()[key];
+            *counter = json!(counter.as_u64().unwrap() + 1);
+            assert!(verdict("final", 4, &bad).is_err(), "{key}");
+        }
+        let mut bad = rows;
+        bad.last_mut().unwrap()["traffic_rpc_latency"]["readback"]["failed"]["count"] = json!(0);
+        assert!(verdict("final", 4, &bad).is_err());
     }
 }
