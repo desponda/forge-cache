@@ -1,6 +1,8 @@
+mod append;
 mod stream;
 
 use crate::MAX;
+pub use append::AppendWindow;
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Error, ErrorKind};
@@ -99,49 +101,6 @@ impl Segment {
             offset += data.len() as u64;
         }
         Ok(locations)
-    }
-
-    /// Append 1–64 consecutive chunks (at most 4 MiB) and return their starting
-    /// offset after sync. Callers indexing the bytes must verify their own digests.
-    /// A failed write or sync requires reopening the segment.
-    pub fn append_slices(&mut self, chunks: &[&[u8]]) -> io::Result<u64> {
-        self.ensure_writable()?;
-        if !(1..=64).contains(&chunks.len()) {
-            return Err(Error::new(ErrorKind::InvalidInput, "invalid chunk count"));
-        }
-        let mut bytes = 0;
-        for data in chunks {
-            if !(1..=MAX).contains(&data.len()) {
-                return Err(Error::new(ErrorKind::InvalidInput, "invalid chunk length"));
-            }
-            bytes += data.len();
-        }
-        if bytes > 4 * 1024 * 1024 {
-            return Err(Error::new(ErrorKind::InvalidInput, "batch exceeds 4 MiB"));
-        }
-        let start = self.end;
-        let end = start
-            .checked_add(bytes as u64)
-            .filter(|&n| n <= self.max_bytes && n <= i64::MAX as u64)
-            .ok_or_else(|| Error::new(ErrorKind::StorageFull, "segment capacity exceeded"))?;
-
-        // A failed write or sync may have persisted any prefix. Never reuse it.
-        self.fenced_prefix = Some(start);
-        self.end = end;
-        let mut offset = start;
-        for data in chunks {
-            #[cfg(test)]
-            append_fault::check(append_fault::Point::WriteAt(offset))?;
-            self.file.write_all_at(data, offset)?;
-            offset += data.len() as u64;
-        }
-        #[cfg(test)]
-        append_fault::check(append_fault::Point::BeforeSync)?;
-        self.file.sync_data()?;
-        #[cfg(test)]
-        append_fault::check(append_fault::Point::AfterSync)?;
-        self.fenced_prefix = None;
-        Ok(start)
     }
 
     pub(crate) fn has_readers(&self) -> bool {
