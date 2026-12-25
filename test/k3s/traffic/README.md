@@ -36,15 +36,22 @@ Keep raw logs private.
 1. Require one healthy generation-1 group, zero repair debt, correct
    placement and stable claim bindings. Seed indices 0–31. Run the
    foreground client from index 1024 and wait for a verified read sweep,
-   write acknowledgement and exact write readback.
+   write acknowledgement and exact write readback. Record each running
+   cache container's ID with its pod UID and require zero restarts.
 2. Scale owner 3 to zero and confirm its pod is absent and its claim
    still bound. Require Forge health to identify port 19103 as the
    sole unavailable member. Fence the growing receipt log at its
    current complete line count. Require both seed read batches, a new
    write dispatch and acknowledgement, and its readback after that
    fence. An acknowledgement for a write started before the fence
-   cannot satisfy the witness. Stop the client by marker while owner 3
-   stays absent and require its fresh-channel audit to pass.
+   cannot satisfy the witness. Each acknowledgement must follow its
+   matching raw write attempt, and the readback receipt must immediately
+   follow a successful raw readback for that index. A validated late
+   acknowledgement enters the survival audit without qualifying for the
+   foreground witness. Check zero restarts and unchanged container IDs
+   immediately before owner removal, at the absence fence and after the
+   witness for the pods still serving. Stop the client by marker while
+   owner 3 stays absent and require its fresh-channel audit to pass.
 3. Read the durable repair count before restarting the router. It must
    include at least the acknowledged writes with the fenced read-and-
    write witness, and can include writes attempted around the loss or
@@ -52,25 +59,28 @@ Keep raw logs private.
    attempts. Stop the router with the foreground client already reaped.
    Record this separately as the intentional router gap and do not
    count it as a storage-tier outage. Start the replacement on the
-   same claim and require a new pod UID, the same generation, the
-   same debt, and owner 3 still absent.
+   same claim and require a new pod UID and container ID, zero container
+   restarts, the same generation and debt, and owner 3 still absent.
 4. Before returning owner 3, verify the 32 seeds and **every** exact
    acknowledged index from the first client against the cold router
    using `guest-load verify`. Contiguous indices are combined into
    ranges, with gaps left by unacknowledged attempts preserved. Recheck
    that debt is unchanged and owner 3 is absent.
-5. Restore owner 3 on the original binding with a new pod UID. Require
-   all three owners healthy and debt zero. Verify the old ledger again
-   and run another foreground cycle from index 2048. Require an exact
+5. Restore owner 3 on the original binding with a new pod UID and
+   container ID and zero restarts. Require all three owners healthy and
+   debt zero. Verify the old ledger again and run another foreground cycle
+   from index 2048. Require an exact
    read and write witness, a successful final audit, and full health
-   with zero debt afterward.
+   with zero debt afterward. Recheck all four live pod and container
+   identities against their respective baselines. These are status
+   snapshots, so they do not observe the removed containers after deletion.
 
 `timeline` identifies the control-plane boundaries. Each client
 records JSONL and stderr. Its ledger CSV begins with the attempted,
 acknowledged, fenced acknowledged and unacknowledged counts, followed
 by acknowledged `index,sha256` records. Separate health, debt,
-placement, binding and readback receipts allow checks against the
-observed states. A failed or incomplete phase stops the trial.
+placement, binding, container status and readback receipts allow checks
+against the observed states. A failed or incomplete phase stops the trial.
 
 The traffic client stays active across the storage pod scale-down. It
 does not run through the deliberate router gap, so this drill measures
@@ -86,6 +96,7 @@ sh -n test/k3s/traffic/run.sh
 sh test/k3s/traffic/test-ledger.sh
 ```
 
-The synthetic receipts cover a complete witness with an unknown write,
-a pre-fence read or write, a missing readback, an incomplete audit, a
-duplicate acknowledgement, a substituted digest and a clock regression.
+The tests check the raw attempt-to-receipt sequence, rejected or missing
+readbacks, conflicting outcomes, late acknowledgements, cold audit batches
+and transcript ordering. Local status fixtures check nonzero restarts,
+container substitutions, conflicting pod UIDs and changed volume bindings.

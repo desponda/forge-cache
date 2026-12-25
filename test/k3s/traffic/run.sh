@@ -72,12 +72,44 @@ binding() (
         kc 10 get "pv/$pv" -o json >"$out/$label.$claim.pv.json" &&
         validate volume "$claim" "$out/$label.$claim.pvc.json" "$out/$label.$claim.pv.json"
 )
+container_snapshot() (
+    pod=$1 label=$2
+    # Keep the UID and container status from one API response. Require the
+    # same UID again when joining this with the mount/PVC verification.
+    status=$(kc 5 get "pod/$pod" -o 'go-template=
+{{- if and (not .metadata.deletionTimestamp) (eq (len .status.containerStatuses) 1) -}}
+    {{- $cache := index .status.containerStatuses 0 -}}
+    {{- if and (eq $cache.name "cache") $cache.ready $cache.state.running -}}
+        {{- printf "%s %s %v" .metadata.uid $cache.containerID $cache.restartCount -}}
+    {{- end -}}
+{{- end -}}') || exit 1
+    # The template emits three whitespace-free scalar fields.
+    set -- $status
+    [ "$#" = 3 ] && [ "$3" = 0 ] || fail "$pod needs a running cache with zero container restarts"
+    case "$1" in ''|*[!a-zA-Z0-9-]*) fail "Invalid pod UID for $pod";; esac
+    case "$2" in containerd://*) container=${2#containerd://};; *) fail "Invalid container ID for $pod";; esac
+    case "$container" in ''|*[!a-f0-9]*) fail "Invalid container ID for $pod";; esac
+    [ "${#container}" = 64 ] || fail "Invalid container ID length for $pod"
+    printf '%s %s %s\n' "$1" "$2" "$3" >"$out/$label.$pod.container"
+)
+same_containers() (
+    check=$1 reference=$2
+    shift 2
+    for pod in "$@"; do
+        container_snapshot "$pod" "$check" &&
+            cmp -s "$out/$check.$pod.container" "$out/$reference.$pod.container" ||
+            fail "$pod changed UID or container during $check"
+    done
+)
 identity() (
     kc 10 get "pod/$1" -o json >"$out/$2.$1.json" || exit 1
     mount=$(validate mount "$1" <"$out/$2.$1.json") || exit 1
     claim=${mount#* }
     [ "$claim" = "data-$1" ] || fail "Wrong /data claim for $1"
     mounted_binding=$(binding "$claim" "$2") || exit 1
+    container_snapshot "$1" "$2" || exit 1
+    read -r uid container restarts <"$out/$2.$1.container"
+    [ "$uid" = "${mount%% *}" ] || fail "$1 changed UID during identity capture"
     printf '%s %s\n' "${mount%% *}" "$mounted_binding"
 )
 same_binding() (
@@ -88,6 +120,11 @@ same_binding() (
 replaced() {
     [ "${1%% *}" != "${2%% *}" ] && [ "${1#* }" = "${2#* }" ] ||
         fail 'Expected a new pod UID and unchanged /data binding'
+    read -r old_uid old_container old_restarts <"$out/initial.$3.container"
+    read -r new_uid new_container new_restarts <"$out/$4.$3.container"
+    [ "$old_uid" = "${1%% *}" ] && [ "$new_uid" = "${2%% *}" ] &&
+        [ "$old_restarts:$new_restarts" = 0:0 ] && [ "$old_container" != "$new_container" ] ||
+        fail "Replacement $3 lacks a fresh zero-restart container"
 }
 placement() {
     # Deliberate word splitting of the fixed four-pod roster.
@@ -210,10 +247,14 @@ load seed 0 32 initial-seed
 start_traffic overlap 1024 90
 witness 0 healthy
 [ "$(identity "$owner-0" before-stop)" = "$old_owner" ] || fail 'Owner changed before intentional removal'
+cmp -s "$out/before-stop.$owner-0.container" "$out/initial.$owner-0.container" ||
+    fail 'Owner container changed before intentional removal'
+same_containers before-stop initial "$router-0" forge-owner1-0 forge-owner2-0
 event 'owner-stop-request'
 scale_down "$owner"
 same_binding "$old_owner" degraded
 wait_health degraded one_unavailable
+same_containers fence initial "$router-0" forge-owner1-0 forge-owner2-0
 absent "$owner" || fail 'Owner returned before the outage fence'
 line_count=$(wc -l <"$out/overlap.jsonl")
 fence=$((line_count + 0))
@@ -222,6 +263,7 @@ witness "$fence" degraded
 finish_traffic "$fence"
 absent "$owner" || fail 'Owner returned before the degraded client stopped'
 [ "$(identity "$router-0" degraded)" = "$old_router" ] || fail 'Unexpected router replacement during foreground outage'
+same_containers after-witness initial "$router-0" forge-owner1-0 forge-owner2-0
 
 IFS=, read -r attempted acked degraded_acks unknown <"$out/overlap.ledger.csv"
 owed=$(debt degraded)
@@ -236,7 +278,7 @@ same_binding "$old_owner" restart-gap
 absent "$owner" || fail 'Owner is required to stay absent throughout the router gap'
 scale_up "$router"
 new_router=$(identity "$router-0" restarted)
-replaced "$old_router" "$new_router"
+replaced "$old_router" "$new_router" "$router-0" restarted
 wait_health restarted one_unavailable
 [ "$(debt restarted)" = "$owed" ] || fail 'Repair debt changed across cold router restart'
 event "intentional-router-gap-end $new_router"
@@ -244,11 +286,13 @@ load verify 0 32 restarted-seeds
 verify_ledger restarted
 absent "$owner" || fail 'Owner returned before the cold ledger verification'
 [ "$(debt cold-verified)" = "$owed" ] || fail 'Debt changed during cold verification'
+same_containers cold-verified restarted "$router-0"
+same_containers cold-verified initial forge-owner1-0 forge-owner2-0
 event "verified-while-owner-absent count=$acked debt=$owed"
 
 scale_up "$owner"
 new_owner=$(identity "$owner-0" repaired)
-replaced "$old_owner" "$new_owner"
+replaced "$old_owner" "$new_owner" "$owner-0" repaired
 tries=0
 until health repaired full && [ "$(debt repaired)" = 0 ]; do
     tries=$((tries + 1))
@@ -267,5 +311,13 @@ health final full
 [ "$(identity "$owner-0" final)" = "$new_owner" ]
 [ "$(identity forge-owner1-0 final)" = "$peer1" ]
 [ "$(identity forge-owner2-0 final)" = "$peer2" ]
+cmp -s "$out/final.$router-0.container" "$out/restarted.$router-0.container" ||
+    fail 'Replacement router container changed before final verification'
+cmp -s "$out/final.$owner-0.container" "$out/repaired.$owner-0.container" ||
+    fail 'Returned owner container changed before final verification'
+for pod in forge-owner1-0 forge-owner2-0; do
+    cmp -s "$out/final.$pod.container" "$out/initial.$pod.container" ||
+        fail "$pod changed before final verification"
+done
 event 'PASS foreground traffic, cold router reopen with owner absent, and post-repair progress'
 tail -n 1 "$out/timeline"
