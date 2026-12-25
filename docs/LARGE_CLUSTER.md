@@ -406,8 +406,11 @@ and leave all owner volumes and the action index unpressured. Seed and
 verify an exact 128 MiB object before pressure. Enable loopback metrics
 with `FORGE_INVENTORY_PORT=0`. Between requests use a
 fixture-owned filler file on the scratch mount, sync it and recheck
-free blocks. Leave about 64 MiB available to the router user so the
-full-object scratch fetch exceeds available space even for a range.
+free blocks. Leave about 64 MiB available to the router user. First
+verify a 37-byte partial read as a control. The authority buffers
+ranges up to 128 KiB in memory while verifying the whole object.
+Then sample the counters and request the full 128 MiB object or a
+256 KiB range. Both require a full-object scratch file.
 Use an unprivileged router and a filesystem without reserved blocks
 available to that user. Expect `RESOURCE_EXHAUSTED` before any response
 bytes. Across the three peers the read-attempt delta must be one and
