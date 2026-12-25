@@ -16,6 +16,10 @@ Run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --t
 
 ## Parallel mirrors
 
+Follow the [batch read load protocol](READWIDTH_LOAD.md) for paired one-, two- and four-group runs. Report unsuccessful calls separately from verified latency.
+
+Run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test readwidth --test group_parallel --test wave_overlap --bin forge-service` on Linux. Confirm that the opt-in read scheduler can reach two groups before either replies and that successful items never enter subsequent replica queries.
+
 On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test group_parallel --example group-load --bin forge-service` for group barriers, contention, slot lifetime and placement-order failures. Follow [the mixed presence comparison](GROUP_LOAD.md) to check refusals alongside successful latency.
 
 On Linux run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service --test wave_overlap --test wave_failure --test wave_pressure --test wave_integrity --test wave_missing --example wave-load`. Use the [paired release workload](WAVE_LOAD.md) for throughput and [replica bounds](REPLICA_BOUNDS.md) for remaining stress cases.
