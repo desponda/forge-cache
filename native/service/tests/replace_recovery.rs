@@ -210,7 +210,12 @@ async fn replacement_recovery_keeps_the_mask_then_the_published_successor() {
         retired_before
     );
     crash(router);
-    assert_eq!(lab.masked(&envelope, &[&masked]).intent, active.intent);
+    // Publishing the action while masked obligates the new member to
+    // receive both dependencies, including the original owner's seed.
+    assert_eq!(
+        lab.masked(&envelope, &[&seed, &masked]).intent,
+        active.intent
+    );
 
     let candidate = owner(&lab.root, &lab.candidate, lab.ports[RETIRED], true);
     Client::new(&candidate)

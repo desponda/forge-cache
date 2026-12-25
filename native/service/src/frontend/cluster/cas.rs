@@ -6,7 +6,8 @@ use crate::{
         batch_update_blobs_response::Response as WriteItem,
     },
     batch,
-    frontend::{RequestChannel, forward_until},
+    codec::BatchCodec,
+    frontend::{RequestChannel, completion, forward_until},
     parse, scope, status,
 };
 use prost::bytes::Bytes;
@@ -44,6 +45,24 @@ async fn batch_writer(
             ..Default::default()
         },
     ))
+}
+
+async fn replacement_batch(
+    channel: RequestChannel,
+    query: api::BatchUpdateBlobsRequest,
+    until: Instant,
+) -> Result<api::BatchUpdateBlobsResponse, Status> {
+    let call = completion::unary(
+        channel,
+        query,
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+        BatchCodec::default(),
+        8 << 20,
+        |_| malformed(),
+    );
+    forward_until(async { call.await.map(Response::new) }, until)
+        .await
+        .map(Response::into_inner)
 }
 
 fn live_write_expired() -> Status {
@@ -414,17 +433,23 @@ impl Cluster {
                 // Wait before cloning the request body. Local capacity
                 // and deadline failures must not consume an owner omission.
                 let (channel, query) = batch_writer(peer, request, &positions, kind, until).await?;
-                let mut client = channel.into_cas();
-                let call = forward_until(client.batch_update_blobs(query), deadline());
+                let call = async {
+                    if replacement.is_some() && masked.is_some() {
+                        // These replies prove successor copies for writes behind the scan.
+                        let until = until
+                            .ok_or_else(|| Status::internal("missing replacement deadline"))?;
+                        replacement_batch(channel, query, until).await
+                    } else {
+                        let mut client = channel.into_cas();
+                        forward_until(client.batch_update_blobs(query), deadline())
+                            .await
+                            .map(Response::into_inner)
+                    }
+                };
                 let Some(reply) = self.mirror(group, member, &mut skipped, call).await? else {
                     continue;
                 };
-                apply_write_replies(
-                    &positions,
-                    responses,
-                    reply.into_inner().responses,
-                    until.is_some(),
-                )?;
+                apply_write_replies(&positions, responses, reply.responses, until.is_some())?;
                 positions.retain(|&i| responses[i].status.is_none());
             }
             if skipped {
@@ -584,14 +609,8 @@ impl ContentAddressableStorage for Cluster {
                 let positions = &mut groups[group];
                 let (channel, query) =
                     batch_writer(replacement.candidate(), &r, positions, kind, Some(until)).await?;
-                let mut client = channel.into_cas();
-                let reply = forward_until(client.batch_update_blobs(query), until).await?;
-                apply_write_replies(
-                    positions,
-                    &mut responses,
-                    reply.into_inner().responses,
-                    true,
-                )?;
+                let reply = replacement_batch(channel, query, until).await?;
+                apply_write_replies(positions, &mut responses, reply.responses, true)?;
                 positions.retain(|&i| responses[i].status.is_none());
                 route
                     .update_groups(
@@ -840,6 +859,10 @@ impl ContentAddressableStorage for Cluster {
 #[cfg(test)]
 #[path = "cas/live_write_tests.rs"]
 mod live_write_tests;
+
+#[cfg(all(test, not(feature = "guest-lab")))]
+#[path = "cas/replacement_completion_tests.rs"]
+mod replacement_completion_tests;
 
 #[cfg(test)]
 mod tests {
