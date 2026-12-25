@@ -14,6 +14,19 @@ fn mutations(ledger: &Ledger) -> (usize, usize) {
     (ledger.calls.writes.iter().sum(), ledger.calls.committed)
 }
 
+fn assert_original_claim(ledger: &Ledger, placement: i64) {
+    let row = &ledger.rows[FIXTURE_WORKER_KEY];
+    let revision = placement + 1;
+    assert_eq!(
+        (row.created, row.revision, row.version, row.lease),
+        (revision, revision, 1, 0)
+    );
+    assert_eq!(
+        worker_revisions(&row.value, &ledger.fingerprint),
+        (placement, 0)
+    );
+}
+
 #[tokio::test]
 async fn foreground_abandon_loses_to_worker_activation_at_the_compare() {
     let fixture = Fixture::start_two_copy([0; 3]).await;
@@ -21,6 +34,7 @@ async fn foreground_abandon_loses_to_worker_activation_at_the_compare() {
     let active = writer.snapshot(&[]).await.unwrap().epoch;
     let pending = prepare(writer, &active).await;
     let worker = writer.claim(&pending, None).await.unwrap();
+    assert_eq!(worker.0, pending.revision + 1);
     let finished = pending
         .routes
         .finish()
@@ -38,6 +52,7 @@ async fn foreground_abandon_loses_to_worker_activation_at_the_compare() {
     assert_eq!(activated.routes.current.added, [(TARGET, 2)]);
     assert!(activated.routes.next.is_none());
     assert_eq!(activated.routes.aborts, 0);
+    assert_eq!(writer.worker_revision(&activated).await.unwrap(), None);
 
     // An old-route receipt or repair ticket cannot acknowledge these
     // source-only bytes once the active membership has advanced.
@@ -55,6 +70,7 @@ async fn foreground_abandon_loses_to_worker_activation_at_the_compare() {
     assert_eq!(ledger.rows[CONFIG].value, finished);
     assert_eq!(ledger.rows[FIXTURE_DEBT_KEY].revision, active.origin);
     assert!(!ledger.rows.contains_key(&object(FIRST)));
+    assert_original_claim(&ledger, pending.revision);
     ledger.assert_accounting([0; 3]);
 }
 
@@ -121,6 +137,7 @@ async fn lost_foreground_abort_reply_is_confirmed_without_mutation_replay() {
     let active = writer.snapshot(&[]).await.unwrap().epoch;
     let pending = prepare(writer, &active).await;
     let worker = writer.claim(&pending, None).await.unwrap();
+    assert_eq!(worker.0, pending.revision + 1);
     let (attempted, committed) = mutations(&fixture.ledger());
 
     fixture.fault(Fault::LoseReply);
@@ -131,6 +148,7 @@ async fn lost_foreground_abort_reply_is_confirmed_without_mutation_replay() {
     assert!(stopped.routes.current.added.is_empty());
     assert!(stopped.routes.next.is_none());
     assert_eq!(stopped.routes.aborts, 1);
+    assert_eq!(writer.worker_revision(&stopped).await.unwrap(), None);
     {
         let ledger = fixture.ledger();
         assert_eq!(mutations(&ledger), (attempted + 1, committed + 1));
@@ -138,6 +156,7 @@ async fn lost_foreground_abort_reply_is_confirmed_without_mutation_replay() {
         assert_eq!(ledger.rows[CONFIG].version, 3);
         assert_eq!(ledger.rows[CONFIG].value, stopped.bytes);
         assert_eq!(ledger.rows[FIXTURE_DEBT_KEY].revision, active.origin);
+        assert_original_claim(&ledger, pending.revision);
         ledger.assert_accounting([0; 3]);
     }
 
@@ -169,5 +188,6 @@ async fn lost_foreground_abort_reply_is_confirmed_without_mutation_replay() {
     assert_eq!(receipt.revision, ledger.rows[&ticket].revision);
     assert_eq!(receipt.revision, ledger.rows[FIXTURE_DEBT_KEY].revision);
     assert_eq!(ledger.rows[CONFIG].revision, stopped.revision);
+    assert_original_claim(&ledger, pending.revision);
     ledger.assert_accounting([1, 0, 0]);
 }
