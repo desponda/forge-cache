@@ -90,7 +90,8 @@ fn field<'a>(text: &'a str, name: &str) -> Result<&'a str> {
     let mut values = text
         .lines()
         .filter_map(|line| line.split_once(':'))
-        .filter_map(|(key, value)| (key == name).then(|| value.trim()));
+        .filter(|(key, _)| *key == name)
+        .map(|(_, value)| value.trim());
     let value = values
         .next()
         .ok_or_else(|| format!("missing procfs {name}"))?;

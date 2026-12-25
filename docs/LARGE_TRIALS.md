@@ -18,6 +18,21 @@ Each input is limited to 256 KiB and each line to 16 KiB. The reader requires di
 
 ## Read the evidence
 
+The saved comparison used these executable SHA-256 digests, checked
+across all six staged driver directories and all three pairs of owners.
+
+| Executable | SHA-256 |
+| --- | --- |
+| Driver | `df7f509e68bb31058986ec0b01e405451b81bae724157f2e8f1f9662ce3dd901` |
+| Control | `c2768819456dec6adf1fca6dee9f995105a985d6f14a70378b218c035e47a9c5` |
+| Candidate | `f23c1fc764c339e8c02f61db463c355b7d70fbbfbcf646b3e53bee5799eebff6` |
+
+The launcher supplied run order, fresh virtual disks, memory and CPU
+settings. The saved receipts cannot independently confirm those details,
+boot identity or the signal that stopped the first owner. The current
+supervisor requires a reaped SIGKILL before the strict reopen check.
+Keep the earlier results as process cost and verified reopen evidence.
+
 - Each pair contains both raw case results and signed candidate-minus-baseline deltas for phase elapsed time and available process I/O fields. Positive elapsed deltas are slower. Unavailable counters remain `null` and zero remains zero. A signed I/O delta below the JSON signed 64-bit range is rendered as a decimal string. The tool emits no comparison for mismatched inputs and uses no ratios.
 - `logical_bytes` is the payload the driver sent or verified. `rchar` and `wchar` count bytes through process I/O calls. The task's `read_bytes`, `write_bytes` and `cancelled_write_bytes` are separate process counters. Keep all three and do not subtract cancellations to infer net writes. The report cannot attribute `rchar` to scratch, payload or index files. Use per-file tracing or an instrumented byte-count fixture for that claim.
 - A pair must include a labeled guest disk window on both arms or neither. Each window uses one `FORGE_BLOCK_STAT_BEFORE=DEVICE` line before the workload header and one `FORGE_BLOCK_STAT_AFTER=DEVICE` line before the exit marker, after the final case. Each device name is followed by a space and the 17 counters from that dedicated device's Linux `/sys/class/block/DEVICE/stat`. Use the same device for both samples. The reader retains both rows and converts sector deltas to 512-byte units. The counters cover the whole guest device across the invocation, including starts and reopens. Report them separately from per-process and per-phase figures. They do not establish host device traffic or device amplification. Historical 17-number rows with no device label are retained as raw rows without conversion. Only labeled rows count toward the required device window.

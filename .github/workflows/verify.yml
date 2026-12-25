@@ -73,7 +73,7 @@ jobs:
           timeout -k 5 30 target/debug/examples/guest-cost-replay target/debug/examples/disk-deltas target/debug/examples/guest-usage target/debug/examples/guest-cost target/debug/examples/guest-summary
           cargo run --locked --offline --example guest-k3s-audit
           cargo build --locked
-          cargo test --locked --offline --example bazel-evidence --example ram-load --example forge-verify --example image-contract --example dependency-check
+          cargo test --locked --offline --example bazel-evidence --example ram-load --example streamed-owner-cost --example large-trials --example forge-verify --example image-contract --example dependency-check
           cargo run --locked --offline --example dependency-check -- Cargo.toml
           cargo build --locked --offline --example bazel-evidence --example forge-verify
           target/debug/examples/forge-verify context --check-only

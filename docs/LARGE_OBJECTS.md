@@ -130,7 +130,10 @@ configured quota.
 
 During serving, a failure writing or syncing the segment, or an
 unpublished suffix from interrupted admission, blocks further appends
-until reopen. redb I/O failures during index mutation fence the index
+until reopen. After an append failure, verified reads can still use
+immutable chunks within the indexed prefix that preceded the failed
+append. A failed or unavailable index still prevents a read.
+redb I/O failures during index mutation fence the index
 and request a restart, including errors before commit. An interrupted
 RPC can still have committed. Check the ledger after strict reopen
 before retrying.
@@ -153,14 +156,17 @@ On Linux, use the focused repository tests with cached dependencies.
 CARGO_BUILD_JOBS=1 cargo test --offline --locked \
   --manifest-path native/service/Cargo.toml \
   --test large_profile --test streamed_limits --test streamed_artifacts \
-  --test large_output --test large_interrupted
+  --test large_output --test large_interrupted --test large_boundaries \
+  --test large_proxy_cap
 CARGO_BUILD_JOBS=1 cargo test --offline --locked \
   --manifest-path native/service/Cargo.toml --lib large_
 ```
 
 `large_profile` checks startup capabilities, the batch boundary,
 incompatible settings and exact small-blob readback after strict
-reopen. `streamed_limits` exercises the default upload limit, two
+reopen. `large_boundaries` resets a finished upload before end of stream and
+`large_proxy_cap` checks the smaller frontend envelope.
+`streamed_limits` exercises the default upload limit, two
 staging slots and cancellation. `streamed_artifacts` includes a
 64 MiB plus 37 byte fixture with duplicate admission, malformed and
 interrupted streams, exact range reads and process restart after an

@@ -34,7 +34,7 @@ Each phase records client elapsed nanoseconds, logical bytes sent or verified, s
 
 ## Matched one-pass staging results
 
-Three pairs compared release musl owners from control `cde988d` and candidate `1bf7a11`, all driven by the same release `streamed-owner-cost-v1` executable from `1bf7a11`. Each invocation used a fresh local ARM64 Virtualization.framework guest with four vCPUs, 4 GiB RAM, a 768 MiB ext4 volume and Linux `7.3.9-0-virt`. Run order was control, candidate, candidate, control, control, candidate. Each run completed all four cases. The driver checked exact acknowledgements, duplicate and replay without segment growth, range bytes, and full readback after a kill and strict reopen. [Reproduction and guest block accounting](LARGE_TRIALS.md#reproduce-the-one-pass-comparison)
+Three pairs compared release musl owners from control `cde988d` and candidate `1bf7a11`, all driven by the same release `streamed-owner-cost-v1` executable from `1bf7a11`. Each invocation used a fresh local ARM64 Virtualization.framework guest with four vCPUs, 4 GiB RAM, a 768 MiB ext4 volume and Linux `7.3.9-0-virt`. Run order was control, candidate, candidate, control, control, candidate. Each run completed all four cases. The driver checked exact acknowledgements, duplicate and replay without segment growth, range bytes, and full readback after strict reopen. These historical runs requested a kill but did not verify its exit signal. [Reproduction and guest block accounting](LARGE_TRIALS.md#reproduce-the-one-pass-comparison)
 
 Elapsed time is in milliseconds as median [min, max]. The final column gives the median and range of `100 × (candidate − control) / control` calculated within each pair. Negative values indicate shorter elapsed times.
 

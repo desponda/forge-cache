@@ -149,16 +149,30 @@ impl Server {
     }
 
     pub async fn stop(mut self) -> Result<()> {
-        // A child that exits between kill and try_wait is already safe to reap.
-        let _ = self.process.kill();
-        timeout(REAP_TIMEOUT, async {
-            while self.process.try_wait()?.is_none() {
+        // A normal exit cannot establish recovery after abrupt process loss.
+        self.running()?;
+        self.process.kill()?;
+        let status = timeout(REAP_TIMEOUT, async {
+            loop {
+                if let Some(status) = self.process.try_wait()? {
+                    return Ok::<_, io::Error>(status);
+                }
                 sleep(REAP_POLL).await;
             }
-            Ok::<_, io::Error>(())
         })
         .await
         .map_err(|_| io::Error::other("benchmark child reap deadline expired"))??;
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if status.signal() != Some(9) {
+                return Err(format!("expected SIGKILL, got {status}").into());
+            }
+        }
+        #[cfg(not(unix))]
+        if status.success() {
+            return Err("benchmark child exited successfully before interruption".into());
+        }
         Ok(())
     }
 }
@@ -463,6 +477,26 @@ mod tests {
         }
         server.running().unwrap();
         (server, path)
+    }
+
+    #[tokio::test]
+    async fn a_normal_child_exit_is_not_a_benchmark_kill() {
+        let (mut server, path) = running_child();
+        // EOF lets the child exit cleanly before the requested interruption.
+        drop(server.process.stdin.take());
+        let status = timeout(REAP_TIMEOUT, async {
+            loop {
+                if let Some(status) = server.process.try_wait().unwrap() {
+                    return status;
+                }
+                sleep(REAP_POLL).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(status.success());
+        assert!(server.stop().await.is_err());
+        assert!(!path.exists());
     }
 
     #[tokio::test]

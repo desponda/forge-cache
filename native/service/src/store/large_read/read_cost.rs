@@ -28,7 +28,12 @@ fn counts_cross_boundary_reads_before_corruption_and_after_repair() {
         let mut store = Store::open_large(&dir.0, 32 << 20, 4, 128, false).unwrap();
         let mut data = vec![7; SIZE];
         if !repeated {
-            for (i, chunk) in data[..SIZE - 1].chunks_exact_mut(MAX_CHUNK).enumerate() {
+            for (i, chunk) in data[..SIZE - 1]
+                .as_chunks_mut::<MAX_CHUNK>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
                 chunk[0] = i as u8;
             }
         }

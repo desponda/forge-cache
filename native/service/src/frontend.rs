@@ -249,12 +249,13 @@ impl Capabilities for Frontend {
         &self,
         request: Request<api::GetCapabilitiesRequest>,
     ) -> Result<Response<api::ServerCapabilities>, Status> {
-        let mut reply = self.forward(
-            CapabilitiesClient::new(self.unary_channel()?)
-                .max_decoding_message_size(4096)
-                .get_capabilities(request.into_inner()),
-        )
-        .await?;
+        let mut reply = self
+            .forward(
+                CapabilitiesClient::new(self.unary_channel()?)
+                    .max_decoding_message_size(4096)
+                    .get_capabilities(request.into_inner()),
+            )
+            .await?;
         cap_upload_size(reply.get_mut());
         Ok(reply)
     }

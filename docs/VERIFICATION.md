@@ -188,6 +188,13 @@ Each 64 MiB store gets 16 warmup PUT/GET pairs, then 128 distinct 60 KiB PUTs ea
 
 ## Rust REAPI service
 
+For a dedicated owner, run the [large upload tests](LARGE_OBJECTS.md#verification)
+and the [direct cost driver](STREAMED_OWNER_COST.md). Include the live
+file-size fault in `large_interrupted`. After a later append fails, require
+exact readback, action lookup and status for the earlier large object, no
+publication of the interrupted upload and rejection of a new write that
+could reuse every stored chunk. Separately test recovery after process loss.
+
 On Linux with Rust 1.89 or newer, run from the repository root. Leave the inventory port unset for fixtures that parse a single gRPC address at startup.
 
     unset FORGE_INVENTORY_PORT FORGE_TRACK_OWNERS FORGE_RETENTION

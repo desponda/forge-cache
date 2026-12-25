@@ -47,10 +47,10 @@ impl Store {
             ));
         }
         self.require_large_append_only()?;
-        let Some(locations) = self.large_locations(key, size as usize)? else {
+        let Some((locations, committed_end)) = self.large_locations(key, size as usize)? else {
             return Ok(None);
         };
-        let reader = self.payload.reader()?;
+        let reader = self.payload.committed_reader(committed_end)?;
         let mut whole = Sha256::new();
         let mut runs = locations.chunk_by(|left, right| left == right).peekable();
         while let Some(run) = runs.next() {
@@ -85,7 +85,7 @@ impl Store {
         }))
     }
 
-    fn large_locations(&self, key: Key, size: usize) -> io::Result<Option<Vec<Location>>> {
+    fn large_locations(&self, key: Key, size: usize) -> io::Result<Option<(Vec<Location>, u64)>> {
         let tx = self.index()?.begin_read().map_err(Error::other)?;
         let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
         let Some(record) = objects.get(&key).map_err(Error::other)? else {
@@ -139,7 +139,7 @@ impl Store {
         if remaining != 0 {
             return Err(corrupt());
         }
-        Ok(Some(locations))
+        Ok(Some((locations, committed_end)))
     }
 }
 
