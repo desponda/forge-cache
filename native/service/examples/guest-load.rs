@@ -4,6 +4,8 @@
 //! two-group placement after cutover; it does not accept dual-assignment state.
 //! Audit new-only traffic on groups 0 and 1. For pre-existing data, use group
 //! 1 to check moved copies and `verify` on old owners to require full retention.
+//! With `guest-lab`, `verify-owner PORT FIRST COUNT` reads one owner on the
+//! first private triple from its corresponding router guest link.
 #![forbid(unsafe_code)]
 
 #[path = "guest-load/audit_append.rs"]
@@ -32,6 +34,7 @@ use sha2::{Digest as _, Sha256};
 use std::{
     collections::HashMap,
     env,
+    net::Ipv4Addr,
     time::{Duration, Instant},
 };
 use tokio::time::{Instant as Deadline, timeout_at};
@@ -120,6 +123,26 @@ impl Options {
             count,
         })
     }
+}
+
+#[cfg(feature = "guest-lab")]
+fn verify_owner_options(args: &[&str]) -> Result<(Options, Ipv4Addr, Ipv4Addr)> {
+    const USAGE: &str = "guest-load verify-owner PORT FIRST COUNT (PORT 19101, 19102 or 19103)";
+    let [port, first, count] = args else {
+        return Err(USAGE.into());
+    };
+    let options = Options::parse(&["verify", port, first, count])?;
+    let (owner, router) = match options.port {
+        19101 => (2, 1),
+        19102 => (6, 5),
+        19103 => (10, 9),
+        _ => return Err(USAGE.into()),
+    };
+    Ok((
+        options,
+        Ipv4Addr::new(192, 0, 2, owner),
+        Ipv4Addr::new(192, 0, 2, router),
+    ))
 }
 
 struct Blob {
@@ -352,12 +375,13 @@ fn percentile_ms(sorted: &[Duration], percentile: usize) -> f64 {
     sorted[rank - 1].as_secs_f64() * 1000.0
 }
 
-async fn run(options: Options) -> Result<()> {
+async fn run(options: Options, address: Ipv4Addr, source: Option<Ipv4Addr>) -> Result<()> {
     let append = match options.mode {
         Mode::AuditAppend(shard) => Some(audit_append::Plan::new(shard.group, shard.weight)?),
         _ => None,
     };
-    let endpoint = Endpoint::from_shared(format!("http://127.0.0.1:{}", options.port))?
+    let endpoint = Endpoint::from_shared(format!("http://{address}:{}", options.port))?
+        .local_address(source.map(Into::into))
         .connect_timeout(CONNECT_TIMEOUT);
     let channel = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect()).await??;
     let mut client = Client::new(channel)
@@ -452,6 +476,15 @@ async fn run(options: Options) -> Result<()> {
     Ok(())
 }
 
+async fn run_single(args: &[&str]) -> Result<()> {
+    #[cfg(feature = "guest-lab")]
+    if let ["verify-owner", tail @ ..] = args {
+        let (options, owner, router) = verify_owner_options(tail)?;
+        return run(options, owner, Some(router)).await;
+    }
+    run(Options::parse(args)?, Ipv4Addr::LOCALHOST, None).await
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
     let mut source = env::args().skip(1);
@@ -466,10 +499,7 @@ async fn main() -> std::process::ExitCode {
     } else if let ["route", tail @ ..] = args.as_slice() {
         routing::run(tail, source.next().is_some()).await
     } else {
-        match Options::parse(&args) {
-            Ok(options) => run(options).await,
-            Err(error) => Err(error),
-        }
+        run_single(&args).await
     };
     if let Err(error) = result {
         eprintln!("guest-load: {error}");
@@ -505,6 +535,57 @@ mod tests {
             assert!(Options::parse(&args).is_err());
         }
         assert!(Options::parse(&["seed", "1", "0", "1", "extra"]).is_err());
+    }
+
+    #[cfg(feature = "guest-lab")]
+    #[test]
+    fn verify_owner_selects_only_the_fixed_first_triple_and_reads() {
+        for (port, owner, router) in [
+            ("19101", "192.0.2.2", "192.0.2.1"),
+            ("19102", "192.0.2.6", "192.0.2.5"),
+            ("19103", "192.0.2.10", "192.0.2.9"),
+        ] {
+            let (direct, address, source) = verify_owner_options(&[port, "1024", "19"]).unwrap();
+            assert_eq!(
+                (direct.mode, direct.port, direct.first, direct.count),
+                (Mode::Verify, port.parse().unwrap(), 1024, 19)
+            );
+            assert_eq!(address.to_string(), owner);
+            assert_eq!(source.to_string(), router);
+        }
+        for args in [
+            ["19100", "0", "1"],
+            ["19104", "0", "1"],
+            ["192.0.2.2:19101", "0", "1"],
+            ["19101", "0", "0"],
+            ["19101", "0", "1048577"],
+            ["19101", "18446744073709551615", "2"],
+        ] {
+            assert!(verify_owner_options(&args).is_err(), "accepted {args:?}");
+        }
+        assert!(verify_owner_options(&["19101", "0"]).is_err());
+        assert!(verify_owner_options(&["19101", "0", "1", "seed"]).is_err());
+    }
+
+    #[test]
+    fn existing_parser_keeps_direct_owner_out_of_other_modes() {
+        let seed = Options::parse(&["seed", "19101", "0", "1"]).unwrap();
+        assert_eq!((seed.mode, seed.port), (Mode::Seed, 19101));
+        let verify = Options::parse(&["verify", "19101", "0", "1"]).unwrap();
+        assert_eq!((verify.mode, verify.port), (Mode::Verify, 19101));
+        assert!(Options::parse(&["verify-owner", "19101", "0", "1"]).is_err());
+    }
+
+    #[cfg(not(feature = "guest-lab"))]
+    #[tokio::test]
+    async fn verify_owner_is_unavailable_without_guest_lab() {
+        assert_eq!(
+            run_single(&["verify-owner", "19101", "0", "1"])
+                .await
+                .unwrap_err()
+                .to_string(),
+            USAGE
+        );
     }
 
     #[test]
