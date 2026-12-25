@@ -3,6 +3,7 @@
 mod actions;
 mod cas;
 mod catalog;
+pub(crate) use catalog::growth::grow as quorum_grow;
 pub(crate) use catalog::{init as quorum_init, run as quorum_router};
 mod debt_wire;
 mod edge_repair;

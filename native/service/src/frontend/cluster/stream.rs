@@ -442,14 +442,16 @@ impl ByteStream for Cluster {
         if let Some(catalog) = self.catalog() {
             catalog.require(&[(range.key, range.size)]).await?;
         }
-        let permit = self.stream_permit().await?;
+        let (view, _) = self.routed()?;
+        let route = view.as_ref();
+        let permit = route.stream_permit().await?;
         let deadline = Instant::now() + OWNER_TIMEOUT;
-        let budget = self.early_fallback.then_some(FIRST_FRAME_BUDGET);
+        let budget = route.early_fallback.then_some(FIRST_FRAME_BUDGET);
         if range.size > OBJECT_LIMIT as u64 {
             return Err(Status::not_found("blob exceeds owner limit"));
         }
-        let plan = self.proofs.streaming(&range);
-        let bytes = self.fetch_verified(&plan, budget).await?;
+        let plan = route.proofs.streaming(&range);
+        let bytes = route.fetch_verified(&plan, budget).await?;
         let base = plan.offset + plan.retain.start;
         let mut data =
             Bytes::from(bytes).slice(range.start as usize - base..range.end as usize - base);
@@ -493,31 +495,34 @@ impl ByteStream for Cluster {
             bytes,
             _transfer: permit,
         });
+        let (view, revision) = self.routed()?;
+        let route = view.as_ref();
         // Both placements borrow the same upload and its transfer lease.
         // A target failure may use the original quorum only after rollback wins.
-        if let Some(target) = self.destination()
-            && target.shard(&key) != self.shard(&key)
+        if let Some(target) = route.destination()
+            && target.shard(&key) != route.shard(&key)
         {
             let until = Instant::now() + PEER_TIMEOUT;
             live_write(until, async {
                 // Time each peer against one midpoint. Timing out the
                 // whole wave can discard a completed integrity failure
                 // while a different destination is still silent.
-                let end = self.destination_deadline(until);
-                self.resolve_destination(
+                let end = route.destination_deadline(until);
+                route.resolve_destination(
                     target.write_upload(key, &name, &payload, Some(end)).await,
                 )?;
-                self.write_upload(key, &name, &payload, Some(until)).await
+                route.write_upload(key, &name, &payload, Some(until)).await
             })
             .await?;
         } else {
-            self.write_upload(key, &name, &payload, None).await?;
+            route.write_upload(key, &name, &payload, None).await?;
         }
         // Each HTTP/2 body retains its own reference until drained. Once
         // the owners replied, metadata I/O needs only the digest and size.
         drop(payload);
         if let Some(catalog) = publication {
-            catalog.publish(&receipt).await?;
+            self.publish_routed(catalog, route, revision, &receipt)
+                .await?;
         }
         Ok(Response::new(WriteResponse { committed_size }))
     }
@@ -528,25 +533,30 @@ impl ByteStream for Cluster {
     ) -> Result<Response<QueryWriteStatusResponse>, Status> {
         let request = request.into_inner();
         let (key, size) = resource(&request.resource_name, true)?;
-        if let Some(catalog) = self.catalog() {
-            // A receipt gates visibility. An offline eviction can remove a
-            // physical copy without changing any pinned owner identity.
-            // Require the same current owner status as a strict upload.
-            catalog.require(&[(key, size)]).await?;
-        }
-        let group = self.shard(&key);
-        if let Some(target) = self.destination()
+        let receipt = if let Some(catalog) = self.catalog() {
+            Some(catalog.receipt_revision(key, size).await?)
+        } else {
+            None
+        };
+        let (view, revision) = self.routed()?;
+        let route = view.as_ref();
+        let group = route.shard(&key);
+        // Before the walker reaches an existing receipt, only its current
+        // triple is authoritative. Always check that triple. New receipts
+        // and unfenced local uploads also require the moving destination.
+        if let Some(target) = route.destination()
+            && receipt.is_none_or(|created| created > revision)
             && target.shard(&key) != group
         {
             // A cancelled pre-transition upload can finish on the old
             // owners after the growth inventory has passed its digest.
             let until = Instant::now() + PEER_TIMEOUT;
             live_lookup(until, async {
-                let omitted = self
+                let omitted = route
                     .upload_status_omitted(group, request.clone(), size, false)
                     .await?;
-                if (omitted && !self.repair_pending(key, size).await?)
-                    || self.resolve_destination(
+                if (omitted && !route.repair_pending(key, size).await?)
+                    || route.resolve_destination(
                         target
                             .upload_status_omitted(target.shard(&key), request, size, true)
                             .await,
@@ -557,10 +567,10 @@ impl ByteStream for Cluster {
                 Ok(())
             })
             .await?;
-        } else if self
+        } else if route
             .upload_status_omitted(group, request, size, false)
             .await?
-            && !self.repair_pending(key, size).await?
+            && !route.repair_pending(key, size).await?
         {
             // Two owner commits can outlive a cancelled request whose
             // repair transaction never committed. A query is read-only.

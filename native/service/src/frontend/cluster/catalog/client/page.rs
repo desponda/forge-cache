@@ -3,7 +3,7 @@ use super::super::{CONFIG, wire::*};
 use super::{LIMIT, checked_header, invalid, valid_entry};
 use tonic::Status;
 
-const PREFIX: &[u8] = b"/forge/v1/b/";
+const PREFIX: &[u8] = super::super::record::OBJECT_PREFIX;
 const END: &[u8] = b"/forge/v1/b0";
 const KEY_BYTES: usize = PREFIX.len() + 32 + size_of::<u64>();
 // Version byte and checksum, followed by a 32-byte catalog fingerprint.

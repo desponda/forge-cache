@@ -108,8 +108,8 @@ impl Op {
 
 #[derive(Clone, Message)]
 pub(super) struct Compare {
-    // The omitted result is EQUAL. The chosen target must agree with
-    // the populated member of the target union, including zero values.
+    #[prost(int32, tag = "1")]
+    result: i32,
     #[prost(int32, tag = "2")]
     target: i32,
     #[prost(bytes = "vec", tag = "3")]
@@ -129,8 +129,16 @@ enum Target {
 }
 
 impl Compare {
+    /// EtcD GREATER tests the version against zero, even for missing rows.
+    pub fn exists(key: &[u8]) -> Self {
+        Self {
+            result: 1,
+            ..Self::missing(key)
+        }
+    }
     pub fn missing(key: &[u8]) -> Self {
         Self {
+            result: 0,
             target: 0,
             key: key.to_vec(),
             operand: Some(Target::Version(0)),
@@ -138,6 +146,7 @@ impl Compare {
     }
     pub fn revision(key: &[u8], rev: i64) -> Self {
         Self {
+            result: 0,
             target: 2,
             key: key.to_vec(),
             operand: Some(Target::Modified(rev)),
@@ -145,6 +154,7 @@ impl Compare {
     }
     pub fn value(key: &[u8], bytes: &[u8]) -> Self {
         Self {
+            result: 0,
             target: 3,
             key: key.to_vec(),
             operand: Some(Target::Value(bytes.to_vec())),
