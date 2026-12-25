@@ -6,6 +6,8 @@ mod cost_verify;
 mod dashboard;
 #[cfg(target_os = "linux")]
 mod direct;
+#[path = "../support/evidence_json.rs"]
+mod evidence_json;
 #[cfg(target_os = "linux")]
 mod codec {
     pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
@@ -36,6 +38,10 @@ mod replacement;
 mod rolling;
 #[cfg(unix)]
 mod runner;
+#[cfg(unix)]
+mod tree_fixture;
+#[cfg(target_os = "linux")]
+mod tree_runner;
 
 use std::borrow::Borrow;
 use std::path::Path;
@@ -47,8 +53,11 @@ const USAGE: &str = concat!(
     "bazel-evidence cost-fixture ROOT\n",
     "bazel-evidence cost-edit ROOT\n",
     "bazel-evidence cost-verify ROOT control|cold|warm|edit|reopen\n",
+    "bazel-evidence tree-fixture ROOT\n",
+    "bazel-evidence tree-edit ROOT\n",
+    "bazel-evidence tree-verify ROOT control|cold|warm|edit|reopen\n",
     "bazel-evidence run FORGE_SERVICE BAZEL [--jobs=1|--jobs=3] ",
-    "[--cluster|--rolling-restart|--weighted-growth|--live-growth|--rebuild]",
+    "[--cluster|--rolling-restart|--weighted-growth|--live-growth|--rebuild|--tree-outputs|--tree-shards]",
 );
 
 #[cfg(unix)]
@@ -73,13 +82,21 @@ fn parse_run_options(args: &[String]) -> evidence::Result<(u8, runner::Mode)> {
             "--weighted-growth" => Mode::WeightedGrowth,
             "--live-growth" => Mode::LiveGrowth,
             "--rebuild" => Mode::Rebuild,
+            "--tree-outputs" => Mode::TreeOutputs,
+            "--tree-shards" => Mode::TreeShards,
             _ => return Err(USAGE.into()),
         };
         if mode.replace(scenario).is_some() {
             return Err("specify at most one replay mode".into());
         }
     }
-    Ok((jobs.unwrap_or(3), mode.unwrap_or(Mode::Standalone)))
+    let mode = mode.unwrap_or(Mode::Standalone);
+    let default_jobs = if matches!(mode, Mode::TreeOutputs | Mode::TreeShards) {
+        1
+    } else {
+        3
+    };
+    Ok((jobs.unwrap_or(default_jobs), mode))
 }
 
 fn run(args: &[String]) -> evidence::Result<()> {
@@ -88,6 +105,19 @@ fn run(args: &[String]) -> evidence::Result<()> {
         [command, root] if command == "cost-edit" => cost_fixture::edit(Path::new(root)),
         [command, root, phase] if command == "cost-verify" => {
             print_report(phase, cost_verify::verify(Path::new(root), phase)?);
+            Ok(())
+        }
+        #[cfg(unix)]
+        [command, root] if command == "tree-fixture" => {
+            tree_fixture::fixture(Path::new(root)).map_err(|error| error.to_string())
+        }
+        #[cfg(unix)]
+        [command, root] if command == "tree-edit" => {
+            tree_fixture::edit(Path::new(root)).map_err(|error| error.to_string())
+        }
+        #[cfg(unix)]
+        [command, root, phase] if command == "tree-verify" => {
+            print_report(phase, tree_fixture::verify(Path::new(root), phase)?);
             Ok(())
         }
         [command, root] if command == "fixture" => evidence::create_fixture(Path::new(root)),

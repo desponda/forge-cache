@@ -22,7 +22,7 @@ On Linux ARM64 the digest library selects CPU acceleration at runtime.
 Cross builds need a target assembler and archiver. See the [build notes and
 owner measurements](docs/ARM_OWNER.md).
 
-Use `bazel build --remote_cache=grpc://127.0.0.1:9092 //...` for trusted builds. The Rust server supports batch CAS, ByteStream and ActionCache for file outputs. [Verification](docs/VERIFICATION.md#rust-reapi-service) covers cold builds, remote hits, edited inputs and restart. Blobs are limited to 16 MiB. Directory outputs and a persistent Bazel HTTP cache remain open.
+Use `bazel build --remote_cache=grpc://127.0.0.1:9092 //...` for trusted builds. The Rust server supports batch CAS, ByteStream and ActionCache for file outputs. [Verification](docs/VERIFICATION.md#rust-reapi-service) covers cold builds, remote hits, edited inputs and restart. The default blob limit is 16 MiB. For actions that produce nested directories, follow the [directory-output guide](docs/DIRECTORY_OUTPUTS.md) before setting `FORGE_DIRECTORY_OUTPUTS=1`. The first stored Tree result changes which binaries can reopen the action store. Persistent Bazel HTTP caching remains open.
 
 By default the owner rejects writes at capacity. For experiments on a disposable cache, set `FORGE_RETENTION=second-chance` or `FORGE_RETENTION=fifo` on the owner. This enables [automatic CAS eviction](docs/decisions/0005-offline-eviction.md#opt-in-owner-retention) and a full startup audit. Previously uploaded blobs without direct action dependencies can disappear. Leave it unset to disable eviction.
 

@@ -43,6 +43,15 @@ For [volume recovery](VOLUME_RECOVERY.md), verify the external mount identity an
 
 ## Data contract
 
+Enable [directory publication](DIRECTORY_OUTPUTS.md) only after upgrading
+every action reader, writer and maintenance tool. Keep a consistent backup
+of the old deployment for rollback. Turning the setting off preserves the
+new records and the store format marker. Require a cold restart with no
+uploads, exact materialized files, mode checks, a missing child and a
+damaged replica drill. Verify both descriptors and descendants across
+placement changes. A single-host replay leaves independent-host recovery
+and tail latency under load open.
+
 Measure [successful refills](REFILL_COST.md), [capacity refusals](REFUSAL_COST.md) and [mixed churn](RETENTION_COST.md) separately. Require identical admission outcomes and exact surviving data after reopen. A committed eviction can survive an interrupted refill.
 
 For a [resumed growth pass](GROWTH_RESUME.md), verify saved cursor use and foreground progress during actual copy windows. Audit every destination before publication. Measure the full interruption through the first verified routed read. Test fresh writes to moving and stationary buckets.

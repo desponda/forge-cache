@@ -110,6 +110,9 @@ mod presence;
 mod range_tests;
 mod retention;
 mod retention_metrics;
+#[cfg(test)]
+#[path = "store/tests/tree_marker.rs"]
+mod tree_marker;
 pub use debt::{RepairCount, RepairReader, RepairSnapshot};
 pub use large_read::LargeRead;
 pub use presence::PresenceIndex;
@@ -841,7 +844,12 @@ impl Store {
         }
         // Exclusive ownership makes this verified read stable until commit.
         let old = self.get_action(key, size)?;
-        if old.as_deref() == Some(data) {
+        let marker = if matches!(crate::action_record::split(data), Ok((_, Some(_)))) {
+            member::missing_tree_marker(&self.index()?.begin_read().map_err(Error::other)?)?
+        } else {
+            None
+        };
+        if old.as_deref() == Some(data) && marker.is_none() {
             return Ok(());
         }
         self.check_space(|| (0, data.len() as u64))?;
@@ -889,6 +897,10 @@ impl Store {
             usage.insert(1, (count, bytes)).map_err(Error::other)?;
             bytes
         };
+        if let Some(id) = marker {
+            // Format, action and usage become visible at the same durable commit.
+            member::stage_tree_marker(&tx, id)?;
+        }
         let mut owners = self.owners.take();
         self.commit(tx)?;
         if let Some(owners) = &mut owners {
