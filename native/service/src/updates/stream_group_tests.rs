@@ -48,7 +48,12 @@ async fn queued(cache: &Cache, count: usize) {
 }
 
 fn queue_len(cache: &Cache) -> Option<usize> {
-    cache.updates.0.try_lock().ok().map(|jobs| jobs.len())
+    cache
+        .updates
+        .pending
+        .try_lock()
+        .ok()
+        .map(|pending| pending.jobs.len())
 }
 
 async fn wait_for(ready: impl Fn() -> bool) {
@@ -199,7 +204,7 @@ fn completed_stream_reply_survives_an_unrelated_later_writer_panic() {
         input.prevalidate();
         let (cancel, alive) = oneshot::channel();
         let (notify, answer) = oneshot::channel();
-        queue.0.lock().unwrap().push_back(Job {
+        queue.pending.lock().unwrap().jobs.push_back(Job {
             kind: Kind::Stream,
             enqueued: None,
             items: vec![input],
@@ -213,7 +218,7 @@ fn completed_stream_reply_survives_an_unrelated_later_writer_panic() {
     let reply = queue.wait(&store, &mut drainer).unwrap();
     assert!(matches!(reply.as_slice(), [Ok(())]));
     assert_eq!(queue.stream_groups(), 1);
-    assert!(queue.0.lock().unwrap().is_empty());
+    assert!(queue.pending.lock().unwrap().jobs.is_empty());
 
     // A subsequent, unrelated writer poisons the lock before the first
     // caller gets scheduled to consume its already completed reply.

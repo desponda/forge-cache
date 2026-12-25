@@ -71,7 +71,10 @@ fn first_full_wave_preserves_four_independent_replacement_budgets() {
         }));
     }
     wait_until("first wave did not queue", || {
-        queue.0.try_lock().is_ok_and(|jobs| jobs.len() == 4)
+        queue
+            .pending
+            .try_lock()
+            .is_ok_and(|pending| pending.jobs.len() == 4)
     });
     assert_eq!(uploads.snapshot().queued, 0);
     drop(reader);

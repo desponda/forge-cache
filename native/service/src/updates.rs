@@ -3,7 +3,7 @@ use crate::{BATCH, Backend, storage_error};
 use forge_service::store::BatchInput;
 use std::collections::VecDeque;
 use std::io;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Instant;
 use tokio::sync::oneshot;
 use tonic::Status;
@@ -24,11 +24,32 @@ struct Job {
 }
 
 #[derive(Default)]
-pub(crate) struct Queue(
-    Mutex<VecDeque<Job>>,
-    Option<Arc<Uploads>>,
-    #[cfg(test)] std::sync::atomic::AtomicUsize,
-);
+struct Pending {
+    jobs: VecDeque<Job>,
+    draining: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Queue {
+    pending: Mutex<Pending>,
+    changed: Condvar,
+    metrics: Option<Arc<Uploads>>,
+    #[cfg(test)]
+    groups: std::sync::atomic::AtomicUsize,
+}
+
+// Give the next FIFO prefix a dispatcher even if the previous writer
+// panicked. A poisoned store will then reject all remaining work.
+struct Turn<'a>(&'a Queue);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.0.pending.lock().unwrap_or_else(|err| err.into_inner());
+        pending.draining = false;
+        drop(pending);
+        self.0.changed.notify_all();
+    }
+}
 
 fn cancelled() -> Status {
     Status::cancelled("client disconnected")
@@ -47,12 +68,10 @@ fn check_reply(result: io::Result<Vec<io::Result<()>>>, count: usize) -> Reply {
 
 impl Queue {
     pub fn observed(metrics: Arc<Uploads>) -> Self {
-        Self(
-            Mutex::default(),
-            Some(metrics),
-            #[cfg(test)]
-            Default::default(),
-        )
+        Self {
+            metrics: Some(metrics),
+            ..Self::default()
+        }
     }
 
     fn flush<'a>(
@@ -78,7 +97,7 @@ impl Queue {
         count: usize,
         write: impl FnOnce() -> io::Result<Vec<io::Result<()>>>,
     ) -> Reply {
-        let Some(metrics) = &self.1 else {
+        let Some(metrics) = &self.metrics else {
             return check_reply(write(), count);
         };
         let start = Instant::now();
@@ -123,11 +142,11 @@ impl Queue {
         cancel: oneshot::Sender<()>,
         kind: Kind,
     ) -> Reply {
-        let mut queue = self.0.lock().map_err(|_| unavailable())?;
-        if queue.is_empty()
+        let mut pending = self.pending.lock().map_err(|_| unavailable())?;
+        if pending.jobs.is_empty()
             && let Ok(mut db) = store.try_write()
         {
-            drop(queue);
+            drop(pending);
             if cancel.is_closed() {
                 return Err(cancelled());
             }
@@ -137,31 +156,44 @@ impl Queue {
             return self.flush(&mut db, items.iter(), &[]);
         }
         let (notify, mut answer) = oneshot::channel();
-        queue.push_back(Job {
+        pending.jobs.push_back(Job {
             kind,
-            enqueued: self.1.as_ref().map(|_| Instant::now()),
+            enqueued: self.metrics.as_ref().map(|_| Instant::now()),
             items,
             cancel,
             notify,
         });
-        drop(queue);
+        drop(pending);
         self.wait(store, &mut answer)
     }
 
-    // Each blocking caller may drain the oldest FIFO prefix. Deliver replies
-    // under the writer lock so a missing reply always implies a queued job.
+    // Only one blocking caller competes for the writer on the queue's behalf.
+    // Peers can collect a completed reply without ever waiting for an
+    // unrelated writer. The same mutex protects election and sleep, so a
+    // dispatcher cannot relinquish its turn between a check and a wait.
     fn wait(&self, store: &RwLock<Backend>, answer: &mut oneshot::Receiver<Reply>) -> Reply {
         loop {
+            let _turn = {
+                let mut pending = self.pending.lock().map_err(|_| unavailable())?;
+                loop {
+                    match answer.try_recv() {
+                        Ok(reply) => return reply,
+                        Err(oneshot::error::TryRecvError::Closed) => return Err(unavailable()),
+                        Err(oneshot::error::TryRecvError::Empty) => {}
+                    }
+                    if !pending.draining {
+                        pending.draining = true;
+                        break Turn(self);
+                    }
+                    pending = self.changed.wait(pending).map_err(|_| unavailable())?;
+                }
+            };
             let Ok(mut db) = store.write() else {
-                self.0.lock().map_err(|_| unavailable())?.clear();
+                self.pending.lock().map_err(|_| unavailable())?.jobs.clear();
                 return Err(unavailable());
             };
-            match answer.try_recv() {
-                Ok(reply) => return reply,
-                Err(oneshot::error::TryRecvError::Closed) => return Err(unavailable()),
-                Err(oneshot::error::TryRecvError::Empty) => {}
-            }
-            let mut queue = self.0.lock().map_err(|_| unavailable())?;
+            let mut pending = self.pending.lock().map_err(|_| unavailable())?;
+            let queue = &mut pending.jobs;
             let first = queue.pop_front().ok_or_else(unavailable)?;
             let mut jobs = vec![first];
             if let [input] = jobs[0].items.as_slice() {
@@ -187,7 +219,7 @@ impl Queue {
                     jobs.push(queue.pop_front().unwrap());
                 }
             }
-            drop(queue);
+            drop(pending);
             self.dispatch(&mut db, jobs);
             if let Ok(reply) = answer.try_recv() {
                 return reply;
@@ -197,7 +229,7 @@ impl Queue {
 
     #[cfg(test)]
     fn stream_groups(&self) -> usize {
-        self.2.load(std::sync::atomic::Ordering::Relaxed)
+        self.groups.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn one_stream(db: &mut Backend, inputs: &[BatchInput]) -> Reply {
@@ -231,7 +263,8 @@ impl Queue {
             }
             Ok(Some(values)) => {
                 #[cfg(test)]
-                self.2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.groups
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 check_reply(Ok(values), jobs.len())
             }
             Err(error) => Err(storage_error(error)),
@@ -297,9 +330,9 @@ mod tests {
     ) -> (oneshot::Receiver<()>, oneshot::Receiver<Reply>) {
         let (cancel, alive) = oneshot::channel();
         let (notify, answer) = oneshot::channel();
-        queue.0.lock().unwrap().push_back(Job {
+        queue.pending.lock().unwrap().jobs.push_back(Job {
             kind: Kind::Batch,
-            enqueued: queue.1.as_ref().map(|_| Instant::now()),
+            enqueued: queue.metrics.as_ref().map(|_| Instant::now()),
             items: items.into_iter().map(raw).collect(),
             cancel,
             notify,
@@ -403,7 +436,7 @@ mod tests {
                 .code(),
             Code::Internal
         );
-        assert!(q.0.lock().unwrap().is_empty());
+        assert!(q.pending.lock().unwrap().jobs.is_empty());
     }
 
     #[test]
@@ -424,7 +457,7 @@ mod tests {
                 });
             }
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while q.0.lock().unwrap().len() != 8 {
+            while q.pending.lock().unwrap().jobs.len() != 8 {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "callers failed to queue"
@@ -478,7 +511,7 @@ mod tests {
         let (_c, mut third) = enqueue(&q, vec![block(4)]);
         // Exercise dispatch with the original combined group even though
         // the scheduler now separates these requests on a full store.
-        let jobs = q.0.lock().unwrap().drain(..).collect();
+        let jobs = q.pending.lock().unwrap().jobs.drain(..).collect();
         q.dispatch(&mut db.write().unwrap(), jobs);
         assert!(q.wait(&db, &mut first).unwrap()[0].is_ok());
         assert_eq!(
@@ -517,7 +550,7 @@ mod tests {
         assert!(q.wait(&db, &mut first).unwrap()[0].is_ok());
         // No second caller drove the queue. Both replies must already be available.
         assert!(second.try_recv().unwrap().unwrap()[0].is_ok());
-        assert!(q.0.lock().unwrap().is_empty());
+        assert!(q.pending.lock().unwrap().jobs.is_empty());
     }
 
     #[test]
@@ -542,7 +575,7 @@ mod tests {
         let (_c, mut third) = enqueue(&q, vec![item(3)]);
         assert!(q.wait(&db, &mut first).unwrap()[0].is_ok());
         assert!(second.try_recv().unwrap().unwrap()[0].is_ok());
-        assert_eq!(q.0.lock().unwrap().len(), 1);
+        assert_eq!(q.pending.lock().unwrap().jobs.len(), 1);
         assert!(q.wait(&db, &mut third).unwrap()[0].is_ok());
     }
 
@@ -593,7 +626,7 @@ mod tests {
                 let result = q.wait(&db, answer).unwrap();
                 assert_eq!(result.len(), 1);
                 assert!(result[0].is_ok());
-                assert_eq!(q.0.lock().unwrap().len(), 3 - i);
+                assert_eq!(q.pending.lock().unwrap().jobs.len(), 3 - i);
             }
             assert_eq!(
                 q.wait(&db, &mut dropped).unwrap_err().code(),

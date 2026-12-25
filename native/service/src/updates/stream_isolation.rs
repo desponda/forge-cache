@@ -109,7 +109,7 @@ async fn corrupt_batch_and_stream_cannot_fail_an_unrelated_stream() {
                 .await
         }
     });
-    wait_for(|| cache.updates.0.lock().unwrap().len() == 1).await;
+    wait_for(|| cache.updates.pending.lock().unwrap().jobs.len() == 1).await;
     let bad_stream = write(&cache, corrupt_tail);
     let good_stream = write(&cache, fresh.clone());
     wait_for(|| cache.slots.available_permits() == slots - 3).await;
