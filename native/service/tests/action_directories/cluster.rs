@@ -3,6 +3,8 @@ use super::*;
 
 #[path = "cluster/mirror_damage.rs"]
 mod mirror_damage;
+#[path = "cluster/repair_lifecycle.rs"]
+mod repair_lifecycle;
 
 const DESCRIPTOR_GROUP: usize = 0;
 const LEAF_GROUP: usize = 1;
