@@ -21,7 +21,10 @@ use std::{
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
     time::Duration,
 };
 use support::{Service, TestRoot};
@@ -54,6 +57,8 @@ const PER_GROUP: usize = 8;
 const START: Duration = Duration::from_secs(10);
 const STOP: Duration = Duration::from_secs(3);
 const PROGRESS: Duration = Duration::from_secs(2);
+const HELD_FRAME_FIRST: u8 = 1;
+const ANOTHER_FRAME_FIRST: u8 = 2;
 type Item = ([u8; 32], u64);
 type ReadStream = Pin<Box<dyn Stream<Item = Result<ReadResponse, Status>> + Send>>;
 
@@ -103,12 +108,18 @@ impl Held {
 }
 
 #[derive(Clone)]
+struct Gate {
+    held: mpsc::Sender<Held>,
+    release: watch::Receiver<bool>,
+}
+
+#[derive(Clone)]
 struct Source {
     store: Arc<Store>,
     identity: MetadataValue<Ascii>,
     rows: Arc<Vec<Blob>>,
-    held: mpsc::Sender<Held>,
-    release: watch::Receiver<bool>,
+    first_frame: Arc<AtomicU8>,
+    gate: Option<Gate>,
 }
 
 #[tonic::async_trait]
@@ -142,19 +153,31 @@ impl ByteStream for Source {
         let (key, size) = row.item;
         let source = self.clone();
         let stream = tokio_stream::once((key, size)).then(move |(key, size)| {
-            let mut source = source.clone();
+            let source = source.clone();
             async move {
-                if key == source.rows[0].item.0 && !*source.release.borrow() {
+                let gate = source
+                    .gate
+                    .filter(|gate| key == source.rows[0].item.0 && !*gate.release.borrow());
+                let first = if gate.is_some() {
+                    HELD_FRAME_FIRST
+                } else {
+                    ANOTHER_FRAME_FIRST
+                };
+                let _ = source.first_frame.compare_exchange(
+                    0,
+                    first,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                if let Some(mut gate) = gate {
                     let (live, watch_live) = oneshot::channel();
-                    source
-                        .held
+                    gate.held
                         .try_send(Held {
                             since: Instant::now(),
                             live: watch_live,
                         })
                         .map_err(|_| Status::internal("fixture stall ledger full or closed"))?;
-                    source
-                        .release
+                    gate.release
                         .wait_for(|released| *released)
                         .await
                         .map_err(|_| Status::cancelled("fixture gate dropped"))?;
@@ -170,6 +193,36 @@ impl ByteStream for Source {
         });
         Ok(Response::new(Box::pin(stream)))
     }
+}
+
+async fn start_source(
+    path: &Path,
+    rows: Arc<Vec<Blob>>,
+    first_frame: Arc<AtomicU8>,
+    gate: Option<Gate>,
+    scripted: &mut JoinSet<()>,
+) -> u16 {
+    let mut store = open(path);
+    let identity = sha2::digest::Output::<Sha256>::from(store.ensure_member_id().unwrap());
+    let source = Source {
+        store: Arc::new(store),
+        identity: format!("{identity:x}").parse().unwrap(),
+        rows,
+        first_frame,
+        gate,
+    };
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    scripted.spawn(async move {
+        Server::builder()
+            .max_concurrent_streams(8)
+            .add_service(CapabilitiesServer::new(source.clone()))
+            .add_service(ByteStreamServer::new(source))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .expect("serve fixture source");
+    });
+    port
 }
 
 fn open(path: &Path) -> Store {
@@ -258,38 +311,30 @@ async fn connected_source_stall_does_not_pin_another_groups_durable_repairs() {
         }
     }
 
-    let mut store = open(&dirs[0][0]);
-    let identity = sha2::digest::Output::<Sha256>::from(store.ensure_member_id().unwrap());
     let (release, gate) = watch::channel(false);
     let (send, mut events) = mpsc::channel(4);
-    let source = Source {
-        store: Arc::new(store),
-        identity: format!("{identity:x}").parse().unwrap(),
-        rows: ledger[0].clone(),
+    let gate = Gate {
         held: send,
         release: gate,
     };
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let first_frame = Arc::new(AtomicU8::new(0));
     let mut ports = [[0; 3]; 2];
-    ports[0][0] = listener.local_addr().unwrap().port();
     let mut scripted = JoinSet::new();
-    scripted.spawn(async move {
-        Server::builder()
-            .max_concurrent_streams(8)
-            .add_service(CapabilitiesServer::new(source.clone()))
-            .add_service(ByteStreamServer::new(source))
-            .serve_with_incoming(TcpListenerStream::new(listener))
-            .await
-            .expect("serve the held fixture source");
-    });
-    let mut owners = Vec::with_capacity(5);
+    let mut owners = Vec::with_capacity(4);
     for (group, dirs) in dirs.iter().enumerate() {
-        for (member, path) in dirs.iter().enumerate() {
-            if (group, member) != (0, 0) {
-                let owner = start(&root, root.owner(path, 0));
-                ports[group][member] = owner.ready.address.port();
-                owners.push(owner);
-            }
+        let gate = (group == 0).then(|| gate.clone());
+        ports[group][0] = start_source(
+            &dirs[0],
+            ledger[group].clone(),
+            first_frame.clone(),
+            gate,
+            &mut scripted,
+        )
+        .await;
+        for (member, path) in dirs.iter().enumerate().skip(1) {
+            let owner = start(&root, root.owner(path, 0));
+            ports[group][member] = owner.ready.address.port();
+            owners.push(owner);
         }
     }
 
@@ -320,6 +365,11 @@ async fn connected_source_stall_does_not_pin_another_groups_durable_repairs() {
 
     let mut router = start_authority(port);
     let mut held = next_hold(&mut events).await;
+    assert_eq!(
+        first_frame.load(Ordering::Relaxed),
+        HELD_FRAME_FIRST,
+        "another repair streamed before the first ordered digest stalled"
+    );
     timeout_at(
         held.since + PROGRESS,
         wait_for_completions(router.ready.inventory.unwrap(), [0, PER_GROUP]),
