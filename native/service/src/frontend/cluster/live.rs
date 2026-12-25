@@ -189,6 +189,7 @@ impl State {
         }
         shards.push(triple);
         let cluster = Cluster {
+            ledger_generation: current.cluster.ledger_generation.map(|_| next.generation),
             shards: Arc::new(shards),
             placement: Arc::new(current.cluster.placement.append(request.weight)?),
             rotation: Arc::new(rotation::Rotation::new(groups.len())),
@@ -232,6 +233,39 @@ impl State {
             Err(error) => return Ok(Err(error)),
         };
         let mut transition = self.router.snapshot().as_ref().clone();
+        // Serialize the zero-backlog test with repair insertion, including
+        // blocking jobs left behind by cancelled handlers. No transaction or
+        // store lock is held across a peer RPC. The marker travels with the
+        // publication job even if this authority shuts down during commit.
+        let freeze = if transition.cluster.ledger_generation.is_some() {
+            let Some(cache) = transition.cluster.local_actions().ok() else {
+                return Ok(Err("large repair admission requires local storage".into()));
+            };
+            let fence = cache
+                .run(|store| {
+                    let db = store
+                        .read()
+                        .map_err(|_| tonic::Status::internal("action store unavailable"))?;
+                    db.freeze_empty_repairs()
+                        .map_err(|e| tonic::Status::failed_precondition(e.to_string()))
+                })
+                .await;
+            match fence {
+                Ok(fence) => {
+                    transition.cluster.tolerate_one = false;
+                    Some(fence.into_inner())
+                }
+                Err(reason) => {
+                    return Ok(Err(format!(
+                        "large repair freeze refused: {}",
+                        reason.message()
+                    )
+                    .into()));
+                }
+            }
+        } else {
+            None
+        };
         let bridge = Bridge::new(plan.route.cluster.clone());
         transition.cluster.staging = Some(bridge.clone());
         let previous = self.router.swap(Arc::new(transition));
@@ -273,7 +307,7 @@ impl State {
         // Move the fence into the blocking job as well. A shutdown cannot
         // release it in the middle of a durable publication.
         let announced = route.clone();
-        let _guard = tokio::task::spawn_blocking(move || -> io::Result<File> {
+        let (_guard, _freeze) = tokio::task::spawn_blocking(move || -> io::Result<_> {
             let mut backend = store
                 .write()
                 .map_err(|_| io::Error::other("action store unavailable"))?;
@@ -290,7 +324,7 @@ impl State {
             {
                 eprintln!("idle edges will need a live placement confirmation ({e})");
             }
-            Ok(guard)
+            Ok((guard, freeze))
         })
         .await??;
         self.admission.replace_action_pin(pin);
@@ -357,7 +391,15 @@ async fn migrate(
     })
     .await
     .map_err(|_| "pre-transition RPCs did not drain")?;
-    let report = copy::migrate(&previous.cluster, &next.cluster, writers, copy_budget).await?;
-    let actions = audit::verify(&next.cluster).await?;
+    // The live routes keep their steady-state acknowledgement policy.
+    // Copy and audit use strict views throughout a debt-fenced transition.
+    let mut source = previous.cluster.clone();
+    let mut target = next.cluster.clone();
+    if source.ledger_generation.is_some() {
+        source.tolerate_one = false;
+        target.tolerate_one = false;
+    }
+    let report = copy::migrate(&source, &target, writers, copy_budget).await?;
+    let actions = audit::verify(&target).await?;
     Ok((report, actions))
 }

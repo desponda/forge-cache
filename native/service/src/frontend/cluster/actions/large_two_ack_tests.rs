@@ -204,6 +204,7 @@ impl Fixture {
         std::fs::create_dir(&scratch).unwrap();
         let route = Cluster {
             staging: None,
+            ledger_generation: None,
             spool: Some(SpoolLease::open(&scratch, 2, 256 << 20).unwrap()),
             actions: Authority::Local(Cache::new(Store::open(&dir.0, 16 << 20, 64, 128).unwrap())),
             shards: Arc::new(shards),

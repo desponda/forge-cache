@@ -373,6 +373,12 @@ async fn growth_fence() {
     let old = Artifact::new(7, 137);
     assert_eq!(old.write(connected.clone(), None).await.unwrap(), 137);
     debt(&lab, &[]).await;
+    let [left, right, third] = sources;
+    stop(third);
+    let sources = [left, right];
+    let after = Artifact::new(8, 139);
+    assert_eq!(after.write(connected.clone(), None).await.unwrap(), 139);
+    debt(&lab, &[139]).await;
     let before = lab.manifests();
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
@@ -386,15 +392,13 @@ async fn growth_fence() {
     assert!(stdout.is_empty(), "refused growth emitted a result");
     let reason = exit.stderr.to_ascii_lowercase();
     assert!(
-        reason.contains("live growth refused:")
-            && (reason.contains("large") || reason.contains("stream"))
-            && (reason.contains("two") || reason.contains("acks=2") || reason.contains("2 ack")),
-        "expected the large two-ack policy refusal: {exit:?}"
+        reason.contains("live growth refused:") && reason.contains("repair backlog is not empty"),
+        "expected the outstanding repair refusal: {exit:?}"
     );
     assert_eq!(lab.manifests(), before);
     assert!(!lab.path.join("members.serving.pending").exists());
     old.read_tail(connected.clone(), None).await;
-    let after = Artifact::new(8, 139);
+    // A retry must still use the two surviving owners on the original map.
     assert_eq!(after.write(connected, None).await.unwrap(), 139);
 
     for source in &sources {
@@ -408,11 +412,11 @@ async fn growth_fence() {
         old.absent(direct.clone(), Some(&authenticated)).await;
         after.absent(direct, Some(&authenticated)).await;
     }
-    debt(&lab, &[]).await;
+    debt(&lab, &[139]).await;
     stop(router);
     assert_eq!(lab.manifests(), before);
     assert!(!lab.path.join("members.serving.pending").exists());
-    durable_debt(&lab, None);
+    durable_debt(&lab, Some(&after));
     lab.empty_scratch();
 
     // Check both sides of the durable route boundary after the writer exits.
@@ -447,7 +451,7 @@ async fn growth_fence() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn large_two_ack_live_growth_refuses_before_durable_mutation() {
+async fn large_debt_refuses_growth_before_durable_mutation() {
     timeout(FIXTURE, growth_fence())
         .await
         .expect("large live-growth refusal deadline");

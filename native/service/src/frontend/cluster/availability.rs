@@ -154,6 +154,7 @@ impl Cluster {
                 .await?;
             return Ok(());
         }
+        let generation = self.ledger_generation;
         self.local_actions()?
             .run(move |store| {
                 let mut db = store
@@ -162,7 +163,23 @@ impl Cluster {
                 let Backend::Standard(db) = &mut *db else {
                     return Err(Status::internal("unexpected retaining authority"));
                 };
-                db.queue_repairs(&items).map_err(storage_error)
+                if let Some(generation) = generation
+                    && db
+                        .placement_receipt()
+                        .map_err(storage_error)?
+                        .is_none_or(|(current, _)| current != generation)
+                {
+                    return Err(Status::failed_precondition(
+                        "repair insertion belongs to a retired placement",
+                    ));
+                }
+                db.queue_repairs(&items).map_err(|error| {
+                    if generation.is_some() && error.kind() == std::io::ErrorKind::WouldBlock {
+                        Status::unavailable("repair admission paused for live growth")
+                    } else {
+                        storage_error(error)
+                    }
+                })
             })
             .await?;
         Ok(())
@@ -238,6 +255,7 @@ mod tests {
         let authority = Cache::new(store);
         let cluster = Cluster {
             staging: None,
+            ledger_generation: None,
             shards: Arc::default(),
             actions: Authority::Local(authority.clone()),
             debt: None,

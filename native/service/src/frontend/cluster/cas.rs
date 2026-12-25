@@ -328,10 +328,10 @@ impl Cluster {
         };
         let requested = Arc::new(requested);
         let expected = requested.clone();
-        let require_repair = self.spool.is_some() && self.tolerate_one;
+        let checked_reply = self.spool.is_some();
         let call = async move |channel: RequestChannel| {
             let until = deadline();
-            let reply = if require_repair {
+            let reply = if checked_reply {
                 checked_cas_reply(
                     channel,
                     query.clone(),
@@ -349,6 +349,7 @@ impl Cluster {
             LookupDispatch::Reserved(slots) => self.parallel_group(group, slots, call).await?,
             LookupDispatch::Serial => self.serial_lookup(group, kind, call).await?,
         };
+        let require_repair = checked_reply && self.tolerate_one;
         let ledger = (require_repair && replies.iter().any(Option::is_none))
             .then(|| self.local_actions().cloned())
             .transpose()?;
@@ -467,7 +468,7 @@ impl Cluster {
         // placement. A failed RPC can leave earlier replicas committed.
         let mut debt = Vec::new();
         let mut degraded = [0; 8];
-        let checked_reply = self.spool.is_some() && self.tolerate_one;
+        let checked_reply = self.spool.is_some();
         for (group, (peers, mut positions)) in self.shards.iter().zip(groups).enumerate() {
             let mut skipped = false;
             for (member, peer) in peers.iter().enumerate() {

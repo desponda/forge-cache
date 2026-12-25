@@ -223,6 +223,7 @@ async fn cluster_recovery_never_omits_or_accepts_a_contradicted_status() {
             ];
             let cluster = Cluster {
                 staging: None,
+                ledger_generation: None,
                 spool: None,
                 shards: Arc::new(vec![peers.each_ref().map(|peer| peer.frontend.clone())]),
                 actions: actions.clone(),
@@ -299,6 +300,7 @@ async fn large_query_requires_both_placements_during_handoff() {
         ];
         let mut source = Cluster {
             staging: None,
+            ledger_generation: None,
             spool: None,
             shards: Arc::new(vec![old.each_ref().map(|peer| peer.frontend.clone())]),
             actions: actions.clone(),

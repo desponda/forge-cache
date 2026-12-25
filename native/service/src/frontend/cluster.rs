@@ -68,6 +68,9 @@ type Ports = [u16; 3];
 #[derive(Clone)]
 struct Cluster {
     staging: Option<Arc<live::Bridge>>,
+    // A cancelled RPC can leave a blocking repair commit in flight.
+    // Large repair tickets may only be added on their original placement.
+    ledger_generation: Option<u64>,
     shards: Arc<Vec<[Frontend; 3]>>,
     actions: Authority,
     debt: Option<Arc<edge_repair::Endpoint>>,
@@ -529,6 +532,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     };
     let router = Cluster {
         staging: None,
+        ledger_generation: large_repair.then_some(membership.generation),
         debt,
         tolerate_one,
         early_fallback,
@@ -564,9 +568,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     });
     let mut growth = None;
     if matches!(role, Role::Authority(_)) {
-        // Keep one fixed placement until all large repairs are complete.
-        // A strict reopen with an empty ledger can grow the placement.
-        if !edge_repair && !large_repair {
+        if !edge_repair {
             growth = Some(live::Coordinator::bind(
                 root,
                 &ports,

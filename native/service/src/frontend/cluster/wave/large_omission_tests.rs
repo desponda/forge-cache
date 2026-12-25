@@ -44,6 +44,7 @@ impl Fixture {
         });
         let cluster = Cluster {
             staging: None,
+            ledger_generation: None,
             shards: Arc::new(vec![peers]),
             actions: Authority::Local(Cache::new(Store::open(&dir.0, 4096, 16, 16).unwrap())),
             debt: None,

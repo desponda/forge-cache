@@ -188,6 +188,7 @@ impl Lab {
             shards: Arc::new(shards),
             actions: Authority::Local(Cache::new(store)),
             staging: None,
+            ledger_generation: Some(1),
             debt: None,
             tolerate_one: true,
             early_fallback: false,

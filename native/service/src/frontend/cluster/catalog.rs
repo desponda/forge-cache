@@ -238,6 +238,7 @@ fn base_router(catalog: Arc<Catalog>) -> Result<Cluster, Box<dyn Error>> {
     let peers = config.members.connect(&config.groups)?;
     Ok(Cluster {
         staging: None,
+        ledger_generation: None,
         debt: None,
         tolerate_one: config.two_copy,
         early_fallback: false,
