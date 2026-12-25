@@ -14,6 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+#[path = "capture_tests.rs"]
+mod tests;
+
 const POLL: Duration = Duration::from_millis(5);
 
 fn drain(pipe: &mut impl Read, bytes: &mut Vec<u8>, limit: usize) -> io::Result<bool> {

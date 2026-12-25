@@ -42,10 +42,13 @@ emit() {
         count=$((count + 1))
     done
 }
+# Keep the waiting shell out of both writers. A SIGCHLD from one
+# producer can interrupt the shell builtin writing the other pipe.
 emit "$1" 64 &
-producer=$!
-emit "$2" 128 >&2 || exit 1
-wait "$producer"
+out=$!
+emit "$2" 128 >&2 &
+err=$!
+wait "$out" && wait "$err"
 "#,
     );
     let stdout_frame = "0123456789abcdef".repeat(256);
@@ -55,7 +58,13 @@ wait "$producer"
     let stderr = stderr_frame.repeat(128).into_bytes();
     let output = capture(command, COMMAND_BUDGET, [stdout.len(), stderr.len()]).unwrap();
 
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "status {} with {} stdout and {} stderr bytes",
+        output.status,
+        output.stdout.len(),
+        output.stderr.len()
+    );
     assert_eq!(output.stdout, stdout);
     assert_eq!(output.stderr, stderr);
 }
@@ -84,7 +93,13 @@ fn rejects_a_single_excess_byte_on_either_stream_while_child_is_live() {
 #[test]
 fn zero_limits_accept_empty_output_and_refuse_any_byte() {
     let output = capture(shell("exit 0"), COMMAND_BUDGET, [0, 0]).unwrap();
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "status {} with {} stdout and {} stderr bytes",
+        output.status,
+        output.stdout.len(),
+        output.stderr.len()
+    );
     assert!(output.stdout.is_empty() && output.stderr.is_empty());
 
     for script in ["printf x", "printf x >&2"] {
