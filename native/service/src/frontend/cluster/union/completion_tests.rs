@@ -176,8 +176,23 @@ async fn generated_list_cas_uses_the_first_message_and_first_status() {
         (Wire::InitialStatus("14"), Code::Unavailable),
     ] {
         let peer = Peer::start(2, wire).await;
-        let mut client = MigrationClient::new(peer.frontend.unary_channel().unwrap());
-        let reply = timeout(WAIT, client.list_cas(ListRequest { after: Vec::new() }))
+        // This is the generated decoder control. The production channel
+        // now rejects ambiguous statuses before the decoder sees them.
+        let dispatch = peer.frontend.unary_channel().unwrap();
+        let mut client = MigrationClient::new(dispatch.channel.clone());
+        let mut request = tonic::Request::new(ListRequest { after: Vec::new() });
+        request.metadata_mut().insert(
+            REPLICA,
+            dispatch
+                .replica
+                .as_ref()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap(),
+        );
+        let reply = timeout(WAIT, client.list_cas(request))
             .await
             .expect("generated client deadline");
         if code == Code::Ok {

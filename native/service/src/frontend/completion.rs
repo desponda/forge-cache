@@ -1,9 +1,10 @@
-//! A read can seed other clients' replies. Verify its terminal status separately
-//! from the payload, before publishing any bytes or range proofs.
+//! Verify terminal status independently before publishing a read, a range
+//! proof or an acknowledgement from an owner.
 use super::RequestChannel;
 use crate::{
     api::{BatchReadBlobsRequest, BatchReadBlobsResponse},
     codec::BatchCodec,
+    wire::google::bytestream::{WriteRequest, WriteResponse},
 };
 use http_body_util::BodyExt;
 use hyper::body::{Body as _, Frame};
@@ -13,7 +14,7 @@ use tonic::{Request, Response, Status, Streaming, body::Body, metadata::Metadata
 mod tests;
 
 fn malformed() -> Status {
-    Status::data_loss("invalid owner read completion")
+    Status::data_loss("invalid owner RPC completion")
 }
 
 // Tonic can report the first status before handing a response or trailers to
@@ -111,6 +112,36 @@ where
             codec,
         )
         .await?;
+    single(reply, after_reply).await
+}
+
+// Keep the request streamed. Inspect the response as a stream too, since
+// the generated client otherwise discards extra acknowledgements.
+pub(super) async fn write(
+    channel: RequestChannel,
+    frames: impl tokio_stream::Stream<Item = WriteRequest> + Send + 'static,
+) -> Result<Response<WriteResponse>, Status> {
+    let mut client = tonic::client::Grpc::new(channel).max_decoding_message_size(128);
+    client
+        .ready()
+        .await
+        .map_err(|_| Status::unavailable("owner unavailable"))?;
+    let reply = client
+        .streaming(
+            Request::new(frames),
+            hyper::http::uri::PathAndQuery::from_static("/google.bytestream.ByteStream/Write"),
+            tonic_prost::ProstCodec::default(),
+        )
+        .await?;
+    // A pre-reply refusal may be a normal owner failure. An error after
+    // the claimed commit contradicts it and must never count toward quorum.
+    single(reply, |_| malformed()).await.map(Response::new)
+}
+
+async fn single<T>(
+    reply: Response<Streaming<T>>,
+    after_reply: fn(Status) -> Status,
+) -> Result<T, Status> {
     let mut input = body(reply)?;
     let response = input.message().await?.ok_or_else(malformed)?;
     if input.message().await.map_err(after_reply)?.is_some() {

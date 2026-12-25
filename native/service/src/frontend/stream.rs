@@ -150,8 +150,9 @@ impl ByteStream for Frontend {
         // frame that may outlive the source iterator.
         let channel = self.dispatch(slot)?;
         let body = tokio_stream::iter(frames(name, &payload));
-        let mut client = ByteStreamClient::new(channel);
-        let response = self.forward(client.write(body)).await?;
+        let response = self
+            .forward(super::completion::write(channel, body))
+            .await?;
         if response.get_ref().committed_size != payload.bytes.len() as i64 {
             return Err(Status::data_loss("unexpected owner acknowledgement"));
         }

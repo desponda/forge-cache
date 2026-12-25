@@ -1,8 +1,8 @@
 //! Replay a sealed upload without buffering it in the router.
 use crate::{
     bytestream::FRAME,
-    frontend::{RequestChannel, forward_until, spool_lease::SpoolFile},
-    wire::google::bytestream::{WriteRequest, byte_stream_client::ByteStreamClient},
+    frontend::{RequestChannel, completion, forward_until, spool_lease::SpoolFile},
+    wire::google::bytestream::WriteRequest,
 };
 use std::{
     future::Future,
@@ -208,12 +208,11 @@ pub(super) async fn send(
         return Err(Status::internal("upload replay length exceeds wire range"));
     }
     let replay = Replay::new(spool, transfer);
-    let mut client = ByteStreamClient::new(channel).max_decoding_message_size(4096);
     let request = Frames::new(&replay, name);
     let result = tokio::select! {
         biased;
         () = replay.source.failed.notified() => Err(Status::internal("upload replay failed")),
-        reply = forward_until(client.write(request), until) => {
+        reply = forward_until(completion::write(channel, request), until) => {
             reply.map(|reply| reply.into_inner().committed_size)
         }
     };

@@ -162,9 +162,8 @@ pub(super) async fn write_channel(
     payload: &Arc<Upload>,
     until: Instant,
 ) -> Result<(), Status> {
-    let mut client = ByteStreamClient::new(channel).max_decoding_message_size(128);
     let body = tokio_stream::iter(frames(name, payload));
-    let reply = forward_until(client.write(body), until).await?;
+    let reply = forward_until(completion::write(channel, body), until).await?;
     if reply.get_ref().committed_size != payload.bytes.len() as i64 {
         return Err(Status::data_loss("unexpected replica acknowledgement"));
     }
