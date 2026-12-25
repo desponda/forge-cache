@@ -48,12 +48,52 @@ protobuf bytes from ByteStream response payload. Mapping response totals
 count all messages and all repeated digest positions. The gRPC record
 total adds five framing bytes per message and excludes HTTP/2 framing.
 The B read count covers each unique absent digest and size once, even if
-the digest appears multiple times in B. The receipt reports logical and
-transferred payload bytes and makes no timing, disk or physical network
-measurement.
+the digest appears multiple times in B. The legacy receipt reports logical and transferred payload bytes.
+It omits timing, disk and physical network measurements.
+
+## Compare chunk transfer overhead
+
+Pair these commands against equivalent fresh stores and rotate the arm order.
+
+```sh
+cargo run --release --locked --offline --manifest-path native/service/Cargo.toml --example chunk-reuse -- 19000 sparse-edit --serial --wire
+cargo run --release --locked --offline --manifest-path native/service/Cargo.toml --example chunk-reuse -- 19000 sparse-edit --parallel --wire > parallel.json
+cargo run --release --locked --offline --manifest-path native/service/Cargo.toml --example chunk-reuse -- 19000 sparse-edit --batch > batch.json
+cargo run --release --locked --offline --manifest-path native/service/Cargo.toml --example chunk-check -- transfer parallel.json
+cargo run --release --locked --offline --manifest-path native/service/Cargo.toml --example chunk-check -- transfer batch.json
+```
+
+`--batch` sends one BatchReadBlobs RPC at a time, with at most 64 distinct
+digests and less than 3 MiB of expected identity payload. A smaller
+advertised byte limit takes precedence. The cold A phase exercises roughly
+100 chunks. At the 3 MiB server limit the offline CDC v1 model predicts
+three A batches and one B batch for each of the three corpora. Compare B
+separately because the edit determines the number of misses. Any wrong, missing, duplicated, compressed or corrupt reply fails
+the run. Batch mode does not fall back to ByteStream.
+
+`--wire` and `--batch` emit `forge-chunk-reuse-transfer-v1`. The legacy
+receipt is still emitted for plain ByteStream runs. `download_a` and
+`download_b` expose chunk counts, RPCs, protobuf and gRPC record bytes,
+actual identity payload and elapsed time. Elapsed time includes read
+planning, RPCs, reconstruction and exact SHA-256 and byte verification.
+It excludes connection setup, upload and mapping. The mapping counts remain
+separate. The gRPC counts include five-byte message headers. They exclude
+HTTP/2 frames, metadata, TCP and retransmissions. Compare repeated verified
+runs before drawing throughput conclusions.
+
+Each transfer envelope records the first reconstructed offset, SHA-256
+of the ordered digest-and-length pairs, both protobuf sizes, and one
+identity payload length per response message. A digest-and-length pair
+is the lowercase 64-byte hex digest followed by an unsigned eight-byte
+big-endian size. The checker reconstructs the exact CDC v1 digest order
+and groups for the recorded batch limit. It checks standard Forge
+protobuf encodings, including omitted default success fields on batch
+items. It verifies the receipt's claims against the fixture and byte
+arithmetic. It does not attest timing or independently capture traffic.
+Use `chunk-check CONSOLE_LOG` for the original fresh/reopen format.
 
 Run the fixture and refusal tests offline.
 
 ```sh
-cargo test --locked --offline --manifest-path native/service/Cargo.toml --example chunk-reuse
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --example chunk-reuse --example chunk-check
 ```

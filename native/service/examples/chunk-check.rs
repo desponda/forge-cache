@@ -4,6 +4,10 @@
 
 #[path = "support/evidence_json.rs"]
 mod evidence_json;
+#[path = "chunk-check/transfer.rs"]
+mod transfer;
+#[path = "chunk-check/upload.rs"]
+mod upload;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -399,13 +403,25 @@ fn verify(text: &str, fixtures: &[Fixture; 3]) -> Result<Value> {
 
 fn cli() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let path = args.next().ok_or("usage: chunk-check CONSOLE_LOG")?;
-    require(args.next().is_none(), "usage: chunk-check CONSOLE_LOG")?;
-    let mut text = String::new();
-    File::open(path)?
-        .take((MAX_LOG + 1) as u64)
-        .read_to_string(&mut text)?;
-    let result = verify(&text, &SHAPES.map(Fixture::derive))?;
+    const USAGE: &str = "usage: chunk-check CONSOLE_LOG | chunk-check transfer REPORT.json | chunk-check upload REPORT.json";
+    let first = args.next().ok_or(USAGE)?;
+    let result = if first == "transfer" || first == "upload" {
+        let path = args.next().ok_or(USAGE)?;
+        require(args.next().is_none(), USAGE)?;
+        let input = File::open(path)?;
+        if first == "upload" {
+            upload::check_file(input)?
+        } else {
+            transfer::check_file(input)?
+        }
+    } else {
+        require(args.next().is_none(), USAGE)?;
+        let mut text = String::new();
+        File::open(first)?
+            .take((MAX_LOG + 1) as u64)
+            .read_to_string(&mut text)?;
+        verify(&text, &SHAPES.map(Fixture::derive))?
+    };
     writeln!(io::stdout().lock(), "{result}")?;
     Ok(())
 }

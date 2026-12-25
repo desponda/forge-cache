@@ -1,6 +1,9 @@
 //! Verify REAPI 2.13 client-side chunk reuse on an existing loopback endpoint.
 #![forbid(unsafe_code)]
 
+#[path = "chunk-reuse/batch.rs"]
+mod batch;
+
 mod codec {
     pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
 }
@@ -19,9 +22,10 @@ use std::{
     env,
     future::Future,
     io::{self, Write},
+    marker::PhantomData,
     ops::Range,
     process::ExitCode,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{task::JoinSet, time::timeout};
 use tonic::{
@@ -36,9 +40,7 @@ use wire::{
         Digest, GetCapabilitiesRequest, GetChunkMappingRequest, GetChunkMappingResponse,
         ServerCapabilities, digest_function,
     },
-    google::bytestream::{
-        ReadRequest, WriteRequest, WriteResponse, byte_stream_client::ByteStreamClient,
-    },
+    google::bytestream::{ReadRequest, ReadResponse, WriteRequest, WriteResponse},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -46,12 +48,14 @@ const SIZE: usize = 8 << 20;
 const AT: usize = 4093;
 const INSERT: &[u8] = b"independent-edit-before-the-old-suffix";
 const SPARSE: [usize; 4] = [65_537, (1 << 20) + 333, (3 << 20) + 555, (6 << 20) + 777];
-const USAGE: &str = "usage: chunk-reuse PORT [sparse-edit|inserted-prefix] [--serial|--parallel]";
+const USAGE: &str =
+    "usage: chunk-reuse PORT [sparse-edit|inserted-prefix] [--serial|--parallel|--batch] [--wire]";
 const FRAME: usize = 64 << 10;
 const MAX_MESSAGE: usize = 1 << 20;
 const MAX_CHUNKS: usize = 1024;
 const MAX_MAPPING_BYTES: usize = 128 << 10;
 const MAX_READ_MESSAGES: usize = 512;
+const MAX_TRANSFER_FRAMES: usize = 4096;
 const CALL: Duration = Duration::from_secs(12);
 const OVERALL: Duration = Duration::from_secs(90);
 const SHA256: i32 = digest_function::Value::Sha256 as i32;
@@ -110,22 +114,23 @@ impl Variant {
 enum FetchMode {
     Serial,
     Parallel,
+    Batch,
 }
 
 impl FetchMode {
     fn limit(self) -> usize {
         match self {
-            Self::Serial => 1,
+            Self::Serial | Self::Batch => 1,
             Self::Parallel => 4,
         }
     }
 }
 
-fn options(args: impl IntoIterator<Item = String>) -> Result<(u16, Variant, FetchMode)> {
+fn options(args: impl IntoIterator<Item = String>) -> Result<(u16, Variant, FetchMode, bool)> {
     let mut args = args.into_iter();
     let port = args.next().ok_or(USAGE)?.parse::<u16>()?;
     require(port != 0, USAGE)?;
-    let (mut variant, mut fetch) = (None, None);
+    let (mut variant, mut fetch, mut wire) = (None, None, false);
     for arg in args {
         match arg.as_str() {
             "--serial" | "--parallel" if fetch.is_none() => {
@@ -135,6 +140,8 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<(u16, Variant, Fetc
                     FetchMode::Serial
                 });
             }
+            "--batch" if fetch.is_none() => fetch = Some(FetchMode::Batch),
+            "--wire" if !wire => wire = true,
             "sparse-edit" | "inserted-prefix" if variant.is_none() => {
                 variant = Some(Variant::parse(Some(&arg))?);
             }
@@ -145,6 +152,7 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<(u16, Variant, Fetc
         port,
         variant.unwrap_or(Variant::InteriorInsert),
         fetch.unwrap_or(FetchMode::Serial),
+        wire || fetch == Some(FetchMode::Batch),
     ))
 }
 
@@ -274,26 +282,34 @@ impl Mapping {
 
 // Record actual uncompressed protobuf frame sizes, including fields the
 // generated message decoder may discard. HTTP/2 framing is outside the count.
-struct MappingCodec;
-struct MappingDecoder;
+struct SizedCodec<I, O>(PhantomData<(I, O)>);
+struct SizedDecoder<O>(PhantomData<O>);
 
-impl Codec for MappingCodec {
-    type Encode = GetChunkMappingRequest;
-    type Decode = (GetChunkMappingResponse, usize);
-    type Encoder = ProstEncoder<Self::Encode>;
-    type Decoder = MappingDecoder;
+impl<I, O> Default for SizedCodec<I, O> {
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<I: Message + Send + 'static, O: Message + Default + Send + 'static> Codec
+    for SizedCodec<I, O>
+{
+    type Encode = I;
+    type Decode = (O, usize);
+    type Encoder = ProstEncoder<I>;
+    type Decoder = SizedDecoder<O>;
 
     fn encoder(&mut self) -> Self::Encoder {
         ProstEncoder::default()
     }
 
     fn decoder(&mut self) -> Self::Decoder {
-        MappingDecoder
+        SizedDecoder(PhantomData)
     }
 }
 
-impl Decoder for MappingDecoder {
-    type Item = (GetChunkMappingResponse, usize);
+impl<O: Message + Default + Send + 'static> Decoder for SizedDecoder<O> {
+    type Item = (O, usize);
     type Error = Status;
 
     fn decode(
@@ -301,8 +317,7 @@ impl Decoder for MappingDecoder {
         buf: &mut DecodeBuf<'_>,
     ) -> std::result::Result<Option<Self::Item>, Status> {
         let size = buf.remaining();
-        let message = GetChunkMappingResponse::decode(buf)
-            .map_err(|error| Status::data_loss(error.to_string()))?;
+        let message = O::decode(buf).map_err(|error| Status::data_loss(error.to_string()))?;
         Ok(Some((message, size)))
     }
 }
@@ -349,7 +364,7 @@ async fn grpc(channel: &Channel, limit: usize) -> Result<Grpc<Channel>> {
     Ok(client)
 }
 
-async fn check_capabilities(channel: &Channel) -> Result<()> {
+async fn check_capabilities(channel: &Channel) -> Result<i64> {
     timeout(CALL, async {
         let reply = grpc(channel, 64 << 10)
             .await?
@@ -375,7 +390,8 @@ async fn check_capabilities(channel: &Channel) -> Result<()> {
         require(
             cache.split_blob_support && cache.digest_functions.contains(&SHA256),
             "server must advertise SplitBlob and SHA-256",
-        )
+        )?;
+        Ok(cache.max_batch_total_size_bytes)
     })
     .await?
 }
@@ -428,7 +444,7 @@ async fn map(channel: &Channel, id: &Digest) -> Result<(Mapping, usize)> {
             .server_streaming(
                 request(message),
                 PathAndQuery::from_static(MAPPING),
-                MappingCodec,
+                SizedCodec::<_, GetChunkMappingResponse>::default(),
             )
             .await?;
         let mut stream = body(reply)?;
@@ -444,23 +460,104 @@ async fn map(channel: &Channel, id: &Digest) -> Result<(Mapping, usize)> {
     .await?
 }
 
-async fn read_chunk(channel: &Channel, chunk: &Chunk) -> Result<Vec<u8>> {
+#[derive(Default)]
+struct WireCall {
+    request: usize,
+    response: usize,
+    payloads: Vec<usize>,
+}
+
+#[derive(Default)]
+struct Traffic {
+    calls: usize,
+    request: usize,
+    response: usize,
+    messages: usize,
+    envelopes: Vec<(usize, String, WireCall)>,
+}
+
+impl Traffic {
+    fn record<'a>(
+        &mut self,
+        offset: usize,
+        chunks: impl IntoIterator<Item = &'a Chunk>,
+        wire: WireCall,
+    ) -> Result<()> {
+        self.messages += wire.payloads.len();
+        require(
+            self.messages <= MAX_TRANSFER_FRAMES,
+            "chunk transfer frame budget exceeded",
+        )?;
+        let mut identity = Sha256::new();
+        for chunk in chunks {
+            identity.update(chunk.hash.as_bytes());
+            identity.update((chunk.size as u64).to_be_bytes());
+        }
+        self.calls += 1;
+        self.request += wire.request;
+        self.response += wire.response;
+        self.envelopes
+            .push((offset, format!("{:x}", identity.finalize()), wire));
+        Ok(())
+    }
+
+    fn receipt(&self, assembly: &Assembly, elapsed: Duration) -> Value {
+        // A parallel completion is recorded against its first object offset.
+        // Normalize the receipt to mapping order, not scheduler order.
+        let mut envelopes: Vec<_> = self.envelopes.iter().collect();
+        envelopes.sort_unstable_by_key(|row| row.0);
+        let envelopes: Vec<_> = envelopes
+            .into_iter()
+            .map(|(offset, digests, call)| {
+                json!([offset, digests, call.request, call.response, call.payloads])
+            })
+            .collect();
+        json!({
+            "rpc_calls": self.calls,
+            "chunks_fetched": assembly.read_calls,
+            "payload_bytes": assembly.received_payload_bytes,
+            "request_protobuf_bytes": self.request,
+            "response_protobuf_bytes": self.response,
+            "response_messages": self.messages,
+            "request_grpc_record_bytes": self.request + 5 * self.calls,
+            "response_grpc_record_bytes": self.response + 5 * self.messages,
+            "elapsed_ns": elapsed.as_nanos() as u64,
+            "envelopes": envelopes,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Download {
+    bytes: Vec<u8>,
+    traffic: WireCall,
+}
+
+async fn read_chunk(channel: &Channel, chunk: &Chunk) -> Result<Download> {
     timeout(CALL, async {
-        let mut client =
-            ByteStreamClient::new(channel.clone()).max_decoding_message_size(MAX_MESSAGE);
-        let reply = client
-            .read(request(ReadRequest {
-                resource_name: format!("blobs/{}/{}", chunk.hash, chunk.size),
-                ..Default::default()
-            }))
+        let input = ReadRequest {
+            resource_name: format!("blobs/{}/{}", chunk.hash, chunk.size),
+            ..Default::default()
+        };
+        let mut traffic = WireCall {
+            request: input.encoded_len(),
+            ..WireCall::default()
+        };
+        let reply = grpc(channel, MAX_MESSAGE)
+            .await?
+            .server_streaming(
+                request(input),
+                PathAndQuery::from_static("/google.bytestream.ByteStream/Read"),
+                SizedCodec::<_, ReadResponse>::default(),
+            )
             .await?;
         let mut stream = body(reply)?;
         let mut bytes = Vec::with_capacity(chunk.size);
-        let mut messages = 0;
-        while let Some(message) = stream.message().await? {
-            messages += 1;
+        while let Some((message, wire)) = stream.message().await? {
+            traffic.response += wire;
+            traffic.payloads.push(message.data.len());
             require(
-                messages <= MAX_READ_MESSAGES,
+                traffic.payloads.len() <= MAX_READ_MESSAGES,
                 "too many chunk read messages",
             )?;
             require(
@@ -470,7 +567,7 @@ async fn read_chunk(channel: &Channel, chunk: &Chunk) -> Result<Vec<u8>> {
             bytes.extend_from_slice(&message.data);
         }
         finish(&mut stream).await?;
-        Ok(bytes)
+        Ok(Download { bytes, traffic })
     })
     .await?
 }
@@ -481,6 +578,7 @@ struct Transfer {
 }
 
 struct Assembly {
+    traffic: Traffic,
     bytes: Vec<u8>,
     locations: HashMap<Chunk, Range<usize>>,
     read_calls: usize,
@@ -495,6 +593,7 @@ impl Assembly {
     fn plan(mapping: &Mapping, previous: Option<&Self>) -> Result<(Self, Vec<Transfer>)> {
         require(!mapping.chunks.is_empty(), "empty assembly plan")?;
         let mut output = Self {
+            traffic: Traffic::default(),
             bytes: vec![0; mapping.size],
             locations: HashMap::new(),
             read_calls: 0,
@@ -580,13 +679,16 @@ async fn assemble_from<F, Read>(
 ) -> Result<Assembly>
 where
     F: FnMut(&Chunk) -> Read,
-    Read: Future<Output = Result<Vec<u8>>> + Send + 'static,
+    Read: Future<Output = Result<Download>> + Send + 'static,
 {
     let (mut output, jobs) = Assembly::plan(mapping, previous)?;
     if mode == FetchMode::Serial {
         for job in jobs {
-            let bytes = fetch(&job.chunk).await?;
-            output.place(job, &bytes)?;
+            let downloaded = fetch(&job.chunk).await?;
+            output
+                .traffic
+                .record(job.offsets[0], [&job.chunk], downloaded.traffic)?;
+            output.place(job, &downloaded.bytes)?;
         }
         return Ok(output);
     }
@@ -604,8 +706,11 @@ where
             let Some(result) = pending.join_next().await else {
                 return Ok(());
             };
-            let (job, bytes) = result??;
-            output.place(job, &bytes)?;
+            let (job, downloaded) = result??;
+            output
+                .traffic
+                .record(job.offsets[0], [&job.chunk], downloaded.traffic)?;
+            output.place(job, &downloaded.bytes)?;
         }
     }
     .await;
@@ -622,7 +727,11 @@ async fn assemble(
     mapping: &Mapping,
     previous: Option<&Assembly>,
     mode: FetchMode,
+    advertised_batch: i64,
 ) -> Result<Assembly> {
+    if mode == FetchMode::Batch {
+        return batch::assemble(channel, mapping, previous, advertised_batch).await;
+    }
     assemble_from(mapping, previous, mode, |chunk| {
         let (channel, chunk) = (channel.clone(), chunk.clone());
         async move { read_chunk(&channel, &chunk).await }
@@ -668,18 +777,20 @@ fn check_reuse_plan(
     Ok((missing, bytes, aligned))
 }
 
-async fn run(port: u16, variant: Variant, mode: FetchMode) -> Result<Value> {
+async fn run(port: u16, variant: Variant, mode: FetchMode, wire: bool) -> Result<Value> {
     let channel = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))?
         .connect_timeout(CALL)
         .connect()
         .await?;
-    check_capabilities(&channel).await?;
+    let advertised_batch = check_capabilities(&channel).await?;
     let (a, b) = corpus(variant);
     let (a_id, b_id) = (digest(&a), digest(&b));
     upload(&channel, &a_id, &a, "a").await?;
     let (map_a, wire_a) = map(&channel, &a_id).await?;
-    let cached = assemble(&channel, &map_a, None, mode).await?;
+    let start = Instant::now();
+    let cached = assemble(&channel, &map_a, None, mode, advertised_batch).await?;
     cached.verify(&a, &a_id)?;
+    let elapsed_a = start.elapsed();
 
     upload(&channel, &b_id, &b, "b").await?;
     let (map_b, wire_b) = map(&channel, &b_id).await?;
@@ -687,8 +798,10 @@ async fn run(port: u16, variant: Variant, mode: FetchMode) -> Result<Value> {
     // An endpoint offering only the whole B blob as one chunk cannot pass.
     let (missing, missing_bytes, aligned) =
         check_reuse_plan(&map_a, &map_b, &cached, variant.unchanged_suffix())?;
-    let rebuilt = assemble(&channel, &map_b, Some(&cached), mode).await?;
+    let start = Instant::now();
+    let rebuilt = assemble(&channel, &map_b, Some(&cached), mode, advertised_batch).await?;
     rebuilt.verify(&b, &b_id)?;
+    let elapsed_b = start.elapsed();
     require(
         rebuilt.from_a >= aligned
             && missing > 0
@@ -696,7 +809,7 @@ async fn run(port: u16, variant: Variant, mode: FetchMode) -> Result<Value> {
             && rebuilt.received_payload_bytes == missing_bytes,
         "B chunk reads disagree with the missing digest set",
     )?;
-    Ok(json!({
+    let mut receipt = json!({
         "schema": "forge-chunk-reuse-v1",
         "variant": variant.name(),
         "chunk_transfer_limit": mode.limit(),
@@ -709,25 +822,41 @@ async fn run(port: u16, variant: Variant, mode: FetchMode) -> Result<Value> {
         "upload_calls": 2,
         "mapping_a": map_a.receipt(wire_a),
         "mapping_b": map_b.receipt(wire_b),
-        "a_chunk_read_calls": cached.read_calls,
+        "a_chunk_read_calls": cached.traffic.calls,
         "a_chunk_bytes_requested": cached.requested_bytes,
         "a_chunk_payload_bytes_received": cached.received_payload_bytes,
         "b_missing_from_a_chunk_positions": map_b.chunks.len() - rebuilt.from_a_chunks,
         "b_unique_chunk_digests_missing_from_a": missing,
         "b_unique_missing_chunk_bytes": missing_bytes,
-        "b_chunk_read_calls": rebuilt.read_calls,
+        "b_chunk_read_calls": rebuilt.traffic.calls,
         "b_chunk_bytes_requested": rebuilt.requested_bytes,
         "b_chunk_payload_bytes_received": rebuilt.received_payload_bytes,
         "b_reused_bytes": rebuilt.from_a + rebuilt.repeated,
         "b_reused_from_a_bytes": rebuilt.from_a,
         "b_repeated_new_chunk_bytes": rebuilt.repeated,
         "aligned_suffix_bytes": aligned,
-    }))
+    });
+    if wire {
+        receipt["schema"] = json!("forge-chunk-reuse-transfer-v1");
+        receipt["read_method"] = json!(if mode == FetchMode::Batch {
+            "batch-read-blobs"
+        } else {
+            "bytestream"
+        });
+        receipt["batch_payload_limit"] = if mode == FetchMode::Batch {
+            json!(batch::payload_limit(advertised_batch)?)
+        } else {
+            Value::Null
+        };
+        receipt["download_a"] = cached.traffic.receipt(&cached, elapsed_a);
+        receipt["download_b"] = rebuilt.traffic.receipt(&rebuilt, elapsed_b);
+    }
+    Ok(receipt)
 }
 
 async fn cli() -> Result<()> {
-    let (port, variant, mode) = options(env::args().skip(1))?;
-    let receipt = timeout(OVERALL, run(port, variant, mode)).await??;
+    let (port, variant, mode, wire) = options(env::args().skip(1))?;
+    let receipt = timeout(OVERALL, run(port, variant, mode, wire)).await??;
     writeln!(io::stdout().lock(), "{receipt}")?;
     Ok(())
 }
@@ -827,16 +956,25 @@ mod tests {
         let parse = |args: &[&str]| options(args.iter().map(|arg| (*arg).to_owned()));
         assert_eq!(
             parse(&["19000"]).unwrap(),
-            (19000, Variant::InteriorInsert, FetchMode::Serial)
+            (19000, Variant::InteriorInsert, FetchMode::Serial, false)
         );
         assert_eq!(
             parse(&["19000", "sparse-edit", "--parallel"]).unwrap(),
-            (19000, Variant::SparseEdit, FetchMode::Parallel),
+            (19000, Variant::SparseEdit, FetchMode::Parallel, false),
         );
         assert_eq!(
             parse(&["19000", "--serial", "inserted-prefix"]).unwrap(),
-            (19000, Variant::InsertedPrefix, FetchMode::Serial),
+            (19000, Variant::InsertedPrefix, FetchMode::Serial, false),
         );
+        assert_eq!(
+            parse(&["19000", "--batch"]).unwrap(),
+            (19000, Variant::InteriorInsert, FetchMode::Batch, true),
+        );
+        assert_eq!(
+            parse(&["19000", "--wire", "--parallel"]).unwrap(),
+            (19000, Variant::InteriorInsert, FetchMode::Parallel, true),
+        );
+        assert!(parse(&["19000", "--batch", "--parallel"]).is_err());
         assert!(parse(&["19000", "--serial", "--parallel"]).is_err());
         assert!(parse(&["19000", "sparse-edit", "inserted-prefix"]).is_err());
     }
@@ -866,7 +1004,10 @@ mod tests {
             async move {
                 started.send(byte).await?;
                 wait.await?;
-                Ok(vec![byte])
+                Ok(Download {
+                    bytes: vec![byte],
+                    ..Download::default()
+                })
             }
         };
         let control = async {
@@ -913,7 +1054,12 @@ mod tests {
                 .remove(&chunk.hash)
                 .expect("only one serial read per digest");
             serial_order.push(byte);
-            async move { Ok(vec![byte]) }
+            async move {
+                Ok(Download {
+                    bytes: vec![byte],
+                    ..Download::default()
+                })
+            }
         })
         .await
         .unwrap();
@@ -944,7 +1090,10 @@ mod tests {
                     started.send(byte).await?;
                     wait.await?;
                     if incomplete {
-                        Ok(vec![byte])
+                        Ok(Download {
+                            bytes: vec![byte],
+                            ..Download::default()
+                        })
                     } else {
                         Err("simulated owner read refusal".into())
                     }
