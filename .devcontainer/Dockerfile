@@ -4,7 +4,7 @@ FROM rust:1.100.1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         bash build-essential ca-certificates curl git pkg-config procps \
-        python3 python3-yaml strace \
+        strace \
     && rm -rf /var/lib/apt/lists/*
 
 COPY install-tools.sh /tmp/forge-install-tools.sh

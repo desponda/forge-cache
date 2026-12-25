@@ -38,11 +38,13 @@ abort_drill_status() {
         -v source="$source_triple" -v target="$target_triple" '
         BEGIN {
             expected["aborts"] = aborts
+            expected["acks"] = "3"
             expected["actions"] = "160"
             expected["destination"] = (state == "copying" ? "[" target "]" : "null")
             expected["generation"] = "1"
             expected["groups"] = "[[" source "]]"
             expected["objects"] = "160"
+            expected["repairs"] = "0"
             expected["revision"] = revision
             expected["state"] = "\"" state "\""
             expected["weight"] = (state == "copying" ? "1" : "null")
