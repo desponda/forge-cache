@@ -11,10 +11,10 @@ The owner opens its local CAS store. A cluster router opens a local action store
 | Variable | Default | Accepted values | Scope and restrictions |
 | --- | --- | --- | --- |
 | `FORGE_MAX_BYTES` | 1 GiB (`1073741824`) | Unsigned byte count | Owner store or router action store. Includes segment length and live action bytes. Frontend rejects it. |
-| `FORGE_MAX_OBJECTS` | `65536` | Unsigned count | Owner store or router action store. Frontend rejects it. |
-| `FORGE_MAX_PARTS` | `262144` | Unsigned count | Owner store or router action store. Frontend rejects it. Keep at or below `262144` when using bounded offline reclaim or ownership tracking. |
-| `FORGE_MIN_FREE_BYTES` | `0` (disabled) | Unsigned byte count | Storage owner only. Before a foreground write, sampled filesystem availability must cover this floor plus the write's estimated payload or action bytes. Refuses writes if filesystem availability cannot be measured. Reads and explicit maintenance remain available. Frontend and cluster router reject it. |
-| `FORGE_REQUIRE_EXISTING_STORE` | Unset (`0`) | `0` or `1` | Serving owner and cluster authority. `1` requires the existing native store files. A standard owner, including the dedicated large profile, requires its persisted member ID. An authority requires the committed layout, membership and a matching receipt in the action index. |
+| `FORGE_MAX_OBJECTS` | `65536` | Unsigned count | Owner store or router action store. Counts each stored CAS object and action result. Frontend rejects it. |
+| `FORGE_MAX_PARTS` | `262144` | Unsigned count | Owner store or router action store. Counts every manifest reference, including repeats, and one part per action result. Frontend rejects it. Keep at or below `262144` when using bounded offline reclaim or ownership tracking. |
+| `FORGE_MIN_FREE_BYTES` | `0` (disabled) | Unsigned byte count | Storage owner only. Samples free space for foreground writes and refuses if it cannot measure the available bytes. The dedicated large profile also charges staged uploads. Frontend and cluster router reject it. |
+| `FORGE_REQUIRE_EXISTING_STORE` | Unset (`0`) | `0` or `1` | Serving owner and cluster authority. `1` requires the regular file pair for the selected profile. A non-retaining owner requires its persisted member ID. An authority requires the committed layout, membership and a matching receipt in the action index. |
 
 Keep configured quotas at their original values when reopening an existing store. Lowering them below charged usage can prevent it from opening.
 
@@ -27,7 +27,7 @@ store remotely, so leave the variable unset on edges. See
 [volume recovery](VOLUME_RECOVERY.md#verify-the-mount-before-opening-a-store)
 for mount, identity and data checks.
 
-`FORGE_MIN_FREE_BYTES` is a runtime brake against filling the filesystem. It does not reserve blocks in advance. The Helm chart's `storage.minFreeMiB` sets this variable in MiB when positive. Its separate `storage.reserveMiB` is a render-time gap between `cache.maxMiB` and the generated persistent volume claim; it does not guarantee physical free space. With an externally supplied claim, measure capacity and filesystem overhead directly.
+`FORGE_MIN_FREE_BYTES` requires sampled availability to cover the floor and the estimated write. On a large owner the scratch check also charges the new declared upload length and outstanding unwritten scratch bytes from other staged uploads. Store admission checks space again for missing chunks while scratch is live. These are advisory checks. The Helm chart's `storage.minFreeMiB` sets this variable in MiB when positive. Its separate `storage.reserveMiB` is a render-time gap between `cache.maxMiB` and the generated persistent volume claim. With an externally supplied claim, measure capacity and filesystem overhead directly.
 
 ## Owner-only settings
 
@@ -41,6 +41,14 @@ for mount, identity and data checks.
 | `FORGE_PREFILL_SOURCE` | `0` | `0` or `1` | Standard owner only. Set `1` on source owners for the live `prefill` command. It is invalid with retention enabled. Frontend and cluster router reject it. |
 
 Setting only owner `FORGE_INVENTORY_PORT` enables basic occupancy inventory. `FORGE_TRACK_OWNERS=1` adds audited ownership data and action dependency inspection. The dashboard contains artifact and ownership metadata; expose it only through a trusted local tunnel.
+
+The dedicated large profile uses `payload.v1.seg` with
+`index.large.v1.redb`. Set `FORGE_LARGE_BLOBS=1` again on strict reopen.
+A clean open skips the full payload audit. If an unpublished suffix is
+present, the owner can remove it on exclusive open after verifying the
+committed CAS prefix. Standard offline trim and the stock Helm reopen
+check expect the standard index. See the
+[large-owner recovery procedure](LARGE_OBJECTS.md#recover-a-stopped-owner).
 
 ## Frontend settings
 
@@ -106,8 +114,8 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
     { "name": "FORGE_MAX_BYTES", "role": "owner and cluster router local stores", "default": "1073741824 bytes", "accepted": "unsigned byte count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_OBJECTS", "role": "owner and cluster router local stores", "default": "65536", "accepted": "unsigned count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_PARTS", "role": "owner and cluster router local stores", "default": "262144", "accepted": "unsigned count", "restrictions": "frontend rejects it; reclaim and tracking require at most 262144", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
-    { "name": "FORGE_MIN_FREE_BYTES", "role": "storage owner", "default": "0 bytes (disabled)", "accepted": "unsigned byte count", "restrictions": "frontend and cluster router reject it; sampled free bytes must cover the floor and estimated write", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
-    { "name": "FORGE_REQUIRE_EXISTING_STORE", "role": "serving owner and cluster authority", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "1 requires existing store files, a persisted member identity on a standard owner, and a matching membership receipt on an authority; frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
+    { "name": "FORGE_MIN_FREE_BYTES", "role": "storage owner", "default": "0 bytes (disabled)", "accepted": "unsigned byte count", "restrictions": "frontend and cluster router reject it; sampled free bytes must cover the floor and estimated write; large scratch admission includes outstanding unwritten reservations", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
+    { "name": "FORGE_REQUIRE_EXISTING_STORE", "role": "serving owner and cluster authority", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "1 requires the regular file pair for the selected profile, a persisted member identity on a non-retaining owner, and a matching membership receipt on an authority; frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_INVENTORY_PORT", "role": "storage owner or cluster router", "default": "unset", "accepted": "port 0-65535", "restrictions": "frontend rejects it; router exposes mirror metrics", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_TRACK_OWNERS", "role": "standard storage owner", "default": "0", "accepted": "0 or 1", "restrictions": "1 requires FORGE_INVENTORY_PORT; frontend and router reject it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
     { "name": "FORGE_LARGE_BLOBS", "role": "dedicated direct standard owner", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "1 requires a dedicated large index and rejects enabled retention, ownership tracking, prefill source and local replica verification; guest owners reject enablement; frontend, cluster router and edge reject the variable", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_LARGE_BLOBS requires a dedicated standard owner" }, { "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
