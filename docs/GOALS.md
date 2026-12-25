@@ -4,11 +4,17 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+[Mixed restart traffic](READWIDTH_RESTART.md) exposed starvation of batch updates under parallel reads. Bounded waiting restored all 128 calls in six local trials with higher read p99. Measure sustained contention, larger writes and default serial behavior before rollout.
+
+[Owner-local automatic repair](REPAIR_COST.md) halved loopback bytes in two five-pair trials. Measure CPU and disk reads on persistent owners before enabling the option broadly.
+
 [Foreground repair](REJOIN_PRESSURE.md) cleared all 96 obligations during two paced uploads in each of six local runs. Median paired foreground p99 increased by 4.6 ms. Measure sustained backlog and per-device bandwidth on persistent volumes. Three or more continuously occupied slots can still prevent progress.
 
 [Repair isolation](REJOIN_ISOLATION.md) exercises two groups losing one member each and returning separately. Measure persistent-volume recovery under sustained foreground writes and delays during active transfers next.
 
 [Retained refills](REFILL_COST.md) avoided repeated CDC and chunk hashing. Median paired time fell 12% for single and 13% for grouped successful replacements. [Mixed churn](RETENTION_COST.md) included higher batch p95, so verify tail costs on persistent storage before deployment.
+
+[Indexed growth](GROWTH_INDEX_COST.md) reduced median paired stopped time by 10% cold and 22% prefilled on a 32,768-object fixture. [Two-pass live staging](GROWTH_RESUME.md) verified the checkpoint, foreground progress and exact replicas after a planned stop. Measure longer persistent-device runs before changing growth defaults.
 
 [Shared replica preparation](REPLICA_LOAD.md) reduced median full stopped growth time by about 28% on ARM64 tmpfs. Measure persistent disks and foreground latency during live prefill before increasing transfer concurrency.
 

@@ -77,9 +77,9 @@ struct ReadJob {
 }
 
 impl Cluster {
-    fn lookup_kind(&self) -> WaveKind {
+    fn unary_kind(&self) -> WaveKind {
         if self.waves.is_some() {
-            WaveKind::AdmittedLookup(Instant::now() + Duration::from_millis(100))
+            WaveKind::AdmittedUnary(Instant::now() + Duration::from_millis(100))
         } else {
             WaveKind::Lookup
         }
@@ -212,7 +212,7 @@ impl ContentAddressableStorage for Cluster {
         // A partial write must remain visible as missing, so that a client
         // can safely resubmit the immutable bytes to the complete set.
         let mut missing = HashSet::new();
-        let kind = self.lookup_kind();
+        let kind = self.unary_kind();
         let mut active = groups
             .into_iter()
             .enumerate()
@@ -277,6 +277,10 @@ impl ContentAddressableStorage for Cluster {
         }
         // One bounded sub-batch at a time. A failed RPC can leave earlier
         // replicas committed. A tolerated outage still needs durable repair.
+        // Contending reads can occupy every shared body slot. Join the
+        // same bounded wait before cloning a sub-batch. Never reset the
+        // deadline between owners or count local pressure as an outage.
+        let kind = self.unary_kind();
         let mut debt = Vec::new();
         let mut degraded = [0; 8];
         for (group, (peers, mut positions)) in self.shards.iter().zip(groups).enumerate() {
@@ -285,12 +289,13 @@ impl ContentAddressableStorage for Cluster {
                 if positions.is_empty() {
                     break;
                 }
+                let permit = kind.reserve(&peer.unary, "owner unary queue full").await?;
+                let mut client = peer.dispatch(permit)?.into_cas();
                 let query = api::BatchUpdateBlobsRequest {
                     digest_function: 1,
                     requests: positions.iter().map(|&i| r.requests[i].clone()).collect(),
                     ..Default::default()
                 };
-                let mut client = peer.cas()?;
                 let call = forward_until(client.batch_update_blobs(query), deadline());
                 let Some(reply) = self.mirror(group, member, &mut skipped, call).await? else {
                     continue;
@@ -361,7 +366,7 @@ impl ContentAddressableStorage for Cluster {
             }
         }
         drop(leaders);
-        let kind = self.lookup_kind();
+        let kind = self.unary_kind();
         let mut active = groups
             .iter_mut()
             .enumerate()

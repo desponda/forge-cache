@@ -64,11 +64,13 @@ fn action_usage(usage: &impl ReadableTable<u8, (u64, u64)>) -> io::Result<(u64, 
 mod debt;
 mod member;
 mod placement;
+mod presence;
 #[cfg(test)]
 mod range_tests;
 mod retention;
 mod retention_metrics;
 pub use debt::{RepairCount, RepairReader, RepairSnapshot};
+pub use presence::PresenceIndex;
 mod space;
 pub use retention::{RetainingStore, RetentionPolicy, RetentionResult};
 pub use retention_metrics::{RetentionCounters, RetentionMonitor};
@@ -639,22 +641,6 @@ impl Store {
             return Err(corrupt());
         }
         Ok(Some(data.to_vec()))
-    }
-
-    /// Metadata presence only. A successful get separately verifies content.
-    pub fn contains(&self, key: Key, size: u64) -> io::Result<bool> {
-        if size == 0 {
-            return Ok(key == digest(&[]));
-        }
-        if size > OBJECT_LIMIT as u64 {
-            return Ok(false);
-        }
-        let tx = self.index()?.begin_read().map_err(Error::other)?;
-        let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
-        Ok(objects
-            .get(&key)
-            .map_err(Error::other)?
-            .is_some_and(|o| u64::from(o.value().0) == size))
     }
 
     pub fn get(&self, key: Key, size: u64) -> io::Result<Option<Vec<u8>>> {

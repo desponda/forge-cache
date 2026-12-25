@@ -14,6 +14,7 @@ pub struct Blob {
 }
 
 pub struct Fixture {
+    pub write_limit: usize,
     pub seed: [Vec<Blob>; 2],
     pub hot: [Blob; 2],
     pub fresh: [Vec<Blob>; 2],
@@ -21,7 +22,9 @@ pub struct Fixture {
 }
 
 impl Fixture {
-    pub fn new() -> Self {
+    pub fn new(resume: bool) -> Self {
+        let write_limit = if resume { 512 } else { WRITES_PER_GROUP };
+        let corpus = if resume { write_limit + 2 } else { write_limit };
         // Weight 2 keeps the lower half of each parity's ranks on its source.
         // Full sorting implements the published rule independently of the service.
         let mut moves = vec![false; 1 << 16];
@@ -57,19 +60,18 @@ impl Fixture {
             let blob = blob(id, FRESH_BYTES, &moves);
             let g = blob.group;
             // Alternate moving and staying writes in both source groups.
-            if fresh[g].len() < WRITES_PER_GROUP && blob.moves == fresh[g].len().is_multiple_of(2) {
+            if fresh[g].len() < corpus && blob.moves == fresh[g].len().is_multiple_of(2) {
                 fresh[g].push(blob);
             } else if blob.moves && late[g].is_none() {
                 late[g] = Some(blob);
             }
-            if fresh.iter().all(|group| group.len() == WRITES_PER_GROUP)
-                && late.iter().all(Option::is_some)
-            {
+            if fresh.iter().all(|group| group.len() == corpus) && late.iter().all(Option::is_some) {
                 break;
             }
         }
-        assert!(fresh.iter().all(|group| group.len() == WRITES_PER_GROUP));
+        assert!(fresh.iter().all(|group| group.len() == corpus));
         Self {
+            write_limit,
             seed,
             hot: hot.map(Option::unwrap),
             fresh,
