@@ -7,6 +7,8 @@
 
 #[path = "large_cluster/cancel.rs"]
 mod cancel;
+#[path = "large_cluster/growth.rs"]
+mod growth;
 #[allow(dead_code)]
 #[path = "telemetry/http.rs"]
 mod http;
