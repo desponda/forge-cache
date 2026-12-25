@@ -133,6 +133,7 @@ fn file_error(path: &Path, error: impl std::fmt::Display) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::runner::Scratch;
 
     #[test]
@@ -167,6 +168,7 @@ mod tests {
         assert_eq!(payload(63, false), payload(63, true));
     }
 
+    #[cfg(unix)]
     #[test]
     fn fixture_has_exact_actions_and_refuses_edits_after_late_input_drift() {
         let scratch = Scratch::new(&std::env::temp_dir()).unwrap();

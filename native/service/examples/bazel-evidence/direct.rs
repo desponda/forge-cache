@@ -2,7 +2,6 @@
 //! successful routed read could be served by either surviving replica.
 use crate::{
     evidence::{Artifact, Result},
-    growth::EditedOutputs,
     wire::{
         build::bazel::remote::execution::v2::{
             GetCapabilitiesRequest, capabilities_client::CapabilitiesClient,
@@ -72,14 +71,14 @@ impl Owner {
         Ok(Self { endpoint, pin })
     }
 
-    pub(super) fn check(&self, expected: EditedOutputs<'_>) -> Result<()> {
+    pub(super) fn check(&self, expected: [&Artifact; 2]) -> Result<()> {
         bounded(async {
             let (channel, id) = open(&self.endpoint).await?;
             if self.pin != id {
-                return Err("returning owner changed identity".into());
+                return Err("owner changed identity".into());
             }
             let mut client = ByteStreamClient::new(channel).max_decoding_message_size(LIMIT + 16);
-            for file in expected.0 {
+            for file in expected {
                 read(&mut client, file, Some(&self.pin)).await?;
             }
             Ok(())

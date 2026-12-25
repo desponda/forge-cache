@@ -265,11 +265,7 @@ pub(crate) struct ReplayReads {
     pub(crate) batch_bytes: u128,
 }
 
-pub(crate) fn verify_replay_reads(
-    layout: &Layout,
-    cold: &Report,
-    owners: [OwnerReads<'_>; 2],
-) -> Result<ReplayReads> {
+fn read_deltas(layout: &Layout, owners: [OwnerReads<'_>; 2]) -> Result<[u128; 3]> {
     let observed: BTreeSet<_> = owners.iter().map(|owner| owner.port).collect();
     if observed
         .into_iter()
@@ -291,7 +287,30 @@ pub(crate) fn verify_replay_reads(
             counts[i] += u128::from(delta);
         }
     }
-    let [origins, batch_hits, batch_bytes] = counts;
+    Ok(counts)
+}
+
+// No other reads or repairs are running during this single direct probe.
+pub(crate) fn verify_continuity_read(layout: &Layout, owners: [OwnerReads<'_>; 2]) -> Result<()> {
+    let delta = read_deltas(layout, owners)?;
+    if delta != [1, 0, 0] {
+        return Err(format!(
+            "expected one ByteStream read on the new triple, got {delta:?}"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn moved_outputs(cold: &Report) -> Result<[&Artifact; 2]> {
+    Ok([artifact(cold, MOVED[0])?, artifact(cold, MOVED[1])?])
+}
+
+pub(crate) fn verify_replay_reads(
+    layout: &Layout,
+    cold: &Report,
+    owners: [OwnerReads<'_>; 2],
+) -> Result<ReplayReads> {
+    let [origins, batch_hits, batch_bytes] = read_deltas(layout, owners)?;
     // Action validation reads both moved outputs first. Further attempts or
     // batch hits with verified bytes must support both downloads.
     let mut sizes = [

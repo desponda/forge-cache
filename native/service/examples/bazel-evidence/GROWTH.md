@@ -86,7 +86,8 @@ no sockets and starts no child processes.
 | `Phase::verify` after each successful Bazel build | Exact hits and local executions in the phase table. The degraded edit executes only the admin bundle and index. Use fresh output bases and logs. |
 | `Layout::verify_growth` with successful command output | `grow` reports at least two moved objects. `inspect-cluster` reports generation 2 and the three ordered triples with weights 1, 1, 2 and 16,384, 16,384, 32,768 buckets. |
 | `Layout::verify_live_growth` with successful command output | Same placement evidence. The live report names generation 2 and six audited actions, includes at least two moved objects and four stationary objects in the inventory, and reports exactly three writes per moved object. It checks the logical byte total against the two known moved bundles and the size bounds on additional objects. |
-| `Canary::check` on the original router channel | Exact size and SHA-256 of the moved admin bundle before growth, after activation and during the new-owner outage. These reads exercise one client connection across phases. |
+| `Owner::check` after activation | All three incoming owners must serve the cold admin and isolated bundles directly on pinned connections before any owner stops. Live mode captures the pins before activation. |
+| `Canary::check` on the original router channel | Exact size and SHA-256 of the moved admin bundle before growth, after activation and during the new-owner outage. These reads exercise one client connection across phases. Isolate the outage read between two scrapes. Require exactly one new ByteStream origin and no batch hits or bytes on the two surviving targets combined. |
 | `Layout::verify_running` with a freshly observed registry | The initial six owners and router, no services while stopped for growth, all nine owners and router after growth or restart, and only owner 6 absent during degraded replay. Each live service announces its assigned loopback port. |
 | `verify_replay_reads` with two pairs of metrics captures | Captures surround the first degraded warm phase on incoming owners 7 and 8. Require per-owner counter monotonicity, two ByteStream origins for validation, and enough additional origins or verified batch hits and bytes to cover both downloads. The counters describe aggregate activity. |
 | `edited_outputs` with the verified cold and degraded-edit reports | Both edited artifacts have distinct digests absent from all six seeded outputs. Use their verified sizes and digests as the repair expectation. |
@@ -109,8 +110,8 @@ process observations rather than reuse old addresses, and identify scrapes
 by the owner that actually served them. The inventory check establishes
 committed metadata and the subsequent pinned reads verify the two
 repaired payloads. The degraded warm metrics describe aggregate
-activity on the surviving new owners. Direct reads of each original
-moved digest at every destination would require additional evidence.
+activity on the surviving new owners. The independent checks before
+the outage read both original moved bundles on every destination.
 
 ## Offline tests
 

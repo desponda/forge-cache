@@ -72,12 +72,9 @@ fn exercise(root: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<'_>, live: bo
     let replay = Replay::new(root, bazel, router, jobs);
     let cold = build(&replay, fleet, &layout, Phase::Cold)?;
     build(&replay, fleet, &layout, Phase::Warm)?;
+    let moved_outputs = growth::moved_outputs(&cold)?;
     let continuity = if live {
-        let artifact = cold
-            .artifacts
-            .get("admin.bundle")
-            .ok_or("missing moved bundle")?;
-        let client = crate::continuity::Canary::open(router, artifact)?;
+        let client = crate::continuity::Canary::open(router, moved_outputs[0])?;
         client.check()?;
         Some(client)
     } else {
@@ -127,6 +124,12 @@ fn exercise(root: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<'_>, live: bo
             fleet.start(name, port, inventory, &[], false)?;
         }
     }
+    // Bind every target to the identity it had before live activation.
+    let [probe, second, third] = [
+        crate::direct::Owner::capture(ports[RETURNING])?,
+        crate::direct::Owner::capture(ports[RETURNING + 1])?,
+        crate::direct::Owner::capture(ports[RETURNING + 2])?,
+    ];
     if live {
         // Neither this branch nor the maintenance commands replace any
         // registered process. Fleet checks liveness throughout both commands.
@@ -146,11 +149,17 @@ fn exercise(root: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<'_>, live: bo
     }
     require_running(fleet, &layout, LiveSet::Expanded)?;
 
-    let probe = crate::direct::Owner::capture(ports[RETURNING])?;
+    for target in [&probe, &second, &third] {
+        target.check(moved_outputs)?;
+    }
+    println!("verified both moved bundles directly on all three new owners");
     fleet.stop(OWNERS[RETURNING])?;
     require_running(fleet, &layout, LiveSet::Degraded)?;
     if let Some(client) = continuity {
+        let before = metrics(dashboard_addresses)?;
         client.check()?;
+        let after = metrics(dashboard_addresses)?;
+        growth::verify_continuity_read(&layout, observations(&ports, &before, &after))?;
         println!(
             "verified a moved bundle on one router connection before and after growth and during outage"
         );
@@ -159,15 +168,7 @@ fn exercise(root: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<'_>, live: bo
     let before = metrics(dashboard_addresses)?;
     build(&replay, fleet, &layout, Phase::DegradedWarm)?;
     let after = metrics(dashboard_addresses)?;
-    let reads = growth::verify_replay_reads(
-        &layout,
-        &cold,
-        std::array::from_fn(|i| OwnerReads {
-            port: ports[FIRST_DASHBOARD_OWNER + i],
-            before: &before[i],
-            after: &after[i],
-        }),
-    )?;
+    let reads = growth::verify_replay_reads(&layout, &cold, observations(&ports, &before, &after))?;
     println!(
         "{}: {} ByteStream origin attempts, {} batch hits and {} verified batch bytes on the new shard",
         Phase::DegradedWarm.name(),
@@ -218,7 +219,7 @@ fn exercise(root: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<'_>, live: bo
             }
         }
     }
-    probe.check(expected)?;
+    probe.check(expected.0)?;
     println!("verified both edited CAS payloads directly on the returning owner");
     build(&replay, fleet, &layout, Phase::RestartedWarm)?;
     if live {
@@ -237,11 +238,23 @@ fn exercise(root: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<'_>, live: bo
             fleet.restart_existing(name, port, inventory, &[], false)?;
         }
         fleet.restart_existing(ROUTER, router.port(), None, &shards, true)?;
-        probe.check(expected)?;
+        probe.check(expected.0)?;
         println!("verified both edited CAS payloads directly after strict fleet reopen");
         build(&replay, fleet, &layout, Phase::ReopenedWarm)?;
     }
     Ok(())
+}
+
+fn observations<'a>(
+    ports: &[u16; 9],
+    before: &'a [String; 2],
+    after: &'a [String; 2],
+) -> [OwnerReads<'a>; 2] {
+    std::array::from_fn(|i| OwnerReads {
+        port: ports[FIRST_DASHBOARD_OWNER + i],
+        before: &before[i],
+        after: &after[i],
+    })
 }
 
 fn require_running(fleet: &mut Fleet<'_>, layout: &Layout, live: LiveSet) -> Result<()> {

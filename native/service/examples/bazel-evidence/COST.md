@@ -154,9 +154,12 @@ original store and port, with strict startup after a successful stop.
 The verifier requires the action records for `part00.blob` through
 `part63.blob` under the phase's `execroot/cost_fixture/bazel-out/<config>/bin`.
 Each of the 64 `ForgeArtifact` actions copies one 256 KiB input. The edit
-changes a 4 KiB window in every fourth input. The verifier checks input and
-output bytes against the deterministic corpus and records each output's size
-and SHA-256.
+changes a 4 KiB window in every fourth input. The verifier checks successful
+exit status, the single declared input, the actual output, the hit status
+and the runner. The digests and lengths in the execution log must match
+the deterministic corpus and the files on disk. This catches an old warm
+log reused with the edited files. Keep the phase logs separate even when
+their expected contents match.
 
 | Phase | Remote hits out of 64 | Local executions out of 64 | New logical cache output |
 | --- | ---: | ---: | ---: |

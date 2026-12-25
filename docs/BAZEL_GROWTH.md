@@ -60,6 +60,13 @@ uses its own batch-mode invocation.
 
 For the 1:1 to 1:1:2 transition, the initial admin and isolated bundles occupy buckets 27,382 and 63,844. Both move from group 0 to group 2. The shop bundle stays in group 1 at bucket 6,131. These expectations follow from hashing the fixture bytes and ranking the 16-bit partitions as described in the [placement decision](decisions/0008-weighted-growth.md).
 
+Before the outage, direct ByteStream reads verify both cold moved
+bundles on all three incoming owners. Live growth captures their identities
+before activation and checks each identity again with every direct probe.
+During the outage, the single-connection read must account for one new
+ByteStream origin and no batch hits or bytes across the two surviving
+incoming owners. No other client reads run in that interval.
+
 The first degraded replay reports aggregate ByteStream origin attempts, batch hits and verified batch bytes from the two surviving new owners. It rejects counter regressions on either owner and requires at least two validation origins plus enough further origin attempts or verified batch hits and bytes for both moved bundles. Origin attempts include router action validation, failed loads and retries. Bazel's execution logs and exact output bytes in the current output base verify remote cache hits and materialization.
 
 The outage edit puts the new admin bundle and its byte count in
