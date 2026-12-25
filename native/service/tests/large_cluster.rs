@@ -30,6 +30,8 @@ mod outage;
 mod overlap;
 #[path = "large_cluster/profile_growth.rs"]
 mod profile_growth;
+#[path = "large_cluster/quota_retry.rs"]
+mod quota_retry;
 #[path = "large_cluster/restore_profile.rs"]
 mod restore_profile;
 #[allow(dead_code)]
