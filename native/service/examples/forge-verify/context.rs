@@ -21,7 +21,7 @@ const REQUIRED_PREFIXES: [&str; 4] = [
     "native/service/protocol/",
     "proto/",
 ];
-const REQUIRED_FILES: [&str; 15] = [
+const REQUIRED_FILES: [&str; 16] = [
     "native/Cargo.toml",
     "native/src/lib.rs",
     "native/src/segment.rs",
@@ -35,6 +35,7 @@ const REQUIRED_FILES: [&str; 15] = [
     "native/service/ui/index.html",
     "native/service/ui/app.js",
     "native/service/ui/app.css",
+    "native/service/src/frontend/cluster/dashboard/dashboard.css",
     "proto/build/bazel/remote/execution/v2/remote_execution.proto",
     "proto/google/bytestream/bytestream.proto",
 ];

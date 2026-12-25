@@ -35,7 +35,7 @@ const REQUIRED_PREFIXES: [&str; 4] = [
     "native/service/protocol/",
     "proto/",
 ];
-const REQUIRED_FILES: [&str; 15] = [
+const REQUIRED_FILES: [&str; 16] = [
     "native/Cargo.toml",
     "native/src/lib.rs",
     "native/src/segment.rs",
@@ -49,6 +49,7 @@ const REQUIRED_FILES: [&str; 15] = [
     "native/service/ui/index.html",
     "native/service/ui/app.js",
     "native/service/ui/app.css",
+    "native/service/src/frontend/cluster/dashboard/dashboard.css",
     "proto/build/bazel/remote/execution/v2/remote_execution.proto",
     "proto/google/bytestream/bytestream.proto",
 ];
@@ -340,6 +341,7 @@ mod tests {
         "native/src/lib.rs\0",
         "native/service/build.rs\0",
         "native/service/ui/app.css\0",
+        "native/service/src/frontend/cluster/dashboard/dashboard.css\0",
         "native/service/ui/index.html\0",
         "native/service/Cargo.toml\0",
         "proto/google/bytestream/bytestream.proto\0",
@@ -392,7 +394,7 @@ excluded required Docker build inputs:
     #[test]
     fn empty_index_fails_and_empty_ignore_keeps_every_input() {
         let empty = check("", "").unwrap();
-        assert_eq!(empty.missing.len(), 15);
+        assert_eq!(empty.missing.len(), REQUIRED_FILES.len());
         for file in TRACKED.split_terminator('\0').filter(|name| {
             !name.contains("optional")
                 && !name.contains("embedded")
