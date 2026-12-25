@@ -164,16 +164,27 @@ async fn check_identity(peer: &Frontend) -> Result<()> {
 pub(super) async fn reserve(
     slots: &Arc<Semaphore>,
 ) -> std::result::Result<OwnedSemaphorePermit, Status> {
+    wait_for_slot(
+        || repair::background_permit(slots),
+        "live migration transfer budget saturated",
+    )
+    .await
+}
+
+async fn wait_for_slot(
+    mut attempt: impl FnMut() -> Option<OwnedSemaphorePermit>,
+    exhausted: &'static str,
+) -> std::result::Result<OwnedSemaphorePermit, Status> {
     timeout(PERMIT_WAIT, async {
         loop {
-            if let Some(permit) = repair::background_permit(slots) {
+            if let Some(permit) = attempt() {
                 return permit;
             }
             sleep(PERMIT_POLL).await;
         }
     })
     .await
-    .map_err(|_| Status::resource_exhausted("live migration transfer budget saturated"))
+    .map_err(|_| Status::resource_exhausted(exhausted))
 }
 
 // An output can sort after the current page, or belong to an upload
@@ -269,25 +280,53 @@ async fn copy_object(
         bytes,
         _transfer: permit,
     });
-    let parallel = background && count > 1 && has_room(uploads, count) && has_room(checks, count);
-    each_destination(parallel, |member| {
-        let payload = &payload;
-        async move {
-            if missing[member] {
-                let peer = &destinations[member];
-                stream::write_peer(
-                    peer,
-                    format!("uploads/growth/{}", stream::blob_name(key, size)),
-                    payload,
-                )
-                .await?;
-                stream::check_peer(peer, key, size, local_verify).await?;
-            }
-            Ok(())
+    let replicate = async |member: usize, reserved| {
+        let peer = &destinations[member];
+        let name = format!("uploads/growth/{}", stream::blob_name(key, size));
+        if background {
+            let slot = match reserved {
+                Some(slot) => slot,
+                None => {
+                    wait_for_slot(
+                        || reserve_uploads(uploads, 1),
+                        "live migration owner upload budget saturated",
+                    )
+                    .await?
+                }
+            };
+            stream::write_channel(peer.dispatch(slot)?, name, &payload).await?;
+        } else {
+            stream::write_peer(peer, name, &payload).await?;
         }
-    })
-    .await?;
+        stream::check_peer(peer, key, size, local_verify).await
+    };
+    let mut members = (0..3).filter(|&member| missing[member]);
+    if background
+        && count > 1
+        && has_room(checks, 2)
+        && let Some(mut pair) = reserve_uploads(uploads, 2)
+    {
+        let first = members.next().unwrap();
+        let second = members.next().unwrap();
+        let first_slot = pair.split(1).unwrap();
+        let (first, second) = tokio::join!(
+            replicate(first, Some(first_slot)),
+            replicate(second, Some(pair)),
+        );
+        first?;
+        second?;
+    }
+    for member in members {
+        replicate(member, None).await?;
+    }
     Ok(count as u64)
+}
+
+fn reserve_uploads(pool: &Arc<Semaphore>, count: u32) -> Option<OwnedSemaphorePermit> {
+    // Leave two common slots available at admission. Even the serial branch
+    // applies the reserve since cancelled HTTP/2 bodies can still hold slots.
+    let mut reservation = pool.clone().try_acquire_many_owned(count + 2).ok()?;
+    reservation.split(count as usize)
 }
 
 fn has_room(pool: &Semaphore, calls: usize) -> bool {
