@@ -1,16 +1,22 @@
 use super::{
-    TestRoot, assert_absent, checksummed, command, file_identity, offline_ports, refuse, triple,
-    unchanged, v1_body,
+    START, TestRoot, assert_absent, checksummed, command, file_identity, offline_ports, refuse,
+    triple, unchanged, v1_body,
 };
 use std::{fs, path::Path, process::Command};
 
-const OPERATORS: [&str; 4] = [
+const OPERATORS: [&str; 5] = [
     "quorum-status",
     "quorum-prepare",
     "quorum-grow",
     "quorum-abort",
+    "quorum-resume",
 ];
-const GROWTH: [&str; 3] = ["quorum-prepare", "quorum-grow", "quorum-abort"];
+const GROWTH: [&str; 4] = [
+    "quorum-prepare",
+    "quorum-grow",
+    "quorum-abort",
+    "quorum-resume",
+];
 
 fn invoke(verb: &str, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge-service"));
@@ -20,7 +26,11 @@ fn invoke(verb: &str, args: &[&str]) -> Command {
 
 fn growth(verb: &str, config: &Path, tail: [&str; 4]) -> Command {
     let mut cmd = command(verb, config);
-    let len = if verb == "quorum-abort" { 4 } else { 3 };
+    let len = if matches!(verb, "quorum-abort" | "quorum-resume") {
+        4
+    } else {
+        3
+    };
     cmd.args(&tail[..len]);
     cmd
 }
@@ -32,10 +42,11 @@ fn malformed_operator_arity_never_falls_back_to_a_standalone_owner() {
     // Make that directory real and empty so a fallback is observable even
     // when the service fails before announcing readiness.
     let stores = OPERATORS.map(|verb| root.store(verb).unwrap());
-    let tails: [&[&str]; 4] = [
+    let tails: [&[&str]; 5] = [
         &["absent.conf"],
         &["absent.conf", "1", "1", "19101,19102,19103"],
         &["absent.conf", "1", "1", "19101,19102,19103"],
+        &["absent.conf", "1", "1", "19101,19102,19103", "42"],
         &["absent.conf", "1", "1", "19101,19102,19103", "42"],
     ];
     for (verb, complete) in OPERATORS.into_iter().zip(tails) {
@@ -117,32 +128,63 @@ fn growth_operators_refuse_bad_generation_weight_and_owner_triple() {
     }
 }
 
-#[test]
-fn abort_requires_a_positive_representable_prepare_revision() {
-    let root = TestRoot::new().unwrap();
-    let config = root.path().join("catalog.conf");
-    let (_held, [v1, v2, v3, o1, o2, o3, a, b, c]) = offline_ports();
-    let expected = checksummed(v1_body(
-        [v1, v2, v3],
-        [o1, o2, o3],
-        [[1; 32], [2; 32], [3; 32]],
-    ));
-    fs::write(&config, &expected).unwrap();
-    let identity = file_identity(&config);
-    let valid = triple([a, b, c]);
+fn refuse_revision(root: &TestRoot, cmd: Command, diagnostic: &str) {
+    let invocation = format!("{cmd:?}");
+    let error = root
+        .start(cmd, START)
+        .err()
+        .unwrap_or_else(|| panic!("{invocation} unexpectedly announced readiness"));
+    assert!(error.cleanup_error.is_none(), "{invocation}: {error}");
+    let exit = error
+        .exit
+        .as_ref()
+        .unwrap_or_else(|| panic!("{invocation}: {error}"));
+    assert_eq!(exit.status.code(), Some(1), "{invocation}: {error}");
+    assert!(exit.stdout.is_empty(), "{invocation}: {error}");
+    assert_eq!(
+        exit.stderr,
+        format!("Error: {diagnostic:?}\n"),
+        "{invocation}"
+    );
+}
 
-    for (revision, reasons) in [
-        ("invalid", &["invaliddigit"][..]),
-        ("18446744073709551616", &["posoverflow"]),
-        ("0", &["prepare revision", "kind: zero"]),
-        ("-1", &["prepare revision", "invaliddigit"]),
+#[test]
+fn abort_and_resume_validate_revision_before_loading_config() {
+    let root = TestRoot::new().unwrap();
+    let missing = root.path().join("absent.conf");
+    let malformed = root.path().join("malformed.conf");
+    let damaged = b"torn";
+    fs::write(&malformed, damaged).unwrap();
+    let identity = file_identity(&malformed);
+    let triple = "19101,19102,19103";
+
+    // These controls separate a catalog file error from a revision error.
+    // Neither path permits metadata discovery.
+    for (verb, diagnostic) in [
+        ("quorum-abort", "expected a positive prepare revision"),
+        ("quorum-resume", "expected a positive worker revision"),
     ] {
         refuse(
             &root,
-            growth("quorum-abort", &config, ["1", "1", &valid, revision]),
-            reasons,
+            growth(verb, &missing, ["1", "1", triple, "1"]),
+            &["no such file or directory"],
         );
-        unchanged(&config, &expected, identity);
-        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        refuse(
+            &root,
+            growth(verb, &malformed, ["1", "1", triple, "9223372036854775807"]),
+            &["invalid catalog configuration length"],
+        );
+        for revision in ["", "invalid", "0", "-1", "9223372036854775808"] {
+            for config in [&missing, &malformed] {
+                refuse_revision(
+                    &root,
+                    growth(verb, config, ["1", "1", triple, revision]),
+                    diagnostic,
+                );
+                assert_absent(&missing);
+                unchanged(&malformed, damaged, identity);
+                assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+            }
+        }
     }
 }
