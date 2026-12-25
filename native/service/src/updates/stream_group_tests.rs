@@ -1,13 +1,18 @@
-use super::{Queue, Uploads};
+use super::{BatchInput, Job, Kind, Queue, Uploads};
 use crate::{
-    Cache, ContentAddressableStorage, Store, api,
+    Backend, Cache, ContentAddressableStorage, Store, api,
     cas_dir::Dir,
     wire::google::bytestream::{WriteRequest, WriteResponse, byte_stream_server::ByteStream},
 };
 use http_body_util::Full;
 use prost::{Message, bytes::Bytes};
 use sha2::{Digest, Sha256};
-use std::{fs, os::unix::fs::FileExt, sync::Arc, time::Duration};
+use std::{
+    fs,
+    os::unix::fs::FileExt,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
 use tonic::{Code, Request, Status, Streaming, codec::Codec};
 
@@ -179,6 +184,58 @@ fn assert_unary_counts(metrics: &Uploads, expected: (u64, u64, u64, u64)) {
         ),
         expected
     );
+}
+
+#[test]
+fn completed_stream_reply_survives_an_unrelated_later_writer_panic() {
+    let dir = Dir::new();
+    let store = RwLock::new(Backend::from(
+        Store::open(&dir.0, CAPACITY, OBJECTS, PARTS).unwrap(),
+    ));
+    let queue = Queue::default();
+    let payloads: [&[u8]; 2] = [b"earlier queued stream", b"draining stream"];
+    let [(_first_alive, mut first), (_drainer_alive, mut drainer)] = payloads.map(|bytes| {
+        let mut input = BatchInput::new(Sha256::digest(bytes).into(), bytes.to_vec());
+        input.prevalidate();
+        let (cancel, alive) = oneshot::channel();
+        let (notify, answer) = oneshot::channel();
+        queue.0.lock().unwrap().push_back(Job {
+            kind: Kind::Stream,
+            enqueued: None,
+            items: vec![input],
+            cancel,
+            notify,
+        });
+        (alive, answer)
+    });
+
+    // The second caller drains the prefix and publishes both replies.
+    let reply = queue.wait(&store, &mut drainer).unwrap();
+    assert!(matches!(reply.as_slice(), [Ok(())]));
+    assert_eq!(queue.stream_groups(), 1);
+    assert!(queue.0.lock().unwrap().is_empty());
+
+    // A subsequent, unrelated writer poisons the lock before the first
+    // caller gets scheduled to consume its already completed reply.
+    std::thread::scope(|scope| {
+        let later_writer = scope.spawn(|| {
+            let _guard = store.write().unwrap();
+            panic!("simulated unrelated writer failure");
+        });
+        assert!(later_writer.join().is_err());
+    });
+    assert!(store.is_poisoned());
+    let result = queue.wait(&store, &mut first);
+    drop(store);
+
+    let reopened = Store::open_existing(&dir.0, CAPACITY, OBJECTS, PARTS).unwrap();
+    assert_bytes(&reopened, &payloads);
+    assert!(matches!(
+        result
+            .expect("the completed result must survive a later writer failure")
+            .as_slice(),
+        [Ok(())]
+    ));
 }
 
 #[tokio::test]
