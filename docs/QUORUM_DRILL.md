@@ -7,6 +7,10 @@ the surviving or restarted routers. Use synthetic data and an isolated
 IPv4 loopback network with procfs mounted. The controller must be able
 to read its children's `/proc/<pid>/fd` and `/proc/<pid>/net/tcp`.
 
+The controller keeps the bootstrap placement throughout this drill.
+Use the separate [online quorum growth procedure](QUORUM_GROWTH.md)
+to exercise preparation, interruption, takeover, abort and cutover.
+
 ## Prepare and run
 
 Use matching Linux etcd and etcdctl 3.7.5 executables and build Forge and
@@ -80,6 +84,27 @@ Absence through a router establishes the publication result. To check
 what was written to an individual surviving owner during a refused
 write, use a separate fixture that keeps the stores and makes the
 direct checks. [Direct owner ledger](../native/service/examples/quorum-probe/README.md#direct-owner-ledger)
+
+## Evidence for an append
+
+The [quorum growth runner](../test/guest/quorum-growth/run.sh) uses two
+owner triples and the same immutable bootstrap file across router
+restarts. It saves the original, pending and committed placement evidence
+and matches owner pins to the catalog. A router restarted during prepare
+must still read from the old placement. The runner interrupts the copy
+worker, checks that its claim persists and proves that an exact takeover
+fences the prior claim. A successful traffic receipt followed by a
+linearizable read of the same pending CONFIG revision establishes progress
+before cutover.
+
+After cutover, require an active generation 2, the expected ordered pins
+and exact reads through both routers. The separate [guest cold reopen
+check](../test/guest/quorum-growth/vm/reopen.sh) requires 256 items verified
+on both routes and 768 copies verified on their active owners, including
+128 items assigned to the new triple. Use its receipts together with the
+retained bootstrap and catalog revision. The fixed-placement drill's
+`PASS quorum-drill` line covers the failure scenarios above.
+[Growth probe receipt contract](../native/service/examples/quorum-growth-probe/README.md)
 
 ## Limits and failure diagnosis
 
