@@ -14,7 +14,8 @@ use tonic::{
 };
 use wire::google::{
     bytestream::{
-        QueryWriteStatusRequest, ReadRequest, WriteRequest, byte_stream_client::ByteStreamClient,
+        QueryWriteStatusRequest, ReadRequest, ReadResponse, WriteRequest,
+        byte_stream_client::ByteStreamClient,
     },
     rpc,
 };
@@ -620,21 +621,11 @@ impl Client {
         limit: usize,
         expected: &[u8],
     ) -> Result<std::result::Result<(), Status>> {
-        let request = self.read_request(ReadRequest {
-            resource_name: blob.resource(),
-            read_offset: offset as i64,
-            read_limit: limit as i64,
-        });
         let check = async {
-            let mut body = self.streams.read(request).await?.into_inner();
+            let mut body = self.open_read(blob, offset, limit).await?;
             let mut remaining = expected;
             while let Some(frame) = body.message().await? {
-                if frame.data.is_empty() {
-                    return Err(Status::data_loss("empty ByteStream.Read frame"));
-                }
-                remaining = remaining
-                    .strip_prefix(frame.data.as_ref())
-                    .ok_or_else(|| Status::data_loss("wrong or excess ByteStream.Read bytes"))?;
+                remaining = checked_read_bytes(remaining, &frame.data)?;
             }
             if !remaining.is_empty() {
                 return Err(Status::data_loss("short ByteStream.Read body"));
@@ -643,6 +634,36 @@ impl Client {
         };
         within("ByteStream.Read", check).await
     }
+
+    pub(super) async fn open_read(
+        &mut self,
+        blob: &Blob,
+        offset: usize,
+        limit: usize,
+    ) -> std::result::Result<tonic::Streaming<ReadResponse>, Status> {
+        let request = self.read_request(ReadRequest {
+            resource_name: blob.resource(),
+            read_offset: offset as i64,
+            read_limit: limit as i64,
+        });
+        Ok(self.streams.read(request).await?.into_inner())
+    }
+
+    pub(super) async fn verify_whole_read(&mut self, blob: &Blob) -> Result<()> {
+        self.read(blob, 0, 0, Some(&blob.data)).await
+    }
+}
+
+pub(super) fn checked_read_bytes<'a>(
+    remaining: &'a [u8],
+    bytes: &[u8],
+) -> std::result::Result<&'a [u8], Status> {
+    if bytes.is_empty() {
+        return Err(Status::data_loss("empty ByteStream.Read frame"));
+    }
+    remaining
+        .strip_prefix(bytes)
+        .ok_or_else(|| Status::data_loss("wrong or excess ByteStream.Read bytes"))
 }
 
 #[cfg(test)]

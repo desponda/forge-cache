@@ -14,9 +14,9 @@ use tokio::{
 };
 use tonic::{Code, Status};
 
-const CONTROL_WAIT: Duration = Duration::from_secs(30);
-const RPC_WINDOW: Duration = Duration::from_secs(15);
-const ATTEMPTS: usize = 10;
+pub(super) const CONTROL_WAIT: Duration = Duration::from_secs(30);
+pub(super) const RPC_WINDOW: Duration = Duration::from_secs(15);
+pub(super) const ATTEMPTS: usize = 10;
 const BACKOFF: Duration = Duration::from_millis(100);
 
 pub(super) async fn run(port: u16, control: u16) -> Result<Value> {
@@ -43,7 +43,7 @@ pub(super) async fn run(port: u16, control: u16) -> Result<Value> {
         // Only the read probes of preseeded immutable blobs can be repeated.
         // A transport interruption may leave the first read partly delivered.
         // Each retry starts verification from scratch on the same channel.
-        let read_retries = retry_read(&mut client, async |client| {
+        let read_retries = retry_read(&mut client, ATTEMPTS - 1, async |client| {
             client.check_blobs(&seeded, Visibility::Present).await?;
             Ok(())
         })
@@ -100,7 +100,7 @@ async fn verify_record(client: &mut Client, record: &Record) -> Result<()> {
     Ok(())
 }
 
-async fn verify_action(client: &mut Client, record: &Record) -> Result<()> {
+pub(super) async fn verify_action(client: &mut Client, record: &Record) -> Result<()> {
     check_action(
         "failover action lookup",
         client.action(&record.action).await?,
@@ -108,19 +108,20 @@ async fn verify_action(client: &mut Client, record: &Record) -> Result<()> {
     )
 }
 
-async fn retry_read<C>(
+pub(super) async fn retry_read<C>(
     client: &mut C,
+    retry_limit: usize,
     mut read: impl AsyncFnMut(&mut C) -> Result<()>,
 ) -> Result<usize> {
-    for attempt in 1..ATTEMPTS {
+    for retries in 0..retry_limit {
         match read(client).await {
-            Ok(()) => return Ok(attempt - 1),
+            Ok(()) => return Ok(retries),
             Err(error) if retryable_transport(error.as_ref()) => sleep(BACKOFF).await,
             Err(error) => return Err(error),
         }
     }
     read(client).await?;
-    Ok(ATTEMPTS - 1)
+    Ok(retry_limit)
 }
 
 fn connection_io(error: &io::Error) -> bool {
@@ -134,7 +135,7 @@ fn connection_io(error: &io::Error) -> bool {
     )
 }
 
-fn retryable_transport(error: &(dyn std::error::Error + 'static)) -> bool {
+pub(super) fn retryable_transport(error: &(dyn std::error::Error + 'static)) -> bool {
     let Some(status) = error.downcast_ref::<Status>() else {
         return false;
     };
@@ -211,12 +212,12 @@ mod tests {
             Err(local_status(Code::Unavailable, io::ErrorKind::BrokenPipe).into())
         };
         let mut calls = 0;
-        assert!(retry_read(&mut calls, read).await.is_err());
+        assert!(retry_read(&mut calls, ATTEMPTS - 1, read).await.is_err());
         assert_eq!(calls, 10);
 
         for success in [false, true] {
             let mut calls = 0;
-            let result = retry_read(&mut calls, async |attempts| {
+            let result = retry_read(&mut calls, ATTEMPTS - 1, async |attempts| {
                 *attempts += 1;
                 if *attempts == 1 {
                     Err(local_status(Code::Unknown, io::ErrorKind::ConnectionReset).into())
