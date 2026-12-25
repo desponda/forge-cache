@@ -194,7 +194,7 @@ impl Stream for Frames {
     }
 }
 
-pub(super) async fn send(
+pub(in crate::frontend::cluster) async fn send(
     channel: RequestChannel,
     name: &str,
     spool: Arc<SpoolFile>,

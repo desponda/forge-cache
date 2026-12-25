@@ -18,7 +18,7 @@ const MAX_FRAMES: usize = 16_384;
 
 /// Local failures are terminal for this fetch. A remote gRPC status cannot
 /// supply this process-local source, even if its code and message match.
-pub(super) fn is_local_failure(status: &Status) -> bool {
+pub(in crate::frontend::cluster) fn is_local_failure(status: &Status) -> bool {
     status
         .source()
         .is_some_and(|source| source.is::<ScratchFailure>())
@@ -115,7 +115,7 @@ fn seal_error(error: io::Error) -> Status {
     scratch_error(error)
 }
 
-pub(super) async fn fetch(
+pub(in crate::frontend::cluster) async fn fetch(
     peer: &Frontend,
     key: [u8; 32],
     size: u64,

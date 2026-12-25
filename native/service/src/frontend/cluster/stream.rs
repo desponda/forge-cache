@@ -28,9 +28,9 @@ const FIRST_FRAME_BUDGET: Duration = Duration::from_millis(200);
 
 #[cfg(test)]
 mod ack_tests;
-mod replay_fetch;
+pub(super) mod replay_fetch;
 mod replay_response;
-mod replay_upload;
+pub(super) mod replay_upload;
 #[cfg(test)]
 mod spool_pressure;
 #[cfg(test)]

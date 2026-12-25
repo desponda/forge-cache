@@ -42,9 +42,11 @@ fn verify_large_member(
     }
     let identities = response.metadata().get_all(incoming::LARGE_REPLICA);
     let mut identities = identities.iter();
-    if identities.next().map(|id| id.as_encoded_bytes()) != Some(pin.as_bytes())
-        || identities.next().is_some()
-    {
+    let identity = identities
+        .next()
+        .and_then(|id| HeaderValue::from_bytes(id.as_encoded_bytes()).ok())
+        .ok_or("missing large owner identity")?;
+    if &incoming::large_member_pin(&identity) != pin || identities.next().is_some() {
         return Err("large owner identity mismatch");
     }
     if response
@@ -90,10 +92,19 @@ async fn require_large_member(peer: &mut Frontend) -> std::result::Result<(), to
         .take()
         .ok_or_else(|| tonic::Status::failed_precondition("owner is not pinned"))?;
     peer.replica = Some(incoming::large_member_pin(&identity));
+    check_large_pin(peer).await
+}
+
+// Revalidate a live destination without replacing its typed request pin.
+pub(super) async fn check_large_pin(peer: &Frontend) -> std::result::Result<(), tonic::Status> {
+    let pin = peer
+        .replica
+        .as_ref()
+        .ok_or_else(|| tonic::Status::failed_precondition("owner is not pinned"))?;
     let response = tokio::time::timeout(Duration::from_secs(3), large_capabilities(peer))
         .await
         .map_err(|_| tonic::Status::deadline_exceeded("owner capabilities timed out"))??;
-    verify_large_member(&identity, &response).map_err(tonic::Status::data_loss)
+    verify_large_member(pin, &response).map_err(tonic::Status::data_loss)
 }
 
 async fn large_capabilities(
@@ -194,7 +205,7 @@ impl Members {
         Self::discover_profile(ports, false).await
     }
 
-    async fn discover_profile(ports: &[Ports], large: bool) -> Result<Self> {
+    pub(super) async fn discover_profile(ports: &[Ports], large: bool) -> Result<Self> {
         let mut ids = Vec::new();
         for group in connect(ports.to_vec())? {
             for peer in group {
@@ -212,7 +223,8 @@ impl Members {
                 };
                 let id = crate::parse_hash(id.to_str()?)?;
                 if large {
-                    verify_large_member(&incoming::member_header(&id), &response)?;
+                    let pin = incoming::large_member_pin(&incoming::member_header(&id));
+                    verify_large_member(&pin, &response)?;
                 }
                 ids.push(id);
             }
@@ -474,7 +486,8 @@ mod tests {
 
     #[test]
     fn large_capability_requires_one_matching_identity() {
-        let pin = incoming::member_header(&[1; 32]);
+        let raw = incoming::member_header(&[1; 32]);
+        let pin = incoming::large_member_pin(&raw);
         let mut response = large_capabilities(Some(LARGE_OBJECT_LIMIT as i64));
         assert!(verify_large_member(&pin, &response).is_err());
 
@@ -485,10 +498,11 @@ mod tests {
         );
         assert!(verify_large_member(&pin, &response).is_err());
 
-        let identity = tonic::metadata::MetadataValue::try_from(pin.as_bytes()).unwrap();
+        let identity = tonic::metadata::MetadataValue::try_from(raw.as_bytes()).unwrap();
         response
             .metadata_mut()
             .insert(incoming::LARGE_REPLICA, identity.clone());
+        assert!(verify_large_member(&raw, &response).is_err());
         assert!(verify_large_member(&pin, &response).is_ok());
         response
             .metadata_mut()
@@ -498,7 +512,8 @@ mod tests {
 
     #[test]
     fn large_capability_requires_the_exact_advertised_limit() {
-        let pin = incoming::member_header(&[1; 32]);
+        let raw = incoming::member_header(&[1; 32]);
+        let pin = incoming::large_member_pin(&raw);
         let limit = LARGE_OBJECT_LIMIT as i64;
         let standard = forge_service::store::OBJECT_LIMIT as i64;
         for max in [
@@ -512,7 +527,7 @@ mod tests {
             let mut response = large_capabilities(max);
             response.metadata_mut().insert(
                 incoming::LARGE_REPLICA,
-                tonic::metadata::MetadataValue::try_from(pin.as_bytes()).unwrap(),
+                tonic::metadata::MetadataValue::try_from(raw.as_bytes()).unwrap(),
             );
             assert!(verify_large_member(&pin, &response).is_err(), "{max:?}");
         }

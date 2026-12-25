@@ -19,7 +19,7 @@ pub(super) use route::{Route, Router};
 use super::{
     Cluster, Frontend, Ports, action_pin, connect_owner, layout,
     members::{self, Members},
-    read_layout, repair_status, rotation, union,
+    repair_status, rotation, union,
 };
 use crate::{
     Backend,
@@ -113,10 +113,12 @@ impl State {
         // Edges retain their shared lock until all of their requests drain.
         let root = self.root.clone();
         let base = self.base.clone();
+        let large = current.cluster.spool.is_some();
         let (guard, mut next) = tokio::task::spawn_blocking(move || -> io::Result<_> {
             let load = || -> Result<_> {
                 let guard = follow::exclusive(&root)?;
-                if read_layout(root.to_str().ok_or("invalid action path")?)? != base {
+                let encode = if large { super::large::manifest } else { super::manifest };
+                if super::read_base(&root, encode)? != base {
                     return Err("base layout changed".into());
                 }
                 Ok((guard, Members::load(&root, &base)?))
@@ -138,7 +140,7 @@ impl State {
         let groups = next.ports(&self.base)?;
         #[cfg(feature = "guest-lab")]
         crate::guest::validate(&groups)?;
-        let ids = Members::discover(&[request.ports]).await?.ids;
+        let ids = Members::discover_profile(&[request.ports], large).await?.ids;
         next.ids.extend_from_slice(&ids);
         let fingerprint = repair_status::fingerprint(&next, &self.base)?;
         let action_pin = action_pin(&self.root, &self.base, &next, self.port)?;
@@ -153,8 +155,16 @@ impl State {
         }
         // Also require an inventory-capable destination so a subsequent
         // expansion can enumerate this group without restarting its owners.
-        union::live_page(&triple, None, 1).await?;
-        shards.push(triple.try_into().map_err(|_| "incomplete new group")?);
+        let mut triple: [Frontend; 3] = triple.try_into().map_err(|_| "incomplete new group")?;
+        if large {
+            // Never extend the startup allowance for one absent owner to a
+            // newly discovered triple. Require all typed pins before staging.
+            members::require_large_members(std::slice::from_mut(&mut triple), false).await?;
+            union::live_profile_page(&triple, None, 1, crate::migration::Profile::Large).await?;
+        } else {
+            union::live_page(&triple, None, 1).await?;
+        }
+        shards.push(triple);
         let cluster = Cluster {
             shards: Arc::new(shards),
             placement: Arc::new(current.cluster.placement.append(request.weight)?),

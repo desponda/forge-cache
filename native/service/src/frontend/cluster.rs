@@ -320,13 +320,13 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     let mut lease = None;
     let (ports, membership, guard, authority_port) = match role {
         Role::Authority(Some(groups)) if spool.is_some() => {
-            let ports = layout(groups, address.port())?;
-            check_ports(&ports, address.port())?;
-            Placement::initial(ports.len())?;
+            let requested = layout(groups, address.port())?;
+            check_ports(&requested, address.port())?;
             #[cfg(feature = "guest-lab")]
-            crate::guest::validate(&ports)?;
-            let (membership, guard) = large::enroll(root, &ports, require_existing).await?;
-            (ports, membership, Some(guard), address.port())
+            crate::guest::validate(&requested)?;
+            let (base, membership, guard) =
+                large::enroll(root, &requested, require_existing).await?;
+            (base, membership, Some(guard), address.port())
         }
         Role::Authority(Some(groups)) if !require_existing => {
             let requested = layout(groups, address.port())?;
@@ -502,7 +502,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         }),
     });
     let mut growth = None;
-    if matches!(role, Role::Authority(_)) && router.spool.is_none() {
+    if matches!(role, Role::Authority(_)) {
         if !edge_repair {
             growth = Some(live::Coordinator::bind(
                 root,
@@ -513,7 +513,9 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
                 &admission,
             )?);
         }
-        if let Err(error) = repair_status::start(root, &routes) {
+        if router.spool.is_none()
+            && let Err(error) = repair_status::start(root, &routes)
+        {
             eprintln!("repair status listener unavailable ({error})");
         }
     }
@@ -605,7 +607,16 @@ pub(crate) async fn repair_one(
 }
 
 fn read_layout(dir: &str) -> Result<Vec<Ports>, Box<dyn Error>> {
-    let path = Path::new(dir).join("placement.v1");
+    read_base(Path::new(dir), manifest)
+}
+
+// Read the immutable initial groups. The membership file supplies all
+// later additions. Each caller selects the only format it can serve.
+fn read_base(
+    dir: &Path,
+    encode: fn(&[Ports]) -> io::Result<String>,
+) -> Result<Vec<Ports>, Box<dyn Error>> {
+    let path = dir.join("placement.v1");
     if !path.symlink_metadata()?.is_file() {
         return Err("expected a cluster placement file".into());
     }
@@ -621,7 +632,7 @@ fn read_layout(dir: &str) -> Result<Vec<Ports>, Box<dyn Error>> {
         .collect();
     let validated = layout(&args, 0)?;
     Placement::initial(validated.len())?;
-    if text != manifest(&validated)? {
+    if text != encode(&validated)? {
         return Err("invalid placement revision or checksum".into());
     }
     Ok(validated)

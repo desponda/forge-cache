@@ -1,6 +1,6 @@
-//! A distinct fixed placement keeps stores with a 128 MiB object limit
-//! out of legacy routing, maintenance, growth and repair operations.
-use super::{Ports, bind_manifest, members, profile_manifest};
+//! The immutable base identifies the large profile even after a live append.
+//! Standard authorities and offline maintenance reject this placement.
+use super::{Placement, Ports, bind_manifest, members, profile_manifest, read_base};
 use crate::frontend::spool_lease::SpoolLease;
 use forge_service::store::LARGE_OBJECT_LIMIT;
 use std::{error::Error, fs::File, path::Path};
@@ -31,24 +31,35 @@ pub(super) fn configure(
     Ok(Some(spool))
 }
 
+pub(super) fn manifest(ports: &[Ports]) -> std::io::Result<String> {
+    profile_manifest(ports, "forge-large-static-v1")
+}
+
 pub(super) async fn enroll(
     root: &Path,
-    ports: &[Ports],
+    requested: &[Ports],
     require_existing: bool,
-) -> Result<(members::Members, File)> {
-    let expected = profile_manifest(ports, "forge-large-static-v1")?;
-    // Strict reopen must never create a replacement layout or discover
-    // replacement identities. Lock the pre-existing file first.
-    let result = if require_existing {
+) -> Result<(Vec<Ports>, members::Members, File)> {
+    let (base, membership, guard) = if require_existing {
+        // Never create a layout or rediscover members on strict reopen.
         let guard = members::lock(root, true)?;
-        bind_manifest(root, expected, File::sync_all)?;
-        (members::Members::load(root, ports)?, guard)
+        let base = read_base(root, manifest)?;
+        guard.sync_all()?;
+        let membership = members::Members::load(root, &base)?;
+        (base, membership, guard)
     } else {
-        bind_manifest(root, expected, File::sync_all)?;
-        members::open_authority(root, ports, ports, true).await?
+        let base = if root.join("placement.v1").try_exists()? {
+            read_base(root, manifest)?
+        } else {
+            Placement::initial(requested.len())?;
+            requested.to_vec()
+        };
+        bind_manifest(root, manifest(&base)?, File::sync_all)?;
+        let (membership, guard) = members::open_authority(root, &base, requested, true).await?;
+        (base, membership, guard)
     };
-    if result.0.generation != 1 || !result.0.added.is_empty() {
-        return Err("large cluster requires the original fixed membership".into());
+    if membership.ports(&base)? != requested {
+        return Err("large cluster groups differ from committed membership".into());
     }
-    Ok(result)
+    Ok((base, membership, guard))
 }
