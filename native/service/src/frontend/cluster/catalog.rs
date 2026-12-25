@@ -102,8 +102,8 @@ pub(crate) async fn init(
     }
     let endpoints = layout(&[endpoints.to_owned()], 0)?[0];
     let groups = layout(groups, 0)?;
-    #[cfg(feature="guest-lab")]
-    crate::guest::validate_catalog(endpoints,&groups)?;
+    #[cfg(feature = "guest-lab")]
+    crate::guest::validate_catalog(endpoints, &groups)?;
     Placement::initial(groups.len())?;
     if groups.iter().flatten().any(|port| endpoints.contains(port)) {
         return Err("catalog and owner ports must be distinct".into());
@@ -126,8 +126,8 @@ pub(crate) async fn run(file: &str, port: u16) -> Result<(), Box<dyn Error>> {
     policy()?;
     let config = Config::load(Path::new(file))?;
     config.validate(port)?;
-    #[cfg(feature="guest-lab")]
-    crate::guest::validate_catalog(config.endpoints,&config.groups)?;
+    #[cfg(feature = "guest-lab")]
+    crate::guest::validate_catalog(config.endpoints, &config.groups)?;
     let shutdown = crate::shutdown::Shutdown::install()?;
     let catalog = Catalog::new(&config)?;
     catalog.client.check_membership().await?;

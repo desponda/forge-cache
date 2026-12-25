@@ -33,9 +33,9 @@ fn unavailable() -> Status {
 
 fn channel(port: u16) -> Channel {
     #[cfg(not(feature = "guest-lab"))]
-    let ip=std::net::Ipv4Addr::LOCALHOST;
+    let ip = std::net::Ipv4Addr::LOCALHOST;
     #[cfg(feature = "guest-lab")]
-    let ip=crate::guest::metadata(port);
+    let ip = crate::guest::metadata(port);
     Channel::from_shared(format!("http://{ip}:{port}"))
         .expect("fixed IPv4 address with numeric port")
         .buffer_size(4)
