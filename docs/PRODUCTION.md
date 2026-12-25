@@ -6,6 +6,8 @@ The [static cluster experiment](decisions/0007-sharded-mirrors.md) checks proces
 
 ## Data contract
 
+Measure [successful refills](REFILL_COST.md), [capacity refusals](REFUSAL_COST.md) and [mixed churn](RETENTION_COST.md) separately. Require identical admission outcomes and exact surviving data after reopen. A committed eviction can survive an interrupted refill.
+
 Exercise [foreground repair](REJOIN_PRESSURE.md) with two and three occupied router slots. Record transfer deferrals, oldest pending age, write p99, verified throughput, outstanding bytes and physical device writes while owners rejoin. A finite run draining after traffic stops cannot establish a sustained recovery rate.
 
 For [repair completion](decisions/0013-repair-completion.md), test interrupted commits, queue saturation, stalled members and actual disk writes. Count completed obligations only after the index commit. Measure delay to recover usable backlog capacity under sustained churn.

@@ -88,13 +88,13 @@ fn input_chunks(key: Key, data: &[u8]) -> impl Iterator<Item = (Key, &[u8])> {
 }
 
 // The constructor binds the hashes and lengths to the borrowed input.
-pub(super) struct Prepared<'a> {
+struct Prepared<'a> {
     object: (Key, &'a [u8]),
     chunks: Vec<(Key, &'a [u8])>,
 }
 
 impl<'a> Prepared<'a> {
-    pub(super) fn new(key: Key, data: &'a [u8]) -> io::Result<Self> {
+    fn new(key: Key, data: &'a [u8]) -> io::Result<Self> {
         let object = (key, data);
         if !object.valid() {
             return Err(Error::new(
