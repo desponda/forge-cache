@@ -221,7 +221,7 @@ fn triple(ports: &[u16]) -> String {
 
 fn triples(ports: &[u16]) -> Vec<String> {
     assert_eq!(ports.len() % 3, 0);
-    ports.chunks_exact(3).map(triple).collect()
+    ports.as_chunks::<3>().0.iter().map(|g| triple(g)).collect()
 }
 
 fn stop_all(services: Vec<Server>) -> Result<()> {

@@ -391,7 +391,7 @@ pub(super) async fn inventory<'a>(
     clock: Clock,
 ) -> Result<usize> {
     let expected: BTreeMap<_, _> = expected
-        .map(|row| (row.key().to_owned(), row.blob.data.len() as u64))
+        .map(|row| (row.key().to_owned(), row.blob.bytes.len() as u64))
         .collect();
     let mut found = BTreeMap::new();
     let mut snapshot = None;

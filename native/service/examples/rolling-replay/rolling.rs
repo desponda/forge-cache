@@ -21,7 +21,7 @@ pub(super) const RUN_MS: u64 = 120_000;
 
 fn fixture(sequence: u32) -> Blob {
     let mut bytes = vec![0; PAYLOAD_BYTES];
-    for (word, destination) in bytes.chunks_exact_mut(4).enumerate() {
+    for (word, destination) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let value = (sequence + 4 * word as u32).wrapping_mul(0x9e37_79b1);
         destination.copy_from_slice(&value.to_le_bytes());
     }

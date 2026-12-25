@@ -268,10 +268,8 @@ async fn cell(
     let first_verified = Instant::now();
     let mut wave_ns = [0; WAVES];
     let mut phase = first_verified;
-    for (sample, wave) in wave_ns.iter_mut().zip(hot.chunks_exact(LANES)) {
-        let [a, b, c, d] = wave else {
-            unreachable!("four lanes per wave")
-        };
+    for (sample, wave) in wave_ns.iter_mut().zip(hot.as_chunks::<LANES>().0) {
+        let [a, b, c, d] = wave;
         tokio::try_join!(
             read(&channel, std::slice::from_ref(a)),
             read(&channel, std::slice::from_ref(b)),

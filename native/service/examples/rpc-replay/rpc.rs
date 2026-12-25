@@ -104,7 +104,7 @@ pub async fn call(cas: &mut Cas, items: &[Blob], put: bool, explicit_sha256: boo
                 (
                     row.digest.as_ref(),
                     row.status.as_ref().map_or(0, |status| status.code),
-                    Some((row.data.as_slice(), row.compressor)),
+                    Some((row.data.as_ref(), row.compressor)),
                 )
             }),
             !explicit_sha256,
@@ -134,13 +134,12 @@ fn verify<'a>(
             return Err(format!("duplicate or refused RPC response item (status {code})").into());
         }
         seen |= bit;
-        if let Some((data, compressor)) = read {
-            if compressor != 0
+        if let Some((data, compressor)) = read
+            && (compressor != 0
                 || data != items[index].data.as_slice()
-                || (hash_read && sha(data) != items[index].digest.hash)
+                || (hash_read && sha(data) != items[index].digest.hash))
             {
                 return Err("wrong RPC response payload or compressor".into());
-            }
         }
     }
     Ok(())

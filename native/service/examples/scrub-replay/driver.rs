@@ -3,7 +3,7 @@ mod fixture;
 #[path = "traffic.rs"]
 mod traffic;
 
-#[allow(clippy::doc_lazy_continuation)]
+#[allow(dead_code, clippy::doc_lazy_continuation)]
 mod wire {
     include!(concat!(env!("OUT_DIR"), "/api.rs"));
 }

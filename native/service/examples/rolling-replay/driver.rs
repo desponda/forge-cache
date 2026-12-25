@@ -224,7 +224,7 @@ fn percentiles(mut times: Vec<f64>, with_max: bool) -> Value {
 }
 
 fn success_rate(count: usize, attempted: usize) -> Option<f64> {
-    (attempted > 0).then(|| count as f64 / attempted as f64)
+    (attempted > 0).then_some(count as f64 / attempted as f64)
 }
 
 #[cfg(test)]

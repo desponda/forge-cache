@@ -243,7 +243,7 @@ impl Trajectory {
             })
             .await?;
         }
-        let groups: Vec<_> = ports.chunks_exact(3).zip(placement.weights()).zip(placement.bucket_counts())
+        let groups: Vec<_> = ports.as_chunks::<3>().0.iter().zip(placement.weights()).zip(placement.bucket_counts())
             .enumerate().map(|(group, ((ports, weight), buckets))| {
                 let current = totals(self.items.iter().filter(|item| placement.route(&item.blob.key) == group));
                 let resident = totals(self.items.iter().filter(|item| item.residents.contains(&group)));

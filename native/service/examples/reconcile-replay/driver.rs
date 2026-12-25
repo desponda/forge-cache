@@ -11,7 +11,7 @@ use std::{
     fs,
     io::{self, Read, Write},
     os::unix::process::ExitStatusExt,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Command,
     sync::Arc,
     time::{Duration, Instant},
@@ -390,11 +390,11 @@ impl Plan {
                 page.len(),
                 page.len(),
                 page.iter().map(|row| row.missing()).sum(),
-                page.iter().map(|row| row.blob.data.len()).sum(),
+                page.iter().map(|row| row.blob.bytes.len()).sum(),
             ],
             restored: page
                 .iter()
-                .map(|row| row.missing() * row.blob.data.len())
+                .map(|row| row.missing() * row.blob.bytes.len())
                 .sum(),
             done: remaining.next().is_none(),
         })

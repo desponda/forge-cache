@@ -1,6 +1,11 @@
 #![forbid(unsafe_code)]
 
 #[cfg(target_os = "linux")]
+mod codec {
+    pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
+}
+
+#[cfg(target_os = "linux")]
 #[path = "rolling-replay/driver.rs"]
 mod driver;
 
