@@ -1,10 +1,19 @@
+mod checks;
 mod context;
+#[cfg(target_os = "linux")]
+mod native_cli;
 mod process;
+#[cfg(target_os = "linux")]
+mod codec {
+    pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
+}
 
 use std::{env, ffi::OsString, path::PathBuf, process::ExitCode, time::Duration};
 
 const USAGE: &str = "Usage: forge-verify context [--check-only] [--root CHECKOUT] [--ignore FILE] \
-                     [--cargo EXECUTABLE] [--target TRIPLE] [--timeout SECONDS]";
+                     [--cargo EXECUTABLE] [--target TRIPLE] [--timeout SECONDS]\n       \
+                     forge-verify checks [--root CHECKOUT]\n       \
+                     forge-verify native-cli FORGE_SERVICE";
 
 struct Options {
     root: PathBuf,
@@ -84,7 +93,32 @@ impl Options {
 }
 
 fn main() -> ExitCode {
-    let options = match Options::parse(env::args_os().skip(1)) {
+    let mut args = env::args_os().skip(1).peekable();
+    let result = match args.peek().and_then(|arg| arg.to_str()) {
+        Some("checks") => {
+            args.next();
+            Some(checks::run(args.by_ref()))
+        }
+        Some("native-cli") => {
+            args.next();
+            #[cfg(target_os = "linux")]
+            let result = native_cli::run(args.by_ref());
+            #[cfg(not(target_os = "linux"))]
+            let result = Err("native-cli requires Linux".into());
+            Some(result)
+        }
+        _ => None,
+    };
+    if let Some(result) = result {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let options = match Options::parse(args) {
         Ok(Some(options)) => options,
         Ok(None) => {
             println!("{USAGE}");

@@ -1,0 +1,402 @@
+use super::{Result, field, finish, inventory, list, read, relative_file};
+use regex::Regex;
+use serde_json::Value;
+use std::{collections::BTreeSet, path::Path, sync::LazyLock};
+
+const DOC: &str = "docs/MAINTENANCE_COMMANDS.md";
+const GUIDES: &[&str] = &[
+    "README.md",
+    "docs/HEALTH.md",
+    "docs/OPERATIONS.md",
+    "docs/RECLAIM.md",
+    "docs/RECLAIM_BATCH.md",
+    "docs/RECONCILE.md",
+    "docs/SCRUB.md",
+    "docs/REPAIR_STATUS.md",
+    "docs/ESTIMATE.md",
+    DOC,
+];
+const BARE: &[&str] = &[
+    "maintenance",
+    "scrub",
+    "reconcile",
+    "reclaim",
+    "reclaim-batch",
+    "inspect-cluster",
+    "cluster-health",
+    "repair-status",
+    "plan-growth",
+    "estimate-growth",
+    "prefill",
+    "grow",
+    "finish-growth",
+    "enroll",
+    "repair",
+    "rebuild",
+    "check",
+];
+static TOKENS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""([^"]*)"|'([^']*)'|([^\s]+)"#).unwrap());
+static ASSIGNMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([A-Za-z_][A-Za-z0-9_]*)=(.+)$").unwrap());
+static BINARY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:^|/)forge-service(?:$|\s)").unwrap());
+static PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?-u:(?:^|\b)((?:scripts|deploy|native|docs)/[\w./-]+)$)").unwrap()
+});
+static FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ {0,3}(`{3,}|~{3,})(.*)$").unwrap());
+static SHELL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(sh|bash|shell)\b").unwrap());
+static INLINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([^`\n]+)`").unwrap());
+
+fn tokenize(line: &str) -> Vec<&str> {
+    TOKENS
+        .captures_iter(line)
+        .map(|m| {
+            m.get(1)
+                .or_else(|| m.get(2))
+                .or_else(|| m.get(3))
+                .unwrap()
+                .as_str()
+        })
+        .filter(|token| !matches!(*token, "&&" | "||" | "|" | ";" | "2>&1"))
+        .collect()
+}
+
+fn matches(list: &Value, candidate: &str) -> bool {
+    list.as_array()
+        .is_some_and(|items| items.iter().any(|item| item == candidate))
+}
+
+fn form<'a>(forms: &'a [Value], args: &[&str]) -> Result<&'a Value> {
+    let first = args.first().copied().unwrap_or("(missing)");
+    let second = args.get(1).copied().unwrap_or("(missing)");
+    if first == "maintenance" {
+        return forms
+            .iter()
+            .find(|form| form["prefix"][0] == first && form["prefix"][1] == second)
+            .ok_or_else(|| format!("stale maintenance subcommand {second}"));
+    }
+    if matches!(first, "reclaim" | "reclaim-batch") {
+        return forms
+            .iter()
+            .find(|form| form["prefix"][0] == first && matches(&form["modes"], second))
+            .ok_or_else(|| format!("stale {first} mode {second}"));
+    }
+    if let Some(form) = forms.iter().find(|form| {
+        form["prefix"]
+            .as_array()
+            .is_some_and(|prefix| prefix.len() == 1)
+            && (form["prefix"][0] == first || matches(&form["aliases"], first))
+    }) {
+        return Ok(form);
+    }
+    if (first.starts_with('$') || first.starts_with('.') || first.contains('/'))
+        && let Some(owner) = forms.iter().find(|form| form["default"] == true)
+    {
+        return Ok(owner);
+    }
+    Err(format!("unknown forge-service command {first}"))
+}
+
+struct Scan<'a> {
+    root: &'a Path,
+    forms: &'a [Value],
+    documented: BTreeSet<&'a str>,
+    errors: Vec<String>,
+}
+
+impl<'a> Scan<'a> {
+    fn issue(&mut self, file: &str, error: &str) {
+        self.errors.push(format!("{file}: {error}"));
+    }
+
+    fn invocation(&mut self, args: &[&str], file: &str) {
+        let form = match form(self.forms, args) {
+            Ok(form) => form,
+            Err(error) => {
+                self.issue(file, &error);
+                return;
+            }
+        };
+        let id = form["id"].as_str().unwrap_or("(missing id)");
+        let count = args.len() as u64;
+        if let Some(min) = form["minArgs"].as_u64()
+            && count < min
+        {
+            self.issue(
+                file,
+                &format!("missing arguments for {id}: got {count}, need {min}"),
+            );
+        }
+        if let Some(max) = form["maxArgs"].as_u64()
+            && count > max
+        {
+            self.issue(
+                file,
+                &format!("extra arguments for {id}: got {count}, max {max}"),
+            );
+        }
+        self.documented.insert(id);
+    }
+
+    fn path(&mut self, token: &str, file: &str) {
+        let token = token
+            .trim_start_matches(['(', '{', '['])
+            .trim_end_matches([')', '}', ',', ';']);
+        let token = token.split('=').nth(1).unwrap_or(token);
+        if token.is_empty()
+            || token.contains('$')
+            || token.starts_with('<')
+            || token == "..."
+            || token.starts_with("native/service/target/")
+        {
+            return;
+        }
+        if let Some(m) = PATH.captures(token)
+            && !relative_file(self.root, &m[1]).is_ok_and(|path| path.exists())
+        {
+            self.issue(file, &format!("broken repository path {}", &m[1]));
+        }
+    }
+
+    fn line(&mut self, line: &str, file: &str, aliases: &BTreeSet<String>) {
+        let tokens = tokenize(line.trim_end().strip_suffix('\\').unwrap_or(line));
+        for token in &tokens {
+            self.path(token, file);
+        }
+        if tokens.first() == Some(&"node") {
+            return;
+        }
+        if let Some(i) = tokens.iter().enumerate().find_map(|(i, token)| {
+            (*token == "forge-service"
+                || (i == 0 && token.ends_with("/forge-service"))
+                || aliases.contains(*token))
+            .then_some(i)
+        }) {
+            self.invocation(&tokens[i + 1..], file);
+        } else if tokens.first().is_some_and(|first| BARE.contains(first)) {
+            self.invocation(&tokens, file);
+        }
+    }
+
+    fn shell(&mut self, source: &str, file: &str) {
+        let mut aliases = BTreeSet::new();
+        let mut joined: Vec<String> = Vec::new();
+        for line in source
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        {
+            if let Some(assignment) = ASSIGNMENT.captures(line)
+                && BINARY.is_match(&assignment[2])
+            {
+                aliases.insert(format!("${}", &assignment[1]));
+                self.path(assignment[2].trim_matches(['\'', '"']), file);
+                continue;
+            }
+            if let Some(previous) = joined.last_mut()
+                && previous.ends_with('\\')
+            {
+                previous.pop();
+                previous.push(' ');
+                previous.push_str(line);
+            } else {
+                joined.push(line.into());
+            }
+        }
+        for line in joined {
+            self.line(&line, file, &aliases);
+        }
+    }
+
+    fn guide(&mut self, source: &str, file: &str) {
+        let mut rest = String::new();
+        let lines: Vec<_> = source.lines().collect();
+        let mut i = 0;
+        while i < lines.len() {
+            if let Some(open) = FENCE.captures(lines[i])
+                && let Some(end) = lines[i + 1..]
+                    .iter()
+                    .position(|line| fence_end(line, &open[1]))
+            {
+                let close = i + 1 + end;
+                if SHELL.is_match(open[2].trim()) {
+                    self.shell(&lines[i + 1..close].join("\n"), file);
+                }
+                i = close + 1;
+            } else {
+                rest.push_str(lines[i]);
+                rest.push('\n');
+                i += 1;
+            }
+        }
+        let mut block = String::new();
+        let mut prose = String::new();
+        for line in rest.lines() {
+            if let Some(line) = line
+                .strip_prefix("    ")
+                .or_else(|| line.strip_prefix('\t'))
+            {
+                block.push_str(line);
+                block.push('\n');
+            } else {
+                if !block.is_empty() {
+                    self.shell(&block, file);
+                    block.clear();
+                }
+                prose.push_str(line);
+                prose.push('\n');
+            }
+        }
+        if !block.is_empty() {
+            self.shell(&block, file);
+        }
+
+        let aliases = BTreeSet::new();
+        for code in INLINE.captures_iter(&prose) {
+            let line = code[1].trim();
+            let tokens = tokenize(line);
+            if let Some(&first) = tokens.first()
+                && (first == "forge-service" || BARE.contains(&first))
+                && tokens.len() > if first == "maintenance" { 2 } else { 1 }
+            {
+                self.line(line, file, &aliases);
+            }
+        }
+    }
+
+    fn validate(&mut self, usage_source: &str, usage: &str) -> Result<()> {
+        let mut ids = BTreeSet::new();
+        for form in self.forms {
+            let id = field(form, "id")?;
+            let required = field(form, "usage")?;
+            if !ids.insert(id) {
+                self.issue(usage_source, &format!("duplicate inventory id {id}"));
+            }
+            if !usage.contains(required) {
+                self.issue(
+                    usage_source,
+                    &format!("usage no longer contains {required}"),
+                );
+            }
+            let min = form["minArgs"].as_u64();
+            if min.is_none_or(|value| value == 0)
+                || (!form["maxArgs"].is_null()
+                    && form["maxArgs"].as_u64().is_none_or(|max| Some(max) < min))
+                || form.get("maxArgs").is_none()
+            {
+                self.issue(DOC, &format!("invalid arity for {id}"));
+            }
+            for evidence in list(form, "evidence")? {
+                let name = field(evidence, "file")?;
+                let expected = field(evidence, "text")?;
+                let path = relative_file(self.root, name)?;
+                if !path.exists() {
+                    self.issue(name, &format!("missing fixture for {id}"));
+                } else if !read(&path)?.contains(expected) {
+                    self.issue(name, &format!("fixture no longer exercises {id}"));
+                }
+            }
+        }
+        if ids.len() < 6 {
+            self.issue(DOC, "inventory must cover at least six CLI operations");
+        }
+        Ok(())
+    }
+}
+
+fn fence_end(line: &str, marker: &str) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    line.len() - trimmed.len() <= 3 && trimmed.starts_with(marker)
+}
+
+pub(super) fn check(root: &Path) -> Result<String> {
+    let doc = read(&root.join(DOC))?;
+    let (data, _) = inventory(
+        &doc,
+        "maintenance-cli-inventory",
+        "missing machine-readable CLI inventory",
+    )?;
+    let usage_source = field(&data, "usageSource")?;
+    let usage = read(&relative_file(root, usage_source)?)?;
+    let usage = usage
+        .split_once("usage: forge-service ")
+        .and_then(|(_, rest)| rest.split_once("\".into()"))
+        .map(|(text, _)| text)
+        .ok_or_else(|| format!("could not read usage text from {usage_source}"))?;
+    let mut scan = Scan {
+        root,
+        forms: list(&data, "forms")?,
+        documented: BTreeSet::new(),
+        errors: Vec::new(),
+    };
+    scan.validate(usage_source, usage)?;
+    for file in GUIDES {
+        scan.guide(&read(&root.join(file))?, file);
+    }
+    let count = scan.documented.len();
+    if count < 6 {
+        scan.issue(
+            DOC,
+            &format!("only {count} CLI forms found in active guides"),
+        );
+    }
+    finish(scan.errors)?;
+    Ok(format!(
+        "Checked {count} active CLI forms in {} operator guides; inventory and paths are valid.",
+        GUIDES.len()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn finds_stale_forms_short_commands_and_broken_paths() {
+        let forms = [
+            json!({"id":"reclaim", "prefix":["reclaim"], "modes":["preview","apply"], "minArgs":13,"maxArgs":null}),
+            json!({"id":"reconcile","prefix":["reconcile"],"minArgs":6,"maxArgs":6}),
+        ];
+        assert!(
+            form(&forms, &["maintenance", "wrong"])
+                .unwrap_err()
+                .contains("stale maintenance")
+        );
+        assert!(
+            form(&forms, &["reclaim", "delete"])
+                .unwrap_err()
+                .contains("stale reclaim")
+        );
+        let mut scan = Scan {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")),
+            forms: &forms,
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.guide(
+            "```sh\nservice=native/service/target/release/forge-service\n\"$service\" reconcile A 1 \\\n  0 32\nnode scripts/not-present.mjs\n```\n```json\nforge-service not-a-command\n```\n\n    reclaim preview A 2 9101 8 start OWNER1\n",
+            "self-test",
+        );
+        scan.path("\"$ACTION_DIR\"", "self-test");
+        scan.path("native/service/target/release/forge-service", "self-test");
+        assert_eq!(scan.errors.len(), 3, "{:?}", scan.errors);
+        assert!(
+            scan.errors
+                .iter()
+                .any(|line| line.contains("missing arguments for reconcile"))
+        );
+        assert!(
+            scan.errors
+                .iter()
+                .any(|line| line.contains("missing arguments for reclaim"))
+        );
+        assert!(
+            scan.errors
+                .iter()
+                .any(|line| line.contains("broken repository path scripts/not-present.mjs"))
+        );
+        assert!(!GUIDES.contains(&"docs/VERIFICATION.md"));
+    }
+}

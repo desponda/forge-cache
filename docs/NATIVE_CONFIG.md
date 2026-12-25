@@ -60,10 +60,10 @@ The cluster router rejects `FORGE_RETENTION`, `FORGE_TRACK_OWNERS`, `FORGE_SHARE
 
 ## Check the reference and CLI contract
 
-Run the dependency-free reference checker from the repository root:
+Run the Rust repository checks from the repository root:
 
 ```sh
-node scripts/check-native-config.mjs
+cargo run --locked --manifest-path native/service/Cargo.toml --example forge-verify -- checks
 ```
 
 It discovers production `FORGE_` names in Rust source, requires each supported setting in this reference, checks declared role rejection text and checks that the usage text retains its listed maintenance commands. Synthetic drift cases cover a new undocumented setting, test hooks, benchmark-only source paths, role error changes and a missing usage command.

@@ -30,3 +30,6 @@ protox = "0.9"
 
 [features]
 guest-lab = []
+
+[dev-dependencies]
+regex = "1"

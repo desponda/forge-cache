@@ -18,6 +18,32 @@ pub fn run_with_limit(
     output_limit: usize,
 ) -> Result<Vec<u8>, String> {
     let program = command.get_program().to_string_lossy().into_owned();
+    let outcome = output(command, timeout, output_limit)?;
+    if outcome.status.success() {
+        return Ok(outcome.stdout);
+    }
+    let stdout = String::from_utf8_lossy(&outcome.stdout);
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    let mut lines: Vec<_> = stdout
+        .lines()
+        .chain(stderr.lines())
+        .rev()
+        .take(60)
+        .collect();
+    lines.reverse();
+    Err(format!(
+        "{program} failed ({}):\n{}",
+        outcome.status,
+        lines.join("\n")
+    ))
+}
+
+pub(super) fn output(
+    command: &mut Command,
+    timeout: Duration,
+    output_limit: usize,
+) -> Result<std::process::Output, String> {
+    let program = command.get_program().to_string_lossy().into_owned();
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -35,22 +61,11 @@ pub fn run_with_limit(
         terminate(&mut child);
     }
     let (status, stdout, stderr) = outcome.map_err(|error| format!("{program}: {error}"))?;
-    if status.success() {
-        return Ok(stdout);
-    }
-    let stdout = String::from_utf8_lossy(&stdout);
-    let stderr = String::from_utf8_lossy(&stderr);
-    let mut lines: Vec<_> = stdout
-        .lines()
-        .chain(stderr.lines())
-        .rev()
-        .take(60)
-        .collect();
-    lines.reverse();
-    Err(format!(
-        "{program} failed ({status}):\n{}",
-        lines.join("\n")
-    ))
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 type Reader = JoinHandle<io::Result<Vec<u8>>>;

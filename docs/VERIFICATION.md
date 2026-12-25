@@ -767,7 +767,23 @@ Mirror load v1 uses one 64 KiB digest, 24 warmups and 384 measured unary reads p
 
 ## Operator checks
 
-Run `node scripts/check-doc-links.mjs`, `python3 scripts/check-service-context.py` and `python3 scripts/check-chart.py` from the repository root with Helm 3 and PyYAML installed. The context check covers the current ignore patterns. Build the service image separately to verify Docker behavior.
+Run these commands from the repository root on Linux with the locked
+dependencies cached:
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml --example forge-verify
+cargo run --offline --locked --manifest-path native/service/Cargo.toml --example forge-verify -- checks
+```
+
+`checks` validates local Markdown targets and anchors, active maintenance
+commands and fixture paths, and the native configuration inventory.
+Use `checks --root CHECKOUT` to check a separate checkout. The
+[executable contract check](CLI.md#executable-contract-check) is a distinct
+subcommand that runs synthetic loopback owners and stopped-store commands.
+
+Run `python3 scripts/check-service-context.py` and `python3 scripts/check-chart.py`
+with Helm 3 and PyYAML installed. The context check covers the current
+ignore patterns. Build the service image separately to verify Docker behavior.
 
 On Linux run `node scripts/native-health.mjs native/service/target/debug/forge-service` and `node scripts/native-capacity.mjs native/service/target/debug/forge-service` after the debug build. These passed in an ARM64 Linux VM alongside 198 Rust tests. See [probe interpretation](HEALTH.md) and [accounting](CAPACITY.md).
 
@@ -807,7 +823,7 @@ Follow the [CLI contracts](CLI.md), [capacity fixture](CAPACITY.md), [reserve ch
 
 ## Maintenance and telemetry
 
-Run `node scripts/check-maintenance-docs.mjs`, `node scripts/check-native-config.mjs`, `python3 scripts/test-build-context.py` and, with the locked Linux dependencies already cached, `python3 scripts/check-build-context.py`. Run `python3 deploy/helm/test_check_owner_resources.py` with PyYAML. Follow the [CLI inventory](MAINTENANCE_COMMANDS.md), [configuration reference](NATIVE_CONFIG.md), [maintenance locks](MAINTENANCE_FENCES.md), [batch reclaim](RECLAIM_BATCH.md), [scrub](SCRUB.md), [mirror metrics](MIRROR_METRICS.md) and [RAM metrics](RAM_METRICS.md) guides for executable checks. Reproduce the [mixed admission](RAM_LOAD.md) and [allocation](ALLOCATION_LOAD.md) experiments with the release service.
+Run the [Rust repository checks](#operator-checks) and `python3 scripts/test-build-context.py`. With the locked Linux dependencies already cached, also run `python3 scripts/check-build-context.py`. Run `python3 deploy/helm/test_check_owner_resources.py` with PyYAML. Follow the [CLI inventory](MAINTENANCE_COMMANDS.md), [configuration reference](NATIVE_CONFIG.md), [maintenance locks](MAINTENANCE_FENCES.md), [batch reclaim](RECLAIM_BATCH.md), [scrub](SCRUB.md), [mirror metrics](MIRROR_METRICS.md) and [RAM metrics](RAM_METRICS.md) guides for executable checks. Reproduce the [mixed admission](RAM_LOAD.md) and [allocation](ALLOCATION_LOAD.md) experiments with the release service.
 
 ## Read concurrency experiments
 

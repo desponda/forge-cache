@@ -65,10 +65,10 @@ The checker reads this JSON inventory, confirms each usage clause still appears 
 
 ## Check the documented contract
 
-Run the repository-local checker without building the service or contacting a cluster:
+Run the repository-local checks without launching the service or contacting a cluster:
 
 ```sh
-node scripts/check-maintenance-docs.mjs
+cargo run --locked --manifest-path native/service/Cargo.toml --example forge-verify -- checks
 ```
 
 It checks active operator guides (`README.md`, `HEALTH.md`, `OPERATIONS.md`, `RECLAIM.md`, `RECONCILE.md` and this file). Historical verification transcripts and decision records are excluded. The checker includes offline parser fault cases for stale forms, missing required arguments, broken local paths and accepted placeholders.

@@ -43,6 +43,11 @@ impl TestRoot {
         Ok(Self(Arc::new(dir)))
     }
 
+    #[allow(dead_code)] // The standalone CLI fixture also uses this directory.
+    pub fn path(&self) -> &Path {
+        &self.0.0
+    }
+
     pub fn store(&self, name: &str) -> io::Result<PathBuf> {
         let mut parts = Path::new(name).components();
         if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
@@ -126,7 +131,12 @@ impl TestRoot {
 }
 
 fn service_command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
+    // These convenience builders are for integration tests. The example
+    // uses TestRoot::start with an executable explicitly supplied by its caller.
+    let Some(binary) = option_env!("CARGO_BIN_EXE_forge-service") else {
+        panic!("the integration-test owner and router builders need a service binary");
+    };
+    let mut command = Command::new(binary);
     command
         .env_clear()
         .env("FORGE_MAX_BYTES", (16 << 20).to_string())
