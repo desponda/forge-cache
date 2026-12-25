@@ -130,8 +130,10 @@ the same binaries and prerequisites.
    cause.
 4. The probe starts a new whole-object read at offset zero through the
    original gRPC channel. It checks all 131,089 bytes and successful
-   stream completion, then verifies the seeded action once on that
-   channel. The endpoint phase issues zero writes. Afterward the controller
+   stream completion. The probe rejects a status in the response headers
+   and requires exactly one `grpc-status: 0` trailer after the payload.
+   It then verifies the seeded action once on that channel. The endpoint
+   phase issues zero writes. Afterward the controller
    starts a replacement A, verifies record 0 directly and seeds the
    remaining initial records there. The remaining cold recovery checks
    use router listeners directly.

@@ -630,6 +630,19 @@ impl Client {
             if !remaining.is_empty() {
                 return Err(Status::data_loss("short ByteStream.Read body"));
             }
+            // Tonic decodes the first status. A replay is evidence only
+            // when there is one unambiguous terminal success on the wire.
+            let trailers = body
+                .trailers()
+                .await?
+                .ok_or_else(|| Status::data_loss("missing ByteStream.Read trailers"))?;
+            let statuses = trailers.get_all("grpc-status");
+            let mut codes = statuses.iter();
+            if codes.next().map(|code| code.as_encoded_bytes()) != Some(b"0".as_slice())
+                || codes.next().is_some()
+            {
+                return Err(Status::data_loss("invalid ByteStream.Read terminal status"));
+            }
             Ok(())
         };
         within("ByteStream.Read", check).await
@@ -646,7 +659,13 @@ impl Client {
             read_offset: offset as i64,
             read_limit: limit as i64,
         });
-        Ok(self.streams.read(request).await?.into_inner())
+        let response = self.streams.read(request).await?;
+        if response.metadata().contains_key("grpc-status") {
+            return Err(Status::data_loss(
+                "unexpected ByteStream.Read status in headers",
+            ));
+        }
+        Ok(response.into_inner())
     }
 
     pub(super) async fn verify_whole_read(&mut self, blob: &Blob) -> Result<()> {
@@ -669,3 +688,7 @@ pub(super) fn checked_read_bytes<'a>(
 #[cfg(test)]
 #[path = "client_tests.rs"]
 mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "read_completion_tests.rs"]
+mod read_completion_tests;
