@@ -4,7 +4,7 @@
 
 ## Run a paired comparison
 
-Build the driver once and build both service revisions in release mode. Use the driver sources at `eca5112` or the identical sources in the integrated checkout. Use `14c9cea` for the serial baseline and `fb7878d` to qualify the final scheduler. Keep the driver executable fixed across the two services.
+Build the driver once and build both service revisions in release mode. Use the driver sources at `eca5112` or the identical sources in the integrated checkout. Use `14c9cea` for the serial baseline and `8ecb527` to qualify the final scheduler. Keep the driver executable fixed across the two services.
 
 ```sh
 CARGO_BUILD_JOBS=1 cargo build --release --locked --offline \
@@ -49,11 +49,11 @@ In all three runs the unrelated group produced its first verified copy after the
 
 Six alternating pairs on four-vCPU ARM64 Linux 7.3.9 used the same fixture
 fingerprint shown above. The saved output labels the services `base` and
-`next` and predates the final `fb7878d` helper refinement. It preserves the
+`next` and predates the final `8ecb527` helper refinement. It preserves the
 order and trial rows, while binary hashes and the complete build identity
 are absent from that output. Treat the table as development evidence for the
 serial and concurrent scheduler shapes. The paired rerun on the exact
-`fb7878d` revision is pending.
+`8ecb527` revision is pending.
 
 | Per-trial observation, median (min–max) | Serial baseline | Development candidate |
 | --- | ---: | ---: |
