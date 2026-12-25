@@ -4,40 +4,65 @@ Use this profile for SHA-256 CAS objects up to **128 MiB** in the default
 instance on a trusted Linux loopback installation. It uses one fixed
 `cluster` authority and 1, 2, 4, or 8 triples of dedicated storage owners.
 Each digest maps to one triple. The authority keeps the action index locally.
-[Fixed-cluster startup recipe](LARGE_CLUSTER.md#start-a-new-placement)
+[Dedicated owner setup](LARGE_OBJECTS.md)
 
-## Set up the processes and filesystems
+## Start a placement
 
-- Initialize each owner in its own fresh private directory with
-  `FORGE_LARGE_BLOBS=1`. Leave retention, owner tracking, prefill, and local
-  replica verification disabled. The large owner exposes its identity and
-  capacity to the dedicated enrollment path. Keep its `index.large.v1.redb`
-  and `payload.v1.seg` together on the intended volume.
-- Start the owners first. Set `FORGE_CLUSTER_SPOOL_DIR` to an existing,
-  absolute, private scratch directory separate from the action directory.
-  Give each authority exclusive use of its scratch directory. The serving user
-  needs `O_TMPFILE` support and read-only reopening through `/proc/self/fd`.
-  Pass the exact ordered triples to `forge-service cluster ACTION_DIR PORT
-  P1,P2,P3 ...`, set `FORGE_MIRROR_ACKS=3`, and leave `FORGE_LOCAL_VERIFY`,
-  `FORGE_CLUSTER_READ_FALLBACK`, and `FORGE_EDGE_REPAIR` unset or `0`.
-  Keep `FORGE_LARGE_BLOBS` in the owner environments. Use this
-  fixed-authority command for every restart.
-- Size router scratch for **two 128 MiB files**, shared by large reads and
-  writes. Budget **another two 128 MiB files per owner**, on that owner's
-  store filesystem. A router and one triple sharing a filesystem can therefore
-  charge up to **1 GiB of logical scratch space** in aggregate. Add each
-  owner's durable payload quota, redb indexes, the router's local action
-  store, filesystem overhead, and free-space headroom. Scratch limits are
-  admission budgets. Leave room for protocol buffers and filesystem cache.
-  [Dedicated owner quota and staging details](LARGE_OBJECTS.md#capacity-and-transfer-cost)
+1. Prepare fresh private directories for each owner and the action
+   authority. Keep the owner `index.large.v1.redb` and `payload.v1.seg`
+   together on durable storage. Keep retention, owner tracking, prefill,
+   and local replica verification disabled.
+2. Create a private scratch directory on the intended mounted filesystem,
+   separate from the action directory. Give the router exclusive use of it
+   and set `SPOOL` to its absolute path. Both router and owner filesystems
+   must support `O_TMPFILE` and read-only reopening through `/proc/self/fd`.
+3. Run each command in a separate terminal, using unused loopback ports.
+   Set `OWNER1`, `OWNER2`, `OWNER3`, and `ACTIONS` to the prepared paths.
+   Start all owners first and wait for them to report readiness. The
+   defaults are `FORGE_REQUIRE_EXISTING_STORE=0` and three mirror
+   acknowledgements. Startup checks every owner in a fresh placement.
 
-The profile is bound to its placement and pinned owner identities. Keep an
-ordinary authority, edges, quorum routers, and growth or repair tooling on
-their supported layouts. [Startup and placement restrictions](LARGE_CLUSTER.md#start-a-new-placement)
+   ```sh
+   FORGE_LARGE_BLOBS=1 forge-service "$OWNER1" 19101
+   FORGE_LARGE_BLOBS=1 forge-service "$OWNER2" 19102
+   FORGE_LARGE_BLOBS=1 forge-service "$OWNER3" 19103
+   FORGE_CLUSTER_SPOOL_DIR="$SPOOL" FORGE_MIRROR_ACKS=3 \
+     forge-service cluster "$ACTIONS" 19000 19101,19102,19103
+   ```
+
+Keep `FORGE_LARGE_BLOBS` and `FORGE_LARGE_INVENTORY` out of the router
+environment. Leave router `FORGE_LOCAL_VERIFY`,
+`FORGE_CLUSTER_READ_FALLBACK`, and `FORGE_EDGE_REPAIR` unset or `0`. The
+router uses serial mirror calls by default. Use the explicit `cluster`
+command with the original ordered triples on restart. This placement
+excludes `cluster-current`, edges, shared-catalog routers, two-copy
+writes, growth, and standard offline repair, scrub and reclaim tools.
+
+Budget **two 128 MiB scratch files** on the router, shared by large reads
+and writes, and **another two 128 MiB files per owner** on its store
+filesystem. A router and one triple sharing a filesystem can charge up to
+**1 GiB of logical scratch space** together. Provision that space alongside
+durable storage quotas (`FORGE_MAX_BYTES` defaults to 1 GiB per owner),
+indexes, the action store, filesystem overhead, and operating headroom.
+The admission budgets do not reserve blocks or bound process memory.
+Scratch files are anonymous and disposable after a process exits.
+Recheck the scratch mount, available space, inodes, and permissions before
+reopening. [Owner scratch and quota details](LARGE_OBJECTS.md#capacity-and-transfer-cost)
 
 The optional [router RAM cache](ROUTER_RAM.md) admits verified objects of
 up to 4 MiB. Reads above 16 MiB use the bounded scratch replay from the
 assigned triple even when RAM caching is enabled.
+
+## Inspect the indexes
+
+The large CAS dashboard is optional and disabled by default. Add
+`FORGE_LARGE_INVENTORY=1` to each large owner's command. Add
+`FORGE_CLUSTER_DASHBOARD=1 FORGE_INVENTORY_PORT=18080` to the authority
+command, using a free port distinct from the gRPC ports. On the router
+host, run `curl -fsS --max-time 6 'http://127.0.0.1:18080/api/cluster?group=0'`.
+The page reports indexed metadata with unknown copy status for an
+unreachable owner. A wrong profile or malformed reply fails the page.
+Use exact ByteStream readback to check content. [Dashboard views and paging](CLUSTER_DASHBOARD.md#read-a-page)
 
 ## Interpret client outcomes
 
@@ -57,28 +82,42 @@ reservation until the operation exits. If there is a local scratch error,
 check the mounted filesystem, space, inodes, and permissions. A scratch
 error ends the read even when another owner is available.
 
-During an owner outage, a read can succeed from a verified survivor, while
-uploads to that triple can fail. After an interrupted upload, some owners
-may already have committed the bytes. Restore the original triple and call
-`QueryWriteStatus` with the original `uploads/<id>/blobs/<sha256>/<size>`
-resource. If completion is absent, replay the same immutable payload from
-offset zero. Use exact ByteStream readback when validating recovery.
+After an interrupted upload, some or all owners may already have committed
+the bytes. Restore the original triple and call `QueryWriteStatus` with
+the original `uploads/<id>/blobs/<sha256>/<size>` resource. If completion is
+absent, replay the same immutable payload from offset zero. For an
+interrupted read, discard the incomplete response and issue a fresh read.
 
 ## Reopen and verify
 
 Stop the old processes and confirm that the intended volumes are mounted.
 Keep all owner files and the authority's placement, membership, and action
-database intact. Start the pinned owners on their original ports, then
-restart the authority with the same ordered triples and profile settings.
-Set `FORGE_REQUIRE_EXISTING_STORE=1` on both roles. Treat an identity or
-capability mismatch as a failed reopen and restore the intended volume or
-configuration. Scratch files are anonymous and disposable. A compatible
-large-owner reopen can audit the committed prefix and recover an unpublished
-suffix. [Volume verification and recovery](VOLUME_RECOVERY.md#verify-the-mount-before-opening-a-store)
+database intact. Reuse the startup commands with the original ports and
+ordered triples and set `FORGE_REQUIRE_EXISTING_STORE=1` on both roles.
+Start all three pinned owners per triple when possible. A strict authority
+reopen can proceed with **one disconnected endpoint** across the entire
+placement. The qualifying failure is a socket-level connection refusal or
+reset before the capabilities response headers. Every responding owner
+must match its persisted identity and report the exact 128 MiB limit with
+a complete capabilities reply. A timeout, an RPC refusal, a wrong profile,
+or a second disconnected endpoint fails startup.
 
-Before resuming writes, verify exact bytes and terminal status for known
-acknowledged objects through the router and directly on each owner in the
-assigned triple. Check known action results and their outputs.
+After reopening with an owner offline, the router can read from a verified
+survivor. New writes to that triple fail until all three can acknowledge.
+Restore the missing owner on its original volume and port. The router
+uses the same profile-bound pin when that endpoint reconnects. A standard
+owner with the same ID rejects that pin. Older large owners expect the
+previous raw pin, and an older router sends that raw pin to owners that
+now require the profile-bound form. Upgrade the router and owners
+together during a planned stop, preserve their durable files, and
+validate a full triple before returning it to service.
+
+A large-owner reopen can audit the committed prefix and recover an
+unpublished suffix. [Volume verification and recovery](VOLUME_RECOVERY.md#verify-the-mount-before-opening-a-store)
+
+Before resuming normal traffic, verify exact bytes and terminal status
+for known acknowledged objects through the router and directly on each
+owner in the assigned triple. Check known action results and their outputs.
 
 Run the [large-router verification commands](VERIFICATION.md#large-object-authorities)
 for startup policy, strict restart, scratch exhaustion and cancellation,
