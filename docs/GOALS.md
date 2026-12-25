@@ -4,6 +4,13 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+Twelve [multi-shard RAM trials](ROUTER_RAM.md#measurements) compared two
+routing edges over six owners. At four clients, 128 KiB reads rose from
+701 to 2,136 MiB/s. All 92,160 calls with warm RAM verified their bytes.
+At 16 clients the uncached edge refused 57,319 calls. Measure cold-path
+admission, mixed traffic, larger working sets and process RSS before
+changing defaults.
+
 In six [Linux ARM64 owner trials](ARM_OWNER.md), runtime CPU selection
 raised four-lane throughput from 5,475 to 9,431 warm reads/s and from
 2,021 to 5,672 duplicate uploads/s. Both builds verified each other's
@@ -163,7 +170,7 @@ The [tail reuse tests](decisions/0005-offline-eviction.md#verification) cover pa
 | Retention | [Volatile library policy](VERIFICATION.md#volatile-retention-v5) reproduced v4 within a fixed scan budget. The [owner fixture](VERIFICATION.md#owner-retention) covers both policies with batch and ByteStream callers. | The [shared retention replay](VERIFICATION.md#shared-retention-v2) covers four shared prefixes and unequal action fanout. Measure read overhead, writer stalls and peak memory at the tracking limit. Compare on real build traces and measure the cost of ownership maintenance. Report useful hits, invalidations and stranded space with zero payload refresh or persistent recency writes on reads. |
 | Capacity | Partial quotas | Both roles [limit concurrent decodes and retained responses](VERIFICATION.md#rust-reapi-service). The frontend charges outstanding unary request bodies after early owner rejection. Both roles recover from eight stalled batch responses by closing the affected connection. Test mixed traffic on a shared connection during shutdown and owner stalls during outbound ByteStream reads. Measure sustained RSS across repeated cancellations. Include physical index, pinned revisions, abandoned tails, temporary bytes and memory. The server exits on an uncertain index commit. Extend [index](VERIFICATION.md#index-sync-failures) and [segment](VERIFICATION.md#segment-io-errors) fault tests to supervised recovery, power loss and real volume exhaustion. Measure restart time and reconcile admitted objects independently. |
 | [Frontend and storage](decisions/0006-frontend-storage.md) | Combined or two local frontends tested with one owner | The [transport tests](VERIFICATION.md#rust-reapi-service) cover stalled reads and cancellation before request completion. Test cancellation after dispatch, exhausted connection slots and action output retention during eviction. Early owner responses can leave four upload bodies, four unary requests and eight Read requests outstanding. A stalled owner channel retires after 45 seconds of retained request capacity. Measure repeated reconnects, mixed calls interrupted during retirement and sustained memory use. Stalled ByteStream bodies have a separate deadline. Exercise authorization, transport failure, stale routes and independent frontend caches before enabling cross-pod access. |
-| Frontend RAM | Overlapping ByteStream loads share verified bytes in one process. Optional frontend [singleton batch sharing](decisions/0006-frontend-storage.md#sharing-singleton-batch-reads) ends at dispatch | Investigate small-read tail latency and distinct-key CPU overhead. Measure sustained bursts and mixed traffic before enabling completed reads by default. Bound bytes, keys and waiters. Test leader cancellation, backend errors, pollution and independent frontends. Count origin requests, bytes, CPU and latency. Keep mutable action and presence checks authoritative. Recheck access after policy changes and define behavior on eviction. |
+| Frontend RAM | [Routers](ROUTER_RAM.md) share verified batch and stream payloads across owner groups. Overlapping ByteStream loads share verified bytes in one process. Optional frontend [singleton batch sharing](decisions/0006-frontend-storage.md#sharing-singleton-batch-reads) ends at dispatch | Investigate small-read tail latency and distinct-key CPU overhead. Measure sustained bursts and mixed traffic before enabling completed reads by default. Bound bytes, keys and waiters. Test leader cancellation, backend errors, pollution and independent frontends. Count origin requests, bytes, CPU and latency. Keep mutable action and presence checks authoritative. Recheck access after policy changes and define behavior on eviction. |
 
 ### Client compatibility
 

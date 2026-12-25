@@ -36,15 +36,18 @@ impl Pending {
 
 impl Frontend {
     pub(super) async fn read_batch(&self, r: Request) -> Result<Response<Reply>, Status> {
-        let mut client = self.cas()?;
+        let channel = self.unary_channel()?;
         let (Some(pending), Some(key)) = (&self.pending, eligible(&r)) else {
-            return self.forward(client.batch_read_blobs(r)).await;
+            return self.forward(super::completion::batch(channel, r)).await;
         };
         let fill = pending.join(key);
         fill.get_or_init(|| async {
             tokio::task::yield_now().await;
             pending.seal(&fill);
-            let reply = self.forward(client.batch_read_blobs(r)).await?.into_inner();
+            let reply = self
+                .forward(super::completion::batch(channel, r))
+                .await?
+                .into_inner();
             verify(key, &reply)?;
             Ok(reply)
         })

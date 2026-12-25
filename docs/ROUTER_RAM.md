@@ -1,71 +1,145 @@
 # Router RAM read cache
 
-The cluster router can keep a bounded, volatile copy of verified CAS payloads
-in process memory. Its cache is shared across the router's owner groups and
-route generations. Keys are exact digest-and-size pairs, so a payload verified
-through one backend can satisfy a later read through another backend in the
-same trusted CAS domain.
+Use one budget per router to speed up repeated CAS reads across all its
+shards, including shards added while serving. Turn it on only in a single
+trusted domain where clients may keep reading already verified bytes after
+storage eviction or an owner outage. **Leave it off for immediate revocation.**
+To purge RAM, restart every caching process with the setting unset or zero.
 
-The cache is off by default. Set a positive byte budget on each router process
-to enable it:
+For example, with six owners already running, start a local router with
+64 MiB of resident payload, second-hit admission and a loopback metrics port.
 
 ```sh
 FORGE_FRONTEND_RAM_BYTES=67108864 \
 FORGE_FRONTEND_RAM_ADMISSION=second-hit \
 FORGE_INVENTORY_PORT=0 \
-forge-service cluster "$ACTION_DIR" 9092 9101,9102,9103 9111,9112,9113
+forge-service cluster "$ACTION_DIR" 9092 9101,9102,9103 9201,9202,9203
 ```
 
-`FORGE_FRONTEND_RAM_BYTES` accepts `0` through `268435456` bytes. Zero disables
-resident caching; the maximum is 256 MiB per router. `FORGE_FRONTEND_RAM_ADMISSION`
-accepts `first-hit` (the default) or `second-hit`. The value is checked even
-when the byte budget is zero. With `first-hit`, a complete verified miss can
-publish immediately. With `second-hit`, the first verified miss is probationary;
-a later complete verified fill is required before publication. A probationary
-payload does not count against resident bytes.
+The same settings apply to `cluster-current`, `cluster-edge`,
+`cluster-live-edge` and `quorum-router`. Each starts cold. Storage owners
+do not share this budget. The [single-upstream proxy](FRONTEND_RAM.md)
+has a separate cache for ByteStream reads. Avoid an outer caching proxy
+if you need the router to check a quorum receipt on every read.
 
-The budget covers indexed payload bytes. Resident metadata, response buffers,
-in-flight reads, allocator state, and general process memory are separate.
-The frontend cache's existing object-size and slot limits also apply: only
-objects up to 4 MiB and within the configured resident capacity are eligible.
+## What may be served
 
-## Read and trust behavior
+A successful full ByteStream read or a verified item in BatchReadBlobs
+can supply later batch, full and ranged reads. Only the default instance,
+SHA-256 digest and matching length are eligible. A miss on a partial
+range follows the ordinary proof path. Incomplete data, bad digests and
+failed reads never count towards admission. An owner must return exactly
+one successful terminal gRPC status. A batch also requires exactly one
+response message. Valid fallback replicas can supply a fill. Writes do
+not populate RAM.
 
-The router uses a resident hit for `BatchReadBlobs` and `ByteStream` reads. A
-miss fills the cache only when the request covers the complete object and the
-owner reply reaches clean EOF with the exact declared size and SHA-256 digest.
-Partial ranges, partial replies, errors, and mismatched payloads never publish
-a cache entry. A partial miss is relayed using the normal router path.
+The router validates the request and selects a routing view before
+looking in RAM. A quorum router must still confirm publication. Missing
+receipts and unavailable quorum remain visible even for warm data.
+A ByteStream read of the canonical empty object on a quorum router needs
+neither a catalog receipt nor a RAM entry. A following edge that must
+delegate to the authority uses the authority's normal read behavior.
+FindMissingBlobs, upload status, action validation, repair and migration
+still use the authoritative paths. A hit cannot prove that any replica
+exists, an action is usable, or a replacement is ready.
 
-The cache does not replace the router's placement, membership receipt, request
-validation, presence, write, or repair checks. It does not make an absent CAS
-object present, complete a repair, or establish that an owner is healthy. A
-resident hit can serve while its owners are unavailable, but a cold miss still
-needs a reachable owner. Caches are process-local: another router cannot use
-this router's entries, and restart clears all entries and admission history.
+## Budget and observation
 
-Use this only where every client and owner behind the router belongs to the
-same trust domain. CAS verification proves that returned bytes match the
-requested digest and size; it does not provide tenant isolation or access
-control.
+- `FORGE_FRONTEND_RAM_BYTES` defaults to zero and accepts up to
+  268435456 bytes. One clock retains up to 4,096 objects, each at most
+  4 MiB and no larger than the budget. Placement snapshots share the clock.
+- `FORGE_FRONTEND_RAM_ADMISSION` defaults to `first-hit`. With
+  `second-hit`, up to 4,096 probation keys remember verified misses.
+  Only a second verified fill for the same digest and length while the
+  marker survives can retain bytes. Repeated positions in a single batch
+  count once. The two APIs share probation.
+- `FORGE_FRONTEND_RAM_COALESCE=1` lets overlapping eligible whole
+  ByteStream misses share a verified fetch. Each reader still holds its
+  transfer slot. The default is `0`. Both policy values are checked even
+  when caching is off.
+- The byte ceiling covers indexed payloads. Allow memory separately for
+  clock metadata, transport buffers, proofs, in-flight calls and allocator
+  overhead. Four transfers can keep evicted payloads alive. A batch copies
+  admitted bytes out of the upstream reply. The usual eight unary slots,
+  3 MiB total requested bytes per batch and per-position response charges
+  still apply to hits. See [transport admission](decisions/0004-rust-reapi.md#transport-admission).
+- Read `/metrics` on the printed inventory address. With RAM enabled the
+  [mirror report](MIRROR_METRICS.md) also includes eight
+  [RAM metrics](RAM_METRICS.md) once per process. Batch lookups and fills
+  count distinct published keys. Eligible failed item outcomes count once
+  when the batch completes. A whole RPC rejected before item processing
+  contributes no per-item failure count. A busy RAM snapshot can return
+  HTTP 503. Counters reset on restart.
 
-## Multi-group operation and observation
+## Measurements
 
-One budget is shared across all groups in a router. Adding groups or changing
-the committed generation does not multiply the configured capacity. Each router
-process has its own independent budget and counters. Entries are evicted by the
-cache's bounded clock policy when new verified objects need space; eviction
-causes a later owner read, not a durability change.
+The release trial used two static edges on one local authority and two
+three-owner groups. Eight precomputed 128 KiB objects fit exactly in
+1 MiB. Each edge had 16 open client connections. Every timed cell followed
+two full reads per key and one four-item batch. The driver compared bytes
+and checked the exact RAM hit delta. Each of three fresh Linux guest disks
+ran four alternating pairs on one physical host. Medians below cover 12
+cells per configuration. Rates include elapsed time for rejected calls.
+Latency includes verified calls only.
 
-Set `FORGE_INVENTORY_PORT` to expose the router's existing loopback `/metrics`
-endpoint. The router RAM counters are process-local observations and reset on
-restart. They describe cache lookups, verified fills, failures, resident bytes,
-resident keys, and evictions. They cannot attest to owner durability, quorum,
-repair completion, client delivery, total process RSS, or physical disk I/O.
-Keep the existing membership, repair, and owner health evidence when evaluating
-cache behavior.
+| Clients | Read | MiB/s off | MiB/s on | p99 ms off | p99 ms on | Refused off | Refused on |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 128 KiB | 701 | 2,136 | 1.148 | 0.412 | 0 | 0 |
+| 4 | 4 KiB range | 32.4 | 201 | 0.804 | 0.142 | 0 | 0 |
+| 4 | Four-item batch | 967 | 2,545 | 3.235 | 0.992 | 0 | 0 |
+| 16 | 128 KiB | 741 | 2,429 | 2.506 | 1.387 | 17,320 | 0 |
+| 16 | 4 KiB range | 32.5 | 306 | 1.784 | 0.415 | 18,571 | 0 |
+| 16 | Four-item batch | 904 | 2,558 | 5.090 | 5.452 | 21,428 | 0 |
 
-For a rollback, restart the router with `FORGE_FRONTEND_RAM_BYTES=0`. This
-removes volatile entries and returns reads to the existing owner route. Keep a
-valid `FORGE_FRONTEND_RAM_ADMISSION` value, since it is checked even when the
-cache is disabled.
+At four clients each row offered 6,144 calls per edge. At 16 clients each
+offered 24,576. The uncached edge shed load heavily. Its successful-call
+latency omits those refusals. The RAM edge took longer at the batch p99
+under this load while completing every request. This is a hot-set test,
+with no evidence of a speedup on cold storage, misses, mixed writes, or
+independent machines. Whole-device traffic for the setup includes seeding
+and cannot measure read amplification.
+
+## Reproduce
+
+The measured source was `429e5000b0c453bf2c630ae12f8a7b82f7535ae1`.
+The release service SHA-256 was
+`b8c84fd9ae83a12a7ab14d4efa25e4d048ddf17a74cf970449f5d5c31098a8bc`.
+The client SHA-256 was
+`b97553f48f8fbd237351553f42771387de59b4af3bd4b40c8ed6c5aa3a3667b8`.
+The Linux ARM64 guest had four virtual CPUs, 3 GiB RAM and an isolated
+ext4 volume mounted with `noatime`. Use a fresh private root for each
+trial. Build the release executables on Linux.
+
+```sh
+cargo build --locked --release --manifest-path native/service/Cargo.toml \
+  --bin forge-service --example router-hot
+```
+
+Put the release directory and its `examples` directory on the path.
+For each run use a fresh `$ROOT` on the trial volume. Start a group of
+processes as follows, waiting for each printed address before starting
+the next dependent role. The loop launches six owners in the background.
+
+```sh
+mkdir "$ROOT"/authority
+for port in 19001 19002 19003 19004 19005 19006; do
+  mkdir "$ROOT/$port"
+  forge-service "$ROOT/$port" "$port" &
+done
+```
+
+After all six owners report ready, run the authority, each edge and then
+the driver in separate terminals.
+
+```sh
+forge-service cluster "$ROOT/authority" 19100 19001,19002,19003 19004,19005,19006
+FORGE_INVENTORY_PORT=19103 forge-service cluster-edge "$ROOT/authority" 19101 19100
+FORGE_INVENTORY_PORT=19104 FORGE_FRONTEND_RAM_BYTES=1048576 \
+  forge-service cluster-edge "$ROOT/authority" 19102 19100
+router-hot 19101 19102 4 19104
+```
+
+Each run emits a workload record and 48 result rows. Check
+`valid_measurement` and `complete` separately. Capacity refusals are
+reported even if all completed replies were correct. Stop the edges, then
+the authority, then the owners with SIGTERM and wait for their exits.

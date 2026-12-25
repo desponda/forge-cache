@@ -326,7 +326,7 @@ async fn validate_warm_reads(channel: &Channel, hot: &Blob) {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn router_ram_validation_and_shared_second_hit_budget() {
     let root = TestRoot::new().unwrap();
     let a = Blob::in_group(0, FRAME + 19);

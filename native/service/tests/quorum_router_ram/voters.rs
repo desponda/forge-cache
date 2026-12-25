@@ -360,7 +360,7 @@ impl Lab {
             config.extend(pin);
         }
         config.extend(Sha256::digest(&config));
-        let fingerprint = Sha256::digest(&config).into();
+        let fingerprint: [u8; 32] = Sha256::digest(&config).into();
         let path = root.path().join("catalog.conf");
         fs::write(&path, &config).unwrap();
 

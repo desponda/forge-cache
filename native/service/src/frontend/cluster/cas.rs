@@ -200,8 +200,12 @@ impl Cluster {
                 metrics.read_attempts.add(1);
             }
             let permit = kind.reserve(&peer.unary, "owner unary queue full").await?;
-            let mut client = peer.dispatch(permit)?.into_cas();
-            let result = forward_until(client.batch_read_blobs(query), deadline()).await;
+            let channel = peer.dispatch(permit)?;
+            let result = forward_until(
+                crate::frontend::completion::batch(channel, query),
+                deadline(),
+            )
+            .await;
             let mut replies = match result {
                 Ok(reply) => {
                     let items = reply.into_inner().responses;

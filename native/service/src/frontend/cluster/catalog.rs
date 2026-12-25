@@ -102,8 +102,10 @@ struct Policy {
 
 fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
     if role != Role::Router {
+        if std::env::var_os("FORGE_INVENTORY_PORT").is_some() {
+            return Err("FORGE_INVENTORY_PORT requires a serving quorum router".into());
+        }
         for name in [
-            "FORGE_INVENTORY_PORT",
             "FORGE_FRONTEND_RAM_BYTES",
             "FORGE_FRONTEND_RAM_ADMISSION",
             "FORGE_FRONTEND_RAM_COALESCE",

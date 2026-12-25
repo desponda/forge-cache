@@ -57,7 +57,7 @@ const RANGE: usize = 4096;
 const OFFSETS: [usize; 3] = [31, (64 << 10) - 16, OBJECT - RANGE];
 const WIDTH: usize = 4;
 const LANES: [usize; 2] = [4, 16];
-const CALLS: usize = 32;
+const CALLS: usize = 128;
 const METRICS_BODY: usize = 16 << 10;
 const METRICS_RESPONSE: usize = METRICS_BODY + 1024;
 
@@ -71,7 +71,7 @@ fn corpus() -> Arc<[Blob; KEYS]> {
     Arc::new(std::array::from_fn(|index| {
         let mut state = 0x453f_219d_768b_1240 + index as u64;
         let mut data = vec![0; OBJECT];
-        for word in data.chunks_exact_mut(8) {
+        for word in data.as_chunks_mut::<8>().0 {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
@@ -291,9 +291,13 @@ async fn lane(
 async fn hits(port: u16) -> Result<u64> {
     let text = timeout(CALL, async {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
-        stream
-            .write_all(b"GET /metrics HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-            .await?;
+        let host = if port == 80 {
+            "127.0.0.1".to_owned()
+        } else {
+            format!("127.0.0.1:{port}")
+        };
+        let request = format!("GET /metrics HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await?;
         let mut text = String::new();
         stream
             .take(METRICS_RESPONSE as u64 + 1)
@@ -404,10 +408,17 @@ async fn measure(
         .get(&(Code::ResourceExhausted as i32))
         .copied()
         .unwrap_or_default();
+    let expected_hits = verified.len()
+        * if matches!(path, Path::Batch) {
+            WIDTH
+        } else {
+            1
+        };
+    // Count only whole verified RPCs. Never turn a refusal into goodput.
     let good = !verified.is_empty()
         && rejected == capacity
         && integrity_failures == 0
-        && cache_hits.is_none_or(|count| count > 0);
+        && cache_hits.is_none_or(|count| count == expected_hits as u64);
     verified.sort_unstable();
     Ok(json!({
         "scenario":path.label(), "clients":channels.len(), "calls":channels.len()*CALLS,
@@ -417,7 +428,7 @@ async fn measure(
         "capacity_refusals":capacity, "elapsed_seconds":seconds,
         "verified_mib_per_s":verified.len() as f64 * path.bytes() as f64 / 1048576.0 / seconds,
         "p50_ns":percentile(&verified,50), "p95_ns":percentile(&verified,95), "p99_ns":percentile(&verified,99),
-        "on_router_ram_hits":cache_hits, "passed":good,
+        "on_router_ram_hits":cache_hits, "complete": rejected == 0 && good, "valid_measurement":good,
     }))
 }
 
@@ -478,7 +489,7 @@ async fn main() -> Result<()> {
                     result["workload"] = json!(WORKLOAD);
                     result["pair"] = json!(pair);
                     result["ram"] = json!(if arm == 0 { "off" } else { "on" });
-                    passed &= result["passed"] == true;
+                    passed &= result["valid_measurement"] == true;
                     println!("{result}");
                 }
             }
