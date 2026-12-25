@@ -15,8 +15,9 @@ pub fn layout(count: &[String]) -> Result<Vec<String>, &'static str> {
         [] => 1,
         [n] if n == "1" => 1,
         [n] if n == "2" => 2,
+        [n] if n == "3" => 3,
         [n] if n == "4" => 4,
-        _ => return Err("expected 1, 2 or 4 guest groups"),
+        _ => return Err("expected 1, 2, 3 or 4 guest groups"),
     };
     Ok(PORTS[..count]
         .iter()
@@ -50,7 +51,9 @@ pub fn validate(groups: &[[u16; 3]]) -> Result<(), &'static str> {
 }
 
 fn validate_links(groups: &[[u16; 3]]) -> Result<(), &'static str> {
-    if !matches!(groups.len(), 1 | 2 | 4) || PORTS.get(..groups.len()) != Some(groups) {
+    // A committed history can grow to three groups. Initial placement
+    // eligibility is checked separately by the cluster before enrollment.
+    if groups.is_empty() || PORTS.get(..groups.len()) != Some(groups) {
         return Err("expected consecutive guest triples in link order");
     }
     Ok(())
@@ -67,9 +70,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stable_initial_placement_only() {
+    fn stable_layout_through_growth() {
         assert_eq!(layout(&[]).unwrap(), ["19101,19102,19103"]);
-        for n in [1, 2, 4] {
+        for n in 1..=4 {
             assert!(validate_links(&PORTS[..n]).is_ok());
             let args = layout(&[n.to_string()]).unwrap();
             assert_eq!(args.len(), n);
@@ -79,7 +82,8 @@ mod tests {
             }
         }
         assert!(validate_links(&[]).is_err());
-        assert!(validate_links(&PORTS[..3]).is_err());
+        assert!(validate_links(&[PORTS[0], PORTS[1], PORTS[3]]).is_err());
+        assert!(validate_links(&[PORTS[0], PORTS[2], PORTS[1]]).is_err());
         assert!(validate_links(&[PORTS[0], PORTS[0]]).is_err());
         assert!(validate_links(&[PORTS[1], PORTS[0]]).is_err());
         assert!(layout(&["1".into(), "2".into()]).is_err());

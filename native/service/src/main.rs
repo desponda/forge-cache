@@ -564,7 +564,7 @@ async fn serve_owner(
     let bind = std::net::Ipv4Addr::LOCALHOST;
     #[cfg(feature = "guest-lab")]
     let bind = if guest_owner {
-        if policy.is_some() || local_verify || prefill || inventory_port.is_some() {
+        if policy.is_some() || local_verify || inventory_port.is_some() {
             return Err("expected a standard guest owner".into());
         }
         guest::owner(port).ok_or("expected guest port 19101 through 19112")?
