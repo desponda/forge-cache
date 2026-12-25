@@ -1,6 +1,7 @@
 //! Interrupt the selected real owner after forwarding a bounded read prefix.
 use super::*;
 use http_body_util::{BodyStream, StreamBody};
+use redb::{Database, TableDefinition};
 use std::{
     convert::Infallible,
     net::Ipv4Addr,
@@ -305,6 +306,98 @@ async fn exercise_large_read_loss(size: usize) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn large_read_retries_a_lost_owner_without_using_warm_ram() {
     exercise_large_read_loss(DEFAULT_SIZE).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_cluster_refuses_a_reconnected_standard_owner_with_the_same_id() {
+    const SIZE: usize = 37;
+    const QUOTA: usize = 64 << 20;
+    let root = TestRoot::new().unwrap();
+    let authority = root.store("authority").unwrap();
+    let spool = root.store("scratch").unwrap().canonicalize().unwrap();
+    let dirs = std::array::from_fn::<_, 3, _>(|i| root.store(&format!("owner-{i}")).unwrap());
+    let [first, second, third] = dirs
+        .each_ref()
+        .map(|dir| owner(&root, dir, 0, QUOTA, false));
+    let relay = Relay::start(third.ready.address).await;
+    let peers = [
+        first.ready.address.port(),
+        second.ready.address.port(),
+        relay.port,
+    ];
+    let cluster = router(&root, &authority, &spool, 0, peers, false);
+    stop(third);
+
+    // Copy only the valid identity row into a separately initialized standard
+    // store. This fixture keeps the pin equal and varies only the profile.
+    let ordinary_dir = root.store("standard-replacement").unwrap();
+    drop(forge_service::store::Store::open(&ordinary_dir, QUOTA as u64, 1024, 8192).unwrap());
+    {
+        type Key = [u8; 32];
+        const MEMBER: TableDefinition<u8, (&Key, &Key)> = TableDefinition::new("member.v1");
+        let large_index = Database::open(dirs[2].join("index.large.v1.redb")).unwrap();
+        let large_tx = large_index.begin_read().unwrap();
+        let large_members = large_tx.open_table(MEMBER).unwrap();
+        let identity = large_members.get(0).unwrap().unwrap();
+        let ordinary_index = Database::open(ordinary_dir.join("index.v1.redb")).unwrap();
+        let tx = ordinary_index.begin_write().unwrap();
+        tx.open_table(MEMBER)
+            .unwrap()
+            .insert(0, identity.value())
+            .unwrap();
+        tx.commit().unwrap();
+    }
+    let mut command = root.owner(&ordinary_dir, 0);
+    command.env("FORGE_REQUIRE_EXISTING_STORE", "1");
+    let standard = root.start(command, START).unwrap();
+    relay.set_owner(Some(&standard));
+
+    let digest = large_digest(SIZE);
+    let blob = format!("blobs/{}/{}", digest.hash, digest.size_bytes);
+    let upload = format!("uploads/profile-binding/{blob}");
+    let channel = connect(cluster.ready.address).await;
+    let mut client = Streams::new(channel.clone());
+    let error = timeout(
+        RPC,
+        client.write(request(upload_frames(upload.clone(), SIZE), None)),
+    )
+    .await
+    .expect("routed write deadline")
+    .expect_err("a standard replacement must not acknowledge a large profile write");
+    assert_eq!(error.code(), Code::Unavailable);
+    assert_eq!(error.message(), "wrong storage member");
+    let direct = connect(standard.ready.address).await;
+    check_presence(direct, None, &digest, false).await;
+    let mut cas =
+        api::content_addressable_storage_client::ContentAddressableStorageClient::new(channel);
+    let error = cas
+        .find_missing_blobs(request(
+            api::FindMissingBlobsRequest {
+                blob_digests: vec![digest.clone()],
+                digest_function: 1,
+                ..Default::default()
+            },
+            None,
+        ))
+        .await
+        .expect_err("a profile mismatch must not appear absent");
+    assert_eq!(error.code(), Code::Unavailable);
+    assert_eq!(error.message(), "wrong storage member");
+    stop(standard);
+
+    let third = owner(&root, &dirs[2], 0, QUOTA, true);
+    relay.set_owner(Some(&third));
+    let reply = timeout(
+        RPC,
+        client.write(request(upload_frames(upload, SIZE), None)),
+    )
+    .await
+    .unwrap()
+    .expect("original owner must accept retry");
+    assert_eq!(reply.into_inner().committed_size, digest.size_bytes);
+    read_exact(&mut client, None, &blob, 0, 0, SIZE).await;
+    stop(cluster);
+    [first, second, third].into_iter().for_each(stop);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
