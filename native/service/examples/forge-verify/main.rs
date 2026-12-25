@@ -25,7 +25,8 @@ const USAGE: &str = "Usage: forge-verify context [--check-only] [--root CHECKOUT
                      forge-verify native-cli FORGE_SERVICE\n       \
                      forge-verify native-config FORGE_SERVICE\n       \
                      forge-verify native-health FORGE_SERVICE\n       \
-                     forge-verify native-space FORGE_SERVICE";
+                     forge-verify native-space FORGE_SERVICE\n       \
+                     forge-verify native-shutdown FORGE_SERVICE";
 
 struct Options {
     root: PathBuf,
@@ -115,7 +116,9 @@ fn main() -> ExitCode {
             let result = Err("native-cli requires Linux".into());
             Some(result)
         }
-        Some(command @ ("native-config" | "native-health" | "native-space")) => {
+        Some(
+            command @ ("native-config" | "native-health" | "native-space" | "native-shutdown"),
+        ) => {
             let command = command.to_owned();
             args.next();
             #[cfg(target_os = "linux")]

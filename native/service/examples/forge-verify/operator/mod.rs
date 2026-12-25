@@ -2,6 +2,7 @@
 mod config;
 mod health;
 mod rpc;
+mod shutdown;
 mod space;
 
 use super::support::{self, Service, TestRoot};
@@ -31,6 +32,10 @@ pub(super) fn run(subcommand: &str, args: impl Iterator<Item = OsString>) -> Res
     match subcommand {
         "native-config" => config::exercise(&fixture),
         "native-health" => health::exercise(&fixture),
+        "native-shutdown" => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(shutdown::exercise(&fixture)),
         "native-space" => tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?

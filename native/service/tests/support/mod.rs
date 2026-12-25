@@ -77,7 +77,7 @@ impl TestRoot {
     }
 
     pub fn start(&self, command: Command, timeout: Duration) -> Result<Service, StartError> {
-        self.start_process(command, timeout, None)
+        self.start_process(command, timeout, None, None)
     }
 
     #[allow(dead_code)] // The standalone CLI fixture supplies a shared budget.
@@ -87,7 +87,28 @@ impl TestRoot {
         timeout: Duration,
         deadline: Instant,
     ) -> Result<Service, StartError> {
-        self.start_process(command, timeout, Some(deadline))
+        self.start_process(command, timeout, Some(deadline), None)
+    }
+
+    #[allow(dead_code)] // Used by the standalone shutdown fixture.
+    pub fn start_watching_stderr(
+        &self,
+        command: Command,
+        timeout: Duration,
+        line: &'static [u8],
+    ) -> Result<(Service, Receiver<()>), StartError> {
+        let (seen, watch) = mpsc::channel();
+        let service = self.start_process(
+            command,
+            timeout,
+            None,
+            Some(LineWatch {
+                expected: line,
+                seen,
+                matched: Some(0),
+            }),
+        )?;
+        Ok((service, watch))
     }
 
     fn start_process(
@@ -95,6 +116,7 @@ impl TestRoot {
         mut command: Command,
         timeout: Duration,
         deadline: Option<Instant>,
+        watch: Option<LineWatch>,
     ) -> Result<Service, StartError> {
         if fixture_time_left(deadline).is_zero() {
             return Err(fixture_deadline_error().into());
@@ -116,7 +138,7 @@ impl TestRoot {
                 let result = if fixture_time_left(deadline).is_zero() {
                     Err(fixture_deadline_error())
                 } else {
-                    supervise(command, signals, &events)
+                    supervise(command, signals, &events, watch)
                 };
                 let _ = events.send(Event::Exited(result));
             })
@@ -269,7 +291,28 @@ impl Service {
     /// Send SIGTERM and return the real exit status. A timeout leaves the
     /// service supervised so the caller can observe it again or force a kill.
     pub fn terminate(&mut self, timeout: Duration) -> io::Result<Exit> {
-        self.process.stop(Signal::Terminate, timeout)
+        self.process.stop(Signal::Terminate(None), timeout)
+    }
+
+    #[allow(dead_code)] // Used by the standalone shutdown fixture.
+    pub fn signal_terminate(&self, timeout: Duration) -> io::Result<()> {
+        let (sent, response) = mpsc::channel();
+        self.process
+            .control
+            .send(Signal::Terminate(Some(sent)))
+            .map_err(|_| io::Error::other("process exited before SIGTERM"))?;
+        if !response
+            .recv_timeout(timeout)
+            .map_err(|error| wait_error(error, "SIGTERM delivery"))?
+        {
+            return Err(io::Error::other("could not send SIGTERM"));
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)] // Used by the standalone shutdown fixture.
+    pub fn wait(&mut self, timeout: Duration) -> io::Result<Exit> {
+        self.process.wait(timeout)
     }
 
     pub fn crash(&mut self, timeout: Duration) -> io::Result<Exit> {
@@ -282,9 +325,8 @@ enum Event {
     Exited(io::Result<Exit>),
 }
 
-#[derive(Clone, Copy)]
 enum Signal {
-    Terminate,
+    Terminate(Option<Sender<bool>>),
     Kill,
 }
 
@@ -301,12 +343,19 @@ impl Process {
         if self.finished {
             return Err(io::Error::other("exit has already been collected"));
         }
-        if matches!(signal, Signal::Terminate) && fixture_time_left(self.deadline).is_zero() {
+        if matches!(signal, Signal::Terminate(_)) && fixture_time_left(self.deadline).is_zero() {
             return Err(fixture_deadline_error());
         }
         // A disconnected control channel may mean the exit is already queued.
         self.kill_requested |= matches!(signal, Signal::Kill);
         let _ = self.control.send(signal);
+        self.wait(timeout)
+    }
+
+    fn wait(&mut self, timeout: Duration) -> io::Result<Exit> {
+        if self.finished {
+            return Err(io::Error::other("exit has already been collected"));
+        }
         let started = Instant::now();
         loop {
             let remaining = timeout
@@ -369,10 +418,37 @@ impl Drop for ChildGuard {
     }
 }
 
+struct LineWatch {
+    expected: &'static [u8],
+    seen: Sender<()>,
+    matched: Option<usize>,
+}
+
+impl LineWatch {
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        for &byte in bytes {
+            if byte == b'\n' {
+                if self.matched == Some(self.expected.len()) {
+                    let _ = self.seen.send(());
+                    return true;
+                }
+                self.matched = Some(0);
+            } else {
+                self.matched = self
+                    .matched
+                    .filter(|&index| self.expected.get(index) == Some(&byte))
+                    .map(|index| index + 1);
+            }
+        }
+        false
+    }
+}
+
 fn supervise(
     mut command: Command,
     signals: Receiver<Signal>,
     events: &Sender<Event>,
+    mut watch: Option<LineWatch>,
 ) -> io::Result<Exit> {
     let mut guard = ChildGuard(Some(command.spawn()?));
     let child = guard.0.as_mut().unwrap();
@@ -383,6 +459,11 @@ fn supervise(
     let mut announcement = Some(Vec::new());
     let mut out_tail = VecDeque::new();
     let mut err_tail = VecDeque::new();
+    let mut observe_stderr = |bytes: &[u8]| {
+        if watch.as_mut().is_some_and(|watch| watch.feed(bytes)) {
+            watch = None;
+        }
+    };
     let status = loop {
         let mut ready = None;
         drain(&mut stdout, &mut out_tail, DRAIN_READS, |bytes| {
@@ -405,7 +486,7 @@ fn supervise(
                 }
             }
         })?;
-        drain(&mut stderr, &mut err_tail, DRAIN_READS, |_| {})?;
+        drain(&mut stderr, &mut err_tail, DRAIN_READS, &mut observe_stderr)?;
         if let Some(status) = child.try_wait()? {
             break status;
         }
@@ -413,7 +494,7 @@ fn supervise(
             let _ = events.send(Event::Ready(ready));
         }
         match signals.recv_timeout(POLL) {
-            Ok(Signal::Terminate) => {
+            Ok(Signal::Terminate(sent)) => {
                 let status = Command::new("/bin/kill")
                     .args(["-TERM", &child.id().to_string()])
                     .env_clear()
@@ -421,6 +502,9 @@ fn supervise(
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status()?;
+                if let Some(sent) = sent {
+                    let _ = sent.send(status.success());
+                }
                 if !status.success() && child.try_wait()?.is_none() {
                     return Err(io::Error::other("could not send SIGTERM"));
                 }
@@ -440,7 +524,7 @@ fn supervise(
     guard.0 = None;
     // Read pending output without waiting for pipe EOF from any inheritor.
     drain(&mut stdout, &mut out_tail, EXIT_DRAIN_READS, |_| {})?;
-    drain(&mut stderr, &mut err_tail, EXIT_DRAIN_READS, |_| {})?;
+    drain(&mut stderr, &mut err_tail, EXIT_DRAIN_READS, observe_stderr)?;
     Ok(Exit {
         status,
         stdout: String::from_utf8_lossy(out_tail.make_contiguous()).into_owned(),
@@ -478,4 +562,25 @@ fn drain(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod stderr_watch_tests {
+    use super::*;
+
+    #[test]
+    fn matches_one_complete_line_across_pipe_reads() {
+        let (seen, reports) = mpsc::channel();
+        let mut watch = LineWatch {
+            expected: b"draining gRPC requests",
+            seen,
+            matched: Some(0),
+        };
+        assert!(!watch.feed(b"x draining gRPC requests\ndraining gRPC requests suffix\ndraining "));
+        assert!(reports.try_recv().is_err());
+        assert!(!watch.feed(b"gRPC requests"));
+        assert!(reports.try_recv().is_err());
+        assert!(watch.feed(b"\n"));
+        assert_eq!(reports.try_recv(), Ok(()));
+    }
 }

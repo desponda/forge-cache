@@ -78,7 +78,7 @@ jobs:
           node ../../scripts/native-maintenance-fences.mjs target/debug/forge-service
           node ../../scripts/native-reclaim-batch.mjs target/debug/forge-service
           node ../../scripts/native-grpc.mjs target/debug/forge-service
-          node ../../scripts/native-shutdown.mjs target/debug/forge-service
+          target/debug/examples/forge-verify native-shutdown target/debug/forge-service
           node ../../scripts/native-admission.mjs target/debug/forge-service
           node ../../scripts/native-frontend.mjs target/debug/forge-service
           node ../../scripts/native-ram.mjs target/debug/forge-service

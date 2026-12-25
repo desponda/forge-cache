@@ -865,7 +865,16 @@ In one ARM64 Linux VM debug run against `2e2dd3d`, the second batch alone took 5
 
 ## Native shutdown
 
-Run `node scripts/native-shutdown.mjs native/service/target/debug/forge-service` on Linux. The fixture requires an admitted upload to survive SIGTERM, verifies clean exit and reopens the store to check the exact bytes. It also exercises idle frontend and router shutdown. Run `python3 scripts/check-service-image.py --self-test` for offline harness checks. Mocked Docker tests do not verify a built image.
+Run from the repository root on Linux with the locked Rust dependencies cached.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin=forge-service --example forge-verify
+native/service/target/debug/examples/forge-verify native-shutdown native/service/target/debug/forge-service
+```
+
+The fixture uses a disposable owner and IPv4 loopback. It holds back the final frame of a 1,048,611-byte upload until the owner reports draining and sends GOAWAY covering that stream. It sends SIGTERM again, requires a successful acknowledgement and clean exit, and reopens the store to verify every byte. It also checks idle frontend and router shutdown using three local owners.
+
+Run `python3 scripts/check-service-image.py --self-test` for offline image harness checks. Mocked Docker tests do not verify a built image.
 
 ## Workload suite
 
