@@ -272,6 +272,15 @@ row is missing on the responding owners. Unanswered slots stay unknown.
 The lookup shares the dashboard's admission limits and returns no neighbor
 data or payload bytes.
 
+[Cluster capacity](CAPACITY.md#committed-local-cluster) reads the same
+owner accounting as local inventory. The CLI pins the committed placement
+under a shared lock. The dashboard uses one active router snapshot. Both
+send one bounded metadata request per owner in parallel. A probe holds the
+owner's observation slot while it samples file sizes and free space,
+releasing the store lock before filesystem calls. The group minimum covers
+the three remaining quotas only when all three owners report usable
+segments. A two-ack write policy does not relax this reporting rule.
+
 [Repair status](REPAIR_STATUS.md) uses a local Unix socket and a bounded snapshot of the active authority. [Growth estimates](ESTIMATE.md) reuse the ordered three-owner inventory merge and placement history. File allocation and available filesystem bytes are sampled separately from revision-bound logical quota. An optional [owner reserve](SPACE.md) checks space before new writes.
 
 ## Replica inspection and offline batching

@@ -250,8 +250,10 @@ Run separate clean output bases with disk caching disabled. Change a leaf input,
 | Kubernetes | [One local replica with a CAS readiness check](../deploy/helm/forge-cache/README.md). The [isolated lifecycle lab](K3S_REOPEN.md) records strict chart reopen and four-guest repair on retained local-path claims. | [Foreground pod loss](K3S_REOPEN.md#foreground-traffic-and-repair) recovered six writes and verified 114 copies directly on the owners. Keep traffic active through authority replacement and test separate hosts, missing volumes, pressure, upgrade and rollback. Gate a frontend Deployment and storage StatefulSet on authenticated transport, isolated claims and meaningful readiness. |
 
 The [cluster dashboard](CLUSTER_DASHBOARD.md) can now locate an exact CAS
-digest on its assigned triple without scanning other shards. Test operator
-workflows for concurrent expansion and repair on independent volumes.
+digest on its assigned triple without scanning other shards. The [capacity command](CAPACITY.md#committed-local-cluster)
+and dashboard identify the limiting owner by byte, object and part quota.
+A missing answer suppresses group headroom. Test foreground latency during
+concurrent inspection, expansion and repair on independent volumes.
 Use the [first build](FIRST_BUILD.md) to connect reported metadata to
 actual Bazel hits after a restart.
 

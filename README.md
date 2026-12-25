@@ -79,6 +79,10 @@ owner has an unknown result. Use [scrub](docs/SCRUB.md) to check bytes.
 - **Reuse hot blobs** across all shards with bounded
   [router RAM caching](docs/ROUTER_RAM.md). Keep it off when evicting an
   owner copy must immediately revoke cached access.
+- **Find a full owner.** Run `forge-service cluster-capacity "$root/actions"`
+  for a supervised cluster or open the [Capacity view](docs/CLUSTER_DASHBOARD.md#read-capacity).
+  Each group shows the tightest quota across its three owners. Missing
+  evidence leaves that group's headroom unknown.
 - **Investigate misses.** Compare the [Bazel execution log](docs/CACHE_DIAGNOSIS.md)
   with placement, owner health and payload checks.
 - **Maintain a cluster.** Practice [owner recovery and live expansion](docs/OWNER_LIFECYCLE.md)
