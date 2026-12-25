@@ -94,7 +94,7 @@ async fn next(gates: &mut mpsc::Receiver<oneshot::Sender<()>>) -> oneshot::Sende
     gate
 }
 
-async fn verify_credits(router: &Service) {
+async fn verify_credits(router: &Service, failures: usize, completions: usize) {
     let address = router.ready.inventory.expect("repair metrics endpoint");
     let response = timeout(CALL, async {
         let mut stream = TcpStream::connect(address).await.unwrap();
@@ -116,7 +116,10 @@ async fn verify_credits(router: &Service) {
     .await
     .expect("bounded repair metrics scrape");
     assert!(response.len() < (16 << 10) && response.starts_with("HTTP/1.1 200 "));
-    for (metric, expected) in [("repair_failures", SWEEPS), ("repair_completions", 1)] {
+    for (metric, expected) in [
+        ("repair_failures", failures),
+        ("repair_completions", completions),
+    ] {
         let prefix = format!("forge_mirror_{metric}_total{{group=\"0\"}} ");
         let actual: Vec<_> = response
             .lines()
@@ -190,13 +193,13 @@ async fn returns_in_slot(order: [usize; 3], check_followup: bool) {
         calls.each_ref().map(|owner| owner.writes.load(Relaxed)),
         [0, 0, 1]
     );
-    verify_credits(&router).await;
+    verify_credits(&router, SWEEPS, 1).await;
     for (((call, before), port), pin) in calls.iter().zip(bytes_before).zip(ports).zip(pins) {
         assert_eq!(call.bytes.load(Relaxed) - before, SIZE);
         verify_source(port, pin, &blob).await;
     }
     if check_followup {
-        followup(&ledger, &calls, &mut gates, order[0], &blob).await;
+        followup(&router, &ledger, &calls, &mut gates, order[0], &blob).await;
     }
     stop(&mut router);
     assert_eq!(ledger.unexpected.load(Relaxed), 0);
@@ -204,6 +207,7 @@ async fn returns_in_slot(order: [usize; 3], check_followup: bool) {
 }
 
 async fn followup(
+    router: &Service,
     ledger: &Ledger,
     calls: &[Arc<Calls>; 3],
     gates: &mut mpsc::Receiver<oneshot::Sender<()>>,
@@ -261,6 +265,10 @@ async fn followup(
         "unverified follow-up ticket retired"
     );
     assert_eq!(ledger.unexpected.load(Relaxed), 0);
+    // Reaching the next scan means the worker has accounted for the refusal.
+    // Hold that scan before it returns another repair ticket.
+    verify_credits(router, SWEEPS + 1, 1).await;
+    assert!(!held.is_closed(), "repair scan expired during the scrape");
     drop(held);
 }
 
