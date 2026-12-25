@@ -10,6 +10,7 @@ mod copy;
 mod follow;
 mod lease;
 pub(super) use follow::{Follower, exclusive, follower_pin};
+mod replacement;
 mod route;
 pub(crate) use control::grow_live;
 pub(super) use control::serve;
