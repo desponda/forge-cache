@@ -143,6 +143,7 @@ mod tests {
         let dir = Dir::new();
         let cluster = Cluster {
             staging: None,
+            spool: None,
             shards: Arc::default(),
             actions: Authority::Local(Cache::new(Store::open(&dir.0, 4096, 8, 16).unwrap())),
             debt: None,
