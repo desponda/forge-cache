@@ -6,8 +6,7 @@ use crate::{
 use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::Path};
 
-#[path = "../support/evidence_json.rs"]
-mod evidence_json;
+use crate::evidence_json;
 
 const PARTS: usize = 64;
 const MNEMONIC: &str = "ForgeArtifact";

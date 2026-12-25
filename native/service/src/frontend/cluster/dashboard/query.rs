@@ -3,7 +3,7 @@ use hyper::StatusCode;
 use std::str::FromStr;
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
-const MAX_PATH: usize = "/api/actions".len();
+const MAX_PATH: usize = "/api/capacity".len();
 // The longest form is group=<20 digits>&after=<64 hex digits>.
 const MAX_QUERY: usize = "group=".len() + 20 + "&after=".len() + 64;
 
@@ -12,12 +12,38 @@ pub(super) enum View {
     Cas(usize, Option<[u8; 32]>),
     Hot(Option<([u8; 32], u64)>),
     Actions(Option<([u8; 32], u64)>),
+    Capacity,
+    Lookup([u8; 32]),
 }
 
 enum Page {
     Cas,
     Hot,
     Actions,
+    Capacity,
+    Lookup,
+}
+
+impl super::Dashboard {
+    pub(in crate::frontend) fn accepts_path(path: &str) -> bool {
+        page(path).is_some()
+    }
+}
+
+fn page(path: &str) -> Option<(Page, bool)> {
+    Some(match path {
+        "/" => (Page::Cas, false),
+        "/api/cluster" => (Page::Cas, true),
+        "/hot" => (Page::Hot, false),
+        "/api/hot" => (Page::Hot, true),
+        "/actions" => (Page::Actions, false),
+        "/api/actions" => (Page::Actions, true),
+        "/capacity" => (Page::Capacity, false),
+        "/api/capacity" => (Page::Capacity, true),
+        "/lookup" => (Page::Lookup, false),
+        "/api/lookup" => (Page::Lookup, true),
+        _ => return None,
+    })
 }
 
 pub(super) fn parse(target: &str) -> Result<(View, bool), StatusCode> {
@@ -31,17 +57,9 @@ pub(super) fn parse(target: &str) -> Result<(View, bool), StatusCode> {
         Some(i) => (&target[..i], Some(&target[i + 1..])),
         None => (target, None),
     };
-    let (page, json) = match path {
-        "/" => (Page::Cas, false),
-        "/api/cluster" => (Page::Cas, true),
-        "/hot" => (Page::Hot, false),
-        "/api/hot" => (Page::Hot, true),
-        "/actions" => (Page::Actions, false),
-        "/api/actions" => (Page::Actions, true),
-        _ => return Err(StatusCode::NOT_FOUND),
-    };
+    let (page, json) = page(path).ok_or(StatusCode::NOT_FOUND)?;
 
-    let (mut group, mut after) = (None, None);
+    let (mut group, mut after, mut lookup) = (None, None, None);
     if let Some(query) = query {
         if query.is_empty() || query.len() > MAX_QUERY {
             return Err(BAD);
@@ -52,7 +70,14 @@ pub(super) fn parse(target: &str) -> Result<(View, bool), StatusCode> {
                 "group" if group.is_none() && matches!(page, Page::Cas) => {
                     group = Some(decimal(value)?);
                 }
-                "after" if after.is_none() => after = Some(value),
+                "after"
+                    if after.is_none() && matches!(page, Page::Cas | Page::Hot | Page::Actions) =>
+                {
+                    after = Some(value);
+                }
+                "hash" if lookup.is_none() && matches!(page, Page::Lookup) => {
+                    lookup = Some(hash(value)?);
+                }
                 _ => return Err(BAD),
             }
         }
@@ -62,6 +87,8 @@ pub(super) fn parse(target: &str) -> Result<(View, bool), StatusCode> {
         Page::Cas => View::Cas(group.unwrap_or(0), after.map(hash).transpose()?),
         Page::Hot => View::Hot(after.map(sized_cursor).transpose()?),
         Page::Actions => View::Actions(after.map(sized_cursor).transpose()?),
+        Page::Capacity => View::Capacity,
+        Page::Lookup => View::Lookup(lookup.ok_or(BAD)?),
     };
     Ok((view, json))
 }
@@ -90,6 +117,48 @@ mod tests {
     use super::*;
 
     const HASH: &str = "afafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafaf";
+
+    #[test]
+    fn lookup_requires_one_canonical_hash_including_sentinel_values() {
+        for (path, api) in [("/lookup", false), ("/api/lookup", true)] {
+            for (wire, key) in [
+                (HASH.to_owned(), [0xaf; 32]),
+                ("0".repeat(64), [0; 32]),
+                ("f".repeat(64), [0xff; 32]),
+            ] {
+                assert_eq!(
+                    parse(&format!("{path}?hash={wire}")),
+                    Ok((View::Lookup(key), api))
+                );
+            }
+
+            assert_eq!(parse(path), Err(BAD));
+            for query in [
+                String::new(),
+                "hash".into(),
+                "hash=".into(),
+                format!("hash={}", &HASH[..63]),
+                format!("hash={HASH}0"),
+                format!("hash={}", HASH.to_ascii_uppercase()),
+                format!("hash=g{}", &HASH[1..]),
+                format!("hash=%61{}", &HASH[1..]),
+                format!("Hash={HASH}"),
+                format!("ha%73h={HASH}"),
+                format!("hash={HASH}&hash={HASH}"),
+                format!("hash={HASH}&hash="),
+                format!("hash={HASH}&after=a"),
+                format!("after={HASH}"),
+                format!("hash={HASH}&group=0"),
+                format!("hash={HASH}&size=1"),
+                format!("hash={HASH}&"),
+            ] {
+                assert_eq!(parse(&format!("{path}?{query}")), Err(BAD), "{query}");
+            }
+        }
+        for path in ["/", "/api/cluster", "/hot", "/api/actions"] {
+            assert_eq!(parse(&format!("{path}?hash={HASH}")), Err(BAD));
+        }
+    }
 
     #[test]
     fn inventory_query_defaults_and_output_formats() {
@@ -190,6 +259,8 @@ mod tests {
             "/hot/",
             "/cluster",
             "/api/cluster/",
+            "/lookup/",
+            "/api/%6cookup?hash=abc",
             "/%68ot",
             "/unknown?bad",
             "/ᴍissing?after=",

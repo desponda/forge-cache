@@ -98,6 +98,12 @@ fn run_options_accept_each_mode_and_either_flag_order() {
     assert_eq!(options(&[]), Ok((3, Mode::Standalone)));
     assert_eq!(options(&["--jobs=1"]), Ok((1, Mode::Standalone)));
     assert_eq!(options(&["--jobs=3"]), Ok((3, Mode::Standalone)));
+    assert_eq!(options(&["--tree-outputs"]), Ok((1, Mode::TreeOutputs)));
+    assert_eq!(options(&["--tree-shards"]), Ok((1, Mode::TreeShards)));
+    assert_eq!(
+        options(&["--tree-shards", "--jobs=3"]),
+        Ok((3, Mode::TreeShards))
+    );
     for (flag, mode) in [
         ("--cluster", Mode::Cluster),
         ("--rolling-restart", Mode::RollingRestart),
@@ -111,6 +117,16 @@ fn run_options_accept_each_mode_and_either_flag_order() {
             assert_eq!(options(&[flag, jobs_flag]), Ok((jobs, mode)));
         }
     }
+    for (flag, jobs) in [("--jobs=1", 1), ("--jobs=3", 3)] {
+        assert_eq!(
+            options(&[flag, "--tree-outputs"]),
+            Ok((jobs, Mode::TreeOutputs))
+        );
+        assert_eq!(
+            options(&["--tree-outputs", flag]),
+            Ok((jobs, Mode::TreeOutputs))
+        );
+    }
 }
 
 #[test]
@@ -121,6 +137,10 @@ fn run_options_reject_duplicate_conflicting_and_unsupported_flags() {
         &["--rebuild", "--rebuild"],
         &["--cluster", "--rolling-restart"],
         &["--weighted-growth", "--jobs=1", "--rebuild"],
+        &["--tree-outputs", "--tree-outputs"],
+        &["--tree-outputs", "--cluster"],
+        &["--tree-outputs", "--tree-shards"],
+        &["--tree-shards", "--tree-shards"],
         &["--jobs=2"],
         &["--jobs", "1"],
         &["--cluster=1"],
@@ -140,6 +160,8 @@ fn live_growth_is_exclusive_with_every_other_scenario() {
         "--weighted-growth",
         "--live-growth",
         "--rebuild",
+        "--tree-outputs",
+        "--tree-shards",
     ] {
         for flags in [
             [other, "--jobs=3", "--live-growth"],
@@ -159,6 +181,68 @@ fn live_growth_requires_linux_before_resolving_binaries() {
     let absent = Path::new("missing-bazel-evidence-executable");
     let error = run(absent, absent, 3, Mode::LiveGrowth).unwrap_err();
     assert!(error.contains("require Linux"), "{error}");
+}
+
+#[test]
+fn tree_commands_isolate_control_and_disable_writes_on_hit_phases() {
+    let root = Scratch::new(&env::temp_dir()).unwrap();
+    let bazel = script(
+        root.path(),
+        "bazel",
+        "echo simulated tree build failure; exit 19",
+    );
+    crate::tree_fixture::fixture(root.path()).unwrap();
+    let control = Replay::local(root.path(), &bazel, 1);
+    let remote = Replay::new(root.path(), &bazel, "127.0.0.1:18181".parse().unwrap(), 1);
+    for phase in ["control", "cold", "warm", "edit", "reopen"] {
+        let replay = if phase == "control" {
+            &control
+        } else {
+            &remote
+        };
+        let command = replay
+            .build_command(phase, replay.tree_flags(phase))
+            .unwrap();
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert!(args.contains(&"--remote_download_outputs=all"));
+        assert!(args.contains(&"--noexperimental_remote_cache_async"));
+        assert_eq!(args.last(), Some(&"//:all"));
+        for flag in [
+            "--remote_cache=grpc://127.0.0.1:18181",
+            "--remote_max_connections=1",
+            "--noremote_cache_compression",
+        ] {
+            assert_eq!(args.contains(&flag), phase != "control", "{phase}: {flag}");
+        }
+        assert_eq!(
+            args.contains(&"--noremote_upload_local_results"),
+            matches!(phase, "warm" | "reopen")
+        );
+        assert!(
+            args.contains(&format!("--output_base={}/{phase}", root.path().display()).as_str())
+        );
+        assert!(
+            args.contains(
+                &format!(
+                    "--execution_log_json_file={}/{phase}.json",
+                    root.path().display()
+                )
+                .as_str()
+            )
+        );
+    }
+    let error = control
+        .build_tree("control", || Ok(()))
+        .err()
+        .expect("tree build failure");
+    assert!(
+        error.contains("19") && error.contains("simulated tree build failure"),
+        "{error}"
+    );
+    assert!(!root.path().join("cold.log").exists());
 }
 
 #[test]
@@ -214,6 +298,8 @@ fn wrong_version_stops_before_owner_and_mode_requires_executable() {
         Mode::WeightedGrowth,
         Mode::LiveGrowth,
         Mode::Rebuild,
+        Mode::TreeOutputs,
+        Mode::TreeShards,
     ] {
         let root = Scratch::new(temp.path()).unwrap();
         let error = run_scenario(root.path(), &owner, &bazel, 3, mode).unwrap_err();

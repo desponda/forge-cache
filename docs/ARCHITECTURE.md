@@ -121,6 +121,20 @@ A [cluster router](decisions/0007-sharded-mirrors.md) can instead distribute imm
 
 ## Publication and reads
 
+For [directory results](DIRECTORY_OUTPUTS.md) the publisher authenticates
+each Tree descriptor before deriving file dependencies. A result advertising
+a separate root also requires every exact Directory record in CAS. The
+expanded count, encoded bytes and unique dependency bytes have separate
+limits. Shared subtrees consume expansion budget at each use. A hit requires
+the complete closure on a verified read. Router RAM cannot prove a live
+replica or a shared catalog receipt.
+
+The action record stores a checksummed, sorted dependency list so eviction,
+growth and repair see the same dependencies after restart. The first local
+directory publication commits its member format marker, action and quota
+together. Shared catalog readers distinguish the new row version before
+replacement. File-only actions retain their encoding.
+
 When a cold slice omits at least 1 MiB, the Store authenticates the object in [bounded windows](COLD_RSS.md) and retains only the slice. Stopped growth and rebuild use fresh verification for payload checks that need no output. A full read can [reuse identical extents](REPEAT_EXTENT.md) within the current call.
 
 Standard owners hash each complete buffered ByteStream upload in its bounded
@@ -280,6 +294,24 @@ respond, including in two-ack mode.
 An optional [second-hit policy](RAM_ADMISSION.md) remembers up to 4,096 digest and size pairs after fully verified misses. It retains a payload only on a second verified fill while the marker survives. The default policy still admits the first verified reply when caching is enabled.
 
 ## Live operator views
+
+An [exact digest lookup](CLUSTER_DASHBOARD.md) takes one active placement
+snapshot. The router maps the digest to a triple and requests one page
+from each pinned member in parallel. The exclusive cursor is the immediate
+bytewise predecessor or the start of the key space. This makes the first
+merged key sufficient. A larger neighbor establishes that the requested
+row is missing on the responding owners. Unanswered slots stay unknown.
+The lookup shares the dashboard's admission limits and returns no neighbor
+data or payload bytes.
+
+[Cluster capacity](CAPACITY.md#committed-local-cluster) reads the same
+owner accounting as local inventory. The CLI pins the committed placement
+under a shared lock. The dashboard uses one active router snapshot. Both
+send one bounded metadata request per owner in parallel. A probe holds the
+owner's observation slot while it samples file sizes and free space,
+releasing the store lock before filesystem calls. The group minimum covers
+the three remaining quotas only when all three owners report usable
+segments. A two-ack write policy does not relax this reporting rule.
 
 [Repair status](REPAIR_STATUS.md) uses a local Unix socket and a bounded snapshot of the active authority. [Growth estimates](ESTIMATE.md) reuse the ordered three-owner inventory merge and placement history. File allocation and available filesystem bytes are sampled separately from revision-bound logical quota. An optional [owner reserve](SPACE.md) checks space before new writes.
 

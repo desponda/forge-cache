@@ -1,5 +1,6 @@
 //! Versioned encodings and quota accounting for catalog transactions.
 
+use crate::action_record;
 use sha2::{Digest, Sha256};
 use tonic::Status;
 
@@ -21,7 +22,13 @@ pub(super) fn ticket(key: Key, size: u64) -> Vec<u8> {
     digest_key(DEBT_PREFIX, key, size)
 }
 
-const VERSION: u8 = 1;
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Format {
+    Original = 1,
+    // The original reader refuses this row before an old router can replace it.
+    TreeAction = 2,
+}
 const HEADER_LEN: usize = 1 + 32;
 const ACCOUNTING_LEN: usize = 3 * size_of::<u64>();
 
@@ -43,10 +50,13 @@ fn digest_key(prefix: &[u8], key: Key, size: u64) -> Vec<u8> {
     result
 }
 
-fn checksum(key: &[u8], payload: &[u8]) -> [u8; 32] {
+fn checksum(format: Format, key: &[u8], payload: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
-    hash.update(b"forge-catalog-record\0");
-    hash.update([VERSION]);
+    match format {
+        Format::Original => hash.update(b"forge-catalog-record\0"),
+        Format::TreeAction => hash.update(b"forge-catalog-tree-action\0"),
+    }
+    hash.update([format as u8]);
     hash.update((key.len() as u64).to_be_bytes());
     hash.update(key);
     hash.update((payload.len() as u64).to_be_bytes());
@@ -57,24 +67,67 @@ fn checksum(key: &[u8], payload: &[u8]) -> [u8; 32] {
 /// Encodes version, checksum and payload. Callers must admit the payload
 /// against MAX_PAYLOAD before passing data from a request here.
 pub(super) fn seal(key: &[u8], payload: &[u8]) -> Vec<u8> {
+    seal_format(Format::Original, key, payload)
+}
+
+fn seal_format(format: Format, key: &[u8], payload: &[u8]) -> Vec<u8> {
     assert!(payload.len() <= MAX_PAYLOAD, "oversized catalog payload");
     let mut record = Vec::with_capacity(HEADER_LEN + payload.len());
-    record.push(VERSION);
-    record.extend_from_slice(&checksum(key, payload));
+    record.push(format as u8);
+    record.extend_from_slice(&checksum(format, key, payload));
     record.extend_from_slice(payload);
     record
 }
 
 pub(super) fn open<'a>(key: &[u8], record: &'a [u8]) -> Result<&'a [u8], Status> {
+    open_format(Format::Original, key, record)
+}
+
+fn open_format<'a>(format: Format, key: &[u8], record: &'a [u8]) -> Result<&'a [u8], Status> {
     if !(HEADER_LEN..=HEADER_LEN + MAX_PAYLOAD).contains(&record.len()) {
         return Err(Status::data_loss("invalid catalog record length"));
     }
-    if record[0] != VERSION {
+    if record[0] != format as u8 {
         return Err(Status::data_loss("unsupported catalog record version"));
     }
     let payload = &record[HEADER_LEN..];
-    if record[1..HEADER_LEN] != checksum(key, payload) {
+    if record[1..HEADER_LEN] != checksum(format, key, payload) {
         return Err(Status::data_loss("catalog record checksum mismatch"));
+    }
+    Ok(payload)
+}
+
+fn action_format(payload: &[u8]) -> std::io::Result<Format> {
+    let (_, edges) = action_record::split(payload)?;
+    Ok(if edges.is_some() {
+        Format::TreeAction
+    } else {
+        Format::Original
+    })
+}
+
+pub(super) fn seal_action(key: &[u8], payload: &[u8]) -> Result<Vec<u8>, Status> {
+    if payload.len() > MAX_PAYLOAD {
+        return Err(Status::resource_exhausted("catalog action payload limit"));
+    }
+    let format = action_format(payload)
+        .map_err(|_| Status::invalid_argument("invalid catalog action payload"))?;
+    Ok(seal_format(format, key, payload))
+}
+
+pub(super) fn open_action<'a>(key: &[u8], record: &'a [u8]) -> Result<&'a [u8], Status> {
+    let format = if record.first() == Some(&(Format::TreeAction as u8)) {
+        Format::TreeAction
+    } else {
+        Format::Original
+    };
+    let payload = open_format(format, key, record)?;
+    let payload_format = action_format(payload)
+        .map_err(|_| Status::data_loss("invalid stored catalog action payload"))?;
+    if payload_format != format {
+        return Err(Status::data_loss(
+            "catalog action record version does not match its payload",
+        ));
     }
     Ok(payload)
 }

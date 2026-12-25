@@ -78,6 +78,7 @@ impl Settings {
                     };
                     &mut settings.router
                 }
+                "FORGE_DIRECTORY_OUTPUTS" if matches!(text, "0" | "1") => &mut settings.router,
                 "FORGE_REQUIRE_EXISTING_STORE" => {
                     settings.require_existing = match text {
                         "0" => false,
@@ -494,6 +495,17 @@ mod tests {
         ] {
             assert!(settings(&[invalid]).is_err(), "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn directory_publication_only_reaches_the_action_authority() {
+        let flag = "FORGE_DIRECTORY_OUTPUTS";
+        let enabled = settings(&[(flag, "1")]).unwrap();
+        assert_eq!(enabled.router, [(flag.into(), "1".into())]);
+        assert!(enabled.common.is_empty());
+        assert!(!enabled.owner.iter().any(|(name, _)| name == flag));
+        assert!(settings(&[(flag, "true")]).is_err());
+        assert!(settings(&[(flag, "0")]).is_ok());
     }
 
     #[test]

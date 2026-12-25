@@ -6,6 +6,9 @@ package forge.migration.v1;
 // A final scan with all writers stopped is required before cutover.
 service Migration {
   rpc ListCas(ListRequest) returns (ListResponse);
+  // Read-only owner diagnostics. Requires an exact owner pin on both
+  // request and successful response.
+  rpc GetCapacity(CapacityRequest) returns (CapacityResponse);
 }
 
 message ListRequest {
@@ -20,6 +23,38 @@ message Entry {
 message ListResponse {
   repeated Entry entries = 1;
   bool more = 2;
+}
+
+message CapacityRequest {}
+
+message CapacityQuota {
+  uint64 limit = 1;
+  uint64 used = 2;
+  uint64 remaining = 3;
+}
+
+message CapacityResponse {
+  // The quotas and logical charges describe one owner index revision and
+  // include action results. The bytes quota uses the reserved segment end.
+  CapacityQuota bytes = 1;
+  CapacityQuota objects = 2;
+  CapacityQuota parts = 3;
+  // Highest indexed segment end, including any interior holes.
+  uint64 committed_end_bytes = 4;
+  // Bytes reserved beyond the committed end, including uncertain writes.
+  uint64 reserved_tail_bytes = 5;
+  uint64 action_result_bytes = 6;
+  // Sum of distinct indexed chunk lengths. Absent when accounting is off.
+  optional uint64 indexed_chunk_bytes = 7;
+  bool segment_writable = 8;
+  // Apparent file lengths and allocated file bytes are path observations,
+  // sampled independently of the index revision. Absent means unknown.
+  optional uint64 payload_file_bytes = 9;
+  optional uint64 payload_allocated_bytes = 10;
+  optional uint64 index_file_bytes = 11;
+  optional uint64 index_allocated_bytes = 12;
+  optional uint64 payload_filesystem_available_bytes = 13;
+  optional uint64 index_filesystem_available_bytes = 14;
 }
 
 // Trusted local verification for action dependencies. Require an exact

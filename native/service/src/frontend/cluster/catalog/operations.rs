@@ -304,7 +304,7 @@ impl Catalog {
         let row = snapshot.rows[0]
             .as_ref()
             .ok_or_else(|| Status::not_found("missing action"))?;
-        let data = record::open(&row.key, &row.value)?;
+        let data = record::open_action(&row.key, &row.value)?;
         // Apply the same residual quota invariant as an unchanged update.
         let len = data.len() as u64;
         snapshot.usage.put_action(Some(len), len)?;
@@ -331,9 +331,10 @@ impl Catalog {
             if admitted.is_some_and(|r| r != snapshot.epoch.revision) {
                 return Ok(false);
             }
+            // Authenticate the previous encoding even for a file-only replacement.
             let previous = snapshot.rows[0]
                 .as_ref()
-                .map(|row| record::open(&key, &row.value))
+                .map(|row| record::open_action(&key, &row.value))
                 .transpose()?;
             let usage = snapshot
                 .usage
@@ -341,7 +342,7 @@ impl Catalog {
             if previous == Some(data) {
                 return Ok(true);
             }
-            let writes = vec![(0, key.clone(), record::seal(&key, data))];
+            let writes = vec![(0, key.clone(), record::seal_action(&key, data)?)];
             if self.commit(&snapshot, writes, usage).await? {
                 return Ok(true);
             }

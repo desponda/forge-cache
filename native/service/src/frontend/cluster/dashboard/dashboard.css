@@ -7,7 +7,7 @@
 * { box-sizing: border-box; }
 body { margin: 0; }
 a { color: #075a9a; text-underline-offset: .18em; }
-a:focus-visible, [tabindex]:focus-visible { outline: 3px solid #1673be; outline-offset: 3px; }
+a:focus-visible, input:focus-visible, button:focus-visible, [tabindex]:focus-visible { outline: 3px solid #1673be; outline-offset: 3px; }
 .shell { width: min(100% - 2rem, 75rem); margin-inline: auto; }
 .masthead { background: #14243b; color: #fff; }
 .masthead .shell { display: flex; align-items: center; gap: 1rem 2rem; flex-wrap: wrap; padding-block: .75rem; }
@@ -23,6 +23,17 @@ h1 { font-size: clamp(1.65rem, 3vw, 2.15rem); line-height: 1.15; margin: 0; lett
 .heading p, .note { margin: .4rem 0 1rem; color: #405469; font-size: .9rem; }
 .button, .shards a { display: inline-block; padding: .38rem .65rem; border: 1px solid #b7c6d5; border-radius: .4rem; background: #fff; font-size: .875rem; font-weight: 650; }
 .button:hover, .shards a:hover { background: #eaf3fc; }
+.lookup-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .5rem; margin: 0 0 1rem; }
+.lookup-field { flex: 1 1 18rem; max-width: 39rem; min-width: 0; }
+.lookup-field label { display: block; margin-bottom: .2rem; font-size: .875rem; font-weight: 650; }
+.lookup-field input { width: 100%; padding: .48rem .6rem; border: 1px solid #b7c6d5; border-radius: .4rem; background: #fff; color: inherit; font: .875rem/1.35 ui-monospace, monospace; }
+.lookup-form button { min-height: 2.25rem; font-family: inherit; color: #075a9a; cursor: pointer; }
+.lookup-details { display: flex; flex-wrap: wrap; gap: .5rem 1.25rem; margin: .85rem 0; }
+.lookup-details div { min-width: 0; max-width: 100%; }
+.lookup-details dt { color: #405469; font-size: .8rem; font-weight: 650; }
+.lookup-details dd { margin: 0; }
+.lookup-owners { display: flex; flex-wrap: wrap; gap: .5rem; margin: .85rem 0; padding: 0; list-style: none; }
+.lookup-owners li { display: flex; align-items: center; gap: .5rem; padding: .4rem .6rem; border: 1px solid #bccad7; border-radius: .4rem; background: #fff; font-size: .875rem; }
 .shards { margin: 0 0 .85rem; }
 .shards a { text-decoration: none; }
 .shards a[aria-current] { background: #123f68; border-color: #123f68; color: #fff; }

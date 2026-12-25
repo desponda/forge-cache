@@ -174,6 +174,7 @@ The owner opens its local CAS store. A cluster router opens a local action store
 | `FORGE_MAX_OBJECTS` | `65536` | Unsigned count | Owner store or router action store. Counts each stored CAS object and action result. Frontend rejects it. |
 | `FORGE_MAX_PARTS` | `262144` | Unsigned count | Owner store or router action store. Counts every manifest reference, including repeats, and one part per action result. Frontend rejects it. Keep at or below `262144` when using bounded offline reclaim or ownership tracking. |
 | `FORGE_MIN_FREE_BYTES` | `0` (disabled) | Unsigned byte count | Storage owner only. Samples free space for foreground writes and refuses if it cannot measure the available bytes. The dedicated large profile also charges staged uploads. Frontend and cluster router reject it. |
+| `FORGE_DIRECTORY_OUTPUTS` | Unset (`0`) | `0` or `1` | Enables new Tree action records at the writing owner or action authority. Upgrade all writers, readers and offline tools before enabling. Existing directory actions remain readable when disabled. The first directory record changes storage compatibility. |
 | `FORGE_REQUIRE_EXISTING_STORE` | Unset (`0`) | `0` or `1` | Serving owner and cluster authority. `1` requires the regular file pair for the selected profile. A non-retaining owner requires its persisted member ID. An authority requires the committed layout, membership and a matching receipt in the action index. |
 
 Keep configured quotas at their original values when reopening an existing store. Lowering them below charged usage can prevent it from opening.
@@ -199,7 +200,7 @@ for mount, identity and data checks.
 | `FORGE_LARGE_BLOBS` | Unset (`0`) | `0` or `1` | Dedicated direct standard owner only. `1` selects the [128 MiB ByteStream profile](LARGE_OBJECTS.md) and `index.large.v1.redb`. Requires retention off, owner tracking and prefill source disabled, and local replica verification off. Guest owners reject enablement. Frontends, cluster routers and edges reject the variable whenever present. |
 | `FORGE_OWNER_STARTUP_PHASES` | `0` | `0` or `1` | Direct owner only. Emit a single [phase timing record](RESTART_COST.md) to stderr before serving. |
 | `FORGE_RETENTION` | Unset (`off`) | `off`, `fifo`, `second-chance` | Standard owner only. FIFO or second chance enables startup ownership validation and bounded automatic CAS eviction. Frontend and cluster router reject it, including `off`. |
-| `FORGE_PREFILL_SOURCE` | `0` | `0` or `1` | Standard owner only. Set `1` on independently managed owners for pinned inventory, including live growth. It is invalid with retention enabled. Frontend and cluster router reject it. |
+| `FORGE_PREFILL_SOURCE` | `0` | `0` or `1` | Standard owner only. Set `1` on independently managed owners for pinned inventory and capacity probes over the owner's gRPC port, including inventory for live growth. It is invalid with retention enabled. Frontend and cluster router reject it. |
 
 Setting only owner `FORGE_INVENTORY_PORT` enables basic occupancy inventory. `FORGE_TRACK_OWNERS=1` adds audited ownership data and action dependency inspection. The dashboard contains artifact and ownership metadata; expose it only through a trusted local tunnel.
 
@@ -244,11 +245,21 @@ The frontend rejects `FORGE_INVENTORY_PORT`, `FORGE_PREFILL_SOURCE`, `FORGE_TRAC
 
 The cluster router rejects `FORGE_RETENTION`, `FORGE_TRACK_OWNERS`, `FORGE_SHARE_READS`, `FORGE_PREFILL_SOURCE`, `FORGE_MIN_FREE_BYTES` and `FORGE_LARGE_BLOBS` whenever present. It accepts `FORGE_MAX_*` for its local action store, `FORGE_MIRROR_ACKS` for mirror writes, and `FORGE_INVENTORY_PORT` for mirror metrics.
 
-Set `FORGE_CLUSTER_DASHBOARD=1` to add the cluster contents, RAM and action views
-at `/`, `/hot` and `/actions`, with JSON at `/api/cluster`, `/api/hot` and
-`/api/actions`. Enable `FORGE_PREFILL_SOURCE=1` on the owners for remote
-inventory pages. An unavailable owner has unknown copy state. A reported copy
-is an inventory observation and requires separate payload verification.
+Set `FORGE_CLUSTER_DASHBOARD=1` to add the cluster contents, RAM, actions and
+capacity views at `/`, `/hot`, `/actions` and `/capacity`. Their JSON
+paths are `/api/cluster`, `/api/hot`, `/api/actions` and `/api/capacity`.
+Enable `FORGE_PREFILL_SOURCE=1` on the owners for pinned inventory and
+capacity over existing gRPC connections. Owner HTTP inventory is optional.
+Enabling it on an owner supplies indexed chunk byte accounting for that
+owner. The router's `FORGE_MAX_*` values apply to its local action store.
+Capacity reports actual owner quota and independently sampled file data.
+An unavailable owner leaves its copy or capacity status unknown. A reported
+copy requires separate payload verification. [Dashboard interpretation](CLUSTER_DASHBOARD.md)
+
+Run `forge-service cluster-capacity ACTION_DIR` from a clean shell to
+sample a committed local layout without starting a router or enabling a
+dashboard listener. The CLI prints partial observations and exits nonzero when
+any owner probe fails. [Capacity diagnostics](CAPACITY.md#committed-local-cluster)
 
 [Live edges](EDGE.md#live-edges) use `cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT`. Match the authority's acknowledgement setting, leave edge repair disabled and keep local verification off on the edge. The authority handles every write, including degraded writes. Use the router read fallback, parallel and inventory settings for direct reads.
 
@@ -329,12 +340,13 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
 
 ```json native-config-inventory
 {
-  "usageCommands": ["local-cluster", "quorum-init", "quorum-router", "quorum-status", "quorum-health", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster-edge", "cluster-live-edge", "cluster-current", "grow-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
+  "usageCommands": ["local-cluster", "quorum-init", "quorum-router", "quorum-status", "quorum-health", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
   "variables": [
     { "name": "FORGE_MAX_BYTES", "role": "owner and cluster router local stores", "default": "1073741824 bytes", "accepted": "unsigned byte count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_OBJECTS", "role": "owner and cluster router local stores", "default": "65536", "accepted": "unsigned count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_PARTS", "role": "owner and cluster router local stores", "default": "262144", "accepted": "unsigned count", "restrictions": "frontend rejects it; reclaim and tracking require at most 262144", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MIN_FREE_BYTES", "role": "storage owner", "default": "0 bytes (disabled)", "accepted": "unsigned byte count", "restrictions": "frontend and cluster router reject it; sampled free bytes must cover the floor and estimated write; large scratch admission includes outstanding unwritten reservations", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
+    { "name": "FORGE_DIRECTORY_OUTPUTS", "role": "owner or action authority", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "Upgrade all participants before enabling new directory publications. Old binaries cannot open upgraded action stores.", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_DIRECTORY_OUTPUTS must be 0 or 1" }] },
     { "name": "FORGE_REQUIRE_EXISTING_STORE", "role": "serving owner and cluster authority", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "1 requires the regular file pair for the selected profile, a persisted member identity on a non-retaining owner, and a matching membership receipt on an authority; frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_INVENTORY_PORT", "role": "storage owner, local cluster router or serving quorum router", "default": "unset", "accepted": "port 0-65535", "restrictions": "loopback listener; routers expose mirror metrics; frontend and non-serving quorum commands reject it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster/catalog.rs", "text": "requires a serving quorum router" }] },
     { "name": "FORGE_CLUSTER_DASHBOARD", "role": "local cluster authority", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "1 requires cluster, cluster-current or local-cluster and a valid FORGE_INVENTORY_PORT; loopback read-only views", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_CLUSTER_DASHBOARD must be 0 or 1" }, { "file": "native/service/src/main.rs", "text": "FORGE_CLUSTER_DASHBOARD=1 requires cluster or cluster-current" }, { "file": "native/service/src/main.rs", "text": "FORGE_CLUSTER_DASHBOARD=1 requires FORGE_INVENTORY_PORT" }] },

@@ -2,12 +2,16 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
+#[path = "cluster_dashboard/capacity.rs"]
+mod capacity;
 #[allow(dead_code)]
 #[path = "router_recovery/client.rs"]
 mod client;
 #[allow(dead_code)]
 #[path = "telemetry/http.rs"]
 mod http;
+#[path = "cluster_dashboard/lookup.rs"]
+mod lookup;
 #[allow(dead_code)]
 mod support;
 #[allow(dead_code, clippy::doc_lazy_continuation)]

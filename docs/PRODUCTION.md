@@ -43,6 +43,15 @@ For [volume recovery](VOLUME_RECOVERY.md), verify the external mount identity an
 
 ## Data contract
 
+Enable [directory publication](DIRECTORY_OUTPUTS.md) only after upgrading
+every action reader, writer and maintenance tool. Keep a consistent backup
+of the old deployment for rollback. Turning the setting off preserves the
+new records and the store format marker. Require a cold restart with no
+uploads, exact materialized files, mode checks, a missing child and a
+damaged replica drill. Verify both descriptors and descendants across
+placement changes. A single-host replay leaves independent-host recovery
+and tail latency under load open.
+
 Measure [successful refills](REFILL_COST.md), [capacity refusals](REFUSAL_COST.md) and [mixed churn](RETENTION_COST.md) separately. Require identical admission outcomes and exact surviving data after reopen. A committed eviction can survive an interrupted refill.
 
 For a [resumed growth pass](GROWTH_RESUME.md), verify saved cursor use and foreground progress during actual copy windows. Audit every destination before publication. Measure the full interruption through the first verified routed read. Test fresh writes to moving and stationary buckets.
@@ -141,6 +150,19 @@ Limit [reclamation](RECLAIM.md) to offline, small dedicated CAS stores with orig
 [Frontend](FRONTEND_RAM.md) and [router RAM](ROUTER_RAM.md) default off. Verified copies can outlive owner eviction or access changes. Restart every caching frontend and router to purge them. Preserve publication checks on every quorum hit. Test owner loss, cold misses and warm responses separately. A hit cannot establish the existence of a durable copy. Include in-flight reads, encoded buffers and allocator overhead when sizing memory. Validate sustained RSS and mixed workloads independently.
 
 ## Online inventory limits
+
+Before adding load, check [per-owner capacity](CAPACITY.md#committed-local-cluster).
+Treat partial reports and write fences as unknown group headroom. Monitor
+physical free space separately. A shared disk can appear in several rows.
+Exercise a stalled filesystem query, concurrent live growth and an owner
+restart under sustained traffic. Verify that probes stay bounded and that
+a full or silent owner cannot be mistaken for available storage.
+
+The [cluster digest view](CLUSTER_DASHBOARD.md) is a point observation of
+up to three indexes. During a move, keep its generation with the result.
+Only answering members can provide negative evidence. Check content
+integrity separately and measure the impact of concurrent inventory
+traffic on build latency before opening the view to many operators.
 
 A [live sweep](RECONCILE.md) observes independent owner revisions. Test concurrent member loss, foreground pressure and restart on persistent devices. Keep concurrency under operator control until shared maintenance admission is available.
 
