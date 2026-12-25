@@ -34,7 +34,7 @@ forge=native/service/target/debug/forge-service
 probe=native/service/target/debug/examples/quorum-probe
 ```
 
-Set `ETCD` and `ETCDCTL` to the supplied executable paths. For the
+Set `ETCD` and `ETCDCTL` to absolute paths for the supplied executables. For the
 router replacement, metadata majority and minority, and single-owner
 outage checks, use the default invocation.
 
@@ -305,6 +305,33 @@ The 64,330-microsecond client CAS overlap and three drop-free switch
 networks per phase describe this single-host correctness run. Qualify
 physical-device costs, independent host failures and power-loss behavior
 separately.
+
+### Retry ordering and metrics fixtures
+
+The [Linux test filters](VERIFICATION.md#quorum-router-metrics-and-repair-retries)
+exercise two real routers with scripted loopback catalog and owner peers.
+The repair meter uses one 64 KiB object and releases three sweeps per
+router. It holds the next page request from each router while counting
+the completed attempts. The current fixture records reads, complete
+payloads, bytes and probes on both healthy owners after every sweep and
+requires no increase after the first. It also requires two scripted gRPC
+`Unavailable` replies per sweep over live connections, zero repair writes
+and no ticket retirement. A disconnect partway through streaming is a
+separate failure case.
+
+| `catalog_presence` test filter | Baseline `2d2c162` | Candidate `9de4a03` |
+| --- | --- | --- |
+| `repair_meter::unavailable_catalog_repair_bounds_duplicate_source_downloads` | 12 healthy payloads, 786,432 bytes | Passed the four-payload and byte limits |
+| `repair_meter::slots::unavailable_middle_preserves_the_ticket_without_wasted_reads` | 6 healthy payloads, 393,216 bytes | Passed the four-payload and byte limits |
+| `repair_meter::slots::unavailable_first_preserves_the_ticket_without_wasted_reads` | Passed | Passed |
+| `metrics::quorum_metrics_show_only_the_committed_group_prefix_without_catalog_rpc` | Router refused `FORGE_INVENTORY_PORT` at startup | Passed |
+
+The saved ARM64 Linux runs recorded 8 of 11 integration tests passing
+on the baseline and 11 of 11 on the candidate. The successful retry
+fixtures report a pass without printing exact payload counts. The
+results demonstrate bounded retry traffic for the single-ticket fixture.
+Sustained contention, recovery timing and physical network costs require
+separate trials.
 
 ## Limits and failure diagnosis
 

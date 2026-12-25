@@ -68,6 +68,30 @@ with the third voter still offline and identical catalog and replica
 identities after a full restart. The host checker assumes a trusted log
 collector. Preserve the source revision and disk map with the logs.
 
+### Quorum router metrics and repair retries
+
+Run these focused Linux tests from the repository root with locked
+dependencies cached. They use synthetic loopback peers and the real
+router process.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test catalog_presence metrics::quorum_metrics_show_only_the_committed_group_prefix_without_catalog_rpc -- --exact
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test catalog_presence repair_meter::
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service frontend::cluster::catalog::operations::tests::repair::
+```
+
+The metrics fixture requires independent router listeners, excludes
+prepared and aborted groups, and reveals each new group only after the
+corresponding router installs the commit. It checks zero group counters before
+traffic and makes repeated scrapes with the catalog unavailable while
+asserting no new catalog calls. The retirement tests require exact
+revision matching and no completion credit after a lost response.
+The [retry fixture results](QUORUM_DRILL.md#retry-ordering-and-metrics-fixtures)
+record the bounded source-read cases.
+
 Run the [isolated guest protocol](GUEST_DISKS.md) for persistent disk, unavailable owner and independent replica checks. On Linux from the repository root, run the guest-lab CI command:
 
 ```sh

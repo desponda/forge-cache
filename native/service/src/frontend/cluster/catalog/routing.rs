@@ -82,6 +82,14 @@ impl Catalog {
             let ports = latest.ports(&self.base.groups).map_err(|_| invalid())?;
             crate::guest::validate(&ports).map_err(|_| invalid())?;
         }
+        if let Some((port, _)) = &self.observer {
+            // Bootstrap validation covers original peers and voters. A future
+            // append must not point at this router's local HTTP endpoint.
+            let latest = routes.next.as_ref().unwrap_or(&routes.current);
+            if latest.added.iter().any(|(ports, _)| ports.contains(port)) {
+                return Err(invalid());
+            }
+        }
         let observed = Arc::new(Epoch {
             origin,
             revision: row.revision,
@@ -103,6 +111,10 @@ impl Catalog {
                 std::cmp::Ordering::Less if observed.includes(known) => (),
                 _ => return Err(invalid()),
             }
+        }
+        if let Some((_, bank)) = &self.observer {
+            bank.show_committed(self.base.groups.len() + observed.routes.current.added.len())
+                .map_err(|_| invalid())?;
         }
         *cursor = Some(observed.clone());
         Ok(observed)
@@ -236,6 +248,9 @@ impl Cluster {
             current.tolerate_one = false;
             let mut target = next.attach(self);
             target.tolerate_one = false;
+            // An abort can reuse this group number for different owners.
+            // Never publish candidate I/O under committed group labels.
+            target.metrics = None;
             current.staging = Some(Bridge::new(target));
         }
         // A quorum append has no process-local rollback. A destination
