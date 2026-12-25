@@ -35,6 +35,10 @@ fn step(args: &'static [&'static str], seconds: u64, stdout: &str) -> Step {
     }
 }
 
+fn line(args: &'static [&'static str], seconds: u64, stdout: &str) -> Step {
+    step(args, seconds, &format!("{stdout}\n"))
+}
+
 struct Fixture(VecDeque<Step>);
 
 impl Docker for Fixture {
@@ -75,14 +79,14 @@ fn inspected_volume(label: &str) -> String {
 
 fn create(container: &Value) -> Vec<Step> {
     vec![
-        step(
+        line(
             &["image", "inspect", "--", "local:tag"],
             30,
             &local_image().to_string(),
         ),
-        step(&["volume", "create", "--label", LABEL, NAME], 30, NAME),
-        step(&["volume", "inspect", NAME], 30, &inspected_volume("owner")),
-        step(
+        line(&["volume", "create", "--label", LABEL, NAME], 30, NAME),
+        line(&["volume", "inspect", NAME], 30, &inspected_volume("owner")),
+        line(
             &[
                 "create",
                 "--name",
@@ -100,7 +104,7 @@ fn create(container: &Value) -> Vec<Step> {
             30,
             ID,
         ),
-        step(
+        line(
             &["inspect", "--type", "container", ID],
             30,
             &container.to_string(),
@@ -110,7 +114,7 @@ fn create(container: &Value) -> Vec<Step> {
 
 fn ready() -> [Step; 2] {
     [
-        step(
+        line(
             &["inspect", "--type", "container", ID],
             20,
             r#"[{"State":{"Running":true}}]"#,
@@ -137,11 +141,11 @@ fn root_probe(result: Result<Output, Failure>) -> Step {
 
 fn cleanup(label: &str) -> Vec<Step> {
     let mut steps = vec![
-        step(&["rm", "--force", ID], 10, ID),
-        step(&["volume", "inspect", NAME], 10, &inspected_volume(label)),
+        line(&["rm", "--force", ID], 10, ID),
+        line(&["volume", "inspect", NAME], 10, &inspected_volume(label)),
     ];
     if label == "owner" {
-        steps.push(step(&["volume", "rm", NAME], 10, NAME));
+        steps.push(line(&["volume", "rm", NAME], 10, NAME));
     }
     steps
 }
@@ -174,7 +178,7 @@ fn fails(steps: Vec<Step>, expected: &str) -> Vec<String> {
 
 fn start_and_ready() -> Vec<Step> {
     let mut steps = create(&inspected_container());
-    steps.push(step(&["start", ID], 30, ID));
+    steps.push(line(&["start", ID], 30, ID));
     steps.extend(ready());
     steps
 }
@@ -182,7 +186,7 @@ fn start_and_ready() -> Vec<Step> {
 fn through_restart() -> Vec<Step> {
     let mut steps = start_and_ready();
     steps.extend([
-        step(&["exec", ID, "id", "-u"], 30, "1000"),
+        line(&["exec", ID, "id", "-u"], 30, "1000"),
         root_probe(Ok(out(1, "", "touch: Read-only file system"))),
         step(
             &[
@@ -197,29 +201,51 @@ fn through_restart() -> Vec<Step> {
             30,
             "",
         ),
-        step(&["restart", "--time", "45", ID], 50, ID),
+        line(&["restart", "--time", "45", ID], 50, ID),
     ]);
     steps.extend(ready());
     steps
 }
 
 fn successful_sequence_and_stop_failure() {
-    for (exit, oom) in [(0, false), (137, false), (0, true)] {
+    for (state, pass) in [
+        (
+            json!({"Running": false, "OOMKilled": false, "ExitCode": 0}),
+            true,
+        ),
+        (
+            json!({"Running": false, "OOMKilled": false, "ExitCode": 137}),
+            false,
+        ),
+        (
+            json!({"Running": false, "OOMKilled": true, "ExitCode": 0}),
+            false,
+        ),
+        (
+            json!({"Running": "false ", "OOMKilled": false, "ExitCode": 0}),
+            false,
+        ),
+        (
+            json!({"Running": false, "OOMKilled": "false ", "ExitCode": 0}),
+            false,
+        ),
+        (
+            json!({"Running": false, "OOMKilled": false, "ExitCode": "0 "}),
+            false,
+        ),
+    ] {
         let mut steps = through_restart();
         steps.extend([
             step(&["exec", ID, "cat", "/data/.forge-image-smoke"], 30, MARKER),
-            step(&["stop", "--time", "45", ID], 50, ID),
-            step(
+            line(&["stop", "--time", "45", ID], 50, ID),
+            line(
                 &["inspect", "--type", "container", ID],
                 30,
-                &json!([{"State": {
-                    "Running": false, "OOMKilled": oom, "ExitCode": exit
-                }}])
-                .to_string(),
+                &json!([{"State": state}]).to_string(),
             ),
         ]);
         steps.extend(cleanup("owner"));
-        if exit == 0 && !oom {
+        if pass {
             let (result, warnings) = run(steps);
             let report = result.expect("complete good sequence");
             assert_eq!(report.image_id, IMAGE);
@@ -229,14 +255,58 @@ fn successful_sequence_and_stop_failure() {
             fails(steps, "did not stop cleanly");
         }
     }
-    let mut steps = through_restart();
-    steps.push(step(
-        &["exec", ID, "cat", "/data/.forge-image-smoke"],
-        30,
-        "wrong marker",
-    ));
-    steps.extend(cleanup("owner"));
-    fails(steps, "marker did not survive");
+    for bad in [
+        "wrong marker".to_owned(),
+        format!(" {MARKER}"),
+        format!("{MARKER} "),
+        format!("{MARKER}\n"),
+        format!("{MARKER}\r\n"),
+        format!("{MARKER}\t"),
+        format!("{MARKER}\0"),
+    ] {
+        let mut steps = through_restart();
+        steps.push(step(
+            &["exec", ID, "cat", "/data/.forge-image-smoke"],
+            30,
+            &bad,
+        ));
+        steps.extend(cleanup("owner"));
+        fails(steps, "marker did not survive");
+    }
+}
+
+fn line_refusals() {
+    for bad in [
+        ID.to_owned(),
+        format!(" {ID}\n"),
+        format!("{ID} \n"),
+        format!("{ID}\n\n"),
+        format!("{ID}\r\n"),
+        format!("{ID}\n{ID}\n"),
+    ] {
+        let mut steps = create(&inspected_container());
+        let mut recovery = steps.pop().unwrap();
+        steps.last_mut().unwrap().result = Ok(out(0, &bad, ""));
+        recovery.args = &["inspect", "--type", "container", NAME];
+        recovery.seconds = 10;
+        steps.push(recovery);
+        steps.extend(cleanup("owner"));
+        fails(steps, "no immutable container ID");
+    }
+
+    for bad in [
+        "1000",
+        " 1000\n",
+        "1000 \n",
+        "1000\r\n",
+        "1000\n\n",
+        "4294967296\n",
+    ] {
+        let mut steps = start_and_ready();
+        steps.push(step(&["exec", ID, "id", "-u"], 30, bad));
+        steps.extend(cleanup("owner"));
+        fails(steps, "expected nonroot");
+    }
 }
 
 fn image_and_runtime_refusals() {
@@ -295,8 +365,8 @@ fn image_and_runtime_refusals() {
 
     let mut steps = create(&inspected_container());
     steps.extend([
-        step(&["start", ID], 30, ID),
-        step(
+        line(&["start", ID], 30, ID),
+        line(
             &["inspect", "--type", "container", ID],
             20,
             r#"[{"State":{"Running":false}}]"#,
@@ -306,7 +376,7 @@ fn image_and_runtime_refusals() {
     fails(steps, "exited during startup");
 
     let mut steps = start_and_ready();
-    steps.push(step(&["exec", ID, "id", "-u"], 30, "0"));
+    steps.push(line(&["exec", ID, "id", "-u"], 30, "0"));
     steps.extend(cleanup("owner"));
     fails(steps, "expected nonroot");
 }
@@ -321,7 +391,7 @@ fn cleanup_and_root_probe_refusals() {
         (Err(Failure::Timeout), "exceeded 5s"),
     ] {
         let mut steps = start_and_ready();
-        steps.push(step(&["exec", ID, "id", "-u"], 30, "1000"));
+        steps.push(line(&["exec", ID, "id", "-u"], 30, "1000"));
         steps.push(root_probe(result));
         steps.extend(cleanup("replaced"));
         let warnings = fails(steps, expected);
@@ -381,6 +451,7 @@ fn cleanup_and_root_probe_refusals() {
 
 pub(crate) fn self_test() {
     successful_sequence_and_stop_failure();
+    line_refusals();
     image_and_runtime_refusals();
     cleanup_and_root_probe_refusals();
 }

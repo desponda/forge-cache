@@ -173,13 +173,11 @@ fn wait_ready(docker: &mut impl Docker, id: &str, timeout: Duration) -> Result<(
                 return Err("readiness command terminated without an exit code".into());
             }
             Ok(out) => {
-                last_error = if !out.stderr.is_empty() {
-                    out.stderr
-                } else if !out.stdout.is_empty() {
-                    out.stdout
-                } else {
-                    "readiness check failed".into()
-                };
+                last_error = [out.stderr.trim(), out.stdout.trim()]
+                    .into_iter()
+                    .find(|message| !message.is_empty())
+                    .unwrap_or("readiness check failed")
+                    .to_owned();
             }
             Err(Failure::Timeout) => last_error = "readiness command timed out".into(),
             Err(Failure::Other(message)) => return Err(message),
@@ -234,7 +232,7 @@ impl<D: Docker> Trial<'_, D> {
         }
         let mount = format!("type=volume,source={},target=/data", names.name);
         self.container_attempted = true;
-        let id = checked(
+        let created = checked(
             docker,
             &[
                 "create",
@@ -252,9 +250,11 @@ impl<D: Docker> Trial<'_, D> {
             ],
             COMMAND,
         )?;
-        if !canonical_id(&id) {
-            return Err("docker create returned no immutable container ID".into());
-        }
+        let id = created
+            .strip_suffix('\n')
+            .filter(|id| canonical_id(id))
+            .ok_or("docker create returned no immutable container ID")?
+            .to_owned();
         let row = container_record(docker, &id, COMMAND)?;
         if row["Id"].as_str() != Some(id.as_str()) || !owns_container(&row, names) {
             return Err("refusing to start an unowned container".into());
@@ -289,9 +289,10 @@ impl<D: Docker> Trial<'_, D> {
         checked(docker, &["start", &id], COMMAND)?;
         wait_ready(docker, &id, settings.startup)?;
         let uid = checked(docker, &["exec", &id, "id", "-u"], COMMAND)?;
-        if !uid.bytes().all(|byte| byte.is_ascii_digit())
-            || !uid.parse::<u32>().is_ok_and(|uid| uid > 0)
-        {
+        if !uid.strip_suffix('\n').is_some_and(|line| {
+            line.bytes().all(|byte| byte.is_ascii_digit())
+                && line.parse::<u32>().is_ok_and(|uid| uid > 0)
+        }) {
             return Err(format!(
                 "service is running as uid {uid:?}, expected nonroot"
             ));
@@ -337,6 +338,7 @@ impl<D: Docker> Trial<'_, D> {
             &["exec", &id, "cat", "/data/.forge-image-smoke"],
             COMMAND,
         )?;
+        // The writer uses printf without a terminator. Cat returns file data.
         if saved != names.marker {
             return Err("named volume marker did not survive the container restart".into());
         }
