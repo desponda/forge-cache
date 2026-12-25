@@ -27,7 +27,8 @@ use tonic::transport::Endpoint;
 const VERSION: &str = "streamed-owner-cost-v1";
 const USAGE: &str = "[FORGE_COST_BLOCK_STAT=1] streamed-owner-cost FORGE_SERVICE [--case=16|16+37|64+37|128]\n\
                     streamed-owner-cost duplicate FORGE_SERVICE 4|128 1|4 hot|disjoint\n\
-                    streamed-owner-cost fresh FORGE_SERVICE 1|4|8";
+                    streamed-owner-cost fresh FORGE_SERVICE 1|4|8\n\
+                    streamed-owner-cost audit-fresh BASE_JSON BASE_OWNER_SHA256 CANDIDATE_JSON CANDIDATE_OWNER_SHA256 KERNEL";
 const MIB: usize = 1 << 20;
 const MAX_BLOB: usize = 128 * MIB;
 const MAX_SEGMENT: usize = 256 * MIB;
@@ -355,6 +356,9 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         }
         println!("{USAGE}");
         return Ok(());
+    }
+    if args.next_if(|arg| arg == "audit-fresh").is_some() {
+        return crate::audit_fresh::run(args);
     }
     let repetition = args.next_if(|arg| arg == "duplicate").is_some();
     let fresh = !repetition && args.next_if(|arg| arg == "fresh").is_some();

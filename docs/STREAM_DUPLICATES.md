@@ -130,3 +130,22 @@ the same volume and checks every planned object byte-for-byte against
 its generated payload and independently hashes the returned stream.
 An upload error still fails the trial if later readback finds the
 object. Keep the complete result and command exit status for each arm.
+
+### Audit a fresh pair offline
+
+Extract exactly one raw JSON receipt per arm. If the input is a serial
+capture, confirm the launcher exit and framing before extracting. Set
+the expected owner SHA-256 values from the build record and the kernel
+release from the guest record. Pass receipt files of at most 512 KiB.
+
+```sh
+"$probe" audit-fresh base.json "$BASE_OWNER_SHA256" \
+  candidate.json "$CANDIDATE_OWNER_SHA256" "$GUEST_KERNEL_RELEASE"
+```
+
+The audit matches the workload and corpus, checks every acknowledgement,
+recomputes p50 and p99, and rederives the guest byte and flush counts from
+the raw block snapshots. Keep both input receipts alongside the audit.
+The receipt attests to post-upload filesystem sync followed by process
+kill and strict reopen. An abrupt loss before sync or independent
+process-lifecycle evidence requires a separate trial.

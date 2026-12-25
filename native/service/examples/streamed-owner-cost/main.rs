@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(target_os = "linux")]
+mod audit_fresh;
+#[cfg(target_os = "linux")]
 mod block;
 #[cfg(target_os = "linux")]
 mod duplicate;
