@@ -10,6 +10,8 @@ A [seven-guest persistent-volume trial](GUEST_EXPANSION.md) added one triple dur
 
 The [Bazel smoke checks](VERIFICATION.md#bazel-smoke) use a portable Rust HTTP fixture and the native Linux gRPC service. Keep the [historical SQLite results](BOUNDED.md) tied to their original revision. [Rust operator fixtures](VERIFICATION.md#operator-checks) cover configuration, health, maintenance fences, inventory pins, filesystem reserve and SIGTERM. The [transport pressure](TRANSPORT_PRESSURE.md) and [telemetry](TELEMETRY_TESTS.md) targets now cover zero-window saturation, exact-byte recovery, mirror accounting and RAM coalescing in Rust. The [reclaim and repair process tests](VERIFICATION.md#reclaim-and-repair-contracts) cover cursor compatibility, partial commits, queue diagnostics and strict restart in Rust. Continue migrating the remaining clients after matching their workload and failure evidence.
 
+Linux CI runs the [outage matrix](MATRIX.md), [partial-write recovery](CLUSTER_PRESSURE.md), [retention](VERIFICATION.md#owner-retention), [scrub](SCRUB.md), [reconciliation](RECONCILE.md) and [stalled-owner](VERIFICATION.md#stalled-owner) contracts in Rust. Keep the small deterministic fault fixtures alongside real multi-host qualification. The [cluster lifecycle tests](../native/service/tests/cluster_contract/README.md) check strict and degraded writes, copy recovery, identity and closed reports. Continue migrating load drivers with independent byte and timing checks.
+
 [Strict reopen](VOLUME_RECOVERY.md) now checks initialized native volumes at each serving process start. A [four-boot ext4 drill](VOLUME_RECOVERY.md#full-disk-drill) recovered 16 existing blobs and an action after a short append and admitted the original retry. Next force an index sync failure on persistent media and validate recovery after unclean volume loss with an independent acknowledgement ledger.
 
 [Persistent guest recovery](GUEST_DISKS.md) restored 16 queued copies across a router reboot and an absent owner VM. All three reopened volumes returned all 64 blobs independently. A [longer outage](GUEST_OUTAGE.md#paired-slow-connection-replay) preserved 96 repairs and all 384 blobs on each owner. Later batches avoided the repeated slow connect. Next measure repeated loss during active writes, early rejoin cost, disk pressure and authority loss on separate physical machines.
@@ -113,7 +115,7 @@ The [tail reuse tests](decisions/0005-offline-eviction.md#verification) cover pa
 
 | Capability | Current limit | Evidence to close |
 | --- | --- | --- |
-| ByteStream | Buffered up to 16 MiB, retry from zero | Stream larger artifacts under a fixed memory budget. Verify interrupted uploads, offsets, limits, retries and cancellation without corrupt successful reads. |
+| ByteStream | Buffered up to 16 MiB by default. The [dedicated owner](LARGE_OBJECTS.md) stages up to 128 MiB with two scratch slots and retry from zero. | Bound replicated staging and verified reads across owner restart. Measure memory, filesystem traffic and tail latency under concurrent transfers. |
 | Directory results | File outputs only | Rebuild nested trees after a clean hit. Withhold one child and verify a safe miss. Include empty directories and missing logs. |
 | Compression | Identity only | Negotiate Zstandard. Bound decompressed bytes, reject malformed streams and compare CPU to wire savings. |
 | Instances | Default only | Issue identical keys in two namespaces. Prove tenant isolation through storage, admission and cached reads. |

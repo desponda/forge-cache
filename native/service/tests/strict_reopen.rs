@@ -24,6 +24,11 @@ const START: Duration = Duration::from_secs(5);
 const STOP: Duration = Duration::from_secs(3);
 const DATA: &[u8] = b"before reopening";
 
+// Both scenarios spawn children and also open the store in this process.
+// A concurrent spawn can briefly inherit a locked segment until exec,
+// even with close-on-exec. Keep the immediate reopen assertion strict.
+static TOPOLOGY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn open(dir: &Path) -> Store {
     Store::open_existing(dir, 16 << 20, 1024, 4096).unwrap()
 }
@@ -64,6 +69,7 @@ fn refuse(root: &TestRoot, command: Command, dir: &Path, case: &str) -> String {
 
 #[test]
 fn strict_owners_reopen_without_assigning_a_member_identity() {
+    let _topology = TOPOLOGY.lock().unwrap();
     let root = TestRoot::new().unwrap();
     let dir = root.store("owner").unwrap();
     let owner = |setting, retaining| {
@@ -136,6 +142,7 @@ fn strict_owners_reopen_without_assigning_a_member_identity() {
 
 #[test]
 fn strict_authority_requires_the_exact_receipt_and_committed_placement() {
+    let _topology = TOPOLOGY.lock().unwrap();
     let root = TestRoot::new().unwrap();
     // Reserve the three ports in this test. Strict reopen should start with
     // pinned membership even though none of these peers offers the CAS API.

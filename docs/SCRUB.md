@@ -33,14 +33,13 @@ Each invocation takes a shared placement lock and merges one bounded inventory p
 
 ## Verification
 
-From the repository root on Linux with Node 24 and the locked service build:
+Run from the repository root on Linux. The fault fixture forwards an explicitly set `FORGE_SCRUB_PARALLEL` to the scrub command. Use `0` for serial reads or `1` to verify the same contract with parallel reads.
 
 ```sh
-npm ci
-cargo test --locked --manifest-path native/service/Cargo.toml replica_walk_byte_limit
-cargo build --locked --manifest-path native/service/Cargo.toml
-node scripts/native-scrub.mjs native/service/target/debug/forge-service
-node scripts/native-reconcile.mjs native/service/target/debug/forge-service
+cargo test --locked --manifest-path native/service/Cargo.toml --bin=forge-service replica_walk_byte_limit
+FORGE_SCRUB_PARALLEL=0 cargo test --locked --manifest-path native/service/Cargo.toml --test scrub_contract
+FORGE_SCRUB_PARALLEL=1 cargo test --locked --manifest-path native/service/Cargo.toml --test scrub_contract
+cargo test --locked --manifest-path native/service/Cargo.toml --test reconcile_contract
 ```
 
-The budget test checks a continuation at exactly 64 MiB with historical rows on both pages. The live fixture expects a corrupt copy, a missing copy and a verified copy of one digest, followed by a fully verified digest. It compares payload and index files and membership bytes before and after scrubbing. It checks operation-specific and stale cursors, a stopped owner, a substituted identity, and successful retry of the same page. After stopped growth, it checks that a historical-only page advances even when the old payload is damaged, and verifies those digests through the current group. The existing reconciliation fixture exercises the shared walk with repair enabled.
+The budget test checks a continuation at exactly 64 MiB with historical rows on both pages. The live fixture expects a corrupt copy, a missing copy and a verified copy of one digest, followed by a fully verified digest. It compares payload and index files and membership bytes before and after scrubbing. It checks operation-specific, stale and wrong-group cursors, an invalid row limit, a stopped owner and a substituted identity. Refusals must exit with code 1, a diagnostic on stderr and empty stdout. Recovery must resume the same page. After stopped growth, it checks that a historical-only page advances even when the old payload is damaged, and verifies those digests through the current group. A misplaced digest in a group that never owned it must also fail. The reconciliation fixture exercises the shared walk with repair enabled. [Scrub contract test](../native/service/tests/scrub_contract.rs)

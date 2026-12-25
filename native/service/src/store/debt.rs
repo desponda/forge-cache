@@ -155,6 +155,10 @@ impl Store {
     /// One immediate transaction per changed batch. On capacity, invalid
     /// input or damaged metadata, no prefix of this batch is published.
     pub fn queue_repairs(&mut self, items: &[(Key, u64)]) -> io::Result<()> {
+        self.index_mutation(|store| store.insert_repairs(items))
+    }
+
+    fn insert_repairs(&mut self, items: &[(Key, u64)]) -> io::Result<()> {
         if items.len() > 4096 || items.iter().any(|&(key, size)| !valid(key, size)) {
             return Err(Error::new(ErrorKind::InvalidInput, "invalid repair batch"));
         }
@@ -227,6 +231,10 @@ impl Store {
     /// Retire at most one verified page in one immediate transaction.
     /// Validate duplicate lengths first, even for already retired keys.
     pub fn complete_repairs(&mut self, items: &[(Key, u64)]) -> io::Result<()> {
+        self.index_mutation(|store| store.remove_repairs(items))
+    }
+
+    fn remove_repairs(&mut self, items: &[(Key, u64)]) -> io::Result<()> {
         if items.len() > PAGE_SIZE {
             return Err(Error::new(ErrorKind::InvalidInput, "oversized repair page"));
         }
