@@ -12,6 +12,8 @@ mod damage;
 mod eviction;
 #[path = "action_directories/growth.rs"]
 mod growth;
+#[path = "action_directories/legacy.rs"]
+mod legacy;
 #[path = "action_directories/retention.rs"]
 mod retention;
 #[allow(dead_code)]
