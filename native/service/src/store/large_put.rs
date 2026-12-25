@@ -1,9 +1,10 @@
-//! Two-pass admission for a sealed, seekable upload on a standard owner.
+//! Verify and plan an upload in one pass, then replay only missing chunks.
 
 use super::{
     CHUNKS, Key, LARGE_OBJECT_LIMIT, OBJECT_LIMIT, OBJECTS, Store, USAGE, action_usage,
     chunk_window::ChunkWindow, corrupt, digest, full,
 };
+use forge_storage::segment::Location;
 use redb::{Durability, ReadableTable, ReadableTableMetadata};
 use sha2::{Digest, Sha256};
 use std::{
@@ -15,7 +16,7 @@ const FRAME: usize = 64 << 10;
 const GROUP_BYTES: usize = 4 << 20;
 const GROUP_CHUNKS: usize = 64;
 
-struct Missing {
+struct Part {
     hash: Key,
     offset: u64,
     len: usize,
@@ -24,7 +25,7 @@ struct Missing {
 #[derive(Default)]
 struct Plan {
     manifest: Vec<Key>,
-    missing: Vec<Missing>,
+    missing: Vec<Part>,
     missing_bytes: u64,
 }
 
@@ -39,12 +40,34 @@ impl Store {
         mut reader: impl Read + Seek,
     ) -> io::Result<()> {
         self.require_large_append_only()?;
-        if size <= OBJECT_LIMIT as u64 || size > LARGE_OBJECT_LIMIT as u64 {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "invalid large object length",
-            ));
-        }
+        validate_size(size)?;
+        self.admit_large(key, size, &mut reader, |reader| scan(key, size, reader))
+    }
+
+    /// Authenticate the entire upload and record its chunk layout before
+    /// taking the store's writer lock. The returned operation owns its input
+    /// and resolves every chunk against the current store when invoked.
+    /// Replayed bytes must match the digest and length recorded by the scan.
+    pub fn prepare_large<R: Read + Seek>(
+        key: Key,
+        size: u64,
+        mut reader: R,
+    ) -> io::Result<impl FnOnce(&mut Self) -> io::Result<()>> {
+        validate_size(size)?;
+        let layout = scan(key, size, &mut reader)?;
+        Ok(move |store: &mut Self| {
+            store.require_large_append_only()?;
+            store.admit_large(key, size, &mut reader, |_| Ok(layout))
+        })
+    }
+
+    fn admit_large<R: Read + Seek>(
+        &mut self,
+        key: Key,
+        size: u64,
+        reader: &mut R,
+        layout: impl FnOnce(&mut R) -> io::Result<Vec<Part>>,
+    ) -> io::Result<()> {
         self.payload.ensure_writable()?;
         let start = self.payload.len();
         let mut tx = self.index()?.begin_write().map_err(Error::other)?;
@@ -60,7 +83,7 @@ impl Store {
                 .ok_or_else(corrupt)?
                 .value();
             self.require_clean_large_tail(committed_end)?;
-            let plan = self.plan_large(key, size, &mut reader, &chunks, committed_end)?;
+            let plan = self.plan_large(layout(reader)?, &chunks, committed_end)?;
             self.check_space(|| (plan.missing_bytes, 0))?;
             if let Some(existing) = objects.get(&key).map_err(Error::other)? {
                 let (len, manifest) = existing.value();
@@ -85,7 +108,7 @@ impl Store {
                     n <= self.max_bytes.saturating_sub(action_bytes) && n <= i64::MAX as u64
                 })
                 .ok_or_else(full)?;
-            append_missing(&mut self.payload, &mut reader, &plan, &mut chunks)?;
+            append_missing(&mut self.payload, reader, &plan, &mut chunks)?;
             objects
                 .insert(&key, (size as u32, plan.manifest.as_flattened()))
                 .map_err(Error::other)?;
@@ -100,74 +123,97 @@ impl Store {
 
     fn plan_large(
         &self,
-        key: Key,
-        size: u64,
-        reader: &mut (impl Read + Seek),
+        layout: Vec<Part>,
         chunks: &impl ReadableTable<&'static Key, (u64, u32)>,
         committed_end: u64,
     ) -> io::Result<Plan> {
-        seek(reader, 0)?;
-        let mut object = Sha256::new();
-        let mut window = ChunkWindow::new();
-        let mut frame = vec![0; FRAME];
         let mut plan = Plan::default();
         let mut seen = HashMap::new();
-        let mut offset = 0;
-        let mut chunk = |bytes: &[u8], hash: Key| {
-            let len = bytes.len();
+        for part in layout {
+            let Part { hash, len, .. } = part;
             plan.manifest.push(hash);
             if let Some(previous) = seen.insert(hash, len) {
                 if previous != len {
                     return Err(corrupt());
                 }
             } else if let Some(row) = chunks.get(&hash).map_err(Error::other)? {
-                let location = row.value();
-                if location
-                    .0
-                    .checked_add(u64::from(location.1))
-                    .is_none_or(|end| end > committed_end)
+                let (offset, stored_len) = row.value();
+                if stored_len as usize != len
+                    || offset
+                        .checked_add(u64::from(stored_len))
+                        .is_none_or(|end| end > committed_end)
                 {
                     return Err(corrupt());
                 }
-                self.verify_reused(hash, bytes, location)?;
+                // A verified layout binds the incoming bytes to this digest
+                // and length. Re-read and verify the actual stored extent.
+                self.payload.read(&Location {
+                    offset,
+                    len: stored_len,
+                    digest: hash,
+                })?;
             } else {
-                plan.missing.push(Missing { hash, offset, len });
+                plan.missing.push(part);
                 plan.missing_bytes += len as u64;
             }
-            offset += len as u64;
-            Ok(())
-        };
-        let mut remaining = size;
-        while remaining != 0 {
-            let take = remaining.min(FRAME as u64) as usize;
-            let frame = &mut frame[..take];
-            reader.read_exact(frame)?;
-            object.update(&*frame);
-            window.push(frame, &mut chunk)?;
-            remaining -= take as u64;
         }
-        loop {
-            match reader.read(&mut frame[..1]) {
-                Ok(0) => break,
-                Ok(_) => {
-                    return Err(Error::new(
-                        ErrorKind::InvalidInput,
-                        "excess large object data",
-                    ));
-                }
-                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        if Key::from(object.finalize()) != key {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "large object digest mismatch",
-            ));
-        }
-        window.finish(chunk)?;
         Ok(plan)
     }
+}
+
+fn validate_size(size: u64) -> io::Result<()> {
+    if size <= OBJECT_LIMIT as u64 || size > LARGE_OBJECT_LIMIT as u64 {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "invalid large object length",
+        ));
+    }
+    Ok(())
+}
+
+fn scan(key: Key, size: u64, reader: &mut (impl Read + Seek)) -> io::Result<Vec<Part>> {
+    seek(reader, 0)?;
+    let mut object = Sha256::new();
+    let mut window = ChunkWindow::new();
+    let mut frame = vec![0; FRAME];
+    let mut layout = Vec::new();
+    let mut offset = 0;
+    let mut record = |bytes: &[u8], hash| {
+        let len = bytes.len();
+        layout.push(Part { hash, offset, len });
+        offset += len as u64;
+        Ok(())
+    };
+    let mut remaining = size;
+    while remaining != 0 {
+        let take = remaining.min(FRAME as u64) as usize;
+        let frame = &mut frame[..take];
+        reader.read_exact(frame)?;
+        object.update(&*frame);
+        window.push(frame, &mut record)?;
+        remaining -= take as u64;
+    }
+    loop {
+        match reader.read(&mut frame[..1]) {
+            Ok(0) => break,
+            Ok(_) => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "excess large object data",
+                ));
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    if Key::from(object.finalize()) != key {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "large object digest mismatch",
+        ));
+    }
+    window.finish(record)?;
+    Ok(layout)
 }
 
 fn seek(reader: &mut impl Seek, offset: u64) -> io::Result<()> {
@@ -241,7 +287,7 @@ mod tests {
     use super::*;
     use crate::store::cas_dir::Dir;
     use forge_storage::{segment::Location, split};
-    use std::{fs::OpenOptions, io::Cursor, os::unix::fs::FileExt};
+    use std::{cell::Cell, fs::OpenOptions, io::Cursor, os::unix::fs::FileExt};
 
     const CHUNK: usize = 256 << 10;
     const SIZE: usize = OBJECT_LIMIT + 1;
@@ -297,6 +343,80 @@ mod tests {
         );
         assert_eq!(store.payload.len(), 0);
         assert_eq!(inventory(&store, key), (None, 0, (0, 0)));
+    }
+
+    struct Counted<'a> {
+        input: Cursor<&'a [u8]>,
+        bytes: &'a Cell<usize>,
+    }
+
+    impl Read for Counted<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let n = self.input.read(buffer)?;
+            self.bytes.set(self.bytes.get() + n);
+            Ok(n)
+        }
+    }
+
+    impl Seek for Counted<'_> {
+        fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+            self.input.seek(from)
+        }
+    }
+
+    #[test]
+    fn prepared_upload_scans_once_and_replays_only_missing_bytes() {
+        let dir = Dir::new();
+        let mut store = Store::open_large(&dir.0, 64 << 20, 4, 128, false).unwrap();
+        let data = vec![7; SIZE];
+        let key = digest(&data);
+        let established = &data[..CHUNK];
+        let shared = digest(established);
+        let tail = digest(&[7]);
+
+        let bytes = Cell::new(0);
+        let source = || Counted {
+            input: Cursor::new(&data),
+            bytes: &bytes,
+        };
+        let commit = Store::prepare_large(key, SIZE as u64, source()).unwrap();
+        assert_eq!(bytes.get(), SIZE);
+        assert_eq!(inventory(&store, key), (None, 0, (0, 0)));
+        // A concurrent admission can supply a chunk after preparation.
+        store.put(shared, established).unwrap();
+        commit(&mut store).unwrap();
+        assert_eq!(bytes.get(), SIZE + 1);
+        let manifest = [vec![shared; 64], vec![tail]].concat();
+        let end = CHUNK as u64 + 1;
+        assert_eq!(
+            inventory(&store, key),
+            (Some(manifest.as_flattened().to_vec()), 2, (66, end))
+        );
+        assert_eq!(store.payload.len(), end);
+
+        bytes.set(0);
+        let duplicate = Store::prepare_large(key, SIZE as u64, source()).unwrap();
+        duplicate(&mut store).unwrap();
+        assert_eq!(bytes.get(), SIZE);
+        assert_eq!(store.payload.len(), end);
+
+        let check_reused = Store::prepare_large(key, SIZE as u64, source()).unwrap();
+        let segment = OpenOptions::new()
+            .write(true)
+            .open(dir.0.join("payload.v1.seg"))
+            .unwrap();
+        segment.write_all_at(b"x", 0).unwrap();
+        assert_eq!(
+            check_reused(&mut store).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(bytes.get(), 2 * SIZE);
+        segment.write_all_at(&[7], 0).unwrap();
+        assert_eq!(store.payload.len(), end);
+        assert_eq!(
+            inventory(&store, key),
+            (Some(manifest.as_flattened().to_vec()), 2, (66, end))
+        );
     }
 
     #[test]
@@ -475,11 +595,9 @@ mod tests {
             input: Cursor::new(&data),
             passes: 0,
         };
+        let commit = Store::prepare_large(key, SIZE as u64, broken).unwrap();
         assert_eq!(
-            store
-                .put_large(key, SIZE as u64, broken)
-                .unwrap_err()
-                .kind(),
+            commit(&mut store).unwrap_err().kind(),
             ErrorKind::InvalidData
         );
         let charged = GROUP_BYTES as u64 + 5;

@@ -100,7 +100,7 @@ pub(crate) async fn upload(
 
 enum Upload {
     Buffered([u8; 32], String, Vec<u8>),
-    Staged(staging::Sealed),
+    Staged(staging::Prepared),
 }
 
 // Use the same resource, offset, length and clean-EOF rules for memory
@@ -164,7 +164,7 @@ async fn receive(
     }
     match scratch {
         Some((writer, permit)) => Ok(Upload::Staged(
-            large::blocking(permit, move || writer.seal()).await?,
+            large::blocking(permit, move || writer.prepare()).await?,
         )),
         None => Ok(Upload::Buffered(key, name, bytes)),
     }
@@ -245,15 +245,11 @@ impl ByteStream for Cache {
                     db.put(key, &bytes).map_err(storage_error)?;
                     bytes.len() as u64
                 }
-                Upload::Staged(reader) => {
+                Upload::Staged(prepared) => {
                     let crate::Backend::Standard(owner) = &mut *db else {
                         return Err(Status::internal("large owner policy changed"));
                     };
-                    let size = reader.size();
-                    owner
-                        .put_large(reader.key(), size, reader)
-                        .map_err(storage_error)?;
-                    size
+                    prepared.admit(owner).map_err(storage_error)?
                 }
             };
             Ok(WriteResponse {
