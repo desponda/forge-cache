@@ -45,8 +45,9 @@ struct Blob {
 
 impl Blob {
     fn new(len: usize, mut state: u64) -> Self {
+        assert!(len.is_multiple_of(8));
         let mut data = vec![0; len];
-        for block in data.chunks_exact_mut(8) {
+        for block in data.as_chunks_mut::<8>().0 {
             // Deterministic distinct content without shared constant chunks.
             state ^= state << 13;
             state ^= state >> 7;

@@ -31,7 +31,7 @@ API in the service, verification tools and fixtures.
 Build the baseline at `cc45ce24af2e45d37258b5af8853409b03b7f2d7`
 and the candidate at `5b5a79944f417dc051dd43c8d934f219f8bbf15c` in
 separate clean trees. Use one release client from the candidate for both.
-On Linux, set `BASE` and `ARM` to the two checkout paths. These commands
+On Linux ARM64, set `BASE` and `ARM` to the two checkout paths. These commands
 assume Cargo's default target directories.
 
 ```sh
@@ -90,6 +90,18 @@ or written in all 24 windows. The sampler read `/sys/class/block/vda/stat`
 before and after each invocation with a sync on each side. Reads served by
 the page cache do not reach that counter. The guest measurements
 cannot establish physical host writes, media wear or steady-state capacity.
+
+The measured executables had these SHA-256 digests. Here `owner-main`
+is the baseline and `forge-service` is the candidate. Check the build
+revisions independently. The compatibility tool checks for distinct files
+and can also be run with two copies of one build.
+
+```text
+a0cca4709f9f71dc75328d08e478e676a9292be053227026a8cf166d7ec114bb  owner-main
+e8d6eaeb174bbb8460ee0c503f8afd34353d779f722daee792a26ea68ccdd3af  forge-service
+203ed6e12e180bf53b23b0e047d6081bba72cacd0e5da8147e9147f5a1cab5a1  guest-load
+f1fed18638eab49522e1acedfb28957c2df1652cb65de24291cf30f02bdf1a2d  io-compat
+```
 
 Each cell gives the median and range across trials. Latencies are in ms.
 
