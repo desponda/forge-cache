@@ -5,7 +5,7 @@ use super::{
 use crate::{
     incoming::REPLICA,
     wire::google::bytestream::{
-        WriteRequest, WriteResponse,
+        QueryWriteStatusRequest, QueryWriteStatusResponse, WriteRequest, WriteResponse,
         byte_stream_client::ByteStreamClient,
         byte_stream_server::{ByteStream, ByteStreamServer},
     },
@@ -40,10 +40,21 @@ enum Fault {
     WrongSize,
 }
 
+#[derive(Clone, Copy)]
+enum Proof {
+    Complete,
+    Missing,
+    Incomplete,
+    WrongSize,
+    Unavailable,
+}
+
 #[derive(Debug, PartialEq)]
 enum Visit {
     Batch(usize, Vec<Put>),
     Upload(usize, WriteRequest),
+    Lookup(usize, Vec<api::Digest>),
+    Status(usize, String),
 }
 
 #[derive(Clone)]
@@ -52,6 +63,7 @@ struct Owner {
     identity: MetadataValue<Ascii>,
     visits: Arc<Mutex<Vec<Visit>>>,
     fault: Fault,
+    proof: Arc<Mutex<[Proof; 2]>>,
 }
 
 impl Owner {
@@ -71,10 +83,43 @@ impl Owner {
         }
         Ok(())
     }
+
+    fn proof(&self) -> Proof {
+        if self.member % 3 == 2 {
+            self.proof.lock().unwrap()[self.member / 3]
+        } else {
+            Proof::Complete
+        }
+    }
 }
 
 #[tonic::async_trait]
 impl ContentAddressableStorage for Owner {
+    async fn find_missing_blobs(
+        &self,
+        request: Request<api::FindMissingBlobsRequest>,
+    ) -> Result<Response<api::FindMissingBlobsResponse>, Status> {
+        self.check_pin(&request)?;
+        let request = request.into_inner();
+        assert!(request.instance_name.is_empty());
+        assert_eq!(request.digest_function, 1);
+        let moving = put(MOVES).digest.unwrap();
+        let requested_moving = request.blob_digests.contains(&moving);
+        self.record(Visit::Lookup(self.member, request.blob_digests))?;
+        let missing_blob_digests = match self.proof() {
+            Proof::Missing if requested_moving => vec![moving],
+            Proof::WrongSize if requested_moving => vec![api::Digest {
+                size_bytes: moving.size_bytes + 1,
+                ..moving
+            }],
+            Proof::Unavailable => return Err(Status::unavailable("fixture lookup unavailable")),
+            _ => vec![],
+        };
+        Ok(Response::new(api::FindMissingBlobsResponse {
+            missing_blob_digests,
+        }))
+    }
+
     async fn batch_update_blobs(
         &self,
         request: Request<api::BatchUpdateBlobsRequest>,
@@ -114,6 +159,32 @@ impl ContentAddressableStorage for Owner {
 
 #[tonic::async_trait]
 impl ByteStream for Owner {
+    async fn query_write_status(
+        &self,
+        request: Request<QueryWriteStatusRequest>,
+    ) -> Result<Response<QueryWriteStatusResponse>, Status> {
+        self.check_pin(&request)?;
+        let name = request.into_inner().resource_name;
+        let (key, size) = crate::bytestream::resource(&name, true)?;
+        self.record(Visit::Status(self.member, name))?;
+        let mut reply = QueryWriteStatusResponse {
+            complete: true,
+            committed_size: size as i64,
+        };
+        if key == <[u8; 32]>::from(Sha256::digest(MOVES)) {
+            match self.proof() {
+                Proof::Complete => {}
+                Proof::Missing => return Err(Status::not_found("fixture upload absent")),
+                Proof::Incomplete => reply.complete = false,
+                Proof::WrongSize => reply.committed_size -= 1,
+                Proof::Unavailable => {
+                    return Err(Status::unavailable("fixture status unavailable"));
+                }
+            }
+        }
+        Ok(Response::new(reply))
+    }
+
     async fn write(
         &self,
         request: Request<Streaming<WriteRequest>>,
@@ -141,11 +212,13 @@ struct Fixture {
     servers: JoinSet<()>,
     visits: Arc<Mutex<Vec<Visit>>>,
     router: Cluster,
+    proof: Arc<Mutex<[Proof; 2]>>,
 }
 
 impl Fixture {
     async fn start(fault: Fault) -> Self {
         let visits = Arc::new(Mutex::new(Vec::new()));
+        let proof = Arc::new(Mutex::new([Proof::Complete; 2]));
         let mut servers = JoinSet::new();
         let mut ports = [[0; 3]; 2];
         for (member, port) in ports.iter_mut().flatten().enumerate() {
@@ -160,6 +233,7 @@ impl Fixture {
                     .unwrap(),
                 visits: Arc::clone(&visits),
                 fault: if member == 5 { fault } else { Fault::None },
+                proof: Arc::clone(&proof),
             };
             servers.spawn(async move {
                 Server::builder()
@@ -206,6 +280,7 @@ impl Fixture {
             servers,
             visits,
             router,
+            proof,
         }
     }
 
@@ -245,11 +320,30 @@ impl Fixture {
         ByteStreamClient::new(channel)
     }
 
+    async fn missing(&self, digests: &[api::Digest]) -> Result<Vec<api::Digest>, Status> {
+        let response = timeout_at(
+            Instant::now() + Duration::from_secs(8),
+            self.router
+                .find_missing_blobs(Request::new(api::FindMissingBlobsRequest {
+                    blob_digests: digests.to_vec(),
+                    digest_function: 1,
+                    ..Default::default()
+                })),
+        )
+        .await
+        .expect("bridge presence deadline")?;
+        Ok(response.into_inner().missing_blob_digests)
+    }
+
+    fn check_visits(&self, expected: Vec<Visit>) {
+        assert_eq!(std::mem::take(&mut *self.visits.lock().unwrap()), expected);
+    }
+
     async fn finish(mut self, expected: Vec<Visit>) {
         tokio::time::timeout(Duration::from_secs(2), self.servers.shutdown())
             .await
             .expect("stop bridge fixture servers");
-        assert_eq!(*self.visits.lock().unwrap(), expected);
+        self.check_visits(expected);
     }
 }
 
@@ -404,4 +498,107 @@ async fn expired_live_deadline_rejects_dispatch_and_cancels_pending_work() {
         live_write(expired, pending).await.unwrap_err().code(),
         Code::DeadlineExceeded
     );
+}
+
+#[tokio::test]
+async fn live_status_requires_complete_exact_destination_receipts_for_moving_uploads() {
+    let mut fixture = Fixture::start(Fault::None).await;
+    let mut client = fixture.bytestream().await;
+    let moving = QueryWriteStatusRequest {
+        resource_name: upload_frame(MOVES).resource_name,
+    };
+    for (proof, expected) in [
+        (Proof::Missing, Code::NotFound),
+        (Proof::Incomplete, Code::NotFound),
+        (Proof::WrongSize, Code::DataLoss),
+        (Proof::Unavailable, Code::Unavailable),
+        (Proof::Complete, Code::Ok),
+    ] {
+        fixture.proof.lock().unwrap()[1] = proof;
+        let response = client.query_write_status(moving.clone()).await;
+        if expected == Code::Ok {
+            let reply = response.unwrap().into_inner();
+            assert!(reply.complete);
+            assert_eq!(reply.committed_size, MOVES.len() as i64);
+        } else {
+            let error =
+                response.expect_err("old-only completion must not acknowledge a moving upload");
+            assert_eq!(error.code(), expected, "{error}");
+        }
+        fixture.check_visits(
+            (0..6)
+                .map(|i| Visit::Status(i, moving.resource_name.clone()))
+                .collect(),
+        );
+    }
+
+    fixture.proof.lock().unwrap()[1] = Proof::Unavailable;
+    let staying = QueryWriteStatusRequest {
+        resource_name: upload_frame(STAYS).resource_name,
+    };
+    let reply = client
+        .query_write_status(staying.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reply.complete);
+    assert_eq!(reply.committed_size, STAYS.len() as i64);
+    fixture
+        .finish(
+            (0..3)
+                .map(|i| Visit::Status(i, staying.resource_name.clone()))
+                .collect(),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn live_presence_checks_only_moving_digests_and_preserves_missing_duplicates() {
+    let fixture = Fixture::start(Fault::None).await;
+    let moving = put(MOVES).digest.unwrap();
+    let staying = put(STAYS).digest.unwrap();
+    let query = [moving.clone(), staying.clone(), moving.clone()];
+    let destination_query = vec![moving.clone(), moving.clone()];
+    let source_visits = || (0..3).map(|i| Visit::Lookup(i, query.to_vec()));
+    let all_visits = || {
+        source_visits()
+            .chain((3..6).map(|i| Visit::Lookup(i, destination_query.clone())))
+            .collect()
+    };
+
+    fixture.proof.lock().unwrap()[1] = Proof::Missing;
+    assert_eq!(fixture.missing(&query).await.unwrap(), destination_query);
+    fixture.check_visits(all_visits());
+
+    for (proof, expected) in [
+        (Proof::WrongSize, Code::DataLoss),
+        (Proof::Unavailable, Code::Unavailable),
+    ] {
+        fixture.proof.lock().unwrap()[1] = proof;
+        assert_eq!(fixture.missing(&query).await.unwrap_err().code(), expected);
+        fixture.check_visits(all_visits());
+    }
+    fixture.proof.lock().unwrap()[1] = Proof::Complete;
+    assert!(fixture.missing(&query).await.unwrap().is_empty());
+    fixture.check_visits(all_visits());
+
+    // A key already absent at the source cannot become present through a
+    // successful destination lookup. A stationary key only needs the source.
+    *fixture.proof.lock().unwrap() = [Proof::Missing, Proof::Unavailable];
+    assert_eq!(fixture.missing(&query).await.unwrap(), destination_query);
+    fixture.check_visits(source_visits().collect());
+    assert!(
+        fixture
+            .missing(std::slice::from_ref(&staying))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    fixture
+        .finish(
+            (0..3)
+                .map(|i| Visit::Lookup(i, vec![staying.clone()]))
+                .collect(),
+        )
+        .await;
 }
