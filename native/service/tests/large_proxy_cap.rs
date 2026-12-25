@@ -166,7 +166,7 @@ async fn large_owner_does_not_raise_frontend_upload_capabilities() {
         panic!("expected one batch result")
     };
     assert_eq!(written.digest.as_ref(), Some(&small));
-    assert_eq!(written.status.as_ref().unwrap().code, 0);
+    assert_eq!(written.status, None);
 
     let presence = || {
         request(api::FindMissingBlobsRequest {
