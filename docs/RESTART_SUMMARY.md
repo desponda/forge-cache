@@ -19,4 +19,3 @@ The helper’s unit tests cover alternating pair order, settings drift, failed c
 ```sh
 cargo test --locked --manifest-path native/service/Cargo.toml --example restart-summary
 ```
-

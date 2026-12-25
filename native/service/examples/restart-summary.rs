@@ -62,13 +62,7 @@ fn parse_log(path: &Path) -> Result<Vec<Trial>> {
     }
     let input = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
     let mut trials = Vec::new();
-    let mut active: Option<(
-        String,
-        Option<Value>,
-        Option<Value>,
-        Option<Value>,
-        Option<Value>,
-    )> = None;
+    let mut active: Option<(String, [Option<Value>; 4])> = None;
     for (line_no, line) in input.lines().enumerate() {
         let line = line.map_err(|e| format!("line {}: {e}", line_no + 1))?;
         if line.len() > 1 << 20 {
@@ -81,7 +75,7 @@ fn parse_log(path: &Path) -> Result<Vec<Trial>> {
             if label != BASELINE && label != CANDIDATE {
                 return Err(format!("unknown mode {label:?} at line {}", line_no + 1));
             }
-            active = Some((label.to_owned(), None, None, None, None));
+            active = Some((label.to_owned(), [const { None }; 4]));
             continue;
         }
         if let Some(rest) = line.strip_prefix("end ") {
@@ -91,7 +85,7 @@ fn parse_log(path: &Path) -> Result<Vec<Trial>> {
             let code: i32 = code
                 .parse()
                 .map_err(|_| format!("invalid exit code at line {}", line_no + 1))?;
-            let Some((mode, schedule, mixed, storage, restart)) = active.take() else {
+            let Some((mode, [schedule, mixed, storage, restart])) = active.take() else {
                 return Err(format!("trial end without start at line {}", line_no + 1));
             };
             if label != mode {
@@ -110,12 +104,15 @@ fn parse_log(path: &Path) -> Result<Vec<Trial>> {
             }
             continue;
         }
+        if line.starts_with("FORGE_VM_EXIT=") && line != "FORGE_VM_EXIT=0" {
+            return Err("unsuccessful VM exit".into());
+        }
         if !line.starts_with('{') {
             continue;
         }
         let value: Value = serde_json::from_str(&line)
             .map_err(|e| format!("invalid JSON on line {}: {e}", line_no + 1))?;
-        let Some((_, schedule, mixed, storage, restart)) = active.as_mut() else {
+        let Some((_, [schedule, mixed, storage, restart])) = active.as_mut() else {
             continue;
         };
         match value.get("type").and_then(Value::as_str) {
@@ -302,7 +299,7 @@ fn validate_trial(trial: &Trial) -> Result<()> {
                 .is_some_and(|m| m.is_empty())
             && integer(field(reads, "refusedCalls")?, "refusedCalls")? == 0
             && integer(field(reads, "verifiedItems")?, "verifiedItems")? == expected_read_items;
-        let overlap_failure = mixed_pass == true
+        let overlap_failure = mixed_pass
             && acked_calls == attempted
             && integer(field(writes, "refusedCalls")?, "refusedCalls")? == 0
             && field(writes, "errorReasons")?
@@ -505,7 +502,7 @@ fn summarize(trials: Vec<Trial>) -> Result<Value> {
         validate_trial(trial).map_err(|e| format!("{}: {e}", trial.mode))?;
     }
     let mut pairs = Vec::new();
-    for (index, pair) in trials.chunks_exact(2).enumerate() {
+    for (index, pair) in trials.as_chunks::<2>().0.iter().enumerate() {
         let expected = if index % 2 == 0 {
             [BASELINE, CANDIDATE]
         } else {

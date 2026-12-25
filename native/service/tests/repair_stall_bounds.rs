@@ -339,12 +339,15 @@ async fn counter(address: SocketAddrV4, name: &str) -> u64 {
     use tokio::io::AsyncWriteExt;
     let mut socket = TcpStream::connect(address).await.unwrap();
     socket
-        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .write_all(
+            format!("GET /metrics HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
         .await
         .unwrap();
     let mut response = String::new();
     socket
-        .take(16 << 10)
+        .take(64 << 10)
         .read_to_string(&mut response)
         .await
         .unwrap();
