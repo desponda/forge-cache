@@ -64,6 +64,7 @@ fn replaced_root_and_layout_are_errors_even_with_identical_files() {
     fs::create_dir(&root).unwrap();
     initialize(&root);
     let index = capture(&root);
+    let intent = try_intent(&root).unwrap();
 
     let previous_root = dir.0.join("previous");
     fs::rename(&root, &previous_root).unwrap();
@@ -76,6 +77,8 @@ fn replaced_root_and_layout_are_errors_even_with_identical_files() {
     assert!(matches!(index.try_read(), Err(e) if e.kind() == io::ErrorKind::InvalidData));
     fs::remove_dir_all(&root).unwrap();
     fs::rename(&previous_root, &root).unwrap();
+    assert!(matches!(index.try_read().unwrap(), Read::Busy));
+    drop(intent);
     assert!(matches!(index.try_read().unwrap(), Read::Current(_)));
 
     let replacement = root.join("layout.pending");
@@ -84,6 +87,25 @@ fn replaced_root_and_layout_are_errors_even_with_identical_files() {
     let writer = members::lock(&root, false).unwrap();
     assert!(matches!(index.try_read(), Err(e) if e.kind() == io::ErrorKind::InvalidData));
     drop(writer);
+}
+
+#[test]
+fn exclusive_intent_is_nonblocking_and_requires_a_directory() {
+    let dir = Dir::new();
+    initialize(&dir.0);
+    let path = dir.0.join(LAYOUT);
+    assert_eq!(
+        try_intent(&path).unwrap_err().kind(),
+        io::ErrorKind::NotADirectory
+    );
+    let admission = File::open(&dir.0).unwrap();
+    admission.try_lock_shared().unwrap();
+    assert_eq!(
+        try_intent(&dir.0).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(admission);
+    assert!(try_intent(&dir.0).is_ok());
 }
 
 #[test]
@@ -146,7 +168,7 @@ async fn wait_for_kernel_queue(path: &Path) {
 }
 
 #[tokio::test]
-async fn queued_publication_waits_for_lease_handoffs_and_cancelled_handlers() {
+async fn intent_drains_held_leases_while_new_readers_arrive() {
     let dir = Dir::new();
     initialize(&dir.0);
     let mut index = Arc::new(capture(&dir.0));
@@ -173,6 +195,13 @@ async fn queued_publication_waits_for_lease_handoffs_and_cancelled_handlers() {
         .await
         .expect("handler admission deadline");
 
+        // Existing placement leases leave the directory available. Once
+        // intent is held, fresh requests cannot add to the placement queue.
+        let intent = try_intent(&dir.0).unwrap();
+        assert_eq!(
+            try_intent(&dir.0).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         let path = dir.0.join(LAYOUT);
         let writer = File::open(&path).unwrap();
         assert!(matches!(writer.try_lock(), Err(TryLockError::WouldBlock)));
@@ -184,30 +213,25 @@ async fn queued_publication_waits_for_lease_handoffs_and_cancelled_handlers() {
             .await
             .expect("exclusive writer reached the kernel queue");
 
-        // Linux flock admits new readers while the writer is queued. Keep
-        // overlapping one short request with the next so there is no gap.
-        let mut handoff = current(&index);
+        for _ in 0..HANDLERS {
+            assert!(matches!(index.try_read().unwrap(), Read::Busy));
+            assert!(
+                !writer.is_finished(),
+                "held placement leases still exclude the writer"
+            );
+        }
         handlers.abort_all();
-        timeout(DEADLINE, async {
-            while let Some(result) = handlers.join_next().await {
-                assert!(result.unwrap_err().is_cancelled());
-            }
+        let (exclusive, ()) = timeout(DEADLINE, async {
+            tokio::join!(writer, async {
+                while let Some(result) = handlers.join_next().await {
+                    assert!(result.unwrap_err().is_cancelled());
+                    assert!(matches!(index.try_read().unwrap(), Read::Busy));
+                }
+            })
         })
         .await
-        .expect("cancelled handler drain");
-        for _ in 0..HANDLERS {
-            handoff = {
-                let next = current(&index);
-                drop(handoff);
-                next
-            };
-            assert!(!writer.is_finished(), "no reader-free interval yet");
-        }
-        drop(handoff);
-        let exclusive = timeout(DEADLINE, writer)
-            .await
-            .expect("exclusive writer progressed after releasing the last lease")
-            .unwrap();
+        .expect("exclusive writer progressed after cancelled handlers drained");
+        let exclusive = exclusive.unwrap();
         assert!(matches!(index.try_read().unwrap(), Read::Busy));
 
         let root = dir.0.clone();
@@ -230,6 +254,8 @@ async fn queued_publication_waits_for_lease_handoffs_and_cancelled_handlers() {
         let exclusive = exclusive.unwrap();
         assert!(matches!(index.try_read().unwrap(), Read::Busy));
         drop(exclusive);
+        assert!(matches!(index.try_read().unwrap(), Read::Busy));
+        drop(intent);
 
         let Read::Changed(guard) = index.try_read().unwrap() else {
             panic!("the retired index must observe the membership rename");

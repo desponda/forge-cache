@@ -9,6 +9,9 @@ use std::{
 const LAYOUT: &str = "placement.v1";
 const MEMBERS: &str = "members.v1";
 const PIN: OFlags = OFlags::PATH.union(OFlags::CLOEXEC);
+const DIRECTORY_LOCK: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC);
 
 pub(in crate::frontend::cluster) enum Read {
     Current(File),
@@ -43,6 +46,15 @@ impl Pin {
     }
 }
 
+/// Announce publication before seeking the exclusive placement lock.
+/// Retain the returned guard while existing placement leases drain.
+pub(in crate::frontend::cluster) fn try_intent(root: &Path) -> io::Result<File> {
+    let directory = File::from(open(root, DIRECTORY_LOCK, Mode::empty())?);
+    directory.try_lock().map_err(io::Error::from)?;
+    check_directory(root, &fstat(&directory)?)?;
+    Ok(directory)
+}
+
 impl LeaseIndex {
     /// The caller already holds the shared lock while validating its route.
     /// Keep the directory and both files open so their identities cannot be
@@ -61,11 +73,21 @@ impl LeaseIndex {
         Ok(index)
     }
 
-    /// A queued writer does not exclude new readers. Publication needs a
-    /// reader-free interval to acquire its exclusive lock.
     pub(in crate::frontend::cluster) fn try_read(&self) -> io::Result<Read> {
-        // Open a separate description for each guard. Duplicating a retained
-        // descriptor would share its flock and couple unrelated requests.
+        // flock alone admits fresh readers past a queued placement writer.
+        // Take a brief directory lease so intent can stop new handoffs while
+        // established placement leases drain. Open independent descriptions
+        // because duplicated descriptors would share their flock.
+        let admission = File::from(openat(&self.directory, ".", DIRECTORY_LOCK, Mode::empty())?);
+        match admission.try_lock_shared() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                self.check_namespace()?;
+                return Ok(Read::Busy);
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+
         let guard = File::from(openat(
             &self.directory,
             LAYOUT,
@@ -74,6 +96,7 @@ impl LeaseIndex {
         )?);
         check_layout(&self.layout.stat, &regular(fstat(&guard)?)?)?;
         let locked = guard.try_lock_shared();
+        drop(admission);
         self.check_namespace()?;
         match locked {
             Ok(()) => {}
@@ -95,9 +118,7 @@ impl LeaseIndex {
     }
 
     fn check_namespace(&self) -> io::Result<()> {
-        if !same_file(&stat(&self.path)?, &self.root) {
-            return Err(invalid("action directory replaced"));
-        }
+        check_directory(&self.path, &self.root)?;
         check_layout(&self.layout.stat, &entry(&self.directory, LAYOUT)?)
     }
 }
@@ -120,6 +141,13 @@ fn same_file(left: &Stat, right: &Stat) -> bool {
 fn same_contents_stamp(left: &Stat, right: &Stat) -> bool {
     (left.st_size, left.st_mtime, left.st_mtime_nsec)
         == (right.st_size, right.st_mtime, right.st_mtime_nsec)
+}
+
+fn check_directory(path: &Path, expected: &Stat) -> io::Result<()> {
+    if !same_file(&stat(path)?, expected) {
+        return Err(invalid("action directory replaced"));
+    }
+    Ok(())
 }
 
 fn check_layout(expected: &Stat, observed: &Stat) -> io::Result<()> {
