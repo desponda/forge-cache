@@ -26,6 +26,7 @@ const FRAME: usize = 32 << 10;
 const MAX_READ_FRAME: usize = (64 << 10) + 64;
 const SHA256: i32 = 1;
 const REPLICA: &str = "x-forge-static-replica-v1";
+pub(super) const RETRYABLE: &[Code] = &[Code::Unavailable, Code::DeadlineExceeded];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Visibility {
@@ -49,7 +50,7 @@ async fn within<T>(op: &str, call: impl Future<Output = T>) -> Result<T> {
 }
 
 fn retryable(code: Code) -> bool {
-    matches!(code, Code::Unavailable | Code::DeadlineExceeded)
+    RETRYABLE.contains(&code)
 }
 
 pub(super) fn expect_error<T>(
@@ -163,6 +164,24 @@ fn missing_items(actual: &[api::Digest], expected: &[api::Digest]) -> Result<()>
             .any(|want| actual.iter().filter(|got| *got == want).count() != 1)
     {
         return Err(failure("FindMissingBlobs returned an unexpected digest set").into());
+    }
+    Ok(())
+}
+
+fn refused_read_items(response: api::BatchReadBlobsResponse, expected: [&Blob; 3]) -> Result<()> {
+    if response.responses.len() != expected.len() {
+        return Err(failure("BatchReadBlobs returned the wrong item count").into());
+    }
+    let mut seen = [false; 3];
+    for row in response.responses {
+        let index = match_item(&expected, &mut seen, row.digest.as_ref())?;
+        let code = item_code(row.status);
+        if !retryable(code) || row.compressor != 0 || !row.data.is_empty() {
+            return Err(failure(format!(
+                "BatchReadBlobs item {index} did not refuse cleanly"
+            ))
+            .into());
+        }
     }
     Ok(())
 }
@@ -379,17 +398,23 @@ impl Client {
         missing_items(&reply.missing_blob_digests, &expected)
     }
 
-    async fn batch_read<const N: usize>(&mut self, expected: [(&Blob, bool); N]) -> Result<()> {
+    async fn batch_read_reply(
+        &mut self,
+        blobs: &[&Blob],
+    ) -> Result<std::result::Result<api::BatchReadBlobsResponse, Status>> {
         let request = self.read_request(api::BatchReadBlobsRequest {
-            digests: expected
-                .iter()
-                .map(|(blob, _)| blob.digest.clone())
-                .collect(),
+            digests: blobs.iter().map(|blob| blob.digest.clone()).collect(),
             digest_function: SHA256,
             ..Default::default()
         });
-        let reply = within("BatchReadBlobs", self.cas.batch_read_blobs(request)).await??;
-        read_items(reply.into_inner(), expected)
+        Ok(within("BatchReadBlobs", self.cas.batch_read_blobs(request))
+            .await?
+            .map(tonic::Response::into_inner))
+    }
+
+    async fn batch_read<const N: usize>(&mut self, expected: [(&Blob, bool); N]) -> Result<()> {
+        let blobs = expected.map(|(blob, _)| blob);
+        read_items(self.batch_read_reply(&blobs).await??, expected)
     }
 
     async fn query(
@@ -487,6 +512,42 @@ impl Client {
         Ok(refused)
     }
 
+    pub(super) async fn check_owner_outage(
+        &mut self,
+        record: &Record,
+        unpublished: &Blob,
+    ) -> Result<()> {
+        let blobs = record.blobs();
+        expect_error(
+            "FindMissingBlobs",
+            self.find_missing(blobs.map(|blob| blob.digest.clone()).into())
+                .await?,
+            RETRYABLE,
+        )?;
+        match self.batch_read_reply(&blobs).await? {
+            Ok(response) => refused_read_items(response, blobs)?,
+            Err(error) => expect_error::<()>("BatchReadBlobs", Err(error), RETRYABLE)?,
+        }
+        for blob in blobs {
+            // This is a historical publication receipt, independent of the
+            // current reachability of the payload owners.
+            let status = self.query(blob.upload()).await??;
+            if !status.complete || status.committed_size != blob.digest.size_bytes {
+                return Err(failure("committed upload lost its exact receipt").into());
+            }
+            expect_error(
+                "ByteStream.Read",
+                self.read_reply(blob, 0, 0, &[]).await?,
+                RETRYABLE,
+            )?;
+        }
+        expect_error(
+            "unpublished QueryWriteStatus",
+            self.query(unpublished.upload()).await?,
+            &[Code::NotFound],
+        )
+    }
+
     async fn read(
         &mut self,
         blob: &Blob,
@@ -494,6 +555,24 @@ impl Client {
         limit: usize,
         expected: Option<&[u8]>,
     ) -> Result<()> {
+        let response = self
+            .read_reply(blob, offset, limit, expected.unwrap_or_default())
+            .await?;
+        if expected.is_some() {
+            response?;
+        } else {
+            expect_error("ByteStream.Read", response, &[Code::NotFound])?;
+        }
+        Ok(())
+    }
+
+    async fn read_reply(
+        &mut self,
+        blob: &Blob,
+        offset: usize,
+        limit: usize,
+        expected: &[u8],
+    ) -> Result<std::result::Result<(), Status>> {
         let request = self.read_request(ReadRequest {
             resource_name: blob.resource(),
             read_offset: offset as i64,
@@ -501,7 +580,7 @@ impl Client {
         });
         let check = async {
             let mut body = self.streams.read(request).await?.into_inner();
-            let mut remaining = expected.unwrap_or_default();
+            let mut remaining = expected;
             while let Some(frame) = body.message().await? {
                 if frame.data.is_empty() {
                     return Err(Status::data_loss("empty ByteStream.Read frame"));
@@ -515,13 +594,7 @@ impl Client {
             }
             Ok(())
         };
-        let response = within("ByteStream.Read", check).await?;
-        if expected.is_some() {
-            response?;
-        } else {
-            expect_error("ByteStream.Read", response, &[Code::NotFound])?;
-        }
-        Ok(())
+        within("ByteStream.Read", check).await
     }
 }
 

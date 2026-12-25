@@ -78,6 +78,7 @@ fn exact_forge_and_probe_commands() {
         (Probe::Missing, "missing", 24, 4),
         (Probe::Missing, "missing", COMPANION_FIRST, 24),
         (Probe::ReadOnly, "read-only", 0, 24),
+        (Probe::OwnerOutage, "owner-outage", 0, OUTAGE_COUNT),
     ] {
         assert_eq!(
             mode.args(1234, first, count),
@@ -88,6 +89,26 @@ fn exact_forge_and_probe_commands() {
                 count.to_string()
             ]
         );
+    }
+}
+
+#[test]
+fn owner_outage_receipt_requires_every_refusal() {
+    const OUTAGE: &str = concat!(
+        r#"{"count":2,"first":0,"missing_records":0,"mode":"owner-outage","port":3214,"refused_action_reads":2,"refused_action_updates":2,"refused_blob_writes":6,"refused_first":0,"retryable_presence_probes":2,"schema":"forge-quorum-probe-v1","verified_bytes":0,"verified_records":0}"#,
+        "\n"
+    );
+    let check = |receipt: &str| Probe::OwnerOutage.receipt(receipt.as_bytes(), 3214, 0, 2);
+    assert!(check(OUTAGE).is_ok());
+    for field in [
+        "refused_action_reads",
+        "refused_action_updates",
+        "refused_blob_writes",
+        "retryable_presence_probes",
+    ] {
+        let mut receipt: serde_json::Value = serde_json::from_str(OUTAGE).unwrap();
+        receipt[field] = 0.into();
+        assert!(check(&format!("{receipt}\n")).is_err(), "{field}");
     }
 }
 

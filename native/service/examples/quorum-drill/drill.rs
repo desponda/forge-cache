@@ -31,6 +31,7 @@ const SEED_BATCH: u8 = 12;
 const ACKNOWLEDGED: u8 = 2 * SEED_BATCH;
 const MINORITY_FIRST: u32 = ACKNOWLEDGED as u32;
 const MINORITY_COUNT: u8 = 4;
+const OUTAGE_COUNT: u8 = 2;
 
 struct Tools {
     etcd: PathBuf,
@@ -457,6 +458,11 @@ impl Drill<'_> {
         println!("fault owner=1 stopped");
         self.probe(Probe::ReadOnly, ROUTER_A, a, 0, ACKNOWLEDGED)?;
         if let Some(config) = original_config {
+            self.fleet.stop(4)?;
+            self.fleet.stop(5)?;
+            println!("fault all payload owners stopped");
+            self.health(&[0, 1, 2])?;
+            self.probe(Probe::OwnerOutage, ROUTER_A, a, 0, OUTAGE_COUNT)?;
             self.cold_recovery(owners, [a, b], &config)?;
         }
         self.fleet.check()
@@ -468,8 +474,8 @@ impl Drill<'_> {
             .iter()
             .map(|path| owner_files(path))
             .collect::<Result<Vec<_>>>()?;
-        // Owner 1 was already killed and reaped by the preceding trial.
-        for slot in [ROUTER_A, ROUTER_B, 4, 5, 0, 1, 2] {
+        // The total outage phase already killed and reaped all owners.
+        for slot in [ROUTER_A, ROUTER_B, 0, 1, 2] {
             self.fleet.stop(slot)?;
         }
         self.fleet.require_empty()?;

@@ -37,19 +37,30 @@ checks the 24 acknowledged records. With one storage owner stopped, the
 restarted router must pass the probe's read-only checks for those records.
 That phase attempts new writes to the reserved companion range.
 
-Append `--cold-recovery` to also exercise a full process shutdown and reopen.
+Append `--cold-recovery` to also exercise total payload-owner loss and a
+full process shutdown and reopen.
 
 ```sh
 native/service/target/debug/examples/quorum-drill \
   "$ETCD" "$ETCDCTL" "$FORGE" "$PROBE" --cold-recovery
 ```
 
-After the storage-owner outage, the controller kills and reaps both routers,
-the two remaining storage owners and all three etcd members before starting
-any replacements. All replacement listeners use their pre-shutdown ports.
+After the one-owner trial, the controller kills and reaps the other two
+owners and checks all three etcd members for health. While every owner is
+down, `owner-outage` checks acknowledged IDs 0 and 1. Its receipt requires
+two refused action reads, two refused action replacements, six refused
+blob resubmissions, two retryable presence failures, and zero verified
+records or bytes. Inside the probe, BatchReadBlobs and ByteStream.Read must
+emit zero payload bytes, all six existing upload receipts must retain their
+exact committed sizes, and both unpublished companion uploads must return
+`NOT_FOUND`.
+
+The controller then kills and reaps both routers and all three etcd members
+before starting any replacements. All replacement listeners use their
+pre-shutdown ports.
 The three etcd members reopen their original directories and must pass health.
-All three owners, including the one stopped in the preceding trial, reopen
-their original directories with strict existing-store checks. The controller
+All three owners reopen their original directories with strict existing-store
+checks. The controller
 checks directory, index and segment device and inode identities and compares the
 quorum configuration against the bytes saved after initialization. Through
 each of the two new routers, `missing` checks the entire 24-record companion

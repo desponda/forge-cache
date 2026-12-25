@@ -10,6 +10,7 @@ pub enum Probe {
     Unavailable,
     Missing,
     ReadOnly,
+    OwnerOutage,
 }
 
 impl Probe {
@@ -20,6 +21,7 @@ impl Probe {
             Self::Unavailable => "unavailable",
             Self::Missing => "missing",
             Self::ReadOnly => "read-only",
+            Self::OwnerOutage => "owner-outage",
         }
     }
 
@@ -42,16 +44,20 @@ impl Probe {
         let count = u64::from(count);
         let first = u64::from(first);
         let verify = matches!(self, Self::Seed | Self::Verify | Self::ReadOnly);
-        let refusals = matches!(self, Self::Unavailable | Self::ReadOnly);
+        let refusals = matches!(self, Self::Unavailable | Self::ReadOnly | Self::OwnerOutage);
         let refused_first = match self {
-            Self::Unavailable => Some(first),
+            Self::Unavailable | Self::OwnerOutage => Some(first),
             Self::ReadOnly => Some(first + u64::from(COMPANION_FIRST)),
             _ => None,
         };
-        let retryable_limit = if self == Self::ReadOnly { 4 * count } else { 0 };
+        let retryable_range = match self {
+            Self::ReadOnly => 0..=4 * count,
+            Self::OwnerOutage => count..=count,
+            _ => 0..=0,
+        };
         let retryable = actual["retryable_presence_probes"]
             .as_u64()
-            .filter(|&probes| probes <= retryable_limit)
+            .filter(|probes| retryable_range.contains(probes))
             .ok_or_else(|| invalid("invalid retryable presence count in probe receipt"))?;
         let expected = json!({
             "schema": "forge-quorum-probe-v1",
@@ -65,7 +71,7 @@ impl Probe {
             "refused_first": refused_first,
             "refused_blob_writes": if refusals { 3 * count } else { 0 },
             "refused_action_updates": if refusals { count } else { 0 },
-            "refused_action_reads": if self == Self::Unavailable { count } else { 0 },
+            "refused_action_reads": if matches!(self, Self::Unavailable | Self::OwnerOutage) { count } else { 0 },
             "retryable_presence_probes": retryable,
         });
         if actual != expected {

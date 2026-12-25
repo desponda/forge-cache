@@ -1,6 +1,6 @@
 //! Black-box REAPI oracle for a loopback quorum lab.
 //!
-//! quorum-probe seed|verify|unavailable|missing|read-only PORT FIRST COUNT
+//! quorum-probe seed|verify|unavailable|missing|read-only|owner-outage PORT FIRST COUNT
 //! quorum-probe race ROUTER_PORT SECOND_PORT COUNT
 //! quorum-probe owner-audit OWNER_PORT FIRST COUNT
 //!
@@ -27,7 +27,7 @@ mod wire {
     tonic::include_proto!("api");
 }
 
-use client::{Client, Visibility, expect_error};
+use client::{Client, RETRYABLE, Visibility, expect_error};
 use corpus::{MAX_COUNT, MAX_ID, REFUSAL_BASE, Record};
 use serde_json::{Value, json};
 use std::{
@@ -43,7 +43,7 @@ use wire::build::bazel::remote::execution::v2 as api;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "usage: quorum-probe seed|verify|unavailable|missing|read-only PORT FIRST COUNT\n       quorum-probe race ROUTER_PORT SECOND_PORT COUNT\n       quorum-probe owner-audit OWNER_PORT FIRST COUNT";
+const USAGE: &str = "usage: quorum-probe seed|verify|unavailable|missing|read-only|owner-outage PORT FIRST COUNT\n       quorum-probe race ROUTER_PORT SECOND_PORT COUNT\n       quorum-probe owner-audit OWNER_PORT FIRST COUNT";
 const PHASE: Duration = Duration::from_secs(240);
 
 fn failure(message: impl Into<String>) -> io::Error {
@@ -57,6 +57,7 @@ enum Mode {
     Unavailable,
     Missing,
     ReadOnly,
+    OwnerOutage,
     OwnerAudit,
 }
 
@@ -68,6 +69,7 @@ impl Mode {
             Self::Unavailable => "unavailable",
             Self::Missing => "missing",
             Self::ReadOnly => "read-only",
+            Self::OwnerOutage => "owner-outage",
             Self::OwnerAudit => "owner-audit",
         }
     }
@@ -89,6 +91,7 @@ impl Options {
             "unavailable" => Mode::Unavailable,
             "missing" => Mode::Missing,
             "read-only" => Mode::ReadOnly,
+            "owner-outage" => Mode::OwnerOutage,
             "owner-audit" => Mode::OwnerAudit,
             _ => return Err(USAGE.into()),
         };
@@ -249,6 +252,28 @@ async fn check_record(
             evidence.refused_action_reads += 1;
             return Ok(());
         }
+        Mode::OwnerOutage => {
+            expect_error(
+                "GetActionResult during total owner outage",
+                client.action(&record.action).await?,
+                RETRYABLE,
+            )?;
+            let companion = Record::new(REFUSAL_BASE + id);
+            client
+                .check_owner_outage(&record, &companion.stdout)
+                .await?;
+            client.write_blobs(&record, true).await?;
+            expect_error(
+                "overwrite of committed action during total owner outage",
+                client.update(&record.action, &record.result(true)).await?,
+                RETRYABLE,
+            )?;
+            evidence.refused_blob_writes += 3;
+            evidence.refused_action_updates += 1;
+            evidence.refused_action_reads += 1;
+            evidence.retryable_presence_probes += 1;
+            return Ok(());
+        }
         Mode::Verify | Mode::ReadOnly | Mode::OwnerAudit => (),
     }
 
@@ -306,7 +331,7 @@ async fn run(options: Options) -> Result<Value> {
     } else {
         None
     };
-    if options.mode == Mode::Unavailable {
+    if matches!(options.mode, Mode::Unavailable | Mode::OwnerOutage) {
         client.capabilities().await?;
     }
     let mut evidence = Evidence::default();
@@ -315,7 +340,7 @@ async fn run(options: Options) -> Result<Value> {
             .await
             .map_err(|error| failure(format!("{} record {id}: {error}", options.mode.name())))?;
     }
-    if options.mode == Mode::Unavailable {
+    if matches!(options.mode, Mode::Unavailable | Mode::OwnerOutage) {
         client.capabilities().await?;
     }
     if let Some(owner_identity) = owner_identity {
@@ -333,7 +358,7 @@ async fn run(options: Options) -> Result<Value> {
         }));
     }
     let refused_first = match options.mode {
-        Mode::Unavailable => Some(options.first),
+        Mode::Unavailable | Mode::OwnerOutage => Some(options.first),
         Mode::ReadOnly => Some(REFUSAL_BASE + options.first),
         _ => None,
     };

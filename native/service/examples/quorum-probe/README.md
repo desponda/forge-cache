@@ -17,6 +17,8 @@ probe=native/service/target/debug/examples/quorum-probe
 "$probe" missing 9093 1000 2
 # With metadata quorum healthy and one storage owner down, use seeded IDs.
 "$probe" read-only 9093 0 2
+# With metadata quorum healthy and all three storage owners down, use seeded IDs.
+"$probe" owner-outage 9093 0 2
 # After owner recovery, inspect the reserved companion range and original data.
 "$probe" missing 9093 2147483648 2
 "$probe" verify 9093 0 2
@@ -45,6 +47,18 @@ Successful capability requests bracket that phase to show the router stayed reac
 upload-status calls may return those retryable statuses during owner loss.
 New writes must be refused, and the new action must fail with a retryable
 status or `FAILED_PRECONDITION` for its unpublished output closure.
+
+`owner-outage` requires retryable errors from FindMissingBlobs, GetActionResult,
+and a changed UpdateActionResult under the original action key. All three
+blob resubmissions must fail. BatchReadBlobs and each full ByteStream read
+must fail without any payload bytes. QueryWriteStatus must return the exact
+committed size for each historical receipt and `NOT_FOUND` for the unpublished
+companion stream upload. A completed upload records durable publication at
+write time. Current availability is checked separately by the read probes.
+For two records the receipt counts two refused action reads, two refused
+action replacements, six refused blob writes, two retryable presence
+probes, and zero verified records or bytes. Run `missing` on the companion
+range and `verify` on the original record range after strict owner reopen.
 
 ## Direct owner ledger
 

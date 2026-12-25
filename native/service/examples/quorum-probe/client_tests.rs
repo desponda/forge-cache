@@ -8,6 +8,32 @@ fn status(code: Code) -> rpc::Status {
 }
 
 #[test]
+fn owner_outage_requires_empty_retryable_batch_items() {
+    let record = Record::new(0);
+    let blobs = record.blobs();
+    let response = api::BatchReadBlobsResponse {
+        responses: blobs
+            .map(|blob| api::batch_read_blobs_response::Response {
+                digest: Some(blob.digest.clone()),
+                status: Some(status(Code::Unavailable)),
+                ..Default::default()
+            })
+            .into(),
+    };
+    assert!(refused_read_items(response.clone(), blobs).is_ok());
+
+    let mut staged = response.clone();
+    staged.responses[1].data = vec![1].into();
+    assert!(refused_read_items(staged, blobs).is_err());
+    let mut missing = response.clone();
+    missing.responses[1].status = Some(status(Code::NotFound));
+    assert!(refused_read_items(missing, blobs).is_err());
+    let mut duplicate = response;
+    duplicate.responses[1] = duplicate.responses[0].clone();
+    assert!(refused_read_items(duplicate, blobs).is_err());
+}
+
+#[test]
 fn owner_audit_requires_one_well_formed_replica_identity() {
     let mut headers = MetadataMap::new();
     assert!(owner_identity(&headers).is_err());
