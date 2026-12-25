@@ -9,11 +9,15 @@
 mod cancel;
 #[path = "large_cluster/growth.rs"]
 mod growth;
+#[path = "large_cluster/growth_fault.rs"]
+mod growth_fault;
 #[allow(dead_code)]
 #[path = "telemetry/http.rs"]
 mod http;
 #[path = "large_cluster/outage.rs"]
 mod outage;
+#[path = "large_cluster/profile_growth.rs"]
+mod profile_growth;
 #[allow(dead_code)]
 mod support;
 
@@ -295,7 +299,9 @@ async fn verify_frames(
     end: usize,
 ) {
     let mut at = start;
-    let mut expected = [0; READ_FRAME];
+    // Keep nested async read checks small enough for the normal test
+    // thread stack, including an unoptimized join with a live append.
+    let mut expected = vec![0; READ_FRAME];
     while let Some(frame) = stream.message().await.expect("clean read completion") {
         let len = frame.data.len();
         assert!(

@@ -603,7 +603,10 @@ mod tests {
             assert!(large::enroll(&dir.0, &wrong, strict).await.is_err());
             assert!(large::enroll(&dir.0, &EXPANDED, strict).await.is_ok());
         }
-        assert_eq!(fs::read_to_string(dir.0.join("placement.v1")).unwrap(), expected);
+        assert_eq!(
+            fs::read_to_string(dir.0.join("placement.v1")).unwrap(),
+            expected
+        );
         assert_eq!(fs::read(dir.0.join(FILE)).unwrap(), membership);
         assert!(read_layout(dir.0.to_str().unwrap()).is_err());
     }

@@ -108,7 +108,9 @@ async fn seed_stream(client: &mut Streams, digest: &api::Digest, upload: &str) {
     assert_eq!(reply.committed_size, digest.size_bytes);
 }
 
-#[tokio::test]
+// The synchronous process reap must leave a runtime worker available to
+// close the client's HTTP/2 transport during graceful shutdown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wrong_profile_destination_refuses_large_growth_and_keeps_original_channel_live() {
     let root = TestRoot::new().unwrap();
     let authority = root.store("authority").unwrap();

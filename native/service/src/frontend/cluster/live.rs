@@ -117,7 +117,11 @@ impl State {
         let (guard, mut next) = tokio::task::spawn_blocking(move || -> io::Result<_> {
             let load = || -> Result<_> {
                 let guard = follow::exclusive(&root)?;
-                let encode = if large { super::large::manifest } else { super::manifest };
+                let encode = if large {
+                    super::large::manifest
+                } else {
+                    super::manifest
+                };
                 if super::read_base(&root, encode)? != base {
                     return Err("base layout changed".into());
                 }
@@ -140,7 +144,9 @@ impl State {
         let groups = next.ports(&self.base)?;
         #[cfg(feature = "guest-lab")]
         crate::guest::validate(&groups)?;
-        let ids = Members::discover_profile(&[request.ports], large).await?.ids;
+        let ids = Members::discover_profile(&[request.ports], large)
+            .await?
+            .ids;
         next.ids.extend_from_slice(&ids);
         let fingerprint = repair_status::fingerprint(&next, &self.base)?;
         let action_pin = action_pin(&self.root, &self.base, &next, self.port)?;

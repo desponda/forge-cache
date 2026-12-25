@@ -130,7 +130,10 @@ async fn large_live_growth_refuses_a_reachable_source_without_inventory() {
     assert_eq!(exit.status.code(), Some(1), "{exit:?}");
     assert!(
         exit.stderr.contains("live growth refused")
-            && exit.stderr.to_ascii_lowercase().contains("unimplemented"),
+            && exit
+                .stderr
+                .contains("live growth requires inventory on every owner")
+            && exit.stderr.contains("FORGE_PREFILL_SOURCE=1"),
         "growth must reach the live authority and surface the absent source inventory: {exit:?}",
     );
     assert_eq!(
@@ -143,6 +146,7 @@ async fn large_live_growth_refuses_a_reachable_source_without_inventory() {
     read_exact(&mut client, None, &blob, 0, 0, WITNESS_BYTES).await;
     assert_empty_spool(&spool);
 
+    drop(client);
     stop(cluster);
     let store =
         forge_service::store::Store::open_existing(&authority, 16 << 20, 1024, 4096).unwrap();

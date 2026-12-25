@@ -350,18 +350,19 @@ impl Cluster {
     ) -> Result<bool, Status> {
         check_live_write_time(until)?;
         let group = self.shard(&key);
+        let name = name.to_owned();
         let payload = match payload {
             VerifiedUpload::Buffered(payload) => payload,
             VerifiedUpload::Sealed { spool, transfer } => {
                 let until = until.ok_or_else(|| Status::internal("missing replay deadline"))?;
                 self.mirror_wave(group, WaveKind::Upload, async move |channel| {
-                    replay_upload::send(channel, name, spool.clone(), transfer.clone(), until).await
+                    replay_upload::send(channel, &name, spool.clone(), transfer.clone(), until)
+                        .await
                 })
                 .await?;
                 return Ok(false);
             }
         };
-        let name = name.to_owned();
         let size = payload.bytes.len() as u64;
         let acknowledgements = self
             .mirror_wave(group, WaveKind::Upload, async move |channel| {

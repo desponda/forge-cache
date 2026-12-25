@@ -183,6 +183,11 @@ async fn fetch(
         loop {
             let result = fetch_once(peer, request.clone(), profile).await;
             match result {
+                Err(error) if live && error.code() == tonic::Code::Unimplemented => {
+                    return Err(Status::unimplemented(
+                        "live growth requires inventory on every owner (FORGE_PREFILL_SOURCE=1)",
+                    ));
+                }
                 Err(error)
                     if live
                         && retries < 15
