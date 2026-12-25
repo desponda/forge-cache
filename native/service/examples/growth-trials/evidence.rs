@@ -390,19 +390,31 @@ impl<'a> Expansion<'a> {
         )?;
         let verified = timing(self.verify, "verify", PORT, 0, profile.total(), None)?;
         let [scanned, moved, logical, writes] = self.counters;
-        let seed_moved = expected.counts(0, profile.seed).0[1];
-        let max_moved = expected.counts(0, profile.before_cutover()).0[1];
+        let [seed_stationary, seed_moved] = expected.counts(0, profile.seed).0;
+        let [foreground_stationary, foreground_moved] =
+            expected.counts(profile.seed, profile.writes).0;
+        // The walk sees every seed and may encounter some concurrent
+        // inserts. Bound each placement class by its own foreground cohort.
+        let stationary = scanned
+            .checked_sub(moved)
+            .ok_or_else(|| invalid("moved rows exceed scanned rows"))?;
         require(
-            (profile.seed..=profile.before_cutover()).contains(&scanned)
-                && (seed_moved..=max_moved).contains(&moved)
-                && logical == moved * BLOB_BYTES
-                && (seed_moved * 3..=moved * 3).contains(&writes),
-            "copy counters disagree with the independently placed corpus",
+            (seed_stationary..=seed_stationary + foreground_stationary).contains(&stationary)
+                && (seed_moved..=seed_moved + foreground_moved).contains(&moved)
+                && logical == moved * BLOB_BYTES,
+            "scan counters disagree with the independently placed corpus",
+        )?;
+        // Destinations start empty. Foreground moving keys reach all three
+        // destinations before entering the source inventory, so only the
+        // moving seed keys can cause copy writes.
+        require(
+            writes == seed_moved * 3,
+            "copy writes disagree with the three fresh replicas per moving seed",
         )?;
         let window = (self.milestones[2] - self.milestones[1]) as f64;
+        // The producer joins both foreground commands before serial readback.
         require(
-            read.elapsed_ms <= window + 10.0
-                && write.elapsed_ms + readback.elapsed_ms <= window + 10.0,
+            read.elapsed_ms.max(write.elapsed_ms) + readback.elapsed_ms <= window + 10.0,
             "client timing does not fit in the held growth window",
         )?;
         Ok((seed, [read, write, readback], verified))

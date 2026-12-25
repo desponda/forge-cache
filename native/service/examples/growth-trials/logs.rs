@@ -123,6 +123,8 @@ pub(super) fn node(log: &str, id: usize, phase: Phase) -> io::Result<Node> {
     let mut process = None;
     let mut disk = None;
     let mut ready = 0;
+    let expects_destination_witness = id == 7 && phase == Phase::Expansion;
+    let mut destination_witness = false;
     let mut endpoint = None;
     let mut events = Vec::new();
     for line in lines {
@@ -140,6 +142,12 @@ pub(super) fn node(log: &str, id: usize, phase: Phase) -> io::Result<Node> {
                 "unexpected or duplicate role completion marker",
             )?;
             ready += 1;
+        } else if line == "FIRST_DESTINATION_BYTES" {
+            require(
+                expects_destination_witness && ready == 1 && !destination_witness,
+                "misplaced, early or duplicate FIRST_DESTINATION_BYTES marker",
+            )?;
+            destination_witness = true;
         } else if let Ok(address) = line.parse::<SocketAddrV4>() {
             require(
                 endpoint.replace(address).is_none(),
@@ -183,6 +191,10 @@ pub(super) fn node(log: &str, id: usize, phase: Phase) -> io::Result<Node> {
     }
     let boot = boot.ok_or_else(|| invalid("missing guest identity"))?;
     require(ready == 1, "missing role completion marker")?;
+    require(
+        destination_witness == expects_destination_witness,
+        "missing FIRST_DESTINATION_BYTES marker",
+    )?;
     let expected_endpoint = match (id, phase) {
         (1, Phase::Audit) => None,
         (1, _) => Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 19000)),

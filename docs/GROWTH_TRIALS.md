@@ -31,6 +31,26 @@ exact hit and miss counts. Every pair must have the same corpus and
 foreground volumes. Supported seed and foreground-write object counts are
 512 and 64, or 2,048 and 512, with 128 KiB objects in both cases.
 
+Only expansion node 7 can report `FIRST_DESTINATION_BYTES`. It must
+report it exactly once after `OWNER_READY`. The guest checks that its
+destination segment holds bytes. The adapter then releases the router's
+`copying` wait, and the router records `observed-target-bytes` before
+starting the foreground reader and writer. Readback starts after both
+commands finish. The slower of the two reported foreground durations
+plus the readback duration must fit between `observed-target-bytes` and
+`foreground-complete`, with 10 ms allowed for the resolution of the
+router's uptime marks.
+
+The inventory walk visits every seeded object, plus any foreground
+insertions that it encounters ahead of its cursor. For each placement
+class, moving and stationary, the scan must include all seeds in that
+class and at most its independently placed foreground writes. The
+incoming owners start on fresh volumes. Each moving foreground key is
+written to all three incoming owners before appearing on the source.
+The walk therefore reports exactly three destination writes per moving
+seed, even when it scans moving foreground keys. Reported logical
+bytes count all scanned moving objects at 128 KiB each.
+
 The JSON report gives each run in capture order, paced-minus-unpaced
 timing changes, foreground and reopen p99 maxima, and guest block and
 process writes by phase and role. Slower or more expensive complete runs
