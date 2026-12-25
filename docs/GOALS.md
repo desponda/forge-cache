@@ -4,6 +4,14 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+The final [Rust workload drivers](TOOLING.md#migration-inventory) cover
+allocation, restart, growth, rolling recovery, repair, reconciliation, scrub,
+frontend bursts and admission. The integrated Linux run completed all 12
+commands. A [response ownership fix](TRANSPORT_PRESSURE.md#terminal-response-ownership)
+also passed three complete eight-lane matrices after two earlier trials ended
+with a refusal. Next test the same operating point under slow readers and
+sustained disk pressure. Preserve all failed attempts in the comparison.
+
 The [shared catalog](QUORUM.md) now exercises independent action writers
 and metadata recovery on a fixed placement. The seven-guest run recovered
 24 records after reboot and agreed on eight conflicting updates. Keep the

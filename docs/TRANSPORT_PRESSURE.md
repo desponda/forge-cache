@@ -6,6 +6,28 @@ frames at the socket to distinguish queued work from transmitted work. The
 wire driver observes only the first eight stream IDs per connection and keeps
 fixed framing state. HTTP/2 and HPACK handling stay with Hyper.
 
+## Terminal response ownership
+
+With eight independent lanes, the client can see a completed unary response
+before the transport drops the response wrapper. In the earlier implementation
+that wrapper could still hold the eighth permit. The next request then received
+a capacity refusal at the original eight-request limit.
+
+The wrapper now stops producing frames on trailers, error or end of stream
+and releases its own reference immediately. Every queued DATA buffer keeps
+a separate reference to the same permit. A final slice can still hold that
+permit after the wrapper is gone. Releasing at response construction would
+allow a stalled client to accumulate uncharged data. Increasing the pool would
+admit more requests without fixing the ownership error.
+
+Run the lifetime tests alongside the wire tests. They exercise EOF, explicit
+trailers, an error, cancellation, a final data frame and retained slices.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service incoming::admission::response_tests
+```
+
 ## Run
 
 From the repository root on Linux with the locked Cargo dependencies cached:

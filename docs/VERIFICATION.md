@@ -423,6 +423,19 @@ Workload v2 uses one loopback channel, one outstanding singleton per lane, 64 wa
 
 At eight lanes, even a same-binary trial can return gRPC `RESOURCE_EXHAUSTED` with the message `RPC capacity exhausted`. The owner shares eight unary permits across requests and retains permits through response delivery. Any refusal, including during warmup, fails the run. Keep the original lane counts and retry-free workload. Save stderr and any emitted rows as failure evidence and require all 36 verified rows and a zero exit status for a successful comparison. The failure diagnostic identifies the round, arm, stage, phase, lane, operation and request index when an RPC fails.
 
+The Linux ARM64 replay with the original response wrapper had one complete
+36-row run and two runs that stopped at a capacity refusal. One failed in
+round one. The other failed in round four on measured request 483, lane
+three, with eight lanes. Both used the same owner executable for the two arms.
+Five independent lifetime assertions failed before the
+[terminal response change](TRANSPORT_PRESSURE.md#terminal-response-ownership).
+The isolated fix at `5bbe542` completed three same-binary runs with 108
+rows, 55,296 measured uploads, 62,208 verified objects after reopen and zero
+reported errors. The subsequent integrated run completed both the 12-row
+serial and 36-row concurrent matrices with 48,576 reopened objects. These
+checks establish local behavior on a temporary filesystem. They provide no
+paired speedup estimate or guarantee against overload.
+
 An initial dedicated writer improved eight-lane throughput but reduced single-lane throughput from 297 to 261 uploads/s. The next experiment kept the uncontended write on its original worker. A historical development run against `e7d926d` measured the following on shared Linux overlay storage. The Node client used the same fixture and partitioning before integration into the Python runner. Both historical drivers are available in the [contended-commit checkout](https://github.com/desponda/forge-cache/tree/e46ada0b440a27facf2db7230b57c212b79694a8).
 
 | Lanes | Uploads/s before → after | p50 ms | p95 ms | p99 ms | Server CPU µs/upload |
