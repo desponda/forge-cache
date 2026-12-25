@@ -38,6 +38,8 @@ mod quota_retry;
 mod restore_profile;
 #[allow(dead_code)]
 mod support;
+#[path = "large_cluster/tree_move.rs"]
+mod tree_move;
 #[path = "large_cluster/two_to_three.rs"]
 mod two_to_three;
 
