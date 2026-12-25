@@ -67,7 +67,7 @@ impl Store {
             }
         };
         check()?;
-        let Some((locations, committed_end)) = self.large_locations(key, size as usize, &check)?
+        let Some((locations, committed_end)) = self.large_locations(key, size as usize, check)?
         else {
             return Ok(None);
         };
@@ -360,8 +360,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            checks.get() >= REPEATS,
-            "four distinct extents must still check each repeated digest input"
+            checks.get() >= 2 * REPEATS,
+            "both the manifest walk and hashing must check repeated inputs"
         );
         assert_eq!(
             reader.next_chunk().unwrap().unwrap(),
@@ -370,11 +370,11 @@ mod tests {
         assert!(reader.next_chunk().unwrap().is_none());
         drop(reader);
 
-        // The corrupt tail is outside the requested range and follows the
-        // repeat run. A check per distinct extent cannot reach this budget.
+        // Cancel during hashing, after the manifest walk. The corrupt tail
+        // is outside the requested range and follows the repeat run.
         fixture.overwrite(3, 0);
+        let stop_at = checks.get() - REPEATS / 2;
         checks.set(0);
-        let stop_at = REPEATS / 2;
         let error = fixture
             .store
             .large_read_while(fixture.key, SIZE as u64, range.clone(), || {
