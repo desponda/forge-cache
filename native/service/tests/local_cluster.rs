@@ -12,6 +12,9 @@ mod delayed_return;
 mod drain;
 #[path = "local_cluster/growth.rs"]
 mod growth;
+#[allow(dead_code)]
+#[path = "telemetry/http.rs"]
+mod http;
 #[path = "local_cluster/inventory.rs"]
 mod inventory;
 #[path = "local_cluster/lifecycle.rs"]

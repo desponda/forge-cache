@@ -9,16 +9,14 @@ use super::{
 use hyper::Method;
 use rustix::process::{PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use serde_json::{Value, json};
-use std::{net::SocketAddrV4, path::Path, process::Command, time::Duration};
+use std::{net::SocketAddrV4, time::Duration};
 use tokio::time::{interval, timeout};
 use tonic::{Code, transport::Channel};
 
-#[path = "../../examples/forge-verify/process.rs"]
-#[allow(dead_code)]
-mod cli;
-#[path = "../telemetry/http.rs"]
-#[allow(dead_code)]
-mod http;
+#[path = "../support/capacity_report.rs"]
+mod capacity_report;
+use super::http;
+use capacity_report::report as operator;
 
 const BYTES: u64 = 96;
 const OBJECTS: u64 = 4;
@@ -167,26 +165,6 @@ fn capacity_json(reply: http::Reply) -> Value {
     assert_eq!(reply.headers["content-type"], "application/json");
     assert_eq!(reply.headers["cache-control"], "no-store");
     serde_json::from_str(&reply.body).expect("capacity JSON")
-}
-
-async fn operator(root: &TestRoot, actions: &Path, complete: bool) -> Value {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
-    command
-        .env_clear()
-        .env("TOKIO_WORKER_THREADS", "2")
-        .current_dir(root.path())
-        .arg("cluster-capacity")
-        .arg(actions);
-    let output = tokio::task::spawn_blocking(move || cli::output(&mut command, RPC, 8192))
-        .await
-        .unwrap()
-        .expect("bounded cluster-capacity command");
-    assert_eq!(
-        output.status.code(),
-        Some(i32::from(!complete)),
-        "{output:?}"
-    );
-    serde_json::from_slice(&output.stdout).expect("one report, including on probe failure")
 }
 
 fn quota(limit: u64, used: u64) -> Value {
