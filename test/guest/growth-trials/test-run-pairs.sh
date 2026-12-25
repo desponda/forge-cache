@@ -53,6 +53,8 @@ case "${MOCK_FAILURE-}" in
     missing) printf 'no exit\r\n' >node2.log ;;
     oversized) dd if=/dev/zero bs=1024 count=65 of=node2.log 2>/dev/null ;;
     launcher) echo 'adapter failure and saved diagnostics' >&2; exit 11 ;;
+    tool-changed) echo changed >>../tools/guest-load ;;
+    service-changed) echo changed >>"${MOCK_SERVICE_PATH:?}" ;;
 esac
 MOCK
 chmod +x "$root/mock"
@@ -84,4 +86,84 @@ if "$runner" invalid "$root/bad-profile" "$root/mock" "$root/tools" \
     exit 1
 fi
 [ ! -e "$root/bad-profile" ]
+
+MOCK_FAILURE=tool-changed
+if run_wide "$root/tools-changed" >"$root/result" 2>&1; then exit 1; fi
+grep -qx 'Tool changed during capture: guest-load' "$root/result"
+grep -qx 'u1exp complete' "$root/tools-changed/trials.log"
+[ ! -e "$root/tools-changed/u1re/host.log" ]
+
+cp "$root/tools/unpaced" "$root/unpaced-original"
+MOCK_FAILURE=service-changed
+MOCK_SERVICE_PATH=$root/tools/unpaced
+export MOCK_SERVICE_PATH
+if run_wide "$root/service-changed" >"$root/result" 2>&1; then exit 1; fi
+grep -qx 'Service binary changed during capture' "$root/result"
+grep -qx 'u1exp complete' "$root/service-changed/trials.log"
+[ ! -e "$root/service-changed/u1re/host.log" ]
+mv "$root/unpaced-original" "$root/tools/unpaced"
+unset MOCK_FAILURE MOCK_SERVICE_PATH
+
+cat >"$root/cancel-workload" <<'MOCK'
+#!/bin/sh
+set -eu
+trap 'echo workload-term >>node1.log; exit 0' TERM
+echo ready >workload.ready
+for step in 1 2 3 4 5 6 7 8 9 10; do
+    [ ! -f release ] || exit 0
+    sleep 1
+done
+exit 91
+MOCK
+cat >"$root/cancel-launcher" <<'MOCK'
+#!/bin/sh
+set -eu
+printf 'partial guest log\r\n' >node1.log
+echo 'partial host log'
+echo 'partial launcher stderr' >&2
+"${0%/*}/cancel-workload" &
+workload=$!
+trap 'wait "$workload"; echo reaped >workload.reaped; exit 0' TERM
+echo "$$" >launcher.ready
+wait "$workload" || :
+echo released >workload.reaped
+MOCK
+chmod +x "$root/cancel-workload" "$root/cancel-launcher"
+"$runner" wide "$root/cancel" "$root/cancel-launcher" "$root/tools" \
+    "$root/tools/unpaced" "$root/tools/paced" >"$root/cancel-result" 2>&1 &
+runner_pid=$!
+phase=$root/cancel/u1exp
+await_file() {
+    for step in 1 2 3 4 5 6 7 8 9 10; do
+        [ ! -f "$1" ] || return 0
+        sleep 0.1
+    done
+    [ -f "$1" ]
+}
+if ! await_file "$phase/launcher.ready" || ! await_file "$phase/workload.ready"; then
+    wait "$runner_pid" || :
+    cat "$root/cancel-result" >&2
+    exit 1
+fi
+kill -TERM "$runner_pid"
+cancel_status=0
+wait "$runner_pid" || cancel_status=$?
+if ! grep -qx reaped "$phase/workload.reaped" 2>/dev/null; then
+    touch "$phase/release"
+    await_file "$phase/workload.reaped" || :
+    echo 'Runner exited before the launcher reaped its workload' >&2
+    exit 1
+fi
+[ "$cancel_status" = 143 ]
+if kill -0 "$(cat "$phase/launcher.ready")" 2>/dev/null; then
+    echo 'Mock launcher still exists after cancellation' >&2
+    exit 1
+fi
+grep -q 'Interrupted (143)' "$root/cancel-result"
+printf 'partial guest log\nworkload-term\n' >"$root/expected-cancel"
+cmp "$root/expected-cancel" "$phase/node1.log"
+grep -qx 'partial host log' "$phase/host.log"
+grep -qx 'partial launcher stderr' "$phase/launcher.stderr"
+[ ! -d "$root/cancel/u1re" ]
+if grep -q ' complete$' "$root/cancel/trials.log"; then exit 1; fi
 echo 'Mock guest launcher checks passed'

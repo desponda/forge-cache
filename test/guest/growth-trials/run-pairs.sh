@@ -36,6 +36,20 @@ digest() {
     printf '%s\n' "${sum%% *}"
 }
 
+record_tool() {
+    fingerprint=$(digest "$2") || fail "Cannot fingerprint tool: $2"
+    printf '%s %s\n' "$1" "$fingerprint"
+}
+
+stage_tools() {
+    while IFS=' ' read -r name expected_hash; do
+        cp "$1/$name" "$2/$name"
+        [ "$(digest "$2/$name")" = "$expected_hash" ] || fail "Tool changed during capture: $name"
+    done <<EOF
+$tool_hashes
+EOF
+}
+
 unpaced_sha=$(digest "$unpaced")
 paced_sha=$(digest "$paced")
 [ "$unpaced_sha" != "$paced_sha" ] || fail 'Both service binaries have the same fingerprint'
@@ -51,10 +65,41 @@ identity=${identity_path##*.}
 rmdir "$identity_path"
 printf '%s\n' "$identity" >"$capture/capture-id"
 mkdir "$capture/tools"
+tool_hashes=$(
+    for tool in guest-load guest-usage disk-deltas; do
+        record_tool "$tool" "$tools/$tool"
+    done
+    record_tool run.sh "$fixture"
+)
 for tool in guest-load guest-usage disk-deltas; do
     cp "$tools/$tool" "$capture/tools/$tool"
 done
 cp "$fixture" "$capture/tools/run.sh"
+
+watchdog_pid=
+interrupted=0
+stop_requested=false
+stop_watchdog() {
+    if [ -n "$watchdog_pid" ] && ! "$stop_requested"; then
+        stop_requested=true
+        # The watchdog owns the launcher's process group and kill-after interval.
+        kill -TERM "$watchdog_pid" 2>/dev/null || :
+    fi
+}
+interrupt() {
+    interrupted=$1
+    trap '' HUP INT TERM
+    stop_watchdog
+}
+check_interrupt() {
+    if [ "$interrupted" != 0 ]; then
+        echo "Interrupted ($interrupted) in $out" >&2
+        exit "$interrupted"
+    fi
+}
+trap 'interrupt 129' HUP
+trap 'interrupt 130' INT
+trap 'interrupt 143' TERM
 
 bounded_log() {
     [ -f "$1" ] && [ ! -L "$1" ] && [ "$(wc -c <"$1")" -le 65536 ]
@@ -78,22 +123,33 @@ for trial in u1 p1 p2 u2 u3 p3; do
     previous=-
     for phase in exp re au; do
         out=$capture/$trial$phase
+        check_interrupt
         mkdir "$out" "$out/bin"
-        cp "$capture/tools/"* "$out/bin/"
+        stage_tools "$capture/tools" "$out/bin"
         cp "$service" "$out/bin/forge-service"
         [ "$(digest "$out/bin/forge-service")" = "$expected" ] || fail 'Service binary changed during capture'
         printf '%s\n' "$phase" "$profile" "$trial" "$identity" >"$out/bin/settings"
         echo "Running $trial$phase"
+        check_interrupt
         launcher_status=0
         (
             cd "$out"
-            "$watchdog" -k 10s 600s "$launcher" "$out" "$previous"
-        ) >"$out/host.log" 2>"$out/launcher.stderr" || launcher_status=$?
+            exec "$watchdog" -k 10s 600s "$launcher" "$out" "$previous"
+        ) >"$out/host.log" 2>"$out/launcher.stderr" &
+        watchdog_pid=$!
+        # A trap can run between spawning the watchdog and recording its PID.
+        if [ "$interrupted" != 0 ]; then stop_watchdog; fi
+        wait "$watchdog_pid" || launcher_status=$?
+        finished_pid=$watchdog_pid
+        watchdog_pid=
+        # A trapped signal can interrupt wait before the watchdog has exited.
+        if [ "$interrupted" != 0 ]; then wait "$finished_pid" || :; fi
         invalid_log=
         for node in 1 2 3 4 5 6 7; do
             log=$out/node$node.log
             normalize_guest_log "$log" || invalid_log=$log
         done
+        check_interrupt
         [ "$launcher_status" = 0 ] || fail "Launcher failed ($launcher_status) in $out"
         [ -z "$invalid_log" ] || fail "Missing, oversized or invalid guest log: $invalid_log"
         bounded_log "$out/host.log" || fail "Invalid host log in $out"
@@ -105,7 +161,9 @@ for trial in u1 p1 p2 u2 u3 p3; do
                 [ "$(awk '/^FORGE_VM_EXIT=/ {n++} END {print n+0}' "$log")" = 1 ] ||
                 fail "Guest failed or failed to exit: $log"
         done
+        check_interrupt
         printf '%s complete\n' "$trial$phase" >>"$capture/trials.log"
         previous=$out
     done
 done
+check_interrupt
