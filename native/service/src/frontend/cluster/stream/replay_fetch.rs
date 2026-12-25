@@ -133,6 +133,7 @@ pub(super) async fn fetch(
             "spooled read exceeds the object limit",
         ));
     }
+    let reservation = lease.reserve(size).map_err(scratch_error)?;
     let channel = peer.request_channel(&peer.read_bodies, "owner read queue full")?;
     let mut client = ByteStreamClient::new(channel)
         .max_encoding_message_size(256)
@@ -151,9 +152,8 @@ pub(super) async fn fetch(
     }
     let mut input = reply.into_inner();
 
-    let lease = lease.clone();
     let mut writer = blocking(&transfer, until, move || {
-        lease.create(size).map_err(scratch_error)
+        reservation.create().map_err(scratch_error)
     })
     .await?;
     let mut offset = 0;

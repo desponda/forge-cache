@@ -126,7 +126,9 @@ fn spool_setting_rejects_an_ordinary_owner_before_store_or_listener() {
         .local_addr()
         .unwrap()
         .port();
-    let mut command = root.owner(&cluster, port);
+    // TestRoot runs the child inside its root. This literal two-argument
+    // owner command used to pass a guard that checked only argv[1].
+    let mut command = root.owner(Path::new("cluster"), port);
     command.env(SPOOL, &scratch);
 
     refuse(&root, command, "spool setting on ordinary owner CLI");
@@ -277,7 +279,7 @@ fn large_authority_refuses_incompatible_startup_and_preserves_its_receipt() {
     assert_eq!(Receipt::read(&ordinary), ordinary_receipt);
     refuse(
         &root,
-        launch(None, true),
+        launch(None, 3, true),
         "ordinary mode on existing large authority",
     );
     assert_eq!(Receipt::read(&dir), receipt);

@@ -54,7 +54,7 @@ pub(crate) struct SpoolFile {
     proofs: Vec<[u8; 32]>,
 }
 
-struct Reservation {
+pub(super) struct Reservation {
     inner: Arc<Inner>,
     bytes: u64,
 }
@@ -123,13 +123,24 @@ impl SpoolLease {
         Ok(())
     }
 
-    /// Reserve the full declared size before creating anonymous scratch.
+    /// Account for the full request before starting an expensive owner
+    /// read. A miss drops the reservation without ever opening a file.
+    pub(super) fn reserve(&self, len: u64) -> io::Result<Reservation> {
+        Reservation::take(Arc::clone(&self.inner), len)
+    }
+
     pub(crate) fn create(&self, len: u64) -> io::Result<SpoolWriter> {
-        let reservation = Reservation::take(Arc::clone(&self.inner), len)?;
+        self.reserve(len)?.create()
+    }
+}
+
+impl Reservation {
+    pub(super) fn create(self) -> io::Result<SpoolWriter> {
+        let len = self.bytes;
         let file = temporary(&self.inner.root)?;
         Ok(SpoolWriter {
             file,
-            reservation,
+            reservation: self,
             len,
             written: 0,
             hash: Sha256::new(),

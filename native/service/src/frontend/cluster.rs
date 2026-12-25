@@ -303,7 +303,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         .map(|a| a.port());
     let check_ports =
         |groups: &[Ports], authority| check_ports(groups, authority, address.port(), metrics_port);
-    let spool = large::configure(root, tolerate_one, local_verify)?;
+    let spool = large::configure(root, tolerate_one, local_verify, early_fallback)?;
     let mut lease = None;
     let (ports, membership, guard, authority_port) = match role {
         Role::Authority(Some(groups)) if spool.is_some() => {

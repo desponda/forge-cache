@@ -12,10 +12,14 @@ pub(super) fn configure(
     root: &Path,
     tolerate_one: bool,
     local_verify: bool,
+    early_fallback: bool,
 ) -> Result<Option<SpoolLease>> {
     let Some(path) = std::env::var_os("FORGE_CLUSTER_SPOOL_DIR") else {
         return Ok(None);
     };
+    if early_fallback {
+        return Err("large cluster does not support FORGE_CLUSTER_READ_FALLBACK".into());
+    }
     if tolerate_one || local_verify {
         return Err("large cluster requires strict three-copy streaming verification".into());
     }

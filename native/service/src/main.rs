@@ -405,7 +405,7 @@ fn existing_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     if std::env::var_os("FORGE_CLUSTER_SPOOL_DIR").is_some()
-        && args.get(1).is_none_or(|command| command != "cluster")
+        && !matches!(args.as_slice(), [_, command, _, _, _, ..] if command == "cluster")
     {
         return Err("FORGE_CLUSTER_SPOOL_DIR requires the explicit cluster command".into());
     }
