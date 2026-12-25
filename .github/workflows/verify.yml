@@ -16,6 +16,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      # Keep test assertions and overflow checks. Skip debug symbols when
+      # linking the service, examples and integration binaries in CI.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     # Linux compiles both Rust crates and runs the full Bazel replay matrix.
     # The ten-minute cap cancelled Ubuntu during replay before later gates ran.
     timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 25 || 10 }}
@@ -121,6 +126,7 @@ jobs:
           "${replay[@]}" --cluster
           "${replay[@]}" --rolling-restart
           "${replay[@]}" --weighted-growth
+          "${replay[@]}" --live-growth
           "${replay[@]}" --rebuild
       - name: Verify cold, warm and edited Bazel HTTP builds
         if: runner.os == 'Windows'

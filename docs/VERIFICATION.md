@@ -419,11 +419,22 @@ the remote cache.
 
 The test checks execution logs and output bytes for three bundles. Two share an input. A separate output group adds three byte-count files. Expect zero of three remote hits cold, three of three warm, three of six on first requesting the group and six of six on repetition. Editing a leaf permits four of six hits. Editing the shared input permits two of six. A successful Bazel exit alone can hide failed uploads. Check the per-action results.
 
-An ARM64 Linux guest run with Bazel 7.6.1 passed the single-owner, strict
-cluster, rolling restart, weighted growth and mirror replacement scenarios.
-The restarted and replacement-only warm builds each returned six exact
-remote hits per build. This run used synthetic inputs and loopback services
-on one physical host. Repeat all five with the [live replay commands](../native/service/examples/bazel-evidence/README.md#live-replay).
+An ARM64 Linux guest with Bazel 7.6.1 and three jobs passed all six
+[replay scenarios](../native/service/examples/bazel-evidence/README.md#live-replay).
+They cover a single owner, strict mirrors, rolling restart, stopped and
+[live expansion](BAZEL_GROWTH.md), and mirror replacement. Live expansion
+also passed with one job. Each live run added a third triple, moved seven
+of eighteen blobs and kept six remote hits with a new owner offline. The
+edited build reused four results. Both new outputs were readable directly
+from the returning owner before and after strict restart. These were
+sequential builds on one physical host.
+
+For a separate storage workload, run the
+[64-action replay](../native/service/examples/bazel-evidence/COST.md).
+It checks the input and output digest of every action against the actual
+file bytes and checks which actions executed locally. Use dedicated disk
+counters for write cost. Neither Bazel timings nor output sizes measure
+device writes.
 
 ## Native process loss
 
