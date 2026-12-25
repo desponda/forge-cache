@@ -22,11 +22,10 @@ Hits and fills use the existing global four-transfer pool, shared with streaming
 
 ## Verification
 
-Run on Linux from a clean checkout with the Node dependencies installed.
+Run on Linux from a clean checkout.
 
     cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service frontend::ram
     cargo clippy --locked --manifest-path native/service/Cargo.toml --all-targets -- -D warnings
-    cargo build --locked --release --manifest-path native/service/Cargo.toml
-    node scripts/native-ram.mjs native/service/target/release/forge-service
+    cargo test --locked --manifest-path native/service/Cargo.toml --test ram_admission
 
-The wire fixture compares the same 11-request sequence with default configuration and a 2 MiB cache. It checks every response and counts forwarded calls using the sum of the owner's `origin` and `joined` ByteStream counters. The expected deltas are 11 and 2. This measures owner RPC savings for one repeatedly read blob. The fixture also checks scope, digest size, clock eviction with zero-window readers, transfer refusal and cancellation, owner loss, authoritative presence and actions after offline eviction, frontend restart, malformed replies and process-local isolation. Unit tests cover the exact key ceiling, second chance, byte pressure and fill eligibility. The fixture provides no latency, device I/O or sustained memory measurement.
+The wire fixture compares the same 11-request sequence with default configuration and a 2 MiB cache. It checks every response against the expected bytes. The owner's `origin` ByteStream counter increases by 11 with the cache disabled and by 2 with the cache enabled. The `joined` counter stays flat. This measures owner RPC savings for one repeatedly read blob. The fixture also checks scope, digest size, clock eviction with zero-window readers, transfer refusal and cancellation, owner loss, authoritative presence and actions after offline eviction, frontend restart, malformed replies and process-local isolation. Unit tests cover the exact key ceiling, second chance, byte pressure and fill eligibility. The fixture provides no latency, device I/O or sustained memory measurement. [Wire test parity](RAM_ADMISSION_TESTS.md) records the fixture history and assertion coverage.
