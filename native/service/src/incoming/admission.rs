@@ -310,3 +310,6 @@ mod tests {
         check(&both, UPDATE_ACTION, &[REPLICA_PIN], Some("14"), None).await;
     }
 }
+
+#[cfg(test)]
+mod response_tests;
