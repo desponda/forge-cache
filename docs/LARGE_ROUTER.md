@@ -35,6 +35,10 @@ The profile is bound to its placement and pinned owner identities. Keep an
 ordinary authority, edges, quorum routers, and growth or repair tooling on
 their supported layouts. [Startup and placement restrictions](LARGE_CLUSTER.md#start-a-new-placement)
 
+The optional [router RAM cache](ROUTER_RAM.md) admits verified objects of
+up to 4 MiB. Reads above 16 MiB use the bounded scratch replay from the
+assigned triple even when RAM caching is enabled.
+
 ## Interpret client outcomes
 
 | RPC | Behavior in this profile |

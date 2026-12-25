@@ -331,6 +331,12 @@ and on all three owners after strict restart. Exercise scratch exhaustion
 before owner I/O, cancellation and response framing, and reject action
 publication when a required large replica fails verification.
 
+With router RAM enabled, the large-cluster fixture warms a small object,
+then verifies exact bytes above the 4 MiB RAM ceiling and above the
+16 MiB buffered limit. Both sizes must reach the assigned nonzero group
+without publishing a RAM entry. The full and ranged scratch replays
+must also leave RAM lookup counters unchanged.
+
 For the ignored exact-limit case, use a private `TMPDIR` on an isolated ext4
 test volume with space for three copies, indexes and scratch.
 

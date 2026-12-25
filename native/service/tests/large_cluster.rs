@@ -6,6 +6,9 @@
 #![forbid(unsafe_code)]
 
 #[allow(dead_code)]
+#[path = "telemetry/http.rs"]
+mod http;
+#[allow(dead_code)]
 mod support;
 
 mod codec {
@@ -394,6 +397,126 @@ async fn exercise(size: usize) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn large_cluster_strict_restart_keeps_all_three_copies() {
     exercise(DEFAULT_SIZE).await;
+}
+
+fn counter(report: &str, name: &str) -> u64 {
+    let mut values = report.lines().filter_map(|line| {
+        let (key, value) = line.split_once(' ')?;
+        (key == name).then_some(value)
+    });
+    let value = values.next().unwrap_or_else(|| panic!("missing {name}"));
+    assert!(values.next().is_none(), "duplicate {name}");
+    value.parse().expect("integer metrics sample")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_reads_use_the_assigned_group_with_router_ram_enabled() {
+    const SMALL: usize = 37;
+    const ABOVE_RAM: usize = (4 << 20) + 37;
+    const LARGE: usize = DEFAULT_SIZE + 1;
+    const RAM_HITS: &str = "forge_cache_frontend_ram_hits_total";
+    const RAM_KEYS: &str = "forge_cache_frontend_ram_resident_keys";
+    const RAM_BYTES: &str = "forge_cache_frontend_ram_resident_bytes";
+    const RAM_FILLS: &str = "forge_cache_frontend_ram_verified_fills_total";
+    const RAM_MISSES: &str = "forge_cache_frontend_ram_misses_total";
+
+    let root = TestRoot::new().unwrap();
+    let authority = root.store("authority").unwrap();
+    let spool = root.store("scratch").unwrap().canonicalize().unwrap();
+    let owners: [[Service; 3]; 2] = std::array::from_fn(|group| {
+        std::array::from_fn(|member| {
+            let dir = root.store(&format!("owner-{group}-{member}")).unwrap();
+            owner(&root, &dir, 0, 64 << 20, false)
+        })
+    });
+    let ports = owners
+        .each_ref()
+        .map(|group| group.each_ref().map(|peer| peer.ready.address.port()));
+    let mut command = root.router(&authority, 0, &ports);
+    command
+        .env("FORGE_MIRROR_ACKS", "3")
+        .env("FORGE_CLUSTER_SPOOL_DIR", &spool)
+        .env("FORGE_FRONTEND_RAM_BYTES", (32 << 20).to_string())
+        .env("FORGE_INVENTORY_PORT", "0");
+    let router = root.start(command, START).expect("large router with RAM");
+    let metrics = router.ready.inventory.expect("loopback metrics");
+    let channel = connect(router.ready.address).await;
+    check_router_limit(channel.clone()).await;
+    let mut client = Streams::new(channel.clone()).max_decoding_message_size(READ_FRAME + 16);
+
+    let mut blobs = Vec::with_capacity(3);
+    for size in [SMALL, ABOVE_RAM, LARGE] {
+        let digest = large_digest(size);
+        assert_eq!(
+            u8::from_str_radix(&digest.hash[..2], 16).unwrap() % 2,
+            1,
+            "fixture must route to the nonzero group"
+        );
+        let blob = format!("blobs/{}/{}", digest.hash, digest.size_bytes);
+        let upload = format!("uploads/large-with-ram/{blob}");
+        check_status(&mut client, None, &upload, None).await;
+        let reply = timeout(
+            RPC,
+            client.write(request(upload_frames(upload.clone(), size), None)),
+        )
+        .await
+        .expect("routed write deadline")
+        .expect("strict write acknowledgement");
+        assert_eq!(reply.into_inner().committed_size, digest.size_bytes);
+        check_status(&mut client, None, &upload, Some(digest.size_bytes)).await;
+        blobs.push(blob);
+    }
+    assert_empty_spool(&spool);
+
+    for _ in 0..2 {
+        read_exact(&mut client, None, &blobs[0], 0, 0, SMALL).await;
+    }
+    let warm = http::scrape_while_busy(metrics).await;
+    assert_eq!(counter(&warm, RAM_HITS), 1);
+    assert_eq!(counter(&warm, RAM_FILLS), 1);
+    assert_eq!(counter(&warm, RAM_KEYS), 1);
+    assert_eq!(counter(&warm, RAM_BYTES), SMALL as u64);
+
+    read_exact(&mut client, None, &blobs[1], 0, 0, ABOVE_RAM).await;
+    let before_spool = http::scrape_while_busy(metrics).await;
+    for name in [RAM_HITS, RAM_FILLS, RAM_KEYS, RAM_BYTES] {
+        assert_eq!(counter(&before_spool, name), counter(&warm, name), "{name}");
+    }
+
+    read_exact(&mut client, None, &blobs[2], 0, 0, LARGE).await;
+    read_exact(&mut client, None, &blobs[2], RANGE_START, RANGE_LEN, LARGE).await;
+    let after = http::scrape_while_busy(metrics).await;
+    for name in [RAM_HITS, RAM_MISSES, RAM_FILLS, RAM_KEYS, RAM_BYTES] {
+        assert_eq!(
+            counter(&after, name),
+            counter(&before_spool, name),
+            "{name}"
+        );
+    }
+    for family in ["read_attempts", "read_selected_items"] {
+        for (group, expected) in [[0, 0], [1, 2]].into_iter().enumerate() {
+            let [warm, before_spool, after] = [&warm, &before_spool, &after].map(|report| {
+                (0..3)
+                    .map(|peer| {
+                        let name = format!(
+                            "forge_mirror_{family}_total{{group=\"{group}\",peer=\"{peer}\"}}"
+                        );
+                        counter(report, &name)
+                    })
+                    .sum::<u64>()
+            });
+            assert_eq!(
+                [before_spool - warm, after - before_spool],
+                expected,
+                "group {group} {family}"
+            );
+        }
+    }
+    assert_empty_spool(&spool);
+    drop(client);
+    drop(channel);
+    stop(router);
+    owners.into_iter().flatten().for_each(stop);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
