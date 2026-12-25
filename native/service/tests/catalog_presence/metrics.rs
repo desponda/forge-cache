@@ -400,10 +400,14 @@ async fn quorum_metrics_show_only_the_committed_group_prefix_without_catalog_rpc
         grow.trim(),
         "state=active generation=2 covered=0 scanned=0 moving=0 logical_bytes=0"
     );
-    for service in [&left, &right] {
-        observe_route(service).await;
-        scrape(service, &catalog, 2).await;
-    }
+    // Each listener follows the last epoch learned by its own router.
+    scrape(&left, &catalog, 1).await;
+    scrape(&right, &catalog, 1).await;
+    observe_route(&left).await;
+    scrape(&left, &catalog, 2).await;
+    scrape(&right, &catalog, 1).await;
+    observe_route(&right).await;
+    scrape(&right, &catalog, 2).await;
 
     for owner in &mut owners {
         stop(owner);

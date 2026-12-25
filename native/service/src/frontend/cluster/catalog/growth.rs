@@ -192,7 +192,7 @@ async fn confirm_pins(base: &Config, members: &Members) -> Result<()> {
 }
 
 async fn open(file: &str) -> Result<Arc<Catalog>> {
-    let base = bootstrap(Path::new(file))?;
+    let base = bootstrap(Path::new(file), false)?;
     #[cfg(feature = "guest-lab")]
     crate::guest::validate_catalog(base.endpoints, &base.groups)?;
     let catalog = Arc::new(Catalog::new(&base)?);

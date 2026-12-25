@@ -1,5 +1,8 @@
 //! Bound the bytes read from healthy replicas while both routers see the same
 //! repair ticket and the last member keeps returning Unavailable.
+#[path = "repair_meter_slots.rs"]
+mod slots;
+
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use tokio::sync::{mpsc, oneshot};
