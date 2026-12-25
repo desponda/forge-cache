@@ -61,7 +61,6 @@ fn seeded_store(dir: &Dir) -> (Store, [u8; 32]) {
 }
 
 #[test]
-#[ignore = "known gap: a verification worker waiting on the store lock ignores RPC cancellation"]
 fn cancelled_verification_waiting_on_store_lock_skips_payload_scan() {
     let dir = Dir::new();
     let (store, key) = seeded_store(&dir);
