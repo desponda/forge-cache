@@ -55,8 +55,26 @@ impl Cluster {
         }
         let (view, revision) = self.routed()?;
         let route = view.as_ref();
+        // Large two-copy CAS acknowledgements do not relax ActionCache
+        // publication. Require actual reads from all pins, even when the
+        // CAS route would skip a cooling owner. Lookups retain their
+        // existing behavior and dependency checks still stream the bytes.
+        let strict;
+        let verifier = if publish
+            && route.tolerate_one
+            && route.spool.is_some()
+            && matches!(&route.actions, Authority::Local(_))
+        {
+            strict = Self {
+                tolerate_one: false,
+                ..route.clone()
+            };
+            &strict
+        } else {
+            route
+        };
         for &(key, size) in &descriptors {
-            let (bytes, degraded) = route.verified_tree(key, size, publish).await?;
+            let (bytes, degraded) = verifier.verified_tree(key, size, publish).await?;
             outputs.expand((key, size), &bytes)?;
             if degraded {
                 pending.push((key, size));
@@ -78,7 +96,7 @@ impl Cluster {
         // already covered the descriptor replicas under this placement.
         for (key, size) in descriptors.into_iter().chain(outputs.payloads()) {
             if !outputs.is_descriptor((key, size))
-                && route.verify_dependency(key, size, publish).await?
+                && verifier.verify_dependency(key, size, publish).await?
             {
                 pending.push((key, size));
             }
@@ -178,3 +196,6 @@ impl ActionCache for Cluster {
             .await
     }
 }
+
+#[cfg(test)]
+mod large_two_ack_tests;
