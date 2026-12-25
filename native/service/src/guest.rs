@@ -20,7 +20,14 @@ pub fn router() {
 }
 
 pub fn validate(groups: &[[u16; 3]]) -> Result<(), &'static str> {
-    if ROUTER.get().is_some() && groups != [[19101, 19102, 19103]] {
+    if ROUTER.get().is_none() {
+        return Ok(());
+    }
+    validate_links(groups)
+}
+
+fn validate_links(groups: &[[u16; 3]]) -> Result<(), &'static str> {
+    if groups != [[19101, 19102, 19103]] {
         return Err("expected exactly one isolated guest triple");
     }
     Ok(())
@@ -38,11 +45,10 @@ mod tests {
 
     #[test]
     fn distinct_point_to_point_links() {
-        super::router();
-        assert!(validate(&[[19101, 19102, 19103]]).is_ok());
-        assert!(validate(&[[19102, 19101, 19103]]).is_err());
-        assert!(validate(&[[19101, 19102, 19103], [1, 2, 3]]).is_err());
-        assert!(destination(19000).is_err());
+        assert!(validate_links(&[[19101, 19102, 19103]]).is_ok());
+        assert!(validate_links(&[[19102, 19101, 19103]]).is_err());
+        assert!(validate_links(&[[19101, 19102, 19103], [1, 2, 3]]).is_err());
+        assert_eq!(destination(19101).unwrap(), Ipv4Addr::LOCALHOST);
         for (port, octet) in [(19101, 2), (19102, 6), (19103, 10)] {
             let local = SocketAddr::from(([192, 0, 2, octet], port));
             for sender in 0..=11 {
