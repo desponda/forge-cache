@@ -478,6 +478,87 @@ async fn cancelled_wave_returns_the_one_shared_payload_permit() {
     assert_eq!(slots.available_permits(), capacity);
 }
 
+#[tokio::test]
+async fn upload_pressure_grants_one_serial_slot_and_cancellation_returns_it() {
+    let fixture = Fixture::new(std::array::from_fn(|member| Peer {
+        first_read: (member == 0).then(|| Semaphore::new(0)),
+        write: Some(Semaphore::new(0)),
+        ..Peer::default()
+    }))
+    .await;
+    let owner = &fixture.source[0];
+    let pool = &owner.upload_bodies;
+    let held = pool.clone().try_acquire_many_owned(3).unwrap();
+    {
+        let mut copy = std::pin::pin!(fixture.copy(true));
+        let first_write = async {
+            while fixture.reads()[0] == 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+            let started = Instant::now();
+            fixture.peers[0].first_read.as_ref().unwrap().add_permits(1);
+            while fixture.writes() == [0; 3] {
+                sleep(Duration::from_millis(1)).await;
+            }
+            assert!(started.elapsed() >= PERMIT_WAIT);
+        };
+        tokio::select! {
+            result = &mut copy => panic!("copy did not use the spare upload slot: {result:?}"),
+            result = timeout(PERMIT_WAIT + LIMIT + LIMIT, first_write) => {
+                result.expect("copy did not dispatch within its pressure budget");
+            }
+        }
+        assert_eq!(fixture.writes(), [1, 0, 0]);
+        assert!(pool.clone().try_acquire_owned().is_err());
+        assert_eq!(owner.transfers.available_permits(), 3);
+    }
+    for peer in &fixture.peers {
+        peer.write.as_ref().unwrap().add_permits(1);
+    }
+    // Cancellation releases the payload and the HTTP body may drain separately.
+    until(|| pool.available_permits() == 1 && owner.transfers.available_permits() == 4).await;
+    drop(held);
+    assert_eq!(pool.available_permits(), 4);
+}
+
+#[tokio::test]
+async fn upload_pressure_refuses_full_pool_and_respects_queued_foreground() {
+    for queued in [false, true] {
+        let fixture = Fixture::new(std::array::from_fn(|_| Peer::default())).await;
+        let owner = &fixture.source[0];
+        let pool = &owner.upload_bodies;
+        let mut held = pool.clone().try_acquire_many_owned(4).unwrap();
+        let mut foreground = std::pin::pin!(pool.clone().acquire_many_owned(2));
+        if queued {
+            tokio::select! {
+                biased;
+                result = &mut foreground => panic!("foreground bypassed the full pool: {result:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            // The queued foreground acquisition has first claim on this slot.
+            drop(held.split(1).unwrap());
+        }
+
+        let error = timeout(PERMIT_WAIT + LIMIT + LIMIT, fixture.copy(true))
+            .await
+            .expect("upload pressure must have a bounded wait")
+            .unwrap_err();
+        assert_eq!(error.code(), Code::ResourceExhausted);
+        assert_eq!(fixture.writes(), [0; 3]);
+        assert_eq!(owner.transfers.available_permits(), 4);
+        assert_eq!(pool.available_permits(), 0);
+
+        if queued {
+            drop(held.split(1).unwrap());
+            let granted = timeout(LIMIT, &mut foreground).await.unwrap().unwrap();
+            assert_eq!(pool.available_permits(), 0);
+            drop(granted);
+        }
+        drop(held);
+        assert_eq!(pool.available_permits(), 4);
+    }
+}
+
 #[test]
 fn background_upload_admission_preserves_two_shared_slots() {
     for held in 0..=4 {

@@ -2,9 +2,28 @@
 # Host-only checks. The launcher below writes synthetic serial transcripts.
 set -eu
 runner=$(dirname "$0")/run-pairs.sh
+guest=$(dirname "$0")/guest.sh
 root=$(mktemp -d "${TMPDIR:-/tmp}/forge-growth-mock.XXXXXXXX")
 trap 'rm -rf "$root"' EXIT
 trap 'exit 1' HUP INT TERM
+
+# Exercise the actual cleanup without opening a guest, mounting a volume,
+# or signaling any real child. The first grace period must see the tail.
+mkdir "$root/cleanup"
+printf 'failed append diagnostic\n' >"$root/cleanup/append.err"
+cleanup_status=0
+(
+    eval "$(sed -n '/^report_diagnostics() {/,/^trap cleanup EXIT/p' "$guest")"
+    scratch=$root/cleanup pid= grow=simulated reader= mounted=0
+    kill() { :; }
+    sleep() {
+        if ! grep -Fxq 'failed append diagnostic' "$root/cleanup.stderr"; then exit 92; fi
+    }
+    wait() { return 127; }
+    exit 23
+) 2>"$root/cleanup.stderr" || cleanup_status=$?
+[ "$cleanup_status" = 23 ]
+[ ! -d "$root/cleanup" ]
 
 mkdir "$root/tools"
 for tool in guest-load guest-usage disk-deltas unpaced paced; do

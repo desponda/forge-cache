@@ -51,6 +51,7 @@ report_diagnostics() {
 cleanup() {
     status=$?
     trap - EXIT HUP INT TERM
+    if [ "$status" -ne 0 ]; then report_diagnostics || :; fi
     for child in "$reader" "$grow" "$pid"; do
         [ -z "$child" ] || kill -TERM "$child" 2>/dev/null || :
     done
@@ -62,7 +63,6 @@ cleanup() {
             wait "$child" 2>/dev/null || :
         fi
     done
-    if [ "$status" -ne 0 ]; then report_diagnostics; fi
     if [ "$mounted" = 1 ]; then bounded 15s umount /data || :; fi
     rm -rf "$scratch"
     exit "$status"
