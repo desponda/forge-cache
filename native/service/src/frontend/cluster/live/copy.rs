@@ -41,7 +41,7 @@ pub(super) async fn migrate(source: &Cluster, target: &Cluster) -> Result<Report
     for (group, peers) in source.shards.iter().enumerate() {
         let mut cursor = None;
         loop {
-            let (rows, more) = union::page(peers, cursor, PAGE_ROWS).await?;
+            let (rows, more) = union::live_page(peers, cursor, PAGE_ROWS).await?;
             let last = rows.last().map(|&(key, _)| key);
             for (key, size) in rows {
                 add(&mut report.scanned, 1)?;

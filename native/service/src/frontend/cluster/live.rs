@@ -150,7 +150,7 @@ impl State {
         }
         // Also require an inventory-capable destination so a subsequent
         // expansion can enumerate this group without restarting its owners.
-        union::page(&triple, None, 1).await?;
+        union::live_page(&triple, None, 1).await?;
         shards.push(triple.try_into().map_err(|_| "incomplete new group")?);
         let cluster = Cluster {
             shards: Arc::new(shards),
