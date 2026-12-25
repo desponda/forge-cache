@@ -1,8 +1,12 @@
-//! Deterministic routed REAPI evidence for a two-router growth trial.
+//! Deterministic routed and direct REAPI evidence for a two-router growth trial.
 #![forbid(unsafe_code)]
 
 #[path = "quorum-growth-probe/corpus.rs"]
 mod corpus;
+#[path = "quorum-growth-probe/direct.rs"]
+mod direct;
+#[path = "quorum-growth-probe/placement.rs"]
+mod placement;
 #[path = "quorum-growth-probe/rpc.rs"]
 mod rpc;
 
@@ -33,15 +37,19 @@ const MAX_COUNT: u64 = 4096;
 const PREFLIGHT_ITEMS: u64 = 32;
 const RUN_LIMIT: Duration = Duration::from_secs(600);
 const USAGE: &str = "usage: quorum-growth-probe seed|verify|traffic ROUTER_A_PORT ROUTER_B_PORT FIRST COUNT\n\
-    Use two distinct IPv4 loopback ports and 1..=4096 guest-load-v1 indices.\n\
-    Seed and traffic require a fresh routed blob range on both routers. Seed\n\
+    quorum-growth-probe direct OLD_PORTS NEW_PORTS WEIGHT FIRST COUNT\n\
+    Direct takes two comma-separated triples of distinct owner ports. It\n\
+    verifies three exact copies on each key's current group. moved_items\n\
+    counts keys assigned to the incoming group, including later writes.\n\
+    Use IPv4 loopback ports and 1..=4096 guest-load-v1 indices. Routed modes\n\
+    take two distinct router ports. Seed and traffic require a fresh routed\n\
+    blob range on both routers. Seed\n\
     writes each blob and action through the router selected by ID parity and\n\
     verifies both routers. Verify only reads both routers. Traffic verifies\n\
     each write on the opposite router and flushes per-ID JSONL. Use disjoint\n\
     ranges for seed and traffic.\n\
     Deadlines are 4 seconds per connection, 10 seconds per RPC and 600 seconds\n\
-    for the workload. The collector must drain stdout. This probe checks routed\n\
-    visibility and bytes. Confirm catalog identity and physical owner copies\n\
+    for the workload. The collector must drain stdout. Confirm catalog identity\n\
     separately.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,23 +87,13 @@ impl Options {
             "traffic" => Mode::Traffic,
             _ => return Err(failure(USAGE).into()),
         };
-        let decimal = |input: &str| -> Result<u64> {
-            if input.is_empty() || !input.bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(failure(USAGE).into());
-            }
-            Ok(input.parse()?)
-        };
         let ports = [
             u16::try_from(decimal(port_a)?)?,
             u16::try_from(decimal(port_b)?)?,
         ];
         let first = decimal(first)?;
         let count = decimal(count)?;
-        if ports.contains(&0)
-            || ports[0] == ports[1]
-            || !(1..=MAX_COUNT).contains(&count)
-            || first.checked_add(count - 1).is_none()
-        {
+        if ports.contains(&0) || ports[0] == ports[1] || !valid_range(first, count) {
             return Err(failure(USAGE).into());
         }
         Ok(Self {
@@ -105,27 +103,48 @@ impl Options {
             count,
         })
     }
+}
+
+enum Command {
+    Routed(Options),
+    Direct(direct::Options),
+}
+
+impl Command {
+    fn parse(args: &[&str]) -> Result<Self> {
+        if let Some(&"direct") = args.first() {
+            Ok(Self::Direct(direct::Options::parse(&args[1..])?))
+        } else {
+            Ok(Self::Routed(Options::parse(args)?))
+        }
+    }
 
     fn from_env() -> Result<Self> {
-        let mut input = env::args_os().skip(1);
-        let args = [
-            input.next(),
-            input.next(),
-            input.next(),
-            input.next(),
-            input.next(),
-        ];
-        if input.next().is_some() {
-            return Err(failure(USAGE).into());
-        }
-        let args = args
-            .each_ref()
-            .map(|arg| arg.as_ref().and_then(|arg| arg.to_str()));
-        let [Some(mode), Some(a), Some(b), Some(first), Some(count)] = args else {
-            return Err(failure(USAGE).into());
-        };
-        Self::parse(&[mode, a, b, first, count])
+        let raw: Vec<_> = env::args_os().skip(1).take(7).collect();
+        let args = raw
+            .iter()
+            .map(|arg| arg.to_str().ok_or_else(|| failure(USAGE)))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Self::parse(&args)
     }
+
+    async fn run(self) -> Result<()> {
+        match self {
+            Self::Routed(options) => run(options).await,
+            Self::Direct(options) => direct::run(options).await,
+        }
+    }
+}
+
+fn valid_range(first: u64, count: u64) -> bool {
+    (1..=MAX_COUNT).contains(&count) && first.checked_add(count - 1).is_some()
+}
+
+fn decimal(input: &str) -> Result<u64> {
+    if input.is_empty() || !input.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(failure(USAGE).into());
+    }
+    Ok(input.parse()?)
 }
 
 fn failure(message: impl Into<String>) -> io::Error {
@@ -250,8 +269,8 @@ async fn exercise(
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    let result = match Options::from_env() {
-        Ok(options) => match tokio::time::timeout(RUN_LIMIT, run(options)).await {
+    let result = match Command::from_env() {
+        Ok(command) => match tokio::time::timeout(RUN_LIMIT, command.run()).await {
             Ok(result) => result,
             Err(_) => Err(failure("quorum growth probe exceeded its workload deadline").into()),
         },
@@ -269,6 +288,25 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_preserves_routed_cli_and_requires_exact_direct_arguments() {
+        let pair = [
+            "direct",
+            "19101,19102,19103",
+            "19201,19202,19203",
+            "2",
+            "0",
+            "256",
+        ];
+        assert!(matches!(Command::parse(&pair).unwrap(), Command::Direct(_)));
+        assert!(Command::parse(&pair[..5]).is_err());
+        assert!(Command::parse(&[pair.as_slice(), &["extra"]].concat()).is_err());
+        assert!(matches!(
+            Command::parse(&["verify", "19000", "19001", "0", "256"]).unwrap(),
+            Command::Routed(_)
+        ));
+    }
 
     #[test]
     fn rejects_overflows_duplicate_ports_and_out_of_range_counts() {

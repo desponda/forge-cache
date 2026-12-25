@@ -5,17 +5,19 @@ use super::{
     wire::google::bytestream::{QueryWriteStatusRequest, byte_stream_client::ByteStreamClient},
 };
 use api::{
-    action_cache_client::ActionCacheClient,
+    action_cache_client::ActionCacheClient, capabilities_client::CapabilitiesClient,
     content_addressable_storage_client::ContentAddressableStorageClient,
 };
 use std::{future::Future, time::Duration};
 use tokio::time::timeout;
 use tonic::{
     Request, Response, Status,
+    metadata::{Ascii, MetadataMap, MetadataValue},
     transport::{Channel, Endpoint},
 };
 
 const SHA256: i32 = 1;
+const PIN: &str = "x-forge-static-replica-v1";
 const CONNECT: Duration = Duration::from_secs(4);
 const RPC: Duration = Duration::from_secs(10);
 const MESSAGE_LIMIT: usize = BYTES + (16 << 10);
@@ -27,10 +29,43 @@ pub(super) struct Router {
     streams: ByteStreamClient<Channel>,
 }
 
+pub(super) struct Owner {
+    port: u16,
+    pin: MetadataValue<Ascii>,
+    cas: ContentAddressableStorageClient<Channel>,
+}
+
 fn request<T>(data: T) -> Request<T> {
     let mut request = Request::new(data);
     request.set_timeout(RPC);
     request
+}
+
+async fn connect(role: &str, port: u16) -> Result<Channel> {
+    let endpoint =
+        Endpoint::from_shared(format!("http://127.0.0.1:{port}"))?.connect_timeout(CONNECT);
+    timeout(CONNECT, endpoint.connect())
+        .await
+        .map_err(|_| failure(format!("{role} {port} connection deadline")))?
+        .map_err(|err| failure(format!("{role} {port} connection failed: {err}")).into())
+}
+
+async fn rpc_response<T>(
+    role: &str,
+    port: u16,
+    op: &str,
+    call: impl Future<Output = std::result::Result<Response<T>, Status>>,
+) -> Result<Response<T>> {
+    match timeout(RPC, call).await {
+        Ok(Ok(reply)) => Ok(reply),
+        Ok(Err(status)) => Err(failure(format!(
+            "{role} {port} {op}: {:?}: {}",
+            status.code(),
+            status.message()
+        ))
+        .into()),
+        Err(_) => Err(failure(format!("{role} {port} {op} exceeded its deadline")).into()),
+    }
 }
 
 async fn rpc<T>(
@@ -38,26 +73,101 @@ async fn rpc<T>(
     op: &str,
     call: impl Future<Output = std::result::Result<Response<T>, Status>>,
 ) -> Result<T> {
-    match timeout(RPC, call).await {
-        Ok(Ok(reply)) => Ok(reply.into_inner()),
-        Ok(Err(status)) => Err(failure(format!(
-            "router {port} {op}: {:?}: {}",
-            status.code(),
-            status.message()
-        ))
-        .into()),
-        Err(_) => Err(failure(format!("router {port} {op} exceeded its deadline")).into()),
+    Ok(rpc_response("router", port, op, call).await?.into_inner())
+}
+
+fn owner_pin(metadata: &MetadataMap) -> Result<MetadataValue<Ascii>> {
+    let entries = metadata.get_all(PIN);
+    let mut pins = entries.iter();
+    let pin = pins
+        .next()
+        .ok_or_else(|| failure("missing storage identity"))?;
+    let bytes = pin.as_encoded_bytes();
+    if pins.next().is_some()
+        || bytes.len() != 64
+        || !bytes
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        || bytes.iter().all(|&byte| byte == b'0')
+    {
+        return Err(failure("duplicate or invalid storage identity").into());
+    }
+    Ok(pin.clone())
+}
+
+fn blob_request(
+    record: &Record,
+    pin: Option<&MetadataValue<Ascii>>,
+) -> Request<api::BatchReadBlobsRequest> {
+    let mut read = request(api::BatchReadBlobsRequest {
+        digests: vec![record.digest.clone()],
+        digest_function: SHA256,
+        ..Default::default()
+    });
+    if let Some(pin) = pin {
+        read.metadata_mut().insert(PIN, pin.clone());
+    }
+    read
+}
+
+impl Owner {
+    pub(super) async fn connect(port: u16) -> Result<Self> {
+        let channel = connect("owner", port).await?;
+        let mut capabilities =
+            CapabilitiesClient::new(channel.clone()).max_decoding_message_size(4096);
+        let reply = rpc_response(
+            "owner",
+            port,
+            "GetCapabilities",
+            capabilities.get_capabilities(request(api::GetCapabilitiesRequest::default())),
+        )
+        .await?;
+        let pin =
+            owner_pin(reply.metadata()).map_err(|err| failure(format!("owner {port}: {err}")))?;
+        let valid_profile = reply
+            .get_ref()
+            .cache_capabilities
+            .as_ref()
+            .is_some_and(|caps| {
+                caps.digest_functions.contains(&SHA256)
+                    && caps.max_batch_total_size_bytes >= BYTES as i64
+                    && caps.max_cas_blob_size_bytes >= BYTES as i64
+            });
+        if !valid_profile {
+            return Err(failure(format!("owner {port} lacks SHA-256 batch read capacity")).into());
+        }
+        Ok(Self {
+            port,
+            pin,
+            cas: ContentAddressableStorageClient::new(channel)
+                .max_decoding_message_size(MESSAGE_LIMIT)
+                .max_encoding_message_size(MESSAGE_LIMIT),
+        })
+    }
+
+    pub(super) fn identity(&self) -> String {
+        self.pin
+            .to_str()
+            .expect("validated lowercase hex pin")
+            .to_owned()
+    }
+
+    pub(super) async fn verify(&mut self, record: &Record) -> Result<()> {
+        let request = blob_request(record, Some(&self.pin));
+        let reply = rpc_response(
+            "owner",
+            self.port,
+            "BatchReadBlobs",
+            self.cas.batch_read_blobs(request),
+        )
+        .await?;
+        verify_read("owner", self.port, record, reply.get_ref())
     }
 }
 
 impl Router {
     pub(super) async fn connect(port: u16) -> Result<Self> {
-        let endpoint =
-            Endpoint::from_shared(format!("http://127.0.0.1:{port}"))?.connect_timeout(CONNECT);
-        let channel = timeout(CONNECT, endpoint.connect())
-            .await
-            .map_err(|_| failure(format!("router {port} connection deadline")))?
-            .map_err(|err| failure(format!("router {port} connection failed: {err}")))?;
+        let channel = connect("router", port).await?;
         Ok(Self {
             port,
             cas: ContentAddressableStorageClient::new(channel.clone())
@@ -128,7 +238,7 @@ impl Router {
             ))
             .into());
         }
-        check_item(self.port, "BatchUpdateBlobs", row.status.as_ref())
+        check_item("router", self.port, "BatchUpdateBlobs", row.status.as_ref())
     }
 
     pub(super) async fn write_action(&mut self, record: &Record) -> Result<()> {
@@ -151,15 +261,10 @@ impl Router {
         let read = rpc(
             self.port,
             "BatchReadBlobs",
-            self.cas
-                .batch_read_blobs(request(api::BatchReadBlobsRequest {
-                    digests: vec![record.digest.clone()],
-                    digest_function: SHA256,
-                    ..Default::default()
-                })),
+            self.cas.batch_read_blobs(blob_request(record, None)),
         )
         .await?;
-        verify_read(self.port, record, &read)?;
+        verify_read("router", self.port, record, &read)?;
         let status = rpc(
             self.port,
             "QueryWriteStatus",
@@ -203,13 +308,14 @@ impl Router {
 }
 
 fn check_item(
+    role: &str,
     port: u16,
     op: &str,
     status: Option<&super::wire::google::rpc::Status>,
 ) -> Result<()> {
     if let Some(status) = status.filter(|status| status.code != 0) {
         return Err(failure(format!(
-            "router {port} {op} item status {}: {}",
+            "{role} {port} {op} item status {}: {}",
             status.code, status.message
         ))
         .into());
@@ -217,16 +323,21 @@ fn check_item(
     Ok(())
 }
 
-fn verify_read(port: u16, record: &Record, reply: &api::BatchReadBlobsResponse) -> Result<()> {
+fn verify_read(
+    role: &str,
+    port: u16,
+    record: &Record,
+    reply: &api::BatchReadBlobsResponse,
+) -> Result<()> {
     let [row] = reply.responses.as_slice() else {
-        return Err(failure(format!("router {port} returned the wrong read item count")).into());
+        return Err(failure(format!("{role} {port} returned the wrong read item count")).into());
     };
-    check_item(port, "BatchReadBlobs", row.status.as_ref())?;
+    check_item(role, port, "BatchReadBlobs", row.status.as_ref())?;
     if row.digest.as_ref() != Some(&record.digest)
         || row.compressor != 0
         || row.data.as_ref() != record.data.as_slice()
     {
-        return Err(failure(format!("router {port} returned a different blob")).into());
+        return Err(failure(format!("{role} {port} returned a different blob")).into());
     }
     Ok(())
 }
@@ -236,6 +347,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn direct_identity_requires_exactly_one_canonical_storage_pin() {
+        let mut metadata = MetadataMap::new();
+        assert!(owner_pin(&metadata).is_err());
+        for invalid in [
+            "0".repeat(64),
+            "A".repeat(64),
+            "a".repeat(63),
+            "z".repeat(64),
+        ] {
+            metadata.insert(PIN, invalid.parse().unwrap());
+            assert!(owner_pin(&metadata).is_err());
+        }
+        let valid: MetadataValue<Ascii> = "a".repeat(64).parse().unwrap();
+        metadata.insert(PIN, valid.clone());
+        let learned = owner_pin(&metadata).unwrap();
+        assert_eq!(learned, valid);
+        let record = Record::new(42);
+        let read = blob_request(&record, Some(&learned));
+        assert_eq!(read.metadata().get(PIN), Some(&valid));
+        assert_eq!(read.get_ref().digests, vec![record.digest.clone()]);
+        assert!(blob_request(&record, None).metadata().get(PIN).is_none());
+        metadata.append(PIN, valid);
+        assert!(owner_pin(&metadata).is_err());
+    }
+
+    #[test]
     fn batch_read_requires_one_exact_identity_item() {
         let record = Record::new(42);
         let good = api::batch_read_blobs_response::Response {
@@ -243,7 +380,14 @@ mod tests {
             data: record.data.clone().into(),
             ..Default::default()
         };
-        let check = |responses| verify_read(1, &record, &api::BatchReadBlobsResponse { responses });
+        let check = |responses| {
+            verify_read(
+                "owner",
+                1,
+                &record,
+                &api::BatchReadBlobsResponse { responses },
+            )
+        };
         assert!(check(vec![good.clone()]).is_ok());
         assert!(check(vec![good.clone(), good.clone()]).is_err());
         let mut wrong_bytes = good.clone();
@@ -252,6 +396,9 @@ mod tests {
         let mut wrong_digest = good.clone();
         wrong_digest.digest.as_mut().unwrap().size_bytes += 1;
         assert!(check(vec![wrong_digest]).is_err());
+        let mut wrong_compressor = good.clone();
+        wrong_compressor.compressor = 1;
+        assert!(check(vec![wrong_compressor]).is_err());
         let mut wrong_code = good;
         wrong_code.status = Some(super::super::wire::google::rpc::Status {
             code: 14,

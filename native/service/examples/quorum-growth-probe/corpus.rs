@@ -5,6 +5,7 @@ pub(super) const BYTES: usize = 128 << 10;
 
 pub(super) struct Record {
     pub(super) digest: api::Digest,
+    pub(super) digest_bytes: [u8; 32],
     pub(super) data: Vec<u8>,
     pub(super) action: api::Digest,
     pub(super) result: api::ActionResult,
@@ -33,7 +34,11 @@ impl Record {
             let state = start.wrapping_add(word.wrapping_mul(0x9e3779b97f4a7c15));
             data.extend_from_slice(&mix(state).to_le_bytes());
         }
-        let blob = digest(&data);
+        let hash = Sha256::digest(&data);
+        let blob = api::Digest {
+            hash: format!("{hash:x}"),
+            size_bytes: BYTES as i64,
+        };
         let result = api::ActionResult {
             output_files: vec![api::OutputFile {
                 path: format!("out/{id}.bin"),
@@ -44,6 +49,7 @@ impl Record {
         };
         Self {
             digest: blob,
+            digest_bytes: hash.into(),
             data,
             action: digest(format!("forge-quorum-growth-probe-v1/action/{id}").as_bytes()),
             result,
