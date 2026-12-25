@@ -31,8 +31,8 @@ file or symlink. A failed file creation or sync can leave committed metadata
 or a partial file. Startup refuses missing, nonregular, malformed or
 catalog-mismatched files, unavailable metadata, and occupied or overlapping
 listener ports. These refusals exit with code 1, a diagnostic on stderr and no
-listener address on stdout. See the [quorum lab guide](QUORUM.md) for
-topology, bootstrap and recovery.
+listener address on stdout. If `CONFIG` is missing, the router leaves it
+absent. Only the explicit initialization command can create it.
 
 Both commands accept `FORGE_MIRROR_ACKS` unset or `3` and
 `FORGE_LOCAL_VERIFY` unset or `0`. Unset the following variables for both
@@ -129,7 +129,7 @@ Run the static checks from the repository root on macOS or Linux with the locked
 cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-features --example repo-checks
 ```
 
-It discovers production `FORGE_` names in Rust source, requires each supported setting in this reference, checks declared role rejection text and checks that the usage text retains its listed maintenance commands. Synthetic drift cases cover a new undocumented setting, test hooks, benchmark-only source paths, role error changes and a missing usage command.
+It discovers production `FORGE_` names in Rust source, requires each supported setting in this reference, checks declared role rejection text and checks that the usage text retains its listed commands, including both quorum commands. Synthetic drift cases cover a new undocumented setting, test hooks, benchmark-only source paths, role error changes and a missing usage command.
 
 From the repository root on Linux with the locked Rust dependencies cached, run the binary-driven configuration fixture:
 
@@ -138,7 +138,13 @@ cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin=f
 native/service/target/debug/examples/forge-verify native-config native/service/target/debug/forge-service
 ```
 
-It checks missing-argument usage, malformed owner configuration and storage-only setting rejection by frontend and router processes. It uses temporary directories and loopback-only inputs.
+It checks missing-argument usage, malformed owner configuration and storage-only setting rejection by frontend and router processes. The quorum cases check malformed triple lengths, a disallowed owner group count and rejection of host or URL syntax. Each quorum case requires exit code 1, a diagnostic, empty stdout and no file creation in the configuration directory. These cases need no running voters.
+
+Run the dedicated Linux contract tests for duplicate and overlapping ports, missing and malformed configuration, and preservation of existing files.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml --test quorum_contract
+```
 
 ## Machine-readable inventory
 
