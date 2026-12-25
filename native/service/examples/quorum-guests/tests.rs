@@ -1,0 +1,300 @@
+use super::*;
+
+fn report(mode: &str, port: u64, first: u64, count: u64) -> String {
+    let bytes = match (mode, first, count) {
+        ("seed" | "verify", 0, 12) => 1_991_011,
+        ("seed", 12, 12) => 2_061_136,
+        ("verify" | "read-only", 0, 24) => 4_052_147,
+        ("unavailable" | "missing", _, _) => 0,
+        _ => panic!("fixture range"),
+    };
+    let refused_first = match mode {
+        "read-only" => Some(1u64 << 31),
+        "unavailable" => Some(24),
+        _ => None,
+    };
+    json!({
+        "schema": "forge-quorum-probe-v1", "mode": mode, "port": port, "first": first, "count": count,
+        "verified_records": if bytes == 0 { 0 } else { count }, "verified_bytes": bytes,
+        "missing_records": if mode == "missing" { count } else { 0 }, "refused_first": refused_first,
+        "refused_blob_writes": if refused_first.is_some() { count * 3 } else { 0 },
+        "refused_action_updates": if refused_first.is_some() { count } else { 0 },
+        "refused_action_reads": if mode == "unavailable" { count } else { 0 },
+        "retryable_presence_probes": if mode == "read-only" { 87 } else { 0 },
+    }).to_string()
+}
+
+fn race() -> String {
+    json!({
+        "schema": "forge-quorum-probe-v1", "mode": "race", "port": 19000, "second_port": 19001,
+        "count": 8, "record_starts": [10_000, 20_000, 30_000], "verified_records": 24,
+        "agreed_actions": 8, "first_router_action_wins": 8, "second_router_action_wins": 0,
+        "contention_retries": 11,
+    })
+    .to_string()
+}
+
+fn owner_audit(slot: usize, first: u64) -> String {
+    json!({
+        "schema": "forge-quorum-probe-v1", "mode": "owner-audit", "port": 19090,
+        "owner_identity": format!("{slot:064x}"), "first": first, "count": 24,
+        "verified_records": 24, "verified_blobs": 72,
+        "verified_bytes": if first == 0 { 4_052_147 } else { COMPANION_BYTES },
+        "missing_actions": 24,
+    })
+    .to_string()
+}
+
+const COMPANION_BYTES: u64 = 4_150_671;
+
+fn base_log(id: usize, boot: usize) -> String {
+    format!("id={id} groups=2 boot=00000000-0000-0000-0000-{boot:012x}\n")
+}
+
+fn router_log(fresh: bool) -> String {
+    let mut events = vec![
+        format!("CONFIG_SHA256={:064x}", 7),
+        "ROUTER_READY port=19000".into(),
+        "ROUTER_READY port=19001".into(),
+    ];
+    if fresh {
+        events.extend([
+            report("seed", 19000, 0, 12),
+            report("verify", 19001, 0, 12),
+            "REQUEST_DOWN1".into(),
+            report("seed", 19000, 12, 12),
+            report("verify", 19001, 0, 24),
+            "ROUTER_READY port=19000".into(),
+            report("verify", 19000, 0, 24),
+            "REQUEST_DOWN2".into(),
+            report("unavailable", 19000, 24, 4),
+            "REQUEST_RESTORE".into(),
+            report("missing", 19001, 24, 4),
+            report("verify", 19001, 0, 24),
+            "REQUEST_OWNER_STOP".into(),
+            report("read-only", 19000, 0, 24),
+            "REQUEST_OWNER_RESTORE".into(),
+        ]);
+    }
+    for port in [19000, 19001] {
+        events.extend([
+            report("verify", port, 0, 24),
+            report("missing", port, 24, 4),
+            report("missing", port, 1 << 31, 24),
+        ]);
+    }
+    events.push(
+        json!({"revision": 150, "records": 24, "blob_keys": 72, "action_keys": 24,
+        "action_bytes": 5620})
+        .to_string(),
+    );
+    if !fresh {
+        events.push(race());
+    }
+    events.push(format!(
+        "ROUTER_COMPLETE phase={}",
+        if fresh { "fresh" } else { "reopen" }
+    ));
+    events.join("\n")
+}
+
+fn node(fresh: bool, id: usize) -> String {
+    let log = if id == 1 {
+        router_log(fresh)
+    } else if id <= 4 {
+        let slot = id - 1;
+        let fault = if fresh && slot == 3 {
+            "OWNER_STOPPED slot=3\nOWNER_REJOINED slot=3\n"
+        } else {
+            ""
+        };
+        let second = if slot == 3 {
+            report("missing", 19090, 1 << 31, 24)
+        } else {
+            owner_audit(slot, 1 << 31)
+        };
+        format!(
+            "OWNER_READY slot={slot}\n{fault}{}\n{second}\nOWNER_COMPLETE slot={slot}",
+            owner_audit(slot, 0)
+        )
+    } else {
+        let slot = id - 4;
+        let fault = if fresh && slot < 3 {
+            format!("VOTER_DOWN slot={slot}\nVOTER_REJOINED slot={slot}\n")
+        } else {
+            String::new()
+        };
+        format!("VOTER_READY slot={slot}\n{fault}VOTER_FINISHED slot={slot}")
+    };
+    let boot = id + if fresh { 0 } else { 7 };
+    format!("{}{log}\n{EXIT}\n", base_log(id, boot))
+}
+
+struct Fixture(PathBuf);
+use std::path::PathBuf;
+
+impl Fixture {
+    fn new() -> Self {
+        static SEQUENCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "forge-quorum-guests-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        for (name, fresh) in [("fresh", true), ("reopen", false)] {
+            let phase = root.join(name);
+            fs::create_dir(&phase).unwrap();
+            for id in 1..=7 {
+                fs::write(phase.join(format!("node{id}.log")), node(fresh, id)).unwrap();
+            }
+            fs::write(
+                phase.join("host.log"),
+                "LAN sent=900 dropped=0 retries=0\nLAN sent=500 dropped=1 retries=0\n",
+            )
+            .unwrap();
+        }
+        Self(root)
+    }
+
+    fn rejects(&self, path: &str, from: &str, to: &str, error: &str) {
+        let path = self.0.join(path);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains(from), "fixture match");
+        fs::write(&path, text.replacen(from, to, 1)).unwrap();
+        let observed = check(&self.0).unwrap_err();
+        fs::write(path, text).unwrap();
+        assert!(observed.contains(error), "expected {error}, got {observed}");
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn reports_complete_two_phase_receipts_including_postflight_and_lan_rows() {
+    let fixture = Fixture::new();
+    let receipt = check(&fixture.0).unwrap();
+    assert_eq!(receipt["unique_boots"], 14);
+    assert_eq!(receipt["committed_records_before_race"], 24);
+    assert_eq!(receipt["reopen_race_rounds"], 8);
+    assert_eq!(receipt["direct_owner_probe_receipts"], 12);
+    assert_eq!(receipt["fresh"]["lan"][1]["dropped"], 1);
+}
+
+#[test]
+fn refuses_missing_or_reused_boot_and_failed_or_duplicate_exit() {
+    let fixture = Fixture::new();
+    fixture.rejects(
+        "reopen/node1.log",
+        &base_log(1, 8),
+        &base_log(1, 1),
+        "boot is reused",
+    );
+    fixture.rejects(
+        "fresh/node2.log",
+        "id=2 groups=2",
+        "id=1 groups=2",
+        "guest identity",
+    );
+    fixture.rejects(
+        "fresh/node2.log",
+        EXIT,
+        "FORGE_VM_EXIT=1",
+        "clean final VM exit",
+    );
+    fixture.rejects(
+        "fresh/node2.log",
+        EXIT,
+        "FORGE_VM_EXIT=0\nFORGE_VM_EXIT=0",
+        "earlier VM exit",
+    );
+    fixture.rejects(
+        "fresh/node2.log",
+        "FORGE_VM_EXIT=0\n",
+        "FORGE_VM_EXIT=0",
+        "incomplete final log line",
+    );
+}
+
+#[test]
+fn refuses_incomplete_roles_changed_config_and_bad_direct_ownership() {
+    let fixture = Fixture::new();
+    fixture.rejects(
+        "fresh/node5.log",
+        "VOTER_DOWN slot=1\n",
+        "",
+        "voter transition",
+    );
+    fixture.rejects(
+        "fresh/node4.log",
+        "OWNER_REJOINED slot=3\n",
+        "",
+        "owner loss and recovery",
+    );
+    fixture.rejects(
+        "reopen/node1.log",
+        &format!("CONFIG_SHA256={:064x}", 7),
+        &format!("CONFIG_SHA256={:064x}", 8),
+        "fingerprint changed",
+    );
+    fixture.rejects(
+        "reopen/node3.log",
+        &format!("{:064x}", 2),
+        &format!("{:064x}", 1),
+        "owner pin changed",
+    );
+    fixture.rejects(
+        "fresh/node4.log",
+        "\"missing_records\":24",
+        "\"missing_records\":23",
+        "incorrect missing receipt",
+    );
+}
+
+#[test]
+fn refuses_wrong_probe_totals_out_of_order_audit_race_and_host_counters() {
+    let fixture = Fixture::new();
+    fixture.rejects(
+        "fresh/node1.log",
+        "\"verified_bytes\":1991011",
+        "\"verified_bytes\":1991012",
+        "incorrect seed receipt",
+    );
+    fixture.rejects(
+        "fresh/node1.log",
+        "\"refused_blob_writes\":12",
+        "\"refused_blob_writes\":0",
+        "incorrect unavailable receipt",
+    );
+    fixture.rejects(
+        "reopen/node1.log",
+        "\"action_bytes\":5620",
+        "\"action_bytes\":5619",
+        "incorrect pre-race catalog audit",
+    );
+    let audit = json!({"revision": 150, "records": 24, "blob_keys": 72, "action_keys": 24,
+        "action_bytes": 5620})
+    .to_string();
+    fixture.rejects(
+        "reopen/node1.log",
+        &format!("{audit}\n{}", race()),
+        &format!("{}\n{audit}", race()),
+        "catalog audit revision",
+    );
+    fixture.rejects(
+        "reopen/node1.log",
+        "\"agreed_actions\":8",
+        "\"agreed_actions\":7",
+        "incorrect reopened router race",
+    );
+    fixture.rejects(
+        "reopen/host.log",
+        "retries=0",
+        "retries=-1",
+        "invalid LAN counter",
+    );
+}
