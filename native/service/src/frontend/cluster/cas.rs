@@ -6,14 +6,16 @@ use crate::{
         batch_update_blobs_response::Response as WriteItem,
     },
     batch,
-    frontend::{RequestChannel, forward_until},
+    codec::BatchCodec,
+    frontend::{RequestChannel, completion, forward_until},
     parse, scope, status,
 };
-use prost::bytes::Bytes;
+use prost::{Message, bytes::Bytes};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     future::Future,
+    sync::Arc,
     time::Duration,
 };
 use tokio::time::{Instant, timeout_at};
@@ -56,6 +58,27 @@ pub(super) async fn live_lookup<T>(
 
 fn malformed() -> Status {
     Status::data_loss("inconsistent replica response")
+}
+
+// Only a locally proven disconnect qualifies as an omission. Neither a
+// deadline nor a non-success trailer after a reply may count as a copy.
+async fn checked_cas_reply<A, B>(
+    channel: RequestChannel,
+    query: A,
+    path: &'static str,
+    until: Instant,
+) -> Result<Response<B>, Status>
+where
+    A: Message + Default + 'static,
+    B: Message + Default + 'static,
+{
+    let codec = BatchCodec::<A, B>::default();
+    let call = async {
+        completion::unary(channel, query, path, codec, 8 << 20, |_| malformed())
+            .await
+            .map(Response::new)
+    };
+    forward_until(call, until).await
 }
 
 type BlobKey = ([u8; 32], u64);
@@ -303,11 +326,22 @@ impl Cluster {
                 .collect(),
             ..Default::default()
         };
-        let requested = std::sync::Arc::new(requested);
+        let requested = Arc::new(requested);
         let expected = requested.clone();
+        let require_repair = self.spool.is_some() && self.tolerate_one;
         let call = async move |channel: RequestChannel| {
-            let mut client = channel.into_cas();
-            let reply = forward_until(client.find_missing_blobs(query.clone()), deadline()).await?;
+            let until = deadline();
+            let reply = if require_repair {
+                checked_cas_reply(
+                    channel,
+                    query.clone(),
+                    "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs",
+                    until,
+                )
+                .await?
+            } else {
+                forward_until(channel.into_cas().find_missing_blobs(query.clone()), until).await?
+            };
             verified_missing(&expected, reply.into_inner())
         };
         let replies = match dispatch {
@@ -315,14 +349,13 @@ impl Cluster {
             LookupDispatch::Reserved(slots) => self.parallel_group(group, slots, call).await?,
             LookupDispatch::Serial => self.serial_lookup(group, kind, call).await?,
         };
-        let require_ticket = self.spool.is_some() && self.tolerate_one;
-        let ledger = (require_ticket && replies.iter().any(Option::is_none))
+        let ledger = (require_repair && replies.iter().any(Option::is_none))
             .then(|| self.local_actions().cloned())
             .transpose()?;
         missing_with_repair(
             &requested,
             replies,
-            require_ticket,
+            require_repair,
             move |items| async move {
                 // One admission and one bounded redb snapshot per group, even
                 // when a client asks about thousands of keys during an outage.
@@ -434,6 +467,7 @@ impl Cluster {
         // placement. A failed RPC can leave earlier replicas committed.
         let mut debt = Vec::new();
         let mut degraded = [0; 8];
+        let checked_reply = self.spool.is_some() && self.tolerate_one;
         for (group, (peers, mut positions)) in self.shards.iter().zip(groups).enumerate() {
             let mut skipped = false;
             for (member, peer) in peers.iter().enumerate() {
@@ -444,7 +478,7 @@ impl Cluster {
                 // and deadline failures must not consume an owner omission.
                 let permit = kind.reserve(&peer.unary, "owner unary queue full").await?;
                 check_live_write_time(until)?;
-                let mut client = peer.dispatch(permit)?.into_cas();
+                let channel = peer.dispatch(permit)?;
                 let query = api::BatchUpdateBlobsRequest {
                     digest_function: 1,
                     requests: positions
@@ -453,7 +487,20 @@ impl Cluster {
                         .collect(),
                     ..Default::default()
                 };
-                let call = forward_until(client.batch_update_blobs(query), deadline());
+                let call = async {
+                    let until = deadline();
+                    if checked_reply {
+                        checked_cas_reply(
+                            channel,
+                            query,
+                            "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+                            until,
+                        )
+                        .await
+                    } else {
+                        forward_until(channel.into_cas().batch_update_blobs(query), until).await
+                    }
+                };
                 let Some(reply) = self.mirror(group, member, &mut skipped, call).await? else {
                     continue;
                 };
@@ -842,6 +889,10 @@ impl ContentAddressableStorage for Cluster {
 #[cfg(test)]
 #[path = "cas/large_missing.rs"]
 mod large_missing;
+
+#[cfg(all(test, not(feature = "guest-lab")))]
+#[path = "cas/large_unary_tests.rs"]
+mod large_unary_tests;
 
 #[cfg(test)]
 #[path = "cas/live_write_tests.rs"]
