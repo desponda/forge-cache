@@ -199,10 +199,6 @@ impl Store {
 }
 
 #[cfg(test)]
-#[path = "tests/failed_sync.rs"]
-mod failed_sync;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use failed_sync::{Timing, inject};

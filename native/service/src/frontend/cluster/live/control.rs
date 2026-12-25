@@ -23,7 +23,12 @@ impl Request {
         let mut frame = [0; 16];
         frame[..8].copy_from_slice(&self.generation.to_le_bytes());
         frame[8..10].copy_from_slice(&self.weight.to_le_bytes());
-        for (chunk, value) in frame[10..].chunks_exact_mut(2).zip(self.ports) {
+        for (chunk, value) in frame[10..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(self.ports)
+        {
             chunk.copy_from_slice(&value.to_le_bytes());
         }
         frame
