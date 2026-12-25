@@ -27,9 +27,11 @@ use tower::ServiceExt;
 const SIZE: usize = OBJECT_LIMIT + 1;
 const DEADLINE: Duration = Duration::from_secs(15);
 
+type VerificationSignals = (oneshot::Sender<()>, oneshot::Sender<()>);
+
 thread_local! {
     // One observation, scoped to the test's current-thread runtime.
-    pub(super) static VERIFY_PROBE: RefCell<Option<(oneshot::Sender<()>, oneshot::Sender<()>)>> =
+    pub(super) static VERIFY_PROBE: RefCell<Option<VerificationSignals>> =
         const { RefCell::new(None) };
 }
 

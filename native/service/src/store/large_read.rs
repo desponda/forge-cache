@@ -37,6 +37,18 @@ impl Store {
         size: u64,
         range: Range<usize>,
     ) -> io::Result<Option<LargeRead>> {
+        self.large_read_while(key, size, range, || true)
+    }
+
+    /// Stop verification at a chunk boundary if the consumer is gone.
+    /// A cancelled scan never yields a partially authenticated reader.
+    pub fn large_read_while(
+        &self,
+        key: Key,
+        size: u64,
+        range: Range<usize>,
+        live: impl Fn() -> bool,
+    ) -> io::Result<Option<LargeRead>> {
         if !(MIN_SIZE..=MAX_SIZE).contains(&size)
             || range.start > range.end
             || range.end as u64 > size
@@ -47,13 +59,23 @@ impl Store {
             ));
         }
         self.require_large_append_only()?;
-        let Some((locations, committed_end)) = self.large_locations(key, size as usize)? else {
+        let check = || {
+            if live() {
+                Ok(())
+            } else {
+                Err(Error::new(ErrorKind::Interrupted, "large read abandoned"))
+            }
+        };
+        check()?;
+        let Some((locations, committed_end)) = self.large_locations(key, size as usize, &check)?
+        else {
             return Ok(None);
         };
         let reader = self.payload.committed_reader(committed_end)?;
         let mut whole = Sha256::new();
         let mut runs = locations.chunk_by(|left, right| left == right).peekable();
         while let Some(run) = runs.next() {
+            check()?;
             // The large store is append-only under the segment lease. A run
             // refers to one stored extent, but every occurrence contributes
             // its bytes to the ordered whole-object digest.
@@ -70,9 +92,11 @@ impl Store {
                 return Err(corrupt());
             }
             for _ in run {
+                check()?;
                 whole.update(&data[..len]);
             }
         }
+        check()?;
         if Key::from(whole.finalize()) != key {
             return Err(corrupt());
         }
@@ -85,7 +109,12 @@ impl Store {
         }))
     }
 
-    fn large_locations(&self, key: Key, size: usize) -> io::Result<Option<(Vec<Location>, u64)>> {
+    fn large_locations(
+        &self,
+        key: Key,
+        size: usize,
+        check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<Option<(Vec<Location>, u64)>> {
         let tx = self.index()?.begin_read().map_err(Error::other)?;
         let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
         let Some(record) = objects.get(&key).map_err(Error::other)? else {
@@ -115,6 +144,7 @@ impl Store {
         let mut locations = Vec::with_capacity(keys.len());
         let mut remaining = size;
         for (i, digest) in keys.iter().enumerate() {
+            check()?;
             let (offset, len) = chunks
                 .get(digest)
                 .map_err(Error::other)?

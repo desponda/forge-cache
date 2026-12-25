@@ -55,6 +55,9 @@ pub(super) async fn read(
     permit: OwnedSemaphorePermit,
 ) -> Result<Response<BoxStream<ReadResponse>>, Status> {
     cache.flights.record_origin();
+    // Aborting a blocking task can only stop it while queued. A worker
+    // waiting for the store lock has started, even if it has read no bytes.
+    let (caller, _interest) = tokio::sync::oneshot::channel::<()>();
     #[cfg(test)]
     let probe = tests::VERIFY_PROBE.with(|probe| probe.borrow_mut().take());
     let mut worker = AbortQueued(cache.start_work(move |db| {
@@ -66,12 +69,15 @@ pub(super) async fn read(
         let db = db
             .read()
             .map_err(|_| Status::internal("store unavailable"))?;
+        if caller.is_closed() {
+            return Err(Status::cancelled("large read abandoned"));
+        }
         #[cfg(test)]
         if let Some(verifying) = verifying {
             let _ = verifying.send(());
         }
         let reader = db
-            .large_read(key, size, range)
+            .large_read_while(key, size, range, || !caller.is_closed())
             .map_err(storage_error)?
             .ok_or_else(|| Status::not_found("missing blob"))?;
         Ok((reader, Arc::new(permit)))
