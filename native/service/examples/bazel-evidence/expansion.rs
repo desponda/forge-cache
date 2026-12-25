@@ -1,0 +1,286 @@
+//! Weighted offline growth with exact Bazel and returning-owner evidence.
+use crate::{
+    dashboard,
+    evidence::{Report, Result},
+    fleet::Fleet,
+    growth::{self, InventoryProgress, Layout, LiveSet, OwnerReads, Phase, RepairInventory},
+    runner::Replay,
+};
+use std::{
+    fs::DirBuilder,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener},
+    os::unix::fs::DirBuilderExt,
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+
+const OWNERS: [&str; 9] = [
+    "owner-0", "owner-1", "owner-2", "owner-3", "owner-4", "owner-5", "owner-6", "owner-7",
+    "owner-8",
+];
+const ROUTER: &str = "actions";
+const RETURNING: usize = 6;
+const FIRST_DASHBOARD_OWNER: usize = 7;
+const DASHBOARD_TIMEOUT: Duration = Duration::from_secs(5);
+const REPAIR_POLL: Duration = Duration::from_millis(100);
+
+pub(crate) fn run(root: &Path, owner: &Path, bazel: &Path, jobs: u8) -> Result<()> {
+    let mut fleet = Fleet::new(root, owner);
+    let result = exercise(root, bazel, jobs, &mut fleet);
+    let cleanup = fleet.stop_all();
+    match (result, cleanup) {
+        (Ok(()), result) | (result, Ok(())) => result,
+        (Err(error), Err(cleanup)) => Err(format!("{error}; growth cleanup: {cleanup}")),
+    }
+}
+
+fn exercise(root: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<'_>) -> Result<()> {
+    let mut ports = [0; OWNERS.len()];
+    for (&name, slot) in OWNERS[..RETURNING].iter().zip(&mut ports) {
+        *slot = fleet.start(name, 0, None, &[], false)?.port();
+    }
+    let mut shards = vec![triple(&ports[..3]), triple(&ports[3..RETURNING])];
+    let router = fleet.start(ROUTER, 0, None, &shards, false)?;
+
+    // Hold distinct future ports while all the old endpoints are bound.
+    // Offline growth publishes their addresses without opening listeners.
+    let new_owners = [
+        ReservedPort::new()?,
+        ReservedPort::new()?,
+        ReservedPort::new()?,
+    ];
+    let dashboards = [ReservedPort::new()?, ReservedPort::new()?];
+    let repair_dashboard = ReservedPort::new()?;
+    for (slot, reservation) in ports[RETURNING..].iter_mut().zip(&new_owners) {
+        *slot = reservation.address.port();
+    }
+    let dashboard_addresses = dashboards.each_ref().map(|port| port.address);
+    let layout = Layout::new(ports, router.port())?;
+    let replay = Replay::new(root, bazel, router, jobs);
+    let cold = build(&replay, fleet, &layout, Phase::Cold)?;
+    build(&replay, fleet, &layout, Phase::Warm)?;
+
+    for name in &OWNERS[RETURNING..] {
+        let dir = root.join(name);
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|error| format!("{}: {error}", dir.display()))?;
+    }
+    require_running(fleet, &layout, LiveSet::Initial)?;
+    fleet.stop(ROUTER)?;
+    fleet.stop_all()?;
+    require_running(fleet, &layout, LiveSet::Stopped)?;
+    let added = triple(&ports[RETURNING..]);
+    let mut grow = ["grow", ROUTER, "2", &added].map(str::to_owned).to_vec();
+    grow.extend(OWNERS.map(str::to_owned));
+    let moved = fleet.maintenance(&grow, 0)?;
+    let placement = fleet.maintenance(&["inspect-cluster".into(), ROUTER.into()], 0)?;
+    layout.verify_growth(&moved, &placement)?;
+    println!("{}", moved.trim());
+
+    for (&name, &port) in OWNERS[..RETURNING].iter().zip(&ports) {
+        fleet.start(name, port, None, &[], false)?;
+    }
+    let [first_dashboard, second_dashboard] = dashboards;
+    for ((&name, reservation), dashboard) in OWNERS[RETURNING..].iter().zip(new_owners).zip([
+        None,
+        Some(first_dashboard),
+        Some(second_dashboard),
+    ]) {
+        // Release only the endpoints needed for this start. A contested
+        // handoff must fail startup at the requested port.
+        let inventory = dashboard.map(ReservedPort::release);
+        fleet.start(name, reservation.release(), inventory, &[], false)?;
+    }
+    shards.push(added);
+    fleet.start(ROUTER, router.port(), None, &shards, true)?;
+    require_running(fleet, &layout, LiveSet::Expanded)?;
+
+    fleet.stop(OWNERS[RETURNING])?;
+    require_running(fleet, &layout, LiveSet::Degraded)?;
+    let before = metrics(dashboard_addresses)?;
+    build(&replay, fleet, &layout, Phase::DegradedWarm)?;
+    let after = metrics(dashboard_addresses)?;
+    let reads = growth::verify_replay_reads(
+        &layout,
+        &cold,
+        std::array::from_fn(|i| OwnerReads {
+            port: ports[FIRST_DASHBOARD_OWNER + i],
+            before: &before[i],
+            after: &after[i],
+        }),
+    )?;
+    println!(
+        "{}: {} ByteStream origin attempts, {} batch hits and {} verified batch bytes on the new shard",
+        Phase::DegradedWarm.name(),
+        reads.origins,
+        reads.batch_hits,
+        reads.batch_bytes,
+    );
+
+    replay.edit("admin", "// admin edited during outage\n")?;
+    let edited = build(&replay, fleet, &layout, Phase::DegradedEdit)?;
+    let expected = growth::edited_outputs(&cold, &edited)?;
+    build(&replay, fleet, &layout, Phase::DegradedEditedWarm)?;
+    require_running(fleet, &layout, LiveSet::Degraded)?;
+    let returning_dashboard = repair_dashboard.address;
+    fleet.start(
+        OWNERS[RETURNING],
+        ports[RETURNING],
+        Some(repair_dashboard.release()),
+        &[],
+        false,
+    )?;
+
+    // Poll the returning owner directly. No Bazel call occurs between this
+    // restart and observing both edited CAS rows in the same snapshot.
+    let mut repair = RepairInventory::new(expected, Instant::now());
+    loop {
+        require_running(fleet, &layout, LiveSet::Expanded)?;
+        let (path, timeout) = repair.request(Instant::now())?;
+        let (status, body) = dashboard::get(returning_dashboard, &path, timeout)
+            .map_err(|error| format!("owner-6 inventory at {returning_dashboard}: {error}"))?;
+        match repair.observe(&path, status, &body, Instant::now())? {
+            InventoryProgress::Ready => break,
+            InventoryProgress::NextPage => {}
+            InventoryProgress::Retry => {
+                let (_, remaining) = repair.request(Instant::now())?;
+                thread::sleep(REPAIR_POLL.min(remaining));
+            }
+        }
+    }
+    println!("restarted owner has both edited CAS digests and sizes");
+    build(&replay, fleet, &layout, Phase::RestartedWarm)?;
+    Ok(())
+}
+
+fn require_running(fleet: &mut Fleet<'_>, layout: &Layout, live: LiveSet) -> Result<()> {
+    layout.verify_running(live, &fleet.snapshot()?)
+}
+
+fn build(
+    replay: &Replay<'_>,
+    fleet: &mut Fleet<'_>,
+    layout: &Layout,
+    phase: Phase,
+) -> Result<Report> {
+    let mut check = || {
+        let live = match phase {
+            Phase::Cold | Phase::Warm => LiveSet::Initial,
+            Phase::DegradedWarm | Phase::DegradedEdit | Phase::DegradedEditedWarm => {
+                LiveSet::Degraded
+            }
+            Phase::RestartedWarm => LiveSet::Expanded,
+        };
+        require_running(fleet, layout, live)
+    };
+    check()?;
+    let report = replay.build(phase.name(), true, misses(phase), &mut check)?;
+    check()?;
+    Ok(report)
+}
+
+fn misses(phase: Phase) -> &'static [&'static str] {
+    match phase {
+        Phase::Cold => &[
+            "admin.bundle",
+            "admin.sources",
+            "isolated.bundle",
+            "isolated.sources",
+            "shop.bundle",
+            "shop.sources",
+        ],
+        Phase::DegradedEdit => &["admin.bundle", "admin.sources"],
+        Phase::Warm | Phase::DegradedWarm | Phase::DegradedEditedWarm | Phase::RestartedWarm => &[],
+    }
+}
+
+fn triple(ports: &[u16]) -> String {
+    ports
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn metrics([a, b]: [SocketAddrV4; 2]) -> Result<[String; 2]> {
+    let read = |address| {
+        let (status, body) = dashboard::get(address, "/metrics", DASHBOARD_TIMEOUT)
+            .map_err(|error| format!("metrics at {address}: {error}"))?;
+        if status != 200 {
+            return Err(format!("metrics at {address} returned HTTP {status}"));
+        }
+        String::from_utf8(body).map_err(|error| format!("metrics at {address}: {error}"))
+    };
+    Ok([read(a)?, read(b)?])
+}
+
+struct ReservedPort {
+    listener: TcpListener,
+    address: SocketAddrV4,
+}
+
+impl ReservedPort {
+    fn new() -> Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .map_err(|error| format!("reserve growth port: {error}"))?;
+        let SocketAddr::V4(address) = listener.local_addr().map_err(|error| error.to_string())?
+        else {
+            return Err("expected IPv4 growth reservation".into());
+        };
+        Ok(Self { listener, address })
+    }
+
+    fn release(self) -> u16 {
+        drop(self.listener);
+        self.address.port()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn reservations_release_only_the_selected_endpoint() {
+        let first = ReservedPort::new().unwrap();
+        let second = ReservedPort::new().unwrap();
+        assert_eq!(*first.address.ip(), Ipv4Addr::LOCALHOST);
+        assert_ne!(first.address, second.address);
+        for address in [first.address, second.address] {
+            assert_eq!(
+                TcpListener::bind(address).unwrap_err().kind(),
+                ErrorKind::AddrInUse
+            );
+        }
+        let released = TcpListener::bind((Ipv4Addr::LOCALHOST, first.release())).unwrap();
+        assert_ne!(
+            released.local_addr().unwrap(),
+            SocketAddr::V4(second.address)
+        );
+        assert_eq!(
+            TcpListener::bind(second.address).unwrap_err().kind(),
+            ErrorKind::AddrInUse
+        );
+    }
+
+    #[test]
+    fn phase_expectations_preserve_the_two_edited_actions_and_four_warm_builds() {
+        assert_eq!(misses(Phase::Cold).len(), 6);
+        assert_eq!(
+            misses(Phase::DegradedEdit),
+            ["admin.bundle", "admin.sources"]
+        );
+        for phase in [
+            Phase::Warm,
+            Phase::DegradedWarm,
+            Phase::DegradedEditedWarm,
+            Phase::RestartedWarm,
+        ] {
+            assert!(misses(phase).is_empty(), "{}", phase.name());
+        }
+    }
+}
