@@ -37,16 +37,19 @@ Bazel output bases.
 service="$PWD/native/service/target/debug/forge-service"
 replay="$PWD/native/service/target/debug/examples/bazel-evidence"
 "$replay" run "$service" "${BAZEL:?set BAZEL to the absolute path of Bazel 7.6.1}" \
-  --jobs=1 --tree-outputs
+  --jobs=3 --tree-outputs
+"$replay" run "$service" "$BAZEL" --jobs=3 --tree-shards
 ```
 
-The recorded ARM64 Linux guest run with Bazel 7.6.1 reported two local
+Both ARM64 Linux guest runs with Bazel 7.6.1 reported two local
 executions and zero remote hits in control, cold and edit. Warm and strict
 reopen had two remote hits and zero local executions. The fixture checks
 nested file bytes, a zero-byte file, executable mode and downstream output.
-The final offline check verified the original and edited descriptors and
-descendants on all three mirrors. This replay covers one pinned group on
-one host. [Replay requirements](../native/service/examples/bazel-evidence/README.md#live-replay)
+The offline checks verified both versions of the descriptors and
+their descendants. The single-group run checked all three mirrors. The
+two-group run checked five distinct nonempty CAS objects before and after
+strict reopen. Each check found all 15 assigned copies and no copies in
+the 15 off-group positions. Both runs used one host. [Replay requirements](../native/service/examples/bazel-evidence/README.md#live-replay)
 
 ## Accepted results and placement
 
@@ -85,9 +88,11 @@ exercise a Tree and nested file on different groups, strict reopen with
 one leaf owner absent, and an append followed by direct checks of relocated
 copies. The quorum fixture also requires catalog receipts and live owner
 verification, even when a reader's RAM cache holds the bytes. These checks
-extend the single-group Bazel replay with targeted protocol cases. They
-leave independent-host loss and real Bazel directory workloads across
-sharded and quorum deployments unverified.
+extend the one-group and two-group Bazel replays. The degraded-write
+fixture also checks that a restored owner acquires the files and all
+separately advertised directories after a two-copy acknowledgement.
+Independent-host failure and real Bazel directory workloads with a shared
+catalog remain unverified.
 
 ```sh
 CARGO_BUILD_JOBS=1 cargo test --offline --locked \

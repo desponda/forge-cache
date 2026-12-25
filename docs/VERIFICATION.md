@@ -258,8 +258,10 @@ Run the [Tree client replay and old-binary test](DIRECTORY_OUTPUTS.md)
 on Linux. Use fresh output bases. Require two local actions in the control,
 cold and edited phases and two remote hits for warm and strict reopen.
 After the final stop, compare both directory versions and all file bytes
-directly on all three mirrors. Run the synthetic cross-shard and catalog
-cases as well. They exercise missing, damaged and separately advertised
+directly on all three assigned mirrors. For `--tree-shards`, require
+off-group absence as well. The six-owner guest replay checked 15 positive
+and 15 negative placements on both sides of the restart. Run the synthetic
+cross-shard and catalog cases as well. They exercise missing, damaged and separately advertised
 directories, bounded graph expansion, repair after a two-copy acknowledgement,
 retention, growth and refusal of an incompatible volume.
 

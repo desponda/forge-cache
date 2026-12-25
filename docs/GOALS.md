@@ -235,7 +235,7 @@ The [tail reuse tests](decisions/0005-offline-eviction.md#verification) cover pa
 | Capability | Current limit | Evidence to close |
 | --- | --- | --- |
 | ByteStream | Buffered up to 16 MiB by default. The [dedicated owner](LARGE_OBJECTS.md) stages up to 128 MiB with two scratch slots and retry from zero. | Bound replicated staging and verified reads across owner restart. Measure memory, filesystem traffic and tail latency under concurrent transfers. |
-| Directory results | [Opt-in Tree results](DIRECTORY_OUTPUTS.md) with full dependency checks. Bazel 7.6.1 rebuilt nested output and its consumer from a clean output base. | Repeat on sharded and shared-catalog deployments with real builds, independent owner failures and concurrent pressure. Root-only results and symlinks remain open. |
+| Directory results | [Opt-in Tree results](DIRECTORY_OUTPUTS.md) with full dependency checks. Bazel 7.6.1 rebuilt nested output and its consumer from a clean output base. | Repeat the two-shard build with shared metadata, independent owner failures and concurrent pressure. Root-only results and symlinks remain open. |
 | Compression | Identity only | Negotiate Zstandard. Bound decompressed bytes, reject malformed streams and compare CPU to wire savings. |
 | Instances | Default only | Issue identical keys in two namespaces. Prove tenant isolation through storage, admission and cached reads. |
 | Digest selection | SHA-256 only | Select additional functions from client demand. Exercise explicit negotiation, ambiguous lengths and key separation. |
