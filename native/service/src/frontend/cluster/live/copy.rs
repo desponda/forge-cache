@@ -1,5 +1,7 @@
 //! Copy the forward closure of the source CAS while the live write fence holds.
-use super::super::{Cluster, Frontend, Placement, reconcile, repair, stream, union};
+mod pacing;
+
+use super::super::{Cluster, Frontend, Placement, repair, stream, union};
 use crate::{
     api,
     frontend::{CapabilitiesClient, stream::Upload},
@@ -38,6 +40,7 @@ pub(super) async fn migrate(source: &Cluster, target: &Cluster) -> Result<Report
     }
 
     let mut report = Report::default();
+    let mut pacer = pacing::Pacer::new();
     for (group, peers) in source.shards.iter().enumerate() {
         let mut cursor = None;
         loop {
@@ -48,8 +51,9 @@ pub(super) async fn migrate(source: &Cluster, target: &Cluster) -> Result<Report
                 if !moves(&source.placement, &target.placement, group, &key) {
                     continue;
                 }
-                reconcile::pace(size).await;
-                let permit = reserve(&source.transport().transfers).await?;
+                let permit = pacer
+                    .admit(size, reserve(&source.transport().transfers))
+                    .await?;
                 let writes = copy_object(
                     peers,
                     destinations,
