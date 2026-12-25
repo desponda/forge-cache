@@ -272,3 +272,32 @@ fn replacement_envelope_cannot_reopen_against_a_stale_or_resolved_receipt() {
     assert!(reopen_authority(&mut stale, &snapshot, &BASE, true, true).is_err());
     assert!(stale.replacement_state().unwrap().active.is_none());
 }
+
+#[test]
+fn replacement_restore_can_reopen_before_or_after_the_predecessor_rename() {
+    for renamed in [false, true] {
+        let dir = Dir::new();
+        let old = members();
+        let (mut store, intent, lease) = staged(&dir, &old);
+        store.abandon_replacement(intent, intent.plan.current).unwrap();
+        let handoff = store.resolve_abandoned_replacement(intent, intent.plan.current).unwrap();
+        if renamed {
+            old.publish(&dir.0, &BASE).unwrap();
+        }
+        drop((store, lease));
+
+        let lease = PlacementLease::acquire(&dir.0).unwrap();
+        let snapshot = lease.load(&BASE).unwrap();
+        let mut store = Store::open_existing(&dir.0, 4096, 16, 16).unwrap();
+        assert_eq!(store.replacement_state().unwrap().active, Some(handoff));
+        let recovered = reopen_authority(&mut store, &snapshot, &BASE, true, true).unwrap();
+        if renamed {
+            assert!(recovered.is_none());
+            assert_eq!(store.replacement_state().unwrap().last.unwrap().phase, ReplacementPhase::Aborted);
+        } else {
+            assert_eq!(recovered, Some(handoff));
+        }
+        assert_eq!(store.placement_receipt().unwrap(), Some(intent.plan.current));
+        assert_eq!(store.pending_repairs(None).unwrap(), [TICKET]);
+    }
+}

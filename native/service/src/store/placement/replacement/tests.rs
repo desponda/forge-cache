@@ -316,3 +316,24 @@ fn replacement_sync_error_keeps_receipt_intent_and_tickets_in_one_revision() {
         }
     }
 }
+
+#[test]
+fn replacement_never_reuses_candidate_after_an_intervening_abort() {
+    let dir = Dir::new();
+    let mut store = Store::open(&dir.0, 4096, 16, 16).unwrap();
+    store.accept_placement(OLD.0, OLD.1).unwrap();
+    let first = intent();
+    let second = ReplacementIntent {
+        id: 2,
+        plan: ReplacementPlan { candidate: [77; 32], next: (NEXT.0, [78; 32]), ..first.plan },
+    };
+    for attempt in [first, second] {
+        store.begin_replacement(attempt).unwrap();
+        store.abandon_replacement(attempt, OLD).unwrap();
+        store.resolve_abandoned_replacement(attempt, OLD).unwrap();
+    }
+    drop(store);
+    let mut store = Store::open_existing(&dir.0, 4096, 16, 16).unwrap();
+    assert!(store.begin_replacement(ReplacementIntent { id: 3, ..first }).is_err());
+    assert!(store.replacement_state().unwrap().active.is_none());
+}
