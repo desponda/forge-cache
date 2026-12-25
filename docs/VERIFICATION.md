@@ -720,14 +720,20 @@ Four append controls per build gave median rates of 382.1 and 378.9 writes/s, wi
 
 ### Sharded mirrors
 
-On Linux, install Node 24 dependencies with npm ci and use Bazel 7.6.1. From the repository root run the following checks with fresh disposable directories created by the fixtures.
+From the repository root on Linux with the locked dependencies cached, run the static cluster contract. Cargo builds the service and the test uses private disposable directories and loopback owner processes.
 
-    cargo test --locked --manifest-path native/service/Cargo.toml
-    cargo build --locked --manifest-path native/service/Cargo.toml
-    node scripts/native-cluster.mjs native/service/target/debug/forge-service
-    python3 test/bazel/check.py native/service/target/debug/forge-service --cluster
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml --test cluster_contract
+```
 
-The wire test runs two shards with three owner processes each. It checks placement directly on every member, batch ordering, duplicates, invalid items, cross-shard actions, partial commits and ByteStream ranges. Stop a member before a write and again after earlier members can commit. A degraded read must return verified bytes and a failed action update must leave the old result available. Restart on the original ports, exercise an immutable retry and verify persistence after router restart. Corrupt stopped disposable replicas one at a time. Check fallback, refusal to repair corruption, and no successful frames when every copy is damaged. The Bazel fixture uses separate output bases for cold, warm, output group and edited-input builds.
+The two-shard wire test checks response order, duplicate and invalid items, cross-shard actions, exact placement on all six owners, and full and ranged ByteStream reads, including a range that ends at EOF. During an outage it requires verified reads, refusal of full-replica checks and writes, and preservation of the previous action result after a failed update. After the missing owner returns, a partial write stays readable and `FindMissingBlobs` lists it until an immutable retry succeeds. The test restarts owners on their original ports and corrupts stopped disposable replicas one at a time. It requires fallback while a healthy copy remains, refusal to repair corrupt copies, and zero data frames when every copy is damaged. [Assertion map](../native/service/tests/cluster_contract/README.md)
+
+For the separate Bazel replay, use Bazel 7.6.1 and build the service binary. The replay uses separate output bases for cold, warm, output group and edited-input builds.
+
+```sh
+cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin forge-service
+python3 test/bazel/check.py native/service/target/debug/forge-service --cluster
+```
 
 For manual recovery of a known missing immutable blob on the [static layout](decisions/0007-sharded-mirrors.md), keep all owners running and use the existing action directory, exact lowercase SHA-256 and decimal size.
 
@@ -737,7 +743,7 @@ The count reports verified repairs. A second run on three healthy copies prints 
 
 ### Replacing a mirror
 
-The [sharded mirrors](#sharded-mirrors) wire fixture also checks first boot with a missing process, duplicate identities, explicit enrollment, live locks, wrong sources, stale volumes and a rebuilt mirror with distinct partial writes on both sources. Rust tests cover identity commit faults, membership sync failures on either side of rename, corrupt input, pagination and insufficient destination capacity.
+The static cluster contract checks first boot with a missing owner, duplicate identities, re-enrollment refusal, live locks, wrong sources and rejection of both an unrecognized volume and the retired volume at the original port. The replacement must recover distinct partial writes from both survivors. Other Rust tests cover identity commit faults, membership sync failures on either side of rename, corrupt input, pagination and insufficient destination capacity. [Run the static cluster tests](#sharded-mirrors)
 
 For a fresh cluster, start all owners before the router. To upgrade a known port-only cluster, stop the router and upgrade all owners together. Inspect each store and confirm the original port assignments. With every owner running, execute the following once from the repository root.
 
@@ -809,7 +815,7 @@ For persistent-volume replay, follow the [seven-guest append and cold per-owner 
 
 ### Weighted growth
 
-On Linux, run the [sharded mirrors](#sharded-mirrors) fixture for the nine-owner case. It checks independent vectors for weights 1, 1, 2. Two old groups each release 16,384 of their 32,768 partitions. The fixture scans 14 source rows and copies four distinct objects totaling 19 logical bytes to each of three members. Two objects exist on only one source apiece. Verify placement directly on all nine endpoints, restart twice, rebuild one member of an original group and one member of the new group, and recheck actions.
+The nine-owner case in `cluster_contract` checks independent vectors for weights 1, 1, 2. Two old groups each release 16,384 of their 32,768 partitions. The fixture requires a report of 14 scanned source rows and four distinct moved objects totaling 19 logical bytes per new replica. Two objects exist on only one source apiece. It verifies placement directly on all nine endpoints across two router starts. It replaces a member from an original group and a member from the new group, then rechecks the action results. The closed-output cases verify the committed generation when growth or replacement cannot write its report. [Run the static cluster tests](#sharded-mirrors) [Closed-output checks](MAINTENANCE_FENCES.md#closed-report-output-after-publication)
 
 From native/service, run the deterministic movement comparison with the same Rust toolchain used for verification.
 
@@ -855,7 +861,7 @@ Stop the router and all owners, then reconcile the staged triple using the exist
 
 Check the committed generation and restart as for weighted growth. The caught_up counter counts distinct moving digests that needed at least one target write during reconciliation. After uncertain publication, inspect the generation and ports before retrying. Keep all directories intact. Never reuse a prefilled triple for another generation. Disable source enumeration on ordinary restarts.
 
-The cluster fixture compares fresh and prefilled transfers. It copies one object, resumes for three and finds zero more on the next pass with reads and action lookups launched alongside each invocation. These calls can finish during process startup, so this fixture does not prove sustained overlap. The original cluster then accepts a five-byte write. Offline reconciliation catches that digest and verifies all five moving objects totaling 24 logical bytes per new replica. It also tests mismatched weights, reversed stage order, missing source opt-in, locked sources, restart and subsequent mirror replacement. These checks establish behavior. Measure elapsed downtime and contention separately before choosing a migration strategy.
+The static cluster contract copies one object, resumes for three and finds zero more on the next pass. It launches reads and an action lookup alongside each invocation. These calls can finish during process startup, so measure elapsed downtime and sustained contention separately. The original cluster then accepts a five-byte write. Offline reconciliation reports `caught_up=1` and verifies all five moving objects totaling 24 logical bytes per new replica. The suite also checks disabled source inventory, mismatched weights, reversed stage order, a wrong source and live source locks. [Run the static cluster tests](#sharded-mirrors)
 
 ### Chunk placement and capacity
 
@@ -873,15 +879,16 @@ Use the [planning report](GROWTH_PLANNING.md) before starting a transfer. Check 
 
 ### Rolling owner restarts
 
-For the [two-ack mode](decisions/0009-rolling-restarts.md), run the following from the root on Linux with the service built in release mode and the existing Node and Bazel prerequisites.
+The static cluster contract distinguishes bytes on two surviving owners from a completed upload with durable repair debt. It checks degraded CAS and ByteStream writes, action publication, status and presence, refusal after a second outage, and verified reads from the single survivor. It kills the router before the missing member rejoins and verifies all acknowledged bytes directly on that owner before issuing another routed request. The rotation test checks two complete cycles of owner selections for both unary and stream reads, with exactly one owner serving each healthy request. The broader repair tests cover 65,536 repair entries, atomic overflow refusal, deduplication, checksums, failed sync and reopen. [Run the static cluster tests](#sharded-mirrors) [Two-ack recovery](decisions/0009-rolling-restarts.md)
+
+Run the separate load and Bazel replays from the root on Linux with a release binary and the Node and Bazel prerequisites.
 
     service=native/service/target/release/forge-service
-    node scripts/native-cluster.mjs "$service"
     node scripts/native-rolling-load.mjs "$service" "$service"
     node scripts/native-mirror-load.mjs "$service"
     python3 test/bazel/check.py "$service" --rolling-restart
 
-The process fixture requires degraded CAS batches and ByteStream writes, action publication, status and presence checks, rejection after a second outage, and verified reads with one surviving copy. It kills the router before the missing member rejoins. Observe all acknowledged bytes directly on the returning owner without client repair. Separate strict-mode cases require a failed write during a single outage. The Rust tests include 65,536 repair entries, atomic overflow refusal, deduplication, checksums, failed sync and reopen. The Bazel replay checks clean builds during a simultaneous outage of one owner in each of two groups, edits spanning both groups, warm reuse and restart.
+The Bazel replay checks clean builds during a simultaneous outage of one owner in each of two groups, edits spanning both groups, warm reuse and restart.
 
 Rolling load v1 runs each policy with three successive owner stops. Each phase issues 40 waves with a hot read, a distinct 4096-byte write and an action lookup. Recheck every acknowledged payload on every owner before exiting. With only 40 samples the per-phase p99 is a maximum. In three paired release runs on a four-vCPU ARM64 Linux VM with tmpfs, each policy served all 360 outage reads and all 360 action lookups. Strict mode accepted 0/360 fresh writes during outages and 350/360 during the returning phases. Two-ack mode accepted 360/360 in each phase. The returning owners held the entire pre-restart ledger at observations 1581–1882 ms after starting recovery. Polling every 150 ms gives upper bounds. These results do not measure independent disks or sustained repair capacity.
 

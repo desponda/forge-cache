@@ -67,6 +67,12 @@ drained stdout after reaping and records both retry paths as JSON.
 
 Linux service tests also cover [scrub](SCRUB.md), [reconciliation](RECONCILE.md), the [outage matrix](MATRIX.md), [write pressure](CLUSTER_PRESSURE.md), [retention](VERIFICATION.md#owner-retention) and a [stalled owner](VERIFICATION.md#stalled-owner). Cargo builds the service under test and prints the successful test output in CI, including the per-policy and pressure summaries.
 
+The Linux `cluster_contract` test covers enrollment, strict and two-ack
+mirrors, repair and replacement, stopped growth, prefill and closed
+maintenance reports. The weighted-growth fixture preserves the fixed
+partition vectors and expected owner copies.
+[Run the static cluster tests](VERIFICATION.md#sharded-mirrors).
+[Compare assertions with the earlier fixture](../native/service/tests/cluster_contract/README.md).
 
 ## Migration inventory
 
@@ -88,8 +94,6 @@ Linux service tests also cover [scrub](SCRUB.md), [reconciliation](RECONCILE.md)
 | Owner reserve | `forge-verify native-space FORGE_SERVICE` checks owner reserve behavior in Linux CI. See [filesystem reserve](SPACE.md#verification). | Keep both retention modes, exact wire statuses, refusal without writes, and recovery after a failed filesystem query. |
 | Repository contracts | `repo-checks` validates Markdown links, active guide commands, fixture paths, and native configuration on macOS and Linux. `forge-verify native-cli FORGE_SERVICE` exercises the local executable. | Keep negative parser fixtures, bounded process lifetimes and byte-for-byte store checks during integration. |
 | Capacity planning | [Rust capacity example](../native/examples/capacity.rs), checked in Linux and Windows CI without default features. | The retired Node vectors are preserved alongside checked arithmetic at the integer boundary. Use the [production sizing example](PRODUCTION.md#capacity-planning). |
-
-The Python vector attribution in `scripts/native-cluster.mjs` and upstream language references in the protocol schemas describe provenance. They require no runtime migration.
 
 Refresh the inventory with:
 
