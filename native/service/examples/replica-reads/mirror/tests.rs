@@ -14,7 +14,7 @@ fn mirror_v1_pins_corpus_and_requires_exact_verdict_and_bytes() {
     };
     let success = api::batch_read_blobs_response::Response {
         digest: Some(blob.id.clone()),
-        data: blob.data.to_vec(),
+        data: blob.data.to_vec().into(),
         ..Default::default()
     };
     assert_eq!(
@@ -34,11 +34,13 @@ fn mirror_v1_pins_corpus_and_requires_exact_verdict_and_bytes() {
             .as_deref(),
         Some("item_5")
     );
-    miss.data.push(0);
+    miss.data = vec![0].into();
     assert!(wire::check_read(reply(miss), &blob).is_err());
 
     let mut wrong_bytes = success.clone();
-    wrong_bytes.data[0] ^= 1;
+    let mut changed = wrong_bytes.data.to_vec();
+    changed[0] ^= 1;
+    wrong_bytes.data = changed.into();
     let mut wrong_size = success.clone();
     wrong_size.digest.as_mut().unwrap().size_bytes += 1;
     let mut compressed = success;

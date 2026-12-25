@@ -90,7 +90,7 @@ fn peak(row: &Value) -> Result<()> {
 pub(super) fn ranks(samples: &[u64], max: bool) -> Map<String, Value> {
     let mut sorted = samples.to_vec();
     sorted.sort_unstable();
-    let rank = |p| {
+    let rank = |p: usize| {
         (sorted.len() * p)
             .div_ceil(100)
             .checked_sub(1)
