@@ -10,6 +10,9 @@ use hyper::body::{Body as _, Frame};
 use tonic::{Request, Response, Status, Streaming, body::Body, metadata::MetadataMap};
 use tower::ServiceExt;
 
+#[cfg(test)]
+mod tests;
+
 fn malformed() -> Status {
     Status::data_loss("invalid owner read completion")
 }
