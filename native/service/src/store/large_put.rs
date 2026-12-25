@@ -1,8 +1,8 @@
 //! Two-pass admission for a sealed, seekable upload on a standard owner.
 
 use super::{
-    CHUNKS, Key, OBJECT_LIMIT, OBJECTS, Store, USAGE, action_usage, chunk_window::ChunkWindow,
-    corrupt, digest, full,
+    CHUNKS, Key, LARGE_OBJECT_LIMIT, OBJECT_LIMIT, OBJECTS, Store, USAGE, action_usage,
+    chunk_window::ChunkWindow, corrupt, digest, full,
 };
 use redb::{Durability, ReadableTable, ReadableTableMetadata};
 use sha2::{Digest, Sha256};
@@ -11,7 +11,6 @@ use std::{
     io::{self, Error, ErrorKind, Read, Seek, SeekFrom},
 };
 
-const LARGE_LIMIT: u64 = 128 << 20;
 const FRAME: usize = 64 << 10;
 const GROUP_BYTES: usize = 4 << 20;
 const GROUP_CHUNKS: usize = 64;
@@ -39,13 +38,8 @@ impl Store {
         size: u64,
         mut reader: impl Read + Seek,
     ) -> io::Result<()> {
-        if self.owners.is_some() {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "large put requires append-only store",
-            ));
-        }
-        if size <= OBJECT_LIMIT as u64 || size > LARGE_LIMIT {
+        self.require_large_append_only()?;
+        if size <= OBJECT_LIMIT as u64 || size > LARGE_OBJECT_LIMIT as u64 {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
                 "invalid large object length",
@@ -282,14 +276,14 @@ mod tests {
     #[test]
     fn rejects_bad_digest_or_length_before_any_append() {
         let dir = Dir::new();
-        let mut store = Store::open(&dir.0, 64 << 20, 2, 128).unwrap();
+        let mut store = Store::open_large(&dir.0, 64 << 20, 2, 128, false).unwrap();
         let data = vec![7; SIZE];
         let key = digest(&data);
         for (key, size, error) in [
             ([0; 32], SIZE as u64, ErrorKind::InvalidInput),
             (key, SIZE as u64 + 1, ErrorKind::UnexpectedEof),
             (key, SIZE as u64 - 1, ErrorKind::InvalidInput),
-            (key, LARGE_LIMIT + 1, ErrorKind::InvalidInput),
+            (key, LARGE_OBJECT_LIMIT as u64 + 1, ErrorKind::InvalidInput),
         ] {
             assert_eq!(
                 store
@@ -321,7 +315,7 @@ mod tests {
         let data = vec![7; SIZE];
         let key = digest(&data);
         let result = digest(&data[..CHUNK]);
-        let mut store = Store::open(&dir.0, CHUNK as u64 + 4, 4, 70).unwrap();
+        let mut store = Store::open_large(&dir.0, CHUNK as u64 + 4, 4, 70, false).unwrap();
         store.put(result, &data[..CHUNK]).unwrap();
         store.indexed_bytes = Some(CHUNK as u64);
         store.put_action(result, CHUNK as u64, b"ac").unwrap();
@@ -339,7 +333,7 @@ mod tests {
         );
         drop(store);
 
-        let mut reopened = Store::open_existing(&dir.0, CHUNK as u64 + 4, 4, 70).unwrap();
+        let mut reopened = Store::open_large(&dir.0, CHUNK as u64 + 4, 4, 70, true).unwrap();
         reopened
             .put_large(key, SIZE as u64, Cursor::new(&data))
             .unwrap();
@@ -392,7 +386,7 @@ mod tests {
             (CHUNK as u64 + 2, 2, 66, u64::MAX),
         ] {
             let dir = Dir::new();
-            let mut store = Store::open(&dir.0, bytes, objects, parts).unwrap();
+            let mut store = Store::open_large(&dir.0, bytes, objects, parts, false).unwrap();
             store.put_action([3; 32], 1, b"a").unwrap();
             store.set_min_free_bytes(reserve);
             assert_eq!(
@@ -413,7 +407,7 @@ mod tests {
         let dir = Dir::new();
         let data = vec![7; SIZE];
         let key = digest(&data);
-        let mut store = Store::open(&dir.0, CHUNK as u64 + 8, 3, 67).unwrap();
+        let mut store = Store::open_large(&dir.0, CHUNK as u64 + 8, 3, 67, false).unwrap();
         for part in [&data[..CHUNK], &data[CHUNK..CHUNK + 1]] {
             store.put(digest(part), part).unwrap();
         }
@@ -468,7 +462,7 @@ mod tests {
         );
         let key = digest(&data);
         let dir = Dir::new();
-        let mut store = Store::open(&dir.0, 32 << 20, 2, 66).unwrap();
+        let mut store = Store::open_large(&dir.0, 32 << 20, 2, 66, false).unwrap();
         let prior = digest(b"prior");
         store.put(prior, b"prior").unwrap();
         store.indexed_bytes = Some(5);
@@ -489,7 +483,7 @@ mod tests {
         assert_eq!(inventory(&store, key), (None, 1, (1, 5)));
         drop(store);
 
-        let mut reopened = Store::open_existing(&dir.0, 32 << 20, 2, 66).unwrap();
+        let mut reopened = Store::open_large(&dir.0, 32 << 20, 2, 66, true).unwrap();
         assert_eq!(reopened.payload.len(), charged);
         assert_eq!(inventory(&reopened, key), (None, 1, (1, 5)));
         assert_eq!(reopened.get(prior, 5).unwrap(), Some(b"prior".to_vec()));

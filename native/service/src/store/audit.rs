@@ -86,6 +86,16 @@ fn manifest_keys(size: usize, manifest: &[u8]) -> io::Result<&[Key]> {
 }
 
 impl Store {
+    pub(super) fn require_maintenance(&self) -> io::Result<()> {
+        if self.format == StoreFormat::Large {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "maintenance requires a standard store",
+            ));
+        }
+        Ok(())
+    }
+
     // read_many checks every ordered chunk against its digest. Always recheck
     // the complete object and canonical boundaries before destructive maintenance.
     fn verified_locations(
@@ -138,6 +148,7 @@ impl Store {
         victim: Option<Key>,
         mut visit: impl FnMut(Key, u64, &[u8]) -> io::Result<()>,
     ) -> io::Result<(Audit, Extents)> {
+        self.require_maintenance()?;
         self.payload.validate_for_maintenance()?;
         let tx = self.index()?.begin_read().map_err(Error::other)?;
         use redb::TableHandle;
@@ -303,6 +314,7 @@ impl Store {
     }
 
     fn rebuild_ownership(&mut self, mut actions: Option<Dependencies>) -> io::Result<()> {
+        self.require_maintenance()?;
         self.owners = None;
         if self.max_parts > MAX_ROWS {
             return Err(Error::new(
