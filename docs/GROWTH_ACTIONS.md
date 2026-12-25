@@ -61,3 +61,13 @@ The full paired run compared release revisions `b1c515d` and `d9f50d6` with Rust
 | Disjoint | Single scan | 1701.7, 1720.8, 1697.0, 1694.1, 1687.8 | 1697.0 | 480763193 | 15664 |
 
 Shared dependencies reduced median process reads by 41.8% and median cutover by 26.5%. The slowest prior trial remains unexplained. The disjoint control showed no read reduction and a 1.5 ms increase in median time. Median wchar stayed at 216,555,438 bytes throughout. This measures the stopped command on memory-backed storage. Client drain, process restarts and device traffic remain outside the timing.
+
+## Wide dependency profile
+
+`--wide` runs two pairs with 2,304 actions and 4,608 moved 8 KiB objects. The disjoint case checks all 4,608 distinct dependencies, exceeding the 4,096-entry verification cache. The shared control checks the same two dependencies across all actions. Both cases move 36 MiB per target under a 64 MiB per-store payload quota and verify all three moved copies, the old copies and every saved action. Each trial retains the existing 30-second cutover deadline.
+
+```sh
+"$bench" "$baseline" --compare "$candidate" --wide > /tmp/growth-actions-wide.jsonl
+```
+
+This runs eight private stopped trials and alternates binary and case order. `--wide` also accepts one binary. `--full` and `--wide` select separate profiles, while the default and full corpus fingerprints retain their existing values. Record the two binary hashes, corpus fingerprint and all trial records with the comparison.
