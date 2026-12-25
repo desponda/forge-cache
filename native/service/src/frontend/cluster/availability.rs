@@ -205,10 +205,13 @@ impl Cluster {
                     tokio::time::sleep_until(retry_at[group]).await;
                 }
                 tokio::time::sleep(Duration::from_millis(10 + size.div_ceil(32768))).await;
-                if self.transport().transfers.available_permits() < 3 {
+                let Some(permit) = repair::background_permit(&self.transport().transfers) else {
+                    if let Some(metrics) = self.mirror_metrics(group) {
+                        metrics.repair_transfer_deferrals.add(1);
+                    }
                     continue;
-                }
-                match repair::repair(self.peers(&key), key, size).await {
+                };
+                match repair::copy_verified(&self.shards[group], key, size, permit).await {
                     Ok(_) => {
                         completed.push((key, size));
                         counts[group] += 1;

@@ -2,7 +2,7 @@
 
 Repair previously retained a second full payload while checking other owners. It also committed a separate index transaction for every repaired digest. Neither is required by the immutable store contract.
 
-Keep the first healthy payload under one transfer permit. Stream every subsequent copy and destination readback through full digest and length verification without retaining the payload. Check all assigned owners before writing to any missing owner. This removes one full-size buffer and transfer permit per active repair. It does not reduce transferred bytes. Retain the existing foreground headroom check and one-job concurrency limit.
+Keep the first healthy payload under one transfer permit. Stream every subsequent copy and destination readback through full digest and length verification without retaining the payload. Check all assigned owners before writing to any missing owner. This removes one full-size buffer and transfer permit per active repair. It does not reduce transferred bytes. Keep one job active and use the foreground admission rule below.
 
 The worker accumulates only successful digest and length pairs within the current page of at most 16 jobs. Retire those pairs in a single immediate transaction. Reject contradictory lengths and abort the entire transaction on any invalid row. Keep failed or skipped jobs in the ledger. Increment completion counters only after commit. Concurrent submissions for the same immutable digest cannot invalidate copies already verified under the current placement.
 
@@ -26,3 +26,21 @@ A process restart forgets these delays. Only committed removals change the
 durable queue. One worker still holds one verified payload and processes
 one job at a time. Per-group parallel workers would increase the transfer
 and memory requirements. See the [paired measurements](../REJOIN_ISOLATION.md).
+
+## Foreground transfer admission
+
+Originally the worker needed two buffers and checked for three free
+transfers before attempting a repair. After verification switched to
+streaming, two long uploads could still exclude a one-buffer repair from
+a four-slot router. A separate capacity check also left a race in which
+the worker could enter the foreground queue.
+
+Try to acquire two permits together without waiting. Immediately return
+one and attach the other to the payload through verification, writes and
+readback. This preserves one spare at admission without increasing the
+pool or reserving capacity permanently. New foreground calls can take
+the spare. The worker cannot guarantee progress under three or four
+continuously active transfers. Count paced jobs deferred at this gate
+separately from attempted repairs that failed. Keep the queue cursor
+moving and retry deferred items on later sweeps. Explicit maintenance
+keeps its existing foreground admission.
