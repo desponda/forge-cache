@@ -10,6 +10,7 @@ mod actions;
 mod backend;
 use backend::Backend;
 mod bytestream;
+mod chunk_mapping;
 mod codec;
 mod flights;
 mod frontend;
@@ -48,6 +49,7 @@ const ITEMS: usize = 4096;
 struct Cache {
     staging: Option<bytestream::Budget>,
     standard_store: bool,
+    chunk_mapping: bool,
     flights: Arc<flights::Flights>,
     transfers: Arc<Semaphore>,
     transfer_waiters: Arc<Semaphore>,
@@ -66,6 +68,7 @@ impl Cache {
         let store = store.into();
         Self {
             staging: None,
+            chunk_mapping: false,
             standard_store: matches!(&store, Backend::Standard(_)),
             flights: Arc::default(),
             transfers: Arc::new(Semaphore::new(4)),
@@ -201,6 +204,13 @@ fn status(err: Option<Status>) -> Option<rpc::Status> {
 
 #[tonic::async_trait]
 impl ContentAddressableStorage for Cache {
+    async fn get_chunk_mapping(
+        &self,
+        request: Request<api::GetChunkMappingRequest>,
+    ) -> Result<Response<tonic::codegen::BoxStream<api::GetChunkMappingResponse>>, Status> {
+        chunk_mapping::serve(self, request.into_inner()).await
+    }
+
     async fn find_missing_blobs(
         &self,
         request: Request<api::FindMissingBlobsRequest>,
@@ -309,6 +319,16 @@ impl Capabilities for Cache {
     ) -> Result<Response<api::ServerCapabilities>, Status> {
         scope(&request.get_ref().instance_name, 0, 0)?;
         let mut reply = capabilities();
+        if self.chunk_mapping {
+            reply.high_api_version = Some(SemVer {
+                major: 2,
+                minor: 13,
+                ..Default::default()
+            });
+            if let Some(cas) = reply.cache_capabilities.as_mut() {
+                cas.split_blob_support = true;
+            }
+        }
         if self.staging.is_some()
             && let Some(cas) = reply.cache_capabilities.as_mut()
         {
@@ -843,6 +863,24 @@ async fn serve_owner(
     };
     let min_free_bytes = limit("FORGE_MIN_FREE_BYTES", 0)
         .map_err(|_| "FORGE_MIN_FREE_BYTES must be an unsigned byte count")?;
+    let chunk_mapping = match std::env::var_os("FORGE_CHUNK_MAPPING").as_deref() {
+        None => false,
+        Some(v) if v == "0" => false,
+        Some(v) if v == "1" => {
+            if guest_owner
+                || policy.is_some()
+                || track
+                || local_verify
+                || prefill
+                || replacement.is_some()
+                || std::env::var_os("FORGE_LARGE_BLOBS").is_some_and(|value| value != "0")
+            {
+                return Err("FORGE_CHUNK_MAPPING requires a dedicated standard owner".into());
+            }
+            true
+        }
+        _ => return Err("FORGE_CHUNK_MAPPING must be 0 or 1".into()),
+    };
     let staging = match std::env::var_os("FORGE_LARGE_BLOBS").as_deref() {
         None => None,
         Some(v) if v == "0" => None,
@@ -917,9 +955,10 @@ async fn serve_owner(
         Backend::Retaining(db, _) => Some(db.monitor()),
     };
     let mut cache = Cache::new(store);
-    // Retain the persisted identity for strict volume reopen but do not
-    // allow a 16 MiB cluster to enroll this owner as a storage replica.
-    let replica = replica.filter(|_| staging.is_none());
+    // Keep the volume identity for strict reopen. Dedicated profiles are
+    // ineligible for placement and cannot publish aliases behind a router.
+    let replica = replica.filter(|_| staging.is_none() && !chunk_mapping);
+    cache.chunk_mapping = chunk_mapping;
     cache.staging = staging;
     let address = listener.local_addr()?;
     if let Some(value) = inventory_port {

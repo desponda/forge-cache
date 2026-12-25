@@ -56,8 +56,13 @@ fn owner(root: &TestRoot, dir: &Path, enabled: bool, strict: bool, objects: u64)
     root.start(command, START).expect("start standalone owner")
 }
 
-fn stop(owner: &mut Service) {
-    let exit = owner.terminate(EXIT).expect("stop and reap owner");
+async fn stop(mut owner: Service) {
+    // The client is on this current-thread executor. Keep it polling
+    // during graceful shutdown so the peer can drain HTTP/2 traffic.
+    let exit = tokio::task::spawn_blocking(move || owner.terminate(EXIT))
+        .await
+        .expect("join shutdown worker")
+        .expect("stop and reap owner");
     assert!(exit.status.success(), "{exit:?}");
 }
 
@@ -297,14 +302,14 @@ async fn exercise_mapping() {
     let root = TestRoot::new().unwrap();
     let empty = digest(&[]);
     let default_dir = root.store("default-owner").unwrap();
-    let mut default = owner(&root, &default_dir, false, false, 4096);
+    let default = owner(&root, &default_dir, false, false, 4096);
     let plain = connect(&default);
     capabilities(&plain, false).await;
     refused(&plain, query(&empty, SHA256), Code::Unimplemented).await;
-    stop(&mut default);
+    stop(default).await;
 
     let dir = root.store("mapping-owner").unwrap();
-    let mut enabled = owner(&root, &dir, true, false, 4096);
+    let enabled = owner(&root, &dir, true, false, 4096);
     let channel = connect(&enabled);
     capabilities(&channel, true).await;
     let bytes = Arc::new(large_fixture());
@@ -354,9 +359,9 @@ async fn exercise_mapping() {
     );
     verify_chunks(&channel, &before.chunks, &bytes).await;
     assert_eq!(segment_len(&dir), eof, "publication appended payload");
-    stop(&mut enabled);
+    stop(enabled).await;
 
-    let mut reopened = owner(&root, &dir, true, true, 4096);
+    let reopened = owner(&root, &dir, true, true, 4096);
     let channel = connect(&reopened);
     // Read aliases before repeating GetChunkMapping, which could create them.
     verify_chunks(&channel, &before.chunks, &bytes).await;
@@ -368,7 +373,7 @@ async fn exercise_mapping() {
     );
     verify_empty(&channel, &empty).await;
     assert_eq!(segment_len(&dir), eof, "repeat mapping appended payload");
-    stop(&mut reopened);
+    stop(reopened).await;
 }
 
 #[tokio::test]
@@ -388,7 +393,7 @@ async fn exercise_quota() {
     );
     let parent = digest(&bytes);
     let control_dir = root.store("alias-control").unwrap();
-    let mut control = owner(&root, &control_dir, true, false, 16);
+    let control = owner(&root, &control_dir, true, false, 16);
     let channel = connect(&control);
     write(&channel, bytes.clone(), &parent).await;
     let expected = mapping(&channel, &parent).await;
@@ -403,11 +408,11 @@ async fn exercise_quota() {
         "more than one fresh alias must be needed"
     );
     assert!(!expected.chunks.contains(&parent));
-    stop(&mut control);
+    stop(control).await;
 
     let dir = root.store("quota-owner").unwrap();
     // One of two object slots holds the parent. At most one alias fits.
-    let mut limited = owner(&root, &dir, true, false, 2);
+    let limited = owner(&root, &dir, true, false, 2);
     let channel = connect(&limited);
     write(&channel, bytes.clone(), &parent).await;
     let eof = segment_len(&dir);
@@ -415,9 +420,9 @@ async fn exercise_quota() {
     refused(&channel, query(&parent, SHA256), Code::ResourceExhausted).await;
     absent(&channel, &expected.chunks).await;
     assert_eq!(segment_len(&dir), eof);
-    stop(&mut limited);
+    stop(limited).await;
 
-    let mut reopened = owner(&root, &dir, true, true, 2);
+    let reopened = owner(&root, &dir, true, true, 2);
     let channel = connect(&reopened);
     absent(&channel, &expected.chunks).await;
     let [actual]: [BlobReply; 1] = batch(&channel, std::slice::from_ref(&parent))
@@ -431,5 +436,5 @@ async fn exercise_quota() {
     );
     assert_eq!(actual.data.as_ref(), bytes.as_slice());
     assert_eq!(segment_len(&dir), eof);
-    stop(&mut reopened);
+    stop(reopened).await;
 }

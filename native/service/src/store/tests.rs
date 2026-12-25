@@ -1075,6 +1075,15 @@ mod retaining_queue;
 #[path = "tests/budget.rs"]
 mod budget;
 
+#[path = "tests/chunk_alias_compaction.rs"]
+mod chunk_alias_compaction;
+
+#[path = "tests/chunk_alias_maintenance.rs"]
+mod chunk_alias_maintenance;
+
+#[path = "tests/chunk_mapping_failure.rs"]
+mod chunk_mapping_failure;
+
 #[path = "tests/identity.rs"]
 mod identity;
 

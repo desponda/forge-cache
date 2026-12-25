@@ -52,6 +52,7 @@ pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
         "FORGE_MIN_FREE_BYTES",
         "FORGE_REQUIRE_EXISTING_STORE",
         "FORGE_LARGE_BLOBS",
+        "FORGE_CHUNK_MAPPING",
     ] {
         if std::env::var_os(name).is_some() {
             return Err(format!("{name} applies only to storage").into());
