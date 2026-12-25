@@ -11,6 +11,21 @@ fail() { printf 'QUORUM_GROWTH_REOPEN_FAIL %s\n' "$*" >&2; exit 1; }
 config=/data/catalog.conf
 a=18101 b=18102
 [ "$#" -eq 0 ] || fail 'usage: sh reopen.sh'
+ack_env=
+# Pin the independent oracle to the selected fixture, never to observed totals.
+first=0 last=255 count=256 moved=128 routes=512 copies=768
+routed_bytes=67108864 direct_bytes=100663296
+if [ -e /host/outage-mode ] || [ -L /host/outage-mode ]; then
+    [ -f /host/outage-mode ] && [ ! -L /host/outage-mode ] && [ ! -s /host/outage-mode ] ||
+        fail 'invalid /host/outage-mode'
+    [ -f /host/settings ] && [ ! -L /host/settings ] &&
+        [ "$(wc -c </host/settings)" -eq 7 ] && [ "$(cat /host/settings)" = reopen ] ||
+        fail 'outage verification requires the reopen phase'
+    ack_env=FORGE_MIRROR_ACKS=2
+    # ID 255 plus eight writes during the combined outage. Each blob is 128 KiB.
+    first=255 last=263 count=9 moved=7 routes=18 copies=27
+    routed_bytes=2359296 direct_bytes=3538944
+fi
 awk '$2 == "/data" {count++; if ($3 == "ext4") ext4++}
      END {exit !(count == 1 && ext4 == 1)}' /proc/mounts ||
     fail 'expected the retained ext4 control volume at /data'
@@ -94,14 +109,18 @@ check_fields() {
     done
 }
 status_revision() {
-    capture "$1" 15 /host/forge-service guest-quorum-status "$config" ||
+    capture "$1" 15 env ${ack_env:+"$ack_env"} /host/forge-service guest-quorum-status "$config" ||
         fail 'guest catalog status failed'
     report=$scratch/$1.out
     check_fields "$report" '"state":"active"[,}]' '"generation":2[,}]' \
         '"groups":\[\[19101,19102,19103\],\[19104,19105,19106\]\][,}]' \
-        '"objects":256[,}]' '"actions":256[,}]' '"worker_revision":null[,}]' \
+        "\"objects\":$count[,}]" "\"actions\":$count[,}]" '"worker_revision":null[,}]' \
         '"destination":null[,}]' ||
-        fail 'catalog is not the expected committed two-group layout with 256 objects and actions'
+        fail "catalog is not the expected committed two-group layout with $count objects and actions"
+    if [ -n "$ack_env" ]; then
+        check_fields "$report" '"acks":2[,}]' '"aborts":0[,}]' '"repairs":0[,}]' '"weight":null[,}]' ||
+            fail 'invalid combined-outage catalog status'
+    fi
     awk '{
         pattern = "\"revision\":[1-9][0-9]*[,}]"
         if (!match($0, pattern)) exit 1
@@ -173,7 +192,7 @@ start_router() {
     # store files. The size limit bounds their console capture.
     (
         ulimit -f 32
-        exec env -i LC_ALL=C PATH="$PATH" TMPDIR=/run \
+        exec env -i LC_ALL=C PATH="$PATH" TMPDIR=/run ${ack_env:+"$ack_env"} \
             /host/forge-service guest-quorum-router "$config" "$port"
     ) >"$scratch/router-$port.out" 2>&1 &
     launched=$! started=
@@ -198,26 +217,27 @@ routers_alive() {
 
 revision=$(status_revision status-before)
 route_pins "$revision"
+if [ -n "$ack_env" ]; then cp "$scratch/route.bin" "$scratch/route-before.bin"; fi
 start_router "$a"
 start_router "$b"
-capture routed 90 /host/quorum-growth-probe verify "$a" "$b" 0 256 ||
+capture routed 90 /host/quorum-growth-probe verify "$a" "$b" "$first" "$count" ||
     fail 'routed CAS, write status, or action readback failed'
 routers_alive
 check_fields "$scratch/routed.out" '"schema":"forge-quorum-growth-probe-v1"[,}]' \
-    '"event":"summary"[,}]' '"mode":"verify"[,}]' '"first":0[,}]' '"count":256[,}]' \
-    "\"ports\":\\[$a,$b\\][,}]" '"verified_items":256[,}]' \
-    '"verified_routes":512[,}]' '"verified_bytes":67108864[,}]' '"passed":true[,}]' ||
+    '"event":"summary"[,}]' '"mode":"verify"[,}]' "\"first\":$first[,}]" "\"count\":$count[,}]" \
+    "\"ports\":\\[$a,$b\\][,}]" "\"verified_items\":$count[,}]" \
+    "\"verified_routes\":$routes[,}]" "\"verified_bytes\":$routed_bytes[,}]" '"passed":true[,}]' ||
     fail 'invalid routed verification receipt'
 
-capture direct 90 /host/quorum-growth-probe guest-direct 1 0 256 ||
+capture direct 90 /host/quorum-growth-probe guest-direct 1 "$first" "$count" ||
     fail 'direct owner readback failed'
 routers_alive
-# The fixed fixture assigns 84 seeds, 43 foreground keys and ID 255
-# to the incoming triple. Historical copies cannot satisfy these reads.
+# Direct verification reads the assigned triple for each digest. Historical
+# copies cannot satisfy it.
 check_fields "$scratch/direct.out" '"schema":"forge-quorum-growth-probe-v1"[,}]' \
-    '"event":"summary"[,}]' '"mode":"guest-direct"[,}]' '"first":0[,}]' '"last":255[,}]' \
-    '"weight":1[,}]' '"count":256[,}]' '"verified_items":256[,}]' '"verified_copies":768[,}]' \
-    '"verified_bytes":100663296[,}]' '"moved_items":128[,}]' '"passed":true[,}]' \
+    '"event":"summary"[,}]' '"mode":"guest-direct"[,}]' "\"first\":$first[,}]" "\"last\":$last[,}]" \
+    '"weight":1[,}]' "\"count\":$count[,}]" "\"verified_items\":$count[,}]" "\"verified_copies\":$copies[,}]" \
+    "\"verified_bytes\":$direct_bytes[,}]" "\"moved_items\":$moved[,}]" '"passed":true[,}]' \
     '"old_ports":\[19101,19102,19103\][,}]' '"new_ports":\[19104,19105,19106\][,}]' ||
     fail 'invalid direct verification receipt'
 grep -Fq "\"old_owner_ids\":[$(head -n 1 "$scratch/pins")]" "$scratch/direct.out" &&
@@ -227,6 +247,11 @@ grep -Fq "\"old_owner_ids\":[$(head -n 1 "$scratch/pins")]" "$scratch/direct.out
 [ "$(status_revision status-after)" = "$revision" ] &&
     cmp -s "$scratch/status-before.out" "$scratch/status-after.out" ||
     fail 'catalog changed during cold verification'
+if [ -n "$ack_env" ]; then
+    route_pins "$revision"
+    cmp -s "$scratch/route-before.bin" "$scratch/route.bin" ||
+        fail 'committed CONFIG changed during cold verification'
+fi
 [ "$(fingerprint)" = "$config_before" ] || fail 'persisted configuration changed during verification'
 routers_alive
 kill -TERM "$pa" && kill -TERM "$pb" || fail 'cannot request router shutdown'
@@ -246,5 +271,5 @@ pb=
 cat "$scratch/status-before.out" "$scratch/routed.out" "$scratch/direct.out"
 rm -rf -- "$scratch" || fail 'cannot remove verification scratch'
 trap - EXIT HUP INT TERM
-printf 'QUORUM_GROWTH_REOPEN_COMPLETE boot=%s config_sha256=%s catalog_revision=%s verified=256 routes=512 copies=768 moved=128\n' \
-    "$boot" "$config_before" "$revision"
+printf 'QUORUM_GROWTH_REOPEN_COMPLETE boot=%s config_sha256=%s catalog_revision=%s verified=%s routes=%s copies=%s moved=%s\n' \
+    "$boot" "$config_before" "$revision" "$count" "$routes" "$copies" "$moved"
