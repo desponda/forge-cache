@@ -47,13 +47,15 @@ impl Store {
         if id == [0; 32] {
             return Err(Error::other("invalid member entropy"));
         }
-        let mut tx = self.index()?.begin_write().map_err(Error::other)?;
-        tx.set_durability(Durability::Immediate);
-        tx.open_table(MEMBER)
-            .map_err(Error::other)?
-            .insert(0, (&id, &checksum(id)))
-            .map_err(Error::other)?;
-        self.commit(tx)?;
-        Ok(id)
+        self.index_mutation(|store| {
+            let mut tx = store.index()?.begin_write().map_err(Error::other)?;
+            tx.set_durability(Durability::Immediate);
+            tx.open_table(MEMBER)
+                .map_err(Error::other)?
+                .insert(0, (&id, &checksum(id)))
+                .map_err(Error::other)?;
+            store.commit(tx)?;
+            Ok(id)
+        })
     }
 }

@@ -3,7 +3,7 @@ use api::{
     ActionResult, GetActionResultRequest, UpdateActionResultRequest,
     action_cache_server::ActionCache,
 };
-use forge_service::store::{ACTION_LIMIT, Store};
+use forge_service::store::{ACTION_LIMIT, OBJECT_LIMIT, Store};
 use prost::Message;
 use std::collections::HashSet;
 use tonic::{Request, Response, Status};
@@ -41,10 +41,17 @@ pub(crate) fn dependencies(result: &ActionResult) -> Result<HashSet<([u8; 32], u
 
 fn verify_outputs(store: &Store, result: &ActionResult) -> Result<(), Status> {
     for (key, size) in dependencies(result)? {
-        store
-            .get(key, size)
-            .map_err(storage_error)?
-            .ok_or_else(missing)?;
+        let present = if size > store.object_limit() as u64 {
+            false
+        } else if size > OBJECT_LIMIT as u64 {
+            // Authenticate the whole output without retaining it for an action lookup.
+            store.verify(key, size).map_err(storage_error)?
+        } else {
+            store.get(key, size).map_err(storage_error)?.is_some()
+        };
+        if !present {
+            return Err(missing());
+        }
     }
     Ok(())
 }
@@ -137,4 +144,100 @@ pub(crate) fn validate_result(result: &ActionResult) -> Result<(), Status> {
         return Err(Status::invalid_argument("upload output bytes to CAS"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cas_dir::Dir;
+    use sha2::{Digest, Sha256};
+    use std::{fs::OpenOptions, os::unix::fs::FileExt};
+    use tonic::Code;
+
+    #[tokio::test]
+    async fn verifies_large_action_output_without_inlining_and_rechecks_corruption() {
+        const SIZE: u64 = OBJECT_LIMIT as u64 + 1;
+        let dir = Dir::new();
+        let mut store = Store::open_large(&dir.0, SIZE, 8, 8192, false).unwrap();
+        let body = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(dir.0.join("fixture"))
+            .unwrap();
+        body.set_len(SIZE).unwrap();
+        let mut hash = Sha256::new();
+        for _ in 0..OBJECT_LIMIT / 4096 {
+            hash.update([0; 4096]);
+        }
+        hash.update([0]);
+        let hash = hash.finalize();
+        let digest = api::Digest {
+            hash: format!("{hash:x}"),
+            size_bytes: SIZE as i64,
+        };
+        let result = ActionResult {
+            output_files: vec![api::OutputFile {
+                path: "artifact".into(),
+                digest: Some(digest.clone()),
+                ..Default::default()
+            }],
+            stdout_digest: Some(digest),
+            ..Default::default()
+        };
+        assert_eq!(
+            verify_outputs(&store, &result).unwrap_err().code(),
+            Code::NotFound
+        );
+        store.put_large(hash.into(), SIZE, body).unwrap();
+        let mut wrong_size = result.clone();
+        wrong_size.stdout_digest = None;
+        wrong_size.output_files[0]
+            .digest
+            .as_mut()
+            .unwrap()
+            .size_bytes += 1;
+        assert_eq!(
+            verify_outputs(&store, &wrong_size).unwrap_err().code(),
+            Code::NotFound
+        );
+
+        let cache = Cache::new(store);
+        let action = api::Digest {
+            hash: "01".repeat(32),
+            size_bytes: 9,
+        };
+        let updated = cache
+            .update_action_result(Request::new(UpdateActionResultRequest {
+                action_digest: Some(action.clone()),
+                action_result: Some(result.clone()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(updated.into_inner(), result);
+        let get = || {
+            Request::new(GetActionResultRequest {
+                action_digest: Some(action.clone()),
+                inline_stdout: true,
+                inline_output_files: vec!["artifact".into()],
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            cache.get_action_result(get()).await.unwrap().into_inner(),
+            result
+        );
+
+        OpenOptions::new()
+            .write(true)
+            .open(dir.0.join("payload.v1.seg"))
+            .unwrap()
+            .write_all_at(b"!", 0)
+            .unwrap();
+        assert_eq!(
+            cache.get_action_result(get()).await.unwrap_err().code(),
+            Code::DataLoss
+        );
+    }
 }

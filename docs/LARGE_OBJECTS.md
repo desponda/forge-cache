@@ -1,0 +1,185 @@
+# Large objects on a dedicated native owner
+
+The opt-in Linux profile serves trusted clients directly over loopback.
+Set [`FORGE_LARGE_BLOBS=1`](NATIVE_CONFIG.md#owner-only-settings) on a
+direct standard owner to advertise a maximum CAS blob size of 128 MiB
+(134,217,728 bytes). The default profile advertises 16 MiB. Both
+profiles enforce a 3 MiB aggregate limit for batch reads and updates.
+Transfer larger blobs using ByteStream with identity encoding, a
+SHA-256 digest and the default instance.
+
+The ActionCache limit remains **64 MiB total** across distinct file,
+stdout and stderr digests in a result. Repeated references count once.
+For example, a 128 MiB CAS artifact can use direct ByteStream transfer,
+but the owner refuses an action result that references it. Account for
+the combined output size when qualifying builds for remote cache hits.
+
+Initialize this profile in a fresh, dedicated directory on the intended
+filesystem. The filesystem must support anonymous temporary files
+(`O_TMPFILE`) and the serving process must be able to reopen them
+read-only through `/proc/self/fd`. Startup probes both operations.
+
+```sh
+FORGE_LARGE_BLOBS=1 FORGE_REQUIRE_EXISTING_STORE=0 forge-service "$LARGE_STORE_DIR" 9092
+```
+
+Keep retention, owner tracking, prefill source and local replica
+verification disabled. This append-only profile serves direct clients
+and checks large action dependencies locally. Optional loopback
+inventory exposes occupancy and manifest metadata. The owner's
+persisted member ID is for strict reopen. Large owners do not advertise
+it for cluster enrollment. Guest owners and the stock Helm chart use
+standard volumes. Keep the large volume out of offline maintenance,
+repair, scrub, reclaim and growth. A single-owner frontend caps its
+advertised upload size at 16 MiB. Connect directly for large transfers.
+
+## Capacity and transfer cost
+
+Budget up to **two 128 MiB anonymous scratch files per owner** on the
+same filesystem as the store. A slot covers the scratch reservation,
+open file, verification and durable admission. Cancelling an RPC
+does not release a slot while a blocking job still owns the file.
+A third upload that reaches staging while both slots are occupied is
+refused with `RESOURCE_EXHAUSTED`. ByteStream reads and writes share four
+active transfer slots and up to 16 queued transfers with a two-second
+wait. Uploads are limited to 16,384 messages. Blobs up to 16 MiB use the
+buffered upload path.
+
+Size the filesystem for the durable byte quota plus up to 256 MiB of
+scratch, index and filesystem overhead, and operating headroom.
+`FORGE_MAX_BYTES` charges the payload segment and live action bytes.
+Scratch and the redb index are separate filesystem costs.
+With a positive `FORGE_MIN_FREE_BYTES`, scratch admission charges the
+new declared length and the unwritten bytes already charged to other
+staged uploads against sampled free space. Completed scratch writes
+reduce that pending charge. A completed frame can briefly count against
+both the charge and sampled free space. During durable admission, the
+store samples again for the missing segment chunks while the scratch
+file is still live. Neither check reserves filesystem blocks. An upload
+above 128 MiB is rejected before scratch opens. Byte, object and part
+quotas still apply. The owner has a 30-second RPC timeout and a
+separate 30-second limit on the prepared ByteStream read response.
+
+For a staged write the owner writes the full input to scratch and
+requires the exact length, finish marker and clean end of the request.
+It reopens scratch read-only and closes the writable descriptor. A
+single scan checks the length and SHA-256 and records chunk boundaries
+and digests before taking the store writer lock. Under that lock the
+owner resolves the plan against the current index, verifies reused
+stored chunks, and rereads and checks only missing chunks from scratch.
+It syncs missing chunks in groups of up to 4 MiB and 64 chunks, then
+commits the index before acknowledging. A fully unique payload incurs
+a full scratch write, a full preparation read, and another read and
+write for segment admission. Deduplication reduces segment writes and
+scratch replay. These counts describe file operations. Page cache,
+filesystem overhead and the device determine physical I/O.
+
+The 256 MiB scratch allowance is file space. Upload payload memory uses
+message and chunk buffers plus the bounded append group. Plans also
+retain per-chunk metadata, and filesystem cache and index memory count
+toward host memory use. Large reads authenticate the whole object
+before returning bytes, even for a short or empty range. They reread
+and check the intersecting chunks and send frames up to 64 KiB.
+Whole-object verification affects first-byte latency. Use matched
+workloads to measure throughput, tails and resource costs.
+
+## Recover a stopped owner
+
+1. Pause writes, confirm the old writer has exited, and identify the
+   expected volume using the [mount checks](VOLUME_RECOVERY.md#verify-the-mount-before-opening-a-store).
+   Confirm that `payload.v1.seg` and `index.large.v1.redb` are regular
+   files on that volume. Keep them together and preserve a stopped
+   copy, logs and the acknowledgement ledger before attempting recovery.
+   The default profile expects `index.v1.redb`. Both profiles refuse
+   the other format's index and mixed pairs.
+2. Correct any storage fault, check bytes and inodes, and use the last
+   working quotas and feature settings. Strict reopen refuses missing
+   files and requires the persisted owner identity before serving.
+   Use the same local port as the client configuration.
+
+   ```sh
+   FORGE_LARGE_BLOBS=1 FORGE_REQUIRE_EXISTING_STORE=1 \
+     forge-service "$LARGE_STORE_DIR" 9092
+   ```
+
+3. Before reopening traffic, check the logs and use `forge-service check`
+   for a metadata probe on port 9092. Use direct ByteStream reads to
+   verify the exact bytes and length of known acknowledged blobs and
+   check known action results and dependencies. For the interrupted
+   upload, call `QueryWriteStatus` for
+   `uploads/<id>/blobs/<sha256>/<size>`. A complete result refers to a
+   committed object. Verify it by reading `blobs/<sha256>/<size>`.
+   A `NOT_FOUND` result means the upload can be retried from offset zero
+   after the acknowledged data checks pass.
+
+Normal startup checks the format, index metadata and quotas. If the
+segment ends at the committed boundary, startup skips the full CAS
+payload audit. When a large-format segment has a suffix beyond that
+boundary, exclusive open checks the committed CAS prefix against one
+recovered index revision. It checks contiguous extents, manifest
+references, lengths, chunk boundaries and digests, including whole
+object digests. Only a successful check allows truncating the suffix
+and syncing the segment. This runs before the service confirms the
+persisted member ID and binds its listener. Recovery keeps metadata
+for each unique indexed chunk and verifies payload a chunk at a time.
+Repeated manifest references can make its read work exceed the
+physical segment length. Verify action results and their dependency
+closure separately.
+
+A prefix that fails the recovery audit prevents startup and leaves
+the suffix untruncated. Keep the service stopped and preserve the pair
+and logs if recovery fails. Offline trim serves standard volumes only.
+A compatible large-owner open is the supported path that can truncate
+a large volume's verified unpublished suffix. Reopen can fail before
+auditing if the physical segment and action charges exceed the
+configured quota.
+
+During serving, a failure writing or syncing the segment, or an
+unpublished suffix from interrupted admission, blocks further appends
+until reopen. After an append failure, verified reads can still use
+immutable chunks within the indexed prefix that preceded the failed
+append. A failed or unavailable index still prevents a read.
+redb I/O failures during index mutation fence the index
+and request a restart, including errors before commit. An interrupted
+RPC can still have committed. Check the ledger after strict reopen
+before retrying.
+
+## Roll back to a standard owner
+
+For rollback, pause clients and stop the large owner. Point the standard
+service at a separate initialized standard volume, leave
+`FORGE_LARGE_BLOBS` unset, and verify its contents before resuming
+traffic with the 16 MiB limit. Preserve the large volume for inspection
+or later reopening with a compatible build. Refill from authoritative
+artifacts as needed. A flag change on the same volume cannot convert
+the format.
+
+## Verification
+
+On Linux, use the focused repository tests with cached dependencies.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --offline --locked \
+  --manifest-path native/service/Cargo.toml \
+  --test large_profile --test streamed_limits --test streamed_artifacts \
+  --test large_output --test large_interrupted --test large_boundaries \
+  --test large_proxy_cap
+CARGO_BUILD_JOBS=1 cargo test --offline --locked \
+  --manifest-path native/service/Cargo.toml --lib large_
+```
+
+`large_profile` checks startup capabilities, the batch boundary,
+incompatible settings and exact small-blob readback after strict
+reopen. `large_boundaries` resets a finished upload before end of stream and
+`large_proxy_cap` checks the smaller frontend envelope.
+`streamed_limits` exercises the default upload limit, two
+staging slots and cancellation. `streamed_artifacts` includes a
+64 MiB plus 37 byte fixture with duplicate admission, malformed and
+interrupted streams, exact range reads and process restart after an
+acknowledged write. `large_output` checks inventory, action dependencies
+and rejection of a damaged blob. `large_interrupted` interrupts a real
+loopback append using a disposable child file limit. It checks refusal
+to truncate over committed corruption and successful strict recovery
+and retry at exact quota. Library fixtures cover format separation,
+prepared plans, index failure fencing and recovery checks. These local
+tests leave power-loss durability and sustained mixed-load costs open.

@@ -8,7 +8,7 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 A [seven-guest persistent-volume trial](GUEST_EXPANSION.md) added one triple during foreground reads and writes, reopened the committed layout and directly verified 2,832 copies across six owners. A fresh router read all 336 moved keys while the original three storage services stayed offline. All seven guests shared one physical host. Next qualify repeated appends and simultaneous failure during sustained foreground traffic on persistent volumes.
 
-The [Bazel smoke checks](VERIFICATION.md#bazel-smoke) use a portable Rust HTTP fixture and the native Linux gRPC service. Keep the [historical SQLite results](BOUNDED.md) tied to their original revision. [Rust operator fixtures](VERIFICATION.md#operator-checks) cover configuration, health, maintenance fences, inventory pins, filesystem reserve and SIGTERM. The [transport pressure](TRANSPORT_PRESSURE.md) and [telemetry](TELEMETRY_TESTS.md) targets now cover zero-window saturation, exact-byte recovery, mirror accounting and RAM coalescing in Rust. Continue migrating the remaining clients after matching their workload and failure evidence.
+The [Bazel smoke checks](VERIFICATION.md#bazel-smoke) use a portable Rust HTTP fixture and the native Linux gRPC service. Keep the [historical SQLite results](BOUNDED.md) tied to their original revision. [Rust operator fixtures](VERIFICATION.md#operator-checks) cover configuration, health, maintenance fences, inventory pins, filesystem reserve and SIGTERM. The [transport pressure](TRANSPORT_PRESSURE.md) and [telemetry](TELEMETRY_TESTS.md) targets now cover zero-window saturation, exact-byte recovery, mirror accounting and RAM coalescing in Rust. The [reclaim and repair process tests](VERIFICATION.md#reclaim-and-repair-contracts) cover cursor compatibility, partial commits, queue diagnostics and strict restart in Rust. Continue migrating the remaining clients after matching their workload and failure evidence.
 
 [Strict reopen](VOLUME_RECOVERY.md) now checks initialized native volumes at each serving process start. A [four-boot ext4 drill](VOLUME_RECOVERY.md#full-disk-drill) recovered 16 existing blobs and an action after a short append and admitted the original retry. Next force an index sync failure on persistent media and validate recovery after unclean volume loss with an independent acknowledgement ledger.
 
@@ -56,7 +56,7 @@ The [guest scale sweep](GUEST_SCALE.md#read-results-and-bridge-drops) recorded 2
 
 [Verified range reads](decisions/0010-verified-ranges.md) reduce warm payload work while retaining independent owner and router checks. Measure cold and warm reads during replica rotation, concurrent pressure, retries and sustained churn on persistent volumes.
 
-Rust fixtures exercise the wire contract, process loss, inventory deadlines and stalled replicas. Linux CI also runs the weighted-growth evidence tests, image contract mocks and service dependency guard. The [tooling inventory](TOOLING.md) tracks remaining external clients. Establish matching Bazel replay evidence for single-owner and clustered scenarios before retiring existing checks.
+Rust fixtures exercise process loss, inventory deadlines, stalled replicas and the direct-owner and frontend wire contracts. [Native protocol fixture parity](WIRE_CONTRACT.md#native-protocol-fixture-parity) Linux CI also runs the weighted-growth evidence tests, image contract mocks and service dependency guard. The [tooling inventory](TOOLING.md) tracks remaining external clients. Establish matching Bazel replay evidence for single-owner and clustered scenarios before retiring existing checks.
 
 [Shared fills](RAM_LOAD.md) reduced duplicate owner calls and [early fallback](READ_FALLBACK.md) reduced the wait on a stopped primary in local trials. Next measure sustained foreground contention and concurrent cancellations on persistent volumes.
 
@@ -113,7 +113,7 @@ The [tail reuse tests](decisions/0005-offline-eviction.md#verification) cover pa
 
 | Capability | Current limit | Evidence to close |
 | --- | --- | --- |
-| ByteStream | Buffered up to 16 MiB, retry from zero | Stream larger artifacts under a fixed memory budget. Verify interrupted uploads, offsets, limits, retries and cancellation without corrupt successful reads. |
+| ByteStream | Buffered up to 16 MiB by default. The [dedicated owner](LARGE_OBJECTS.md) stages up to 128 MiB with two scratch slots and retry from zero. | Bound replicated staging and verified reads across owner restart. Measure memory, filesystem traffic and tail latency under concurrent transfers. |
 | Directory results | File outputs only | Rebuild nested trees after a clean hit. Withhold one child and verify a safe miss. Include empty directories and missing logs. |
 | Compression | Identity only | Negotiate Zstandard. Bound decompressed bytes, reject malformed streams and compare CPU to wire savings. |
 | Instances | Default only | Issue identical keys in two namespaces. Prove tenant isolation through storage, admission and cached reads. |
