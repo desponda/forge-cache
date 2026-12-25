@@ -1,5 +1,9 @@
 use http_body_util::BodyExt;
-use hyper::{Request, Response, header::HeaderValue};
+use hyper::{
+    Request, Response,
+    body::{Body as HttpBody, Frame, SizeHint},
+    header::HeaderValue,
+};
 use prost::bytes::Bytes;
 use std::{
     pin::Pin,
@@ -146,8 +150,67 @@ where
             if let Some(peer) = peer {
                 peer.track(&permit);
             }
-            Ok(response.map(|body| charge_body(body, permit)))
+            Ok(response.map(|body| charge_response(body, permit)))
         })
+    }
+}
+
+fn charge_response(body: Body, permit: Arc<OwnedSemaphorePermit>) -> Body {
+    Body::new(ChargedResponse {
+        active: Some((body, permit)),
+    })
+}
+
+struct ChargedResponse {
+    active: Option<(Body, Arc<OwnedSemaphorePermit>)>,
+}
+
+impl HttpBody for ChargedResponse {
+    type Data = Bytes;
+    type Error = Status;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let Some((body, permit)) = this.active.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let frame = std::task::ready!(Pin::new(&mut *body).poll_frame(cx));
+        match frame {
+            Some(Ok(frame)) if frame.is_data() => {
+                let frame = frame.map_data(|bytes| {
+                    Bytes::from_owner(QueuedData {
+                        bytes,
+                        _permit: permit.clone(),
+                    })
+                });
+                // A final DATA frame can signal EOF without another poll.
+                if body.is_end_stream() {
+                    this.active = None;
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            terminal => {
+                // HTTP/2 may retain the wrapper after the peer can observe
+                // the trailers. Only the queued DATA should remain charged.
+                this.active = None;
+                Poll::Ready(terminal)
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_none_or(|(body, _)| body.is_end_stream())
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.active
+            .as_ref()
+            .map_or_else(|| SizeHint::with_exact(0), |(body, _)| body.size_hint())
     }
 }
 
