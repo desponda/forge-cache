@@ -1,5 +1,11 @@
 //! Process supervision at the live append and returning-owner boundaries.
-use crate::{fleet::Fleet, process::FIXTURE_EXEC, runner::Scratch};
+use crate::{
+    evidence::Result,
+    fleet::Fleet,
+    growth::{Layout, OwnerReads, verify_continuity_read},
+    process::FIXTURE_EXEC,
+    runner::Scratch,
+};
 use rustix::fs::{Mode, mkfifoat};
 use std::{
     env,
@@ -167,4 +173,126 @@ fn unexpected_source_exit_aborts_and_reaps_inflight_live_growth_command() {
     assert!(cleanup.contains("source exited early"), "{cleanup}");
     assert_reaped(root.path(), "authority-pid");
     assert!(fleet.snapshot().unwrap().is_empty());
+}
+
+const SURVIVORS: [u16; 2] = [18187, 18188];
+const COUNTERS: [&str; 3] = [
+    "forge_cache_bytestream_reads_total{role=\"origin\"}",
+    "forge_cache_batch_read_blobs_items_total{outcome=\"hit\"}",
+    "forge_cache_batch_read_blobs_verified_bytes_total",
+];
+
+fn metrics(counts: [u64; 3]) -> String {
+    let [origins, hits, bytes] = COUNTERS;
+    let [origin_count, hit_count, verified_bytes] = counts;
+    format!("{origins} {origin_count}\n{hits} {hit_count}\n{bytes} {verified_bytes}\n")
+}
+
+fn canary(ports: [u16; 2], before: [&str; 2], after: [&str; 2]) -> Result<()> {
+    let layout = Layout::new(
+        [
+            18181, 18182, 18183, 18184, 18185, 18189, 18186, 18187, 18188,
+        ],
+        18190,
+    )
+    .expect("valid receipt fixture layout");
+    verify_continuity_read(
+        &layout,
+        std::array::from_fn(|i| OwnerReads {
+            port: ports[i],
+            before: before[i],
+            after: after[i],
+        }),
+    )
+}
+
+#[test]
+fn continuity_receipt_accepts_one_origin_on_either_survivor() {
+    let left = metrics([11, 5, 120]);
+    let right = metrics([23, 7, 192]);
+    let one_left = metrics([12, 5, 120]);
+    let one_right = metrics([24, 7, 192]);
+    canary(SURVIVORS, [&left, &right], [&one_left, &right]).unwrap();
+    canary(SURVIVORS, [&left, &right], [&left, &one_right]).unwrap();
+    canary([18188, 18187], [&right, &left], [&one_right, &left]).unwrap();
+}
+
+#[test]
+fn continuity_receipt_rejects_wrong_or_duplicate_owner_ports() {
+    let before = metrics([11, 5, 120]);
+    let after = metrics([12, 5, 120]);
+    for ports in [
+        [18186, 18188],
+        [18187, 18181],
+        [18187, 18187],
+        [18188, 18188],
+    ] {
+        assert!(
+            canary(ports, [&before, &before], [&after, &before]).is_err(),
+            "{ports:?}"
+        );
+    }
+}
+
+#[test]
+fn continuity_receipt_rejects_missing_duplicate_or_invalid_samples_at_either_boundary() {
+    let baseline = [11, 5, 120];
+    let before = metrics(baseline);
+    let one = metrics([12, 5, 120]);
+    for (counter, value) in COUNTERS.into_iter().zip(baseline) {
+        let row = format!("{counter} {value}\n");
+        let missing = before.replace(&row, "");
+        let duplicate = format!("{before}{row}");
+        let malformed = before.replace(&row, &format!("{counter} NaN\n"));
+        for invalid in [&missing, &duplicate, &malformed] {
+            assert!(
+                canary(SURVIVORS, [&before, invalid], [&one, &before]).is_err(),
+                "before {counter}: {invalid:?}"
+            );
+            assert!(
+                canary(SURVIVORS, [&before, &before], [&one, invalid]).is_err(),
+                "after {counter}: {invalid:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn continuity_receipt_rejects_regressions_even_when_totals_appear_valid() {
+    let baseline = [11, 5, 120];
+    let before = metrics(baseline);
+    for (i, counter) in COUNTERS.into_iter().enumerate() {
+        let mut decreased = baseline;
+        decreased[i] -= 1;
+        let mut increased = [12, 5, 120];
+        increased[i] += 1;
+        let left = metrics(decreased);
+        let right = metrics(increased);
+        // Summing owner samples before checking monotonicity would report
+        // one origin and zero batch activity in all three cases.
+        assert!(
+            canary(SURVIVORS, [&before, &before], [&left, &right]).is_err(),
+            "{counter}"
+        );
+    }
+}
+
+#[test]
+fn continuity_receipt_rejects_zero_two_and_batch_activity() {
+    let before = metrics([11, 5, 120]);
+    for (label, left, right) in [
+        ("no origin", [11, 5, 120], [11, 5, 120]),
+        ("two origins on one owner", [13, 5, 120], [11, 5, 120]),
+        ("one origin on each owner", [12, 5, 120], [12, 5, 120]),
+        ("batch hit", [12, 5, 120], [11, 6, 120]),
+        ("verified batch bytes", [12, 5, 120], [11, 5, 163]),
+        ("completed batch read", [12, 5, 120], [11, 6, 163]),
+    ] {
+        let left = metrics(left);
+        let right = metrics(right);
+        assert!(
+            canary(SURVIVORS, [&before, &before], [&left, &right]).is_err(),
+            "{label}"
+        );
+    }
 }
