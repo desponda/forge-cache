@@ -223,3 +223,89 @@ on the assigned owners, then retrieve the recorded action results.
 See the [Linux verification drills](VERIFICATION.md#large-cluster-live-append)
 and [production requirements](PRODUCTION.md) for the evidence and its
 single-host scope.
+
+## Check quota, scratch and range behavior in Linux
+
+Use a fresh disposable Linux guest, a private `TMPDIR` on the intended
+ext4 test mount and cached locked dependencies. Run each ignored test
+individually and check that exactly one test passed. Keep the service
+revision and the exit status with each log.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --locked --offline \
+  --manifest-path native/service/Cargo.toml --test large_cluster \
+  quota_retry::large_growth_retries_same_target_after_quota_refusal \
+  -- --exact --ignored --nocapture --test-threads=1
+```
+
+The quota drill fills one destination's configured payload budget with a
+17-byte acknowledged object. It requires a durable quota refusal on the
+moving 16 MiB+ object while a stationary foreground write succeeds.
+Both acknowledged objects must remain readable from the old route. After
+strictly reopening the full owner with the same pin and more quota, the
+retry must write one missing replica, verify all destinations and commit
+generation 2 once. The fixture uses a store quota on a disposable volume.
+
+Capture the overlap and serial envelope checks separately:
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --locked --offline \
+  --manifest-path native/service/Cargo.toml --test large_cluster \
+  envelope::large_cluster_observes_overlapping_upload_scratch \
+  -- --exact --ignored --nocapture --test-threads=1 > overlap.log 2>&1
+CARGO_BUILD_JOBS=1 cargo test --locked --offline \
+  --manifest-path native/service/Cargo.toml --test large_cluster \
+  envelope::large_cluster_observes_128_mib_process_and_scratch_envelope \
+  -- --exact --ignored --nocapture --test-threads=1 > envelope.log 2>&1
+```
+
+After confirming both exits, run the receipt verifier. Use `combined`
+for a single sequential transcript with one complete result of each
+kind. Keep one trial per input so repeated runs retain their own identity.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo run --locked --offline \
+  --manifest-path native/service/Cargo.toml --example large-observations \
+  -- overlap overlap.log
+CARGO_BUILD_JOBS=1 cargo run --locked --offline \
+  --manifest-path native/service/Cargo.toml --example large-observations \
+  -- envelope envelope.log
+```
+
+The overlap receipt reports the two declared object lengths as well as
+the 96 KiB of logical bytes actually present at the two-inode gate.
+Allocation is a separate inode statistic in bytes. The serial receipt
+reports per-field maxima over samples from each process. The fields may
+peak at different times, and adding maxima across processes cannot
+establish a simultaneous footprint. The final `VmHWM` observation can
+differ from the largest procfs sample. Treat RSS, logical file bytes,
+allocated bytes and declared reservations as distinct quantities. The
+receipts establish bounded fixture states and successful verified reads.
+They provide no device write count or page-cache residency measurement.
+
+For a direct-owner range comparison, build the driver once and pass
+trusted local control and candidate owner binaries in alternating order.
+Keep the port, guest, filesystem, shape, load and duplicate setting
+constant within each pair. The optional duplicate prelude reproduces
+the historical load sequence for the original offset.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo build --release --locked --offline \
+  --manifest-path native/service/Cargo.toml --example large-range-cost
+native/service/target/release/examples/large-range-cost \
+  "$FORGE_OWNER" 19341 historical idle --duplicate-before-read
+```
+
+The `head` and `tail` shapes read 128 KiB at opposite ends of the same
+128 MiB object. `whole` reads the full object. `historical` uses the
+older mid-object range of 256 KiB plus 37 bytes. Run `idle` and `pair`
+separately. In `pair`, two concurrent foreground reads contribute to one
+owner process counter delta. Response header time includes full-object
+verification. First data time also includes the work to find and reread
+the first intersecting chunk. Completion includes exact validation in
+the client. Compare the first read and immediate repeat both after
+upload and after strict process reopen. The reopen leaves OS page cache
+uncontrolled. Use process `rchar`, `syscr` and `read_bytes` deltas to
+compare read work at matching phases and loads. These counters cover the
+entire owner process. They do not attribute activity to a file, queue
+wait, or physical storage device.

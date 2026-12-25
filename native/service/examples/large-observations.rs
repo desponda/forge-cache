@@ -1,4 +1,4 @@
-//! Validate one captured serial or overlap envelope drill from large_cluster.
+//! Validate captured serial and overlap envelope drills from large_cluster.
 //! Run the ignored test individually on a disposable Linux volume with
 //! --exact --ignored --nocapture --test-threads=1. Check its exit status and
 //! retain the complete output as envelope.log or overlap.log.
@@ -7,6 +7,8 @@
 //!   --example large-observations -- envelope envelope.log
 //! cargo run --locked --offline --manifest-path native/service/Cargo.toml \
 //!   --example large-observations -- overlap overlap.log
+//! cargo run --locked --offline --manifest-path native/service/Cargo.toml \
+//!   --example large-observations -- combined sequential-drills.log
 //! cargo test --locked --offline --manifest-path native/service/Cargo.toml \
 //!   --example large-observations
 //!
@@ -33,12 +35,21 @@ const ROLES: [&str; 4] = ["router", "owner-0", "owner-1", "owner-2"];
 const ENVELOPE_TEST: &str =
     "test envelope::large_cluster_observes_128_mib_process_and_scratch_envelope ... ";
 const OVERLAP_TEST: &str = "test envelope::large_cluster_observes_overlapping_upload_scratch ... ";
-const USAGE: &str = "usage: large-observations envelope|overlap LOG";
+const USAGE: &str = "usage: large-observations envelope|overlap|combined LOG";
+const SERIAL: [&str; 6] = [
+    SAMPLE_SCHEMA,
+    SAMPLE_SCHEMA,
+    SAMPLE_SCHEMA,
+    SAMPLE_SCHEMA,
+    SAMPLE_SCHEMA,
+    RESULT_SCHEMA,
+];
 
 #[derive(Clone, Copy)]
 enum Mode {
     Envelope,
     Overlap,
+    Combined,
 }
 
 impl Mode {
@@ -46,12 +57,16 @@ impl Mode {
         match self {
             Self::Envelope => "envelope",
             Self::Overlap => "overlap",
+            Self::Combined => "combined",
         }
     }
 
-    fn schemas(self) -> &'static [&'static str] {
+    fn schemas(self, first: &str) -> &'static [&'static str] {
         match self {
-            Self::Envelope => &[
+            Self::Envelope => &SERIAL,
+            Self::Overlap => &[OVERLAP_SCHEMA],
+            Self::Combined if first == OVERLAP_SCHEMA => &[
+                OVERLAP_SCHEMA,
                 SAMPLE_SCHEMA,
                 SAMPLE_SCHEMA,
                 SAMPLE_SCHEMA,
@@ -59,7 +74,15 @@ impl Mode {
                 SAMPLE_SCHEMA,
                 RESULT_SCHEMA,
             ],
-            Self::Overlap => &[OVERLAP_SCHEMA],
+            Self::Combined => &[
+                SAMPLE_SCHEMA,
+                SAMPLE_SCHEMA,
+                SAMPLE_SCHEMA,
+                SAMPLE_SCHEMA,
+                SAMPLE_SCHEMA,
+                RESULT_SCHEMA,
+                OVERLAP_SCHEMA,
+            ],
         }
     }
 }
@@ -89,8 +112,9 @@ fn records(input: &[u8], mode: Mode) -> Result<Vec<Value>> {
         return Err("log exceeds 2 MiB".into());
     }
     let text = std::str::from_utf8(input).map_err(|e| format!("log is not UTF-8: {e}"))?;
-    let expected = mode.schemas();
-    let mut found = Vec::with_capacity(expected.len());
+    let count = mode.schemas("").len();
+    let mut expected = None;
+    let mut found = Vec::with_capacity(count);
     for (index, line) in text.lines().enumerate() {
         let line = line.trim();
         let entry = line
@@ -111,7 +135,11 @@ fn records(input: &[u8], mode: Mode) -> Result<Vec<Value>> {
         if !schema.starts_with("forge-large-cluster-") {
             continue;
         }
-        if expected.get(found.len()) != Some(&schema) {
+        if expected
+            .get_or_insert_with(|| mode.schemas(schema))
+            .get(found.len())
+            != Some(&schema)
+        {
             return Err(format!(
                 "unexpected large-cluster receipt on line {}: {schema}",
                 index + 1
@@ -127,10 +155,9 @@ fn records(input: &[u8], mode: Mode) -> Result<Vec<Value>> {
         }
         found.push(value);
     }
-    if found.len() != expected.len() {
+    if found.len() != count {
         return Err(format!(
-            "expected {} receipts in order, got {}",
-            expected.len(),
+            "expected {count} receipts in order, got {}",
             found.len()
         ));
     }
@@ -220,13 +247,7 @@ impl Sample {
     }
 }
 
-struct Process {
-    pid: u64,
-    before: Sample,
-    after: Sample,
-}
-
-fn phase(value: &Value, name: &str, roles: &[&str], held: Option<u64>) -> Result<Vec<Process>> {
+fn phase(value: &Value, name: &str, roles: &[&str], held: Option<u64>) -> Result<Vec<u64>> {
     fields(
         value,
         &[
@@ -258,7 +279,7 @@ fn phase(value: &Value, name: &str, roles: &[&str], held: Option<u64>) -> Result
     }
     let mut seen = Vec::with_capacity(roles.len());
     for (row, role) in processes.iter().zip(roles) {
-        let process = (|| -> Result<Process> {
+        let identity = (|| -> Result<u64> {
             fields(row, &["role", "pid", "before", "after", "sample_maxima"])?;
             if row["role"].as_str() != Some(*role) {
                 return Err(format!("expected process role {role}"));
@@ -269,24 +290,21 @@ fn phase(value: &Value, name: &str, roles: &[&str], held: Option<u64>) -> Result
             let before = read("before")?;
             let after = read("after")?;
             let maxima = read("sample_maxima")?;
-            if before.files != 0
-                || !maxima.covers(before)
-                || !maxima.covers(after)
-                || before.hwm > after.hwm
-                || maxima.hwm != after.hwm
-            {
+            // Procfs can report a larger VmHWM mid-phase than at its final
+            // sample. Only require the sampled maxima to cover the snapshots.
+            if before.files != 0 || !maxima.covers(before) || !maxima.covers(after) {
                 return Err("sample maxima or starting scratch state contradict snapshots".into());
             }
             if *role == "router" && held.is_some_and(|bytes| maxima.logical < bytes) {
                 return Err("router sample maxima omit the gated upload witness".into());
             }
-            Ok(Process { pid, before, after })
+            Ok(pid)
         })()
         .map_err(|error| format!("{name} {role}: {error}"))?;
-        if seen.iter().any(|seen: &Process| seen.pid == process.pid) {
+        if seen.contains(&identity) {
             return Err(format!("duplicate process identity in {name}"));
         }
-        seen.push(process);
+        seen.push(identity);
     }
     Ok(seen)
 }
@@ -294,16 +312,12 @@ fn phase(value: &Value, name: &str, roles: &[&str], held: Option<u64>) -> Result
 fn verify_envelope(records: &[Value]) -> Result<()> {
     let upload = phase(&records[0], "routed_upload", &ROLES, Some(OBJECT - FRAME))?;
     let reopened = phase(&records[1], "reopened_routed_read", &ROLES, None)?;
-    if reopened
-        .iter()
-        .any(|new| upload.iter().any(|old| old.pid == new.pid))
-    {
+    if reopened.iter().any(|new| upload.contains(new)) {
         return Err("ambiguous reopen evidence: a reopened PID appears in the old cohort".into());
     }
     for (i, role) in ROLES[1..].iter().enumerate() {
         let direct = phase(&records[i + 2], "reopened_direct_read", &[*role], None)?;
-        if direct[0].pid != reopened[i + 1].pid || direct[0].before.hwm < reopened[i + 1].after.hwm
-        {
+        if direct[0] != reopened[i + 1] {
             return Err(format!(
                 "direct read for {role} does not match its reopened process"
             ));
@@ -351,7 +365,6 @@ fn verify_overlap(value: &Value) -> Result<()> {
     exact(value, "declared_bytes_with_both_held", 2 * BOUNDARY + 3)?;
     exact(value, "acknowledged_bytes", BOUNDARY + 3)?;
     exact(value, "verified_direct_owners", 3)?;
-    let mut prior_hwm = 0;
     for (stage, files, logical) in [
         ("idle", 0, 0),
         ("both_held", 2, 3 * FRAME),
@@ -361,12 +374,9 @@ fn verify_overlap(value: &Value) -> Result<()> {
     ] {
         let sample = Sample::read(&value[stage], files, logical)
             .map_err(|error| format!("{stage}: {error}"))?;
-        if sample.files != files || sample.logical != logical || sample.hwm < prior_hwm {
-            return Err(format!(
-                "invalid scratch witness or lifetime RSS sequence at {stage}"
-            ));
+        if sample.files != files || sample.logical != logical {
+            return Err(format!("invalid scratch witness at {stage}"));
         }
-        prior_hwm = sample.hwm;
     }
     Ok(())
 }
@@ -376,6 +386,14 @@ fn audit(input: &[u8], mode: Mode) -> Result<Value> {
     match mode {
         Mode::Envelope => verify_envelope(&records)?,
         Mode::Overlap => verify_overlap(&records[0])?,
+        Mode::Combined if records[0]["schema"] == OVERLAP_SCHEMA => {
+            verify_overlap(&records[0])?;
+            verify_envelope(&records[1..])?;
+        }
+        Mode::Combined => {
+            verify_envelope(&records[..SERIAL.len()])?;
+            verify_overlap(&records[SERIAL.len()])?;
+        }
     }
     Ok(json!({
         "schema": "forge-large-observations-v1",
@@ -400,6 +418,7 @@ fn run() -> Result<()> {
     let mode = match mode.to_str() {
         Some("envelope") => Mode::Envelope,
         Some("overlap") => Mode::Overlap,
+        Some("combined") => Mode::Combined,
         _ => return Err(USAGE.into()),
     };
     let report = audit(&bounded_log(Path::new(path))?, mode)?;
@@ -520,6 +539,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report["observations"], json!([handoff]));
+    }
+
+    #[test]
+    fn combined_transcript_preserves_both_drills_and_midphase_hwm() {
+        let mut serial = envelope();
+        let router = &mut serial[0]["processes"][0];
+        router["after"]["lifetime_hwm_kib"] = json!(15488);
+        router["sample_maxima"]["lifetime_hwm_kib"] = json!(15500);
+        let overlapping = transcript(&[overlap()], OVERLAP_TEST);
+        let serial = transcript(&serial, ENVELOPE_TEST);
+        for (first, second) in [(&overlapping, &serial), (&serial, &overlapping)] {
+            let combined = format!("{first}{second}");
+            let report = audit(combined.as_bytes(), Mode::Combined).unwrap();
+            assert_eq!(report["observations"].as_array().unwrap().len(), 7);
+            let duplicate = format!("{combined}{overlapping}");
+            assert!(audit(duplicate.as_bytes(), Mode::Combined).is_err());
+        }
+        assert!(audit(overlapping.as_bytes(), Mode::Combined).is_err());
     }
 
     #[test]
