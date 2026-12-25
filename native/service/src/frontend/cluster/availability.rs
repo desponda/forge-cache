@@ -19,6 +19,14 @@ pub(super) fn transient(error: &Status) -> bool {
         && error.message() != crate::incoming::WRONG_MEMBER
 }
 
+pub(super) fn mirror_outage(error: &Status, disconnect_only: bool) -> bool {
+    if disconnect_only {
+        crate::frontend::disconnected(error)
+    } else {
+        transient(error)
+    }
+}
+
 // A failed connect can consume seconds and still surface as Unavailable.
 // Allow fast refusals to recover on the next call. Never turn a member
 // mismatch or an application error into an excuse to omit a future write.
@@ -67,6 +75,12 @@ impl Cluster {
         Ok(())
     }
 
+    pub(super) fn mirror_requires_disconnect(&self) -> bool {
+        // A hint from an earlier outage cannot vouch for the typed pin
+        // at the endpoint now. Each large two-copy wave observes it anew.
+        self.tolerate_one && self.spool.is_some()
+    }
+
     // An omitted call consumes the same allowance as a failed call.
     // Always contact the other two, even if their hints are also set.
     pub(super) async fn mirror<T>(
@@ -76,13 +90,15 @@ impl Cluster {
         skipped: &mut bool,
         call: impl Future<Output = Result<T, Status>>,
     ) -> Result<Option<T>, Status> {
+        let disconnect_only = self.mirror_requires_disconnect();
         let masked = self.masked_member(group);
         let can_omit = self.tolerate_one && !*skipped;
         if masked == Some(member) {
             self.omit_masked(group, member, skipped)?;
             return Ok(None);
         }
-        if can_omit && masked.is_none() && self.rotation.cooling(group, member) {
+        if can_omit && !disconnect_only && masked.is_none() && self.rotation.cooling(group, member)
+        {
             if let Some(metrics) = self.mirror_metrics(group) {
                 metrics.peers[member].skipped_calls.add(1);
             }
@@ -92,7 +108,7 @@ impl Cluster {
         match self.observe_mirror(group, member, call).await {
             Ok(reply) => Ok(Some(reply)),
             Err(error) => {
-                if can_omit && masked.is_none() && transient(&error) {
+                if can_omit && masked.is_none() && mirror_outage(&error, disconnect_only) {
                     *skipped = true;
                     Ok(None)
                 } else {
@@ -177,6 +193,7 @@ impl Cluster {
             return Ok(());
         }
         let snapshot = Router::mutation_snapshot();
+        let generation = self.ledger_generation;
         self.local_actions()?
             .run(move |store| {
                 let _snapshot = snapshot;
@@ -189,7 +206,23 @@ impl Cluster {
                 if let Some(replacement) = &replacement {
                     replacement.check_commit(db)?;
                 }
-                db.queue_repairs(&items).map_err(storage_error)
+                if let Some(generation) = generation
+                    && db
+                        .placement_receipt()
+                        .map_err(storage_error)?
+                        .is_none_or(|(current, _)| current != generation)
+                {
+                    return Err(Status::failed_precondition(
+                        "repair insertion belongs to a retired placement",
+                    ));
+                }
+                db.queue_repairs(&items).map_err(|error| {
+                    if generation.is_some() && error.kind() == std::io::ErrorKind::WouldBlock {
+                        Status::unavailable("repair admission paused for live growth")
+                    } else {
+                        storage_error(error)
+                    }
+                })
             })
             .await?;
         Ok(())
@@ -265,6 +298,7 @@ mod tests {
         let authority = Cache::new(store);
         let cluster = Cluster {
             staging: None,
+            ledger_generation: None,
             shards: Arc::default(),
             actions: Authority::Local(authority.clone()),
             debt: None,

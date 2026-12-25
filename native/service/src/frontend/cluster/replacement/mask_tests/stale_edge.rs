@@ -66,6 +66,7 @@ impl Fixture {
             cluster: Cluster {
                 spool: None,
                 staging: None,
+                ledger_generation: None,
                 shards: Arc::new(layout),
                 actions: Authority::Remote(Arc::new(owner)),
                 debt: None,

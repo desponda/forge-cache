@@ -93,6 +93,7 @@ impl Fixture {
             cluster: Cluster {
                 spool: None,
                 staging: None,
+                ledger_generation: None,
                 shards: Arc::new(peers),
                 actions: Authority::Local(cache.clone()),
                 debt: None,

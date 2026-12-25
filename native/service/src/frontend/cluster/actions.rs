@@ -61,13 +61,31 @@ impl Cluster {
         }
         let (view, revision) = self.routed()?;
         let route = view.as_ref();
+        // Large two-copy CAS acknowledgements do not relax ActionCache
+        // publication. Require actual reads from all pins, even when the
+        // CAS route would skip a cooling owner. Lookups retain their
+        // existing behavior and dependency checks still stream the bytes.
+        let strict;
+        let verifier = if publish
+            && route.tolerate_one
+            && route.spool.is_some()
+            && matches!(&route.actions, Authority::Local(_))
+        {
+            strict = Self {
+                tolerate_one: false,
+                ..route.clone()
+            };
+            &strict
+        } else {
+            route
+        };
         let replacement_group = route.replacement_group().filter(|_| publish);
         let replaces = |key| replacement_group.is_some_and(|group| route.shard(&key) == group);
         for &(key, size) in &descriptors {
             // For a replaced group, get the exact descriptor from the live
             // source. The complete successor proof runs under the mutation
             // guard below, before any dependency can be recorded.
-            let (bytes, degraded) = route
+            let (bytes, degraded) = verifier
                 .verified_tree(key, size, publish && !replaces(key))
                 .await?;
             outputs.expand((key, size), &bytes)?;
@@ -107,7 +125,7 @@ impl Cluster {
                 // The initial Tree fetch already checked unaffected
                 // descriptors. Payloads still need their own owner proof.
                 if !outputs.is_descriptor((key, size))
-                    && route.verify_dependency(key, size, publish).await?
+                    && verifier.verify_dependency(key, size, publish).await?
                 {
                     pending.push((key, size));
                 }
@@ -226,3 +244,6 @@ impl ActionCache for Cluster {
             .await
     }
 }
+
+#[cfg(test)]
+mod large_two_ack_tests;

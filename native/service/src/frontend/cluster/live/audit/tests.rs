@@ -242,6 +242,7 @@ impl Fixture {
             visits,
             target: Cluster {
                 staging: None,
+                ledger_generation: None,
                 shards: Arc::new(shards),
                 actions: Authority::Local(authority),
                 debt: None,

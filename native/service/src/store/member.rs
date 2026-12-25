@@ -142,10 +142,24 @@ impl Store {
     /// Assign once under exclusive store ownership. A failed commit fences
     /// the store until reopen, even if the new identity reached disk.
     pub fn ensure_member_id(&mut self) -> io::Result<[u8; 32]> {
+        if self.repair_policy == debt::Policy::LargeAuthority {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "large repair authority cannot enroll as an owner",
+            ));
+        }
         if self.format == StoreFormat::Mapping {
             return self.member_id()?.ok_or_else(corrupt);
         }
-        let old = state(&self.index()?.begin_read().map_err(Error::other)?)?;
+        let tx = self.index()?.begin_read().map_err(Error::other)?;
+        if placement::read(&tx)?.is_some() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "an action authority cannot receive a storage identity",
+            ));
+        }
+        let old = state(&tx)?;
+        drop(tx);
         if let Some(id) = old.id {
             return Ok(id);
         }

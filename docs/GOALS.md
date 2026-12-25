@@ -118,8 +118,15 @@ Nine separate drills passed on a disposable Linux ext4 guest at
 `8d35ad94`, including a 128 MiB transfer, a moving nested Tree output,
 loss of a destination after acknowledgement and a quota refusal followed
 by a retry. The guest used a single host.
-Next quantify foreground tail latency and refusals when migration and
-clients contend for scratch on nearly full persistent volumes.
+An [opt-in two-ack authority](LARGE_REPAIR.md) also supports live
+append with an empty repair ledger. The [Linux recovery drills](VERIFICATION.md#large-two-ack-recovery-and-live-append)
+passed on a disposable ext4 guest at `75c01dcf` with the growth-fence
+unit tests enabled. They exercised a 128 MiB repair, a failed append
+followed by a retry on the same authority, refusal with debt and a
+post-append owner outage. These runs share one physical host.
+Next quantify foreground tail latency and refusals when repair, migration
+and clients contend for scratch on nearly full persistent volumes. Measure
+[traffic and storage costs](LARGE_REPAIR_COST.md) during loss and rejoin.
 
 A [seven-guest persistent-volume trial](GUEST_EXPANSION.md) added one triple during foreground reads and writes, reopened the committed layout and directly verified 2,832 copies across six owners. A fresh router read all 336 moved keys while the original three storage services stayed offline. All seven guests shared one physical host. Next qualify repeated appends and simultaneous failure during sustained foreground traffic on persistent volumes.
 
@@ -229,13 +236,13 @@ These are objectives. Use the [production gates](PRODUCTION.md) to evaluate them
 
 ## Active work
 
-The [replacement preflight fixture](VERIFICATION.md#replacing-a-mirror)
-covers bounded survivor inventory during a local owner outage. Online copy,
-replacement publication, and admission through cutover remain open.
-The [replacement intent and membership envelope](decisions/online-replacement-readiness.md#gate-before-starting-replacement-on-a-running-authority)
-define strict masked recovery and fence direct edge reads across an authority
-outage. Verify sync fault cases and retire the old route's transports before
-connecting a candidate to foreground admission.
+[Live mirror replacement](REPLACE_LIVE.md) keeps a local two-ack
+authority online during a standard volume change. The [Linux drills](VERIFICATION.md#live-same-port-mirror-replacement)
+cover concurrent uploads and actions, recovery after interruption, restore
+after an earlier committed replacement and verification of repair debt.
+Next exercise real builds across both replacement and live expansion.
+Handle an abandoned candidate when the original volume is permanently lost.
+Measure sustained progress under load and repeat on independent hosts.
 
 In the [Linux foreground cluster](LOCAL_CLUSTER.md), the router kept
 serving with two healthy copies while one managed volume was missing.

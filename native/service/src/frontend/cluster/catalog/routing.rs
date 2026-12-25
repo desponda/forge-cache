@@ -160,6 +160,7 @@ impl View {
             placement: self.placement.clone(),
             rotation: self.rotation.clone(),
             staging: None,
+            ledger_generation: None,
             ..base.clone()
         }
     }

@@ -47,6 +47,12 @@ For workloads with concurrent requests for the same blob, set `FORGE_SHARE_READS
 
 ### Sharded cache on Linux
 
+For blobs over 16 MiB, use the dedicated [large-object cluster](docs/LARGE_CLUSTER.md).
+It supports ByteStream uploads through 128 MiB. The optional
+[two-ack policy](docs/LARGE_REPAIR.md) lets CAS writes continue through
+a qualifying owner disconnect. Action publication still checks every
+output copy. Live expansion needs healthy owners and an empty repair queue.
+
 Run [your first cached Bazel build](docs/FIRST_BUILD.md) to verify remote
 hits, inspect the stored bundles and repeat the build after a restart.
 For a trusted Linux host, the following foreground command starts a
@@ -83,6 +89,9 @@ owner has an unknown result. Use [scrub](docs/SCRUB.md) to check bytes.
   [placement and limits](docs/decisions/0007-sharded-mirrors.md) and
   [the dashboard setup](docs/CLUSTER_DASHBOARD.md). Older port-only
   clusters require [enrollment](docs/VERIFICATION.md#replacing-a-mirror).
+- **Replace a failed disk.** A standard two-ack router with externally managed
+  owners can [replace a missing volume while serving](docs/REPLACE_LIVE.md).
+  The supervised launcher handles restarts of the original volume.
 - **Reuse hot blobs** across all shards with bounded
   [router RAM caching](docs/ROUTER_RAM.md). Keep it off when evicting an
   owner copy must immediately revoke cached access.

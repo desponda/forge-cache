@@ -370,6 +370,7 @@ impl Fixture {
             shards: Arc::new(peers.clone()),
             actions,
             staging: None,
+            ledger_generation: None,
             debt: None,
             tolerate_one: two_ack,
             early_fallback: false,

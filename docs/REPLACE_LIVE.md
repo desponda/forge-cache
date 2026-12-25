@@ -1,9 +1,7 @@
 # Replace an unavailable local mirror while serving
 
-This runbook follows replacement integration revision `debba8bf`.
-Main at `714a0e1` lacks both replacement command handlers. Use a single
-replacement-capable build for the authority, owners and CLI. Keep that build
-through strict recovery, including after a lost reply.
+Use one replacement-capable build for the authority, owners and command
+line tools through strict recovery, including after a lost reply.
 
 Replace one unavailable standard owner in a three-owner group behind an
 explicit Linux loopback `cluster` authority with `FORGE_MIRROR_ACKS=2`.
@@ -53,30 +51,24 @@ held only by the unavailable owner.
 
 ## Prepare and fence the same-port candidate
 
-Start a fresh standard owner on a distinct, empty volume and a temporary
-unused loopback port to assign its durable identity. Set `CANDIDATE_DIR`
-to that volume's private directory and `PROVISION_PORT` to the temporary
-port. Keep owner flags separate from router flags.
+Use a separate volume. Verify its mount and prepare an empty, private
+directory owned by the service account with mode 0700. Run as that user
+with `/proc` available and no `FORGE_*` environment settings. The
+command does not bind a port or change the running cluster.
 
 ```sh
-FORGE_PREFILL_SOURCE=1 FORGE_REQUIRE_EXISTING_STORE=0 \
-  forge-service "$CANDIDATE_DIR" "$PROVISION_PORT"
+CANDIDATE_HEX=$(forge-service prepare-member "$CANDIDATE_DIR") || exit 1
 ```
 
-Use a local REAPI client to call `Capabilities/GetCapabilities` for the
-default instance on the temporary port. Require a successful RPC, the
-standard 16 MiB CAS limit and exactly one response metadata value named
-`x-forge-static-replica-v1`. Record its 64 lowercase hex characters as
-`CANDIDATE_HEX`. This example uses an existing local `grpcurl` client and
-the checkout's vendored schema.
+Keep the 64 lowercase hex characters it prints. If you lose the output,
+retry on the same unused volume. A complete empty standard owner with
+its identity already committed returns the same identity. An incomplete
+pair, a busy volume, a payload tail, existing data, unexpected files or
+a different storage profile can cause refusal. Inspect the volume before
+proceeding. Do not remove files to force a retry. Once the volume is in
+use, retain the original preparation receipt.
 
-```sh
-grpcurl -plaintext -v -import-path proto \
-  -proto build/bazel/remote/execution/v2/remote_execution.proto -d '{}' \
-  "127.0.0.1:$PROVISION_PORT" build.bazel.remote.execution.v2.Capabilities/GetCapabilities
-```
-
-Stop and reap the temporary process. Keep the target port vacant. Use
+Keep the target port vacant. Use
 `ATTEMPT=1` for the first attempt on this authority. Each fresh attempt
 uses the next consecutive ID after the last resolved attempt and a new
 candidate identity. Abandonment consumes that identity. The history is
@@ -118,7 +110,16 @@ In a separate session, submit the same attempt to the running authority.
 forge-service replace-live "$ACTION_DIR" resume "$GENERATION" "$ATTEMPT" "$OWNER_PORT" "$CANDIDATE_HEX"
 ```
 
-Keep `resume` connected through the walk. The bridge sends affected CAS
+Keep `resume` connected through the walk. The copy worker scans at most
+eight inventory rows and charges at most 32 MiB of assigned payload in
+one 30-second page. It paces seven logical transfers per byte at 32 MiB/s
+including copies that already exist. These charges are a scheduling bound.
+Measure actual network and disk I/O separately. A backlog or a large group
+can take hours. A successful inventory page, checked debt item, action or
+newly verified dependency renews a 120-second progress deadline. A stalled
+walk fails without publishing. Earlier RPC and page limits still apply.
+
+The bridge sends affected CAS
 writes to the candidate first, then requires both survivor acknowledgements
 and durable repair debt before replying. This covers keys inserted behind
 the inventory cursor. Public reads continue through the masked route
@@ -219,18 +220,6 @@ recovery.
 
 ## Linux verification targets
 
-Run these from the candidate checkout with locked dependencies cached.
-They exercise preflight, abort and recovery, and manual same-port
-publication, Tree dependency verification and strict reopen on one host.
-
-```sh
-CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
-  --test owner_capacity replacement::
-CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
-  --test replace_live_abort --test replace_recovery
-CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
-  --test replace_live replace_live_preserves_acknowledged_cas_and_actions -- --ignored --exact
-CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
-  --test replace_tree nested_tree_requires_candidate_leaf_and_survives_same_port_replacement \
-  -- --ignored --exact
-```
+Run the [Linux verification sequence](VERIFICATION.md#live-same-port-mirror-replacement)
+with the locked Cargo dependencies. It includes the separate interrupted
+replacement and same-port restore drills.

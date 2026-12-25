@@ -7,7 +7,7 @@ use crate::{
     storage_error,
 };
 use forge_service::store::{RepairSnapshot, ReplacementPlan};
-use std::sync::Arc;
+use std::{cell::Cell, sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout_at};
 use tonic::{Code, Status};
 
@@ -38,12 +38,94 @@ pub(in crate::frontend::cluster) async fn verify(
     previous: &[Placement],
     until: Instant,
 ) -> Result<Verification> {
-    if Instant::now() >= until {
-        return Err(Status::deadline_exceeded("replacement verification timed out").into());
+    let deadline = Cell::new(until);
+    let advanced = || {
+        deadline.set(after_progress(deadline.get(), Instant::now())?);
+        Ok(())
+    };
+    let walk = walk(source, target, plan, previous, &advanced);
+    supervise(&deadline, walk).await
+}
+
+// A healthy walk can span hours. Keep a single timer and a single walk
+// alive. Only a completed page, obligation, action or dependency can earn
+// another window. Polls, queued work and failed checks never count.
+pub(in crate::frontend::cluster) const IDLE: Duration = Duration::from_secs(120);
+
+fn after_progress(current: Instant, now: Instant) -> Result<Instant> {
+    if now >= current {
+        return Err(
+            Status::deadline_exceeded("replacement verification stopped making progress").into(),
+        );
     }
-    timeout_at(until, walk(source, target, plan, previous))
+    Ok(now + IDLE)
+}
+
+async fn supervise<T>(
+    deadline: &Cell<Instant>,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::pin!(work);
+    after_progress(deadline.get(), Instant::now())?;
+    loop {
+        let until = deadline.get();
+        let result = timeout_at(until, &mut work).await;
+        // A completed step can have extended the deadline while the old
+        // timer slept. Never restart the walk, even in that case.
+        after_progress(deadline.get(), Instant::now())?;
+        if let Ok(result) = result {
+            return result;
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stalled_verification_expires_even_when_its_future_never_wakes() {
+    let deadline = Cell::new(Instant::now() + Duration::from_millis(5));
+    let err = supervise::<()>(&deadline, std::future::pending())
         .await
-        .map_err(|_| Status::deadline_exceeded("replacement verification timed out"))?
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<Status>().unwrap().code(),
+        Code::DeadlineExceeded
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn deadline_change_keeps_the_in_flight_walk() {
+    let start = Instant::now();
+    let deadline = Cell::new(start + Duration::from_millis(5));
+    let completed = supervise(&deadline, async {
+        deadline.set(after_progress(deadline.get(), start)?);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        Ok(42)
+    })
+    .await
+    .unwrap();
+    assert_eq!(completed, 42);
+}
+
+#[cfg(test)]
+#[test]
+fn steady_verified_progress_may_outlast_one_hour() {
+    // Even without any IO, an already populated candidate used to time
+    // out on the 1,029th full-size object and start again at the first.
+    let start = Instant::now();
+    let mut at = start;
+    let mut deadline = start + IDLE;
+    for _ in 0..515 {
+        // One page of two 16 MiB objects at 7x byte pacing and 32 MiB/s.
+        at += Duration::from_millis(7002);
+        assert!(
+            at < deadline,
+            "a healthy page lost the entire verification window"
+        );
+        deadline = after_progress(deadline, at).unwrap();
+    }
+    assert!(at - start > Duration::from_secs(3600));
+    assert!(after_progress(deadline, deadline).is_err());
 }
 
 async fn walk(
@@ -51,6 +133,7 @@ async fn walk(
     target: &Cluster,
     plan: &ReplacementPlan,
     previous: &[Placement],
+    advanced: &impl Fn() -> Result<()>,
 ) -> Result<Verification> {
     let group = usize::from(plan.group);
     let slot = usize::from(plan.slot);
@@ -103,6 +186,7 @@ async fn walk(
             after,
         )
         .await?;
+        advanced()?;
         verified.scanned += page.scanned as u64;
         verified.objects += page.verified as u64;
         verified.candidate_copies += page.copied as u64;
@@ -156,11 +240,12 @@ async fn walk(
                         failure.status
                     }
                 })?;
+            advanced()?;
             verified.debt += 1;
             verified.debt_copies += copies as u64;
         }
     }
-    verified.actions = audit::verify_group(target, group).await?;
+    verified.actions = audit::verify_group(target, group, advanced).await?;
     Ok(verified)
 }
 

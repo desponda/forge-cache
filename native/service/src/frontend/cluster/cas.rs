@@ -10,7 +10,7 @@ use crate::{
     frontend::{RequestChannel, completion, forward_until},
     parse, scope, status,
 };
-use prost::bytes::Bytes;
+use prost::{Message, bytes::Bytes};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
@@ -47,22 +47,19 @@ async fn batch_writer(
     ))
 }
 
-async fn replacement_batch(
+async fn verified_batch_write(
     channel: RequestChannel,
     query: api::BatchUpdateBlobsRequest,
     until: Instant,
 ) -> Result<api::BatchUpdateBlobsResponse, Status> {
-    let call = completion::unary(
+    checked_cas_reply(
         channel,
         query,
         "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
-        BatchCodec::default(),
-        8 << 20,
-        |_| malformed(),
-    );
-    forward_until(async { call.await.map(Response::new) }, until)
-        .await
-        .map(Response::into_inner)
+        until,
+    )
+    .await
+    .map(Response::into_inner)
 }
 
 fn live_write_expired() -> Status {
@@ -100,6 +97,27 @@ fn malformed() -> Status {
     Status::data_loss("inconsistent replica response")
 }
 
+// Only a locally proven disconnect qualifies as an omission. Neither a
+// deadline nor a non-success trailer after a reply may count as a copy.
+async fn checked_cas_reply<A, B>(
+    channel: RequestChannel,
+    query: A,
+    path: &'static str,
+    until: Instant,
+) -> Result<Response<B>, Status>
+where
+    A: Message + Default + 'static,
+    B: Message + Default + 'static,
+{
+    let codec = BatchCodec::<A, B>::default();
+    let call = async {
+        completion::unary(channel, query, path, codec, 8 << 20, |_| malformed())
+            .await
+            .map(Response::new)
+    };
+    forward_until(call, until).await
+}
+
 type BlobKey = ([u8; 32], u64);
 
 fn verified_missing(
@@ -115,6 +133,44 @@ fn verified_missing(
         missing.insert(key);
     }
     Ok(missing)
+}
+
+async fn missing_with_repair<Fut: Future<Output = Result<Vec<BlobKey>, Status>>>(
+    requested: &HashSet<BlobKey>,
+    replies: [Option<HashSet<BlobKey>>; 3],
+    require_repair: bool,
+    unrecorded: impl FnOnce(Vec<BlobKey>) -> Fut,
+) -> Result<HashSet<BlobKey>, Status> {
+    let omitted = replies.iter().filter(|reply| reply.is_none()).count();
+    let mut missing: HashSet<_> = replies.into_iter().flatten().flatten().collect();
+    if !require_repair || omitted == 0 {
+        return Ok(missing);
+    }
+    if omitted != 1 {
+        return Err(Status::unavailable("insufficient presence replies"));
+    }
+    // Two surviving copies alone can come from an unacknowledged write.
+    // A missing report still wins, even when the ledger has a ticket.
+    let disputed = requested.difference(&missing).copied().collect::<Vec<_>>();
+    if !disputed.is_empty() {
+        let absent = timeout_at(deadline(), unrecorded(disputed))
+            .await
+            .map_err(|_| Status::deadline_exceeded("presence repair check timed out"))??;
+        missing.extend(absent);
+    }
+    Ok(missing)
+}
+
+fn ordered_missing(
+    digests: Vec<api::Digest>,
+    keys: Vec<BlobKey>,
+    missing: &HashSet<BlobKey>,
+) -> Vec<api::Digest> {
+    digests
+        .into_iter()
+        .zip(keys)
+        .filter_map(|(digest, key)| missing.contains(&key).then_some(digest))
+        .collect()
 }
 
 fn failure(code: Code) -> Option<crate::rpc::Status> {
@@ -311,17 +367,54 @@ impl Cluster {
                 .collect(),
             ..Default::default()
         };
+        let requested = Arc::new(requested);
+        let expected = requested.clone();
+        let checked_reply = self.spool.is_some();
         let call = async move |channel: RequestChannel| {
-            let mut client = channel.into_cas();
-            let reply = forward_until(client.find_missing_blobs(query.clone()), deadline()).await?;
-            verified_missing(&requested, reply.into_inner())
+            let until = deadline();
+            let reply = if checked_reply {
+                checked_cas_reply(
+                    channel,
+                    query.clone(),
+                    "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs",
+                    until,
+                )
+                .await?
+            } else {
+                forward_until(channel.into_cas().find_missing_blobs(query.clone()), until).await?
+            };
+            verified_missing(&expected, reply.into_inner())
         };
         let replies = match dispatch {
             LookupDispatch::Normal => self.mirror_wave(group, kind, call).await?,
             LookupDispatch::Reserved(slots) => self.parallel_group(group, slots, call).await?,
             LookupDispatch::Serial => self.serial_lookup(group, kind, call).await?,
         };
-        Ok(replies.into_iter().flatten().flatten().collect())
+        let require_repair = checked_reply && self.tolerate_one;
+        let ledger = (require_repair && replies.iter().any(Option::is_none))
+            .then(|| self.local_actions().cloned())
+            .transpose()?;
+        missing_with_repair(
+            &requested,
+            replies,
+            require_repair,
+            move |items| async move {
+                // One admission and one bounded redb snapshot per group, even
+                // when a client asks about thousands of keys during an outage.
+                Ok(ledger
+                    .ok_or_else(|| Status::internal("missing large repair ledger"))?
+                    .run(move |store| {
+                        store
+                            .read()
+                            .map_err(|_| Status::internal("action store unavailable"))?
+                            .unrecorded_repairs(items)
+                            .map_err(crate::storage_error)
+                    })
+                    .await?
+                    .into_inner())
+            },
+        )
+        .await
     }
 
     // The staging proof uses only the existing common unary pool, visiting
@@ -417,6 +510,7 @@ impl Cluster {
         // placement. A failed RPC can leave earlier replicas committed.
         let mut debt = Vec::new();
         let mut degraded = [0; 8];
+        let checked_reply = self.spool.is_some();
         for (group, (peers, mut positions)) in self.shards.iter().zip(groups).enumerate() {
             let masked = self.masked_member(group);
             let mut skipped = false;
@@ -438,7 +532,9 @@ impl Cluster {
                         // These replies prove successor copies for writes behind the scan.
                         let until = until
                             .ok_or_else(|| Status::internal("missing replacement deadline"))?;
-                        replacement_batch(channel, query, until).await
+                        verified_batch_write(channel, query, until).await
+                    } else if checked_reply {
+                        verified_batch_write(channel, query, deadline()).await
                     } else {
                         let mut client = channel.into_cas();
                         forward_until(client.batch_update_blobs(query), deadline())
@@ -541,12 +637,7 @@ impl ContentAddressableStorage for Cluster {
         } else {
             route.missing_groups(groups, &r, &keys, kind).await?
         };
-        let missing_blob_digests = r
-            .blob_digests
-            .into_iter()
-            .zip(keys)
-            .filter_map(|(d, k)| missing.contains(&k).then_some(d))
-            .collect();
+        let missing_blob_digests = ordered_missing(r.blob_digests, keys, &missing);
         Ok(Response::new(api::FindMissingBlobsResponse {
             missing_blob_digests,
         }))
@@ -609,7 +700,7 @@ impl ContentAddressableStorage for Cluster {
                 let positions = &mut groups[group];
                 let (channel, query) =
                     batch_writer(replacement.candidate(), &r, positions, kind, Some(until)).await?;
-                let reply = replacement_batch(channel, query, until).await?;
+                let reply = verified_batch_write(channel, query, until).await?;
                 apply_write_replies(positions, &mut responses, reply.responses, true)?;
                 positions.retain(|&i| responses[i].status.is_none());
                 route
@@ -855,6 +946,14 @@ impl ContentAddressableStorage for Cluster {
         Ok(Response::new(api::BatchReadBlobsResponse { responses }))
     }
 }
+
+#[cfg(test)]
+#[path = "cas/large_missing.rs"]
+mod large_missing;
+
+#[cfg(all(test, not(feature = "guest-lab")))]
+#[path = "cas/large_unary_tests.rs"]
+mod large_unary_tests;
 
 #[cfg(test)]
 #[path = "cas/live_write_tests.rs"]

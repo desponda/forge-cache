@@ -1,5 +1,5 @@
-use super::super::debt::REPAIRS;
 use super::*;
+use super::{cas_dir::Dir, debt::REPAIRS};
 use failed_sync::{Timing, inject};
 use std::{
     sync::{RwLock, TryLockError, mpsc},
@@ -102,18 +102,118 @@ fn reject_bad_batches_and_corrupt_rows() {
 }
 
 #[test]
+fn large_repair_policy_validates_exact_rows_across_audit_and_reopen() {
+    let dir = Dir::new();
+    let open = |existing| Store::open_large_authority(&dir.0, 1024, 4, 8, existing);
+    let standard = || Store::open_existing(&dir.0, 1024, 4, 8);
+    assert!(matches!(open(true), Err(e) if e.kind() == ErrorKind::NotFound));
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+
+    let small = (entry(1).0, OBJECT_LIMIT as u64);
+    // A standard-size ledger remains readable under the large authority policy.
+    Store::open(&dir.0, 1024, 4, 8)
+        .unwrap()
+        .queue_repairs(&[small])
+        .unwrap();
+    let mut db = open(true).unwrap();
+    assert_eq!(db.object_limit(), OBJECT_LIMIT);
+    assert_eq!(db.member_id().unwrap(), None);
+    assert!(db.ensure_member_id().is_err());
+    assert_eq!(db.pending_repairs(None).unwrap(), [small]);
+
+    let large = [
+        (entry(2).0, OBJECT_LIMIT as u64 + 1),
+        (entry(3).0, 64 << 20),
+        (entry(4).0, LARGE_OBJECT_LIMIT as u64),
+    ];
+    let too_large = (entry(5).0, LARGE_OBJECT_LIMIT as u64 + 1);
+    let error = db.queue_repairs(&[large[0], too_large]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert_eq!(db.pending_repairs(None).unwrap(), [small]);
+    db.queue_repairs(&large).unwrap();
+    let wrong_size = (large[1].0, large[1].1 + 1);
+    assert!(!db.repair_pending(wrong_size.0, wrong_size.1).unwrap());
+    let novel = (entry(5).0, large[0].1);
+    let error = db.queue_repairs(&[novel, wrong_size]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    let error = db.complete_repairs(&[large[0], wrong_size]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert_eq!(db.pending_repairs(Some(small.0)).unwrap(), large);
+    assert_eq!(db.audit(None).unwrap().parts, 0);
+    drop(db);
+
+    assert!(matches!(standard(), Err(e) if e.kind() == ErrorKind::InvalidData));
+    let mut db = open(true).unwrap();
+    let reader = db.repair_reader().unwrap();
+    let snapshot = reader.snapshot().unwrap();
+    db.confirm_repair_reader(&reader).unwrap();
+    let counts = snapshot
+        .counts(1, Instant::now() + Duration::from_secs(5), |_| 0)
+        .unwrap();
+    assert_eq!(
+        counts,
+        [RepairCount {
+            entries: 4,
+            logical_bytes: (224 << 20) + 1,
+        }]
+    );
+    drop(reader);
+    for (key, size) in large {
+        assert!(db.repair_pending(key, size).unwrap());
+    }
+    db.complete_repairs(&large).unwrap();
+    drop(db);
+    assert_eq!(standard().unwrap().pending_repairs(None).unwrap(), [small]);
+}
+
+#[test]
+fn owner_openers_keep_the_standard_repair_limit() {
+    let dir = Dir::new();
+    let row = (entry(1).0, OBJECT_LIMIT as u64 + 1);
+    let mut db = Store::open(&dir.0, 1024, 4, 8).unwrap();
+    db.ensure_member_id().unwrap();
+    assert_eq!(
+        db.queue_repairs(&[row]).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    drop(db);
+    let authority = Store::open_large_authority(&dir.0, 1024, 4, 8, true);
+    assert!(matches!(authority, Err(e) if e.kind() == ErrorKind::InvalidInput));
+
+    let dir = Dir::new();
+    let mut db = Store::open_large(&dir.0, 1024, 4, 8, false).unwrap();
+    assert_eq!(db.object_limit(), LARGE_OBJECT_LIMIT);
+    assert_eq!(
+        db.queue_repairs(&[row]).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(db.pending_repairs(None).unwrap().is_empty());
+}
+
+#[test]
 fn uncertain_repair_updates_fence_until_reopen() {
+    check_uncertain_repair_updates(1, |dir, _| Store::open(dir, 1024, 4, 8));
+}
+
+#[test]
+fn large_uncertain_repair_updates_fence_until_reopen() {
+    check_uncertain_repair_updates(LARGE_OBJECT_LIMIT as u64, |dir, existing| {
+        Store::open_large_authority(dir, 1024, 4, 8, existing)
+    });
+}
+
+fn check_uncertain_repair_updates(size: u64, open: impl Fn(&Path, bool) -> io::Result<Store>) {
+    let entry = |id| (entry(id).0, size);
     for timing in [Timing::Before, Timing::After] {
         for removing in [false, true] {
             let dir = Dir::new();
-            let open = || Store::open(&dir.0, 1024, 4, 8).unwrap();
-            let mut db = open();
+            let mut db = open(&dir.0, false).unwrap();
             db.queue_repairs(&[entry(1), entry(2)]).unwrap();
             let fault = inject(&mut db, &dir.0);
             let reader = db.repair_reader().unwrap();
             fault.arm(1, timing);
             let result = if removing {
-                db.complete_repair(entry(1).0, 1)
+                db.complete_repair(entry(1).0, size)
             } else {
                 db.queue_repairs(&[entry(3), entry(4)])
             };
@@ -122,10 +222,10 @@ fn uncertain_repair_updates_fence_until_reopen() {
             assert!(db.repair_reader().is_err());
             assert!(db.pending_repairs(None).is_err());
             assert!(db.queue_repairs(&[entry(4)]).is_err());
-            assert!(db.complete_repair(entry(2).0, 1).is_err());
+            assert!(db.complete_repair(entry(2).0, size).is_err());
             drop(reader);
             drop(db);
-            let mut db = open();
+            let mut db = open(&dir.0, true).unwrap();
             let recovered = db.pending_repairs(None).unwrap();
             let after = if removing {
                 vec![entry(2)]
@@ -134,7 +234,7 @@ fn uncertain_repair_updates_fence_until_reopen() {
             };
             assert!(recovered == [entry(1), entry(2)] || recovered == after);
             if removing {
-                db.complete_repair(entry(1).0, 1).unwrap();
+                db.complete_repair(entry(1).0, size).unwrap();
             } else {
                 db.queue_repairs(&[entry(3), entry(4)]).unwrap();
             }

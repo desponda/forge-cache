@@ -28,6 +28,7 @@ use tonic::{Code, Request, Response, Status, Streaming, codegen::BoxStream};
 // Leave time for fallback and downstream delivery even if a peer stalls.
 pub(super) const PEER_TIMEOUT: Duration = Duration::from_secs(5);
 const FIRST_FRAME_BUDGET: Duration = Duration::from_millis(200);
+const REPAIR_BUDGET: Duration = Duration::from_secs(1);
 
 /// Bound an entire peer payload transfer, including terminal status and
 /// verification. Large fetches, uploads and verify-only readbacks share
@@ -42,6 +43,10 @@ pub(super) const fn payload_peer_timeout(size: u64) -> Duration {
 
 #[cfg(test)]
 mod ack_tests;
+#[cfg(test)]
+mod buffered_budget_tests;
+#[cfg(test)]
+mod degraded_upload_tests;
 pub(super) mod replay_fetch;
 mod replay_response;
 pub(super) mod replay_upload;
@@ -66,6 +71,71 @@ impl VerifiedUpload {
             Self::Sealed { spool, .. } => spool.len(),
         }
     }
+}
+
+// These are actual attempts, not the omissions produced by the generic
+// mirror scheduler. Hard errors always win over disconnections.
+async fn finish_sealed_wave(
+    replies: [Option<Result<replay_upload::PeerAck, Status>>; 3],
+    ticket: ([u8; 32], u64),
+    until: Instant,
+    record: impl AsyncFnOnce(([u8; 32], u64)) -> Result<(), Status>,
+) -> Result<bool, Status> {
+    let mut omitted = 0;
+    let mut first = None;
+    for reply in replies {
+        match reply.ok_or_else(|| Status::internal("sealed replay member was not attempted"))?? {
+            replay_upload::PeerAck::Committed => {}
+            replay_upload::PeerAck::Disconnected(error) => {
+                omitted += 1;
+                first.get_or_insert(error);
+            }
+        }
+    }
+    if omitted > 1 {
+        return Err(first.expect("omitted peers supplied a disconnect"));
+    }
+    finish_large_upload(omitted == 1, ticket, until, record).await
+}
+
+// Both ingress sizes share the same outer timeout and need time to
+// durably account for one absent owner before replying.
+fn wave_deadline(until: Instant) -> Result<Instant, Status> {
+    until
+        .checked_sub(REPAIR_BUDGET)
+        .filter(|&end| Instant::now() < end)
+        .ok_or_else(|| Status::deadline_exceeded("replica upload budget exhausted"))
+}
+
+async fn finish_large_upload(
+    omitted: bool,
+    ticket: ([u8; 32], u64),
+    until: Instant,
+    record: impl AsyncFnOnce(([u8; 32], u64)) -> Result<(), Status>,
+) -> Result<bool, Status> {
+    let expired = || Status::deadline_exceeded("large authority upload deadline exhausted");
+    if Instant::now() >= until {
+        return Err(expired());
+    }
+    if !omitted {
+        return Ok(false);
+    }
+    tokio::time::timeout_at(until, record(ticket))
+        .await
+        .map_err(|_| expired())??;
+    if Instant::now() >= until {
+        return Err(expired());
+    }
+    Ok(true)
+}
+
+fn sealed_replay_deadline(now: Instant, rpc_deadline: Option<Instant>) -> Instant {
+    let replay_end = now + OWNER_TIMEOUT;
+    rpc_deadline.map_or(replay_end, |end| replay_end.min(end))
+}
+
+fn sealed_peer_deadline(now: Instant, wave_end: Instant, size: u64) -> Instant {
+    wave_end.min(now + payload_peer_timeout(size))
 }
 
 enum ReadAttempt {
@@ -383,6 +453,37 @@ impl Cluster {
             VerifiedUpload::Sealed { spool, transfer } => {
                 self.check_stream_replacement_profile()?;
                 let until = until.ok_or_else(|| Status::internal("missing replay deadline"))?;
+                if self.tolerate_one {
+                    let size = spool.len();
+                    let wave_end = wave_deadline(until)?;
+                    // Reuse the existing serial/parallel body budget, but
+                    // disable its cooldown shortcut and generic status policy.
+                    // Return every actual RPC outcome to the sealed policy.
+                    let mut wave = self.clone();
+                    wave.tolerate_one = false;
+                    let replies = wave
+                        .mirror_wave(group, WaveKind::Upload, async move |channel| {
+                            let deadline = sealed_peer_deadline(Instant::now(), wave_end, size);
+                            Ok(replay_upload::send_degraded(
+                                channel,
+                                &name,
+                                spool.clone(),
+                                transfer.clone(),
+                                deadline,
+                            )
+                            .await)
+                        })
+                        .await?;
+                    let degraded = finish_sealed_wave(replies, (key, size), until, async |item| {
+                        self.record(vec![item]).await
+                    })
+                    .await?;
+                    if degraded && let Some(metrics) = self.mirror_metrics(group) {
+                        metrics.degraded_write_items.add(1);
+                    }
+                    // Local publication has no catalog receipt to suppress.
+                    return Ok(false);
+                }
                 self.mirror_wave(group, WaveKind::Upload, async move |channel| {
                     replay_upload::send(channel, &name, spool.clone(), transfer.clone(), until)
                         .await
@@ -392,32 +493,48 @@ impl Cluster {
             }
         };
         let size = payload.bytes.len() as u64;
-        let acknowledgements = self
-            .mirror_wave(group, WaveKind::Upload, async move |channel| {
-                write_channel(
-                    channel,
-                    name.clone(),
-                    &payload,
-                    until.unwrap_or_else(|| Instant::now() + PEER_TIMEOUT),
-                )
+        let large_deadline = until.filter(|_| self.tolerate_one && self.spool.is_some());
+        let wave_end = large_deadline.map(wave_deadline).transpose()?;
+        let wave = self.mirror_wave(group, WaveKind::Upload, async move |channel| {
+            let peer_end = Instant::now() + PEER_TIMEOUT;
+            let deadline = match wave_end {
+                Some(end) => end.min(peer_end),
+                None => until.unwrap_or(peer_end),
+            };
+            check_live_write_time(Some(deadline))?;
+            write_channel(channel, name.clone(), &payload, deadline).await
+        });
+        let acknowledgements = match wave_end {
+            Some(end) => tokio::time::timeout_at(end, wave)
                 .await
+                .map_err(|_| Status::deadline_exceeded("buffered replica wave timed out"))??,
+            None => wave.await?,
+        };
+        let omitted = acknowledgements.iter().any(Option::is_none);
+        if let Some(end) = large_deadline {
+            finish_large_upload(omitted, (key, size), end, async |item| {
+                self.record(vec![item]).await
             })
             .await?;
-        if replacement.is_some() {
-            let exact = self.masked_member(group).is_some_and(|masked| {
-                acknowledgements
-                    .iter()
-                    .enumerate()
-                    .all(|(member, ack)| ack.is_none() == (member == masked))
-            });
-            if !exact {
-                return Err(Status::failed_precondition(
-                    "replacement requires both surviving replicas",
-                ));
+        } else {
+            if replacement.is_some() {
+                let exact = self.masked_member(group).is_some_and(|masked| {
+                    acknowledgements
+                        .iter()
+                        .enumerate()
+                        .all(|(member, ack)| ack.is_none() == (member == masked))
+                });
+                if !exact {
+                    return Err(Status::failed_precondition(
+                        "replacement requires both surviving replicas",
+                    ));
+                }
+            }
+            if omitted {
+                self.record_mutation(vec![(key, size)], replacement).await?;
             }
         }
-        if acknowledgements.iter().any(Option::is_none) {
-            self.record_mutation(vec![(key, size)], replacement).await?;
+        if omitted {
             if let Some(metrics) = self.mirror_metrics(group) {
                 metrics.degraded_write_items.add(1);
             }
@@ -426,16 +543,27 @@ impl Cluster {
         Ok(false)
     }
 
+    #[cfg(test)]
     async fn write_verified(
         &self,
         key: [u8; 32],
         name: &str,
         payload: VerifiedUpload,
     ) -> Result<Response<WriteResponse>, Status> {
+        self.write_verified_until(key, name, payload, None).await
+    }
+
+    async fn write_verified_until(
+        &self,
+        key: [u8; 32],
+        name: &str,
+        payload: VerifiedUpload,
+        rpc_deadline: Option<Instant>,
+    ) -> Result<Response<WriteResponse>, Status> {
         let sealed = matches!(&payload, VerifiedUpload::Sealed { .. });
-        if sealed && (self.tolerate_one || !matches!(&self.actions, Authority::Local(_))) {
+        if sealed && !matches!(&self.actions, Authority::Local(_)) {
             return Err(Status::failed_precondition(
-                "sealed uploads require a strict local authority",
+                "sealed uploads require a local authority",
             ));
         }
         let size = payload.len();
@@ -453,7 +581,19 @@ impl Cluster {
         let route = view.as_ref();
         route.check_stream_replacement_profile()?;
         let group = route.shard(&key);
-        let replay_deadline = sealed.then(|| Instant::now() + OWNER_TIMEOUT);
+        if sealed
+            && route.tolerate_one
+            && (route.spool.is_none() || route.debt.is_some() || route.staging.is_some())
+        {
+            return Err(Status::failed_precondition(
+                "degraded sealed uploads require a fixed local large authority",
+            ));
+        }
+        let replay_deadline = if sealed {
+            Some(sealed_replay_deadline(Instant::now(), rpc_deadline))
+        } else {
+            rpc_deadline
+        };
         let (recorded, writer, revision) = if route.replacement_group() == Some(group) {
             if !route.tolerate_one || route.masked_member(group).is_none() {
                 return Err(Status::failed_precondition(
@@ -461,7 +601,7 @@ impl Cluster {
                 ));
             }
             let replacement = route.admit_replacement_write()?;
-            let until = Instant::now() + PEER_TIMEOUT;
+            let until = replay_deadline.unwrap_or_else(|| Instant::now() + PEER_TIMEOUT);
             // Keep the replacement lease through the candidate, the two
             // survivors and the durable repair record.
             let recorded = live_write(until, async {
@@ -785,6 +925,10 @@ impl ByteStream for Cluster {
         &self,
         request: Request<Streaming<WriteRequest>>,
     ) -> Result<Response<WriteResponse>, Status> {
+        // Charge ingress staging against the enclosing RPC for the new mode.
+        // Leave a response margin inside the service's transport deadline.
+        let rpc_deadline = (self.tolerate_one && self.spool.is_some())
+            .then(|| Instant::now() + crate::RPC_TIMEOUT - Duration::from_secs(1));
         let permit = self.stream_permit().await?;
         let ((key, name, bytes), permit) = if let Some(lease) = &self.spool {
             use crate::bytestream::{RouterUpload, router_upload};
@@ -795,13 +939,14 @@ impl ByteStream for Cluster {
                 RouterUpload::Buffered(key, name, bytes) => ((key, name, bytes), permit),
                 RouterUpload::Sealed(key, name, spool) => {
                     return self
-                        .write_verified(
+                        .write_verified_until(
                             key,
                             &name,
                             VerifiedUpload::Sealed {
                                 spool,
                                 transfer: Arc::new(permit),
                             },
+                            rpc_deadline,
                         )
                         .await;
                 }
@@ -819,13 +964,14 @@ impl ByteStream for Cluster {
         if <[u8; 32]>::from(hash.finalize()) != key {
             return Err(Status::invalid_argument("upload digest mismatch"));
         }
-        self.write_verified(
+        self.write_verified_until(
             key,
             &name,
             VerifiedUpload::Buffered(Arc::new(Upload {
                 bytes,
                 _transfer: permit,
             })),
+            rpc_deadline,
         )
         .await
     }

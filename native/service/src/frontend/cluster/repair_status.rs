@@ -1,7 +1,7 @@
 //! Read diagnostics through the active authority's existing redb handle.
-use super::{Cluster, Ports, live::Router, members::Members, read_layout};
+use super::{Cluster, Ports, large, live::Router, members::Members, read_base, read_layout};
 use crate::Backend;
-use forge_service::store::{RepairSnapshot, Store};
+use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT, RepairSnapshot, Store};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -23,6 +23,7 @@ const MAX_REPORT: u64 = 4096;
 const VERSION: u64 = 1;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const SCAN_LIMIT: Duration = Duration::from_secs(1);
+const REVISION_MISMATCH: &str = "repair status revision differs from committed membership";
 
 pub(super) fn fingerprint(membership: &Members, base: &[Ports]) -> Result<String, Box<dyn Error>> {
     // The canonical encoding also binds the base layout and placement replay.
@@ -48,6 +49,16 @@ pub(super) fn local_endpoint(dir: &Path, purpose: &str) -> io::Result<(TokioAddr
 }
 
 pub(super) fn start(dir: &Path, router: &Router) -> Result<(), Box<dyn Error>> {
+    let route = router.snapshot();
+    if route.cluster.spool.is_some()
+        && (!route.cluster.tolerate_one
+            || route.cluster.local_actions().is_err()
+            || route.cluster.debt.is_some()
+            || route.follower.is_some())
+    {
+        return Err("large repair status requires a local two-ack authority".into());
+    }
+    drop(route);
     let (addr, uid) = endpoint(dir)?;
     let mut listener = UnixListener::bind_addr(&addr);
     let router = router.clone();
@@ -163,14 +174,69 @@ fn sample(
 }
 
 pub(crate) async fn status(dir: &str) -> Result<(), Box<dyn Error>> {
+    let report = read_status(dir).await?;
+    writeln!(io::stdout().lock(), "{report}")?;
+    Ok(())
+}
+
+fn status_membership(dir: &str) -> Result<(Vec<Ports>, Members), Box<dyn Error>> {
     let root = Path::new(dir);
     // The base layout is immutable and membership is published by rename.
     // A paused CLI must not hold the placement lock across router restart.
-    let base = read_layout(dir)?;
-    let members = Members::snapshot(root, &base)?;
+    // Only this diagnostic accepts both formats. Edge and offline entry
+    // points keep their existing profile-specific readers.
+    if let Ok(base) = read_layout(dir) {
+        let members = Members::snapshot(root, &base)?;
+        return Ok((base, members));
+    }
+    let base = read_base(root, large::manifest)?;
+    let members = Members::snapshot_profile(root, &base, true)?;
+    Ok((base, members))
+}
+
+async fn read_status(dir: &str) -> Result<Value, Box<dyn Error>> {
+    let root = Path::new(dir);
+    let (base, members) = status_membership(dir)?;
     let expected = fingerprint(&members, &base)?;
     let report = fetch_report(root, members.generation, &expected).await?;
-    writeln!(io::stdout().lock(), "{report}")?;
+    let limit = if members.large {
+        LARGE_OBJECT_LIMIT
+    } else {
+        OBJECT_LIMIT
+    };
+    validate_totals(&report, members.ports(&base)?.len(), limit as u64)?;
+    Ok(report)
+}
+
+fn validate_totals(report: &Value, count: usize, size_limit: u64) -> Result<(), &'static str> {
+    const INVALID: &str = "invalid repair status totals";
+    let capacity = RepairSnapshot::CAPACITY;
+    let groups = report["groups"].as_array().ok_or(INVALID)?;
+    if !(1..=8).contains(&count)
+        || report["capacity"].as_u64() != Some(capacity)
+        || groups.len() != count
+    {
+        return Err(INVALID);
+    }
+    let (mut entries, mut bytes) = (0_u64, 0_u64);
+    for (index, group) in groups.iter().enumerate() {
+        let items = group["entries"].as_u64().ok_or(INVALID)?;
+        let logical = group["logical_bytes"].as_u64().ok_or(INVALID)?;
+        if group["group"].as_u64() != Some(index as u64)
+            || items > capacity
+            || logical > items.checked_mul(size_limit).ok_or(INVALID)?
+        {
+            return Err(INVALID);
+        }
+        entries = entries.checked_add(items).ok_or(INVALID)?;
+        bytes = bytes.checked_add(logical).ok_or(INVALID)?;
+    }
+    if entries > capacity
+        || report["entries"].as_u64() != Some(entries)
+        || report["logical_bytes"].as_u64() != Some(bytes)
+    {
+        return Err(INVALID);
+    }
     Ok(())
 }
 
@@ -183,15 +249,18 @@ async fn fetch_report(
     if let Some(error) = reply["error"].as_str() {
         return Err(error.to_owned().into());
     }
-    let mismatch = "repair status revision differs from committed membership";
     if reply["membership_fingerprint"].as_str() != Some(expected_fingerprint) {
-        return Err(mismatch.into());
+        return Err(REVISION_MISMATCH.into());
     }
     // The binding travels on the private socket. Preserve the public JSON schema.
-    let report = reply.get_mut("report").map(Value::take).ok_or(mismatch)?;
-    let reported_generation = report["generation"].as_str().and_then(|s| s.parse().ok());
-    if report["version"] != VERSION || reported_generation != Some(generation) {
-        return Err(mismatch.into());
+    let report = reply
+        .get_mut("report")
+        .map(Value::take)
+        .ok_or(REVISION_MISMATCH)?;
+    if report["version"] != VERSION
+        || report["generation"].as_str() != Some(generation.to_string().as_str())
+    {
+        return Err(REVISION_MISMATCH.into());
     }
     Ok(report)
 }
@@ -239,6 +308,10 @@ async fn envelope(root: &Path) -> Result<Value, Box<dyn Error>> {
     .await??;
     Ok(reply)
 }
+
+#[cfg(test)]
+#[path = "repair_status/large.rs"]
+mod large_tests;
 
 #[cfg(test)]
 mod tests {

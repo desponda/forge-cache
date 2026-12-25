@@ -12,10 +12,8 @@ use super::super::{
 };
 use super::{DRAIN, Intent, Phase, Result, State, restore};
 use crate::Backend;
-use std::{io, sync::Arc, time::Duration};
+use std::{io, sync::Arc};
 use tokio::{io::AsyncReadExt as _, net::UnixStream, time::Instant};
-
-const COPY_LIMIT: Duration = Duration::from_secs(3600);
 
 struct Successor {
     members: Members,
@@ -151,7 +149,7 @@ impl State {
             &next.route.cluster,
             &intent.plan,
             &history,
-            Instant::now() + COPY_LIMIT,
+            Instant::now() + verification::IDLE,
         )
         .await?;
         self.candidate

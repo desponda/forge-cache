@@ -70,6 +70,7 @@ async fn replacement(
         shards: Arc::new(masked),
         actions: Authority::Local(crate::Cache::new(store)),
         staging: None,
+        ledger_generation: None,
         debt: None,
         tolerate_one: true,
         early_fallback: false,

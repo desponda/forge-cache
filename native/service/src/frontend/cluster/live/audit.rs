@@ -45,17 +45,22 @@ impl Profile {
 /// admission rule. Neither the index snapshot nor the store lock spans an
 /// owner RPC.
 pub(super) async fn verify(target: &Cluster) -> Result<u64> {
-    walk(target, None).await
+    walk(target, None, &|| Ok(())).await
 }
 
 pub(in crate::frontend::cluster) async fn verify_group(
     target: &Cluster,
     group: usize,
+    advanced: &impl Fn() -> Result<()>,
 ) -> Result<u64> {
-    walk(target, Some(group)).await
+    walk(target, Some(group), advanced).await
 }
 
-async fn walk(target: &Cluster, group: Option<usize>) -> Result<u64> {
+async fn walk(
+    target: &Cluster,
+    group: Option<usize>,
+    advanced: &impl Fn() -> Result<()>,
+) -> Result<u64> {
     let actions = target.local_actions()?;
     let profile = Profile::for_target(target)?;
     let mut after = None;
@@ -78,6 +83,11 @@ async fn walk(target: &Cluster, group: Option<usize>) -> Result<u64> {
             })
             .await?
             .into_inner();
+        if page.more && page.entries.is_empty() {
+            return Err(
+                Status::data_loss("live action audit returned an empty nonterminal page").into(),
+            );
+        }
         for entry in page.entries {
             let key = (entry.digest, entry.size);
             let dependencies = actions
@@ -101,6 +111,7 @@ async fn walk(target: &Cluster, group: Option<usize>) -> Result<u64> {
                 let dependency = (digest, size);
                 if !verified.contains(&dependency) {
                     verify_dependency(target, profile, digest, size).await?;
+                    advanced()?;
                     if order.len() == REMEMBER {
                         verified.remove(&order.pop_front().expect("nonempty audit FIFO"));
                     }
@@ -108,6 +119,10 @@ async fn walk(target: &Cluster, group: Option<usize>) -> Result<u64> {
                     order.push_back(dependency);
                 }
             }
+            if after.is_some_and(|cursor| key <= cursor) {
+                return Err(Status::data_loss("live action audit cursor did not advance").into());
+            }
+            advanced()?;
             after = Some(key);
             checked = checked
                 .checked_add(1)

@@ -1090,9 +1090,6 @@ mod register_interruption;
 #[path = "tests/identity.rs"]
 mod identity;
 
-#[path = "tests/debt_fault.rs"]
-mod debt_fault;
-
 #[test]
 fn historical_removal_keeps_unpublished_tail_across_multiple_commits() {
     let dir = Dir::new();
