@@ -10,6 +10,8 @@ mod copy;
 mod follow;
 mod lease;
 pub(super) use follow::{Follower, follower_pin};
+#[cfg(test)]
+mod planning_tests;
 mod route;
 pub(crate) use control::grow_live;
 pub(super) use control::serve;
@@ -28,6 +30,7 @@ use crate::{
 use std::{
     error::Error,
     fs::File,
+    future::Future,
     io,
     path::{Path, PathBuf},
     sync::{Arc, Weak},
@@ -36,10 +39,12 @@ use std::{
 use tokio::{
     io::AsyncReadExt,
     net::UnixStream,
+    task::JoinHandle,
     time::{sleep, timeout},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const CONTROL_END: &str = "control connection closed or sent extra input";
 
 pub(super) struct Coordinator {
     socket: control::Socket,
@@ -95,7 +100,7 @@ struct Plan {
 }
 
 impl State {
-    async fn plan(&self, request: control::Request) -> Result<Plan> {
+    async fn plan(&self, request: control::Request, client: &mut UnixStream) -> Result<Plan> {
         let current = self.router.snapshot();
         if current.generation != request.generation {
             return Err("expected generation differs from serving generation".into());
@@ -110,11 +115,12 @@ impl State {
         {
             return Err("new owner overlaps router listener".into());
         }
+        check_control(client)?;
         // Edges retain their shared lock until all of their requests drain.
         let root = self.root.clone();
         let base = self.base.clone();
         let large = current.cluster.spool.is_some();
-        let (guard, mut next) = tokio::task::spawn_blocking(move || -> io::Result<_> {
+        let load = tokio::task::spawn_blocking(move || -> io::Result<_> {
             let load = || -> Result<_> {
                 let guard = follow::exclusive(&root)?;
                 let encode = if large {
@@ -128,8 +134,19 @@ impl State {
                 Ok((guard, Members::load_profile(&root, &base, large)?))
             };
             load().map_err(|e| io::Error::other(e.to_string()))
-        })
-        .await??;
+        });
+        let (guard, next) = await_placement_load(client, load).await?;
+        await_inventory_plan(client, self.inventory_plan(request, current, guard, next)).await
+    }
+
+    async fn inventory_plan(
+        &self,
+        request: control::Request,
+        current: Arc<Route>,
+        guard: File,
+        mut next: Members,
+    ) -> Result<Plan> {
+        let large = current.cluster.spool.is_some();
         if next.generation != current.generation
             || repair_status::fingerprint(&next, &self.base)? != current.fingerprint
         {
@@ -207,7 +224,10 @@ impl State {
         request: control::Request,
         client: &mut UnixStream,
     ) -> Result<Result<String>> {
-        let plan = match self.plan(request).await {
+        let plan = match self.plan(request, client).await.and_then(|plan| {
+            check_control(client)?;
+            Ok(plan)
+        }) {
             Ok(plan) => plan,
             Err(error) => return Ok(Err(error)),
         };
@@ -219,7 +239,7 @@ impl State {
         const RETAIN: &str = "destination unavailable, retaining original placement";
         let copied = tokio::select! {
             biased;
-            _=client.read(&mut byte)=>Err("control connection closed or sent extra input".into()),
+            _=client.read(&mut byte)=>Err(CONTROL_END.into()),
             _=bridge.cancelled()=>Err(RETAIN.into()),
             result=migrate(&previous,&plan.route,&bridge.writers,&self.copy_budget)=>result,
         };
@@ -279,6 +299,45 @@ impl State {
             "generation={generation} scanned={} moved={} bytes={} writes={} actions={actions}",
             report.scanned, report.moved, report.bytes, report.writes
         )))
+    }
+}
+
+fn check_control(client: &UnixStream) -> Result<()> {
+    match client.try_read(&mut [0]) {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+        _ => Err(CONTROL_END.into()),
+    }
+}
+
+async fn await_placement_load<T>(
+    client: &mut UnixStream,
+    mut load: JoinHandle<io::Result<T>>,
+) -> Result<T> {
+    let mut byte = [0];
+    tokio::select! {
+        biased;
+        _ = client.read(&mut byte) => {
+            // Abort a queued load. Join even on disconnect if the job has
+            // started so no detached load can hold the placement lock.
+            load.abort();
+            let _ = load.await;
+            Err(CONTROL_END.into())
+        }
+        loaded = &mut load => Ok(loaded??),
+    }
+}
+
+async fn await_inventory_plan<T>(
+    client: &mut UnixStream,
+    plan: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    // This phase owns the placement guard and performs no publication. Drop
+    // it on a control read before installing any bridge.
+    let mut byte = [0];
+    tokio::select! {
+        biased;
+        _ = client.read(&mut byte) => Err(CONTROL_END.into()),
+        result = plan => result,
     }
 }
 
