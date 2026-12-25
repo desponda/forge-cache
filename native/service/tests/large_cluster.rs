@@ -409,6 +409,68 @@ async fn large_cluster_strict_restart_keeps_all_three_copies() {
     exercise(DEFAULT_SIZE).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_cluster_reopens_with_one_offline_owner_and_keeps_strict_writes() {
+    const QUOTA: usize = 64 << 20;
+    let root = TestRoot::new().unwrap();
+    let authority = root.store("authority").unwrap();
+    let spool = root.store("scratch").unwrap().canonicalize().unwrap();
+    let dirs = std::array::from_fn::<_, 3, _>(|i| root.store(&format!("owner-{i}")).unwrap());
+    let [first, second, third] = dirs
+        .each_ref()
+        .map(|dir| owner(&root, dir, 0, QUOTA, false));
+    let peers = [&first, &second, &third].map(|owner| owner.ready.address.port());
+    let cluster = router(&root, &authority, &spool, 0, peers, false);
+    let address = cluster.ready.address;
+    let membership_file = authority.join("members.v1");
+    let membership = fs::read(&membership_file).unwrap();
+    let mut client = Streams::new(connect(address).await);
+    let digest = large_digest(DEFAULT_SIZE);
+    let blob = format!("blobs/{}/{}", digest.hash, digest.size_bytes);
+    let upload = format!("uploads/strict-reopen/{blob}");
+    let reply = client
+        .write(request(upload_frames(upload, DEFAULT_SIZE), None))
+        .await
+        .expect("seed with three owners")
+        .into_inner();
+    assert_eq!(reply.committed_size, digest.size_bytes);
+    drop(client);
+    stop(cluster);
+    stop(third);
+
+    let cluster = router(&root, &authority, &spool, address.port(), peers, true);
+    assert_eq!(fs::read(&membership_file).unwrap(), membership);
+    let mut client =
+        Streams::new(connect(address).await).max_decoding_message_size(READ_FRAME + 16);
+    read_exact(&mut client, None, &blob, 0, 0, DEFAULT_SIZE).await;
+    let new_size = 37;
+    let new_digest = large_digest(new_size);
+    let new_blob = format!("blobs/{}/{}", new_digest.hash, new_digest.size_bytes);
+    let new_upload = format!("uploads/strict-reopen/{new_blob}");
+    let error = client
+        .write(request(upload_frames(new_upload.clone(), new_size), None))
+        .await
+        .expect_err("two owners cannot acknowledge a fresh upload");
+    assert_eq!(error.code(), Code::Unavailable, "{error}");
+
+    let third = owner(&root, &dirs[2], peers[2], QUOTA, true);
+    let reply = client
+        .write(request(upload_frames(new_upload.clone(), new_size), None))
+        .await
+        .expect("three pinned owners acknowledge the retry")
+        .into_inner();
+    assert_eq!(reply.committed_size, new_digest.size_bytes);
+    for owner in [&first, &second, &third] {
+        let mut direct = Streams::new(connect(owner.ready.address).await);
+        check_status(&mut direct, None, &new_upload, Some(new_digest.size_bytes)).await;
+        read_exact(&mut direct, None, &new_blob, 0, 0, new_size).await;
+    }
+    assert_eq!(fs::read(&membership_file).unwrap(), membership);
+    assert_empty_spool(&spool);
+    stop(cluster);
+    [first, second, third].into_iter().for_each(stop);
+}
+
 fn counter(report: &str, name: &str) -> u64 {
     let mut values = report.lines().filter_map(|line| {
         let (key, value) = line.split_once(' ')?;
