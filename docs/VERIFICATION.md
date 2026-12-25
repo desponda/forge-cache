@@ -84,9 +84,38 @@ one-time rollback and the cases where activation or a newer prepare
 wins. A quota refusal, a generic unavailable response or a mismatched
 pin must leave the prepare intact. Check that a missing original copy
 requires an atomic receipt and repair ticket. The
-[guest procedure](QUORUM_DRILL.md#pending-destination-loss-and-retry)
-runs each protocol first, reopens the stores before retrying the append,
-and independently verifies physical replicas and catalog visibility.
+[single-guest loopback drill](QUORUM_DRILL.md#pending-destination-loss-and-retry)
+runs each protocol first, reopens the original stores before retrying the
+append, and independently verifies replica bytes and catalog visibility.
+
+For the [ten-guest pending-loss drill](../test/guest/quorum-growth/vm/OUTAGE.md#pending-destination-loss-during-prepare),
+use a separate set of persistent volumes for each protocol order. Keep
+the destination owner and voter down through both router restarts and
+the original placement audit. After the owner returns, retry the append
+with the third voter still down. Then restore the voter, shut down
+cleanly and cold-boot the same volumes. All ten guests share one
+physical host.
+
+On a Linux build host set `PENDING_ROOT` to one capture's parent of
+`fresh/` and `reopen/`. Run from the repository root for each order.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo run --release --locked --offline \
+  --manifest-path native/service/Cargo.toml --example quorum-guests -- pending "$PENDING_ROOT"
+```
+
+Require schema `forge-quorum-pending-guests-v2`, 20 distinct boots, nine
+matching owner and voter volume receipts, and the expected first
+protocol. Require one abort and zero outstanding repair tickets at cold
+reopen, and match the CONFIG bytes, revision and ordered owner pins
+across boots. Check seven objects, 21 destination copies, 14 routed
+reads, 14 completed write-status checks and two seed action reads in
+each cold audit. Require 10 launcher-bound slots, 10 matching image
+identities and four matched outage witnesses. Retain both phases' serial
+logs and the trusted launcher's original stdout. `pending-legacy`
+replays historical v1 captures with guest receipt checks only.
+The [recorded v2 trials](../test/guest/quorum-growth/vm/OUTAGE.md#recorded-v2-trials)
+passed both protocol orders and matched 40 distinct boot IDs across runs.
 
 ### Quorum router metrics and repair retries
 

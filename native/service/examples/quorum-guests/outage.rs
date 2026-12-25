@@ -1,7 +1,10 @@
 //! Join bounded serial and switch logs from both ten-guest boots.
 //! Volume receipts name the previous boot in the same slot. The control
 //! guest independently checks the bootstrap, membership and replica data.
-use super::{Phase, Result, evidence, outage_cold, outage_control, outage_role, read_log, require};
+use super::{
+    Phase, Result, evidence, outage_cold, outage_control, outage_role, pending_host, read_log,
+    require,
+};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path};
 
@@ -58,11 +61,11 @@ fn disk(events: &mut Vec<&str>, id: usize, first: &str) -> Result<()> {
     Ok(())
 }
 
-fn controller(fresh: &mut Vec<&str>, cold: &[&str]) -> Result<(String, String, Value)> {
+fn controller(fresh: &[&str], cold: &[&str]) -> Result<(String, String, Value)> {
     // Both fresh summaries are emitted after the final router shutdown.
     // Validate the cold summaries independently before comparing them.
     let (second, config, revision) = outage_cold::check(cold)?;
-    let [.., state, copies, _] = fresh.as_slice() else {
+    let [initial @ .., state, copies, complete] = fresh else {
         return Err("missing fresh placement evidence".into());
     };
     let state = state
@@ -76,8 +79,9 @@ fn controller(fresh: &mut Vec<&str>, cold: &[&str]) -> Result<(String, String, V
         "catalog revision, accounting or placement changed during reboot",
     )?;
     compare_copies(copies, cold.get(3).ok_or("missing cold copies")?)?;
-    fresh.drain(fresh.len() - 3..fresh.len() - 1);
-    let (first, fingerprint, overlap) = outage_control::check(fresh)?;
+    let mut timeline = initial.to_vec();
+    timeline.push(complete);
+    let (first, fingerprint, overlap) = outage_control::check(&timeline)?;
     require(fingerprint == config, "bootstrap changed during reboot")?;
     Ok((
         first,
@@ -111,11 +115,38 @@ pub(super) fn networks(log: &str, phase: Phase, boot: &str) -> Result<[Value; 3]
 }
 
 pub(super) fn check(root: &Path) -> Result<Value> {
+    check_boots(root, "forge-quorum-outage-guests-v1", false, controller)
+}
+
+pub(super) fn pending(root: &Path, strict: bool) -> Result<Value> {
+    check_boots(
+        root,
+        if strict {
+            "forge-quorum-pending-guests-v2"
+        } else {
+            "forge-quorum-pending-guests-v1"
+        },
+        strict,
+        super::pending::controller,
+    )
+}
+
+// Both drills run the same nine owner/voter disks, two boots and physical
+// outage sequence. Only the control guest's catalog and copy proof differs.
+fn check_boots(
+    root: &Path,
+    schema: &str,
+    strict: bool,
+    control: impl Fn(&[&str], &[&str]) -> Result<(String, String, Value)>,
+) -> Result<Value> {
     let mut kernel = String::new();
     let mut boots = BTreeSet::new();
     let mut voters = BTreeSet::new();
     let mut cluster = None;
     let mut receipt = None;
+    let mut first_boots = std::array::from_fn(|_| String::new());
+    let mut cold_boots = std::array::from_fn(|_| String::new());
+    let mut witnesses = std::array::from_fn(|_| String::new());
     let log = |phase: Phase, name: &str| {
         let file = root.join(phase.name()).join(name);
         read_log(&file).map_err(|e| format!("{}: {e}", file.display()))
@@ -124,18 +155,25 @@ pub(super) fn check(root: &Path) -> Result<Value> {
         let name = format!("node{id}.log");
         let a = log(Phase::Fresh, &name)?;
         let b = log(Phase::Reopen, &name)?;
-        let mut first = events(&a, &mut kernel)?;
+        let first = events(&a, &mut kernel)?;
         let mut cold = events(&b, &mut kernel)?;
         let (u, v) = if id == 1 {
-            let (u, v, summary) = controller(&mut first, &cold)?;
-            receipt = Some((
-                summary,
-                networks(&log(Phase::Fresh, "host.log")?, Phase::Fresh, &u)?,
-                networks(&log(Phase::Reopen, "host.log")?, Phase::Reopen, &v)?,
-            ));
+            let (u, v, summary) = control(&first, &cold)?;
+            receipt = Some(summary);
             (u, v)
         } else {
             let (u, members) = outage_role::check(&first, Phase::Fresh, id)?;
+            if strict {
+                for (i, (node, prefix)) in pending_host::WITNESSES.into_iter().enumerate() {
+                    if node == id {
+                        witnesses[i] = (*first
+                            .iter()
+                            .find(|line| line.starts_with(prefix))
+                            .ok_or("missing validated outage witness")?)
+                        .into();
+                    }
+                }
+            }
             disk(&mut cold, id, &u)?;
             let (v, reopened) = outage_role::check(&cold, Phase::Reopen, id)?;
             require(
@@ -150,19 +188,48 @@ pub(super) fn check(root: &Path) -> Result<Value> {
             }
             (u, v)
         };
+        first_boots[id - 1] = u.clone();
+        cold_boots[id - 1] = v.clone();
         require(
             boots.insert(u) && boots.insert(v),
             "guest boot identity reused",
         )?;
     }
     require(voters.len() == 3, "missing voter identity")?;
-    let (audit, fresh, reopened) = receipt.ok_or("missing controller")?;
-    Ok(
-        json!({"schema":"forge-quorum-outage-guests-v1","unique_boots":boots.len(),
+    let audit = receipt.ok_or("missing controller")?;
+    let fresh_host = log(Phase::Fresh, "host.log")?;
+    let cold_host = log(Phase::Reopen, "host.log")?;
+    let (fresh_lan, cold_lan) = if strict {
+        let order = audit["order"]
+            .as_str()
+            .ok_or("missing pending protocol order")?;
+        let (first_disks, fresh_lan) =
+            pending_host::split(&fresh_host, Phase::Fresh, order, &first_boots, &witnesses)?;
+        let (cold_disks, cold_lan) =
+            pending_host::split(&cold_host, Phase::Reopen, order, &cold_boots, &witnesses)?;
+        require(
+            first_disks == cold_disks,
+            "launcher disk changed at the same guest slot",
+        )?;
+        (fresh_lan, cold_lan)
+    } else {
+        (fresh_host.as_str(), cold_host.as_str())
+    };
+    let mut result = json!({"schema":schema,"unique_boots":boots.len(),
         "kernel":kernel,"matched_role_disks":9,"audit":audit,
-        "fresh_lan":fresh,"reopen_lan":reopened}),
-    )
+        "fresh_lan":networks(fresh_lan, Phase::Fresh, &first_boots[0])?,
+        "reopen_lan":networks(cold_lan, Phase::Reopen, &cold_boots[0])?});
+    if strict {
+        result["launcher_bound_slots"] = json!(10);
+        result["launcher_matched_disks"] = json!(10);
+        result["launcher_outage_witnesses"] = json!(4);
+    }
+    Ok(result)
 }
+
+#[cfg(test)]
+#[path = "pending_host_tests.rs"]
+mod pending_host_tests;
 
 #[cfg(test)]
 mod tests {
