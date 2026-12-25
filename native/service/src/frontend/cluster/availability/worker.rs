@@ -1,0 +1,289 @@
+//! A single page and one paced copy at a time on the normal path. When
+//! one group stalls, allow one other group to use spare transfer capacity.
+use super::super::placement::MAX_GROUPS;
+use super::{Cluster, Item, order_page, repair, transient};
+use std::{future::Future, sync::Arc, time::Duration};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::{Instant, sleep, sleep_until, timeout},
+};
+use tonic::Status;
+
+const STALL: Duration = Duration::from_millis(100);
+const BACKOFF: Duration = Duration::from_millis(100);
+const CAPACITY_RETRY: Duration = Duration::from_millis(100);
+type CopyResult = Result<usize, Status>;
+
+struct Worker<'a> {
+    cluster: &'a Cluster,
+    retry_at: [Instant; MAX_GROUPS],
+    deferred: [bool; MAX_GROUPS],
+    completed: Vec<Item>,
+    finished: u64,
+    warned: bool,
+    last_warning: Option<Instant>,
+}
+
+pub(super) async fn run(cluster: &Cluster) {
+    let mut worker = Worker {
+        cluster,
+        retry_at: [Instant::now(); MAX_GROUPS],
+        deferred: [false; MAX_GROUPS],
+        completed: Vec::new(),
+        finished: 0,
+        warned: false,
+        last_warning: None,
+    };
+    let mut cursor = None;
+    let mut sweep = 0usize;
+    loop {
+        let mut page = match cluster.page(cursor).await {
+            Ok(page) if !page.is_empty() => page,
+            result => {
+                if let Err(error) = result {
+                    if !worker.warned {
+                        eprintln!("repair backlog unavailable ({:?})", error.code());
+                    }
+                    worker.warned = true;
+                } else {
+                    worker.warned = false;
+                    if cursor.is_none() && worker.finished != 0 {
+                        eprintln!(
+                            "repair backlog drained after {} verified completions",
+                            worker.finished
+                        );
+                        worker.finished = 0;
+                    }
+                }
+                if cursor.is_some() {
+                    sweep = sweep.wrapping_add(1);
+                }
+                cursor = None;
+                sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        // Save the original upper bound before any out-of-order work.
+        cursor = Some(order_page(&mut page, sweep, Instant::now(), |key| {
+            worker.retry_at[cluster.shard(key)]
+        }));
+        worker.process(page).await;
+    }
+}
+
+async fn pace(size: u64) {
+    sleep(Duration::from_millis(10 + size.div_ceil(32768))).await;
+}
+
+// The stalled primary bounds this wait. The caller drops it when the primary
+// finishes. Each probe preserves foreground headroom and skips the upload FIFO.
+async fn retry_assist_permit(slots: &Arc<Semaphore>) -> OwnedSemaphorePermit {
+    loop {
+        sleep(CAPACITY_RETRY).await;
+        if let Some(permit) = repair::background_permit(slots) {
+            return permit;
+        }
+    }
+}
+
+impl Worker<'_> {
+    async fn process(&mut self, mut page: Vec<Item>) {
+        let cluster = self.cluster;
+        self.deferred.fill(false);
+        while !page.is_empty() {
+            let item @ (key, size) = page.remove(0);
+            let group = cluster.shard(&key);
+            if self.deferred[group] {
+                continue;
+            }
+            if self.retry_at[group] > Instant::now() {
+                sleep_until(self.retry_at[group]).await;
+            }
+            pace(size).await;
+            let Some(permit) = repair::background_permit(&cluster.transport().transfers) else {
+                if let Some(metrics) = cluster.mirror_metrics(group) {
+                    metrics.repair_transfer_deferrals.add(1);
+                }
+                continue;
+            };
+            let primary = repair::copy_verified(
+                &cluster.shards[group],
+                key,
+                size,
+                permit,
+                cluster.local_verify,
+            );
+            tokio::pin!(primary);
+            // Timeout borrows the same future. Expiry never cancels or
+            // replays a write, and the original peer deadlines still apply.
+            match timeout(STALL, &mut primary).await {
+                Ok(result) => self.observe(group, item, result),
+                Err(_) => self.assist(&mut page, group, item, primary).await,
+            }
+        }
+        self.commit().await;
+    }
+
+    async fn assist(
+        &mut self,
+        page: &mut Vec<Item>,
+        primary_group: usize,
+        primary_item: Item,
+        mut primary: impl Future<Output = CopyResult> + Unpin,
+    ) {
+        let cluster = self.cluster;
+        // Release previously verified rows even if the only remaining
+        // entries belong to the stalled group.
+        if let Some(result) = self.commit_while(&mut primary).await {
+            self.observe(primary_group, primary_item, result);
+            return;
+        }
+        let Some(other) = page.iter().map(|(key, _)| cluster.shard(key)).find(|&g| {
+            g != primary_group && !self.deferred[g] && self.retry_at[g] <= Instant::now()
+        }) else {
+            self.observe(primary_group, primary_item, primary.await);
+            return;
+        };
+        while let Some(pos) = page.iter().position(|(key, _)| cluster.shard(key) == other) {
+            let item @ (key, size) = page[pos];
+            let slots = &cluster.transport().transfers;
+            tokio::select! {
+                biased;
+                result = &mut primary => {
+                    self.observe(primary_group, primary_item, result);
+                    return;
+                }
+                () = pace(size) => {}
+            }
+            let permit = match repair::background_permit(slots) {
+                Some(permit) => permit,
+                None => {
+                    if let Some(metrics) = cluster.mirror_metrics(other) {
+                        metrics.repair_transfer_deferrals.add(1);
+                    }
+                    // Publish work already verified before waiting for spare capacity.
+                    if let Some(result) = self.commit_while(&mut primary).await {
+                        self.observe(primary_group, primary_item, result);
+                        return;
+                    }
+                    tokio::select! {
+                        biased;
+                        result = &mut primary => {
+                            self.observe(primary_group, primary_item, result);
+                            return;
+                        }
+                        permit = retry_assist_permit(slots) => permit,
+                    }
+                }
+            };
+            page.remove(pos);
+            let helper = repair::copy_verified(
+                &cluster.shards[other],
+                key,
+                size,
+                permit,
+                cluster.local_verify,
+            );
+            tokio::pin!(helper);
+            let result = tokio::select! {
+                biased;
+                result = &mut primary => {
+                    // Retire verified work independently of the helper while
+                    // polling its admitted copy through the original deadline.
+                    self.observe(primary_group, primary_item, result);
+                    let ((), result) = tokio::join!(biased; self.commit(), helper);
+                    self.observe(other, item, result);
+                    return;
+                }
+                result = &mut helper => result,
+            };
+            self.observe(other, item, result);
+            if self.deferred[other] {
+                break;
+            }
+        }
+        let result = match self.commit_while(&mut primary).await {
+            Some(result) => result,
+            None => primary.await,
+        };
+        self.observe(primary_group, primary_item, result);
+    }
+
+    async fn commit_while(
+        &mut self,
+        primary: &mut (impl Future<Output = CopyResult> + Unpin),
+    ) -> Option<CopyResult> {
+        if self.completed.is_empty() {
+            return None;
+        }
+        let commit = self.commit();
+        tokio::pin!(commit);
+        tokio::select! {
+            biased;
+            result = primary => {
+                // The commit may already be executing on a blocking worker.
+                commit.await;
+                Some(result)
+            }
+            () = &mut commit => None,
+        }
+    }
+
+    fn observe(&mut self, group: usize, item: Item, result: CopyResult) {
+        let Err(error) = result else {
+            self.completed.push(item);
+            return;
+        };
+        if let Some(metrics) = self.cluster.mirror_metrics(group) {
+            metrics.repair_failures.add(1);
+        }
+        let now = Instant::now();
+        if self
+            .last_warning
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30))
+        {
+            eprintln!(
+                "repair remains pending for group {group} ({:?})",
+                error.code()
+            );
+            self.last_warning = Some(now);
+        }
+        if transient(&error) {
+            self.deferred[group] = true;
+            self.retry_at[group] = now + BACKOFF;
+        }
+    }
+
+    async fn commit(&mut self) {
+        if self.completed.is_empty() {
+            return;
+        }
+        let items = std::mem::take(&mut self.completed);
+        let mut counts = [0u64; MAX_GROUPS];
+        for (key, _) in &items {
+            counts[self.cluster.shard(key)] += 1;
+        }
+        let count = items.len() as u64;
+        let committed = self.cluster.retire_page(items).await.is_ok();
+        if committed {
+            self.finished = self.finished.saturating_add(count);
+        } else if !self.warned {
+            eprintln!("repair completion batch was not confirmed");
+            self.warned = true;
+        }
+        for (group, n) in counts.into_iter().enumerate() {
+            if n != 0
+                && let Some(metrics) = self.cluster.mirror_metrics(group)
+            {
+                if committed {
+                    metrics.repair_completions.add(n);
+                } else {
+                    metrics.repair_failures.add(n);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

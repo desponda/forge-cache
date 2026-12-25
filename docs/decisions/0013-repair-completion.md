@@ -2,9 +2,9 @@
 
 Repair previously retained a second full payload while checking other owners. It also committed a separate index transaction for every repaired digest. Neither is required by the immutable store contract.
 
-Keep the first healthy payload under one transfer permit. By default stream every subsequent copy and destination readback through full digest and length verification without retaining the payload. The authority can opt into [fresh local checks](0011-owner-verification.md#automatic-repair) for these steps. Check all assigned owners before writing to any missing owner. This removes one full-size buffer and transfer permit per active repair. Streaming mode still transfers all verified bytes. Keep one job active and use the foreground admission rule below.
+Keep the first healthy payload under one transfer permit. By default stream every subsequent copy and destination readback through full digest and length verification without retaining the payload. The authority can opt into [fresh local checks](0011-owner-verification.md#automatic-repair) for these steps. Check all assigned owners before writing to any missing owner. This removes one full-size buffer and transfer permit per active repair. Streaming mode still transfers all verified bytes. The normal path runs one job. A connected stall can admit a second job with its own transfer permit under the rule below.
 
-The worker accumulates only successful digest and length pairs within the current page of at most 16 jobs. Retire those pairs in a single immediate transaction. Reject contradictory lengths and abort the entire transaction on any invalid row. Keep failed or skipped jobs in the ledger. Increment completion counters only after commit. Concurrent submissions for the same immutable digest cannot invalidate copies already verified under the current placement.
+The worker accumulates only successful digest and length pairs within the current page of at most 16 jobs. Retire those pairs in an immediate transaction. Reject contradictory lengths and abort the entire transaction on any invalid row. Keep failed or skipped jobs in the ledger. Increment completion counters only after commit. Concurrent submissions for the same immutable digest cannot invalidate copies already verified under the current placement.
 
 Foreground degraded acknowledgements still require their own durable records. If interrupted before completion commits, the worker can verify already repaired copies again. After an uncertain commit, reopen the database before further work. Recovery must see either the old set or the whole committed removal. A slow item can delay retiring other items in the same page, including freeing capacity near the backlog limit. Carrying a batch across pages would increase that delay.
 
@@ -23,9 +23,8 @@ one in order rather than scanning past the page. This avoids repeatedly
 skipping a healthy digest behind a failing one.
 
 A process restart forgets these delays. Only committed removals change the
-durable queue. One worker still holds one verified payload and processes
-one job at a time. Per-group parallel workers would increase the transfer
-and memory requirements. See the [paired measurements](../REJOIN_ISOLATION.md).
+durable queue. See the [paired measurements](../REJOIN_ISOLATION.md) for the
+original serial worker with per-group deadlines.
 
 ## Foreground transfer admission
 
@@ -44,3 +43,28 @@ continuously active transfers. Count paced jobs deferred at this gate
 separately from attempted repairs that failed. Keep the queue cursor
 moving and retry deferred items on later sweeps. Explicit maintenance
 keeps its existing foreground admission.
+
+## Progress past a connected stall
+
+As of `fb7878d`, keep the original page boundary and per-object pacing. If
+an active repair has run for 100 ms, keep polling that same operation under
+its existing peer deadlines. Give one other ready group on the page a
+chance to run one repair at a time through the same transfer gate. This
+allows up to two retained repair payloads across the two groups within the
+existing four-slot pool. A second operation already in flight finishes even
+if the first returns. A transient error defers its group for the page and
+keeps the per-group retry delay.
+
+Flush already verified rows before assisting. Commit the other group's
+verified rows when assistance ends. The page's remaining verified rows
+commit at page end. Only verified digest and length pairs are retired.
+Jobs with interrupted readbacks stay pending for a later sweep. Reopen the
+authority after an uncertain commit before interpreting the queue. A full
+pool, a page with one group or two stalled groups can still delay progress.
+
+Always running two jobs could consume more transfer and device capacity
+even when no peer stalls. Cancelling the first job at the stall threshold
+could interrupt a write with an uncertain outcome. The stall threshold
+only widens eligibility for the current page. The [single-host comparison](../STALL_COST.md)
+measures a connected stall with a fixed backlog. Persistent-device contention
+and recovery across independent hosts remain [release gates](../PRODUCTION.md#evidence-required-before-release).
