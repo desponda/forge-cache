@@ -5,6 +5,9 @@
 #[allow(dead_code)]
 mod support;
 
+#[path = "grouped_owner_pressure/duplicate.rs"]
+mod duplicate;
+
 mod codec {
     pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
 }
