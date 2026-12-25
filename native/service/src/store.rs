@@ -62,6 +62,9 @@ fn action_usage(usage: &impl ReadableTable<u8, (u64, u64)>) -> io::Result<(u64, 
 }
 
 mod debt;
+#[cfg(test)]
+#[path = "store/tests/failed_sync.rs"]
+mod failed_sync;
 mod member;
 mod placement;
 mod presence;

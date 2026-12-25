@@ -170,6 +170,19 @@ fn cas_entry(key: Key, value: (u32, &[u8])) -> io::Result<Entry> {
     })
 }
 
+fn action_entry((digest, size): (&Key, u64), data: &[u8]) -> io::Result<Entry> {
+    if data.len() > ACTION_LIMIT {
+        return Err(corrupt());
+    }
+    Ok(Entry {
+        kind: Kind::Action,
+        digest: *digest,
+        size,
+        bytes: data.len() as u64,
+        parts: 1,
+    })
+}
+
 impl Store {
     pub fn inventory_files(&self) -> &InventoryFiles {
         &self.inventory_files
@@ -193,6 +206,38 @@ impl Store {
             entries.push(cas_entry(*key.value(), value.value())?);
         }
         // Probe only for existence. Leave the next manifest for its own page.
+        let more = rows.next().transpose().map_err(Error::other)?.is_some();
+        Ok(Page { entries, more })
+    }
+
+    /// Up to 32 action entries after the full (digest, size) key. The
+    /// transaction ends before returning. To authenticate a result, use
+    /// `get_action` against a fresh revision.
+    pub fn action_page_after(&self, after: Option<([u8; 32], u64)>) -> io::Result<Page> {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let tx = self.index()?.begin_read().map_err(Error::other)?;
+        let actions = match tx.open_table(ACTIONS) {
+            Ok(table) => table,
+            Err(TableError::TableDoesNotExist(_)) => {
+                return Ok(Page {
+                    entries: Vec::new(),
+                    more: false,
+                });
+            }
+            Err(error) => return Err(Error::other(error)),
+        };
+        let start = after
+            .as_ref()
+            .map_or(Unbounded, |(key, size)| Excluded((key, *size)));
+        let mut rows = actions
+            .range::<(&Key, u64)>((start, Unbounded))
+            .map_err(Error::other)?;
+        let mut entries = Vec::with_capacity(32);
+        for row in rows.by_ref().take(32) {
+            let (key, value) = row.map_err(Error::other)?;
+            entries.push(action_entry(key.value(), value.value().1)?);
+        }
         let more = rows.next().transpose().map_err(Error::other)?.is_some();
         Ok(Page { entries, more })
     }
@@ -322,18 +367,7 @@ impl Store {
         INVENTORY_RANGES_OPENED.with(|n| n.set(n.get() + 1 + usize::from(action_rows.is_some())));
         let results = action_rows.into_iter().flatten().map(|row| {
             let (key, value) = row.map_err(Error::other)?;
-            let (hash, size) = key.value();
-            let (_, data) = value.value();
-            if data.len() > ACTION_LIMIT {
-                return Err(corrupt());
-            }
-            Ok(Entry {
-                kind: Kind::Action,
-                digest: *hash,
-                size,
-                bytes: data.len() as u64,
-                parts: 1,
-            })
+            action_entry(key.value(), value.value().1)
         });
         Ok(Snapshot {
             summary,

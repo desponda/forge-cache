@@ -691,8 +691,6 @@ fn preview_requires_a_complete_dependency_audit_even_on_miss() {
     assert_eq!(store.get_action([7; 32], 1).unwrap().unwrap(), b"bad");
 }
 
-#[path = "tests/failed_sync.rs"]
-mod failed_sync;
 #[path = "tests/gap.rs"]
 mod gap;
 #[path = "tests/gap_group.rs"]

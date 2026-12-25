@@ -16,7 +16,7 @@ const UPDATE_ACTION: &str = "/build.bazel.remote.execution.v2.ActionCache/Update
 #[derive(Clone)]
 pub(crate) struct AdmissionLayer {
     replica: Option<HeaderValue>,
-    action_pin: Option<HeaderValue>,
+    action_pin: Option<tokio::sync::watch::Sender<HeaderValue>>,
     unary: Arc<Semaphore>,
     reads: Arc<Semaphore>,
 }
@@ -37,8 +37,15 @@ impl AdmissionLayer {
         }
     }
 
+    pub(crate) fn replace_action_pin(&self, pin: HeaderValue) {
+        self.action_pin
+            .as_ref()
+            .expect("local action authority")
+            .send_replace(pin);
+    }
+
     pub(crate) fn with_action_pin(mut self, pin: Option<HeaderValue>) -> Self {
-        self.action_pin = pin;
+        self.action_pin = pin.map(|value| tokio::sync::watch::channel(value).0);
         self
     }
 }
@@ -80,8 +87,16 @@ where
         let mut requested = request.headers().get_all(super::REPLICA).iter();
         if let Some(id) = requested.next() {
             let replica = self.limits.replica.as_ref();
+            let pin;
             let expected = match request.uri().path() {
-                GET_ACTION | UPDATE_ACTION => self.limits.action_pin.as_ref().or(replica),
+                GET_ACTION | UPDATE_ACTION => {
+                    pin = self
+                        .limits
+                        .action_pin
+                        .as_ref()
+                        .map(|sender| sender.borrow());
+                    pin.as_deref().or(replica)
+                }
                 _ => replica,
             };
             if Some(id) != expected || requested.next().is_some() {
