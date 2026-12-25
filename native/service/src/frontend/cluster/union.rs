@@ -1,5 +1,6 @@
 //! A bounded union of three independently observed CAS inventory pages.
 use super::Frontend;
+use crate::migration::Profile;
 #[cfg(test)]
 use crate::wire::forge::migration::v1::migration_client::MigrationClient;
 use crate::wire::forge::migration::v1::{ListRequest, ListResponse};
@@ -31,15 +32,16 @@ pub(super) async fn observed(
     peers: &[Frontend],
     after: Option<Key>,
     limit: usize,
+    profile: Profile,
 ) -> Result<Observation> {
     let [a, b, c] = check_query(peers, limit)?;
     let until = Instant::now() + Duration::from_secs(2);
     let (a, b, c) = tokio::join!(
-        observed::observe_peer(a, after, until),
-        observed::observe_peer(b, after, until),
-        observed::observe_peer(c, after, until),
+        observed::observe_peer(a, after, until, profile),
+        observed::observe_peer(b, after, until, profile),
+        observed::observe_peer(c, after, until, profile),
     );
-    observed::merge_pages([a?, b?, c?], after, limit)
+    observed::merge_pages([a?, b?, c?], after, limit, profile)
 }
 
 /// Query the three pinned owners once each. Every call reads fresh store
@@ -134,7 +136,7 @@ async fn fetch(peer: &Frontend, after: Option<Key>, live: bool) -> Result<ListRe
 }
 
 fn merge(pages: [ListResponse; 3], after: Option<Key>, limit: usize) -> Result<Page> {
-    let observation = observed::merge_pages(pages.map(Some), after, limit)?;
+    let observation = observed::merge_pages(pages.map(Some), after, limit, Profile::Standard)?;
     let rows = observation
         .rows
         .into_iter()

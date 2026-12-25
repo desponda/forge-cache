@@ -1,23 +1,98 @@
 //! Merge independently observed pages without treating a failed RPC as absence.
 
 use super::{
-    Frontend, Key, ListResponse, Observation, ROWS, Result, check_limit, fetch_once, request,
+    Frontend, Key, ListRequest, ListResponse, Observation, ROWS, Result, check_limit, fetch_once,
+    request,
 };
-use forge_service::store::OBJECT_LIMIT;
+use crate::{
+    frontend::completion,
+    migration::{LARGE_INVENTORY, LARGE_INVENTORY_VERSION, Profile},
+};
+use hyper::body::Body as _;
 use std::{collections::BTreeMap, error::Error};
 use tokio::time::{Instant, timeout_at};
-use tonic::{Code, Status};
+use tonic::{Code, Request, Status};
+use tower::ServiceExt as _;
 
 pub(super) async fn observe_peer(
     peer: &Frontend,
     after: Option<Key>,
     until: Instant,
+    profile: Profile,
 ) -> std::result::Result<Option<ListResponse>, Status> {
-    match timeout_at(until, fetch_once(peer, request(after))).await {
+    let result = timeout_at(until, async {
+        let request = request(after);
+        match profile {
+            Profile::Standard => fetch_once(peer, request).await,
+            Profile::Large => large_page(peer, request).await,
+        }
+    })
+    .await;
+    match result {
         Ok(Ok(page)) => Ok(Some(page)),
         Ok(Err(error)) if !unavailable(&error) => Err(error),
         Ok(Err(_)) | Err(_) => Ok(None),
     }
+}
+
+async fn large_page(
+    peer: &Frontend,
+    request: ListRequest,
+) -> std::result::Result<ListResponse, Status> {
+    fn invalid() -> Status {
+        Status::data_loss("invalid large inventory profile or completion")
+    }
+
+    // A trailers-only refusal has no positive profile evidence. Keep its
+    // status, but never turn contradictory initial headers into absence.
+    let channel =
+        peer.unary_channel()?
+            .map_response(|reply: hyper::Response<tonic::body::Body>| {
+                let statuses = reply.headers().get_all("grpc-status");
+                let mut statuses = statuses.iter();
+                if statuses.next().is_some()
+                    && (!reply.body().is_end_stream() || statuses.next().is_some())
+                {
+                    invalid().into_http()
+                } else {
+                    reply
+                }
+            });
+    let mut client = tonic::client::Grpc::new(channel).max_decoding_message_size(8192);
+    client
+        .ready()
+        .await
+        .map_err(|_| Status::unavailable("owner unavailable"))?;
+    let mut request = Request::new(request);
+    request.metadata_mut().insert(
+        LARGE_INVENTORY,
+        tonic::metadata::MetadataValue::from_static(LARGE_INVENTORY_VERSION),
+    );
+    let reply = client
+        .server_streaming(
+            request,
+            hyper::http::uri::PathAndQuery::from_static("/forge.migration.v1.Migration/ListCas"),
+            tonic_prost::ProstCodec::default(),
+        )
+        .await?;
+    if !Profile::Large.accepts(reply.metadata()) {
+        return Err(invalid());
+    }
+    let mut body = completion::body(reply)?;
+    let page = body
+        .message()
+        .await
+        .map_err(|_| invalid())?
+        .ok_or_else(invalid)?;
+    if body.message().await.map_err(|_| invalid())?.is_some()
+        || completion::finish(&mut body)
+            .await
+            .map_err(|_| invalid())?
+            .contains_key(LARGE_INVENTORY)
+    {
+        return Err(invalid());
+    }
+    Ok(page)
 }
 
 fn unavailable(error: &Status) -> bool {
@@ -39,8 +114,10 @@ pub(super) fn merge_pages(
     pages: [Option<ListResponse>; 3],
     after: Option<Key>,
     limit: usize,
+    profile: Profile,
 ) -> Result<Observation> {
     check_limit(limit)?;
+    let object_limit = profile.object_limit();
     let available = pages.each_ref().map(Option::is_some);
     if !available.contains(&true) {
         return Err("no owner inventory available".into());
@@ -58,8 +135,7 @@ pub(super) fn merge_pages(
                 .digest
                 .try_into()
                 .map_err(|_| "invalid migration digest")?;
-            if previous.is_some_and(|prev| prev >= key)
-                || !(1..=OBJECT_LIMIT as u64).contains(&entry.size)
+            if previous.is_some_and(|prev| prev >= key) || !(1..=object_limit).contains(&entry.size)
             {
                 return Err("invalid migration entry".into());
             }
@@ -105,6 +181,14 @@ mod tests {
     use super::*;
     use crate::wire::forge::migration::v1::Entry;
 
+    fn standard_pages(
+        pages: [Option<ListResponse>; 3],
+        after: Option<Key>,
+        limit: usize,
+    ) -> Result<Observation> {
+        merge_pages(pages, after, limit, Profile::Standard)
+    }
+
     fn key(number: u16) -> Key {
         let mut key = [0; 32];
         key[..2].copy_from_slice(&number.to_be_bytes());
@@ -126,12 +210,12 @@ mod tests {
 
     #[test]
     fn observed_empty_page_is_evidence_but_all_unavailable_is_an_error() {
-        assert!(merge_pages([None, None, None], None, 32).is_err());
-        let empty = merge_pages([None, Some(source(&[], false)), None], None, 32).unwrap();
+        assert!(standard_pages([None, None, None], None, 32).is_err());
+        let empty = standard_pages([None, Some(source(&[], false)), None], None, 32).unwrap();
         assert!(empty.rows.is_empty());
         assert_eq!(empty.available, [false, true, false]);
         assert!(!empty.more);
-        let row = merge_pages(
+        let row = standard_pages(
             [None, Some(source(&[], false)), Some(source(&[9], false))],
             None,
             32,
@@ -139,6 +223,21 @@ mod tests {
         .unwrap();
         assert_eq!(row.rows, [(key(9), 10, [None, Some(false), Some(true)])]);
         assert!(!row.more);
+    }
+
+    #[test]
+    fn ordinary_merge_still_refuses_any_entry_above_16_mib() {
+        let mut answer = source(&[3], false);
+        answer.entries[0].size = (16 << 20) + 1;
+        assert!(
+            super::super::merge(
+                [answer.clone(), source(&[], false), source(&[], false)],
+                None,
+                32
+            )
+            .is_err()
+        );
+        assert!(standard_pages([None, Some(answer), None], None, 32).is_err());
     }
 
     #[test]
@@ -171,7 +270,7 @@ mod tests {
                             source(&rest[..rest.len().min(ROWS)], rest.len() > ROWS)
                         })
                     });
-                    let page = merge_pages(pages, after, limit).unwrap();
+                    let page = standard_pages(pages, after, limit).unwrap();
                     assert_eq!(page.available, available);
                     assert!((1..=limit).contains(&page.rows.len()));
                     assert_eq!(page.rows, expected[at..at + page.rows.len()]);
@@ -189,7 +288,7 @@ mod tests {
         let mut wrong_size = source(&[140], false);
         wrong_size.entries[0].size += 1;
         assert!(
-            merge_pages(
+            standard_pages(
                 [Some(source(&[2, 140], false)), None, Some(wrong_size)],
                 Some(key(1)),
                 1
@@ -204,7 +303,7 @@ mod tests {
             source(&[1], false),
         ] {
             assert!(
-                merge_pages(
+                standard_pages(
                     [Some(source(&full, true)), None, Some(malformed)],
                     Some(key(1)),
                     1
@@ -213,7 +312,7 @@ mod tests {
             );
         }
         for limit in [0, ROWS + 1] {
-            assert!(merge_pages([None, Some(source(&[], false)), None], None, limit).is_err());
+            assert!(standard_pages([None, Some(source(&[], false)), None], None, limit).is_err());
         }
     }
 

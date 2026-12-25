@@ -6,6 +6,7 @@ mod query;
 
 use super::{Cluster, Frontend, live, union};
 use crate::frontend::metrics_http::Rendered;
+use crate::migration::Profile;
 use hyper::StatusCode;
 use query::View;
 use serde_json::{Value, json};
@@ -81,7 +82,12 @@ impl Dashboard {
             unary: self.requests.clone(),
             ..member.clone()
         });
-        let page = union::observed(&peers, after, PAGE)
+        let profile = if cluster.spool.is_some() {
+            Profile::Large
+        } else {
+            Profile::Standard
+        };
+        let page = union::observed(&peers, after, PAGE, profile)
             .await
             .map_err(|_| BUSY)?;
         let next = page

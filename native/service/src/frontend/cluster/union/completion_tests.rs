@@ -38,6 +38,11 @@ enum Wire {
     InitialStatus(&'static str),
     ConflictingTrailers([&'static str; 2]),
     LateUnavailable,
+    Large {
+        headers: &'static [&'static str],
+        trailer: Option<&'static str>,
+        size: u64,
+    },
 }
 
 fn row(id: u8) -> ListResponse {
@@ -50,8 +55,8 @@ fn row(id: u8) -> ListResponse {
     }
 }
 
-fn message(id: u8) -> Frame<Bytes> {
-    let payload = row(id).encode_to_vec();
+fn message(row: ListResponse) -> Frame<Bytes> {
+    let payload = row.encode_to_vec();
     let mut bytes = vec![0]; // Uncompressed gRPC message flag.
     bytes.extend(u32::try_from(payload.len()).unwrap().to_be_bytes());
     bytes.extend(payload);
@@ -64,13 +69,17 @@ fn response(id: u8, wire: Wire) -> Response<Body> {
         // A genuine trailers-only status terminates the initial headers.
         return reply.header(STATUS, "14").body(Body::empty()).unwrap();
     }
-    let mut frames = vec![Ok::<_, Status>(message(id))];
+    let mut page = row(id);
+    if let Wire::Large { size, .. } = wire {
+        page.entries[0].size = size;
+    }
+    let mut frames = vec![Ok::<_, Status>(message(page))];
     let mut trailers = HeaderMap::new();
     trailers.insert(STATUS, HeaderValue::from_static("0"));
     match wire {
         Wire::Clean => (),
         Wire::Unavailable => unreachable!(),
-        Wire::ExtraMessage => frames.push(Ok(message(id + 90))),
+        Wire::ExtraMessage => frames.push(Ok(message(row(id + 90)))),
         Wire::InitialStatus(first) => {
             reply = reply.header(STATUS, first);
             let conflicting = if first == "0" { "14" } else { "0" };
@@ -82,6 +91,19 @@ fn response(id: u8, wire: Wire) -> Response<Body> {
         }
         Wire::LateUnavailable => {
             trailers.insert(STATUS, HeaderValue::from_static("14"));
+        }
+        Wire::Large {
+            headers, trailer, ..
+        } => {
+            for value in headers {
+                reply = reply.header("x-forge-large-inventory-v1", *value);
+            }
+            if let Some(value) = trailer {
+                trailers.insert(
+                    "x-forge-large-inventory-v1",
+                    HeaderValue::from_static(value),
+                );
+            }
         }
     }
     frames.push(Ok(Frame::trailers(trailers)));
@@ -118,6 +140,12 @@ impl Peer {
                             let mut pins = request.headers().get_all(REPLICA).iter();
                             assert_eq!(pins.next(), Some(&expected));
                             assert!(pins.next().is_none());
+                            let profile = request.headers().get_all("x-forge-large-inventory-v1");
+                            let mut profile = profile.iter();
+                            let expected = matches!(wire, Wire::Large { .. })
+                                .then(|| HeaderValue::from_static("1"));
+                            assert_eq!(profile.next(), expected.as_ref());
+                            assert!(profile.next().is_none());
                             let payload = Limited::new(request.into_body(), 1024)
                                 .collect()
                                 .await
@@ -157,7 +185,7 @@ async fn observe(middle: Wire) -> Result<Observation> {
         Peer::start(3, Wire::Clean).await,
     ];
     let frontends = peers.each_ref().map(|peer| peer.frontend.clone());
-    let page = timeout(WAIT, observed(&frontends, None, 32))
+    let page = timeout(WAIT, observed(&frontends, None, 32, Profile::Standard))
         .await
         .expect("observed page deadline");
     assert_eq!(
@@ -246,5 +274,43 @@ async fn observed_rejects_the_whole_page_on_ambiguous_completion() {
         };
         let status = error.downcast_ref::<Status>().expect("gRPC failure");
         assert_eq!(status.code(), Code::DataLoss, "{wire:?}: {status}");
+    }
+}
+
+#[tokio::test]
+async fn large_dashboard_requires_profile_evidence_and_bounds_size() {
+    for (headers, trailer, size, accepted) in [
+        (&["1"][..], None, (16 << 20) + 1, true),
+        (&["1"][..], None, 128 << 20, true),
+        (&["1"][..], None, (128 << 20) + 1, false),
+        (&[][..], None, 128, false),
+        (&["0"][..], None, 128, false),
+        (&["1", "1"][..], None, 128, false),
+        (&[][..], Some("1"), 128, false),
+        (&["1"][..], Some("1"), 128, false),
+    ] {
+        let wire = Wire::Large {
+            headers,
+            trailer,
+            size,
+        };
+        let peers = [
+            Peer::start(1, wire).await,
+            Peer::start(2, wire).await,
+            Peer::start(3, wire).await,
+        ];
+        let frontends = peers.each_ref().map(|peer| peer.frontend.clone());
+        let result = timeout(WAIT, observed(&frontends, None, 32, Profile::Large))
+            .await
+            .expect("large inventory deadline");
+        assert_eq!(
+            peers.each_ref().map(|peer| peer.calls.load(Relaxed)),
+            [1; 3]
+        );
+        assert_eq!(result.is_ok(), accepted, "{wire:?}: {result:?}");
+        if let Ok(result) = result {
+            assert_eq!(result.rows.len(), 3);
+            assert!(result.rows.iter().all(|row| row.1 == size));
+        }
     }
 }

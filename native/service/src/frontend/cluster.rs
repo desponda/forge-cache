@@ -272,6 +272,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         "FORGE_PREFILL_SOURCE",
         "FORGE_MIN_FREE_BYTES",
         "FORGE_LARGE_BLOBS",
+        "FORGE_LARGE_INVENTORY",
     ] {
         if std::env::var_os(key).is_some() {
             return Err(format!("{key} is unsupported on cluster routers").into());

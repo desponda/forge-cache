@@ -42,6 +42,21 @@ ordinary cluster profile, `cluster-current`, edges, shared-catalog
 routers, growth, and maintenance workflows do not support this
 placement.
 
+## Inspect large CAS metadata
+
+To enable the fixed authority's loopback CAS dashboard, add
+`FORGE_LARGE_INVENTORY=1` to each owner's large-profile startup command.
+Add `FORGE_CLUSTER_DASHBOARD=1` and `FORGE_INVENTORY_PORT=18080` to the
+authority command, using a free port distinct from the gRPC ports.
+Request `/api/cluster?group=0` on that HTTP listener.
+
+The dashboard accepts objects through 128 MiB from profile-confirmed,
+pinned owner pages. An unreachable owner supplies unknown copy status.
+A mismatched profile or malformed response fails the page. Listing
+uses index metadata. Check exact bytes through ByteStream for content
+integrity. Keep `FORGE_PREFILL_SOURCE` disabled and leave RAM and
+transfer configuration at the limits described below.
+
 ## Capacity and failure behavior
 
 - Budget **two anonymous scratch files of up to 128 MiB each** per
