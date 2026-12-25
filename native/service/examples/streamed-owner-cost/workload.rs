@@ -18,13 +18,14 @@ pub const RPC_LIMIT: Duration = Duration::from_secs(35);
 pub struct Blob {
     pub size: usize,
     pub hash: String,
+    variant: u64,
 }
 
 // Counter-based SplitMix64 permits independent generation from any byte offset.
 // The key varies with the declared size, so the cases have distinct prefixes.
-fn fill(size: usize, mut offset: usize, mut output: &mut [u8]) {
+fn fill(size: usize, variant: u64, mut offset: usize, mut output: &mut [u8]) {
     while !output.is_empty() {
-        let mut word = (SEED ^ (size as u64).rotate_left(32))
+        let mut word = (SEED ^ (size as u64).rotate_left(32) ^ variant)
             .wrapping_add((offset as u64 / 8 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
         word = (word ^ (word >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         word = (word ^ (word >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -39,16 +40,21 @@ fn fill(size: usize, mut offset: usize, mut output: &mut [u8]) {
 
 impl Blob {
     pub fn new(size: usize) -> Self {
+        Self::variant(size, 0)
+    }
+
+    pub fn variant(size: usize, variant: u64) -> Self {
         let mut hash = Sha256::new();
         let mut buffer = [0; MAX_READ_FRAME];
         for offset in (0..size).step_by(buffer.len()) {
             let used = buffer.len().min(size - offset);
-            fill(size, offset, &mut buffer[..used]);
+            fill(size, variant, offset, &mut buffer[..used]);
             hash.update(&buffer[..used]);
         }
         Self {
             size,
             hash: format!("{:x}", hash.finalize()),
+            variant,
         }
     }
 
@@ -65,8 +71,9 @@ impl Blob {
         format!("uploads/{session}/{}", self.read_name())
     }
 
-    fn frames(&self, session: &str) -> impl Iterator<Item = WriteRequest> + use<> {
+    pub(super) fn frames(&self, session: &str) -> impl Iterator<Item = WriteRequest> + use<> {
         let size = self.size;
+        let variant = self.variant;
         let mut name = self.write_name(session);
         let mut offset = 0;
         let mut fragments = FRAGMENTS.into_iter().cycle();
@@ -76,7 +83,7 @@ impl Blob {
             }
             let len = fragments.next().unwrap().min(size - offset);
             let mut data = vec![0; len];
-            fill(size, offset, &mut data);
+            fill(size, variant, offset, &mut data);
             let frame = WriteRequest {
                 resource_name: std::mem::take(&mut name),
                 write_offset: offset as i64,
@@ -109,8 +116,16 @@ impl Blob {
     }
 
     pub async fn upload(&self, client: &mut Client, session: &str) -> Result<usize> {
+        self.upload_frames(client, self.frames(session)).await
+    }
+
+    pub(super) async fn upload_frames(
+        &self,
+        client: &mut Client,
+        frames: impl Iterator<Item = WriteRequest> + Send + 'static,
+    ) -> Result<usize> {
         let reply = client
-            .write(request(tokio_stream::iter(self.frames(session))))
+            .write(request(tokio_stream::iter(frames)))
             .await?
             .into_inner();
         if reply.committed_size != self.size as i64 {
@@ -137,7 +152,7 @@ impl Blob {
             if len == 0 || len > expected.len() || len > range.end - at {
                 return Err(format!("invalid read frame of {len} bytes at {at}").into());
             }
-            fill(self.size, at, &mut expected[..len]);
+            fill(self.size, self.variant, at, &mut expected[..len]);
             if frame.data.as_ref() != &expected[..len] {
                 return Err(format!("payload mismatch in frame at {at}").into());
             }
@@ -190,10 +205,25 @@ mod tests {
     #[test]
     fn unaligned_slice_matches_versioned_fixture() {
         let mut bytes = [0; 13];
-        fill(1024, 5, &mut bytes);
+        fill(1024, 0, 5, &mut bytes);
         assert_eq!(
             bytes,
             [110, 170, 74, 92, 246, 95, 125, 157, 93, 172, 34, 217, 33]
         );
+    }
+
+    #[test]
+    fn disjoint_fixture_matches_independent_digest() {
+        let fixture = Blob::variant(4096, 31);
+        assert_eq!(
+            fixture.hash,
+            "430a5d3cb5e1826a8094046797ead6215c1f8d7facc73506cee03a30dc44c744"
+        );
+        assert_ne!(fixture.hash, Blob::new(4096).hash);
+        let payload: Vec<_> = fixture
+            .frames("check")
+            .flat_map(|frame| frame.data)
+            .collect();
+        assert_eq!(format!("{:x}", Sha256::digest(payload)), fixture.hash);
     }
 }

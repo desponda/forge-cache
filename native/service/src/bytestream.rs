@@ -3,7 +3,7 @@ use crate::wire::google::bytestream::{
     WriteResponse, byte_stream_server::ByteStream,
 };
 use crate::{Cache, api, parse, storage_error};
-use forge_service::store::OBJECT_LIMIT;
+use forge_service::store::{BatchInput, OBJECT_LIMIT};
 use prost::bytes::Bytes;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -235,17 +235,40 @@ impl ByteStream for Cache {
         let mut permit = Some(transfer(&self.transfers, &self.transfer_waiters).await?);
         let staging = self.staging.as_ref().map(|budget| (budget, &mut permit));
         let upload = receive(request.into_inner(), staging).await?;
+        let standard = self.standard_store;
+        let updates = self.updates.clone();
+        let (cancel, _alive) = tokio::sync::oneshot::channel::<()>();
         self.run(move |store| {
             let _hold = permit;
-            let mut db = store
-                .write()
-                .map_err(|_| Status::internal("store unavailable"))?;
+            let lock = || {
+                store
+                    .write()
+                    .map_err(|_| Status::internal("store unavailable"))
+            };
             let size = match upload {
                 Upload::Buffered(key, _, bytes) => {
-                    db.put(key, &bytes).map_err(storage_error)?;
-                    bytes.len() as u64
+                    let size = bytes.len() as u64;
+                    let mut input = BatchInput::new(key, bytes);
+                    if standard {
+                        // Hash in the bounded worker before acquiring the writer.
+                        // Admission keeps reserve and stored-data error precedence.
+                        input.prevalidate();
+                    }
+                    if standard && size <= crate::BATCH {
+                        updates.submit_stream(store, input, cancel)?;
+                    } else {
+                        let mut db = lock()?;
+                        if let crate::Backend::Standard(owner) = &mut *db {
+                            owner.put_input(&input).map_err(storage_error)?;
+                        } else {
+                            let (key, bytes) = input.as_pair();
+                            db.put(key, bytes).map_err(storage_error)?;
+                        }
+                    }
+                    size
                 }
                 Upload::Staged(prepared) => {
+                    let mut db = lock()?;
                     let crate::Backend::Standard(owner) = &mut *db else {
                         return Err(Status::internal("large owner policy changed"));
                     };

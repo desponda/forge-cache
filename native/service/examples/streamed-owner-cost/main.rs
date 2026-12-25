@@ -2,7 +2,13 @@
 #![forbid(unsafe_code)]
 
 #[cfg(target_os = "linux")]
+mod audit_fresh;
+#[cfg(target_os = "linux")]
 mod block;
+#[cfg(target_os = "linux")]
+mod duplicate;
+#[cfg(target_os = "linux")]
+mod fresh;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)] // Reuse bounded process supervision and private trial directories.
 #[path = "../ram-load/local.rs"]

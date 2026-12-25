@@ -75,6 +75,20 @@ impl Block {
 pub(super) struct Snapshot([u64; FIELDS]);
 
 impl Snapshot {
+    pub(super) fn from_json(value: &Value) -> Result<Self> {
+        let fields = value.as_array().ok_or("expected a block stat array")?;
+        if fields.len() != FIELDS {
+            return Err("expected the 17-counter block stat format".into());
+        }
+        let mut counters = [0; FIELDS];
+        for (slot, field) in counters.iter_mut().zip(fields) {
+            *slot = field
+                .as_u64()
+                .ok_or("invalid unsigned block stat counter")?;
+        }
+        Ok(Self(counters))
+    }
+
     fn read(input: impl Read) -> Result<Self> {
         let mut text = String::new();
         input.take(MAX_SAMPLE + 1).read_to_string(&mut text)?;
@@ -96,7 +110,7 @@ impl Snapshot {
         Ok(Self(counters))
     }
 
-    fn since(self, before: Self) -> Result<Value> {
+    pub(super) fn since(self, before: Self) -> Result<Value> {
         let mut deltas = [0; FIELDS];
         for (index, delta) in deltas.iter_mut().enumerate() {
             if index != IN_FLIGHT {
