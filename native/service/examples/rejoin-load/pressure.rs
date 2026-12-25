@@ -272,7 +272,7 @@ async fn verify_foreground(
     Ok(copies)
 }
 
-pub(super) async fn run(binary: &Path) -> Result<()> {
+pub(super) async fn run(binary: &Path, local_verify: bool) -> Result<()> {
     let [corpus, ..] = traffic::corpus(BACKLOG * 2)?;
     let backlog: Vec<_> = corpus
         .iter()
@@ -296,7 +296,7 @@ pub(super) async fn run(binary: &Path) -> Result<()> {
         json!({
             "type":"workload", "name":"forge-rejoin-pressure-v1", "binarySha256":local::binary_hash(binary)?,
             "workloadSha256":format!("{:x}", hash.finalize()), "host":local::machine(),
-            "backlogEntries":BACKLOG, "backlogObjectBytes":BYTES, "authorityWriters":WRITERS,
+            "backlogEntries":BACKLOG, "backlogObjectBytes":BYTES, "authorityWriters":WRITERS, "localVerify":local_verify,
             "authorityObjectBytes":PAYLOAD, "maxWritesPerWriter":MAX_PER_WRITER,
             "frameBytes":FRAME, "frameIntervalMs":PACE.as_millis(), "windowMs":WINDOW.as_millis(),
         })
@@ -309,7 +309,7 @@ pub(super) async fn run(binary: &Path) -> Result<()> {
         authority,
         edges,
         metrics,
-    } = Trial::start(binary, true).await?;
+    } = Trial::start(binary, true, local_verify).await?;
     let address = metrics.ok_or("missing authority metrics address")?;
     let edge_clients = warmed_clients(&edges, &corpus[..2]).await?;
     let mut down = owners[RETURNING_OWNER].take().unwrap();
@@ -354,7 +354,7 @@ pub(super) async fn run(binary: &Path) -> Result<()> {
     owners[RETURNING_OWNER] = Some(
         timeout(
             Duration::from_secs(3),
-            owner(binary, &root, &paths[RETURNING_OWNER], port),
+            owner(binary, &root, &paths[RETURNING_OWNER], port, local_verify),
         )
         .await??,
     );

@@ -415,20 +415,34 @@ mod tests {
         assert_eq!(proc_kib("VmRSS: 1 MiB\n", "VmRSS:"), None);
     }
 
+    const HOLD_CHILD: &str = "FORGE_TEST_RAM_LOAD_HOLD_CHILD";
+    const CHILD_READY: &str = "held-child.ready";
+
     #[test]
+    #[ignore = "launched by the cleanup tests"]
     fn held_child() {
-        if env::var_os("FORGE_TEST_RAM_LOAD_HOLD_CHILD").is_some() {
-            std::thread::sleep(Duration::from_secs(30));
+        if env::var_os(HOLD_CHILD).is_none() {
+            return;
         }
+        std::fs::File::create_new(CHILD_READY).unwrap();
+        // The parent keeps stdin open without writing. If the parent goes
+        // away, EOF lets this fixture exit without an orphaned sleeper.
+        let _ = io::stdin().read(&mut [0]).unwrap();
     }
 
-    #[tokio::test]
-    async fn cleanup_reaps_a_running_child_before_removing_its_directory() {
+    fn running_child() -> (Server, PathBuf) {
         let dir = Arc::new(TrialDir::new().unwrap());
         let path = dir.0.clone();
+        let marker = path.join(CHILD_READY);
+        // This file is included at different nesting levels by the examples.
+        // Libtest's exact name excludes the crate name from module_path!().
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let name = format!("{module}::held_child");
         let child = Command::new(env::current_exe().unwrap())
-            .args(["--exact", "local::tests::held_child"])
-            .env("FORGE_TEST_RAM_LOAD_HOLD_CHILD", "1")
+            .args(["--ignored", "--exact", &name])
+            .current_dir(&path)
+            .env(HOLD_CHILD, "1")
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
@@ -436,7 +450,24 @@ mod tests {
             process: child,
             dir,
         };
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        while !marker.try_exists().unwrap() {
+            server
+                .running()
+                .expect("fixture child exited before readiness");
+            assert!(
+                Instant::now() < deadline,
+                "fixture child readiness timed out"
+            );
+            std::thread::sleep(REAP_POLL);
+        }
         server.running().unwrap();
+        (server, path)
+    }
+
+    #[tokio::test]
+    async fn cleanup_reaps_a_running_child_before_removing_its_directory() {
+        let (server, path) = running_child();
         assert!(path.is_dir());
         timeout(REAP_TIMEOUT + DROP_TIMEOUT, server.stop())
             .await
@@ -447,18 +478,7 @@ mod tests {
 
     #[test]
     fn cancelled_trial_drop_reaps_a_child_within_its_fallback_budget() {
-        let dir = Arc::new(TrialDir::new().unwrap());
-        let path = dir.0.clone();
-        let child = Command::new(env::current_exe().unwrap())
-            .args(["--exact", "local::tests::held_child"])
-            .env("FORGE_TEST_RAM_LOAD_HOLD_CHILD", "1")
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        let server = Server {
-            process: child,
-            dir,
-        };
+        let (server, path) = running_child();
         let start = Instant::now();
         drop(server);
         assert!(start.elapsed() < REAP_TIMEOUT);

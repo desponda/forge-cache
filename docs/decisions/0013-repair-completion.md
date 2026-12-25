@@ -2,7 +2,7 @@
 
 Repair previously retained a second full payload while checking other owners. It also committed a separate index transaction for every repaired digest. Neither is required by the immutable store contract.
 
-Keep the first healthy payload under one transfer permit. Stream every subsequent copy and destination readback through full digest and length verification without retaining the payload. Check all assigned owners before writing to any missing owner. This removes one full-size buffer and transfer permit per active repair. It does not reduce transferred bytes. Keep one job active and use the foreground admission rule below.
+Keep the first healthy payload under one transfer permit. By default stream every subsequent copy and destination readback through full digest and length verification without retaining the payload. The authority can opt into [fresh local checks](0011-owner-verification.md#automatic-repair) for these steps. Check all assigned owners before writing to any missing owner. This removes one full-size buffer and transfer permit per active repair. Streaming mode still transfers all verified bytes. Keep one job active and use the foreground admission rule below.
 
 The worker accumulates only successful digest and length pairs within the current page of at most 16 jobs. Retire those pairs in a single immediate transaction. Reject contradictory lengths and abort the entire transaction on any invalid row. Keep failed or skipped jobs in the ledger. Increment completion counters only after commit. Concurrent submissions for the same immutable digest cannot invalidate copies already verified under the current placement.
 
