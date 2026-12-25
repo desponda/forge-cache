@@ -275,6 +275,165 @@ probe_receipt() {
         fail "missing or inconsistent probe summary in $1"
 }
 
+snapshot_config() {
+    launch "$1" 8192 /host/etcdctl --endpoints=http://127.0.0.1:19201 \
+        --dial-timeout=1s --command-timeout=3s --write-out=json \
+        get /forge/v1/config --consistency=l --limit=2
+    complete "$1" 5 8192
+    config_row=$(awk '
+        NR == 1 && /"count":[[:space:]]*1[,}]/ && !/"more":[[:space:]]*true/ {
+            pattern = "\"value\"[[:space:]]*:[[:space:]]*\"[A-Za-z0-9+/=]+\""
+            if (!match($0, pattern)) next
+            field = substr($0, RSTART, RLENGTH)
+            if (substr($0, RSTART + RLENGTH) ~ pattern) next
+            sub(/^[^:]*:[[:space:]]*"/, "", field)
+            sub(/"$/, "", field)
+            value = field
+            pattern = "\"mod_revision\"[[:space:]]*:[[:space:]]*[1-9][0-9]*[,}]"
+            if (!match($0, pattern)) next
+            field = substr($0, RSTART, RLENGTH)
+            if (substr($0, RSTART + RLENGTH) ~ pattern) next
+            sub(/^[^:]*:[[:space:]]*/, "", field)
+            sub(/[,}]$/, "", field)
+            if (length(field) <= 15) revision = field
+        }
+        END { if (NR != 1 || value == "" || revision == "") exit 1; print value, revision }
+    ' "$out/$1.out") || fail "expected one linearizable CONFIG row at $1"
+    printf '%s' "${config_row% *}" | base64 -d >"$out/$1.bin" ||
+        fail "invalid CONFIG value at $1"
+    [ -s "$out/$1.bin" ] && [ "$(wc -c <"$out/$1.bin")" -le 4096 ] ||
+        fail "invalid CONFIG size at $1"
+    printf '%s\n' "${config_row##* }" >"$out/$1.revision"
+}
+
+# Canonical v1 bootstrap and one-append route records. Positions below are
+# zero-based bytes. Check the outer seal and base fingerprint before accepting
+# placement-order pins. The independent auditor can replay the nested maps.
+record_hex() {
+    od -An -v -tx1 "$1" | tr -d ' \n'
+}
+
+check_seal() {
+    body_hash=$(head -c "$2" "$1" | sha256sum) || fail "cannot hash $1"
+    [ "${body_hash%% *}" = "$3" ] || fail "invalid CONFIG checksum at $1"
+}
+
+bootstrap_pins() {
+    [ -f "$config" ] && [ ! -L "$config" ] && [ "$(wc -c <"$config")" -eq 205 ] ||
+        fail 'invalid initial CONFIG size'
+    bootstrap_hex=$(record_hex "$config") || fail 'cannot read bootstrap config'
+    printf '%s\n' "$bootstrap_hex" | awk '
+        function at(off, len) { return substr($0, 2 * off + 1, 2 * len) }
+        length($0) == 410 && at(0, 24) == "666f7267652d636174616c6f672d636f6e6669672d763100" &&
+        at(32, 8) == "0100000000000000" && at(70, 1) == "01" &&
+        at(71, 2) == "9d4a" && at(105, 2) == "9e4a" && at(139, 2) == "9f4a" {
+            printf "\"%s\",\"%s\",\"%s\"\n", at(73, 32), at(107, 32), at(141, 32)
+            print at(173, 32)
+            valid = 1
+        }
+        END { exit !valid }
+    ' >"$out/bootstrap.pins" || fail 'invalid initial CONFIG envelope'
+    check_seal "$config" 173 "$(tail -n 1 "$out/bootstrap.pins")"
+    base=$(sha256sum "$config") || fail 'cannot hash bootstrap CONFIG'
+    base=${base%% *}
+}
+
+route_pins() {
+    route_hex=$(record_hex "$out/$1.bin") || fail "cannot read CONFIG at $1"
+    printf '%s\n' "$route_hex" | awk -v phase="$2" -v base="$base" '
+        function at(off, len) { return substr($0, 2 * off + 1, 2 * len) }
+        {
+            if (at(0, 24) != "666f7267652d636174616c6f672d726f757465732d763100" || at(24, 32) != base)
+                exit 1
+            if (phase == "pending") {
+                if (length($0) != 1006 || at(56, 4) != "99000201" ||
+                    at(60, 17) != "666f7267652d6d656d626572732d763100" || at(77, 8) != "0100000000000000")
+                    exit 1
+                start = 213
+                if (at(85, 96) != at(start + 34, 96)) exit 1
+            } else {
+                if (phase != "committed" || length($0) != 700 || at(56, 4) != "02010000")
+                    exit 1
+                start = 60
+            }
+            if (at(start, 17) != "666f7267652d6d656d626572732d763200" ||
+                at(start + 17, 8) != "0200000000000000" || at(start + 25, 1) != "01" ||
+                at(start + 26, 8) != "a04aa14aa24a0100")
+                exit 1
+            for (i = 0; i < 6; i++) {
+                pin = at(start + 34 + i * 32, 32)
+                if (pin !~ /[1-9a-f]/ || seen[pin]++) exit 1
+                printf "\"%s\"%s", pin, (i % 3 == 2 ? "\n" : ",")
+            }
+            print at(length($0) / 2 - 32, 32)
+            valid = 1
+        }
+        END { exit !valid }
+    ' >"$out/$1.pins" || fail "bad $2 placement or pin roster at $1"
+    case "$2" in pending) body=471;; committed) body=318;; esac
+    check_seal "$out/$1.bin" "$body" "$(tail -n 1 "$out/$1.pins")"
+    [ "$(head -n 1 "$out/$1.pins")" = "$(head -n 1 "$out/bootstrap.pins")" ] ||
+        fail "original owner pins changed at $1"
+}
+
+direct_probe() {
+    launch "$1" 4096 /host/quorum-growth-probe direct "$source_triple" "$target_triple" 1 "$2" "$3"
+    complete "$1" 120 4096
+    direct_receipt "$1" "$2" "$3" "$4" route-committed
+    mv "$out/$1.out" "$out/$1.jsonl"
+    mark "direct_complete role=$1 first=$2 count=$3 moved=$4 copies=$((3 * $3))"
+}
+
+direct_receipt() {
+    [ "$(line_count "$out/$1.out")" -eq 1 ] || fail "expected one direct receipt for $1"
+    old_ids=$(sed -n '1p' "$out/$5.pins")
+    new_ids=$(sed -n '2p' "$out/$5.pins")
+    grep -F '"schema":"forge-quorum-growth-probe-v1"' "$out/$1.out" |
+        grep -F '"event":"summary"' | grep -F '"mode":"direct"' | grep -F '"passed":true' |
+        grep -F "\"old_ports\":[$source_triple]" | grep -F "\"new_ports\":[$target_triple]" |
+        grep -F "\"old_owner_ids\":[$old_ids]" | grep -F "\"new_owner_ids\":[$new_ids]" |
+        grep -E '"weight":1[,}]' |
+        grep -E "\"first\":$2[,}]" | grep -E "\"last\":$(($2 + $3 - 1))[,}]" |
+        grep -E "\"count\":$3[,}]" | grep -E "\"verified_items\":$3[,}]" |
+        grep -E "\"moved_items\":$4[,}]" | grep -E "\"verified_copies\":$((3 * $3))[,}]" |
+        grep -E "\"verified_bytes\":$((3 * $3 * 131072))[,}]" >/dev/null ||
+        fail "direct receipt disagrees with CONFIG pins or expected coverage for $1"
+}
+
+require_pending() {
+    cmp -s "$out/route-pending.bin" "$out/$1.bin" &&
+        cmp -s "$out/route-pending.revision" "$out/$1.revision" ||
+        fail "expected the original pending placement at $1"
+}
+
+observe_copy() {
+    # ID 44 is the first moving seed by digest order in the fixed corpus.
+    copy_end=$(seconds)
+    copy_end=$((copy_end + 25))
+    copy_attempt=0
+    while running grow; do
+        copy_attempt=$((copy_attempt + 1))
+        copy_job=copy-start-$copy_attempt
+        launch "$copy_job" 4096 /host/quorum-growth-probe direct "$source_triple" "$target_triple" 1 44 1
+        collect "$copy_job" 6 4096
+        if [ "$collected" -eq 0 ]; then
+            direct_receipt "$copy_job" 44 1 1 route-pending
+            mv "$out/$copy_job.out" "$out/copy-start.jsonl"
+            snapshot_config route-copying
+            require_pending route-copying
+            mark 'growth_copy_verified id=44 copies=3'
+            return
+        fi
+        [ "$collected" -eq 1 ] && [ ! -s "$out/$copy_job.out" ] &&
+            grep -Eq '^direct ID 44 group 1: owner 1910[456] BatchReadBlobs item status 5: ' "$out/$copy_job.err" ||
+            fail "unexpected copy probe failure for $copy_job"
+        [ "$(seconds)" -lt "$copy_end" ] && [ "$copy_attempt" -lt 40 ] ||
+            fail 'moving seed did not reach the target before the copy-start deadline'
+        sleep .1
+    done
+    fail 'growth exited before a moving seed was verified on every target'
+}
+
 line_count() {
     lines=$(wc -l <"$1") || return 1
     printf '%s\n' "$((lines + 0))"
@@ -284,13 +443,36 @@ line_count() {
 # acknowledgements and exact opposite-router reads. The offline Rust audit
 # checks the full JSONL. This gate selects one causal witness for the runner.
 witness_after() {
-    awk -v fence="$2" -v first="$3" -v last="$4" '
+    awk -v fence="$2" -v first="$3" -v last="$4" -v a="$router_a" -v b="$router_b" '
+        function number(key, pattern, token) {
+            pattern = "\"" key "\":[0-9]+[,}]"
+            if (!match($0, pattern)) return -1
+            token = substr($0, RSTART + length(key) + 3, RLENGTH - length(key) - 4)
+            return token + 0
+        }
+        function hash( token) {
+            if (!match($0, /"sha256":"[0-9a-f]+"/)) return ""
+            token = substr($0, RSTART + 10, RLENGTH - 11)
+            return length(token) == 64 ? token : ""
+        }
         NR > fence && /"schema":"forge-quorum-growth-probe-v1"/ && /}$/ {
-            if (!match($0, /"id":[0-9]+[,}]/)) next
-            id = substr($0, RSTART + 5, RLENGTH - 6) + 0
+            id = number("id")
             if (id < first || id > last) next
-            if ($0 ~ /"event":"traffic_begin"/) began[id] = 1
-            if ($0 ~ /"event":"traffic_verified"/ && began[id]) {
+            writer = (id % 2 == 0 ? a : b)
+            reader = (id % 2 == 0 ? b : a)
+            sha = hash()
+            if (sha == "" || number("write_port") != writer || number("read_port") != reader ||
+                number("size_bytes") != 131072) next
+            if ($0 ~ /"event":"traffic_begin"/ && number("begin_us") >= 0) {
+                began[id] = number("begin_us")
+                digests[id] = sha
+            }
+            start = number("write_start_us")
+            cas = number("cas_ack_us")
+            action = number("action_ack_us")
+            verified = number("verified_us")
+            if ($0 ~ /"event":"traffic_verified"/ && id in began && sha == digests[id] &&
+                began[id] <= start && start <= cas && cas <= action && action <= verified) {
                 print id
                 found = 1
                 exit
@@ -303,6 +485,7 @@ start_voters
 start_owners
 launch init 4096 /host/forge-service quorum-init "$config" "$voters" "$source_triple"
 complete init 30 4096
+bootstrap_pins
 start_router router-a-initial "$router_a"
 start_router router-b-initial "$router_b"
 probe seed seed 0 160
@@ -310,28 +493,34 @@ probe verify-seed verify 0 160
 
 launch prepare 4096 /host/forge-service quorum-prepare "$config" 1 1 "$target_triple"
 complete prepare 30 4096
+snapshot_config route-pending
+route_pins route-pending pending
 mark 'prepared generation=1 weight=1'
 stop_server router-a-initial KILL 137
 start_router router-a-pending "$router_a"
 probe verify-pending verify 0 160
 
-launch traffic 131072 /host/quorum-growth-probe traffic "$router_a" "$router_b" 160 95
-preflight_end=$(seconds)
-preflight_end=$((preflight_end + 30))
-until grep -q '"event":"traffic_begin"' "$out/traffic.out"; do
-    running traffic || fail 'traffic exited before its first operation'
-    [ "$(seconds)" -lt "$preflight_end" ] || fail 'traffic preflight deadline'
-    sleep .05
+for slot in 4 5 6; do
+    segment=/data/owner-$slot/payload.v1.seg
+    [ -f "$segment" ] && [ ! -L "$segment" ] && [ ! -s "$segment" ] ||
+        fail "target owner $slot has bytes before growth"
 done
 launch grow 16384 env FORGE_PREFILL_MIB_PER_SECOND=4 /host/forge-service \
     quorum-grow "$config" 1 1 "$target_triple"
-running grow || fail 'growth exited before the overlap fence'
-grow_fence=$(line_count "$out/traffic.out")
+grow_fence=0
 mark "growth_started traffic_fence=$grow_fence"
+observe_copy
+launch traffic 131072 /host/quorum-growth-probe traffic "$router_a" "$router_b" 160 95
 witness_end=$(seconds)
 witness_end=$((witness_end + 30))
 while running grow; do
-    if overlap=$(witness_after "$out/traffic.out" "$grow_fence" 160 254) && running grow; then
+    if [ -f "$out/traffic.out" ] && overlap=$(witness_after "$out/traffic.out" "$grow_fence" 160 254); then
+        # The lookup starts after the acknowledged item and opposite-router
+        # receipt are visible. An unchanged pending route proves the CAS
+        # placement commit had not happened yet, even if the worker was
+        # still running after committing.
+        snapshot_config route-overlap
+        require_pending route-overlap
         mark "growth_overlap id=$overlap"
         break
     fi
@@ -342,6 +531,12 @@ done
 [ -n "${overlap:-}" ] && grep -q ' growth_overlap id=' "$out/timeline" ||
     fail 'no complete foreground operation observed while growth was running'
 complete grow 120 16384
+snapshot_config route-committed
+route_pins route-committed committed
+[ "$(cat "$out/route-committed.revision")" -gt "$(cat "$out/route-pending.revision")" ] ||
+    fail 'the committed route did not advance past its durable prepare'
+[ "$(sed -n '1,2p' "$out/route-pending.pins")" = "$(sed -n '1,2p' "$out/route-committed.pins")" ] ||
+    fail 'the committed pins disagree with the prepared roster'
 grow_success_fence=$(line_count "$out/traffic.out")
 mark "growth_committed traffic_fence=$grow_success_fence"
 
@@ -367,6 +562,15 @@ complete repeat 30 4096
 refusal wrong-triple 1 "$other_triple"
 refusal wrong-weight 2 "$target_triple"
 probe verify-final verify 0 256
+snapshot_config route-final
+cmp -s "$out/route-final.bin" "$out/route-committed.bin" &&
+    cmp -s "$out/route-final.revision" "$out/route-committed.revision" ||
+    fail 'replay or refusal changed the committed route'
+# Expected moved counts are fixed by the versioned guest-load-v1 corpus and
+# the independent [1,1] placement. Audit each cohort on all active replicas.
+direct_probe direct-seed 0 160 84
+direct_probe direct-traffic 160 95 43
+direct_probe direct-after 255 1 1
 
 stop_server router-a-reopen TERM 0
 stop_server router-b-reopen TERM 0
