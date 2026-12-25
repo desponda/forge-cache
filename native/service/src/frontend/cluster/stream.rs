@@ -8,7 +8,7 @@ use crate::frontend::{
     Frontend, OWNER_TIMEOUT,
     completion::{self, after_evidence},
     forward_until, ram,
-    stream::{Upload, frames},
+    stream::{Upload, frames, owner_write_status},
 };
 use crate::wire::google::bytestream::{
     QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse, WriteRequest,
@@ -299,8 +299,7 @@ impl Cluster {
         serial: bool,
     ) -> Result<bool, Status> {
         let query = async move |channel: crate::frontend::RequestChannel| {
-            let mut client = ByteStreamClient::new(channel).max_decoding_message_size(128);
-            let call = client.query_write_status(request.clone());
+            let call = owner_write_status(channel, request.clone());
             let reply = forward_until(call, Instant::now() + PEER_TIMEOUT)
                 .await?
                 .into_inner();
