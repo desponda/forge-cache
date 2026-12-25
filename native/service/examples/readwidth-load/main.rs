@@ -8,6 +8,9 @@ mod local;
 #[path = "../group-load/measure.rs"]
 mod measure;
 
+mod mixed;
+mod restart;
+mod verdict;
 mod workload;
 mod codec {
     pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
@@ -36,7 +39,7 @@ use wire::build::bazel::remote::execution::v2 as api;
 use workload::{Fixture, HITS, ITEMS, SEED, Shape, TRACE_ROWS, Trace};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const USAGE: &str = "readwidth-load FORGE_SERVICE [--quick] [--on-first]";
+const USAGE: &str = "readwidth-load FORGE_SERVICE [--quick] [--on-first] [--restart]";
 const RUN_LIMIT: Duration = Duration::from_secs(55);
 const PHASE_LIMIT: Duration = Duration::from_secs(8);
 const OWNER_LIMIT: usize = 8 << 20;
@@ -46,6 +49,7 @@ struct Options {
     bytes: usize,
     calls: usize,
     on_first: bool,
+    restart: bool,
 }
 
 impl Options {
@@ -59,6 +63,7 @@ impl Options {
             bytes: 32 << 10,
             calls: 32,
             on_first: false,
+            restart: false,
         };
         for arg in args {
             match arg.to_str().ok_or(USAGE)? {
@@ -67,6 +72,7 @@ impl Options {
                     result.calls = 8;
                 }
                 "--on-first" => result.on_first = true,
+                "--restart" => result.restart = true,
                 _ => return Err(USAGE.into()),
             }
         }
@@ -174,6 +180,7 @@ async fn topology(
     let root = Arc::new(TrialDir::new()?);
     let mut owners = Vec::new();
     let mut triples = Vec::new();
+    let mut paths = Vec::new();
     for group in 0..groups {
         let mut ports = Vec::with_capacity(3);
         for member in 0..3 {
@@ -181,7 +188,8 @@ async fn topology(
             let dir = root.0.join(&role);
             fs::create_dir(&dir)?;
             let mut command = options.command(&root.0);
-            command.arg(dir).arg("0");
+            command.arg(&dir).arg("0");
+            paths.push(dir);
             let node = start(command, &root, role).await?;
             fixture
                 .seed(&mut workload::connect(node.address).await?, groups, group)
@@ -244,10 +252,14 @@ async fn topology(
         node.server.running()?;
         node.server.stop().await?;
     }
+    println!("{}", verdict::verify(&paths)?);
     Ok(passed)
 }
 
 async fn run(options: &Options) -> Result<()> {
+    if options.restart {
+        return restart::run(&options.binary, options.calls == 8, options.on_first).await;
+    }
     let fixture = Fixture::build(options.bytes)?;
     let traces = [
         (Shape::Unique, Arc::new(fixture.trace(Shape::Unique))),

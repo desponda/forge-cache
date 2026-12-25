@@ -4,6 +4,10 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+[Mixed restart traffic](READWIDTH_RESTART.md) exposed starvation of batch updates under parallel reads. Bounded waiting restored all 128 calls in six local trials with higher read p99. Measure sustained contention, larger writes and default serial behavior before rollout.
+
+[Owner-local automatic repair](REPAIR_COST.md) halved loopback bytes in two five-pair trials. Measure CPU and disk reads on persistent owners before enabling the option broadly.
+
 [Foreground repair](REJOIN_PRESSURE.md) cleared all 96 obligations during two paced uploads in each of six local runs. Median paired foreground p99 increased by 4.6 ms. Measure sustained backlog and per-device bandwidth on persistent volumes. Three or more continuously occupied slots can still prevent progress.
 
 [Repair isolation](REJOIN_ISOLATION.md) exercises two groups losing one member each and returning separately. Measure persistent-volume recovery under sustained foreground writes and delays during active transfers next.

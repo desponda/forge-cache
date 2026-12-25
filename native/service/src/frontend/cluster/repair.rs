@@ -14,7 +14,7 @@ pub(super) async fn repair(
 ) -> Result<usize, Status> {
     let first = &peers[0];
     let permit = transfer(&first.transfers, &first.transfer_waiters).await?;
-    copy_verified(peers, key, size, permit).await
+    copy_verified(peers, key, size, permit, false).await
 }
 
 /// Reserve one buffer only when at least one more slot is available.
@@ -30,6 +30,7 @@ pub(super) async fn copy_verified(
     key: [u8; 32],
     size: u64,
     permit: OwnedSemaphorePermit,
+    local_verify: bool,
 ) -> Result<usize, Status> {
     if size > OBJECT_LIMIT as u64 {
         return Err(Status::invalid_argument("blob exceeds owner limit"));
@@ -41,8 +42,10 @@ pub(super) async fn copy_verified(
     // Finish validation before dispatching any write. A transport failure
     // or corrupt copy must be investigated separately from absent data.
     for peer in peers {
+        // A receipt can confirm a replica but can never supply bytes.
+        // Stream through the first complete source even in local mode.
         let result = if source.is_some() {
-            check_peer(peer, key, size).await
+            check_peer(peer, key, size, local_verify).await
         } else {
             read_peer(peer, key, size, &mut bytes).await
         };
@@ -60,7 +63,7 @@ pub(super) async fn copy_verified(
     let name = format!("uploads/repair/{}", blob_name(key, size));
     for peer in &missing {
         write_peer(peer, name.clone(), &payload).await?;
-        check_peer(peer, key, size).await?;
+        check_peer(peer, key, size, local_verify).await?;
     }
     Ok(missing.len())
 }

@@ -11,7 +11,7 @@ use tonic::Status;
 pub(super) enum WaveKind {
     Upload,
     Lookup,
-    AdmittedLookup(tokio::time::Instant),
+    AdmittedUnary(tokio::time::Instant),
 }
 
 impl WaveKind {
@@ -23,9 +23,9 @@ impl WaveKind {
         if let Ok(slot) = pool.clone().try_acquire_owned() {
             return Ok(slot);
         }
-        // Only already-admitted lookup requests wait. All groups and
+        // Only already-admitted unary requests wait. All groups and
         // members share one deadline, including the serial fallback.
-        let Self::AdmittedLookup(deadline) = self else {
+        let Self::AdmittedUnary(deadline) = self else {
             return Err(Status::resource_exhausted(busy));
         };
         tokio::time::timeout_at(deadline, pool.clone().acquire_owned())
@@ -137,14 +137,14 @@ impl Cluster {
     ) -> Result<[Option<T>; 3], Status> {
         let peers = &self.shards[group];
         let (common, busy) = match kind {
-            WaveKind::Lookup | WaveKind::AdmittedLookup(_) => {
+            WaveKind::Lookup | WaveKind::AdmittedUnary(_) => {
                 (&peers[0].unary, "owner unary queue full")
             }
             WaveKind::Upload => (&peers[0].upload_bodies, "owner upload queue full"),
         };
         let parallel = self.waves.as_ref().and_then(|pools| {
             let budget = match kind {
-                WaveKind::Lookup | WaveKind::AdmittedLookup(_) => &pools.lookup,
+                WaveKind::Lookup | WaveKind::AdmittedUnary(_) => &pools.lookup,
                 WaveKind::Upload => &pools.upload,
             };
             // Reserve before dispatch. Cancellation can leave older HTTP/2

@@ -41,11 +41,16 @@ pub(super) async fn read_peer(
 }
 
 // Repair needs the entire first good copy for redistribution. Subsequent
-// replicas and readbacks need only a complete, freshly verified stream.
-pub(super) async fn check_peer(peer: &Frontend, key: [u8; 32], size: u64) -> Result<(), Status> {
+// replicas and readbacks still require fresh whole-object verification.
+pub(super) async fn check_peer(
+    peer: &Frontend,
+    key: [u8; 32],
+    size: u64,
+    local_verify: bool,
+) -> Result<(), Status> {
     read_attempt(
         peer,
-        &Plan::verify_only(key, size, false),
+        &Plan::verify_only(key, size, local_verify),
         &mut Vec::new(),
         None,
     )
@@ -137,6 +142,9 @@ async fn read_attempt(
     bytes: &mut Vec<u8>,
     first_budget: Option<Duration>,
 ) -> Result<ReadAttempt, Status> {
+    if plan.at_owner {
+        return verify_at_owner(peer, plan).await;
+    }
     let now = Instant::now();
     let cutoff = first_budget.map(|budget| now + budget);
     let call = fetch(peer, plan, bytes, cutoff);
@@ -275,9 +283,6 @@ impl Cluster {
             metrics.peers[member].read_attempts.add(1);
         }
         let peer = &self.shards[group][member];
-        if plan.at_owner {
-            return verify_at_owner(peer, plan).await;
-        }
         read_attempt(peer, plan, bytes, first_budget).await
     }
 
