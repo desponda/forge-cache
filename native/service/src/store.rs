@@ -67,6 +67,7 @@ mod debt;
 #[path = "store/tests/failed_sync.rs"]
 mod failed_sync;
 mod large_put;
+mod large_read;
 mod member;
 mod placement;
 mod presence;
@@ -75,6 +76,7 @@ mod range_tests;
 mod retention;
 mod retention_metrics;
 pub use debt::{RepairCount, RepairReader, RepairSnapshot};
+pub use large_read::LargeRead;
 pub use presence::PresenceIndex;
 mod space;
 pub use retention::{RetainingStore, RetentionPolicy, RetentionResult};
