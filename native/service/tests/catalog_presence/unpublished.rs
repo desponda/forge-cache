@@ -135,7 +135,7 @@ pub(super) async fn verify(
             .expect("all pinned owners are healthy")
             .into_inner()
             .missing_blob_digests,
-        [blob.clone()]
+        std::slice::from_ref(&blob)
     );
     assert_eq!(
         stream

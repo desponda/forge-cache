@@ -51,7 +51,8 @@ do not tune the catalog, which has fixed limits of 65,536 blob receipts,
 bytes in total. Keep owner strict-reopen settings in the owner environment.
 `CONFIG` is specific to the quorum commands. The local `cluster`,
 `cluster-current`, edge, growth and repair commands use a separate local
-`ACTION_DIR` layout.
+`ACTION_DIR` layout. See [shared metadata](QUORUM.md) for the visibility
+contract, fixed placement limits and fault drills.
 
 ## Storage owner and router action store
 

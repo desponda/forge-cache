@@ -42,7 +42,7 @@ struct Tools {
 
 fn invocation(args: impl IntoIterator<Item = OsString>) -> Result<([PathBuf; 4], bool)> {
     let mut args = args.into_iter();
-    let mut paths = [const { PathBuf::new() }; 4];
+    let mut paths: [PathBuf; 4] = Default::default();
     for path in &mut paths {
         *path = args
             .next()
@@ -116,10 +116,10 @@ impl Root {
 
 impl Drop for Root {
     fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.0) {
-            if error.kind() != io::ErrorKind::NotFound {
-                eprintln!("quorum-drill: cleanup {}: {error}", self.0.display());
-            }
+        if let Err(error) = fs::remove_dir_all(&self.0)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("quorum-drill: cleanup {}: {error}", self.0.display());
         }
     }
 }
@@ -357,12 +357,12 @@ impl Drill<'_> {
         drop(reservation);
         self.fleet.start(slot, name, command, true)?;
         let port = self.fleet.readiness(slot, READY)?;
-        if let Some(expected) = fixed_port {
-            if port != expected {
-                return Err(invalid(format!(
-                    "{name} reopened on {port}, expected {expected}"
-                )));
-            }
+        if let Some(expected) = fixed_port
+            && port != expected
+        {
+            return Err(invalid(format!(
+                "{name} reopened on {port}, expected {expected}"
+            )));
         }
         if !owns_listener(self.fleet.pid(slot)?, port)? {
             return Err(invalid(format!(

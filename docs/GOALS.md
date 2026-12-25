@@ -4,6 +4,12 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+The [shared catalog](QUORUM.md) now exercises independent action writers
+and metadata recovery on a fixed placement. The seven-guest run recovered
+24 records after reboot and agreed on eight conflicting updates. Keep the
+live expansion and two-ack profiles separate. Next measure catalog cost and
+failure behavior under concurrent load before joining these capabilities.
+
 [Live capacity expansion](LIVE_GROWTH.md) keeps a strict authority serving through two consecutive weighted appends on loopback. The [Linux tests](VERIFICATION.md#live-capacity-expansion) also cover interrupted copying, late writes and reopening the latest generation. Two-copy mode now covers rollback on destination loss, generation-fenced retirement and new-group repair across a router restart. [Live edges](EDGE.md#live-edges) follow appends without a stopped cutover. Measure read throughput and metadata contention while the authority handles writes and temporary fallback. Exercise concurrent cold edges, offline replacement, full-volume errors and independent host loss.
 
 A [seven-guest persistent-volume trial](GUEST_EXPANSION.md) added one triple during foreground reads and writes, reopened the committed layout and directly verified 2,832 copies across six owners. A fresh router read all 336 moved keys while the original three storage services stayed offline. All seven guests shared one physical host. Next qualify repeated appends and simultaneous failure during sustained foreground traffic on persistent volumes.

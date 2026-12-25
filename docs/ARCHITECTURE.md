@@ -1,5 +1,13 @@
 # Architecture
 
+The [shared catalog](QUORUM.md) is an alternative authority for fixed triples.
+Routers share CAS publication receipts, encoded action results and accounting
+in a dedicated three-voter etcd cluster. Owners still hold the bytes. New
+receipts require all three owners and a conditional catalog transaction.
+Metadata read pages and publication pages are individually consistent.
+[Decision 0018](decisions/0018-shared-catalog.md) explains concurrent writers,
+ambiguous commits and the limits on combining this with live growth.
+
 For large artifacts a [dedicated Linux owner](decisions/0017-large-owner.md)
 can stage uploads to a private scratch file, verify content before publication
 and stream reads with a bounded chunk window. This profile uses a distinct

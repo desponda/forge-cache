@@ -1,5 +1,14 @@
 # Production requirements
 
+The [quorum lab](QUORUM.md) demonstrates metadata process replacement and
+recovery on a single machine. A production claim requires independent
+physical failure domains, concurrent foreground writes through loss and
+rejoin, bounded log and database growth, catalog backup and restore, pressure
+on the shared usage record, and agreement after a topology change. Include
+network, log, database and stranded owner bytes in amplification results.
+Test a client endpoint failover. Two running router processes alone do not
+establish client availability.
+
 The [128 MiB dedicated owner](LARGE_OBJECTS.md) isolates scratch space,
 append recovery and verified range reads on one filesystem. Before extending
 the envelope to a cluster, test concurrent transfers against a hard memory

@@ -1,5 +1,16 @@
 # Verification and benchmark protocol
 
+## Shared metadata
+
+Use the [catalog checks and recovery commands](QUORUM.md#reproduce) for
+the fixed three-voter profile. CI runs the in-process transaction fixtures,
+real router and owner tests, guest configuration refusals, evidence readers
+and offline process scripts. The process drill additionally needs local
+etcd and etcdctl binaries. The [guest trial](../test/guest/quorum/GUEST.md)
+requires a separate disposable environment and preserved volumes. Keep
+the operator, process and guest results separate.
+
+
 Run the [isolated guest protocol](GUEST_DISKS.md) for persistent disk, unavailable owner and independent replica checks. On Linux from the repository root, run the guest-lab CI command:
 
 ```sh
