@@ -48,15 +48,19 @@ pub const IO: [&str; 7] = [
 pub type Counters = [u64; IO.len()];
 type BlockRow = [u64; 17];
 
+#[derive(PartialEq, Eq)]
 pub struct Phase {
     pub name: &'static str,
     pub elapsed: u64,
     pub io: Option<Counters>,
+    rss_kib: [u64; 2],
+    lifetime_hwm_kib: [u64; 2],
 }
 
 pub struct Case {
     pub raw: Value,
     pub phases: Vec<Phase>,
+    setup_ns: [u64; 4],
 }
 
 pub struct Trial {
@@ -82,13 +86,17 @@ impl Trial {
                 .all(|(a, b)| a.raw["filesystem_type"] == b.raw["filesystem_type"])
     }
 
-    pub fn is_duplicate(&self, other: &Self) -> bool {
-        self.header == other.header
-            && self
-                .cases
-                .iter()
-                .map(|item| &item.raw)
-                .eq(other.cases.iter().map(|item| &item.raw))
+    /// The workload and environment have already been matched. Compare
+    /// only parsed measurements, so relabeling a sample cannot make it new.
+    pub fn repeats_measurements(&self, other: &Self) -> bool {
+        self.cases
+            .iter()
+            .zip(&other.cases)
+            .any(|(a, b)| a.setup_ns == b.setup_ns && a.phases == b.phases)
+    }
+
+    pub fn has_block_window(&self) -> bool {
+        self.block.is_some()
     }
 
     pub fn raw(&self) -> Value {
@@ -190,13 +198,14 @@ fn case(raw: Value, name: &str) -> Result<Case> {
     if !raw["filesystem_type"].is_i64() {
         return Err("invalid filesystem_type".into());
     }
-    for key in [
+    let mut setup_ns = [0; 4];
+    for (elapsed, key) in setup_ns.iter_mut().zip([
         "fixture_hash_ns",
         "initial_start_ns",
         "stop_reap_ns",
         "strict_start_ns",
-    ] {
-        positive(&raw, key)?;
+    ]) {
+        *elapsed = positive(&raw, key)?;
     }
     let values = raw["phases"]
         .as_array()
@@ -215,7 +224,11 @@ fn case(raw: Value, name: &str) -> Result<Case> {
                 .map_err(|err| format!("{name}/{phase}: {err}").into())
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(Case { raw, phases })
+    Ok(Case {
+        raw,
+        phases,
+        setup_ns,
+    })
 }
 
 fn validate_phase(
@@ -241,10 +254,12 @@ fn validate_phase(
     }
     let hwm_before = positive(owner, "lifetime_hwm_before_kib")?;
     let hwm_after = positive(owner, "lifetime_hwm_after_kib")?;
+    let rss_before = positive(owner, "rss_before_kib")?;
+    let rss_after = positive(owner, "rss_after_kib")?;
     if hwm_before < *last_hwm
         || hwm_after < hwm_before
-        || positive(owner, "rss_before_kib")? > hwm_before
-        || positive(owner, "rss_after_kib")? > hwm_after
+        || rss_before > hwm_before
+        || rss_after > hwm_after
     {
         return Err("inconsistent phase RSS or process lifetime high-water mark".into());
     }
@@ -259,7 +274,13 @@ fn validate_phase(
             Some(values)
         }
     };
-    Ok(Phase { name, elapsed, io })
+    Ok(Phase {
+        name,
+        elapsed,
+        io,
+        rss_kib: [rss_before, rss_after],
+        lifetime_hwm_kib: [hwm_before, hwm_after],
+    })
 }
 
 fn block_row<'a>(fields: impl Iterator<Item = &'a str>) -> Option<BlockRow> {

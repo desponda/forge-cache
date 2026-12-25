@@ -65,18 +65,29 @@ fn compare(trials: &[Trial]) -> Result<Value> {
         }
         if trials[..index]
             .iter()
-            .any(|prior| prior.is_duplicate(trial))
+            .any(|prior| prior.repeats_measurements(trial))
         {
-            return Err(format!("trial {} repeats an earlier report", index + 1).into());
+            return Err(format!(
+                "trial {} repeats an earlier report's case measurements",
+                index + 1
+            )
+            .into());
         }
     }
 
-    let pairs: Vec<_> = trials
+    let pairs = trials
         .as_chunks::<2>()
         .0
         .iter()
         .enumerate()
         .map(|(index, [base, new])| {
+            if base.has_block_window() != new.has_block_window() {
+                return Err(format!(
+                    "pair {} requires a guest block-stat window on both arms or neither",
+                    index + 1
+                )
+                .into());
+            }
             let deltas: Vec<_> = base
                 .cases
                 .iter()
@@ -97,14 +108,14 @@ fn compare(trials: &[Trial]) -> Result<Value> {
                     json!({"case": a.raw["case"], "candidate_minus_baseline": phases})
                 })
                 .collect();
-            json!({
+            Ok(json!({
                 "pair": index + 1,
                 "baseline": base.raw(),
                 "candidate": new.raw(),
                 "deltas": deltas,
-            })
+            }))
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     Ok(json!({"report": "large-trials-v1", "pairs": pairs}))
 }
 

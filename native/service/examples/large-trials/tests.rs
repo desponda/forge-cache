@@ -186,3 +186,124 @@ fn keeps_guest_block_accounting_separate_and_validates_source() {
         assert!(report::parse(capture(BLOCK_BEFORE, &after).as_bytes()).is_err());
     }
 }
+
+#[test]
+fn rejects_recycled_case_measurements_with_a_different_service_or_extra_fields() {
+    let error = compare(&[parsed('a', 40), parsed('b', 40)]).unwrap_err();
+    assert!(
+        error.to_string().contains("repeats an earlier report"),
+        "{error}"
+    );
+
+    let mut copied = records('a', 40);
+    copied[0]["note"] = json!("new header metadata");
+    copied[1]["result"]["note"] = json!("new case metadata");
+    copied[1]["result"]["phases"][0]["owner"]["proc_io_delta"]["note"] = json!(10);
+    let recycled = report::parse(log(copied, "FORGE_VM_EXIT=0").as_bytes()).unwrap();
+    let error =
+        compare(&[parsed('a', 40), parsed('b', 50), recycled, parsed('b', 55)]).unwrap_err();
+    assert!(
+        error.to_string().contains("repeats an earlier report"),
+        "{error}"
+    );
+}
+
+#[test]
+fn equal_elapsed_phases_can_have_distinct_validated_case_measurements() {
+    for (field, value) in [
+        ("/result/initial_start_ns", 41),
+        ("/result/phases/0/owner/rss_after_kib", 7101),
+        ("/result/phases/0/owner/proc_io_delta/wchar", SIZE + 1),
+    ] {
+        let mut records = records('b', 40);
+        *records[1].pointer_mut(field).unwrap() = json!(value);
+        let different = report::parse(log(records, "FORGE_VM_EXIT=0").as_bytes()).unwrap();
+        assert!(compare(&[parsed('a', 40), different]).is_ok(), "{field}");
+    }
+}
+
+#[test]
+fn requires_both_or_neither_device_windows_in_each_pair() {
+    let with_window = |service, elapsed| {
+        let [header, case] = records(service, elapsed);
+        let log = format!("{BLOCK_BEFORE}\n{header}\n{case}\n{BLOCK_AFTER}\nFORGE_VM_EXIT=0\n");
+        report::parse(log.as_bytes()).unwrap()
+    };
+    for trials in [
+        [with_window('a', 40), parsed('b', 50)],
+        [parsed('a', 40), with_window('b', 50)],
+    ] {
+        let error = compare(&trials).unwrap_err();
+        assert!(error.to_string().contains("block-stat window"), "{error}");
+    }
+
+    let comparison = compare(&[
+        with_window('a', 40),
+        with_window('b', 50),
+        parsed('a', 41),
+        parsed('b', 51),
+    ])
+    .unwrap();
+    for arm in ["baseline", "candidate"] {
+        let first = &comparison["pairs"][0][arm]["guest_block_accounting"];
+        assert_eq!(first["guest_write_bytes"], 473_392 * 512);
+        assert!(comparison["pairs"][1][arm]["guest_block_accounting"].is_null());
+    }
+}
+
+#[test]
+fn rejects_a_recycled_case_inside_an_otherwise_distinct_full_trial() {
+    use std::fmt::Write;
+    let full_trial = |service, time, large_time| {
+        let [mut header, large] = records(service, large_time);
+        header["cases"] = json!(["16", "16+37", "64+37", "128"]);
+        let mut log = format!("{header}\n");
+        for (name, size, hash) in [
+            (
+                "16",
+                16_777_216,
+                "62516d4721593ce40ec2c9d51f2d72113d0a2d99f4afd492824b285cec333b98",
+            ),
+            (
+                "16+37",
+                16_777_253,
+                "db66761a9e7601ea3f485dfc83166672fe0b35c4e5b177d26bbd28c27932132e",
+            ),
+            (
+                "64+37",
+                67_108_901,
+                "d3666509dec8fa483edfc3d546735175ceff1951486ed6f06459ff7406d4747e",
+            ),
+        ] {
+            let [_, mut row] = records(service, time);
+            let case = &mut row["result"];
+            case["case"] = json!(name);
+            case["object_bytes"] = json!(size);
+            case["object_sha256"] = json!(hash);
+            if name == "16" {
+                case["object_path"] = json!("buffered");
+            }
+            case["range_offset"] = json!(size / 2 - 31);
+            for (i, phase) in case["phases"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .enumerate()
+            {
+                if i != 2 {
+                    phase["logical_bytes"] = json!(size);
+                }
+                phase["owner"]["segment_after_bytes"] = json!(size);
+                if i != 0 {
+                    phase["owner"]["segment_before_bytes"] = json!(size);
+                }
+            }
+            writeln!(log, "{row}").unwrap();
+        }
+        writeln!(log, "{large}\nFORGE_VM_EXIT=0").unwrap();
+        report::parse(log.as_bytes()).unwrap()
+    };
+    assert!(compare(&[full_trial('a', 40, 100), full_trial('b', 50, 101)]).is_ok());
+    let error = compare(&[full_trial('a', 40, 100), full_trial('b', 50, 100)]).unwrap_err();
+    assert!(error.to_string().contains("case measurements"), "{error}");
+}
