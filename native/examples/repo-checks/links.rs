@@ -204,7 +204,7 @@ pub(super) fn check(root: &Path) -> Result<String> {
 }
 
 #[cfg(test)]
-#[path = "../../../../tests/support/cas_dir.rs"]
+#[path = "../../tests/support/cas_dir.rs"]
 mod cas_dir;
 
 #[cfg(test)]

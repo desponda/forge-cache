@@ -1,4 +1,6 @@
-//! Repository contracts formerly checked by the standalone Node tools.
+//! Portable repository checks for Markdown, CLI examples and configuration.
+#![forbid(unsafe_code)]
+
 mod config;
 mod links;
 mod maintenance;
@@ -6,10 +8,12 @@ mod maintenance;
 use regex::Regex;
 use serde_json::Value;
 use std::{
+    env,
     ffi::OsString,
     fs::{self, File},
     io::Read,
     path::{Component, Path, PathBuf},
+    process::ExitCode,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -17,12 +21,22 @@ const MAX_INPUT: u64 = 2 << 20;
 const MAX_ENTRIES: usize = 8192;
 const MAX_DEPTH: usize = 32;
 
-pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
+fn main() -> ExitCode {
+    match run(env::args_os().skip(1)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
     let args: Vec<_> = args.take(3).collect();
     let root = match args.as_slice() {
-        [] => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        [] => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."),
         [flag, path] if flag == "--root" => path.into(),
-        _ => return Err("usage: forge-verify checks [--root CHECKOUT]".into()),
+        _ => return Err("usage: repo-checks [--root CHECKOUT]".into()),
     };
     let root = fs::canonicalize(&root)
         .map_err(|error| format!("open checkout {}: {error}", root.display()))?;

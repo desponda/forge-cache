@@ -1,4 +1,3 @@
-mod checks;
 mod context;
 #[cfg(target_os = "linux")]
 mod native_cli;
@@ -18,7 +17,6 @@ use std::{env, ffi::OsString, path::PathBuf, process::ExitCode, time::Duration};
 
 const USAGE: &str = "Usage: forge-verify context [--check-only] [--root CHECKOUT] [--ignore FILE] \
                      [--cargo EXECUTABLE] [--target TRIPLE] [--timeout SECONDS]\n       \
-                     forge-verify checks [--root CHECKOUT]\n       \
                      forge-verify native-cli FORGE_SERVICE\n       \
                      forge-verify native-config FORGE_SERVICE\n       \
                      forge-verify native-health FORGE_SERVICE";
@@ -103,10 +101,6 @@ impl Options {
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
     let result = match args.peek().and_then(|arg| arg.to_str()) {
-        Some("checks") => {
-            args.next();
-            Some(checks::run(args.by_ref()))
-        }
         Some("native-cli") => {
             args.next();
             #[cfg(target_os = "linux")]

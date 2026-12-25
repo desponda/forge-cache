@@ -32,6 +32,11 @@ jobs:
         run: npm ci --ignore-scripts
       - name: Capacity planning arithmetic
         run: cargo test --locked --manifest-path native/Cargo.toml --no-default-features --example capacity
+      - name: Repository documentation and configuration contracts
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --locked --offline --manifest-path native/Cargo.toml --no-default-features --example repo-checks
+          cargo run --locked --offline --manifest-path native/Cargo.toml --no-default-features --example repo-checks
       - name: Render the Kubernetes chart offline
         if: runner.os == 'Linux'
         run: |
@@ -64,7 +69,6 @@ jobs:
           cargo run --locked --offline --example dependency-check -- Cargo.toml
           cargo build --locked --offline --example bazel-evidence --example forge-verify
           target/debug/examples/forge-verify context --check-only
-          target/debug/examples/forge-verify checks
           python3 ../../scripts/check-build-context.py
           target/debug/examples/forge-verify native-config target/debug/forge-service
           node ../../scripts/native-mirror-metrics.mjs target/debug/forge-service

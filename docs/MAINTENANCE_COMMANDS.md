@@ -69,10 +69,10 @@ The checker reads this JSON inventory, confirms each usage clause still appears 
 
 ## Check the documented contract
 
-Run the repository-local checks without launching the service or contacting a cluster:
+Run the static checks from the repository root on macOS or Linux with the locked dependencies cached:
 
 ```sh
-cargo run --locked --manifest-path native/service/Cargo.toml --example forge-verify -- checks
+cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-features --example repo-checks
 ```
 
 It checks active operator guides, including the [live growth and restart examples](LIVE_GROWTH.md). Command names, aliases, and modes come from the inventory above. Historical verification transcripts and decision records are excluded. The checker includes offline fault cases for stale forms, missing or extra arguments, broken local paths, and accepted placeholders.

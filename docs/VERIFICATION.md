@@ -812,17 +812,17 @@ Mirror load v1 uses one 64 KiB digest, 24 warmups and 384 measured unary reads p
 
 ## Operator checks
 
-Run these commands from the repository root on Linux with the locked
-dependencies cached:
+Run the static checks from the repository root on macOS or Linux with
+the locked dependencies cached.
 
 ```sh
-cargo test --offline --locked --manifest-path native/service/Cargo.toml --example forge-verify
-cargo run --offline --locked --manifest-path native/service/Cargo.toml --example forge-verify -- checks
+cargo test --offline --locked --manifest-path native/Cargo.toml --no-default-features --example repo-checks
+cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-features --example repo-checks
 ```
 
-`checks` validates local Markdown targets and anchors, active maintenance
+`repo-checks` validates local Markdown targets and anchors, active maintenance
 commands and fixture paths, and the native configuration inventory.
-Use `checks --root CHECKOUT` to check a separate checkout. The
+Pass `-- --root CHECKOUT` to Cargo to check a separate checkout. The
 [executable contract check](CLI.md#executable-contract-check) is a distinct
 subcommand that runs synthetic loopback owners and stopped-store commands.
 
@@ -833,6 +833,7 @@ ignore patterns. Build the service image separately to verify Docker behavior.
 Build and run the binary-driven configuration and health fixtures with the default service build. Both generate their own fixture data in the local temporary directory.
 
 ```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml --example forge-verify
 CARGO_BUILD_JOBS=1 cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin=forge-service --example forge-verify
 native/service/target/debug/examples/forge-verify native-config native/service/target/debug/forge-service
 native/service/target/debug/examples/forge-verify native-health native/service/target/debug/forge-service

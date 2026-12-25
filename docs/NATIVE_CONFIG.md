@@ -72,10 +72,10 @@ Use [live growth](LIVE_GROWTH.md) with the default three acknowledgements and pi
 
 ## Check the reference and CLI contract
 
-Run the Rust repository checks from the repository root:
+Run the static checks from the repository root on macOS or Linux with the locked dependencies cached:
 
 ```sh
-cargo run --locked --manifest-path native/service/Cargo.toml --example forge-verify -- checks
+cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-features --example repo-checks
 ```
 
 It discovers production `FORGE_` names in Rust source, requires each supported setting in this reference, checks declared role rejection text and checks that the usage text retains its listed maintenance commands. Synthetic drift cases cover a new undocumented setting, test hooks, benchmark-only source paths, role error changes and a missing usage command.
