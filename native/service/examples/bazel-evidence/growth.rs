@@ -35,6 +35,7 @@ pub(crate) enum Phase {
     DegradedEdit,
     DegradedEditedWarm,
     RestartedWarm,
+    ReopenedWarm,
 }
 
 impl Phase {
@@ -46,6 +47,7 @@ impl Phase {
             Self::DegradedEdit => "growth-degraded-edit",
             Self::DegradedEditedWarm => "growth-degraded-edited-warm",
             Self::RestartedWarm => "growth-restarted-warm",
+            Self::ReopenedWarm => "growth-reopened-warm",
         }
     }
 

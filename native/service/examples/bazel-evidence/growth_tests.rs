@@ -186,6 +186,7 @@ fn six_growth_builds_use_literal_hit_and_miss_expectations() {
             &[][..],
         ),
         (Phase::RestartedWarm, "growth-restarted-warm", true, &[][..]),
+        (Phase::ReopenedWarm, "growth-reopened-warm", true, &[][..]),
     ] {
         assert_eq!(phase.name(), name);
         fixture.build(name, edited, misses);
@@ -200,6 +201,11 @@ fn six_growth_builds_use_literal_hit_and_miss_expectations() {
 #[test]
 fn growth_refuses_miss_corrupt_bytes_and_stale_output_tree() {
     let fixture = Fixture::new();
+    fixture.build("growth-reopened-warm", true, &["admin.sources"]);
+    reject(
+        Phase::ReopenedWarm.verify(&fixture.0),
+        "admin.sources: expected remote cache hit",
+    );
     let warm = fixture.build("growth-warm", false, &[]);
     let degraded = fixture.build("growth-degraded-warm", false, &["admin.bundle"]);
     reject(
