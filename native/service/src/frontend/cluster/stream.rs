@@ -315,7 +315,7 @@ impl Cluster {
         read_attempt(peer, plan, bytes, first_budget).await
     }
 
-    async fn stream_permit(&self) -> Result<OwnedSemaphorePermit, Status> {
+    pub(super) async fn stream_permit(&self) -> Result<OwnedSemaphorePermit, Status> {
         let pool = self.transport();
         transfer(&pool.transfers, &pool.transfer_waiters).await
     }

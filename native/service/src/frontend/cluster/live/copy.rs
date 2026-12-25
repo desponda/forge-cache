@@ -163,6 +163,45 @@ async fn reserve(slots: &Arc<Semaphore>) -> std::result::Result<OwnedSemaphorePe
     .map_err(|_| Status::resource_exhausted("live migration transfer budget saturated"))
 }
 
+// An output can sort after the current page, or belong to an upload
+// whose caller disconnected before the transition. A concurrent action
+// may only outlive the old layout once its dependencies are in both.
+pub(in crate::frontend::cluster) async fn stage_output(
+    source: &Cluster,
+    target: &Cluster,
+    key: Key,
+    size: u64,
+) -> std::result::Result<(), Status> {
+    let origin = source.shard(&key);
+    let dest = target.shard(&key);
+    if origin == dest {
+        return Ok(());
+    }
+    // Most new outputs were just written to both placements. Avoid
+    // materializing them again unless a target reports a real miss.
+    match target.verify_dependency(key, size, true).await {
+        Ok(false) => return Ok(()),
+        Ok(true) => {
+            return Err(Status::failed_precondition(
+                "live action requires every replica",
+            ));
+        }
+        Err(error) if error.code() == Code::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let permit = source.stream_permit().await?;
+    copy_object(
+        &source.shards[origin],
+        &target.shards[dest],
+        key,
+        size,
+        permit,
+        target.local_verify,
+    )
+    .await?;
+    Ok(())
+}
+
 async fn copy_object(
     sources: &[Frontend; 3],
     destinations: &[Frontend; 3],

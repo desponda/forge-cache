@@ -1,11 +1,13 @@
 //! Append a pinned triple while staying on the same RPC listener. The old
 //! route remains authoritative until destination-first writes and a complete
 //! inventory walk cover every key that will move.
+mod audit;
 mod control;
 mod copy;
 mod route;
 pub(crate) use control::grow_live;
 pub(super) use control::serve;
+pub(super) use copy::stage_output;
 pub(super) use route::{Route, Router};
 
 use super::{
@@ -191,7 +193,7 @@ impl State {
             _=client.read(&mut byte)=>Err("control connection closed or sent extra input".into()),
             result=migrate(&previous,&plan.route)=>result,
         };
-        let report = match copied {
+        let (report, actions) = match copied {
             Ok(report) => report,
             Err(error) => {
                 self.retired = Arc::downgrade(&self.router.swap(previous));
@@ -229,13 +231,13 @@ impl State {
         self.admission.replace_action_pin(pin);
         self.retired = Arc::downgrade(&self.router.swap(route));
         Ok(Ok(format!(
-            "generation={generation} scanned={} moved={} bytes={} writes={}",
+            "generation={generation} scanned={} moved={} bytes={} writes={} actions={actions}",
             report.scanned, report.moved, report.bytes, report.writes
         )))
     }
 }
 
-async fn migrate(previous: &Arc<Route>, next: &Route) -> Result<copy::Report> {
+async fn migrate(previous: &Arc<Route>, next: &Route) -> Result<(copy::Report, u64)> {
     // Every RPC admitted after the exchange uses the write bridge, including
     // requests on already established HTTP/2 connections. Only earlier
     // handlers need to drain before the first page.
@@ -246,5 +248,7 @@ async fn migrate(previous: &Arc<Route>, next: &Route) -> Result<copy::Report> {
     })
     .await
     .map_err(|_| "pre-transition RPCs did not drain")?;
-    copy::migrate(&previous.cluster, &next.cluster).await
+    let report = copy::migrate(&previous.cluster, &next.cluster).await?;
+    let actions = audit::verify(&next.cluster).await?;
+    Ok((report, actions))
 }

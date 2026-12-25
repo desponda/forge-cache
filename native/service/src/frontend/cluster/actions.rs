@@ -27,6 +27,9 @@ impl Cluster {
             if self.verify_dependency(key, size, publish).await? {
                 pending.push((key, size));
             }
+            if publish && let Some(target) = self.write_staging()? {
+                super::live::stage_output(self, target, key, size).await?;
+            }
         }
         self.record(pending).await
     }
