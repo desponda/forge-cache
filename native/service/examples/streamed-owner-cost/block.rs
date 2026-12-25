@@ -1,6 +1,9 @@
 //! Optional Linux whole-device observations around individual RPCs.
 //! Samples include other traffic on the same device. The observer issues no
 //! flush of its own, and delayed writeback can land outside the RPC window.
+//! The byte deltas use 512-byte accounting sectors. Guest flush completions
+//! can differ from application sync calls because the stack can merge flushes
+//! or use FUA. Neither counter establishes host writes or media persistence.
 
 use crate::Result;
 use rustix::fs::{Mode, OFlags, major, minor, open};
@@ -139,6 +142,41 @@ mod tests {
         let result = row(after_flush).since(row(before)).unwrap();
         assert_eq!(result["flushes_completed"], 2);
         assert_eq!(result["flush_ms"], 3);
+    }
+
+    #[test]
+    fn each_report_uses_its_own_window_and_keeps_the_raw_device_witness() {
+        let dir = crate::local::TrialDir::new().unwrap();
+        let observer = Block {
+            stat: dir.0.join("stat"),
+            name: "fixture-disk".to_owned(),
+            id: "252:0".to_owned(),
+        };
+        let sample = |row| fs::write(&observer.stat, row).unwrap();
+        sample("1 0 10 0 2 0 20 0 0 0 0 0 0 0 0 4 7\n");
+        let before = observer.capture().unwrap();
+        sample("2 0 13 0 3 0 28 0 1 0 0 0 0 0 0 5 9\n");
+        assert_eq!(
+            observer.finish(before).unwrap(),
+            json!({
+                "before": [1, 0, 10, 0, 2, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 4, 7],
+                "after": [2, 0, 13, 0, 3, 0, 28, 0, 1, 0, 0, 0, 0, 0, 0, 5, 9],
+                "device": "fixture-disk", "major_minor": "252:0",
+                "read_bytes": 1536, "write_bytes": 4096,
+                "flushes_completed": 1, "flush_ms": 2,
+            })
+        );
+
+        // Traffic between the two RPC windows must not be charged to either.
+        sample("3 0 113 0 4 0 128 0 0 0 0 0 0 0 0 15 19\n");
+        let before = observer.capture().unwrap();
+        sample("3 0 113 0 5 0 130 0 0 0 0 0 0 0 0 15 19\n");
+        let result = observer.finish(before).unwrap();
+        assert_eq!(result["read_bytes"], 0);
+        assert_eq!(result["write_bytes"], 1024);
+        assert_eq!(result["flushes_completed"], 0);
+        assert_eq!(result["before"][6], 128);
+        assert_eq!(result["after"][6], 130);
     }
 
     #[test]
