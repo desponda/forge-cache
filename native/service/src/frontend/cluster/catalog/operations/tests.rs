@@ -331,13 +331,30 @@ impl Ledger {
                     let RequestOp::Get(get) = op else {
                         unreachable!("validated read-only operation");
                     };
-                    let row = self.rows.get(&get.key).cloned();
-                    Reply {
-                        op: Some(ResponseOp::Read(Read {
+                    let result = if get.end.is_empty() {
+                        let row = self.rows.get(&get.key).cloned();
+                        Read {
                             count: i64::from(row.is_some()),
                             rows: row.into_iter().collect(),
                             more: false,
-                        })),
+                        }
+                    } else {
+                        // Model etcd's ascending half-open range. Count includes
+                        // the whole suffix, even though at most 64 rows are sent.
+                        assert!(self.two_copy && get.key.starts_with(FIXTURE_DEBT_PREFIX));
+                        assert_eq!(get.end, b"/forge/v1/d0");
+                        assert_eq!((get.limit, get.order), (64, 1));
+                        let suffix = self.rows.range(get.key..get.end);
+                        let count = suffix.clone().count() as i64;
+                        let rows = suffix.take(64).map(|(_, entry)| entry.clone()).collect();
+                        Read {
+                            count,
+                            rows,
+                            more: count > 64,
+                        }
+                    };
+                    Reply {
+                        op: Some(ResponseOp::Read(result)),
                     }
                 })
                 .collect()
@@ -1113,6 +1130,7 @@ mod boundary;
 mod expansion_race;
 mod growth;
 mod repair;
+mod repair_pages;
 mod scan;
 mod status;
 mod worker;
