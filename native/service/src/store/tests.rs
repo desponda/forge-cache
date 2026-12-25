@@ -697,6 +697,8 @@ mod failed_sync;
 mod gap;
 #[path = "tests/gap_group.rs"]
 mod gap_group;
+#[path = "tests/retained_refill.rs"]
+mod retained_refill;
 #[path = "tests/tracked_gap_fault.rs"]
 mod tracked_gap_fault;
 
@@ -966,6 +968,9 @@ fn failed_compaction_sync_recovers_one_complete_layout() {
 
 #[path = "tests/admission_fault.rs"]
 mod admission_fault;
+
+#[path = "tests/refill_work.rs"]
+mod refill_work;
 
 #[path = "tests/pressure.rs"]
 mod pressure;

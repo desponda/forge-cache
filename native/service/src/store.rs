@@ -64,11 +64,13 @@ fn action_usage(usage: &impl ReadableTable<u8, (u64, u64)>) -> io::Result<(u64, 
 mod debt;
 mod member;
 mod placement;
+mod presence;
 #[cfg(test)]
 mod range_tests;
 mod retention;
 mod retention_metrics;
 pub use debt::{RepairCount, RepairReader, RepairSnapshot};
+pub use presence::PresenceIndex;
 mod space;
 pub use retention::{RetainingStore, RetentionPolicy, RetentionResult};
 pub use retention_metrics::{RetentionCounters, RetentionMonitor};
@@ -126,6 +128,8 @@ pub struct Store {
     inventory_files: inventory::InventoryFiles,
     indexed_bytes: Option<u64>,
     owners: Option<Box<Owners>>,
+    #[cfg(test)]
+    input_work: replicas::InputWork,
 }
 
 impl Store {
@@ -260,6 +264,8 @@ impl Store {
             },
             indexed_bytes: None,
             owners: None,
+            #[cfg(test)]
+            input_work: replicas::InputWork::default(),
             verified: (0..4096).map(|_| Mutex::new(None)).collect(),
         })
     }
@@ -287,8 +293,12 @@ impl Store {
     /// The retaining owner uses this to finish an already admitted turn after
     /// committing a victim removal. Explicit offline reuse is maintenance.
     pub fn put_reusing_gap(&mut self, key: Key, data: &[u8]) -> io::Result<()> {
+        self.refill_gap((key, data))
+    }
+
+    fn refill_gap(&mut self, input: impl Input) -> io::Result<()> {
         let gap = self.owners.as_ref().and_then(|owners| owners.gap);
-        self.admit_storage(&[(key, data)], gap)?.remove(0)
+        self.admit_storage(&[input], gap)?.remove(0)
     }
 
     fn verify_reused(&self, hash: Key, part: &[u8], (offset, len): (u64, u32)) -> io::Result<()> {
@@ -371,7 +381,11 @@ impl Store {
             let mut manifest = Vec::new();
             'items: for item in items {
                 let (key, data) = item.object();
-                if !item.valid() {
+                #[cfg(test)]
+                let valid = item.valid_measured(&self.input_work);
+                #[cfg(not(test))]
+                let valid = item.valid();
+                if !valid {
                     results.push(Err(Error::new(
                         ErrorKind::InvalidInput,
                         "invalid object length or digest",
@@ -397,7 +411,11 @@ impl Store {
                 let mut unique_bytes = 0u64;
                 seen.clear();
                 manifest.clear();
-                for (hash, part) in item.chunks() {
+                #[cfg(test)]
+                let input_chunks = item.chunks_measured(&self.input_work);
+                #[cfg(not(test))]
+                let input_chunks = item.chunks();
+                for (hash, part) in input_chunks {
                     if next_parts >= self.max_parts.saturating_sub(actions) {
                         missing.truncate(start);
                         results.push(Err(full()));
@@ -623,22 +641,6 @@ impl Store {
             return Err(corrupt());
         }
         Ok(Some(data.to_vec()))
-    }
-
-    /// Metadata presence only. A successful get separately verifies content.
-    pub fn contains(&self, key: Key, size: u64) -> io::Result<bool> {
-        if size == 0 {
-            return Ok(key == digest(&[]));
-        }
-        if size > OBJECT_LIMIT as u64 {
-            return Ok(false);
-        }
-        let tx = self.index()?.begin_read().map_err(Error::other)?;
-        let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
-        Ok(objects
-            .get(&key)
-            .map_err(Error::other)?
-            .is_some_and(|o| u64::from(o.value().0) == size))
     }
 
     pub fn get(&self, key: Key, size: u64) -> io::Result<Option<Vec<u8>>> {

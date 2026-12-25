@@ -12,6 +12,10 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 [Repair isolation](REJOIN_ISOLATION.md) covers separately returning groups. In the [connected-stall trials](STALL_COST.md#six-local-pairs-before-the-final-helper-refinement), the unrelated group showed a committed repair before release in all six development-candidate runs. Rerun on the final scheduler, then measure repair and foreground latency under sustained load on persistent storage. Establish independent-host recovery once membership fencing and remote routing support it.
 
+[Retained refills](REFILL_COST.md) avoided repeated CDC and chunk hashing. Median paired time fell 12% for single and 13% for grouped successful replacements. [Mixed churn](RETENTION_COST.md) included higher batch p95, so verify tail costs on persistent storage before deployment.
+
+[Indexed growth](GROWTH_INDEX_COST.md) reduced median paired stopped time by 10% cold and 22% prefilled on a 32,768-object fixture. [Two-pass live staging](GROWTH_RESUME.md) verified the checkpoint, foreground progress and exact replicas after a planned stop. Measure longer persistent-device runs before changing growth defaults.
+
 [Shared replica preparation](REPLICA_LOAD.md) reduced median full stopped growth time by about 28% on ARM64 tmpfs. Measure persistent disks and foreground latency during live prefill before increasing transfer concurrency.
 
 [Parallel batch reads](READWIDTH_LOAD.md) verified all local workload calls with the opt-in enabled. Measure p99 and peak memory under simultaneous uploads and owner restarts before changing defaults.
