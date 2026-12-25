@@ -430,9 +430,11 @@ pins. Across both reopened routers, the audit verified 14 exact object
 reads, 14 completed upload-status replies and two seed action reads.
 All three voters returned, and the catalog had zero outstanding repair
 tickets.
-The [capture audit](../test/guest/quorum-growth/vm/OUTAGE.md#audit-the-capture)
-checks 20 distinct boot IDs and nine same-slot volume receipt pairs per
-order. The association of those pairs with the controller's timeline
-depends on the trusted launcher and the original capture. The trial used
-orderly shutdown before cold boot.
+The historical v1 captures check 20 distinct boot IDs and nine same-slot
+volume receipt pairs per order. The trial used orderly shutdown before
+cold boot. The association of those pairs with the controller's timeline
+depends on the original capture. For new runs, the
+[v2 capture audit](../test/guest/quorum-growth/vm/OUTAGE.md#audit-the-capture)
+requires the trusted launcher's live slot, disk attachment and outage
+observations.
 An independent-host outage during sustained foreground writes remains open.

@@ -87,7 +87,7 @@ pub(super) fn controller(fresh: &[&str], cold: &[&str]) -> Result<(String, Strin
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const FIRST: &str = "11111111-2222-4333-8444-555555555555";
@@ -99,7 +99,7 @@ mod tests {
         rows
     }
 
-    fn fixture(batch: bool) -> (Vec<String>, Vec<String>) {
+    pub(crate) fn fixture(batch: bool) -> (Vec<String>, Vec<String>) {
         let fresh = pending_fresh::tests::fixture(batch);
         let order = if batch {
             "guest-batch-first"

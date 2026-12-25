@@ -18,6 +18,8 @@ mod outage_role;
 mod pending;
 #[path = "quorum-guests/pending_fresh.rs"]
 mod pending_fresh;
+#[path = "quorum-guests/pending_host.rs"]
+mod pending_host;
 #[path = "quorum-guests/router.rs"]
 mod router;
 #[cfg(test)]
@@ -388,12 +390,13 @@ fn check(root: &Path) -> Result<Value> {
 
 fn run() -> Result<Value> {
     let mut args = std::env::args_os().skip(1);
-    let usage = "usage: quorum-guests [outage|pending|traffic] ROOT";
+    let usage = "usage: quorum-guests [outage|pending|pending-legacy|traffic] ROOT";
     let path = args.next().ok_or(usage)?;
     match (args.next(), args.next()) {
         (None, None) => check(Path::new(&path)),
         (Some(dir), None) if path == "outage" => outage::check(Path::new(&dir)),
-        (Some(dir), None) if path == "pending" => outage::pending(Path::new(&dir)),
+        (Some(dir), None) if path == "pending" => outage::pending(Path::new(&dir), true),
+        (Some(dir), None) if path == "pending-legacy" => outage::pending(Path::new(&dir), false),
         (Some(dir), None) if path == "traffic" => traffic::check(Path::new(&dir)),
         _ => Err(usage.into()),
     }

@@ -187,8 +187,9 @@ all ten volumes are then cold-booted on the same physical host.
 Use the build command in the [parent guide](../README.md)
 with `--features guest-lab` and the matching guest architecture. Reuse the
 [ten-guest topology](../README.md#ten-guest-topology), four binaries, and
-[fixed setup](#fixed-setup) above. The launcher must support the same
-readiness, outage and rejoin handshake and enforce a phase deadline.
+[fixed setup](#fixed-setup) above. Build the pending-loss launcher on an
+ARM64 macOS 14 or later host with the Swift toolchain and Apple
+Virtualization.framework. It uses three isolated socketpair LANs.
 Stage [pending-loss.sh](../pending-loss.sh) and
 [reopen-pending.sh](reopen-pending.sh) in addition to the scripts above.
 Keep [debt.sh](../debt.sh) on the cold share for its linearizable range checks.
@@ -221,15 +222,48 @@ ORDER=guest-batch-first  # Use guest-stream-first in a separate trial.
 )
 ```
 
+Build and sign the local lab executable from the repository root. Use an
+empty `ROOT/scale` path and stage this binary as `scale` in both phases.
+
+```sh
+swiftc -O -target arm64-apple-macos14 \
+  test/guest/quorum-growth/vm/host/main.swift \
+  test/guest/quorum-growth/vm/host/PendingEvidence.swift -o "$ROOT/scale"
+codesign --force -s - --entitlements test/guest/quorum-growth/vm/host/virtualization.plist "$ROOT/scale"
+install -m 0755 "$ROOT/scale" "$ROOT/fresh/scale"
+install -m 0755 "$ROOT/scale" "$ROOT/reopen/scale"
+```
+
 `outage-mode` is empty. `pending-order` contains exactly one
 newline-terminated mode. Both must be regular files. The control guest
 dispatches `sh /host/growth.sh "$ORDER"` on fresh boot and
-`sh /host/reopen.sh "$ORDER"` on cold boot. The host runs
-`(cd "$ROOT/fresh" && ./scale 3)` first. After all fresh roles and guests
-exit successfully, attach the exact retained disks to their original
-slots and run `(cd "$ROOT/reopen" && ./scale 3)`. Use the shutdown and
-`LAN` receipt rules above in both phases. The cold phase uses no
-outage handshake markers.
+`sh /host/reopen.sh "$ORDER"` on cold boot. Stage ten empty serial logs
+per phase. Leave `reopen/images` absent and keep `fresh/images` until
+both phases finish. Run the following in order.
+
+```sh
+(
+  set -eu
+  (cd "$ROOT/fresh" && ./scale 3 >host.log 2>host.err)
+  ln -s ../fresh/images "$ROOT/reopen/images"
+  (cd "$ROOT/reopen" && ./scale 3 >host.log 2>host.err)
+)
+```
+
+The cold phase attaches the original files in their original slots.
+Copies and APFS clones have different file identities and are refused.
+The launcher checks the fresh attachment receipts before cold boot.
+The cold phase uses no outage handshake markers.
+
+To check the launcher state machine on macOS with synthetic events and
+without starting guests, run the following from the repository root.
+
+```sh
+host_test=$(mktemp -d)
+swiftc test/guest/quorum-growth/vm/host/PendingEvidence.swift \
+  test/guest/quorum-growth/vm/host/PendingEvidenceTests.swift -o "$host_test/pending-host-tests"
+"$host_test/pending-host-tests"
+```
 
 ### Fresh and cold evidence
 
@@ -279,8 +313,7 @@ outage handshake markers.
 
 Retain `node1.log` through `node10.log` and `host.log` for each phase,
 the fresh control volume's `/data/catalog.conf` and `/data/evidence`,
-and the launcher version, binary hashes, image-to-slot map and outage
-handshake record. Keep
+and the launcher version, binary hashes and image-to-slot map. Keep
 both failed and successful captures. From the repository root on a Linux
 build host, run:
 
@@ -290,17 +323,28 @@ CARGO_BUILD_JOBS=1 cargo run --release --locked --offline \
 ```
 
 Audit each protocol order separately. Require exit zero, schema
-`forge-quorum-pending-guests-v1`, `unique_boots=20`,
-`matched_role_disks=9`, and an `audit.order` matching the marker. The
+`forge-quorum-pending-guests-v2`, `unique_boots=20`,
+`matched_role_disks=9`, `launcher_bound_slots=10`,
+`launcher_matched_disks=10`, `launcher_outage_witnesses=4`, and an
+`audit.order` matching the marker. The
 verifier binds the fresh timeline and exact probe receipts to the cold
 bootstrap, CONFIG revision, ordered pins, and copy checks. It also
 requires one bound switch receipt per network per phase with positive
-send counts and zero drops. The launcher supplies cross-guest ordering,
-image attachment and network isolation. Preserve its record of which
-role boot IDs witnessed each outage confirmation. The reader checks
-each role pair by slot and previous boot ID. A same-slot fresh and
-reopen role log pair from another trial can pass, so confirming those
-roles participated in this controller's run requires launcher provenance.
+send counts and zero drops. Before publishing `go`, the launcher records
+the phase, order and all ten boot IDs with the device and inode of each
+image file in slot order. Before confirming the three outage transitions,
+it records the two exact stop and two exact rejoin lines it observed.
+The reader compares these live host observations with the serial logs,
+checks the same ten file identities across both phases, and still
+requires the nine guest-written previous-boot receipts. Keep the original
+host stdout from the trusted launcher. The receipt checks establish
+consistency with that capture and assume its integrity.
+
+Use `pending-legacy` in place of `pending` solely for historical
+captures containing the three LAN rows per phase. The v1 result checks
+the guest receipts within each slot and cannot detect substitution of a
+complete same-slot log pair. Those captures do not establish launcher
+slot provenance.
 
 This profile exercises destination process loss before the copy worker
 claims the prepare, foreground abort and retry, and an orderly cold boot.

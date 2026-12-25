@@ -104,18 +104,16 @@ CARGO_BUILD_JOBS=1 cargo run --release --locked --offline \
   --manifest-path native/service/Cargo.toml --example quorum-guests -- pending "$PENDING_ROOT"
 ```
 
-Require schema `forge-quorum-pending-guests-v1`, 20 distinct boots, nine
+Require schema `forge-quorum-pending-guests-v2`, 20 distinct boots, nine
 matching owner and voter volume receipts, and the expected first
 protocol. Require one abort and zero outstanding repair tickets at cold
 reopen, and match the CONFIG bytes, revision and ordered owner pins
 across boots. Check seven objects, 21 destination copies, 14 routed
 reads, 14 completed write-status checks and two seed action reads in
-each cold audit. Retain both phases' serial and host logs, the launcher's
-slot-to-image map and the outage handshake record. The verifier checks
-each role's fresh and cold receipts as a pair. A matched role log pair
-from another trial can pass if substituted in the same slot. Use the
-original launcher capture for image attachment, network isolation and
-cross-guest ordering.
+each cold audit. Require 10 launcher-bound slots, 10 matching image
+identities and four matched outage witnesses. Retain both phases' serial
+logs and the trusted launcher's original stdout. `pending-legacy`
+replays historical v1 captures with guest receipt checks only.
 
 ### Quorum router metrics and repair retries
 

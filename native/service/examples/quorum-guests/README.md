@@ -78,6 +78,17 @@ clocks cannot establish a total order. Timing establishes overlap between client
 CAS calls in the fixture. It cannot establish simultaneous disk writes,
 physical-device performance or independent-host recovery.
 
+## Ten-guest pending destination loss
+
+Use the [pending-loss launcher and audit instructions](../../../../test/guest/quorum-growth/vm/OUTAGE.md#pending-destination-loss-during-prepare).
+Run `quorum-guests pending ROOT` with both phase directories. The v2
+verdict matches the launcher boot IDs in slot order, the same ten image
+files across boots and the four role transition witnesses recorded before
+confirmation. It also checks the nine guest volume receipts and the
+controller's fresh and cold probes. The original launcher stdout is
+trusted input. Keep historical runs on `pending-legacy ROOT`; those
+captures lack the host-to-role provenance required by v2.
+
 ## Host replay with cached Rust crates
 
 On a non-Linux host such as macOS, use a small manifest pointing to the
