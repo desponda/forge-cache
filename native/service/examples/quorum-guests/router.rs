@@ -8,6 +8,7 @@ const COMPANION: u64 = 1 << 31;
 pub(super) struct Audit {
     pub config: String,
     pub revision: u64,
+    pub race: Option<Value>,
 }
 
 fn json_row(line: &str) -> Result<Value> {
@@ -126,7 +127,7 @@ fn audit(remaining: &mut std::slice::Iter<'_, &str>) -> Result<u64> {
     Ok(revision)
 }
 
-fn race(remaining: &mut std::slice::Iter<'_, &str>) -> Result<()> {
+fn race(remaining: &mut std::slice::Iter<'_, &str>) -> Result<Value> {
     let row = json_row(take(remaining)?)?;
     let first = row["first_router_action_wins"]
         .as_u64()
@@ -158,7 +159,8 @@ fn race(remaining: &mut std::slice::Iter<'_, &str>) -> Result<()> {
             "contention_retries": retries,
         }),
         "incorrect reopened router race receipt",
-    )
+    )?;
+    Ok(row)
 }
 
 pub(super) fn check(events: &[&str], phase: Phase) -> Result<Audit> {
@@ -208,13 +210,19 @@ pub(super) fn check(events: &[&str], phase: Phase) -> Result<Audit> {
         probe(&mut evidence, "missing", port, COMPANION, 24)?;
     }
     let revision = audit(&mut evidence)?;
-    if !phase.fresh() {
-        race(&mut evidence)?;
-    }
+    let race = if phase.fresh() {
+        None
+    } else {
+        Some(race(&mut evidence)?)
+    };
     marker(
         &mut evidence,
         &format!("ROUTER_COMPLETE phase={}", phase.name()),
     )?;
     require(evidence.next().is_none(), "extra router evidence")?;
-    Ok(Audit { config, revision })
+    Ok(Audit {
+        config,
+        revision,
+        race,
+    })
 }

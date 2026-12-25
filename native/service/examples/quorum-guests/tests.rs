@@ -47,8 +47,22 @@ fn owner_audit(slot: usize, first: u64) -> String {
 
 const COMPANION_BYTES: u64 = 4_150_671;
 
+const UNAME: &str = "Linux guest 7.3.9 #1 SMP aarch64 Linux";
+
 fn base_log(id: usize, boot: usize) -> String {
-    format!("id={id} groups=2 boot=00000000-0000-0000-0000-{boot:012x}\n")
+    let links = [
+        "    inet 192.0.2.1/30 scope global eth0\n    inet 192.0.2.5/30 scope global eth0\n    inet 192.0.2.9/30 scope global eth0\n    inet 198.51.100.1/24 scope global eth1",
+        "    inet 192.0.2.2/30 scope global eth0",
+        "    inet 192.0.2.6/30 scope global eth0",
+        "    inet 192.0.2.10/30 scope global eth0",
+        "    inet 198.51.100.2/24 scope global eth0",
+        "    inet 198.51.100.3/24 scope global eth0",
+        "    inet 198.51.100.4/24 scope global eth0",
+    ];
+    format!(
+        "{UNAME}\nid={id} groups=2 boot=00000000-0000-0000-0000-{boot:012x}\n    inet 127.0.0.1/8 scope host lo\n{}\n",
+        links[id - 1]
+    )
 }
 
 fn router_log(fresh: bool) -> String {
@@ -120,11 +134,16 @@ fn node(fresh: bool, id: usize) -> String {
     } else {
         let slot = id - 4;
         let fault = if fresh && slot < 3 {
-            format!("VOTER_DOWN slot={slot}\nVOTER_REJOINED slot={slot}\n")
+            format!(
+                "VOTER_EXIT slot={slot} signal=KILL status=137 start=7.25 end=7.35\nVOTER_DOWN slot={slot}\nVOTER_REJOINED slot={slot}\n"
+            )
         } else {
             String::new()
         };
-        format!("VOTER_READY slot={slot}\n{fault}VOTER_FINISHED slot={slot}")
+        let status = if fresh { 143 } else { 0 };
+        format!(
+            "VOTER_READY slot={slot}\n{fault}VOTER_EXIT slot={slot} signal=TERM status={status} start=9.03 end=16.14\nVOTER_FINISHED slot={slot}"
+        )
     };
     let boot = id + if fresh { 0 } else { 7 };
     format!("{}{log}\n{EXIT}\n", base_log(id, boot))
@@ -183,6 +202,19 @@ fn reports_complete_two_phase_receipts_including_postflight_and_lan_rows() {
     assert_eq!(receipt["reopen_race_rounds"], 8);
     assert_eq!(receipt["direct_owner_probe_receipts"], 12);
     assert_eq!(receipt["fresh"]["lan"][1]["dropped"], 1);
+    assert_eq!(receipt["kernel"], UNAME);
+    assert_eq!(receipt["reopen"]["race"]["first_router_action_wins"], 8);
+    assert_eq!(receipt["fresh"]["voter_exits"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        receipt["reopen"]["voter_exits"].as_array().unwrap().len(),
+        3
+    );
+    assert_eq!(
+        receipt["fresh"]["voter_exits"][0],
+        json!({"slot": 1, "signal": "KILL", "status": 137, "start_centiseconds": 725,
+            "end_centiseconds": 735, "elapsed_ms": 100})
+    );
+    assert_eq!(receipt["reopen"]["voter_exits"][0]["elapsed_ms"], 7110);
 }
 
 #[test]
@@ -296,5 +328,145 @@ fn refuses_wrong_probe_totals_out_of_order_audit_race_and_host_counters() {
         "retries=0",
         "retries=-1",
         "invalid LAN counter",
+    );
+}
+
+#[test]
+fn refuses_voter_exit_signal_status_time_budget_and_missing_receipts() {
+    let fixture = Fixture::new();
+    for (from, to, error) in [
+        (
+            "signal=KILL status=137",
+            "signal=TERM status=137",
+            "exit signal",
+        ),
+        (
+            "signal=KILL status=137",
+            "signal=KILL status=143",
+            "exit status",
+        ),
+        (
+            "status=143 start=9.03",
+            "status=137 start=9.03",
+            "exit status",
+        ),
+        (
+            "start=7.25 end=7.35",
+            "start=7.25 end=7.24",
+            "uptime regressed",
+        ),
+        ("start=7.25 end=7.35", "start=7.25 end=7.3", "uptime format"),
+        (
+            "start=7.25 end=7.35",
+            "start=7.25 end=12.26",
+            "signal budget",
+        ),
+        (
+            "start=9.03 end=16.14",
+            "start=9.03 end=27.04",
+            "signal budget",
+        ),
+        (
+            "start=9.03 end=16.14",
+            "start=7.34 end=16.14",
+            "uptime regressed",
+        ),
+        ("VOTER_EXIT slot=1", "VOTER_EXIT slot=2", "exit slot"),
+        (
+            "VOTER_EXIT slot=1",
+            "VOTER_STOP slot=1",
+            "malformed VOTER_EXIT",
+        ),
+    ] {
+        fixture.rejects("fresh/node5.log", from, to, error);
+    }
+    fixture.rejects(
+        "fresh/node5.log",
+        "VOTER_EXIT slot=1 signal=KILL status=137 start=7.25 end=7.35
+",
+        "",
+        "expected KILL and TERM exit receipts",
+    );
+    fixture.rejects(
+        "fresh/node7.log",
+        "VOTER_FINISHED slot=3
+FORGE_VM_EXIT=0",
+        "VOTER_FAIL slot=3 etcd did not exit after TERM
+FORGE_VM_EXIT=1",
+        "voter timed out",
+    );
+}
+
+#[test]
+fn requires_complete_matching_guest_layout_and_unchanged_pre_race_revision() {
+    let fixture = Fixture::new();
+    fixture.rejects(
+        "fresh/node1.log",
+        &format!(
+            "{UNAME}
+"
+        ),
+        "",
+        "uname preamble",
+    );
+    fixture.rejects(
+        "reopen/node7.log",
+        UNAME,
+        "Linux guest 7.4 #1 SMP aarch64 Linux",
+        "kernel identity differs",
+    );
+    fixture.rejects(
+        "fresh/node6.log",
+        "198.51.100.3/24",
+        "198.51.100.4/24",
+        "unexpected guest IPv4 layout",
+    );
+    fixture.rejects(
+        "fresh/node6.log",
+        "VOTER_READY slot=2",
+        "    inet 198.51.100.3/24 scope global eth0
+VOTER_READY slot=2",
+        "extra IPv4 address",
+    );
+    fixture.rejects(
+        "reopen/node1.log",
+        "\"revision\":150",
+        "\"revision\":151",
+        "catalog revision changed",
+    );
+    let missing = fixture.0.join("reopen/node7.log");
+    fs::remove_file(&missing).unwrap();
+    assert!(check(&fixture.0).unwrap_err().contains("reopen/node7.log"));
+}
+
+#[test]
+fn voter_boundaries_are_inclusive_and_failure_conflicts_with_a_zero_vm_exit() {
+    let evidence = voter::check(
+        &[
+            "VOTER_READY slot=1",
+            "VOTER_EXIT slot=1 signal=KILL status=137 start=7.25 end=12.25",
+            "VOTER_DOWN slot=1",
+            "VOTER_REJOINED slot=1",
+            "VOTER_EXIT slot=1 signal=TERM status=0 start=12.25 end=30.25",
+            "VOTER_FINISHED slot=1",
+        ],
+        Phase::Fresh,
+        1,
+    )
+    .unwrap();
+    assert_eq!(evidence[0]["elapsed_ms"], 5000);
+    assert_eq!(evidence[1]["elapsed_ms"], 18000);
+    let fixture = Fixture::new();
+    fixture.rejects(
+        "reopen/node7.log",
+        "VOTER_FINISHED slot=3",
+        "VOTER_FAIL slot=3 etcd did not exit after TERM",
+        "missing voter completion",
+    );
+    fixture.rejects(
+        "reopen/node7.log",
+        "VOTER_EXIT slot=3",
+        " VOTER_EXIT slot=3",
+        "unexpected indentation",
     );
 }
