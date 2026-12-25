@@ -16,12 +16,13 @@ The check is advisory. Other processes can use space after the sample. This esti
 
 ## Verification
 
-Use the locked Linux service build and Node dependencies described in the [verification guide](VERIFICATION.md#rust-reapi-service).
+Run from the repository root on Linux with the locked Rust dependencies cached.
 
-    cargo test --locked --manifest-path native/service/Cargo.toml store::space::tests
-    cargo test --locked --manifest-path native/service/Cargo.toml failed_repair_insert_with_pinned_snapshot
-    node scripts/native-space.mjs native/service/target/release/forge-service
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml store::space::tests
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml failed_repair_insert_with_pinned_snapshot
+    CARGO_BUILD_JOBS=1 cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin=forge-service --example forge-verify
+    native/service/target/debug/examples/forge-verify native-space native/service/target/debug/forge-service
 
-The wire fixture checks frontend and router startup refusal, then seeds temporary owner stores with the default and reopens each with an impossible reserve. It checks batch CAS writes, ByteStream writes, action creation and replacement, identical action results, and reads of the seeded data. A retaining fixture starts at the logical byte cap so it can detect unintended deletion. Temporarily hiding the index path makes the space query fail while the already open index still serves reads. Restoring the path and opening with the reserve disabled exercises recovery.
+The wire fixture uses IPv4 loopback and disposable temporary directories on a writable local filesystem with spare space. It checks frontend and router startup refusal, then seeds temporary owner stores with the default and reopens each with an impossible reserve. It checks batch CAS writes, ByteStream writes, action creation and replacement, identical action results, and reads of the seeded data. A retaining fixture starts at the logical byte cap so it can detect unintended deletion. Temporarily hiding the index path makes the space query fail while the already open index still serves reads. Restoring the path and opening with the reserve disabled exercises recovery.
 
 The authority test pins a diagnostic revision, commits one action update, and fails a repair insertion on either side of an index sync while another action update is waiting. The pinned counts stay stable and the waiting writer is fenced. After reopen, the acknowledged action remains and the debt batch is either absent or complete. These synthetic checks leave real filesystem exhaustion, power loss and sampling latency to separate qualification.

@@ -30,16 +30,23 @@ jobs:
           package-manager-cache: false
       - if: runner.os == 'Linux'
         run: npm ci --ignore-scripts
+      - name: Populate locked Cargo caches for offline verification
+        if: runner.os == 'Linux'
+        run: |
+          cargo fetch --locked --manifest-path native/Cargo.toml
+          cargo fetch --locked --manifest-path native/service/Cargo.toml
       - name: Capacity planning arithmetic
         run: cargo test --locked --manifest-path native/Cargo.toml --no-default-features --example capacity
+      - name: Repository documentation and configuration contracts
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --locked --offline --manifest-path native/Cargo.toml --no-default-features --example repo-checks
+          cargo run --locked --offline --manifest-path native/Cargo.toml --no-default-features --example repo-checks
       - name: Render the Kubernetes chart offline
         if: runner.os == 'Linux'
         run: |
           python3 scripts/check-service-context.py
           python3 scripts/check-service-image.py --self-test
-          node scripts/check-doc-links.mjs
-          node scripts/check-maintenance-docs.mjs
-          node scripts/check-native-config.mjs
           python3 scripts/test-build-context.py
           /usr/bin/python3 deploy/helm/test_check_owner_resources.py
           helm version
@@ -70,27 +77,27 @@ jobs:
           cargo build --locked --offline --example bazel-evidence --example forge-verify
           target/debug/examples/forge-verify context --check-only
           python3 ../../scripts/check-build-context.py
-          node ../../scripts/native-config.mjs target/debug/forge-service
+          target/debug/examples/forge-verify native-config target/debug/forge-service
           node ../../scripts/native-mirror-metrics.mjs target/debug/forge-service
           node ../../scripts/native-ram-metrics.mjs target/debug/forge-service
           node ../../scripts/native-ram-coalescing.mjs target/debug/forge-service
           node ../../scripts/native-scrub.mjs target/debug/forge-service
-          node ../../scripts/native-maintenance-fences.mjs target/debug/forge-service
+          target/debug/examples/forge-verify native-maintenance-fences target/debug/forge-service
           node ../../scripts/native-reclaim-batch.mjs target/debug/forge-service
           node ../../scripts/native-grpc.mjs target/debug/forge-service
-          node ../../scripts/native-shutdown.mjs target/debug/forge-service
+          target/debug/examples/forge-verify native-shutdown target/debug/forge-service
           node ../../scripts/native-admission.mjs target/debug/forge-service
           node ../../scripts/native-frontend.mjs target/debug/forge-service
           node ../../scripts/native-ram.mjs target/debug/forge-service
           node ../../scripts/native-ram-admission.mjs target/debug/forge-service
-          node ../../scripts/native-health.mjs target/debug/forge-service
+          target/debug/examples/forge-verify native-health target/debug/forge-service
           node ../../scripts/native-capacity.mjs target/debug/forge-service
-          node ../../scripts/native-space.mjs target/debug/forge-service
+          target/debug/examples/forge-verify native-space target/debug/forge-service
           node ../../scripts/native-repair-status.mjs target/debug/forge-service
           node ../../scripts/native-estimate.mjs target/debug/forge-service
           node ../../scripts/native-matrix.mjs target/debug/forge-service
           node ../../scripts/native-cluster-pressure.mjs target/debug/forge-service
-          node ../../scripts/check-native-cli.mjs target/debug/forge-service
+          target/debug/examples/forge-verify native-cli target/debug/forge-service
           node ../../scripts/native-cluster.mjs target/debug/forge-service
           node ../../scripts/native-cluster.mjs target/debug/forge-service --closed-output
           node ../../scripts/native-repair-resumption.mjs target/debug/forge-service
