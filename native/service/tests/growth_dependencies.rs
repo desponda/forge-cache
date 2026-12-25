@@ -88,17 +88,23 @@ struct Fixture {
     source_ids: [[u8; 32]; 3],
     base: String,
     membership: Vec<u8>,
+    bytes: u64,
+    rows: u64,
 }
 
 impl Fixture {
     fn new(rows: &[u8]) -> Self {
+        Self::with_limits(rows, CAP, ROWS)
+    }
+
+    fn with_limits(rows: &[u8], bytes: u64, row_limit: u64) -> Self {
         let root = Arc::new(cas_dir::Dir::new());
         fs::set_permissions(&root.0, Permissions::from_mode(0o700)).unwrap();
         let authority = root.0.join("actions");
         fs::create_dir(&authority).unwrap();
         let sources = Self::directories(&root.0, "source");
         let source_ids = sources.each_ref().map(|path| {
-            let mut store = open(path);
+            let mut store = Store::open(path, bytes, row_limit, row_limit).unwrap();
             for &id in rows {
                 put(&mut store, id);
             }
@@ -121,7 +127,8 @@ impl Fixture {
             .finalize();
         membership.extend(checksum);
         fs::write(authority.join("members.v1"), &membership).unwrap();
-        open(&authority)
+        Store::open(&authority, bytes, row_limit, row_limit)
+            .unwrap()
             .accept_placement(1, digest(&membership))
             .unwrap();
 
@@ -132,7 +139,13 @@ impl Fixture {
             source_ids,
             base,
             membership,
+            bytes,
+            rows: row_limit,
         }
+    }
+
+    fn store(&self, path: &Path) -> Store {
+        Store::open(path, self.bytes, self.rows, self.rows).unwrap()
     }
 
     fn directories(root: &Path, prefix: &str) -> [PathBuf; 3] {
@@ -169,6 +182,18 @@ impl Fixture {
 
     fn staged_targets(&self) -> ([PathBuf; 3], [[u8; 32]; 3]) {
         let dirs = Self::directories(&self.root.0, "prefill");
+        let ids = dirs.each_ref().map(|path| {
+            let mut store = self.store(path);
+            for id in TARGET_ROWS {
+                put(&mut store, id);
+            }
+            store.ensure_member_id().unwrap()
+        });
+        self.bind_stages(&dirs, ids);
+        (dirs, ids)
+    }
+
+    fn bind_stages(&self, dirs: &[PathBuf; 3], ids: [[u8; 32]; 3]) {
         // Keep prefill's ordered stage binding, using the generation-one file
         // and the real Store-generated identities. This stages data offline.
         let mut binding = Sha256::new()
@@ -178,20 +203,13 @@ impl Fixture {
         for port in NEW_PORTS {
             binding.update(port.to_le_bytes());
         }
-        let ids = dirs.each_ref().map(|path| {
-            let mut store = open(path);
-            for id in TARGET_ROWS {
-                put(&mut store, id);
-            }
-            let id = store.ensure_member_id().unwrap();
+        for id in ids {
             binding.update(id);
-            id
-        });
+        }
         let proof = binding.finalize();
-        for dir in &dirs {
+        for dir in dirs {
             fs::write(dir.join("prefill.v1"), proof).unwrap();
         }
-        (dirs, ids)
     }
 
     fn command(&self, operation: &str) -> Command {
@@ -200,9 +218,9 @@ impl Fixture {
             .arg(&self.authority)
             .env_clear()
             .env("TOKIO_WORKER_THREADS", "2")
-            .env("FORGE_MAX_BYTES", CAP.to_string())
-            .env("FORGE_MAX_OBJECTS", ROWS.to_string())
-            .env("FORGE_MAX_PARTS", ROWS.to_string())
+            .env("FORGE_MAX_BYTES", self.bytes.to_string())
+            .env("FORGE_MAX_OBJECTS", self.rows.to_string())
+            .env("FORGE_MAX_PARTS", self.rows.to_string())
             .stdin(Stdio::null());
         cmd
     }
@@ -221,7 +239,7 @@ impl Fixture {
         self.run(operation, cmd)
     }
 
-    fn verify_authority(&self, generation: u64, membership: &[u8], action: &[u8]) {
+    fn reopen_authority(&self, generation: u64, membership: &[u8]) -> Store {
         assert_eq!(
             fs::read(self.authority.join("placement.v1")).unwrap(),
             self.base.as_bytes()
@@ -231,11 +249,16 @@ impl Fixture {
             fs::read(self.authority.join("members.v1")).unwrap(),
             membership
         );
-        let store = open(&self.authority);
+        let store = self.store(&self.authority);
         assert_eq!(
             store.placement_receipt().unwrap(),
             Some((generation, digest(membership)))
         );
+        store
+    }
+
+    fn verify_authority(&self, generation: u64, membership: &[u8], action: &[u8]) {
+        let store = self.reopen_authority(generation, membership);
         assert_eq!(
             store
                 .get_action(digest(ACTION_KEY), ACTION_KEY.len() as u64)
@@ -255,13 +278,17 @@ impl Fixture {
         }
     }
 
-    fn rejected(&self, output: Output, reason: &str, rows: &[u8], action: &[u8]) {
+    fn assert_refused(output: Output, reason: &str) {
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
         assert!(
             String::from_utf8_lossy(&output.stderr).contains(reason),
             "{output:?}"
         );
+    }
+
+    fn rejected(&self, output: Output, reason: &str, rows: &[u8], action: &[u8]) {
+        Self::assert_refused(output, reason);
         self.verify_authority(1, &self.membership, action);
         self.verify_sources(rows);
     }
@@ -404,5 +431,173 @@ fn corrupt_moved_dependency_only_on_third_stage_blocks_finish_and_retries_in_pla
     );
     for (target, id) in targets.iter().zip(ids) {
         assert_eq!(open(target).member_id().unwrap(), Some(id));
+    }
+}
+
+const MEMO_CAPACITY: usize = 4096;
+const DEPENDENCIES_PER_ACTION: usize = 128;
+const CATALOG_SIZE: usize = MEMO_CAPACITY + 17;
+type Artifact = ([u8; 32], [u8; 4]);
+type StoredAction = ([u8; 32], Vec<u8>);
+
+fn moving_artifacts() -> Vec<Artifact> {
+    // Independently full-sorting the 65,536 ranks for one append gives this
+    // first moved rank, at index 21,845 for weights 1:2.
+    const FIRST_MOVED_RANK: u64 = 0x5505_426a_f061_55b6;
+    let artifacts: Vec<_> = (0..16_384u32)
+        .map(u32::to_le_bytes)
+        .map(|payload| (digest(&payload), payload))
+        .filter(|(key, _)| {
+            let bucket = u16::from_le_bytes([key[0], key[1]]);
+            let mut rank = ((2u64 << 32) | u64::from(bucket)).wrapping_add(0x9e37_79b9_7f4a_7c15);
+            rank = (rank ^ (rank >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            rank = (rank ^ (rank >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (rank ^ (rank >> 31)) >= FIRST_MOVED_RANK
+        })
+        .take(CATALOG_SIZE)
+        .collect();
+    assert_eq!(artifacts.len(), CATALOG_SIZE);
+    artifacts
+}
+
+fn catalog_action(position: usize, outputs: &[Artifact], log: Option<WireDigest>) -> StoredAction {
+    let mut key = [0; 32];
+    // The authority inventory visits these action keys in digest order.
+    key[31] = u8::try_from(position + 1).unwrap();
+    let bytes = ActionResult {
+        output_files: outputs
+            .iter()
+            .enumerate()
+            .map(|(i, artifact)| OutputFile {
+                path: format!("output-{i}"),
+                digest: Some(artifact_digest(artifact)),
+                ..Default::default()
+            })
+            .collect(),
+        stderr_digest: log,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    (key, bytes)
+}
+
+fn artifact_digest((key, bytes): &Artifact) -> WireDigest {
+    WireDigest {
+        hash: format!("{:x}", sha2::digest::Output::<Sha256>::from(*key)),
+        size_bytes: bytes.len() as i64,
+    }
+}
+
+fn check_catalog_actions(store: &Store, actions: &[StoredAction]) {
+    let summary = store.inventory_summary().unwrap();
+    assert_eq!(
+        (summary.objects, summary.actions),
+        (0, actions.len() as u64)
+    );
+    for (key, bytes) in actions {
+        assert_eq!(
+            store.get_action(*key, 1).unwrap().as_deref(),
+            Some(bytes.as_slice())
+        );
+    }
+}
+
+#[test]
+fn late_wrong_size_after_full_memo_blocks_both_cutover_paths() {
+    let fixture = Fixture::with_limits(&[], 1 << 20, 8192);
+    let catalog = moving_artifacts();
+    for source in &fixture.sources {
+        let mut store = fixture.store(source);
+        for batch in catalog.chunks(128) {
+            let values: Vec<_> = batch
+                .iter()
+                .map(|(key, data)| (*key, data.as_slice()))
+                .collect();
+            for result in store.put_batch(&values).unwrap() {
+                result.unwrap();
+            }
+        }
+        assert_eq!(
+            store.inventory_summary().unwrap().objects,
+            CATALOG_SIZE as u64
+        );
+    }
+
+    let (memoized, beyond) = catalog.split_at(MEMO_CAPACITY);
+    let mut actions: Vec<_> = memoized
+        .chunks(DEPENDENCIES_PER_ACTION)
+        .enumerate()
+        .map(|(index, outputs)| catalog_action(index, outputs, None))
+        .collect();
+    assert_eq!(actions.len(), 32); // One complete inventory page.
+    actions.push(catalog_action(
+        actions.len(),
+        beyond,
+        Some(artifact_digest(&memoized[0])),
+    ));
+    let repeats = [memoized[0], *beyond.last().unwrap()];
+    let mut wrong = artifact_digest(&memoized[0]);
+    wrong.size_bytes += 1;
+    actions.push(catalog_action(actions.len(), &repeats, Some(wrong)));
+    {
+        let mut store = fixture.store(&fixture.authority);
+        for (key, bytes) in &actions {
+            store.put_action(*key, 1, bytes).unwrap();
+        }
+    }
+
+    let targets = Fixture::directories(&fixture.root.0, "catalog");
+    Fixture::assert_refused(fixture.grow("grow", &targets), MISSING_DEPENDENCY);
+    check_catalog_actions(&fixture.reopen_authority(1, &fixture.membership), &actions);
+
+    // A rejected grow leaves the copies in place. Bind their current
+    // identities as an offline stage and exercise the same refusal on finish.
+    let target_ids = targets.each_ref().map(|path| {
+        let store = fixture.store(path);
+        assert_eq!(
+            store.inventory_summary().unwrap().objects,
+            CATALOG_SIZE as u64
+        );
+        store.member_id().unwrap().unwrap()
+    });
+    fixture.bind_stages(&targets, target_ids);
+    Fixture::assert_refused(fixture.grow("finish-growth", &targets), MISSING_DEPENDENCY);
+    check_catalog_actions(&fixture.reopen_authority(1, &fixture.membership), &actions);
+
+    let last = actions.len() - 1;
+    actions[last] = catalog_action(last, &repeats, Some(artifact_digest(&memoized[0])));
+    {
+        let (key, bytes) = &actions[last];
+        fixture
+            .store(&fixture.authority)
+            .put_action(*key, 1, bytes)
+            .unwrap();
+    }
+    let retry = fixture.grow("finish-growth", &targets);
+    assert!(retry.status.success(), "{retry:?}");
+    let scanned = 3 * CATALOG_SIZE;
+    let bytes = 4 * CATALOG_SIZE;
+    assert_eq!(
+        String::from_utf8(retry.stdout).unwrap(),
+        format!(
+            "generation=2 scanned_entries={scanned} moved_objects={CATALOG_SIZE} logical_bytes={bytes} copies=3 caught_up=0\n"
+        )
+    );
+    let membership = fs::read(fixture.authority.join("members.v1")).unwrap();
+    assert_ne!(membership, fixture.membership);
+    check_catalog_actions(&fixture.reopen_authority(2, &membership), &actions);
+    for (target, id) in targets.iter().zip(target_ids) {
+        let store = fixture.store(target);
+        assert_eq!(store.member_id().unwrap(), Some(id));
+        assert_eq!(
+            store.inventory_summary().unwrap().objects,
+            CATALOG_SIZE as u64
+        );
+        for (key, expected) in &catalog {
+            assert_eq!(
+                store.get(*key, expected.len() as u64).unwrap().as_deref(),
+                Some(expected.as_slice())
+            );
+        }
     }
 }

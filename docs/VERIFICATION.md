@@ -14,9 +14,15 @@ On Linux run `cargo test --locked --offline --manifest-path native/Cargo.toml --
 
 Run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test edge_lifecycle --test edge_outage --test edge_pinning --example edge-load` on Linux. Verify the [startup and growth sequence](EDGE.md), then run [fixed-client comparisons](EDGE_LOAD.md) with equal client counts.
 
-Run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --test growth_dependencies --example growth-actions --bin forge-service` on Linux before the [paired cutover benchmark](GROWTH_ACTIONS.md).
+Run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --test replica_admission` on Linux. Compare all three reopened stores with ordinary admissions, including partial capacity failure and retry. Measure [replica writes](REPLICA_LOAD.md) separately from end-to-end growth.
+
+Run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --test growth_dependencies --example growth-actions --bin forge-service` on Linux before the [paired cutover benchmark](GROWTH_ACTIONS.md). Exercise `--wide` to cross 4,096 dependencies and `--full` for larger payloads. Confirm all three destinations, action bytes and report totals.
 
 ## Parallel mirrors
+
+Follow the [batch read load protocol](READWIDTH_LOAD.md) for paired one-, two- and four-group runs. Report unsuccessful calls separately from verified latency.
+
+Run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test readwidth --test group_parallel --test wave_overlap --bin forge-service` on Linux. Confirm that the opt-in read scheduler can reach two groups before either replies and that successful items never enter subsequent replica queries.
 
 On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test group_parallel --example group-load --bin forge-service` for group barriers, contention, slot lifetime and placement-order failures. Follow [the mixed presence comparison](GROUP_LOAD.md) to check refusals alongside successful latency.
 

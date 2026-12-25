@@ -1,8 +1,10 @@
+mod replicas;
 use forge_storage::{
     segment::{Location, Segment},
     split,
 };
 use redb::{Database, Durability, ReadableTable, ReadableTableMetadata, TableDefinition};
+use replicas::Input;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::File;
@@ -311,18 +313,23 @@ impl Store {
 
     fn admit(
         &mut self,
-        items: &[(Key, &[u8])],
+        items: &[impl Input],
         gap: Option<(u64, u64)>,
     ) -> io::Result<Vec<io::Result<()>>> {
         // Return an outer error. Retention retries only per-item logical
         // capacity refusals, so a low-space refusal cannot select a victim.
-        self.check_space(|| (items.iter().map(|(_, data)| data.len() as u64).sum(), 0))?;
+        self.check_space(|| {
+            (
+                items.iter().map(|item| item.object().1.len() as u64).sum(),
+                0,
+            )
+        })?;
         self.admit_storage(items, gap)
     }
 
     fn admit_storage(
         &mut self,
-        items: &[(Key, &[u8])],
+        items: &[impl Input],
         gap: Option<(u64, u64)>,
     ) -> io::Result<Vec<io::Result<()>>> {
         self.payload.ensure_writable()?;
@@ -362,8 +369,9 @@ impl Store {
             let mut missing = Vec::new();
             let mut seen = HashSet::new();
             let mut manifest = Vec::new();
-            'items: for &(key, data) in items {
-                if data.len() > OBJECT_LIMIT || digest(data) != key {
+            'items: for item in items {
+                let (key, data) = item.object();
+                if !item.valid() {
                     results.push(Err(Error::new(
                         ErrorKind::InvalidInput,
                         "invalid object length or digest",
@@ -389,18 +397,13 @@ impl Store {
                 let mut unique_bytes = 0u64;
                 seen.clear();
                 manifest.clear();
-                for part in split(data) {
+                for (hash, part) in item.chunks() {
                     if next_parts >= self.max_parts.saturating_sub(actions) {
                         missing.truncate(start);
                         results.push(Err(full()));
                         continue 'items;
                     }
                     next_parts += 1;
-                    let hash = if part.len() == data.len() {
-                        key
-                    } else {
-                        digest(part)
-                    };
                     manifest.push(hash);
                     if verified.contains(&hash) || !seen.insert(hash) {
                         continue;

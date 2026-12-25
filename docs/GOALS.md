@@ -6,6 +6,10 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 [Repair isolation](REJOIN_ISOLATION.md) exercises two groups losing one member each and returning separately. Measure persistent-volume recovery under sustained foreground writes and delays during active transfers next.
 
+[Shared replica preparation](REPLICA_LOAD.md) reduced median full stopped growth time by about 28% on ARM64 tmpfs. Measure persistent disks and foreground latency during live prefill before increasing transfer concurrency.
+
+[Parallel batch reads](READWIDTH_LOAD.md) verified all local workload calls with the opt-in enabled. Measure p99 and peak memory under simultaneous uploads and owner restarts before changing defaults.
+
 [Two-edge recovery](REJOIN_LOAD.md) exercised short owner restarts. The worker batches up to 16 verified completions. Next measure backlog growth under persistent write load, foreground latency and physical writes during sustained recovery.
 
 [Paired presence](GROUP_LOAD.md) reduced refusals with eight clients but raised successful p99. Keep it opt-in. Measure mixed reads and writes with slow groups before changing admission defaults.
@@ -20,7 +24,7 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 [Local edges](EDGE.md) separate CAS routing from the action process. [Two-group load](EDGE_LOAD.md) improved with two edges and flattened with four. Measure independent host scaling and action-authority availability before generalizing.
 
-[Single-pass growth verification](GROWTH_ACTIONS.md#single-scan-comparison) reduced cutover reads with shared dependencies. Distinct outputs still require full validation. Measure stopped time on persistent storage including drain and restart.
+[Stopped expansion](GROWTH_ACTIONS.md) reuses the full verification of each destination while the same target handles remain immutable. Measure real device traffic, client drain and restart. Publishing a larger placement still requires downtime.
 
 [Parallel replica calls](WAVE_LOAD.md) improve single-client throughput on loopback. Keep them opt-in until concurrent tail latency, transport memory during stalls and recovery across multiple groups are measured. Shortening the stopped growth phase remains a priority.
 
