@@ -174,6 +174,15 @@ These are objectives. Use the [production gates](PRODUCTION.md) to evaluate them
 
 ## Active work
 
+In the [Linux foreground cluster](LOCAL_CLUSTER.md), the router kept
+serving with two healthy copies while one managed volume was missing.
+Restoring the original directory and files allowed a scheduled rejoin
+and retirement of repair debt without restarting the router. The
+[launcher checks](VERIFICATION.md#supervised-local-cluster) also cover
+expansion from three to six owners and restart at the new generation
+on one host. Measure client-visible downtime and repair lag under
+sustained traffic before making availability claims.
+
 The [static cluster](decisions/0007-sharded-mirrors.md) shards immutable blobs across local three-way mirrors and verifies cross-shard file outputs. The [six-owner fixture](VERIFICATION.md#sharded-mirrors) exercises partial commits, corruption and one-digest repair. The router now pins store identities and supports [offline mirror replacement](VERIFICATION.md#replacing-a-mirror). The [weighted growth fixture](VERIFICATION.md#weighted-growth) adds a third group offline, preserving historical copies. Next, measure migration time, space overhead and stalls with realistic object counts. The [live prefill test](VERIFICATION.md#live-prefill) exercises budgeted transfer and resume alongside foreground read requests. Measure the cost of stopped reconciliation against cold growth, including full target verification. Add safe space reclamation and test interruption during active writes. Verify stale routes and interrupted cutovers before allowing concurrent placement changes. Replicated metadata and bounded online recovery remain open. Measure foreground impact, hot-shard skew and repair cost with independent failures. The [rolling restart fixture](VERIFICATION.md#rolling-owner-restarts) now checks degraded commits, automatic repair after router restart and replica read distribution. Next measure sustained repair lag under concurrent writes, slow peers and backlog exhaustion. The action authority remains a single point of failure. Keep network exposure restricted to loopback.
 
 The [Rust service](decisions/0004-rust-reapi.md) supports trusted, local Bazel builds over gRPC. [Offline maintenance](decisions/0005-offline-eviction.md) can preview shared ownership and action invalidations, evict selected blobs and reclaim space. At capacity the owner defaults to rejection and offers [experimental retention](decisions/0005-offline-eviction.md#opt-in-owner-retention). Keep the offline ownership audit out of the request path.

@@ -172,20 +172,53 @@ impl Cluster {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Layout<'a> {
+    Exact(&'a [String]),
+    Current,
+    Supervised(&'a str),
+}
+
 enum Role<'a> {
-    Authority(Option<&'a [String]>),
+    Authority(Layout<'a>),
     Edge(u16),
     Following(u16),
 }
 
 pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), Box<dyn Error>> {
-    launch(dir, port, Role::Authority(Some(groups))).await
+    launch(dir, port, Role::Authority(Layout::Exact(groups))).await
+}
+
+// On strict reopen the launcher owns only the original ordered triple.
+// Later groups remain the responsibility of their external supervisors.
+pub(crate) async fn supervised(dir: &str, port: u16, triple: &str) -> Result<(), Box<dyn Error>> {
+    if !crate::require_existing_store()? {
+        return run(dir, port, &[triple.to_owned()]).await;
+    }
+    launch(dir, port, Role::Authority(Layout::Supervised(triple))).await
+}
+
+// Appending capacity never changes the original owner identities. Capture
+// the router's committed order before enabling automatic owner restarts.
+#[cfg(target_os = "linux")]
+pub(crate) fn supervised_ids(dir: &Path, triple: Ports) -> Result<[[u8; 32]; 3], Box<dyn Error>> {
+    let _guard = members::lock(dir, true)?;
+    let base = read_layout(dir.to_str().ok_or("expected a UTF-8 action directory")?)?;
+    if base != [triple] {
+        return Err("supervised owner triple differs from base placement".into());
+    }
+    let members = members::Members::snapshot(dir, &base)?;
+    Ok(members
+        .ids
+        .get(..3)
+        .ok_or("incomplete owner identities")?
+        .try_into()?)
 }
 
 // Supervisors can use a stable command across live appends. The current
 // mode never discovers, initializes or adopts an unprepared generation.
 pub(crate) async fn current(dir: &str, port: u16) -> Result<(), Box<dyn Error>> {
-    launch(dir, port, Role::Authority(None)).await
+    launch(dir, port, Role::Authority(Layout::Current)).await
 }
 
 pub(crate) async fn edge(dir: &str, port: u16, authority: u16) -> Result<(), Box<dyn Error>> {
@@ -248,8 +281,11 @@ async fn metrics_listener() -> Result<Option<TcpListener>, Box<dyn Error>> {
 }
 
 async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Error>> {
-    let require_existing =
-        crate::require_existing_store()? || matches!(role, Role::Authority(None));
+    let require_existing = crate::require_existing_store()?
+        || matches!(
+            role,
+            Role::Authority(Layout::Current | Layout::Supervised(_))
+        );
     let mut shutdown = crate::shutdown::Shutdown::install()?;
     for key in [
         "FORGE_FRONTEND_METRICS_PORT",
@@ -304,7 +340,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         |groups: &[Ports], authority| check_ports(groups, authority, address.port(), metrics_port);
     let mut lease = None;
     let (ports, membership, guard, authority_port) = match role {
-        Role::Authority(Some(groups)) if !require_existing => {
+        Role::Authority(Layout::Exact(groups)) if !require_existing => {
             let requested = layout(groups, address.port())?;
             check_ports(&requested, address.port())?;
             let ports = if root.join("placement.v1").try_exists()? {
@@ -331,10 +367,18 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
             check_ports(&committed, address.port())?;
             #[cfg(feature = "guest-lab")]
             crate::guest::validate(&committed)?;
-            if let Some(requested) = groups
-                && layout(requested, address.port())? != committed
-            {
-                return Err("cluster groups differ from committed membership".into());
+            // Validate the operator's placement under the same guard as
+            // the membership read. A grown layout never changes its base.
+            match groups {
+                Layout::Exact(requested) if layout(requested, address.port())? != committed => {
+                    return Err("cluster groups differ from committed membership".into());
+                }
+                Layout::Supervised(triple)
+                    if layout(&[triple.to_owned()], address.port())? != ports =>
+                {
+                    return Err("supervised owner triple differs from base placement".into());
+                }
+                _ => {}
             }
             (ports, membership, Some(guard), address.port())
         }

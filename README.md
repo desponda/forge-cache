@@ -6,10 +6,17 @@ Forge Cache is a remote build cache for Bazel. It reuses build outputs across ma
 
 ## Rust service
 
-The [Rust server](docs/decisions/0004-rust-reapi.md) supports a subset of the Remote Execution API over gRPC. On Linux, start it with a fresh, private directory.
+The [Rust server](docs/decisions/0004-rust-reapi.md) supports a subset of the Remote Execution API over gRPC. On Linux with Rust 1.89 or newer, start it with a fresh, private directory.
 
     cargo build --locked --release --manifest-path native/service/Cargo.toml
-    native/service/target/release/forge-service "$(mktemp -d)" 9092
+    store=$(mktemp -d) || exit 1
+    printf 'Store directory: %s\n' "$store"
+    native/service/target/release/forge-service "$store" 9092
+
+This directory is temporary. To check a restart, keep the directory and
+use the same path with `FORGE_REQUIRE_EXISTING_STORE=1`. For a controlled
+remote hit, run the [Bazel 7.6.1 smoke test](docs/VERIFICATION.md#bazel-smoke).
+It uses separate output bases and compares the recovered output bytes.
 
 On Linux ARM64 the digest library selects CPU acceleration at runtime.
 Cross builds need a target assembler and archiver. See the [build notes and
@@ -32,6 +39,11 @@ Use `--remote_cache=grpc://127.0.0.1:9094` with Bazel. Multiple frontends can us
 For workloads with concurrent requests for the same blob, set `FORGE_SHARE_READS=1` on the frontend. It can combine overlapping single-item BatchReadBlobs requests before sending them to storage. It keeps no completed responses. Sharing is off by default. Check the [burst measurements](docs/VERIFICATION.md#sharing-off-and-on-in-the-same-release-build) before enabling it.
 
 ### Sharded cache on Linux
+
+For an unprivileged foreground router with three supervised owners, see the
+[local cluster guide](docs/LOCAL_CLUSTER.md). The
+[cluster dashboard guide](docs/CLUSTER_DASHBOARD.md) shows how to browse
+placement and owner inventory with three independently started owners.
 
 This configuration runs on one trusted host. Use six ordinary owners with separate private directories and no automatic retention. Set `FORGE_PREFILL_SOURCE=1` on each owner at provisioning to enable [live capacity expansion](docs/LIVE_GROWTH.md). Start the following processes in separate terminals from the same checkout. Replace the sample port numbers consistently if needed.
 
