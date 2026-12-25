@@ -1,4 +1,6 @@
 //! Server-rendered inventory views over bounded, read-only observations.
+mod capacity;
+
 use super::{
     super::placement::MAX_GROUPS,
     hex,
@@ -152,6 +154,7 @@ fn table(out: &mut String, page: &Value, view: &View, heading: &str) {
             }
             View::Hot(_) => "No resident keys in this observation.",
             View::Actions(_) => "No action entries on this page.",
+            View::Capacity => unreachable!("capacity renders its own table"),
         };
         let columns = if cas { 6 } else { 2 };
         let _ = write!(
@@ -202,6 +205,7 @@ fn render_page(view: &View, content: Content<'_>) -> String {
                 .as_ref()
                 .map(|(key, size)| format!("{}-{size}", hex(key))),
         ),
+        View::Capacity => ("Owner capacity", "/capacity", "/api/capacity", None, None),
     };
     let mut out = String::with_capacity(match content {
         Content::Data(_) => 16 << 10,
@@ -215,6 +219,7 @@ fn render_page(view: &View, content: Content<'_>) -> String {
         ("/", "CAS shards"),
         ("/hot", "Hot keys"),
         ("/actions", "Action entries"),
+        ("/capacity", "Capacity"),
     ] {
         let current = if href == path {
             " aria-current=\"page\""
@@ -251,6 +256,11 @@ fn render_page(view: &View, content: Content<'_>) -> String {
         View::Cas(group, _) => observation(&mut out, page, *group),
         View::Hot(_) => out.push_str("<p class=note>Resident keys in this router’s RAM cache. Membership can change between requests.</p>"),
         View::Actions(_) => out.push_str("<p class=note>Local action metadata. Check an action lookup to verify its current outputs.</p>"),
+        View::Capacity => {
+            capacity::table(&mut out, page);
+            out.push_str("</main></body></html>");
+            return out;
+        }
     }
     table(&mut out, page, view, heading);
     out.push_str("<nav class=pager aria-label=\"Inventory pagination\">");

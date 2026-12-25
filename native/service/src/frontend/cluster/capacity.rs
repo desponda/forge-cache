@@ -1,23 +1,28 @@
 //! Sample capacity at the owners in the committed local placement.
-use super::{Ports, health};
+use super::{Frontend, Ports, health};
 use crate::{
     frontend::completion,
     incoming,
     wire::forge::migration::v1::{CapacityQuota, CapacityRequest, CapacityResponse},
 };
+use hyper::header::HeaderValue;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     error::Error,
     io::{self, Write},
     net::Ipv4Addr,
+    sync::Arc,
 };
 use tokio::{
+    sync::Semaphore,
     task::JoinSet,
     time::{Instant, timeout_at},
 };
 use tonic::{
     Code, Request, Status,
+    body::Body,
+    client::GrpcService,
     metadata::{Ascii, MetadataMap, MetadataValue},
     transport::Endpoint,
 };
@@ -53,7 +58,7 @@ pub(crate) async fn capacity(config: &str) -> Result<(), Box<dyn Error>> {
         .map(|(index, ports)| {
             let readings = ports.map(|port| readings.remove(&port).expect("one probe per port"));
             complete &= readings.iter().all(Result::is_ok);
-            group(index, ports, readings)
+            group(index, Some(ports), readings)
         })
         .collect();
     let report =
@@ -69,50 +74,101 @@ pub(crate) async fn capacity(config: &str) -> Result<(), Box<dyn Error>> {
 async fn probe(endpoint: Endpoint, identity: [u8; 32], deadline: Instant) -> Reading {
     timeout_at(deadline, async {
         let channel = endpoint.connect().await.map_err(|_| "transport_error")?;
-        let mut client = tonic::client::Grpc::new(channel).max_decoding_message_size(REPLY_LIMIT);
-        client.ready().await.map_err(|_| "transport_error")?;
-
-        let pin = incoming::member_header(&identity);
-        let expected = MetadataValue::try_from(pin.as_bytes()).expect("hex member identity");
-        let mut request = Request::new(CapacityRequest {});
-        request
-            .metadata_mut()
-            .insert(incoming::REPLICA, expected.clone());
-        // Inspect one message and its clean terminal status separately. The
-        // generated unary client merges initial headers and trailers.
-        let reply = client
-            .server_streaming(
-                request,
-                hyper::http::uri::PathAndQuery::from_static(METHOD),
-                tonic_prost::ProstCodec::<CapacityRequest, CapacityResponse>::default(),
-            )
-            .await
-            .map_err(refusal)?;
-        check_pin(reply.metadata(), &expected)?;
-        let mut input = completion::body(reply).map_err(|_| "invalid_response")?;
-        let capacity = input
-            .message()
-            .await
-            .map_err(|_| "invalid_response")?
-            .ok_or("invalid_response")?;
-        if input
-            .message()
-            .await
-            .map_err(|_| "invalid_response")?
-            .is_some()
-        {
-            return Err("invalid_response");
-        }
-        let trailers = completion::finish(&mut input)
-            .await
-            .map_err(|_| "invalid_response")?;
-        if trailers.contains_key(incoming::REPLICA) || !valid(&capacity) {
-            return Err("invalid_response");
-        }
-        Ok(capacity)
+        request_capacity(channel, &incoming::member_header(&identity)).await
     })
     .await
     .unwrap_or(Err("timeout"))
+}
+
+pub(super) async fn observe(
+    shards: &[[Frontend; 3]],
+    pool: &Arc<Semaphore>,
+) -> Result<Value, tokio::task::JoinError> {
+    let deadline = Instant::now() + health::PROBE_LIMIT;
+    let mut pending = JoinSet::new();
+    for (group, peers) in shards.iter().enumerate() {
+        for (slot, peer) in peers.iter().enumerate() {
+            let peer = Frontend {
+                unary: pool.clone(),
+                ..peer.clone()
+            };
+            pending.spawn(async move {
+                let reply = timeout_at(deadline, async {
+                    let pin = peer.replica.as_ref().ok_or("identity_mismatch")?;
+                    let channel = peer.unary_channel().map_err(refusal)?;
+                    request_capacity(channel, pin).await
+                })
+                .await
+                .unwrap_or(Err("timeout"));
+                (group, slot, reply)
+            });
+        }
+    }
+    let mut groups = Vec::with_capacity(shards.len());
+    groups.resize_with(shards.len(), || [None, None, None]);
+    while let Some(joined) = pending.join_next().await {
+        let (group, slot, reading) = joined?;
+        groups[group][slot] = Some(reading);
+    }
+    let mut complete = true;
+    let groups: Vec<_> = groups
+        .into_iter()
+        .enumerate()
+        .map(|(index, replies)| {
+            let replies = replies.map(|reading| reading.expect("one probe per owner"));
+            complete &= replies.iter().all(Result::is_ok);
+            group(index, None, replies)
+        })
+        .collect();
+    Ok(json!({ "complete": complete, "groups": groups }))
+}
+
+async fn request_capacity<T>(channel: T, pin: &HeaderValue) -> Reading
+where
+    T: GrpcService<Body>,
+    T::ResponseBody: Send + 'static,
+    <T::ResponseBody as hyper::body::Body>::Error: Into<Box<dyn Error + Send + Sync>>,
+{
+    let mut client = tonic::client::Grpc::new(channel).max_decoding_message_size(REPLY_LIMIT);
+    client.ready().await.map_err(|_| "transport_error")?;
+
+    let expected = MetadataValue::try_from(pin.as_bytes()).expect("hex member identity");
+    let mut request = Request::new(CapacityRequest {});
+    request
+        .metadata_mut()
+        .insert(incoming::REPLICA, expected.clone());
+    // Inspect one message and its clean terminal status separately. The
+    // generated unary client merges initial headers and trailers.
+    let reply = client
+        .server_streaming(
+            request,
+            hyper::http::uri::PathAndQuery::from_static(METHOD),
+            tonic_prost::ProstCodec::<CapacityRequest, CapacityResponse>::default(),
+        )
+        .await
+        .map_err(refusal)?;
+    check_pin(reply.metadata(), &expected)?;
+    let mut input = completion::body(reply).map_err(|_| "invalid_response")?;
+    let capacity = input
+        .message()
+        .await
+        .map_err(|_| "invalid_response")?
+        .ok_or("invalid_response")?;
+    if input
+        .message()
+        .await
+        .map_err(|_| "invalid_response")?
+        .is_some()
+    {
+        return Err("invalid_response");
+    }
+    let trailers = completion::finish(&mut input)
+        .await
+        .map_err(|_| "invalid_response")?;
+    if trailers.contains_key(incoming::REPLICA) || !valid(&capacity) {
+        return Err("invalid_response");
+    }
+    Ok(capacity)
 }
 
 fn check_pin(metadata: &MetadataMap, expected: &MetadataValue<Ascii>) -> Result<(), &'static str> {
@@ -162,11 +218,10 @@ fn quotas(value: &CapacityResponse) -> [Option<&CapacityQuota>; 3] {
     ]
 }
 
-fn group(index: usize, ports: Ports, readings: [Reading; 3]) -> Value {
+fn group(index: usize, ports: Option<Ports>, readings: [Reading; 3]) -> Value {
     let mut minimum = Some([u64::MAX; 3]);
     let owners: [_; 3] = std::array::from_fn(|i| {
-        let port = ports[i];
-        match &readings[i] {
+        let mut row = match &readings[i] {
             Ok(value) => {
                 let quotas = quotas(value).map(|q| q.expect("validated quota"));
                 if !value.segment_writable {
@@ -177,25 +232,31 @@ fn group(index: usize, ports: Ports, readings: [Reading; 3]) -> Value {
                         *slot = (*slot).min(quota.remaining);
                     }
                 }
-                owner(port, value, quotas)
+                owner(value, quotas)
             }
             Err(status) => {
                 minimum = None;
-                json!({ "port": port, "status": status, "capacity": null })
+                json!({ "status": status, "capacity": null })
             }
+        };
+        if let Some(ports) = ports {
+            row["port"] = json!(ports[i]);
+        } else {
+            row["slot"] = json!(i);
         }
+        row
     });
     let headroom = minimum.map(|[bytes, objects, parts]| {
         json!({ "bytes": bytes.to_string(), "objects": objects.to_string(), "parts": parts.to_string() })
     });
-    json!({ "group": index, "ports": ports, "owners": owners, "quota_headroom": headroom })
+    let mut report = json!({ "group": index, "owners": owners, "quota_headroom": headroom });
+    if let Some(ports) = ports {
+        report["ports"] = json!(ports);
+    }
+    report
 }
 
-fn owner(
-    port: u16,
-    value: &CapacityResponse,
-    [bytes, objects, parts]: [&CapacityQuota; 3],
-) -> Value {
+fn owner(value: &CapacityResponse, [bytes, objects, parts]: [&CapacityQuota; 3]) -> Value {
     let quota = |q: &CapacityQuota| {
         json!({
             "limit": q.limit.to_string(), "used": q.used.to_string(), "remaining": q.remaining.to_string()
@@ -203,7 +264,6 @@ fn owner(
     };
     let sample = |n: Option<u64>| n.map(|x| x.to_string());
     json!({
-        "port": port,
         "status": "ok",
         "capacity": {
             "bytes": quota(bytes),

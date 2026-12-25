@@ -104,7 +104,7 @@ fn reports_distinct_minimum_quotas_and_preserves_port_order_and_unknowns() {
         parts: quota(16, 4),
         ..sample()
     };
-    let report = group(2, ports, [Ok(sample()), Ok(b), Ok(c)]);
+    let report = group(2, Some(ports), [Ok(sample()), Ok(b), Ok(c)]);
     assert_eq!(report["group"], 2);
     assert_eq!(report["ports"], json!(ports));
     assert_eq!(
@@ -122,7 +122,7 @@ fn reports_distinct_minimum_quotas_and_preserves_port_order_and_unknowns() {
     assert!(observed["payload_allocated_bytes"].is_null());
     assert_eq!(observed["index_allocated_bytes"], "18446744073709551615");
 
-    let partial = group(2, ports, [Ok(sample()), Err("busy"), Ok(sample())]);
+    let partial = group(2, Some(ports), [Ok(sample()), Err("busy"), Ok(sample())]);
     assert!(partial["quota_headroom"].is_null());
     assert_eq!(
         partial["owners"][1],
@@ -134,7 +134,7 @@ fn reports_distinct_minimum_quotas_and_preserves_port_order_and_unknowns() {
         segment_writable: false,
         ..sample()
     };
-    let report = group(2, ports, [Ok(sample()), Ok(sample()), Ok(fenced)]);
+    let report = group(2, Some(ports), [Ok(sample()), Ok(sample()), Ok(fenced)]);
     assert!(report["quota_headroom"].is_null());
     assert_eq!(report["owners"][2]["capacity"]["segment_writable"], false);
 }

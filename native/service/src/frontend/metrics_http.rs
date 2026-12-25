@@ -78,7 +78,13 @@ fn route<B>(request: &Request<B>, host: &str, pages: bool) -> Result<Target, Sta
     if pages
         && matches!(
             target.path(),
-            "/" | "/api/cluster" | "/hot" | "/api/hot" | "/actions" | "/api/actions"
+            "/" | "/api/cluster"
+                | "/hot"
+                | "/api/hot"
+                | "/actions"
+                | "/api/actions"
+                | "/capacity"
+                | "/api/capacity"
         )
     {
         return Ok(Target::Page(target.clone()));

@@ -3,7 +3,7 @@ use hyper::StatusCode;
 use std::str::FromStr;
 
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
-const MAX_PATH: usize = "/api/actions".len();
+const MAX_PATH: usize = "/api/capacity".len();
 // The longest form is group=<20 digits>&after=<64 hex digits>.
 const MAX_QUERY: usize = "group=".len() + 20 + "&after=".len() + 64;
 
@@ -12,6 +12,7 @@ pub(super) enum View {
     Cas(usize, Option<[u8; 32]>),
     Hot(Option<([u8; 32], u64)>),
     Actions(Option<([u8; 32], u64)>),
+    Capacity,
 }
 
 enum Page {
@@ -38,6 +39,13 @@ pub(super) fn parse(target: &str) -> Result<(View, bool), StatusCode> {
         "/api/hot" => (Page::Hot, true),
         "/actions" => (Page::Actions, false),
         "/api/actions" => (Page::Actions, true),
+        "/capacity" | "/api/capacity" => {
+            return if query.is_none() {
+                Ok((View::Capacity, path == "/api/capacity"))
+            } else {
+                Err(BAD)
+            };
+        }
         _ => return Err(StatusCode::NOT_FOUND),
     };
 
