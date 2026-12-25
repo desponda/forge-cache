@@ -12,12 +12,21 @@ pub(super) fn transient(error: &Status) -> bool {
         && error.message() != "wrong storage member"
 }
 
-// One transient failure defers only that group and only for this page.
+// A transient failure skips its group for this page. A separate group timer
+// keeps the retry spacing across page boundaries.
 // Rotate the first candidate on every sweep so a persistently failing
 // digest cannot suppress a later digest on a stable page indefinitely.
-fn order_page(page: &mut [Item], sweep: usize) -> [u8; 32] {
+fn order_page(
+    page: &mut [Item],
+    sweep: usize,
+    now: tokio::time::Instant,
+    deadline: impl Fn(&[u8; 32]) -> tokio::time::Instant,
+) -> [u8; 32] {
     let after = page.last().expect("nonempty repair page").0;
     page.rotate_left(sweep % page.len());
+    // Stable ordering preserves the rotating first candidate within each group.
+    // Visit every group even when all deadlines are still in the future.
+    page.sort_by_key(|(key, _)| deadline(key).max(now));
     after
 }
 
@@ -149,6 +158,7 @@ impl Cluster {
         let mut last_warning = None;
         let mut finished = 0u64;
         let mut sweep = 0usize;
+        let mut retry_at = [tokio::time::Instant::now(); super::placement::MAX_GROUPS];
         loop {
             let mut page = match self.page(cursor).await {
                 Ok(page) if !page.is_empty() => page,
@@ -175,7 +185,12 @@ impl Cluster {
                     continue;
                 }
             };
-            cursor = Some(order_page(&mut page, sweep));
+            cursor = Some(order_page(
+                &mut page,
+                sweep,
+                tokio::time::Instant::now(),
+                |key| retry_at[self.shard(key)],
+            ));
             let mut completed = Vec::with_capacity(page.len());
             let mut counts = [0u64; super::placement::MAX_GROUPS];
             let mut deferred = [false; super::placement::MAX_GROUPS];
@@ -186,6 +201,9 @@ impl Cluster {
                 }
                 // One job at a time. Leave foreground transfer headroom
                 // and rotate past a blocked digest instead of busy retrying.
+                if retry_at[group] > tokio::time::Instant::now() {
+                    tokio::time::sleep_until(retry_at[group]).await;
+                }
                 tokio::time::sleep(Duration::from_millis(10 + size.div_ceil(32768))).await;
                 if self.transport().transfers.available_permits() < 3 {
                     continue;
@@ -211,7 +229,7 @@ impl Cluster {
                         }
                         if transient(&error) {
                             deferred[group] = true;
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            retry_at[group] = now + Duration::from_millis(100);
                         }
                     }
                 }
@@ -249,12 +267,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ready_groups_go_first_without_skipping_cooling_groups_or_changing_the_cursor() {
+        let now = tokio::time::Instant::now();
+        let deadlines = [
+            now + Duration::from_millis(100),
+            now,
+            now + Duration::from_millis(40),
+            now,
+        ];
+        let mut page: Vec<Item> = (0..8).map(|i| ([i; 32], i as u64)).collect();
+        let after = order_page(&mut page, 2, now, |key| deadlines[key[0] as usize % 4]);
+        assert_eq!(after, [7; 32]);
+        assert_eq!(
+            page.iter().map(|item| item.1).collect::<Vec<_>>(),
+            [3, 5, 7, 1, 2, 6, 4, 0]
+        );
+    }
+
+    #[test]
     fn each_candidate_leads_once_without_changing_the_scan_boundary() {
         for len in 1..=16 {
             let ordered: Vec<Item> = (0..len).map(|i| ([i as u8; 32], i as u64)).collect();
             for sweep in 0..len * 2 {
                 let mut page = ordered.clone();
-                assert_eq!(order_page(&mut page, sweep), ordered[len - 1].0);
+                let now = tokio::time::Instant::now();
+                assert_eq!(
+                    order_page(&mut page, sweep, now, |_| now),
+                    ordered[len - 1].0
+                );
                 assert_eq!(page[0], ordered[sweep % len]);
                 page.sort_unstable();
                 assert_eq!(page, ordered);

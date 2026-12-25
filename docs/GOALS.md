@@ -4,6 +4,8 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+[Repair isolation](REJOIN_ISOLATION.md) exercises two groups losing one member each and returning separately. Measure persistent-volume recovery under sustained foreground writes and delays during active transfers next.
+
 [Shared replica preparation](REPLICA_LOAD.md) reduced median full stopped growth time by about 28% on ARM64 tmpfs. Measure persistent disks and foreground latency during live prefill before increasing transfer concurrency.
 
 [Parallel batch reads](READWIDTH_LOAD.md) verified all local workload calls with the opt-in enabled. Measure p99 and peak memory under simultaneous uploads and owner restarts before changing defaults.
