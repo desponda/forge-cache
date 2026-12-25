@@ -1,6 +1,6 @@
 #!/bin/sh
 # Sourced by run.sh after repair converges and verify_ledger writes ranges.
-# Requires the guest-lab image's owner-local audit listener on 127.0.0.1:19092.
+# Run guest-load on the control guest using its isolated owner links.
 
 direct_recovery() (
     [ "$#" = 0 ] || fail 'Direct recovery takes no arguments'
@@ -26,18 +26,20 @@ direct_recovery() (
     set -- $totals
     range_count=$1 acknowledged=$2
 
-    port=19092
     direct_verify() {
         result="$out/direct.$pod.$1.$2"
-        kc 8 exec "pod/$pod" -c cache -- /usr/local/bin/guest-load verify "$port" "$1" "$2" \
-            >"$result.load.json" 2>"$result.load.stderr" ||
+        (
+            ulimit -f 1024 || exit 1
+            timeout -k 2 10 guest-load verify-owner "$port" "$1" "$2"
+        ) >"$result.load.json" 2>"$result.load.stderr" ||
             fail "Direct verification failed on $pod for range $1 $2"
         validate load verify "$port" "$1" "$2" <"$result.load.json" >/dev/null \
             2>"$result.validator.stderr" ||
             fail "Invalid direct receipt from $pod for range $1 $2"
     }
 
-    for pod in forge-owner1-0 forge-owner2-0 forge-owner3-0; do
+    for port in 19101 19102 19103; do
+        pod=forge-owner$((port - 19100))-0
         before=$(identity "$pod" direct-before) || fail "Cannot identify $pod before direct verification"
         direct_verify 0 32 || exit 1
         while IFS=' ' read -r start count || [ -n "$start" ]; do

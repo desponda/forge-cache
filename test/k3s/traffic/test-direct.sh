@@ -7,25 +7,28 @@ trap 'rm -rf "$scratch"' EXIT
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
-# Deliberately model only the allowed direct exec and receipt contract.
-kc() (
-    [ "$#" = 11 ] && [ "$1:$2:$4:$5:$6:$7:$8:$9" = \
-        '8:exec:-c:cache:--:/usr/local/bin/guest-load:verify:19092' ] ||
-        fail "Unexpected exec command: $*"
-    case "$3" in pod/forge-owner[1-3]-0) ;; *) fail "Non-owner exec: $3";; esac
-    printf '%s %s %s\n' "$3" "${10}" "${11}" >>"$out/exec"
-    case "${fault:-}:$3:${10}" in
-        missing:pod/forge-owner2-0:1028) fail 'Blob missing on owner';;
-        wrong-port:pod/forge-owner2-0:1028) set -- "$@" 19000;;
-        *) set -- "$@" 19092;;
+# Model the control guest's direct command. Any kubectl call here is a bug.
+kc() { fail "Unexpected kubectl call: $*"; }
+timeout() (
+    [ "$#" = 8 ] && [ "$1:$2:$3:$4:$5" = '-k:2:10:guest-load:verify-owner' ] ||
+        fail "Unexpected direct command: $*"
+    case "$6" in 19101|19102|19103) ;; *) fail "Non-owner port: $6";; esac
+    printf '%s %s %s\n' "$6" "$7" "$8" >>"$out/exec"
+    port=$6
+    case "${fault:-}:$6:$7" in
+        missing:19102:1028) fail 'Blob missing on owner';;
+        timeout:19102:1028) exit 124;;
+        wrong-port:19102:1028) port=19101;;
+        routed-receipt:19102:1028) port=19000;;
     esac
-    printf '{"mode":"verify","port":%s,"first":%s,"count":%s}\n' "${12}" "${10}" "${11}"
+    printf '{"mode":"verify","port":%s,"first":%s,"count":%s}\n' "$port" "$7" "$8"
 )
 
 validate() (
-    [ "$#" = 5 ] && [ "$1:$2:$3" = load:verify:19092 ] || fail "Unexpected validation: $*"
+    [ "$#" = 5 ] && [ "$1:$2" = load:verify ] || fail "Unexpected validation: $*"
+    case "$3" in 19101|19102|19103) ;; *) fail "Non-owner receipt port: $3";; esac
     actual=$(cat)
-    expected=$(printf '{"mode":"verify","port":19092,"first":%s,"count":%s}' "$4" "$5")
+    expected=$(printf '{"mode":"verify","port":%s,"first":%s,"count":%s}' "$3" "$4" "$5")
     [ "$actual" = "$expected" ] || fail 'Unexpected receipt'
     printf '%s %s\n' "$4" "$5" >>"$out/validations"
 )
@@ -56,10 +59,14 @@ printf '{"owners":3,"seed_objects":32,"acknowledged_objects":3,"acknowledged_ran
     >"$out/expected"
 cmp "$out/expected" "$out/stdout"
 cmp "$out/expected" "$out/direct.summary.json"
-for pod in forge-owner1-0 forge-owner2-0 forge-owner3-0; do
-    printf 'pod/%s 0 32\npod/%s 1024 2\npod/%s 1028 1\n' "$pod" "$pod" "$pod"
+for slot in 1 2 3; do
+    port=1910$slot
+    pod=forge-owner$slot-0
+    printf '%s 0 32\n%s 1024 2\n%s 1028 1\n' "$port" "$port" "$port"
     for range in 0.32 1024.2 1028.1; do
-        [ -s "$out/direct.$pod.$range.load.json" ]
+        printf '{"mode":"verify","port":%s,"first":%s,"count":%s}\n' \
+            "$port" "${range%.*}" "${range#*.}" >"$out/expected-receipt"
+        cmp "$out/expected-receipt" "$out/direct.$pod.$range.load.json"
     done
 done >"$out/expected-exec"
 cmp "$out/expected-exec" "$out/exec"
@@ -72,7 +79,7 @@ reject() {
     [ ! -s "$out/stdout" ] && [ ! -e "$out/direct.summary.json" ]
 }
 
-for fault in missing wrong-port changed-volume changed-container; do
+for fault in missing timeout wrong-port routed-receipt changed-volume changed-container; do
     new_fixture "$fault"
     reject
     [ -s "$out/exec" ]
