@@ -52,7 +52,9 @@ fn scenario(
         .map(|name| fleet.start(name, 0, None, &[], false))
         .collect::<Result<Vec<_>>>()?;
     let shards: Vec<_> = addresses
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|triple| {
             triple
                 .iter()
