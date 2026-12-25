@@ -1,8 +1,8 @@
 //! Anonymous upload scratch for one standard owner. Create one budget per
-//! owner and move each reservation, writer, or sealed reader into the blocking
+//! owner and move each reservation, writer, or prepared upload into the blocking
 //! job that uses it. Dropping an async waiter cannot release the job's lease.
+use forge_service::store::Store;
 use rustix::fs::{Mode, OFlags, open, openat};
-use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
@@ -18,7 +18,6 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub(super) const MAX_BYTES: u64 = forge_service::store::LARGE_OBJECT_LIMIT as u64;
 const SLOTS: usize = 2;
 const _: () = assert!(MAX_BYTES * SLOTS as u64 <= 256 << 20);
-const VERIFY_BUFFER: usize = 64 << 10;
 
 type Key = [u8; 32];
 
@@ -186,28 +185,32 @@ impl Writer {
         Ok(self)
     }
 
-    /// After clean request EOF, verify the file contents in a blocking job.
-    /// The consumer still owns durable publication of the object.
-    pub(super) fn seal(self) -> io::Result<Sealed> {
+    /// After clean request EOF, close the writable descriptor and verify and
+    /// chunk the resulting anonymous file in the same blocking job.
+    pub(super) fn prepare(self) -> io::Result<Prepared> {
+        let (key, size) = (self.key, self.size);
+        let reader = self.seal()?;
+        let commit = Store::prepare_large(key, size, reader)?;
+        Ok(Prepared {
+            size,
+            commit: Box::new(commit),
+        })
+    }
+
+    fn seal(self) -> io::Result<Sealed> {
         if self.written != self.size {
             return Err(invalid("staged upload is shorter than declared size"));
         }
         let reader = read_only(&self.file)?;
         let Self {
-            file,
-            slot,
-            key,
-            size,
-            ..
+            file, slot, size, ..
         } = self;
         drop(file);
         // Keep the lease inside the reader before doing any I/O. On failure
         // its file closes before the permit becomes available again.
-        let mut sealed = Sealed {
+        let sealed = Sealed {
             file: reader,
             _slot: slot,
-            key,
-            size,
         };
         if sealed.file.metadata()?.len() != size {
             return Err(io::Error::new(
@@ -215,38 +218,27 @@ impl Writer {
                 "staging file length changed",
             ));
         }
-        let mut hash = Sha256::new();
-        let mut remaining = size as usize;
-        let mut buffer = [0; VERIFY_BUFFER];
-        while remaining != 0 {
-            let len = remaining.min(buffer.len());
-            sealed.read_exact(&mut buffer[..len])?;
-            hash.update(&buffer[..len]);
-            remaining -= len;
-        }
-        if Key::from(hash.finalize()) != key {
-            return Err(invalid("staged upload digest mismatch"));
-        }
-        sealed.rewind()?;
         Ok(sealed)
     }
 }
 
-pub(super) struct Sealed {
-    file: File,
-    _slot: OwnedSemaphorePermit,
-    key: Key,
+type Commit = Box<dyn FnOnce(&mut Store) -> io::Result<()> + Send>;
+
+pub(super) struct Prepared {
     size: u64,
+    commit: Commit,
 }
 
-impl Sealed {
-    pub(super) fn key(&self) -> Key {
-        self.key
+impl Prepared {
+    pub(super) fn admit(self, store: &mut Store) -> io::Result<u64> {
+        (self.commit)(store)?;
+        Ok(self.size)
     }
+}
 
-    pub(super) fn size(&self) -> u64 {
-        self.size
-    }
+struct Sealed {
+    file: File,
+    _slot: OwnedSemaphorePermit,
 }
 
 impl Read for Sealed {
@@ -295,6 +287,7 @@ mod tests {
     use super::*;
     use crate::cas_dir::Dir;
     use rustix::fs::fcntl_getfl;
+    use sha2::{Digest, Sha256};
     use std::{fs, os::unix::fs::FileExt, time::Duration};
 
     fn writer(budget: &Budget, data: &[u8]) -> Writer {
@@ -327,8 +320,7 @@ mod tests {
         let stage = stage.append(3, b"defg").unwrap();
         assert_eq!(kind(budget.reserve([0; 32], 1)), io::ErrorKind::WouldBlock);
         let mut sealed = stage.seal().unwrap();
-        assert_eq!(sealed.key(), Key::from(Sha256::digest(data)));
-        assert_eq!(sealed.size(), 7);
+        assert_eq!(sealed.file.metadata().unwrap().len(), 7);
         assert_eq!(sealed.file.metadata().unwrap().nlink(), 0);
         assert_eq!(
             fcntl_getfl(&sealed.file).unwrap() & OFlags::ACCMODE,
@@ -360,7 +352,7 @@ mod tests {
             assert_eq!(error, io::ErrorKind::InvalidInput);
         }
         let zero = writer(&budget, b"").seal().unwrap();
-        assert_eq!(zero.size(), 0);
+        assert_eq!(zero.file.metadata().unwrap().len(), 0);
     }
 
     #[test]
@@ -405,13 +397,13 @@ mod tests {
     }
 
     #[test]
-    fn seal_checks_the_file_for_truncation_and_wrong_hash() {
+    fn prepare_checks_the_sealed_file_for_truncation_and_wrong_hash() {
         let dir = Dir::new();
         let budget = Budget::open(&dir.0).unwrap();
-        let data = [21; VERIFY_BUFFER + 37];
+        let data = vec![21; forge_service::store::OBJECT_LIMIT + 37];
         let truncated = writer(&budget, &data).append(0, &data).unwrap();
         truncated.file.set_len(data.len() as u64 - 1).unwrap();
-        assert_eq!(kind(truncated.seal()), io::ErrorKind::InvalidData);
+        assert_eq!(kind(truncated.prepare()), io::ErrorKind::InvalidData);
 
         let wrong = writer(&budget, &data).append(0, &data).unwrap();
         wrong
@@ -419,12 +411,22 @@ mod tests {
             .write_all_at(b"x", data.len() as u64 - 1)
             .unwrap();
         let error = wrong
-            .seal()
+            .prepare()
             .err()
             .expect("corrupt staging file was accepted");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(error.to_string(), "staged upload digest mismatch");
+        assert_eq!(error.to_string(), "large object digest mismatch");
+
+        let other = budget.reserve([0; 32], MAX_BYTES).unwrap();
+        let prepared = writer(&budget, &data)
+            .append(0, &data)
+            .unwrap()
+            .prepare()
+            .unwrap();
+        assert_eq!(kind(budget.reserve([0; 32], 0)), io::ErrorKind::WouldBlock);
+        drop(prepared);
         assert!(budget.reserve([0; 32], MAX_BYTES).is_ok());
+        drop(other);
     }
 
     #[test]
