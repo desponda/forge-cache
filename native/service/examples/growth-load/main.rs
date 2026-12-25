@@ -48,9 +48,15 @@ const START: Duration = Duration::from_secs(5);
 const PREFILL_LIMIT: Duration = Duration::from_secs(18);
 const PREFILL_BUDGET: usize = 144;
 
+impl AsRef<std::path::Path> for cas_dir::Dir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
 struct Cluster {
     binary: PathBuf,
-    root: cas_dir::Dir,
+    root: Arc<cas_dir::Dir>,
     authority: PathBuf,
     owners: Vec<PathBuf>,
     strict: bool,
@@ -58,7 +64,7 @@ struct Cluster {
 
 impl Cluster {
     fn new(binary: PathBuf, strict: bool) -> io::Result<Self> {
-        let root = cas_dir::Dir::new();
+        let root = Arc::new(cas_dir::Dir::new());
         fs::set_permissions(&root.0, fs::Permissions::from_mode(0o700))?;
         let authority = root.0.join("authority");
         let owners: Vec<_> = (0..9).map(|i| root.0.join(format!("owner-{i}"))).collect();
@@ -107,7 +113,7 @@ impl Cluster {
     }
 
     async fn start(&self, command: &mut Command, port: u16) -> Result<(Process, u16)> {
-        let mut process = Process::start(command, &self.root.0)?;
+        let mut process = Process::start_in(command, &self.root)?;
         let port = timeout(START, process.ready(port)).await??;
         Ok((process, port))
     }
@@ -125,7 +131,7 @@ impl Cluster {
     async fn verify_membership(&self, ports: &[u16]) -> Result<()> {
         let mut cmd = self.command();
         cmd.arg("inspect-cluster").arg(&self.authority);
-        let mut child = Process::start(&mut cmd, &self.root.0)?;
+        let mut child = Process::start_in(&mut cmd, &self.root)?;
         let observed = timeout(START, child.wait()).await??;
         let placement = oracle::Placement::initial(2)?.append(2)?;
         let mut expected = String::from("generation=2\n");
@@ -145,7 +151,7 @@ impl Cluster {
     async fn finish(&self, incoming: &[u16]) -> Result<String> {
         let mut command = self.migration("finish-growth", incoming);
         command.args(&self.owners);
-        let mut process = Process::start(&mut command, &self.root.0)?;
+        let mut process = Process::start_in(&mut command, &self.root)?;
         Ok(timeout(Duration::from_secs(12), process.wait()).await??)
     }
 
@@ -159,7 +165,7 @@ impl Cluster {
             command.env("FORGE_PREFILL_DEFER", "1");
         }
         let started = Instant::now();
-        let mut process = Process::start(&mut command, &self.root.0)?;
+        let mut process = Process::start_in(&mut command, &self.root)?;
         let segment = self.owners[6].join("payload.v1.seg");
         Ok(timeout(PREFILL_LIMIT, watch_copy(&mut process, &segment, started)).await??)
     }
@@ -372,7 +378,7 @@ async fn run(binary: PathBuf, degraded: bool, resume: bool) -> Result<Value> {
                 .args(&cluster.owners[6..]);
             let pass = window::run(
                 &mut command,
-                &cluster.root.0,
+                &cluster.root,
                 &segment,
                 router.pid(),
                 &pids,

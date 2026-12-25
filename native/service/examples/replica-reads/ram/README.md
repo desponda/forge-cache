@@ -62,7 +62,8 @@ cargo run --offline --locked --release --manifest-path native/service/Cargo.toml
   --example ram-load -- native/service/target/release/forge-service 1 --shared-v3
 ```
 
-Keep the JavaScript driver for parity trials. Compare schedules, exact
-bytes and counters across drivers, and label timings and RSS by driver.
+Use the same Rust driver for timing and RSS comparisons. For cross-driver
+parity checks, compare schedules, exact bytes and counters
+against the [JavaScript driver from the pre-retirement checkout](https://github.com/desponda/forge-cache/blob/ebd8afbca9c592e6e6f5a980be6c7985593bd0b4/scripts/native-ram-load.mjs).
 These short loopback results do not establish physical storage cost,
 steady-state memory or host-loss recovery.

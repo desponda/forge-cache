@@ -1,11 +1,10 @@
 # Weighted growth and synthetic skew
 
-Run this fixture on Linux with Node 24 from the repository root. It exercises `plan-growth`, `grow` and `inspect-cluster` using private disposable stores under `TMPDIR`. All owner and router traffic stays on loopback.
+Run this Rust fixture on Linux from the repository root. It exercises `plan-growth`, `grow` and `inspect-cluster` using private disposable stores under `TMPDIR`. All owner and router traffic stays on loopback.
 
 ```sh
-npm ci
-cargo build --locked --release --manifest-path native/service/Cargo.toml
-node scripts/native-growth-plan-load.mjs native/service/target/release/forge-service
+cargo build --locked --release --manifest-path native/service/Cargo.toml --bin forge-service --example growth-replay
+native/service/target/release/examples/growth-replay plan native/service/target/release/forge-service
 ```
 
 ## Placement and workload
@@ -36,7 +35,7 @@ These totals come from the deterministic input and oracle. A successful Linux ru
 
 ## Interpreting the output
 
-One `native-growth-shape-v1` JSON row reports both layouts. Each group lists its three `ownerPorts`, `currentPerOwner` for current assignments and `residentPerOwner` including historical copies. All three owners in a group must match both logical counts. `modeledGroupReadUnits` describes demand at the group boundary. The test sends verification reads and does not benchmark demand or per-owner read distribution.
+One `native-growth-shape-v1` JSON row reports both layouts. Each group lists its three `ownerPorts`, `currentPerOwner` for current assignments and `residentPerOwner` including historical copies. All three owners in a group must match both logical counts. `modeledGroupReadUnits` describes demand at the group boundary. The test sends verification reads and does not benchmark demand or per-owner read distribution. Use the same replay driver and mode for both owner revisions when comparing results.
 
 `growth` reports the exact movement from the input inventory and the three-copy logical byte volume. `growth.inputPanels` describe the workload before that append. Each generation's `panels` describe the inventory after its new writes. The minimum and maximum of the three seed panels show sensitivity to digest assignment and the selected hot prefixes. They are finite workload ranges with no statistical coverage claim. For example, the final prefix panel with two original groups puts 46.1–70.6% of its logical bytes on its largest group, compared with 55.2–60.0% across the uniform panels. The largest group has 58.3% of the buckets.
 

@@ -215,12 +215,12 @@ impl Debt {
     }
 }
 
-async fn debt(binary: &Path, root: &Path, directory: &Path) -> Result<Debt> {
+async fn debt(binary: &Path, root: &Arc<local::TrialDir>, directory: &Path) -> Result<Debt> {
     timeout(RPC, async {
         loop {
-            let mut cmd = command(binary, root);
+            let mut cmd = command(binary, &root.0);
             cmd.arg("repair-status").arg(directory);
-            let mut child = process::Process::start(&mut cmd, root)?;
+            let mut child = process::Process::start_in(&mut cmd, root)?;
             match timeout(Duration::from_secs(2), child.wait()).await? {
                 Ok(stdout) => return Debt::parse(&serde_json::from_str(&stdout)?),
                 Err(error) if error.to_string().contains("repair status busy") => {
@@ -277,7 +277,7 @@ async fn exercise(binary: &Path, quick: bool, parallel: bool) -> Result<()> {
 
     let sentinel = Sentinel::new()?;
     sentinel.upload(address).await?;
-    let initial = debt(binary, &root.0, &actions).await?;
+    let initial = debt(binary, &root, &actions).await?;
     let mut expected = [0; GROUPS];
     expected[RETURNING_GROUP] = 1;
     if initial.group_entries != expected || initial.bytes != SENTINEL_BYTES as u64 {
@@ -338,7 +338,7 @@ async fn exercise(binary: &Path, quick: bool, parallel: bool) -> Result<()> {
 
     let (drained, final_debt) = timeout(REPAIR_LIMIT, async {
         loop {
-            let snapshot = debt(binary, &root.0, &actions).await?;
+            let snapshot = debt(binary, &root, &actions).await?;
             if snapshot.group_entries == [0; GROUPS] {
                 return Ok::<_, Box<dyn std::error::Error>>((Instant::now(), snapshot));
             }

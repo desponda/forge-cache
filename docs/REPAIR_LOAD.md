@@ -1,13 +1,15 @@
 # Repair lag under foreground load
 
-Run from the repository root on a trusted Linux host with Node 24 dependencies installed and a release binary that supports [two-ack mirrors](decisions/0009-rolling-restarts.md). Use a disposable local filesystem for the native stores. Record the service revision, build profile, CPU count, memory and filesystem with the resulting JSONL.
+Run from the repository root on a trusted Linux host with cached Cargo dependencies and a release service binary that supports [two-ack mirrors](decisions/0009-rolling-restarts.md). Use a disposable local filesystem for the native stores. Record the service revision, driver, build profile, CPU count, memory and filesystem with the resulting JSONL.
 
 ```sh
-cargo build --locked --release --manifest-path native/service/Cargo.toml
-node scripts/native-repair-load.mjs native/service/target/release/forge-service > repair-load.jsonl
+cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+  --bin forge-service --example rolling-replay
+service=native/service/target/release/forge-service
+native/service/target/release/examples/rolling-replay repair "$service" > repair-load.jsonl
 ```
 
-The optional second argument selects an acknowledgement window of 1,000–6,000 ms. The owner stays down for the survivor checks after the cohort freezes. `timesMs.stoppedDuration` includes those checks. The default window is 4,000 ms, preceded by 1,250 ms of all-owner traffic. Compare runs with matching outage lengths and build profiles. See the [rolling restart fixture](VERIFICATION.md#rolling-owner-restarts) for strict-mode comparison and repeated member loss.
+Append an optional acknowledgement window of 1,000–6,000 ms after the service path. The owner stays down for the survivor checks after the cohort freezes. `timesMs.stoppedDuration` includes those checks. The default window is 4,000 ms, preceded by 1,250 ms of all-owner traffic. The Rust tonic client retains the `forge-repair-load-v1` workload identifier and emits `driver: "rust"` and `node: null`. Compare runs with matching drivers, outage lengths and build profiles. See the [rolling restart fixture](VERIFICATION.md#rolling-owner-restarts) for strict-mode comparison and repeated member loss.
 
 ## Workload
 

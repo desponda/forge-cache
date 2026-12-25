@@ -38,6 +38,12 @@ const COMMAND: Duration = Duration::from_secs(45);
 
 struct Root(PathBuf);
 
+impl AsRef<std::path::Path> for Root {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
 impl Root {
     fn new() -> io::Result<Self> {
         let mut builder = fs::DirBuilder::new();
@@ -74,14 +80,14 @@ impl Drop for Root {
 
 struct Lab {
     binary: PathBuf,
-    root: Root,
+    root: std::sync::Arc<Root>,
     action: PathBuf,
     stores: Vec<PathBuf>,
 }
 
 impl Lab {
     fn new(binary: PathBuf) -> Result<Self> {
-        let root = Root::new()?;
+        let root = std::sync::Arc::new(Root::new()?);
         let action = root.dir("actions")?;
         let stores = (0..9)
             .map(|i| root.dir(&format!("owner-{i}")))
@@ -124,7 +130,7 @@ impl Lab {
     }
 
     async fn start(&self, command: &mut Command, port: u16) -> Result<(Process, u16)> {
-        let mut process = Process::start(command, &self.root.0)?;
+        let mut process = Process::start_in(command, &self.root)?;
         let port = timeout(READY, process.ready(port)).await??;
         Ok((process, port))
     }
@@ -141,11 +147,11 @@ impl Lab {
     }
 
     fn prefill(&self, triple: &str, budget: usize) -> io::Result<Process> {
-        Process::start(
+        Process::start_in(
             self.transfer("prefill", triple)
                 .arg(budget.to_string())
                 .args(&self.stores[6..]),
-            &self.root.0,
+            &self.root,
         )
     }
 }
@@ -277,9 +283,9 @@ async fn measure(binary: PathBuf) -> Result<Value> {
     let all = seed.iter().chain(&late).copied().collect::<Vec<_>>();
     let moved = all.iter().filter(|blob| blob.moves).count();
     let finish_start = Instant::now();
-    let mut finish = Process::start(
+    let mut finish = Process::start_in(
         lab.transfer("finish-growth", &added).args(&lab.stores),
-        &lab.root.0,
+        &lab.root,
     )?;
     let response = timeout(COMMAND, finish.wait()).await??;
     let finish_ns = elapsed_ns(finish_start);
