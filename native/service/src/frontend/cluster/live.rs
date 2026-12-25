@@ -202,7 +202,7 @@ impl State {
             biased;
             _=client.read(&mut byte)=>Err("control connection closed or sent extra input".into()),
             _=bridge.cancelled()=>Err(RETAIN.into()),
-            result=migrate(&previous,&plan.route)=>result,
+            result=migrate(&previous,&plan.route,&bridge.writers)=>result,
         };
         // The select can finish on a different task from a failed write.
         // Claim publication before any durable change to close that race.
@@ -263,7 +263,11 @@ impl State {
     }
 }
 
-async fn migrate(previous: &Arc<Route>, next: &Route) -> Result<(copy::Report, u64)> {
+async fn migrate(
+    previous: &Arc<Route>,
+    next: &Route,
+    writers: &bridge::Writers,
+) -> Result<(copy::Report, u64)> {
     // Every RPC admitted after the exchange uses the write bridge, including
     // requests on already established HTTP/2 connections. Only earlier
     // handlers need to drain before the first page.
@@ -274,7 +278,7 @@ async fn migrate(previous: &Arc<Route>, next: &Route) -> Result<(copy::Report, u
     })
     .await
     .map_err(|_| "pre-transition RPCs did not drain")?;
-    let report = copy::migrate(&previous.cluster, &next.cluster).await?;
+    let report = copy::migrate(&previous.cluster, &next.cluster, writers).await?;
     let actions = audit::verify(&next.cluster).await?;
     Ok((report, actions))
 }

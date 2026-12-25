@@ -32,7 +32,11 @@ pub(super) struct Report {
 /// the first inventory request until cutover, a moving write must reach every
 /// target replica before touching the source. Such inserts can sort behind
 /// the walk cursor because their target copies already exist.
-pub(super) async fn migrate(source: &Cluster, target: &Cluster) -> Result<Report> {
+pub(super) async fn migrate(
+    source: &Cluster,
+    target: &Cluster,
+    writers: &super::bridge::Writers,
+) -> Result<Report> {
     let new_group = validate_expansion(source, target)?;
     let destinations = &target.shards[new_group];
     for peer in destinations {
@@ -50,6 +54,11 @@ pub(super) async fn migrate(source: &Cluster, target: &Cluster) -> Result<Report
                 add(&mut report.scanned, 1)?;
                 if !moves(&source.placement, &target.placement, group, &key) {
                     continue;
+                }
+                // Give writers one bounded turn before the next copy. No
+                // permits are held. Never wait indefinitely for an idle gap.
+                if writers.busy() {
+                    sleep(Duration::from_millis(75)).await;
                 }
                 let permit = pacer
                     .admit(size, reserve(&source.transport().transfers))
