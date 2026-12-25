@@ -5,6 +5,14 @@
 //!   --example large-range-cost --bin forge-service
 //! native/service/target/release/examples/large-range-cost \
 //!   native/service/target/release/forge-service 19341 tail idle
+//! native/service/target/release/examples/large-range-cost routing \
+//!   native/service/target/release/forge-service head-first
+//!
+//! For routing, use a private ext4 TMPDIR with at least 1 GiB available and
+//! repeat with tail-first. The driver starts one authority and three owners
+//! on private loopback ports. Every pair reads through the authority first,
+//! then directly from the selected owner. The direct call can inherit cache
+//! warmth, so use the pair for read-work attribution.
 //!
 //! Use the same measurement binary, unused loopback port and isolated TMPDIR
 //! for alternating control and candidate owners. Repeat for head, tail,
@@ -33,6 +41,9 @@
 #[allow(dead_code)]
 #[path = "ram-load/local.rs"]
 mod local;
+#[cfg(target_os = "linux")]
+#[path = "large-range-cost/routing.rs"]
+mod routing;
 #[cfg(target_os = "linux")]
 #[path = "streamed-owner-cost/sample.rs"]
 mod sample;
@@ -84,9 +95,9 @@ mod trial {
     use tokio::time::timeout;
     use tonic::transport::{Channel, Endpoint};
 
-    const USAGE: &str = "large-range-cost FORGE_SERVICE PORT head|tail|head-over|whole|historical idle|pair [--duplicate-before-read]";
-    const SIZE: usize = 128 << 20;
-    const SLICE: usize = 128 << 10;
+    const USAGE: &str = "large-range-cost FORGE_SERVICE PORT head|tail|head-over|whole|historical idle|pair [--duplicate-before-read]\n+                        large-range-cost routing FORGE_SERVICE head-first|tail-first";
+    pub(super) const SIZE: usize = 128 << 20;
+    pub(super) const SLICE: usize = 128 << 10;
     const MIN_EXTENT: usize = 16 << 10;
     const MAX_EXTENT: usize = 256 << 10;
 
@@ -292,42 +303,72 @@ mod trial {
         }
     }
 
-    struct ReadCost {
+    pub(super) struct ReadCost {
         start_ns: u64,
         headers_ns: u64,
         first_data_ns: u64,
         complete_ns: u64,
         verified_bytes: usize,
+        frames: usize,
+        first_frame_bytes: usize,
+        last_frame_bytes: usize,
     }
 
     impl ReadCost {
-        fn json(&self) -> Value {
+        pub(super) fn json(&self) -> Value {
             json!({
                 "start_from_phase_ns": self.start_ns,
                 "response_headers_ns": self.headers_ns - self.start_ns,
                 "first_data_ns": self.first_data_ns - self.start_ns,
                 "complete_ns": self.complete_ns - self.start_ns,
                 "verified_bytes": self.verified_bytes,
+                "protobuf_frames": self.frames,
+                "first_frame_bytes": self.first_frame_bytes,
+                "last_frame_bytes": self.last_frame_bytes,
             })
         }
     }
 
-    async fn read(
+    #[derive(Clone, Copy)]
+    pub(super) enum ReadRoute<'a> {
+        Direct,
+        Pinned(&'a tonic::metadata::MetadataValue<tonic::metadata::Ascii>),
+        Authority,
+    }
+
+    pub(super) fn spool_frame_bytes(at: usize, end: usize) -> usize {
+        (workload::MAX_READ_FRAME - at % workload::MAX_READ_FRAME).min(end - at)
+    }
+
+    pub(super) async fn read(
         client: &mut Client,
         blob: &Blob,
         range: Range<usize>,
         phase: Instant,
+        route: ReadRoute<'_>,
     ) -> Result<ReadCost> {
         let full = range == (0..SIZE);
-        let request = workload::request(ReadRequest {
+        let mut request = workload::request(ReadRequest {
             resource_name: format!("blobs/{}/{}", blob.hash, SIZE),
             read_offset: range.start as i64,
             read_limit: if full { 0 } else { range.len() as i64 },
         });
+        if let ReadRoute::Pinned(pin) = route {
+            request
+                .metadata_mut()
+                .insert("x-forge-static-replica-v1", pin.clone());
+        }
         let start_ns = elapsed_ns(phase);
-        let mut body = client.read(request).await?.into_inner();
+        let response = client.read(request).await?;
         let headers_ns = elapsed_ns(phase);
+        if response.metadata().contains_key("grpc-status") {
+            return Err("unexpected terminal status in read headers".into());
+        }
+        let mut body = response.into_inner();
         let mut first_data_ns = None;
+        let mut first_frame_bytes = 0;
+        let mut last_frame_bytes = 0;
+        let mut frames = 0;
         let mut at = range.start;
         let mut expected = [0; workload::MAX_READ_FRAME];
         let mut hash = full.then(Sha256::new);
@@ -337,6 +378,14 @@ mod trial {
             if len == 0 || len > expected.len() || len > range.end - at {
                 return Err(format!("unexpected payload at logical offset {at}").into());
             }
+            if matches!(route, ReadRoute::Authority) && len != spool_frame_bytes(at, range.end) {
+                return Err(format!("unexpected authority frame length {len} at {at}").into());
+            }
+            if frames == 0 {
+                first_frame_bytes = len;
+            }
+            last_frame_bytes = len;
+            frames += 1;
             fill(SIZE, at, &mut expected[..len]);
             if frame.data.as_ref() != &expected[..len] {
                 return Err(format!("incorrect bytes at logical offset {at}").into());
@@ -345,6 +394,14 @@ mod trial {
                 hash.update(&frame.data);
             }
             at += len;
+        }
+        let trailers = body.trailers().await?.ok_or("missing read trailers")?;
+        let statuses = trailers.get_all("grpc-status");
+        let mut statuses = statuses.iter();
+        if statuses.next().map(|status| status.as_encoded_bytes()) != Some(b"0".as_slice())
+            || statuses.next().is_some()
+        {
+            return Err("invalid read terminal status".into());
         }
         if at != range.end || hash.is_some_and(|hash| format!("{:x}", hash.finalize()) != blob.hash)
         {
@@ -356,10 +413,13 @@ mod trial {
             first_data_ns: first_data_ns.ok_or("read returned no payload")?,
             complete_ns: elapsed_ns(phase),
             verified_bytes: at - range.start,
+            frames,
+            first_frame_bytes,
+            last_frame_bytes,
         })
     }
 
-    async fn connection(address: SocketAddrV4) -> Result<Channel> {
+    pub(super) async fn connection(address: SocketAddrV4) -> Result<Channel> {
         Ok(timeout(
             local::CALL_TIMEOUT,
             Endpoint::from_shared(format!("http://{address}"))?
@@ -369,7 +429,7 @@ mod trial {
         .await??)
     }
 
-    fn client(channel: Channel) -> Client {
+    pub(super) fn client(channel: Channel) -> Client {
         Client::new(channel)
             .max_decoding_message_size(workload::MAX_READ_FRAME + 16)
             .max_encoding_message_size(workload::MAX_READ_FRAME + 256)
@@ -434,10 +494,12 @@ mod trial {
         let before = Sample::capture(pid, store)?;
         let started = Instant::now();
         let (probe, peer) = timeout(workload::RPC_LIMIT, async {
-            let target = read(probe, blob, range.clone(), started);
+            let target = read(probe, blob, range.clone(), started, ReadRoute::Direct);
             if let Some(peer) = peer {
-                let (target, peer) =
-                    tokio::try_join!(target, read(peer, blob, range.clone(), started))?;
+                let (target, peer) = tokio::try_join!(
+                    target,
+                    read(peer, blob, range.clone(), started, ReadRoute::Direct)
+                )?;
                 if target.start_ns >= peer.complete_ns || peer.start_ns >= target.complete_ns {
                     return Err("paired RPC intervals did not overlap".into());
                 }
@@ -546,8 +608,14 @@ mod trial {
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let work = async {
+            if matches!(args.first(), Some(mode) if mode == "routing") {
+                return super::routing::run(&args[1..]).await;
+            }
+            execute(Options::parse(&args)?).await
+        };
         tokio::select! {
-            result = execute(Options::parse(&args)?) => result,
+            result = work => result,
             _ = interrupt.recv() => Err("interrupted by SIGINT".into()),
             _ = terminate.recv() => Err("interrupted by SIGTERM".into()),
         }
