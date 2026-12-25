@@ -229,8 +229,7 @@ impl Owner {
                 let reply: FindMissingBlobsResponse = one(response, traffic).await?;
                 for id in reply.missing_blob_digests {
                     require(
-                        page.iter().any(|&requested| requested == &id)
-                            && outstanding.remove(id.hash.as_str()) == Some(&id),
+                        page.contains(&&id) && outstanding.remove(id.hash.as_str()) == Some(&id),
                         "unexpected, wrong-size or repeated missing digest",
                     )?;
                 }
