@@ -1,9 +1,12 @@
 //! Volatile mirror traffic counters for the trusted loopback operator port.
-use super::Cluster;
+use super::{Cluster, placement::MAX_GROUPS};
 use std::sync::Arc;
 use std::{
     fmt,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::atomic::{
+        AtomicU64, AtomicUsize,
+        Ordering::{Acquire, Relaxed, Release},
+    },
 };
 
 #[derive(Default)]
@@ -32,71 +35,128 @@ pub(super) struct Group {
     pub(super) repair_transfer_deferrals: Counter,
 }
 
-pub(super) struct Metrics(Vec<Arc<Group>>);
+pub(super) struct Metrics {
+    groups: Vec<Arc<Group>>,
+    committed: Option<AtomicUsize>,
+}
 
 impl Cluster {
     pub(super) fn mirror_metrics(&self, group: usize) -> Option<&Group> {
-        self.metrics
-            .as_ref()
-            .map(|metrics| metrics.0[group].as_ref())
+        self.metrics.as_ref()?.group(group)
     }
 }
 
 impl Metrics {
     pub(super) fn new(groups: usize) -> Self {
-        Self((0..groups).map(|_| Arc::default()).collect())
+        Self {
+            groups: (0..groups).map(|_| Arc::default()).collect(),
+            committed: None,
+        }
+    }
+
+    /// A quorum router shares one bank across its committed route views.
+    /// Pending destination views must not attach it: they can outlive an
+    /// abort and the next append may reuse the same group ordinal.
+    pub(super) fn catalog_bank() -> Self {
+        Self {
+            groups: (0..MAX_GROUPS).map(|_| Arc::default()).collect(),
+            committed: Some(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Call when installing a validated committed route, never its candidate.
+    /// An older observation can race the install but cannot hide new groups.
+    pub(super) fn show_committed(&self, groups: usize) -> Result<(), &'static str> {
+        let committed = self
+            .committed
+            .as_ref()
+            .ok_or("expected a catalog metrics bank")?;
+        if !(1..=MAX_GROUPS).contains(&groups) {
+            return Err("catalog metrics require one through eight committed groups");
+        }
+        committed.fetch_max(groups, Release);
+        Ok(())
     }
 
     pub(super) fn expanded(&self) -> Self {
-        let mut groups = self.0.clone();
-        groups.push(Arc::default());
-        Self(groups)
+        let mut groups = self.visible().to_vec();
+        // Local routes grow by replacing a snapshot. A catalog snapshot
+        // cannot publish or later inherit a new group through this API.
+        if self.committed.is_none() {
+            groups.push(Arc::default());
+        }
+        Self {
+            groups,
+            committed: None,
+        }
+    }
+
+    fn visible(&self) -> &[Arc<Group>] {
+        let count = self
+            .committed
+            .as_ref()
+            .map_or(self.groups.len(), |count| count.load(Acquire));
+        &self.groups[..count]
+    }
+
+    fn group(&self, index: usize) -> Option<&Group> {
+        self.visible().get(index).map(Arc::as_ref)
     }
 
     pub(super) fn render(&self, out: &mut dyn fmt::Write) -> fmt::Result {
-        self.peers(
+        // Take the same visibility snapshot for all families in a scrape.
+        let groups = self.visible();
+        Self::peers(
+            groups,
             out,
             "read_attempts",
             "Foreground owner read attempts.",
             |p| &p.read_attempts,
         )?;
-        self.peers(
+        Self::peers(
+            groups,
             out,
             "read_selected_items",
             "Verified items selected from this owner.",
             |p| &p.read_selected_items,
         )?;
-        self.peers(
+        Self::peers(
+            groups,
             out,
             "deadline_failures",
             "Foreground owner calls that returned a deadline error.",
             |p| &p.deadline_failures,
         )?;
-        self.peers(
+        Self::peers(
+            groups,
             out,
             "skipped_calls",
             "Owner calls omitted by the cooldown policy.",
             |p| &p.skipped_calls,
         )?;
-        self.groups(
+        Self::group_family(
+            groups,
             out,
             "degraded_write_items",
             "Successful upload items with durable repair obligations.",
             |g| &g.degraded_write_items,
         )?;
-        self.groups(
+        Self::group_family(
+            groups,
             out,
             "repair_completions",
             "Background repair jobs verified and completed.",
             |g| &g.repair_completions,
         )?;
-        self.groups(
+        Self::group_family(
+            groups,
             out,
             "repair_failures",
             "Background repair attempts that failed.",
             |g| &g.repair_failures,
         )?;
-        self.groups(
+        Self::group_family(
+            groups,
             out,
             "repair_transfer_deferrals",
             "Paced background jobs deferred for transfer capacity.",
@@ -106,7 +166,7 @@ impl Metrics {
     }
 
     fn peers(
-        &self,
+        groups: &[Arc<Group>],
         out: &mut dyn fmt::Write,
         name: &str,
         help: &str,
@@ -114,7 +174,7 @@ impl Metrics {
     ) -> fmt::Result {
         let name = format!("forge_mirror_{name}_total");
         write_family(out, &name, help)?;
-        for (group, metrics) in self.0.iter().enumerate() {
+        for (group, metrics) in groups.iter().enumerate() {
             for (peer, metrics) in metrics.peers.iter().enumerate() {
                 let count = counter(metrics).0.load(Relaxed);
                 writeln!(out, "{name}{{group=\"{group}\",peer=\"{peer}\"}} {count}")?;
@@ -123,8 +183,8 @@ impl Metrics {
         Ok(())
     }
 
-    fn groups(
-        &self,
+    fn group_family(
+        groups: &[Arc<Group>],
         out: &mut dyn fmt::Write,
         name: &str,
         help: &str,
@@ -132,7 +192,7 @@ impl Metrics {
     ) -> fmt::Result {
         let name = format!("forge_mirror_{name}_total");
         write_family(out, &name, help)?;
-        for (group, metrics) in self.0.iter().enumerate() {
+        for (group, metrics) in groups.iter().enumerate() {
             let count = counter(metrics).0.load(Relaxed);
             writeln!(out, "{name}{{group=\"{group}\"}} {count}")?;
         }
@@ -149,12 +209,115 @@ mod tests {
     use super::*;
 
     #[test]
+    fn catalog_only_exposes_new_counters_after_commit() {
+        let bank = Metrics::catalog_bank();
+        assert!(bank.group(0).is_none());
+        assert!(bank.show_committed(0).is_err());
+        assert!(bank.show_committed(MAX_GROUPS + 1).is_err());
+        bank.show_committed(1).unwrap();
+        bank.group(0).unwrap().repair_completions.add(3);
+        assert!(bank.group(1).is_none());
+
+        // A speculative expansion cannot write into an ordinal that a
+        // different committed append may later use.
+        let abandoned = bank.expanded();
+        assert!(abandoned.group(1).is_none());
+        assert!(abandoned.show_committed(2).is_err());
+        bank.show_committed(2).unwrap();
+        assert!(abandoned.group(1).is_none());
+        let mut report = String::new();
+        bank.render(&mut report).unwrap();
+        assert!(report.contains("forge_mirror_repair_completions_total{group=\"0\"} 3\n"));
+        assert!(report.contains("forge_mirror_repair_completions_total{group=\"1\"} 0\n"));
+        assert!(!report.contains("group=\"2\""));
+
+        // A router may observe several commits at once. A delayed older
+        // observation must leave both visibility and counters intact.
+        bank.group(1).unwrap().repair_failures.add(2);
+        bank.show_committed(MAX_GROUPS).unwrap();
+        bank.show_committed(1).unwrap();
+        assert_eq!(bank.visible().len(), MAX_GROUPS);
+        assert!(bank.group(MAX_GROUPS).is_none());
+        assert_eq!(bank.group(1).unwrap().repair_failures.0.load(Relaxed), 2);
+        report.clear();
+        bank.render(&mut report).unwrap();
+        assert_eq!(
+            report.lines().filter(|line| !line.starts_with('#')).count(),
+            128
+        );
+    }
+
+    #[test]
+    fn a_scrape_keeps_one_committed_prefix_when_growth_commits_mid_render() {
+        struct Scrape<'a> {
+            bank: &'a Metrics,
+            output: String,
+        }
+
+        impl fmt::Write for Scrape<'_> {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                if self.output.is_empty() {
+                    self.bank.show_committed(2).unwrap();
+                }
+                self.output.push_str(text);
+                Ok(())
+            }
+        }
+
+        let bank = Metrics::catalog_bank();
+        bank.show_committed(1).unwrap();
+        let mut scrape = Scrape {
+            bank: &bank,
+            output: String::new(),
+        };
+        bank.render(&mut scrape).unwrap();
+        assert_eq!(
+            scrape
+                .output
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .count(),
+            16
+        );
+        assert!(!scrape.output.contains("group=\"1\""));
+        scrape.output.clear();
+        bank.render(&mut scrape).unwrap();
+        assert_eq!(
+            scrape
+                .output
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .count(),
+            32
+        );
+    }
+
+    #[test]
+    fn local_expansion_still_shares_existing_counters() {
+        let local = Metrics::new(1);
+        let expanded = local.expanded();
+        local.group(0).unwrap().repair_transfer_deferrals.add(1);
+        assert_eq!(
+            expanded
+                .group(0)
+                .unwrap()
+                .repair_transfer_deferrals
+                .0
+                .load(Relaxed),
+            1
+        );
+        assert!(local.group(1).is_none());
+        assert!(expanded.group(1).is_some());
+    }
+
+    #[test]
     fn mirror_metrics_has_fixed_series_and_independent_groups() {
         let metrics = Metrics::new(8);
-        metrics.0[7].peers[2].read_attempts.add(1);
-        metrics.0[7].peers[2].read_selected_items.add(3);
-        metrics.0[7].repair_completions.add(2);
-        metrics.0[7].repair_transfer_deferrals.add(5);
+        let last = metrics.group(7).unwrap();
+        last.peers[2].read_attempts.add(1);
+        last.peers[2].read_selected_items.add(3);
+        last.repair_completions.add(2);
+        last.repair_transfer_deferrals.add(5);
         let mut report = String::new();
         metrics.render(&mut report).unwrap();
         assert_eq!(
