@@ -110,6 +110,9 @@ mod presence;
 mod range_tests;
 mod retention;
 mod retention_metrics;
+#[cfg(test)]
+#[path = "store/tests/tree_marker.rs"]
+mod tree_marker;
 pub use debt::{RepairCount, RepairReader, RepairSnapshot};
 pub use large_read::LargeRead;
 pub use presence::PresenceIndex;
@@ -841,7 +844,12 @@ impl Store {
         }
         // Exclusive ownership makes this verified read stable until commit.
         let old = self.get_action(key, size)?;
-        if old.as_deref() == Some(data) {
+        let marker = if tree_action_envelope(data) {
+            member::missing_tree_marker(&self.index()?.begin_read().map_err(Error::other)?)?
+        } else {
+            None
+        };
+        if old.as_deref() == Some(data) && marker.is_none() {
             return Ok(());
         }
         self.check_space(|| (0, data.len() as u64))?;
@@ -889,6 +897,10 @@ impl Store {
             usage.insert(1, (count, bytes)).map_err(Error::other)?;
             bytes
         };
+        if let Some(id) = marker {
+            // Format, action and usage become visible at the same durable commit.
+            member::stage_tree_marker(&tx, id)?;
+        }
         let mut owners = self.owners.take();
         self.commit(tx)?;
         if let Some(owners) = &mut owners {
@@ -1057,6 +1069,31 @@ impl Store {
         }
         Ok(Some(trim_range(data, range)))
     }
+}
+
+// Recognize the action_record v1 envelope without decoding REAPI in Store.
+// The adapter validates the action semantics and its verified CAS closure.
+// Store also accepts opaque legacy payloads, including empty and zero-led data.
+fn tree_action_envelope(data: &[u8]) -> bool {
+    let Some((&[1, a, b, c, d, hi, lo], body)) = data
+        .strip_prefix(b"\0forge-action")
+        .and_then(|data| data.split_first_chunk::<7>())
+    else {
+        return false;
+    };
+    let len = u32::from_be_bytes([a, b, c, d]) as usize;
+    let count = usize::from(u16::from_be_bytes([hi, lo]));
+    let Some((action, edges)) = body.split_at_checked(len) else {
+        return false;
+    };
+    if action.first().is_none_or(|&tag| tag == 0)
+        || !(1..=4096).contains(&count)
+        || edges.len() != count * 40
+    {
+        return false;
+    }
+    let (edges, _) = edges.as_chunks::<40>();
+    edges.windows(2).all(|pair| pair[0] < pair[1])
 }
 
 fn index_io_error(error: &Error) -> bool {
