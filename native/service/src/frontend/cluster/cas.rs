@@ -11,7 +11,10 @@ use crate::{
 };
 use prost::bytes::Bytes;
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 use tokio::time::Instant;
 use tonic::{Code, Request, Response, Status};
 
@@ -67,7 +70,93 @@ fn verify_read(expected: &api::Digest, item: ReadItem) -> Result<Bytes, Code> {
     Ok(item.data)
 }
 
+struct ReadJob {
+    position: usize,
+    copies: u64,
+    outcome: Result<Bytes, Code>,
+}
+
 impl Cluster {
+    fn lookup_kind(&self) -> WaveKind {
+        if self.waves.is_some() {
+            WaveKind::AdmittedLookup(Instant::now() + Duration::from_millis(100))
+        } else {
+            WaveKind::Lookup
+        }
+    }
+
+    async fn read_group(
+        &self,
+        group: usize,
+        jobs: &mut [ReadJob],
+        digests: &[api::Digest],
+        kind: WaveKind,
+    ) -> Result<(), Status> {
+        let mut pending = jobs.len();
+        for member in self.rotation.order(group) {
+            if pending == 0 {
+                break;
+            }
+            let peer = &self.shards[group][member];
+            let query = api::BatchReadBlobsRequest {
+                digest_function: 1,
+                digests: jobs
+                    .iter()
+                    .filter(|j| j.outcome.is_err())
+                    .map(|j| digests[j.position].clone())
+                    .collect(),
+                ..Default::default()
+            };
+            let metrics = self
+                .mirror_metrics(group)
+                .map(|metrics| &metrics.peers[member]);
+            if let Some(metrics) = metrics {
+                metrics.read_attempts.add(1);
+            }
+            let permit = kind.reserve(&peer.unary, "owner unary queue full").await?;
+            let mut client = peer.dispatch(permit)?.into_cas();
+            let result = forward_until(client.batch_read_blobs(query), deadline()).await;
+            let mut replies = match result {
+                Ok(reply) => {
+                    let items = reply.into_inner().responses;
+                    if items.len() == pending {
+                        Ok(items.into_iter())
+                    } else {
+                        Err(Code::DataLoss)
+                    }
+                }
+                Err(error) => {
+                    self.observe_failure(group, member, &error);
+                    Err(error.code())
+                }
+            };
+            let mut selected = 0;
+            for job in jobs.iter_mut().filter(|j| j.outcome.is_err()) {
+                let next = match &mut replies {
+                    Ok(items) => verify_read(&digests[job.position], items.next().unwrap()),
+                    Err(c) => Err(*c),
+                };
+                // Never downgrade a detected integrity failure to a miss.
+                if next.is_ok()
+                    || (next != Err(Code::NotFound) && job.outcome != Err(Code::DataLoss))
+                {
+                    if next.is_ok() {
+                        selected += job.copies;
+                        pending -= 1;
+                    }
+                    job.outcome = next;
+                }
+            }
+
+            if let Some(metrics) = metrics
+                && selected != 0
+            {
+                metrics.read_selected_items.add(selected);
+            }
+        }
+        Ok(())
+    }
+
     async fn missing_group(
         &self,
         group: usize,
@@ -123,11 +212,7 @@ impl ContentAddressableStorage for Cluster {
         // A partial write must remain visible as missing, so that a client
         // can safely resubmit the immutable bytes to the complete set.
         let mut missing = HashSet::new();
-        let kind = if self.waves.is_some() {
-            WaveKind::Presence(Instant::now() + Duration::from_millis(100))
-        } else {
-            WaveKind::Lookup
-        };
+        let kind = self.lookup_kind();
         let mut active = groups
             .into_iter()
             .enumerate()
@@ -250,71 +335,60 @@ impl ContentAddressableStorage for Cluster {
         let r = request.into_inner();
         scope(&r.instance_name, r.digest_function, r.digests.len())?;
         batch(r.digests.iter())?;
-        let mut groups = self.groups();
+        let mut groups: Vec<Vec<ReadJob>> = (0..self.shards.len()).map(|_| Vec::new()).collect();
         let mut outcomes = vec![Err(Code::NotFound); r.digests.len()];
+        let mut aliases = Vec::new();
+        let mut leaders = HashMap::new();
         for (i, d) in r.digests.iter().enumerate() {
             match parse(d) {
-                Ok((key, _)) => groups[self.shard(&key)].push(i),
+                Ok(key) => {
+                    let group = &mut groups[self.shard(&key.0)];
+                    if self.waves.is_some() {
+                        let leader = *leaders.entry(key).or_insert(group.len());
+                        if leader < group.len() {
+                            group[leader].copies += 1;
+                            aliases.push((i, group[leader].position));
+                            continue;
+                        }
+                    }
+                    group.push(ReadJob {
+                        position: i,
+                        copies: 1,
+                        outcome: Err(Code::NotFound),
+                    });
+                }
                 Err(error) => outcomes[i] = Err(error.code()),
             }
         }
-        for (group, (peers, mut positions)) in self.shards.iter().zip(groups).enumerate() {
-            if positions.is_empty() {
-                continue;
+        drop(leaders);
+        let kind = self.lookup_kind();
+        let mut active = groups
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, jobs)| !jobs.is_empty())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .peekable();
+        while let Some((group, jobs)) = active.next() {
+            if active.peek().is_some()
+                && let Some(_gate) = self.waves.as_ref().and_then(|w| w.read_pair())
+            {
+                let (other, more) = active.next().expect("nonempty group observed");
+                let (first, second) = tokio::join!(
+                    self.read_group(group, jobs, &r.digests, kind),
+                    self.read_group(other, more, &r.digests, kind)
+                );
+                first?;
+                second?;
+            } else {
+                self.read_group(group, jobs, &r.digests, kind).await?;
             }
-            for member in self.rotation.order(group) {
-                let peer = &peers[member];
-                if positions.is_empty() {
-                    break;
-                }
-                let query = api::BatchReadBlobsRequest {
-                    digest_function: 1,
-                    digests: positions.iter().map(|&i| r.digests[i].clone()).collect(),
-                    ..Default::default()
-                };
-                let metrics = self
-                    .mirror_metrics(group)
-                    .map(|metrics| &metrics.peers[member]);
-                if let Some(metrics) = metrics {
-                    metrics.read_attempts.add(1);
-                }
-                let result = forward_until(peer.cas()?.batch_read_blobs(query), deadline()).await;
-                let mut replies = match result {
-                    Ok(reply) => {
-                        let items = reply.into_inner().responses;
-                        if items.len() == positions.len() {
-                            Ok(items.into_iter())
-                        } else {
-                            Err(Code::DataLoss)
-                        }
-                    }
-                    Err(error) => {
-                        self.observe_failure(group, member, &error);
-                        Err(error.code())
-                    }
-                };
-                for &i in &positions {
-                    let next = match &mut replies {
-                        Ok(items) => verify_read(&r.digests[i], items.next().unwrap()),
-                        Err(c) => Err(*c),
-                    };
-                    // Never downgrade a detected integrity failure to a miss.
-                    if next.is_ok()
-                        || (next != Err(Code::NotFound) && outcomes[i] != Err(Code::DataLoss))
-                    {
-                        outcomes[i] = next;
-                    }
-                }
-                let attempted = positions.len();
-                positions.retain(|&i| outcomes[i].is_err());
-                if let Some(metrics) = metrics
-                    && attempted != positions.len()
-                {
-                    metrics
-                        .read_selected_items
-                        .add((attempted - positions.len()) as u64);
-                }
-            }
+        }
+        for job in groups.into_iter().flatten() {
+            outcomes[job.position] = job.outcome;
+        }
+        for (i, leader) in aliases {
+            outcomes[i] = outcomes[leader].clone();
         }
         let responses = r
             .digests

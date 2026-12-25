@@ -4,6 +4,8 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+[Parallel batch reads](READWIDTH_LOAD.md) verified all local workload calls with the opt-in enabled. Measure p99 and peak memory under simultaneous uploads and owner restarts before changing defaults.
+
 [Two-edge recovery](REJOIN_LOAD.md) exercised short owner restarts. The worker batches up to 16 verified completions. Next measure backlog growth under persistent write load, foreground latency and physical writes during sustained recovery.
 
 [Paired presence](GROUP_LOAD.md) reduced refusals with eight clients but raised successful p99. Keep it opt-in. Measure mixed reads and writes with slow groups before changing admission defaults.

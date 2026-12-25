@@ -28,6 +28,8 @@ A wrong storage member response fails the mirrored operation even in two-ack mod
 
 ## Horizontal architecture to validate
 
+For multi-group reads, require verified bytes in original request order. Measure latency, refusals and retained response memory with unique and repeated digests alongside concurrent writers. Include a slow group and cancellation during replica fallback.
+
 For [multi-group presence](GROUP_LOAD.md), compare verified throughput at fixed p99 and refusal limits. Include retained request bodies after cancellation, process memory and simultaneous writes. The local paired test does not establish node scaling.
 
 [Local edges](EDGE.md) exercise multiple processes on one host. Require independent failure domains, authenticated routing and metadata quorum before relying on this topology for host loss. Measure latency and refusals alongside aggregate throughput.
