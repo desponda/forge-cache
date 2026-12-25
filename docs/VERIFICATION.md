@@ -1037,7 +1037,14 @@ control profiles with per-owner read accounting.
 
 Run the [reclaim lifecycle checks](#reclaim-and-repair-contracts) for historical replica recovery.
 
-Run `node scripts/native-growth-load.mjs native/service/target/release/forge-service` for one fresh expansion followed by one with prefill. Three ARM64 Linux tmpfs trials on the prefill implementation at `ddad381` moved 556 of 1,088 objects (15,978,496 of 31,158,272 logical bytes). Prefill copied 524 objects before reconciliation caught 32. Fresh growth took 348, 331 and 332 ms. Prefill took 821, 823 and 845 ms followed by stopped commands of 171, 170 and 172 ms. Fixed trial order and memory-backed storage limit interpretation. These command timings exclude shutdown, restart, readiness and reclamation.
+On Linux, run one fresh expansion followed by one with prefill. Select the test filesystem with `TMPDIR`.
+
+    cargo build --locked --release --manifest-path native/service/Cargo.toml --bin forge-service --example growth-replay
+    native/service/target/release/examples/growth-replay load native/service/target/release/forge-service > growth.jsonl
+
+The driver reports the prefill and stopped command durations from launch through exit and output capture. These intervals exclude owner and router shutdown, restart, readiness, and reclamation. Use the same release replay driver and mode for both revisions in a timing comparison.
+
+Three historical ARM64 Linux tmpfs trials with the Node driver against the prefill implementation at `ddad381` moved 556 of 1,088 objects (15,978,496 of 31,158,272 logical bytes). Prefill copied 524 objects before reconciliation caught 32. Fresh growth took 348, 331 and 332 ms. Prefill took 821, 823 and 845 ms followed by stopped commands of 171, 170 and 172 ms. Fixed trial order and memory-backed storage limit interpretation.
 
 ## Frontend RAM verification
 
