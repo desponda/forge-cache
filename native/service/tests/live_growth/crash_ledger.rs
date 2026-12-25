@@ -1,4 +1,7 @@
 //! Loss of a two-ack authority before cutover, with an external receipt ledger.
+#[path = "crash_ledger/quorum_overlap.rs"]
+mod quorum_overlap;
+
 use super::{
     Blob, Digest, Gate, MIGRATION, Placement, RPC, START, Service, TestRoot, WEIGHT, WriteKind,
     channel, corpus, grow, inspect, owner, read, refusal, stop, write, write_stream,
