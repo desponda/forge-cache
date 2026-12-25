@@ -30,6 +30,11 @@ jobs:
           package-manager-cache: false
       - if: runner.os == 'Linux'
         run: npm ci --ignore-scripts
+      - name: Populate locked Cargo caches for offline verification
+        if: runner.os == 'Linux'
+        run: |
+          cargo fetch --locked --manifest-path native/Cargo.toml
+          cargo fetch --locked --manifest-path native/service/Cargo.toml
       - name: Capacity planning arithmetic
         run: cargo test --locked --manifest-path native/Cargo.toml --no-default-features --example capacity
       - name: Repository documentation and configuration contracts

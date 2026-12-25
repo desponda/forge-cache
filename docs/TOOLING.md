@@ -2,6 +2,15 @@
 
 Use Rust for new native verification and for tooling that exercises storage behavior or platform-specific process controls. Keep developer entrypoints in Cargo examples or integration tests. Use separate modules for fixture setup, process control and assertions where those responsibilities differ. Examples stay outside the production binary and container. The SQLite reference server is retired. Preserve the JavaScript protocol clients that exercise the native service until their Rust replacements have matching evidence. Keep shell and PowerShell for platform launch and environment setup. Avoid adding Python or JavaScript ports as an intermediate migration step.
 
+## Repository and native acceptance checks
+
+Run the portable repository checker and the Linux binary-driven fixtures from
+[Operator checks](VERIFICATION.md#operator-checks). The storage crate declares
+`regex` and `serde_json` as development dependencies for the portable checker.
+The runtime fixtures use the service crate's existing protocol stack and the
+test-only process supervisor. Use the two locked Cargo caches before switching
+to offline mode.
+
 ## Docker build context
 
 Run from the repository root on Linux with Git and the locked Rust dependencies already cached. Cargo discovers the example without a manifest change. The service crate uses the Linux-only segment module, so these Cargo commands require a Linux host to execute the example.

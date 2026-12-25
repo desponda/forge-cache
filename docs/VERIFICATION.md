@@ -812,32 +812,48 @@ Mirror load v1 uses one 64 KiB digest, 24 warmups and 384 measured unary reads p
 
 ## Operator checks
 
-Run the static checks from the repository root on macOS or Linux with
-the locked dependencies cached.
+Run from the repository root. The offline commands require both locked Cargo
+caches for the Linux suite. For static checks on macOS, only the storage crate
+cache is needed. On a machine with registry access, populate the cache before
+running offline or preparing an offline guest.
 
 ```sh
+cargo fetch --locked --manifest-path native/Cargo.toml
+cargo fetch --locked --manifest-path native/service/Cargo.toml
+```
+
+```sh
+export CARGO_BUILD_JOBS=1
 cargo test --offline --locked --manifest-path native/Cargo.toml --no-default-features --example repo-checks
 cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-features --example repo-checks
 ```
 
 `repo-checks` validates local Markdown targets and anchors, active maintenance
 commands and fixture paths, and the native configuration inventory.
-Pass `-- --root CHECKOUT` to Cargo to check a separate checkout. The
-[executable contract check](CLI.md#executable-contract-check) is a distinct
-subcommand that runs synthetic loopback owners and stopped-store commands.
+Pass `-- --root CHECKOUT` to Cargo to check a separate checkout.
 
-Run `python3 scripts/check-service-context.py` and `python3 scripts/check-chart.py`
-with Helm 3 and PyYAML installed. The context check covers the current
-ignore patterns. Build the service image separately to verify Docker behavior.
-
-Build and run the binary-driven configuration and health fixtures with the default service build. Both generate their own fixture data in the local temporary directory.
+On Linux, build the default service executable and run the real fixtures. They
+generate fixture data in the local temporary directory. Use IPv4 loopback, a
+writable local filesystem with spare space, and `/bin/kill`.
 
 ```sh
-cargo test --offline --locked --manifest-path native/service/Cargo.toml --example forge-verify
-CARGO_BUILD_JOBS=1 cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin=forge-service --example forge-verify
-native/service/target/debug/examples/forge-verify native-config native/service/target/debug/forge-service
-native/service/target/debug/examples/forge-verify native-health native/service/target/debug/forge-service
+cargo test --offline --locked --manifest-path native/service/Cargo.toml --example forge-verify --test process_lifecycle --test volume_pressure
+cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin=forge-service --example forge-verify
+service=native/service/target/debug/forge-service
+verify=native/service/target/debug/examples/forge-verify
+"$verify" context --check-only
+"$verify" native-cli "$service"
+"$verify" native-config "$service"
+"$verify" native-health "$service"
+"$verify" native-space "$service"
+"$verify" native-shutdown "$service"
 ```
+
+See the [maintenance CLI fixture](CLI.md#executable-contract-check),
+[filesystem reserve](SPACE.md#verification), and [shutdown check](#native-shutdown)
+for exact assertions. Run `python3 scripts/check-service-context.py` and
+`python3 scripts/check-chart.py` with Helm 3 and PyYAML installed. Build the service
+image separately to verify Docker behavior.
 
 The previous Node health fixture and the capacity fixture passed in an ARM64 Linux VM alongside 198 Rust tests. See [probe interpretation](HEALTH.md) and [accounting](CAPACITY.md). The capacity fixture still runs with `node scripts/native-capacity.mjs native/service/target/debug/forge-service`.
 
