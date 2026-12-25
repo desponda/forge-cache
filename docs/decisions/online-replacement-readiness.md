@@ -293,3 +293,50 @@ Run the focused Linux tests with
 `cargo test --offline --locked --manifest-path native/service/Cargo.toml --bin forge-service frontend::cluster::replacement`.
 They cover all three masked slots, serial and parallel mirror waves, a second
 outage, the retained repair ledger, stale placement leases and growth exclusion.
+
+### Gate before starting replacement on a running authority
+
+An idle live edge can hold a confirmed route with no placement lease. While
+the authority holds the exclusive lease, that edge delegates reads. If the
+authority exits with an active redb intent and unchanged membership files,
+the next read can obtain a current lease and dial the retired slot directly.
+The owner pin still protects reply integrity, but a candidate listening on that
+port can receive the connection. A successful exclusive lock and a durable
+redb intent therefore cannot establish the required transport fence.
+[Lease selection](../../native/service/src/frontend/cluster/live/follow.rs) ·
+[Loopback witness](../../native/service/src/frontend/cluster/replacement/mask_tests/stale_edge.rs)
+
+Before exposing a start command, establish a fence visible to both cached
+and newly starting direct readers. One candidate is a versioned,
+authority-only envelope in `members.v1` that retains the exact canonical
+predecessor bytes and binds the operation ID and replacement pins. Publish it
+by sync and rename under the existing placement lock, then sync the directory
+before committing the intent. Existing edge readers see a changed file and
+reject the unsupported format before trying the cached serving confirmation.
+Keep `placement.v1` and its lock inode unchanged. Preserve the exact predecessor
+receipt and compare it to the embedded bytes on recovery.
+
+Strict reopen must handle interruption after the envelope is durable but
+before the intent commits. Resume only the exact request when the predecessor
+receipt still matches and the growth prepare is absent. An unreadable or
+mismatched envelope stops admission. Once both records exist, reopen the
+masked route and retain repair debt. Use the same exclusive placement lock
+and coordinator exclusion for both operations. The index already rejects a
+replacement while a growth prepare exists and rejects a growth prepare while
+a replacement intent is active.
+
+The running authority also needs a retirement gate shared by old route
+snapshots and their owner transports. Stop new connections for that owner
+before waiting for prior connectors, sockets, handlers and blocking work to
+drain. Keep surviving owner channels and foreground permits in service. A
+bounded drain timeout leaves the replacement unacknowledged and fenced.
+Require the exact same request before resuming. Test a crash between every
+durability boundary, a cached edge during the entire outage, and a held old
+connection before enabling candidate startup.
+
+The Linux witnesses use the `stale_edge` test filter on the command above.
+One exercises the current files and requires the obsolete connection to
+reach a reserved loopback port. The other substitutes a test-only
+authority envelope and requires refusal before that port receives a
+connection. They cover the edge admission boundary. Durable format recovery
+and running authority drain still need implementation and fault tests.

@@ -18,6 +18,8 @@ use tokio::{net::TcpListener, sync::oneshot, task::JoinSet, time::timeout};
 use tokio_stream::{StreamExt, wrappers::TcpListenerStream};
 use tonic::{Code, Request, Status, transport::Server};
 
+mod stale_edge;
+
 const DEADLINE: Duration = Duration::from_secs(8);
 const CANDIDATE: [u8; 32] = [17; 32];
 const MEMBERS: [[u8; 32]; 3] = [[1; 32], [2; 32], [3; 32]];
