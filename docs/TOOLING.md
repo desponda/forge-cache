@@ -54,7 +54,16 @@ the historical checks and document the replacement witnesses.
 [RAM admission](RAM_ADMISSION_TESTS.md), [capacity and eviction](OWNER_CAPACITY_TESTS.md)
 and [durable append faults](DURABLE_FAULTS.md) also run in this suite.
 They cover owner restart, interrupted publication, file-size limits and
-the consistency of action results after eviction and refill.
+the consistency of action results after eviction and refill. The direct-owner
+and frontend contracts cover the retired Node protocol drivers, including
+capabilities, exact data after restart, inventory accounting and zero-window
+flow control. [Protocol fixture parity](WIRE_CONTRACT.md#native-protocol-fixture-parity)
+
+The [reclaim and repair process suites](VERIFICATION.md#reclaim-and-repair-contracts)
+run in Linux service CI. They check real subprocess failures, durable partial
+removals, direct replica reads, repair queue accounting and recovery across shard
+groups. The [interrupted reclaim test](RECLAIM_RESUME.md) checks the final
+drained stdout after reaping and records both retry paths as JSON.
 
 ## Migration inventory
 
