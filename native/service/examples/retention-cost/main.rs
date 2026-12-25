@@ -29,6 +29,8 @@ const IO_FIELDS: [&str; 7] = [
     "write_bytes",
     "cancelled_write_bytes",
 ];
+const REFILL_TURNS: usize = 48;
+const REFILL_BLOCK: usize = 256 << 10;
 
 struct Blob {
     key: Key,
@@ -401,11 +403,135 @@ fn load_report(path: &str) -> io::Result<Value> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
+fn thread_cpu_ns() -> io::Result<u64> {
+    fs::read_to_string("/proc/thread-self/schedstat")?
+        .split_whitespace()
+        .next()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| io::Error::other("missing thread CPU runtime"))
+}
+
+fn refill_profile(api: Api, deadline: Instant) -> io::Result<Value> {
+    let dir = directory()?;
+    let blocks = match api {
+        Api::Put => 16,
+        // The existing anchor also consumes one block of the 3 MiB request limit.
+        Api::Batch => 11,
+    };
+    let capacity = blocks * REFILL_BLOCK;
+    let anchor = Blob::new(vec![1; REFILL_BLOCK]);
+    let objects = [16, 17].map(|fresh| {
+        let mut data = Vec::with_capacity(capacity);
+        // The changed block comes first. The rest includes the anchor and
+        // chunks whose last references are removed with the victim.
+        for block in std::iter::once(fresh).chain(1..blocks as u8) {
+            data.extend(std::iter::repeat_n(block, REFILL_BLOCK));
+        }
+        assert!(forge_storage::split(&data).eq(data.chunks(REFILL_BLOCK)));
+        Blob::new(data)
+    });
+    let mut raw = open(&dir.0, capacity as u64)?;
+    for blob in [&anchor, &objects[0]] {
+        raw.put(blob.key, &blob.data)?;
+    }
+    let mut store = retaining(raw, RetentionPolicy::Fifo)?;
+    let mut incoming = 1;
+    let mut latency = Vec::with_capacity(REFILL_TURNS);
+    let proc_before = Process::sample()?;
+    let cpu_before = thread_cpu_ns()?;
+    let started = Instant::now();
+    for _ in 0..REFILL_TURNS {
+        check_deadline(deadline)?;
+        let item = objects[incoming].item();
+        let write_started = Instant::now();
+        match api {
+            Api::Put => assert_eq!(
+                store.put(item.0, item.1)?.placement,
+                Placement::Tail(objects[1 - incoming].key)
+            ),
+            Api::Batch => {
+                let replies = store.put_batch(&[item, anchor.item()])?;
+                assert_eq!(replies.len(), 2);
+                replies.into_iter().collect::<io::Result<()>>()?;
+            }
+        }
+        latency.push(write_started.elapsed().as_nanos());
+        incoming = 1 - incoming;
+    }
+    let elapsed = started.elapsed();
+    let cpu = thread_cpu_ns()?
+        .checked_sub(cpu_before)
+        .filter(|&ns| ns != 0)
+        .ok_or_else(|| io::Error::other("thread CPU runtime did not advance"))?;
+    let process = Process::sample()?.delta(&proc_before);
+    let counts = store.monitor().snapshot();
+    let duplicates = if matches!(api, Api::Batch) {
+        REFILL_TURNS
+    } else {
+        0
+    };
+    assert_eq!(counts.tail, REFILL_TURNS as u64);
+    assert_eq!(counts.stored, duplicates as u64);
+    assert_eq!((counts.full, counts.gap, counts.invalid), (0, 0, 0));
+    assert!(!store.requires_reopen());
+    drop(store);
+
+    check_deadline(deadline)?;
+    let mut store = open(&dir.0, capacity as u64)?;
+    let audit = store.audit(None)?;
+    assert_eq!((audit.parts, audit.actions), (blocks as u64 + 1, 0));
+    assert_eq!(audit.end, capacity as u64);
+    store.enable_occupancy()?;
+    let summary = store.inventory_summary()?;
+    assert_eq!(summary.indexed_bytes, Some(capacity as u64));
+    assert_eq!(
+        (summary.objects, summary.chunks, summary.tail_bytes),
+        (2, blocks as u64, 0)
+    );
+    for blob in [&anchor, &objects[1 - incoming]] {
+        assert!(
+            store.get(blob.key, blob.size())?.as_deref() == Some(blob.data.as_slice()),
+            "reopened payload differed from fixture"
+        );
+    }
+    assert!(
+        store
+            .get(objects[incoming].key, objects[incoming].size())?
+            .is_none()
+    );
+    latency.sort_unstable();
+    let percentile = |p: usize| latency[(p * latency.len()).div_ceil(100) - 1];
+    Ok(json!({
+        "policy": "fifo",
+        "api": api.name(),
+        "capacity_bytes": capacity,
+        "turns": REFILL_TURNS,
+        "warm_objects": 2,
+        "elapsed_ns": elapsed.as_nanos(),
+        "thread_cpu_ns": cpu,
+        "write_latency_ns": {"p50": percentile(50), "p95": percentile(95), "p99": percentile(99)},
+        "process": process,
+        "outcomes": {
+            "tail_replacements": counts.tail,
+            "duplicate_acks": counts.stored,
+            "full": counts.full,
+            "candidates": counts.candidates,
+            "inspections": counts.inspections,
+            "verified_residents": summary.objects,
+            "reopen_audit_parts": audit.parts,
+        }
+    }))
+}
+
 fn compare(base: &str, candidate: &str) -> io::Result<()> {
     let base = load_report(base)?;
     let candidate = load_report(candidate)?;
-    if base["workload"] != "retention-cost-v1"
-        || base["workload"] != candidate["workload"]
+    let profile_count = match base["workload"].as_str() {
+        Some("retention-cost-v1") => 4,
+        Some("refill-cost-v1") => 2,
+        _ => return Err(io::Error::other("unknown retention workload")),
+    };
+    if base["workload"] != candidate["workload"]
         || base["shifted_shared_chunk_bytes"] != candidate["shifted_shared_chunk_bytes"]
     {
         return Err(io::Error::other(
@@ -415,10 +541,12 @@ fn compare(base: &str, candidate: &str) -> io::Result<()> {
     let mut pairs = Vec::new();
     for report in [&base, &candidate] {
         if !report["revision"].is_string()
-            || !report["profiles"].as_array().is_some_and(|p| p.len() == 4)
+            || !report["profiles"]
+                .as_array()
+                .is_some_and(|p| p.len() == profile_count)
         {
             return Err(io::Error::other(
-                "expected a revision and four retention profiles",
+                "unexpected revision or retention profile count",
             ));
         }
     }
@@ -464,13 +592,14 @@ fn compare(base: &str, candidate: &str) -> io::Result<()> {
 fn main() -> io::Result<()> {
     let deadline = Instant::now() + DEADLINE;
     let args: Vec<_> = env::args().skip(1).collect();
-    let revision = match args.as_slice() {
-        [revision] => revision,
+    let (revision, refill) = match args.as_slice() {
+        [revision] => (revision, false),
+        [mode, revision] if mode == "--refill" => (revision, true),
         [mode, baseline, candidate] if mode == "compare" => return compare(baseline, candidate),
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "usage: retention-cost REVISION | retention-cost compare BASELINE.json CANDIDATE.json",
+                "usage: retention-cost [--refill] REVISION | retention-cost compare BASELINE.json CANDIDATE.json",
             ));
         }
     };
@@ -481,6 +610,18 @@ fn main() -> io::Result<()> {
         ));
     }
     Process::sample()?;
+    if refill {
+        let profiles = [
+            refill_profile(Api::Put, deadline)?,
+            refill_profile(Api::Batch, deadline)?,
+        ];
+        check_deadline(deadline)?;
+        println!(
+            "{}",
+            json!({"workload": "refill-cost-v1", "revision": revision, "profiles": profiles})
+        );
+        return Ok(());
+    }
     let (blobs, capacity, shifted_reuse) = corpus();
     let mut records = Vec::new();
     for policy in [RetentionPolicy::Fifo, RetentionPolicy::SecondChance] {
