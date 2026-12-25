@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
-    io::Read,
+    io::{self, Read},
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     process::Command,
@@ -31,8 +31,30 @@ const MAX_PAYLOAD: u64 = 4 << 20;
 const READ_FRAME: usize = 64 << 10;
 type Streams = ByteStreamClient<Channel>;
 
-fn sample(mut state: u32, len: usize) -> Blob {
-    Blob::new(
+// Computed independently with Python hashlib over the xorshift32 byte
+// stream. The segment contains the three distinct objects in put order.
+const FIXTURES: [(u32, usize, &str); 3] = [
+    (
+        3,
+        LARGE,
+        "48564b27831c60e23dd40bb183ca36f5c70cf568cd923086d90a1c67f9848f4c",
+    ),
+    (
+        1,
+        SMALL,
+        "9d03c272c7957c0c8b39336eba2eb812959f4dc9f7328e1f20c9d7aa50d332f0",
+    ),
+    (
+        2,
+        SMALL,
+        "56798277e1c3a5e212f35dc3190922245dc3ddefe580570f0744e9b38241322f",
+    ),
+];
+const SEGMENT_HASH: &str = "a86ffd7430b443dd655a91baa0f56c453c31f22ccee43e4cd2df93927bb6aaea";
+const SEGMENT_LEN: u64 = (LARGE + 2 * SMALL) as u64;
+
+fn sample((mut state, len, expected): (u32, usize, &str)) -> Result<Blob> {
+    let blob = Blob::new(
         (0..len)
             .map(|_| {
                 state ^= state << 13;
@@ -41,7 +63,15 @@ fn sample(mut state: u32, len: usize) -> Blob {
                 state as u8
             })
             .collect(),
-    )
+    );
+    if blob.digest.hash != expected {
+        return Err(format!(
+            "fixture digest mismatch: expected {expected}, got {}",
+            blob.digest.hash
+        )
+        .into());
+    }
+    Ok(blob)
 }
 
 fn executable(input: &Path) -> Result<(PathBuf, (u64, u64))> {
@@ -103,7 +133,7 @@ async fn check_range(
     } else {
         (offset + length).min(blob.bytes.len())
     };
-    let result: Result<()> = timeout(RPC_TIMEOUT, async {
+    timeout(RPC_TIMEOUT, async {
         let mut expected = &blob.bytes[offset..end];
         let mut body = client.read(range(blob, offset, length)).await?.into_inner();
         while let Some(frame) = body.message().await? {
@@ -117,28 +147,20 @@ async fn check_range(
         }
         Ok(())
     })
-    .await?;
-    result
+    .await?
 }
 
-fn payload_fingerprint(dir: &Path) -> Result<(u64, [u8; 32])> {
-    let file = File::open(dir.join("payload.v1.seg"))?;
-    let mut reader = file.take(MAX_PAYLOAD + 1);
+fn check_payload(dir: &Path) -> Result<()> {
+    let mut reader = File::open(dir.join("payload.v1.seg"))?.take(SEGMENT_LEN + 1);
     let mut hash = Sha256::new();
-    let mut buffer = [0; 16 << 10];
-    let mut length = 0;
-    loop {
-        let n = reader.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-        length += n as u64;
+    let length = io::copy(&mut reader, &mut hash)?;
+    let actual = format!("{:x}", hash.finalize());
+    if length != SEGMENT_LEN || actual != SEGMENT_HASH {
+        return Err(
+            format!("unexpected persisted segment length {length} or digest {actual}").into(),
+        );
     }
-    if !(1..=MAX_PAYLOAD).contains(&length) {
-        return Err("unexpected fixture segment size".into());
-    }
-    Ok((length, hash.finalize().into()))
+    Ok(())
 }
 
 fn corrupt_large_prefix(dir: &Path, large: &Blob) -> Result<()> {
@@ -160,23 +182,24 @@ async fn corrupt_range(owner: &Service, large: &Blob) -> Result<()> {
     let mut client = streams(owner).await?;
     // This is the reader process's first request, well past the damaged byte.
     let corrupt = timeout(RPC_TIMEOUT, async {
-        match client.read(range(large, large.bytes.len() - 29, 29)).await {
-            Ok(response) => match response.into_inner().message().await {
-                Ok(_) => Ok(()),
-                Err(error) => Err(error),
-            },
-            Err(error) => Err(error),
-        }
+        let response = client
+            .read(range(large, large.bytes.len() - 29, 29))
+            .await?;
+        response.into_inner().message().await.map(|_| ())
     })
     .await?;
     expect_code(corrupt, Code::DataLoss)
 }
 
-async fn check_direction(root: &TestRoot, dir: &Path, writer: &Path, reader: &Path) -> Result<()> {
-    let large = sample(3, LARGE);
-    let left = sample(1, SMALL);
-    let right = sample(2, SMALL);
-    let expected = [&large, &left, &right];
+async fn check_direction(
+    root: &TestRoot,
+    dir: &Path,
+    writer: &Path,
+    reader: &Path,
+    blobs: &[Blob; 3],
+) -> Result<()> {
+    let [large, left, right] = blobs;
+    let expected = [large, left, right];
     let action_key = digest(b"io-compat deterministic action");
     let result = api::ActionResult {
         exit_code: 19,
@@ -195,14 +218,14 @@ async fn check_direction(root: &TestRoot, dir: &Path, writer: &Path, reader: &Pa
     let owner = open(root, writer, dir, false)?;
     let client = Client::connect(&owner).await?;
     // Fill the start of the segment with the corruption target.
-    client.put(&[&large]).await?;
-    client.put(&[&left, &right]).await?;
+    client.put(&[large]).await?;
+    client.put(&[left, right]).await?;
     if client.update(&action_key, &result).await? != result {
         return Err("writer returned a different action result".into());
     }
     drop(client);
     stop(owner).await?;
-    let original_payload = payload_fingerprint(dir)?;
+    check_payload(dir)?;
 
     let owner = open(root, reader, dir, true)?;
     let client = Client::connect(&owner).await?;
@@ -211,9 +234,9 @@ async fn check_direction(root: &TestRoot, dir: &Path, writer: &Path, reader: &Pa
         return Err("reader returned a different persisted action result".into());
     }
     let mut stream = streams(&owner).await?;
-    check_range(&mut stream, &large, 12 << 10, 280 << 10).await?;
-    check_range(&mut stream, &large, large.bytes.len() - 29, 64).await?;
-    check_range(&mut stream, &left, left.bytes.len(), 0).await?;
+    check_range(&mut stream, large, 12 << 10, 280 << 10).await?;
+    check_range(&mut stream, large, large.bytes.len() - 29, 64).await?;
+    check_range(&mut stream, left, left.bytes.len(), 0).await?;
     client.put(&expected).await?;
     client.read(&expected, &[]).await?;
     if client.action(&action_key).await? != result {
@@ -221,16 +244,14 @@ async fn check_direction(root: &TestRoot, dir: &Path, writer: &Path, reader: &Pa
     }
     drop((stream, client));
     stop(owner).await?;
-    if payload_fingerprint(dir)? != original_payload {
-        return Err("duplicate writes changed the physical payload".into());
-    }
+    check_payload(dir).map_err(|error| format!("after duplicate writes: {error}"))?;
 
-    corrupt_large_prefix(dir, &large)?;
+    corrupt_large_prefix(dir, large)?;
     let owner = open(root, reader, dir, true)?;
-    corrupt_range(&owner, &large).await?;
+    corrupt_range(&owner, large).await?;
     let client = Client::connect(&owner).await?;
     expect_code(client.action(&action_key).await, Code::DataLoss)?;
-    client.read(&[&left, &right], &[]).await?;
+    client.read(&[left, right], &[]).await?;
     drop(client);
     stop(owner).await
 }
@@ -244,13 +265,15 @@ pub(super) async fn run(args: Vec<OsString>) -> Result<()> {
     if left_id == right_id {
         return Err("provide two distinct executable files".into());
     }
+    let [large, left_blob, right_blob] = FIXTURES;
+    let blobs = [sample(large)?, sample(left_blob)?, sample(right_blob)?];
     let root = TestRoot::new()?;
     for (direction, writer, reader) in [
         ("baseline-to-candidate", &left, &right),
         ("candidate-to-baseline", &right, &left),
     ] {
         let dir = root.store(direction)?;
-        check_direction(&root, &dir, writer, reader)
+        check_direction(&root, &dir, writer, reader, &blobs)
             .await
             .map_err(|error| format!("{direction}: {error}"))?;
         println!("io-compat {direction} verified objects=3 actions=1 corruption=refused");
