@@ -1064,6 +1064,9 @@ mod resident_transaction;
 #[path = "tests/pressure.rs"]
 mod pressure;
 
+#[path = "tests/retaining_queue.rs"]
+mod retaining_queue;
+
 #[path = "tests/budget.rs"]
 mod budget;
 
