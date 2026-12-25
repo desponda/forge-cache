@@ -8,7 +8,8 @@ use super::{
 use std::{future::Future, time::Duration};
 use tokio::time::timeout;
 use tonic::{
-    Code, Status,
+    Code, Request, Status,
+    metadata::{Ascii, MetadataMap, MetadataValue},
     transport::{Channel, Endpoint},
 };
 use wire::google::{
@@ -24,6 +25,7 @@ const MAX_UNARY: usize = 512 << 10;
 const FRAME: usize = 32 << 10;
 const MAX_READ_FRAME: usize = (64 << 10) + 64;
 const SHA256: i32 = 1;
+const REPLICA: &str = "x-forge-static-replica-v1";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Visibility {
@@ -37,6 +39,7 @@ pub(super) struct Client {
     actions: api::action_cache_client::ActionCacheClient<Channel>,
     streams: ByteStreamClient<Channel>,
     capabilities: api::capabilities_client::CapabilitiesClient<Channel>,
+    owner: Option<MetadataValue<Ascii>>,
 }
 
 async fn within<T>(op: &str, call: impl Future<Output = T>) -> Result<T> {
@@ -164,6 +167,24 @@ fn missing_items(actual: &[api::Digest], expected: &[api::Digest]) -> Result<()>
     Ok(())
 }
 
+fn owner_identity(metadata: &MetadataMap) -> Result<MetadataValue<Ascii>> {
+    let ids = metadata.get_all(REPLICA);
+    let mut values = ids.iter();
+    let id = values
+        .next()
+        .ok_or_else(|| failure("endpoint did not advertise a storage owner identity"))?;
+    let bytes = id.as_encoded_bytes();
+    if values.next().is_some()
+        || bytes.len() != 64
+        || !bytes
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(failure("endpoint advertised an invalid or duplicate owner identity").into());
+    }
+    Ok(id.clone())
+}
+
 impl Client {
     pub(super) async fn connect(port: u16) -> Result<Self> {
         let channel = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))?
@@ -184,17 +205,38 @@ impl Client {
                 .max_encoding_message_size(FRAME + 512),
             capabilities: api::capabilities_client::CapabilitiesClient::new(channel)
                 .max_decoding_message_size(4096),
+            owner: None,
         })
     }
 
-    pub(super) async fn capabilities(&mut self) -> Result<()> {
-        within(
+    async fn capability_reply(&mut self) -> Result<tonic::Response<api::ServerCapabilities>> {
+        Ok(within(
             "GetCapabilities liveness check",
             self.capabilities
                 .get_capabilities(api::GetCapabilitiesRequest::default()),
         )
-        .await??;
+        .await??)
+    }
+
+    pub(super) async fn capabilities(&mut self) -> Result<()> {
+        self.capability_reply().await?;
         Ok(())
+    }
+
+    pub(super) async fn pin_owner(&mut self) -> Result<String> {
+        let reply = self.capability_reply().await?;
+        let identity = owner_identity(reply.metadata())?;
+        let text = identity.to_str()?.to_owned();
+        self.owner = Some(identity);
+        Ok(text)
+    }
+
+    fn read_request<T>(&self, body: T) -> Request<T> {
+        let mut request = Request::new(body);
+        if let Some(identity) = &self.owner {
+            request.metadata_mut().insert(REPLICA, identity.clone());
+        }
+        request
     }
 
     pub(super) async fn update(
@@ -220,11 +262,11 @@ impl Client {
         &mut self,
         digest: &api::Digest,
     ) -> Result<std::result::Result<api::ActionResult, Status>> {
-        let request = api::GetActionResultRequest {
+        let request = self.read_request(api::GetActionResultRequest {
             action_digest: Some(digest.clone()),
             digest_function: SHA256,
             ..Default::default()
-        };
+        });
         Ok(
             within("GetActionResult", self.actions.get_action_result(request))
                 .await?
@@ -320,11 +362,11 @@ impl Client {
         &mut self,
         digests: Vec<api::Digest>,
     ) -> Result<std::result::Result<api::FindMissingBlobsResponse, Status>> {
-        let request = api::FindMissingBlobsRequest {
+        let request = self.read_request(api::FindMissingBlobsRequest {
             blob_digests: digests,
             digest_function: SHA256,
             ..Default::default()
-        };
+        });
         Ok(
             within("FindMissingBlobs", self.cas.find_missing_blobs(request))
                 .await?
@@ -338,14 +380,14 @@ impl Client {
     }
 
     async fn batch_read<const N: usize>(&mut self, expected: [(&Blob, bool); N]) -> Result<()> {
-        let request = api::BatchReadBlobsRequest {
+        let request = self.read_request(api::BatchReadBlobsRequest {
             digests: expected
                 .iter()
                 .map(|(blob, _)| blob.digest.clone())
                 .collect(),
             digest_function: SHA256,
             ..Default::default()
-        };
+        });
         let reply = within("BatchReadBlobs", self.cas.batch_read_blobs(request)).await??;
         read_items(reply.into_inner(), expected)
     }
@@ -355,9 +397,9 @@ impl Client {
         name: String,
     ) -> Result<std::result::Result<wire::google::bytestream::QueryWriteStatusResponse, Status>>
     {
-        let request = QueryWriteStatusRequest {
+        let request = self.read_request(QueryWriteStatusRequest {
             resource_name: name,
-        };
+        });
         Ok(
             within("QueryWriteStatus", self.streams.query_write_status(request))
                 .await?
@@ -452,11 +494,11 @@ impl Client {
         limit: usize,
         expected: Option<&[u8]>,
     ) -> Result<()> {
-        let request = ReadRequest {
+        let request = self.read_request(ReadRequest {
             resource_name: blob.resource(),
             read_offset: offset as i64,
             read_limit: limit as i64,
-        };
+        });
         let check = async {
             let mut body = self.streams.read(request).await?.into_inner();
             let mut remaining = expected.unwrap_or_default();

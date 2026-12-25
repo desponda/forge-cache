@@ -8,6 +8,21 @@ fn status(code: Code) -> rpc::Status {
 }
 
 #[test]
+fn owner_audit_requires_one_well_formed_replica_identity() {
+    let mut headers = MetadataMap::new();
+    assert!(owner_identity(&headers).is_err());
+    for malformed in ["ab".repeat(31), "AB".repeat(32), "gh".repeat(32)] {
+        headers.insert(REPLICA, malformed.parse().unwrap());
+        assert!(owner_identity(&headers).is_err());
+    }
+    let id: MetadataValue<Ascii> = "ab".repeat(32).parse().unwrap();
+    headers.insert(REPLICA, id.clone());
+    assert_eq!(owner_identity(&headers).unwrap(), id);
+    headers.append(REPLICA, id);
+    assert!(owner_identity(&headers).is_err());
+}
+
+#[test]
 fn batch_acknowledgements_bind_every_digest_and_status() {
     let record = Record::new(3);
     let batch = [&record.output, &record.stderr];
