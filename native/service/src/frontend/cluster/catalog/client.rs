@@ -18,7 +18,7 @@ const MEMBERS: &str = "/etcdserverpb.Cluster/MemberList";
 const ATTEMPT: Duration = Duration::from_millis(1800);
 const MAX_WIRE: usize = (1 << 20) + (32 << 10);
 pub(super) const LIMIT: usize = 64;
-const DEBT_PREFIX: &[u8] = b"/forge/v1/d/";
+use super::record::DEBT_PREFIX;
 
 pub(super) struct Client {
     channels: [Channel; 3],
@@ -218,10 +218,30 @@ impl Client {
         worker: Compare,
         cursor: Option<&[u8]>,
     ) -> Result<(Vec<Entry>, bool), Status> {
-        let mut request = page::request(revision, cursor)?;
+        let mut request = page::request(revision, cursor, page::Collection::Receipts)?;
         request.conditions.push(worker);
         self.send(&request, true, |voter, reply| {
-            page::validate(self.cluster, voter, revision, cursor, reply)
+            page::validate(
+                self.cluster,
+                voter,
+                revision,
+                cursor,
+                reply,
+                page::Collection::Receipts,
+            )
+        })
+        .await
+    }
+
+    pub(super) async fn repair_page(
+        &self,
+        revision: i64,
+        cursor: Option<&[u8]>,
+    ) -> Result<(Vec<Entry>, bool), Status> {
+        let collection = page::Collection::Repairs;
+        let request = page::request(revision, cursor, collection)?;
+        self.send(&request, true, |voter, reply| {
+            page::validate(self.cluster, voter, revision, cursor, reply, collection)
         })
         .await
     }

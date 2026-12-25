@@ -869,7 +869,7 @@ mod transport {
         );
         assert_eq!(fixture.counts(), [0, 0, 0]);
 
-        let mut page_request = page::request(REVISION, None).unwrap();
+        let mut page_request = page::request(REVISION, None, page::Collection::Receipts).unwrap();
         page_request.conditions.push(worker_guard());
         assert_eq!(
             fixture

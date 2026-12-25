@@ -1,6 +1,6 @@
 //! A single page and one paced copy at a time on the normal path. When
 //! one group stalls, allow one other group to use spare transfer capacity.
-use super::super::placement::MAX_GROUPS;
+use super::super::{catalog::RepairPage, placement::MAX_GROUPS};
 use super::{Cluster, Item, order_page, repair, transient};
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::{
@@ -14,9 +14,14 @@ const BACKOFF: Duration = Duration::from_millis(100);
 const CAPACITY_RETRY: Duration = Duration::from_millis(100);
 type CopyResult = Result<usize, Status>;
 
+enum Retirement<'a> {
+    Local(u64),
+    Catalog(&'a RepairPage),
+}
+
 struct Worker<'a> {
     cluster: &'a Cluster,
-    generation: u64,
+    retirement: Retirement<'a>,
     retry_at: [Instant; MAX_GROUPS],
     deferred: [bool; MAX_GROUPS],
     completed: Vec<Item>,
@@ -25,17 +30,78 @@ struct Worker<'a> {
     last_warning: Option<Instant>,
 }
 
-pub(super) async fn run(cluster: &Cluster, generation: u64) {
-    let mut worker = Worker {
-        cluster,
-        generation,
-        retry_at: [Instant::now(); MAX_GROUPS],
-        deferred: [false; MAX_GROUPS],
-        completed: Vec::new(),
-        finished: 0,
-        warned: false,
-        last_warning: None,
+impl<'a> Worker<'a> {
+    fn new(cluster: &'a Cluster, retirement: Retirement<'a>) -> Self {
+        Self {
+            cluster,
+            retirement,
+            retry_at: [Instant::now(); MAX_GROUPS],
+            deferred: [false; MAX_GROUPS],
+            completed: Vec::new(),
+            finished: 0,
+            warned: false,
+            last_warning: None,
+        }
+    }
+}
+
+/// Every router can recover an abandoned ticket. No lease is held across
+/// owner I/O. The exact ticket revision and placement fence decide whether
+/// any worker's completion can still retire work.
+pub(super) async fn run_catalog(cluster: &Cluster) {
+    let Some(catalog) = cluster.catalog() else {
+        return;
     };
+    let mut cursor = None;
+    let mut sweep = 0usize;
+    let mut last_warning = None;
+    let mut retry_at = [Instant::now(); MAX_GROUPS];
+    let mut warned = false;
+    loop {
+        if cursor.is_none() {
+            sleep(Duration::from_secs(1)).await;
+            sweep = sweep.wrapping_add(1);
+        }
+        let batch = match catalog.repair_work(cursor.take()).await {
+            Ok(Some(batch)) => batch,
+            Ok(None) => {
+                warned = false;
+                continue;
+            }
+            Err(error) => {
+                if !warned {
+                    eprintln!("catalog repair backlog unavailable ({:?})", error.code());
+                }
+                warned = true;
+                continue;
+            }
+        };
+        let Ok((route, revision)) = cluster.routed() else {
+            continue;
+        };
+        if revision != batch.revision || route.destination().is_some() {
+            continue;
+        }
+        let mut page: Vec<_> = batch.tickets.keys().copied().collect();
+        if batch.more {
+            cursor = page.last().copied();
+        }
+        let mut worker = Worker::new(&route, Retirement::Catalog(&batch));
+        worker.last_warning = last_warning;
+        worker.retry_at = retry_at;
+        worker.warned = warned;
+        order_page(&mut page, sweep, Instant::now(), |key| {
+            retry_at[route.shard(key)]
+        });
+        worker.process(page).await;
+        retry_at = worker.retry_at;
+        warned = worker.warned;
+        last_warning = worker.last_warning;
+    }
+}
+
+pub(super) async fn run(cluster: &Cluster, generation: u64) {
+    let mut worker = Worker::new(cluster, Retirement::Local(generation));
     let mut cursor = None;
     let mut sweep = 0usize;
     loop {
@@ -266,11 +332,21 @@ impl Worker<'_> {
             counts[self.cluster.shard(key)] += 1;
         }
         let count = items.len() as u64;
-        let committed = self
-            .cluster
-            .retire_page(self.generation, items)
-            .await
-            .is_ok();
+        let committed = match self.retirement {
+            Retirement::Local(generation) => self.cluster.retire_page(generation, items).await,
+            Retirement::Catalog(batch) => {
+                let confirmed: Vec<_> = items
+                    .into_iter()
+                    .map(|item| (item, batch.tickets[&item]))
+                    .collect();
+                self.cluster
+                    .catalog()
+                    .expect("quorum repair route")
+                    .retire_repairs(batch.revision, &confirmed)
+                    .await
+            }
+        }
+        .is_ok();
         if committed {
             self.finished = self.finished.saturating_add(count);
         } else if !self.warned {

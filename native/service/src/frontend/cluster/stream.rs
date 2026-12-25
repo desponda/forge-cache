@@ -581,6 +581,11 @@ impl ByteStream for Cluster {
         } else if route
             .upload_status_omitted(group, request, size, false)
             .await?
+            // A quorum receipt comes from a three-copy proof or an atomic
+            // two-copy proof with durable debt. Retirement verifies all
+            // copies first. An already repaired blob stays complete while a
+            // different owner is unavailable. Local receipts lack this fence.
+            && receipt.is_none()
             && !route.repair_pending(key, size).await?
         {
             // Two owner commits can outlive a cancelled request whose

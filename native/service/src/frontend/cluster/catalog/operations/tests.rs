@@ -1112,6 +1112,7 @@ mod abort;
 mod boundary;
 mod expansion_race;
 mod growth;
+mod repair;
 mod scan;
 mod status;
 mod worker;

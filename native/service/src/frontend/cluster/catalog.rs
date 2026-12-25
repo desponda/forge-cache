@@ -31,6 +31,12 @@ pub(super) struct Catalog {
     installed: std::sync::RwLock<Option<Arc<routing::Epoch>>>,
 }
 
+pub(in crate::frontend::cluster) struct RepairPage {
+    pub(in crate::frontend::cluster) revision: i64,
+    pub(in crate::frontend::cluster) tickets: std::collections::BTreeMap<(record::Key, u64), i64>,
+    pub(in crate::frontend::cluster) more: bool,
+}
+
 impl Catalog {
     fn new(config: &Config) -> io::Result<Self> {
         let client = Client::pinned(config.endpoints, config.cluster_id, config.member_ids);
@@ -51,13 +57,18 @@ impl Catalog {
         // If a process dies between the commit and the local sync, a
         // repeat with identical ports and identities may recover the file.
         // A different configuration can never take over a used namespace.
-        let init = Txn {
+        let mut init = Txn {
             conditions: vec![Compare::missing(CONFIG), Compare::missing(USAGE_KEY)],
             ops: vec![
                 Op::put(CONFIG.to_vec(), self.config.clone()),
                 Op::put(USAGE_KEY.to_vec(), Usage::default().encode()),
             ],
         };
+        if self.base.two_copy {
+            init.conditions.push(Compare::missing(record::DEBT_COUNT));
+            init.ops
+                .push(Op::put(record::DEBT_COUNT.to_vec(), record::count_bytes(0)));
+        }
         self.client.transact(init).await?;
         self.ready().await
     }
@@ -72,10 +83,12 @@ impl Cluster {
     }
 }
 
-fn policy() -> Result<(), Box<dyn Error>> {
-    if crate::limit("FORGE_MIRROR_ACKS", 3)? != 3 {
-        return Err("quorum routers require three mirror acknowledgements".into());
-    }
+fn policy() -> Result<bool, Box<dyn Error>> {
+    let two_copy = match crate::limit("FORGE_MIRROR_ACKS", 3)? {
+        2 => true,
+        3 => false,
+        _ => return Err("quorum routers require two or three mirror acknowledgements".into()),
+    };
     for name in [
         "FORGE_RETENTION",
         "FORGE_TRACK_OWNERS",
@@ -96,7 +109,16 @@ fn policy() -> Result<(), Box<dyn Error>> {
     if crate::local_verification()? {
         return Err("quorum routers do not support local verification".into());
     }
-    Ok(())
+    Ok(two_copy)
+}
+
+fn bootstrap(path: &Path) -> Result<Config, Box<dyn Error>> {
+    let two_copy = policy()?;
+    let config = Config::load(path)?;
+    if config.two_copy != two_copy {
+        return Err("FORGE_MIRROR_ACKS must match the immutable catalog configuration".into());
+    }
+    Ok(config)
 }
 
 pub(crate) async fn init(
@@ -104,7 +126,7 @@ pub(crate) async fn init(
     endpoints: &str,
     groups: &[String],
 ) -> Result<(), Box<dyn Error>> {
-    policy()?;
+    let two_copy = policy()?;
     let path = Path::new(file);
     match path.symlink_metadata() {
         Ok(_) => return Err("catalog configuration already exists".into()),
@@ -122,6 +144,7 @@ pub(crate) async fn init(
     let (cluster_id, member_ids) = Client::discover(endpoints).await?;
     let members = Members::discover(&groups).await?;
     let config = Config {
+        two_copy,
         cluster_id,
         member_ids,
         endpoints,
@@ -134,8 +157,7 @@ pub(crate) async fn init(
 }
 
 pub(crate) async fn run(file: &str, port: u16) -> Result<(), Box<dyn Error>> {
-    policy()?;
-    let config = Config::load(Path::new(file))?;
+    let config = bootstrap(Path::new(file))?;
     config.validate(port)?;
     #[cfg(feature = "guest-lab")]
     crate::guest::validate_catalog(config.endpoints, &config.groups)?;
@@ -150,7 +172,14 @@ pub(crate) async fn run(file: &str, port: u16) -> Result<(), Box<dyn Error>> {
     let router = base_router(Arc::new(catalog))?;
     router.routed()?;
     println!("{addr}");
-    crate::serve(shutdown, listener, router, Default::default(), None).await
+    let serving = crate::serve(shutdown, listener, router.clone(), Default::default(), None);
+    if !config.two_copy {
+        return serving.await;
+    }
+    tokio::select! {
+        result=serving=>result,
+        ()=router.recover_catalog()=>Err("catalog repair stopped".into())
+    }
 }
 
 fn base_router(catalog: Arc<Catalog>) -> Result<Cluster, Box<dyn Error>> {
@@ -159,7 +188,7 @@ fn base_router(catalog: Arc<Catalog>) -> Result<Cluster, Box<dyn Error>> {
     Ok(Cluster {
         staging: None,
         debt: None,
-        tolerate_one: false,
+        tolerate_one: config.two_copy,
         early_fallback: false,
         local_verify: false,
         proofs: Arc::default(),

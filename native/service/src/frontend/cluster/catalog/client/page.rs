@@ -18,7 +18,7 @@ impl Collection {
     fn bounds(self) -> (&'static [u8], &'static [u8]) {
         match self {
             Self::Receipts => (super::super::record::OBJECT_PREFIX, b"/forge/v1/b0"),
-            Self::Repairs => (b"/forge/v1/d/", b"/forge/v1/d0"),
+            Self::Repairs => (super::super::record::DEBT_PREFIX, b"/forge/v1/d0"),
         }
     }
 

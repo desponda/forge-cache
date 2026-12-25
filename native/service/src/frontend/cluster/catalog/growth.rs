@@ -3,7 +3,7 @@
 //! never a reason to publish an object.
 use super::{
     super::{Ports, live, members::Members, prefill::Pacer},
-    CONFIG, Catalog, Config, base_router, layout, policy,
+    CONFIG, Catalog, Config, base_router, bootstrap, layout,
     record::{self, Key},
     routes::Routes,
     routing::Epoch,
@@ -110,6 +110,13 @@ impl Catalog {
             ],
             ops: vec![Op::put(CONFIG.to_vec(), bytes.clone())],
         };
+        if self.base.two_copy && before.routes.next.is_none() && after.next.is_some() {
+            // This compare is the serialization point against degraded
+            // writes. A separate empty-queue read would have a race.
+            change
+                .conditions
+                .push(Compare::value(record::DEBT_COUNT, &record::count_bytes(0)));
+        }
         if let Some(worker) = worker {
             change.conditions.push(worker.guard());
         }
@@ -185,8 +192,7 @@ async fn confirm_pins(base: &Config, members: &Members) -> Result<()> {
 }
 
 async fn open(file: &str) -> Result<Arc<Catalog>> {
-    policy()?;
-    let base = Config::load(Path::new(file))?;
+    let base = bootstrap(Path::new(file))?;
     #[cfg(feature = "guest-lab")]
     crate::guest::validate_catalog(base.endpoints, &base.groups)?;
     let catalog = Arc::new(Catalog::new(&base)?);
@@ -196,7 +202,7 @@ async fn open(file: &str) -> Result<Arc<Catalog>> {
 
 pub(crate) async fn status(file: &str) -> Result<()> {
     let catalog = open(file).await?;
-    let snapshot = catalog.snapshot(&[]).await?;
+    let (snapshot, pending_repairs) = catalog.repair_snapshot().await?;
     let epoch = &snapshot.epoch;
     let worker = catalog.worker_revision(epoch).await?;
     let routes = &epoch.routes;
@@ -212,7 +218,7 @@ pub(crate) async fn status(file: &str) -> Result<()> {
             "state":state,"revision":epoch.revision,"generation":routes.current.generation,
             "groups":routes.current.ports(&catalog.base.groups)?,"aborts":routes.aborts,
             "destination":target.map(|t|t.0),"weight":target.map(|t|t.1),
-            "worker_revision":worker,"objects":snapshot.usage.blobs,"actions":snapshot.usage.actions
+            "worker_revision":worker,"repairs":pending_repairs,"acks":if catalog.base.two_copy {2} else {3},"objects":snapshot.usage.blobs,"actions":snapshot.usage.actions
         })
     );
     Ok(())
