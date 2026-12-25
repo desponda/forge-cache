@@ -127,18 +127,23 @@ fn write_calls() -> Option<u64> {
 }
 
 #[test]
-fn hot_reads_preserve_payload_and_issue_no_synchronous_writes() {
+fn reopened_hot_reads_preserve_index_and_payload_without_synchronous_writes() {
     let dir = Dir::new();
     let mut db = dir.open();
     let data = vec![42; 65536];
     db.put(sha(&data), &data).unwrap();
+    drop(db);
+    let db = dir.open();
     let file = dir.0.join("payload.v1.seg");
+    let index = dir.0.join("index.v1.redb");
     let modified = fs::metadata(&file).unwrap().modified().unwrap();
+    let index_before = sha(&fs::read(&index).unwrap());
     let before = write_calls();
     for _ in 0..32 {
         verify(&db, &data);
     }
     assert_eq!(write_calls(), before);
+    assert_eq!(sha(&fs::read(index).unwrap()), index_before);
     assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), modified);
     assert_eq!(fs::read(file).unwrap(), data);
 }

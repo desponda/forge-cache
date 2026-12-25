@@ -79,7 +79,7 @@ This synthetic case exercises boundary recovery. It cannot establish NVMe endura
 | [native/service/](native/service/) | Rust REAPI server and persistent index |
 | [native/](native/) | CDC, storage tests and the portable HTTP smoke fixture |
 | [test/](test/) | Bazel replay fixtures |
-| [tools/](tools/) | Native service benchmark clients and capacity planning |
+| [tools/](tools/) | Native service benchmark clients |
 | [scripts/](scripts/) | Linux and Windows Bazel smoke tests |
 | [proto/](proto/) | Vendored protocol definitions |
 | [docs/](docs/) | Architecture, production requirements and verification guides |

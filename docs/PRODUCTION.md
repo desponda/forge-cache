@@ -69,7 +69,14 @@ The owner must review these gates before issuing a production release. Existing 
 
 ## Capacity planning
 
-Run `node tools/capacity.mjs 1 3 32 75` for 1 PB of unique encoded payload, three copies, 32 TB per node and 75% target occupancy. At a 128 KiB mean chunk size this yields 7,629,394,532 chunks. Assuming a 64-byte index entry, the index alone consumes about 488 GB per copy. The resulting 126 hosts are a lower bound for this example. Actual chunk distribution, manifest references, journal space, replication skew, failure reserves, network and IOPS constraints require separate sizing. This is arithmetic, not a benchmark.
+Run the portable Rust calculator for 1 PB of unique encoded payload, three copies, 32 TB per node and 75% target occupancy.
+
+```sh
+cargo run --locked --manifest-path native/Cargo.toml --no-default-features \
+  --example capacity -- 1 3 32 75
+```
+
+At a 128 KiB mean chunk size this yields 7,629,394,532 chunks. Assuming a 64-byte index entry, the index alone consumes about 488 GB per copy. The resulting 126 hosts are a lower bound for this example. Actual chunk distribution, manifest references, journal space, replication skew, failure reserves, network and IOPS constraints require separate sizing. The calculator models capacity using these assumptions.
 
 ## Decisions to compare with current primary sources
 

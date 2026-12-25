@@ -31,6 +31,12 @@ independently of the Rust splitter. Native REAPI, maintenance, retention,
 and inventory tests still run against the actual Linux service. SQLite
 rollback and file-checksum results stay with the historical server.
 
+| Retired workload assertion | Active Rust evidence |
+| --- | --- |
+| Seeded prefix edit, duplicate input and exact bytes on reopen | [Physical reuse](PHYSICAL_REUSE.md) checks fixed logical and indexed bytes, ordered manifests and every reopened payload. The [store suite](../native/service/tests/store.rs) checks duplicate admission without adding references or payload bytes. |
+| Hot reads preserve stored state after reopen | The [store suite](../native/service/tests/store.rs) checks payload bytes, unchanged index contents and the test thread's write syscall counter when procfs exposes it. These checks cover local file and syscall observations. |
+| Churn, shared ownership and stale action dependencies | [Retained replay](../native/service/tests/retained_replay.rs) checks an independent inventory and byte ledger through churn and reopen. [Disk reopen](GUEST_DISKS.md#independent-disk-reopen-oracle) checks exact live and absent CAS and action rows. [Retention cost](RETENTION_COST.md) preserves verified admission and reopen outcomes alongside timing. |
+
 ## Migration inventory
 
 | Area | Current entrypoints and callers | Migration and acceptance |
@@ -43,7 +49,8 @@ rollback and file-checksum results stay with the historical server.
 | Linux file-size fault | `scripts/native-cluster-pressure.mjs` embeds Python to set `RLIMIT_FSIZE`, ignore `SIGXFSZ` and exec a disposable process. Linux CI and the pressure guide use the fixture. | Use a native fixture for the limit and signal disposition. Verify the exact partial-write refusal and recovery before removing the helper. Preserve the configured-quota case. |
 | Durable admission and frontend benchmarks | `scripts/admit.py`, `tools/admit.mjs` and `tools/frontend-bursts.mjs` target native services. The verification guide records their commands and workload versions. | Preserve seeds, trial order, timings, checks, environment metadata and output schemas. The old Node HTTP pair remains historical. |
 | Native service protocol and lifecycle clients | `scripts/native-*.mjs`, `scripts/lib/` and shared gRPC dependencies in `package.json`. See `verify.yml` for CI selectors and the verification guide for experiments. | Port one fixture family at a time. Keep exact per-object ledgers, negative paths, outage/reopen evidence, deadlines and resource accounting. Remove each client only after its replacement passes on Linux. |
-| Repository contracts and capacity | `scripts/check-doc-links.mjs`, `scripts/check-maintenance-docs.mjs`, `scripts/check-native-config.mjs`, `scripts/check-native-cli.mjs` and `tools/capacity.mjs`. | Preserve schema and doc drift failures, exact capacity vectors, and existing CLI behavior. Retire the capacity helper and its tests when the independent Rust replacement lands. |
+| Repository contracts | `scripts/check-doc-links.mjs`, `scripts/check-maintenance-docs.mjs`, `scripts/check-native-config.mjs` and `scripts/check-native-cli.mjs`. | Preserve schema and doc drift failures and existing CLI behavior. |
+| Capacity planning | [Rust capacity example](../native/examples/capacity.rs), checked in Linux and Windows CI without default features. | The retired Node vectors are preserved alongside checked arithmetic at the integer boundary. Use the [production sizing example](PRODUCTION.md#capacity-planning). |
 
 The Python vector attribution in `scripts/native-cluster.mjs` and upstream language references in the protocol schemas describe provenance. They require no runtime migration.
 
