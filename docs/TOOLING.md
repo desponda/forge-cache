@@ -1,6 +1,12 @@
 # Repository tooling
 
-Use Rust for new native verification and for tooling that exercises storage behavior or platform-specific process controls. Keep developer entrypoints in Cargo examples or integration tests. Use separate modules for fixture setup, process control and assertions where those responsibilities differ. Examples stay outside the production binary and container. The SQLite reference server and native JavaScript clients can be reproduced from the revisions pinned in their guides. Keep shell and PowerShell for platform launch and environment setup.
+Use Cargo examples and integration tests for native verification and replay. Keep fixture setup, process control and assertions in separate modules where those responsibilities differ. Examples stay outside the production binary and container. Native fixtures and load drivers require no Node or npm setup. The dashboard still serves its static browser assets. Reproduce the SQLite reference and JavaScript client measurements from the historical revisions pinned in their guides. Keep shell and PowerShell for platform launch and environment setup.
+
+## Host requirements
+
+Use Git, a current stable Rust toolchain and cached locked dependencies for offline checks. Both Rust manifests declare a 1.89 minimum. Use the linker for the selected target. The native service and its live replays require Linux, IPv4 loopback and a writable local scratch filesystem. Admission resource sampling uses Linux procfs.
+
+The remaining tools depend on the task. Bazel replays use Bazel 7.6.1 and Python 3. Helm chart checks use Helm 3, Python 3 and PyYAML. Local image runtime checks use Docker. The Windows smoke launcher uses PowerShell. Local catalog recovery drills need etcd and etcdctl, and device or syscall measurements use the tools named in their respective guides. [Verification commands](VERIFICATION.md)
 
 ## Repository and native acceptance checks
 
@@ -85,6 +91,7 @@ partition vectors and expected owner copies.
 | Bazel smoke | `native/examples/bazel-http`, `scripts/linux-smoke.sh` and `scripts/bazel-smoke.ps1`. The verification workflow runs Linux HTTP, Linux REAPI gRPC and Windows HTTP. | Rust owns both 5 MiB payload vectors and the test HTTP cache. Keep cold, warm and edited evidence, including digest-checked outputs and the Windows AC upload and read. |
 | Linux file-size fault | The [Rust pressure test](CLUSTER_PRESSURE.md) sets `RLIMIT_FSIZE` and ignores `SIGXFSZ` only in the disposable child process. | Both configured quota and file-size pressure must preserve the verified partial copies, refusal status and recovery. |
 | Durable admission and frontend benchmarks | The [paired admission trials](VERIFICATION.md#durable-admissions-over-grpc) use `admission-trial` and its sibling `rpc-replay` example. The [frontend bursts](VERIFICATION.md#frontend-read-bursts) use `rpc-replay bursts`. | Keep the driver revision fixed across both arms. Use the pinned historical checkouts to reproduce Python and Node measurements. |
+| Native lifecycle and maintenance workloads | [Allocation, restart, growth, rolling recovery, repair, reconciliation and scrub replays](VERIFICATION.md#workload-suite) run against a separately built release service. | Check workload identity, exact byte or inventory ledgers, failure verdicts and cleanup. Compare timings collected with the same driver. The legacy native clients removed in this migration are available at `98f2367`. |
 | Native service protocol and lifecycle clients | The [Rust service tests and examples](VERIFICATION.md#rust-only-verification) run the native protocol, restart and fault fixtures. | Keep exact per-object ledgers, negative paths, outage and reopen evidence, deadlines and resource accounting. |
 | Operator startup and health | `forge-verify native-config FORGE_SERVICE` and `forge-verify native-health FORGE_SERVICE` run in Linux CI. See the [operator checks](VERIFICATION.md#operator-checks). | Keep the runtime diagnostics, no-write startup rejections, exact group and owner reports, bounded stalls, and damaged-membership checks. |
 | Graceful shutdown | `forge-verify native-shutdown FORGE_SERVICE` runs in Linux CI. See [native shutdown](VERIFICATION.md#native-shutdown). | Preserve admitted upload flow control, GOAWAY, repeated SIGTERM, exact acknowledgement and reopen, and idle frontend and router termination. |

@@ -421,6 +421,8 @@ Use the same release examples and test filesystem as the serial trial.
 
 Workload v2 uses one loopback channel, one outstanding singleton per lane, 64 warmups and 512 timed uploads. Each lane visits its own deterministic partition of distinct 60 KiB blobs. Each of six pairs rotates the order of 1, 4 and 8 lanes and alternates server order. Check all 36 rows, including 576 verified blobs per reopen. Compare medians of the trial statistics by lane count.
 
+At eight lanes, even a same-binary trial can return gRPC `RESOURCE_EXHAUSTED` with the message `RPC capacity exhausted`. The owner shares eight unary permits across requests and retains permits through response delivery. Any refusal, including during warmup, fails the run. Keep the original lane counts and retry-free workload. Save stderr and any emitted rows as failure evidence and require all 36 verified rows and a zero exit status for a successful comparison. The failure diagnostic identifies the round, arm, stage, phase, lane, operation and request index when an RPC fails.
+
 An initial dedicated writer improved eight-lane throughput but reduced single-lane throughput from 297 to 261 uploads/s. The next experiment kept the uncontended write on its original worker. A historical development run against `e7d926d` measured the following on shared Linux overlay storage. The Node client used the same fixture and partitioning before integration into the Python runner. Both historical drivers are available in the [contended-commit checkout](https://github.com/desponda/forge-cache/tree/e46ada0b440a27facf2db7230b57c212b79694a8).
 
 | Lanes | Uploads/s before → after | p50 ms | p95 ms | p99 ms | Server CPU µs/upload |
@@ -1094,6 +1096,25 @@ Run `python3 scripts/check-service-image.py --self-test` for offline image harne
 
 Reproduce the [cluster and frontend trials](CLUSTER_LOAD.md) with the release executable. The [RAM wire suite](RAM_ADMISSION_TESTS.md) checks the first-hit and second-hit owner-call counts. Run `python3 -m unittest discover -s test/bazel -p 'test_*.py'` for offline checks and follow [Bazel weighted growth](BAZEL_GROWTH.md) for the live replay.
 
+Run the native lifecycle replays from the repository root on Linux with cached Cargo dependencies. Use a private `TMPDIR` on the filesystem under test and run each workload separately.
+
+    cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+      --bin forge-service --example allocation-replay --example restart-replay --example growth-replay \
+      --example rolling-replay --example reconcile-replay --example scrub-replay
+    service=native/service/target/release/forge-service
+    examples=native/service/target/release/examples
+    "$examples/allocation-replay" "$service" > allocation.jsonl
+    "$examples/restart-replay" "$service" > restart.jsonl
+    "$examples/growth-replay" plan "$service" > growth-plan.jsonl
+    "$examples/rolling-replay" repair "$service" 4000 > repair-load.jsonl
+    "$examples/reconcile-replay" "$service" 192 > reconcile-load.jsonl
+    "$examples/scrub-replay" "$service" serial-first > scrub-serial-first.jsonl
+    "$examples/scrub-replay" "$service" parallel-first > scrub-parallel-first.jsonl
+
+The [allocation replay](ALLOCATION_LOAD.md) runs 16 churn cycles in each pin condition. The [restart replay](RESTART_COST.md) defaults to 64 and 1,024 objects at 4 KiB each. The restart matrix accepts up to four distinct counts, five trials and 4 or 16 KiB objects, subject to 64 MiB per cell and 4 GiB across the matrix. The [growth planner](GROWTH_PLANNING.md) uses the `plan` subcommand. Use `load` for the [fresh and prefilled expansion comparison](#after-expansion). The [rolling command](#rolling-owner-restarts) separately compares acknowledgement policies.
+
+The [repair replay](REPAIR_LOAD.md) accepts 1,000–6,000 ms for the acknowledgement window. The [reconciliation replay](RECONCILE_LOAD.md) accepts 64–384 seed keys. The commands above use the defaults for both. The [scrub replay](SCRUB_LOAD.md) checks 256 replicated blobs in each timing case and runs the outage and cursor recovery checks after both modes. It defaults to `serial-first`. Keep driver and service revisions with the output. The legacy clients replaced by these replays are available at `98f2367`. Use the revisions named with individual measurements when reproducing historical results.
+
 ## Operator regression suite
 
 Follow the [CLI contracts](CLI.md), [capacity fixture](CAPACITY.md), [reserve checks](SPACE.md), [repair status](REPAIR_STATUS.md), [growth estimate](ESTIMATE.md), [outage matrix](MATRIX.md), [cluster pressure](CLUSTER_PRESSURE.md) and [Bazel replacement replay](BAZEL_REBUILD.md). For larger experiments run the [weighted placement oracle](GROWTH_SHAPE.md) and [reconciliation workload](RECONCILE_LOAD.md).
@@ -1143,6 +1164,12 @@ Linux CI runs the [weighted-growth evidence tests](../native/service/examples/ba
 
 ## Retention fence transport race
 
-When a victim fails verification the owner drops its server immediately. The client may see a status or an HTTP/2 NO_ERROR reset without status trailers. In the latter case the retention fixture recognizes only the exact grpc-js reset diagnostic. It still requires process exit code 1 within five seconds, the retention fence diagnostic, unchanged segment contents and the original object after restoration and reopen. A generic INTERNAL error fails the fixture.
+When a victim fails verification the owner drops its server immediately. Run the Rust fixture on Linux.
+
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --test retention_contract a_failed_victim_check_exits_without_replacing_the_damaged_extent
+
+The tonic fixture recognizes the HTTP/2 `NO_ERROR` reset through the transport cause, and accepts a broken pipe or connection reset only with an actual I/O cause. It requires process exit code 1 within five seconds, the retention fence diagnostic, unchanged segment contents and the original object after restoration and reopen. A generic `INTERNAL` error fails the fixture.
+
+The historical Node fixture at `96596a1` recognized only the exact grpc-js diagnostic when the client received an HTTP/2 `NO_ERROR` reset without status trailers.
 
 Linux verification has a 25-minute outer deadline after a ten-minute run expired during Bazel replay. Per-command deadlines and the Windows job limit remain unchanged.
