@@ -46,8 +46,13 @@ echo "OWNER_READY slot=$slot"
 if [ "$slot" = 3 ] && [ "$phase" = fresh ]; then
     expect stop_owner
     kill -KILL "$pid"
-    wait "$pid" 2>/dev/null && exit 1
+    status=0
+    wait "$pid" 2>/dev/null || status=$?
     pid=
+    if [ "$status" -ne 137 ]; then
+        printf 'owner %s exit %s after KILL\n' "$slot" "$status" >&2
+        exit 1
+    fi
     echo "OWNER_STOPPED slot=$slot"
     expect restart_owner
     existing=1
