@@ -156,18 +156,23 @@ async fn publish_round(left: &mut Client, right: &mut Client, data: &[Record; 3]
     Ok(retries + a_action? + b_action?)
 }
 
-fn agreed_winner(
+fn agreed_winners(
     left: &api::ActionResult,
     right: &api::ActionResult,
     candidates: [&api::ActionResult; 2],
-) -> Result<usize> {
-    if left != right {
+) -> Result<[u8; 2]> {
+    let winner = |actual: &api::ActionResult| {
+        candidates
+            .iter()
+            .zip([1, 2])
+            .find_map(|(&candidate, choice)| (candidate == actual).then_some(choice))
+            .ok_or_else(|| failure("router action is not either exact overwrite"))
+    };
+    let [first, second] = [winner(left)?, winner(right)?];
+    if first != second {
         return Err(failure("routers disagree on the action after quiescence").into());
     }
-    candidates
-        .iter()
-        .position(|&candidate| candidate == left)
-        .ok_or_else(|| failure("agreed action is not either exact overwrite").into())
+    Ok([first, second])
 }
 
 async fn verify_data(client: &mut Client, key: &api::Digest, data: &[Record; 3]) -> Result<()> {
@@ -208,7 +213,8 @@ pub(super) async fn run(options: Options) -> Result<Value> {
 
     // Start observers on fresh channels after all mutations have returned.
     let (mut left, mut right) = tokio::try_join!(Client::connect(first), Client::connect(second))?;
-    let mut wins = [0u64; 2];
+    let mut winners: [Vec<u8>; 2] =
+        std::array::from_fn(|_| Vec::with_capacity(options.count as usize));
     for round in 0..options.count {
         let data = records(round);
         let [a, b, shared] = &data;
@@ -219,15 +225,18 @@ pub(super) async fn run(options: Options) -> Result<Value> {
         .map_err(|error| failure(format!("race round {round} readback: {error}")))?;
         let (from_left, from_right) =
             tokio::try_join!(left.action(&shared.action), right.action(&shared.action))?;
-        let winner = agreed_winner(
+        let observed = agreed_winners(
             &from_left?,
             &from_right?,
             [&a.result(false), &b.result(false)],
         )
         .map_err(|error| failure(format!("race round {round} action: {error}")))?;
-        wins[winner] += 1;
+        for (sequence, winner) in winners.iter_mut().zip(observed) {
+            sequence.push(winner);
+        }
     }
 
+    let first_wins = winners[0].iter().filter(|&&winner| winner == 1).count() as u64;
     Ok(json!({
         "schema": "forge-quorum-probe-v1",
         "mode": "race",
@@ -237,8 +246,9 @@ pub(super) async fn run(options: Options) -> Result<Value> {
         "record_starts": FIRSTS,
         "verified_records": options.count * 3,
         "agreed_actions": options.count,
-        "first_router_action_wins": wins[0],
-        "second_router_action_wins": wins[1],
+        "first_router_action_wins": first_wins,
+        "second_router_action_wins": options.count - first_wins,
+        "router_winners": winners,
         "contention_retries": retries,
     }))
 }
