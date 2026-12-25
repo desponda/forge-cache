@@ -55,8 +55,8 @@ fn first_page_retains_debt_after_wrong_report_then_replay_recovers_behind_cursor
 
     let (behind, ahead) = choose_inserts(boundary).unwrap();
     assert_eq!((behind.len(), ahead.len()), (4, 4));
-    assert!(behind.iter().all(|row| row.key() < boundary));
-    assert!(ahead.iter().all(|row| row.key() > boundary));
+    assert!(behind.iter().all(|row| row.key() < boundary.as_str()));
+    assert!(ahead.iter().all(|row| row.key() > boundary.as_str()));
     let behind_debt: usize = behind.iter().map(Entry::missing).sum();
     ledger.extend(
         behind

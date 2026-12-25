@@ -115,8 +115,8 @@ impl Options {
 fn parse_auxv(bytes: &[u8]) -> Result<usize> {
     const WORD: usize = size_of::<usize>();
     const AT_CLKTCK: usize = 17;
-    let words = bytes.chunks_exact(2 * WORD);
-    if !words.remainder().is_empty() {
+    let (words, trailing) = bytes.as_chunks::<{ 2 * WORD }>();
+    if !trailing.is_empty() {
         return Err("truncated Linux auxiliary vector".into());
     }
     let mut ticks = None;

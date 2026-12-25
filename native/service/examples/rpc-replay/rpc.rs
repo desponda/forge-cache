@@ -138,8 +138,8 @@ fn verify<'a>(
             && (compressor != 0
                 || data != items[index].data.as_slice()
                 || (hash_read && sha(data) != items[index].digest.hash))
-            {
-                return Err("wrong RPC response payload or compressor".into());
+        {
+            return Err("wrong RPC response payload or compressor".into());
         }
     }
     Ok(())

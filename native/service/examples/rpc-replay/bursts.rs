@@ -260,7 +260,7 @@ mod tests {
         assert_eq!(indices(3, true), [3; 4]);
         assert_eq!(indices(3, false), [3, 0, 1, 2]);
         let before = [10, 9, 10_000];
-        let after = |calls, hits, bytes| [10 + calls, 9 + hits, 10_000 + bytes];
+        let after = |calls: u64, hits: u64, bytes: u64| [10 + calls, 9 + hits, 10_000 + bytes];
         assert_eq!(
             tally(before, after(32, 32, 32 * 4096), 4096, true).unwrap(),
             [32, 32, 32 * 4096]

@@ -358,7 +358,7 @@ mod tests {
         let blob = Blob::new(vec![1, 2, 3]);
         let mut response = api::batch_read_blobs_response::Response {
             digest: Some(blob.id.clone()),
-            data: vec![1, 2, 3],
+            data: vec![1, 2, 3].into(),
             ..Default::default()
         };
         assert_eq!(
@@ -373,7 +373,7 @@ mod tests {
             OK
         );
         for data in [vec![1, 2, 4], vec![], vec![1, 2, 3, 4]] {
-            response.data = data;
+            response.data = data.into();
             assert!(
                 read_outcomes(
                     std::slice::from_ref(&blob),
