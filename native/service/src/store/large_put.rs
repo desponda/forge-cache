@@ -285,6 +285,9 @@ fn append_missing(
 }
 
 #[cfg(test)]
+mod prepared_recovery;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::store::{cas_dir::Dir, failed_sync::inject_with_cache_size};
