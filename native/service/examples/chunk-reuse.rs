@@ -1,0 +1,708 @@
+//! Verify REAPI 2.13 client-side chunk reuse on an existing loopback endpoint.
+#![forbid(unsafe_code)]
+
+mod codec {
+    pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
+}
+
+#[allow(clippy::doc_lazy_continuation)]
+pub mod wire {
+    tonic::include_proto!("api");
+}
+
+use hyper::http::uri::PathAndQuery;
+use prost::{Message, bytes::Buf};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    env,
+    io::{self, Write},
+    ops::Range,
+    process::ExitCode,
+    time::Duration,
+};
+use tokio::time::timeout;
+use tonic::{
+    Request, Response, Status, Streaming,
+    client::Grpc,
+    codec::{Codec, DecodeBuf, Decoder},
+    transport::{Channel, Endpoint},
+};
+use tonic_prost::{ProstCodec, ProstEncoder};
+use wire::{
+    build::bazel::remote::execution::v2::{
+        Digest, GetCapabilitiesRequest, GetChunkMappingRequest, GetChunkMappingResponse,
+        ServerCapabilities, digest_function,
+    },
+    google::bytestream::{
+        ReadRequest, WriteRequest, WriteResponse, byte_stream_client::ByteStreamClient,
+    },
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const SIZE: usize = 8 << 20;
+const AT: usize = 4093;
+const INSERT: &[u8] = b"independent-edit-before-the-old-suffix";
+const FRAME: usize = 64 << 10;
+const MAX_MESSAGE: usize = 1 << 20;
+const MAX_CHUNKS: usize = 1024;
+const MAX_MAPPING_BYTES: usize = 128 << 10;
+const MAX_READ_MESSAGES: usize = 512;
+const CALL: Duration = Duration::from_secs(12);
+const OVERALL: Duration = Duration::from_secs(90);
+const SHA256: i32 = digest_function::Value::Sha256 as i32;
+const CAPABILITIES: &str = "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities";
+const MAPPING: &str = "/build.bazel.remote.execution.v2.ContentAddressableStorage/GetChunkMapping";
+
+fn require(ok: bool, reason: &'static str) -> Result<()> {
+    ok.then_some(()).ok_or_else(|| reason.into())
+}
+
+fn corpus() -> (Vec<u8>, Vec<u8>) {
+    let mut a = Vec::with_capacity(SIZE);
+    let mut state = 0x6f42_6344_e24d_9371u64;
+    for _ in 0..SIZE / 8 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        a.extend(state.to_le_bytes());
+    }
+    let mut b = Vec::with_capacity(SIZE + INSERT.len());
+    b.extend_from_slice(&a[..AT]);
+    b.extend_from_slice(INSERT);
+    b.extend_from_slice(&a[AT..]);
+    (a, b)
+}
+
+fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn digest(bytes: &[u8]) -> Digest {
+    Digest {
+        hash: hash(bytes),
+        size_bytes: bytes.len() as i64,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Chunk {
+    hash: String,
+    size: usize,
+}
+
+impl Chunk {
+    fn parse(digest: Digest) -> Result<Self> {
+        let size = usize::try_from(digest.size_bytes)?;
+        require(
+            (1..=SIZE + INSERT.len()).contains(&size),
+            "invalid chunk size",
+        )?;
+        require(
+            digest.hash.len() == 64
+                && digest
+                    .hash
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "expected a lowercase SHA-256 chunk digest",
+        )?;
+        Ok(Self {
+            hash: digest.hash,
+            size,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Mapping {
+    chunks: Vec<Chunk>,
+    size: usize,
+    messages: usize,
+    wire: usize,
+    function: i32,
+}
+
+impl Mapping {
+    fn push(
+        &mut self,
+        message: GetChunkMappingResponse,
+        wire: usize,
+        expected: usize,
+    ) -> Result<()> {
+        require(self.messages < MAX_CHUNKS, "too many mapping messages")?;
+        self.messages += 1;
+        self.wire += wire;
+        require(self.wire <= MAX_MAPPING_BYTES, "mapping exceeds byte limit")?;
+        require(
+            message.chunk_digests.len() <= MAX_CHUNKS - self.chunks.len(),
+            "too many mapped chunks",
+        )?;
+        if self.messages == 1 {
+            self.function = message.chunking_function;
+        }
+        for digest in message.chunk_digests {
+            let chunk = Chunk::parse(digest)?;
+            self.size += chunk.size;
+            require(self.size <= expected, "mapping exceeds object size")?;
+            self.chunks.push(chunk);
+        }
+        Ok(())
+    }
+
+    fn check_size(&self, expected: usize) -> Result<()> {
+        require(
+            self.size == expected && !self.chunks.is_empty(),
+            "incomplete mapping",
+        )
+    }
+
+    fn receipt(&self, request_bytes: usize) -> Value {
+        json!({
+            "rpc_calls": 1,
+            "chunks": self.chunks.len(),
+            "response_messages": self.messages,
+            "request_protobuf_bytes": request_bytes,
+            "response_protobuf_bytes": self.wire,
+            "response_grpc_record_bytes": self.wire + 5 * self.messages,
+            "chunking_function": self.function,
+        })
+    }
+}
+
+// Record actual uncompressed protobuf frame sizes, including fields the
+// generated message decoder may discard. HTTP/2 framing is outside the count.
+struct MappingCodec;
+struct MappingDecoder;
+
+impl Codec for MappingCodec {
+    type Encode = GetChunkMappingRequest;
+    type Decode = (GetChunkMappingResponse, usize);
+    type Encoder = ProstEncoder<Self::Encode>;
+    type Decoder = MappingDecoder;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        ProstEncoder::default()
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        MappingDecoder
+    }
+}
+
+impl Decoder for MappingDecoder {
+    type Item = (GetChunkMappingResponse, usize);
+    type Error = Status;
+
+    fn decode(
+        &mut self,
+        buf: &mut DecodeBuf<'_>,
+    ) -> std::result::Result<Option<Self::Item>, Status> {
+        let size = buf.remaining();
+        let message = GetChunkMappingResponse::decode(buf)
+            .map_err(|error| Status::data_loss(error.to_string()))?;
+        Ok(Some((message, size)))
+    }
+}
+
+fn request<T>(input: T) -> Request<T> {
+    let mut request = Request::new(input);
+    request.set_timeout(CALL);
+    request
+}
+
+fn body<T>(reply: Response<Streaming<T>>) -> Result<Streaming<T>> {
+    require(
+        !reply.metadata().contains_key("grpc-status"),
+        "gRPC reply ended before trailers",
+    )?;
+    Ok(reply.into_inner())
+}
+
+async fn finish<T>(stream: &mut Streaming<T>) -> Result<()> {
+    let trailers = stream.trailers().await?.ok_or("missing gRPC trailers")?;
+    let values = trailers.get_all("grpc-status");
+    let mut statuses = values.iter();
+    require(
+        statuses.next().map(|status| status.as_encoded_bytes()) == Some(b"0".as_slice())
+            && statuses.next().is_none(),
+        "invalid terminal gRPC status",
+    )
+}
+
+async fn one_response<T>(reply: Response<Streaming<T>>) -> Result<T> {
+    let mut stream = body(reply)?;
+    let response = stream.message().await?.ok_or("missing gRPC response")?;
+    require(stream.message().await?.is_none(), "extra gRPC response")?;
+    finish(&mut stream).await?;
+    Ok(response)
+}
+
+async fn grpc(channel: &Channel, limit: usize) -> Result<Grpc<Channel>> {
+    let mut client = Grpc::new(channel.clone()).max_decoding_message_size(limit);
+    client
+        .ready()
+        .await
+        .map_err(|error| Status::unavailable(error.to_string()))?;
+    Ok(client)
+}
+
+async fn check_capabilities(channel: &Channel) -> Result<()> {
+    timeout(CALL, async {
+        let reply = grpc(channel, 64 << 10)
+            .await?
+            .server_streaming(
+                request(GetCapabilitiesRequest::default()),
+                PathAndQuery::from_static(CAPABILITIES),
+                ProstCodec::<_, ServerCapabilities>::default(),
+            )
+            .await?;
+        let capabilities = one_response(reply).await?;
+        let version = capabilities
+            .high_api_version
+            .ok_or("missing REAPI version")?;
+        require(
+            (version.major, version.minor) >= (2, 13)
+                && version.patch >= 0
+                && version.prerelease.is_empty(),
+            "server must support REAPI 2.13 or newer",
+        )?;
+        let cache = capabilities
+            .cache_capabilities
+            .ok_or("missing cache capabilities")?;
+        require(
+            cache.split_blob_support && cache.digest_functions.contains(&SHA256),
+            "server must advertise SplitBlob and SHA-256",
+        )
+    })
+    .await?
+}
+
+async fn upload(channel: &Channel, id: &Digest, bytes: &[u8], tag: &str) -> Result<()> {
+    let resource = format!(
+        "uploads/chunk-reuse-{tag}/blobs/{}/{}",
+        id.hash, id.size_bytes
+    );
+    let mut frames = Vec::with_capacity(bytes.len().div_ceil(FRAME));
+    for (index, data) in bytes.chunks(FRAME).enumerate() {
+        frames.push(WriteRequest {
+            resource_name: if index == 0 {
+                resource.clone()
+            } else {
+                String::new()
+            },
+            write_offset: (index * FRAME) as i64,
+            data: data.to_vec(),
+            finish_write: (index * FRAME) + data.len() == bytes.len(),
+        });
+    }
+    timeout(CALL, async {
+        let reply = grpc(channel, 1024)
+            .await?
+            .streaming(
+                request(tokio_stream::iter(frames)),
+                PathAndQuery::from_static("/google.bytestream.ByteStream/Write"),
+                ProstCodec::<_, WriteResponse>::default(),
+            )
+            .await?;
+        require(
+            one_response(reply).await?.committed_size == id.size_bytes,
+            "incorrect upload acknowledgement",
+        )
+    })
+    .await?
+}
+
+async fn map(channel: &Channel, id: &Digest) -> Result<(Mapping, usize)> {
+    timeout(CALL, async {
+        let message = GetChunkMappingRequest {
+            blob_digest: Some(id.clone()),
+            digest_function: SHA256,
+            ..Default::default()
+        };
+        let request_bytes = message.encoded_len();
+        let reply = grpc(channel, 64 << 10)
+            .await?
+            .server_streaming(
+                request(message),
+                PathAndQuery::from_static(MAPPING),
+                MappingCodec,
+            )
+            .await?;
+        let mut stream = body(reply)?;
+        let mut mapping = Mapping::default();
+        let expected = usize::try_from(id.size_bytes)?;
+        while let Some((message, wire)) = stream.message().await? {
+            mapping.push(message, wire, expected)?;
+        }
+        finish(&mut stream).await?;
+        mapping.check_size(expected)?;
+        Ok((mapping, request_bytes))
+    })
+    .await?
+}
+
+async fn read_chunk(channel: &Channel, chunk: &Chunk) -> Result<Vec<u8>> {
+    timeout(CALL, async {
+        let mut client =
+            ByteStreamClient::new(channel.clone()).max_decoding_message_size(MAX_MESSAGE);
+        let reply = client
+            .read(request(ReadRequest {
+                resource_name: format!("blobs/{}/{}", chunk.hash, chunk.size),
+                ..Default::default()
+            }))
+            .await?;
+        let mut stream = body(reply)?;
+        let mut bytes = Vec::with_capacity(chunk.size);
+        let mut messages = 0;
+        while let Some(message) = stream.message().await? {
+            messages += 1;
+            require(
+                messages <= MAX_READ_MESSAGES,
+                "too many chunk read messages",
+            )?;
+            require(
+                message.data.len() <= chunk.size - bytes.len(),
+                "excess chunk bytes",
+            )?;
+            bytes.extend_from_slice(&message.data);
+        }
+        finish(&mut stream).await?;
+        Ok(bytes)
+    })
+    .await?
+}
+
+struct Assembly {
+    bytes: Vec<u8>,
+    locations: HashMap<Chunk, Range<usize>>,
+    capacity: usize,
+    read_calls: usize,
+    requested_bytes: usize,
+    received_payload_bytes: usize,
+    from_a_chunks: usize,
+    from_a: usize,
+    repeated: usize,
+}
+
+impl Assembly {
+    fn new(capacity: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(capacity),
+            locations: HashMap::new(),
+            capacity,
+            read_calls: 0,
+            requested_bytes: 0,
+            received_payload_bytes: 0,
+            from_a_chunks: 0,
+            from_a: 0,
+            repeated: 0,
+        }
+    }
+
+    fn remember(&mut self, chunk: &Chunk, start: usize) {
+        self.locations
+            .entry(chunk.clone())
+            .or_insert(start..self.bytes.len());
+    }
+
+    fn reuse(&mut self, chunk: &Chunk, previous: Option<&Self>) -> Result<bool> {
+        let start = self.bytes.len();
+        require(
+            chunk.size <= self.capacity - start,
+            "chunk exceeds assembly size",
+        )?;
+        if let Some((source, range)) = previous.and_then(|a| a.locations.get(chunk).map(|r| (a, r)))
+        {
+            self.bytes.extend_from_slice(&source.bytes[range.clone()]);
+            self.from_a_chunks += 1;
+            self.from_a += chunk.size;
+        } else if let Some(range) = self.locations.get(chunk) {
+            self.bytes.extend_from_within(range.clone());
+            self.repeated += chunk.size;
+        } else {
+            return Ok(false);
+        }
+        self.remember(chunk, start);
+        Ok(true)
+    }
+
+    fn append(&mut self, chunk: &Chunk, bytes: &[u8]) -> Result<()> {
+        let start = self.bytes.len();
+        require(
+            chunk.size <= self.capacity - start,
+            "chunk exceeds assembly size",
+        )?;
+        require(
+            bytes.len() == chunk.size && hash(bytes) == chunk.hash,
+            "chunk length or digest mismatch",
+        )?;
+        self.bytes.extend_from_slice(bytes);
+        self.remember(chunk, start);
+        self.read_calls += 1;
+        self.requested_bytes += chunk.size;
+        self.received_payload_bytes += bytes.len();
+        Ok(())
+    }
+
+    fn verify(&self, expected: &[u8], id: &Digest) -> Result<()> {
+        require(
+            self.requested_bytes == self.received_payload_bytes
+                && self.received_payload_bytes + self.from_a + self.repeated == expected.len(),
+            "assembly bytes disagree with transfer accounting",
+        )?;
+        require(
+            digest(&self.bytes) == *id,
+            "reconstructed blob digest mismatch",
+        )?;
+        require(
+            self.bytes == expected,
+            "reconstructed bytes differ from fixture",
+        )
+    }
+}
+
+async fn assemble(
+    channel: &Channel,
+    mapping: &Mapping,
+    previous: Option<&Assembly>,
+) -> Result<Assembly> {
+    let mut output = Assembly::new(mapping.size);
+    for chunk in &mapping.chunks {
+        if !output.reuse(chunk, previous)? {
+            output.append(chunk, &read_chunk(channel, chunk).await?)?;
+        }
+    }
+    Ok(output)
+}
+
+fn missing_chunks(mapping: &Mapping, previous: &Assembly) -> (usize, usize) {
+    let unique: HashSet<_> = mapping
+        .chunks
+        .iter()
+        .filter(|chunk| !previous.locations.contains_key(*chunk))
+        .collect();
+    (unique.len(), unique.iter().map(|chunk| chunk.size).sum())
+}
+
+fn aligned_suffix(a: &Mapping, b: &Mapping) -> usize {
+    a.chunks
+        .iter()
+        .rev()
+        .zip(b.chunks.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(chunk, _)| chunk.size)
+        .sum()
+}
+
+async fn run(port: u16) -> Result<Value> {
+    let channel = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))?
+        .connect_timeout(CALL)
+        .connect()
+        .await?;
+    check_capabilities(&channel).await?;
+    let (a, b) = corpus();
+    let (a_id, b_id) = (digest(&a), digest(&b));
+    upload(&channel, &a_id, &a, "a").await?;
+    let (map_a, wire_a) = map(&channel, &a_id).await?;
+    let cached = assemble(&channel, &map_a, None).await?;
+    cached.verify(&a, &a_id)?;
+
+    upload(&channel, &b_id, &b, "b").await?;
+    let (map_b, wire_b) = map(&channel, &b_id).await?;
+    let (missing, missing_bytes) = missing_chunks(&map_b, &cached);
+    let rebuilt = assemble(&channel, &map_b, Some(&cached)).await?;
+    rebuilt.verify(&b, &b_id)?;
+    let aligned = aligned_suffix(&map_a, &map_b);
+    require(
+        aligned > 0 && aligned <= a.len() - AT,
+        "chunk maps did not realign after the edit",
+    )?;
+    require(
+        rebuilt.from_a >= aligned
+            && missing > 0
+            && rebuilt.read_calls == missing
+            && rebuilt.received_payload_bytes == missing_bytes,
+        "B chunk reads disagree with the missing digest set",
+    )?;
+    Ok(json!({
+        "schema": "forge-chunk-reuse-v1",
+        "port": port,
+        "logical_a_bytes": a.len(),
+        "logical_b_bytes": b.len(),
+        "sha256_a": a_id.hash,
+        "sha256_b": b_id.hash,
+        "capabilities_calls": 1,
+        "upload_calls": 2,
+        "mapping_a": map_a.receipt(wire_a),
+        "mapping_b": map_b.receipt(wire_b),
+        "a_chunk_read_calls": cached.read_calls,
+        "a_chunk_bytes_requested": cached.requested_bytes,
+        "a_chunk_payload_bytes_received": cached.received_payload_bytes,
+        "b_missing_from_a_chunk_positions": map_b.chunks.len() - rebuilt.from_a_chunks,
+        "b_unique_chunk_digests_missing_from_a": missing,
+        "b_unique_missing_chunk_bytes": missing_bytes,
+        "b_chunk_read_calls": rebuilt.read_calls,
+        "b_chunk_bytes_requested": rebuilt.requested_bytes,
+        "b_chunk_payload_bytes_received": rebuilt.received_payload_bytes,
+        "b_reused_bytes": rebuilt.from_a + rebuilt.repeated,
+        "b_reused_from_a_bytes": rebuilt.from_a,
+        "b_repeated_new_chunk_bytes": rebuilt.repeated,
+        "aligned_suffix_bytes": aligned,
+    }))
+}
+
+async fn cli() -> Result<()> {
+    let mut args = env::args().skip(1);
+    let port = args
+        .next()
+        .ok_or("usage: chunk-reuse PORT")?
+        .parse::<u16>()?;
+    require(
+        port != 0 && args.next().is_none(),
+        "usage: chunk-reuse PORT",
+    )?;
+    let receipt = timeout(OVERALL, run(port)).await??;
+    writeln!(io::stdout().lock(), "{receipt}")?;
+    Ok(())
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    match cli().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("chunk-reuse: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(bytes: &[&[u8]]) -> GetChunkMappingResponse {
+        GetChunkMappingResponse {
+            chunk_digests: bytes.iter().map(|bytes| digest(bytes)).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn push(map: &mut Mapping, message: GetChunkMappingResponse, size: usize) -> Result<()> {
+        let wire = message.encoded_len();
+        map.push(message, wire, size)
+    }
+
+    #[test]
+    fn ordered_maps_reuse_only_exact_verified_chunks() {
+        let mut a = Mapping::default();
+        push(&mut a, page(&[b"head"]), 8).unwrap();
+        push(&mut a, page(&[]), 8).unwrap();
+        push(&mut a, page(&[b"tail"]), 8).unwrap();
+        a.check_size(8).unwrap();
+        let mut old = Assembly::new(8);
+        old.append(&a.chunks[0], b"head").unwrap();
+        old.append(&a.chunks[1], b"tail").unwrap();
+        old.verify(b"headtail", &digest(b"headtail")).unwrap();
+
+        let mut b = Mapping::default();
+        push(&mut b, page(&[b"edited", b"edited", b"tail"]), 16).unwrap();
+        let single = page(&[b"edited"]).encoded_len();
+        let tail = page(&[b"tail"]).encoded_len();
+        assert_eq!(
+            b.wire,
+            2 * single + tail,
+            "mapping charges repeated entries"
+        );
+        assert_eq!(
+            b.receipt(0)["response_grpc_record_bytes"],
+            2 * single + tail + 5,
+            "one gRPC record for all three positions",
+        );
+        let mut rebuilt = Assembly::new(16);
+        assert!(!rebuilt.reuse(&b.chunks[0], Some(&old)).unwrap());
+        assert!(rebuilt.append(&b.chunks[0], b"bad!!!").is_err());
+        assert!(rebuilt.bytes.is_empty());
+        rebuilt.append(&b.chunks[0], b"edited").unwrap();
+        assert!(rebuilt.reuse(&b.chunks[1], Some(&old)).unwrap());
+        assert!(rebuilt.reuse(&b.chunks[2], Some(&old)).unwrap());
+        rebuilt
+            .verify(b"editededitedtail", &digest(b"editededitedtail"))
+            .unwrap();
+        assert!(
+            rebuilt
+                .verify(b"taileditededited", &digest(b"taileditededited"))
+                .is_err()
+        );
+        assert_eq!(
+            (
+                rebuilt.read_calls,
+                rebuilt.requested_bytes,
+                rebuilt.from_a,
+                rebuilt.repeated
+            ),
+            (1, 6, 4, 6)
+        );
+        assert_eq!(rebuilt.received_payload_bytes, 6);
+        assert_eq!(b.chunks.len() - rebuilt.from_a_chunks, 2);
+        assert_eq!(missing_chunks(&b, &old), (1, 6));
+        assert_eq!(aligned_suffix(&a, &b), 4);
+    }
+
+    #[test]
+    fn rejects_bad_manifest_totals_digests_and_limits() {
+        let mut map = Mapping::default();
+        push(&mut map, page(&[b"x"]), 2).unwrap();
+        assert!(map.check_size(2).is_err());
+        assert!(push(&mut map, page(&[b"yz"]), 2).is_err());
+
+        for bad in [
+            Digest {
+                hash: "a".repeat(64),
+                size_bytes: -1,
+            },
+            Digest {
+                hash: "a".repeat(64),
+                size_bytes: 0,
+            },
+            Digest {
+                hash: "A".repeat(64),
+                size_bytes: 1,
+            },
+        ] {
+            assert!(Chunk::parse(bad).is_err());
+        }
+        let excess = vec![b"x".as_slice(); MAX_CHUNKS + 1];
+        assert!(push(&mut Mapping::default(), page(&excess), SIZE).is_err());
+        assert!(
+            Mapping::default()
+                .push(page(&[]), MAX_MAPPING_BYTES + 1, SIZE)
+                .is_err()
+        );
+        let mut flooded = Mapping {
+            messages: MAX_CHUNKS,
+            ..Mapping::default()
+        };
+        assert!(push(&mut flooded, page(&[]), SIZE).is_err());
+    }
+
+    #[test]
+    fn edit_preserves_exact_suffix() {
+        let (a, b) = corpus();
+        assert_eq!(a.len(), SIZE);
+        assert_eq!(b.len(), SIZE + INSERT.len());
+        assert_eq!(&a[..AT], &b[..AT]);
+        assert_eq!(&b[AT..AT + INSERT.len()], INSERT);
+        assert_eq!(&a[AT..], &b[AT + INSERT.len()..]);
+
+        // Independently calculated from the fixture and CDC v1 boundaries.
+        // The live driver accepts other valid content-defined chunkings.
+        let a: Vec<_> = forge_storage::split(&a).map(|part| part.len()).collect();
+        let b: Vec<_> = forge_storage::split(&b).map(|part| part.len()).collect();
+        assert_eq!((a.len(), b.len()), (103, 103));
+        assert_eq!((a[0], b[0]), (69_665, 69_703));
+        assert_eq!(a[1..], b[1..]);
+        assert_eq!(a[1..].iter().sum::<usize>(), 8_318_943);
+    }
+}
