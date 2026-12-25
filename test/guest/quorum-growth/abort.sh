@@ -3,37 +3,73 @@
 # Run in the parent shell so the process helpers can reap their own children.
 
 abort_drill_route() {
-    launch "$1" 4096 /host/etcdctl --endpoints="$endpoints" \
-        --dial-timeout=1s --command-timeout=3s --write-out=json get /forge/v1/config
-    complete "$1" 5 4096
-    # Compare the exact base64 value and its key revision from one linearizable
-    # read. The store-wide header revision can advance while this key stays put.
-    abort_record=$(awk '
-        NR == 1 && /^\{/ && /"count":1}$/ {
-            if (!match($0, /"mod_revision":[1-9][0-9]*/) ||
-                substr($0, RSTART + RLENGTH, 1) !~ /[,}]/) exit 1
-            revision = substr($0, RSTART + 15, RLENGTH - 15)
-            sub(/"mod_revision":[1-9][0-9]*/, "")
-            if (/"mod_revision":/) exit 1
-            if (!match($0, /"value":"[A-Za-z0-9+\/=]+"/)) exit 1
-            value = substr($0, RSTART + 9, RLENGTH - 10)
-            sub(/"value":"[A-Za-z0-9+\/=]+"/, "")
-            if (/"value":/) exit 1
-            record = revision " " value
-        }
-        END {
-            if (NR != 1 || !length(record)) exit 1
-            print record
-        }' "$out/$1.out") || fail "invalid catalog route evidence for $1"
-    IFS=' ' read -r abort_route_revision abort_route_value <<EOF
-$abort_record
-EOF
+    # Read the value and key revision from the same linearizable snapshot.
+    snapshot_config "$1"
+    IFS= read -r abort_route_revision <"$out/$1.revision" ||
+        fail "cannot read durable route revision for $1"
 }
 
 abort_drill_config() {
     [ -f "$config" ] && [ ! -L "$config" ] &&
         cmp -s "$config" "$out/abort-original.conf" ||
         fail 'original quorum configuration changed during abort drill'
+}
+
+abort_drill_distinct() {
+    abort_new_route=$1
+    shift
+    for abort_old_route do
+        if cmp -s "$out/$abort_new_route.bin" "$out/$abort_old_route.bin"; then
+            fail "reused catalog route bytes at $abort_new_route and $abort_old_route"
+        else
+            [ "$?" -eq 1 ] || fail "cannot compare route bytes at $abort_new_route and $abort_old_route"
+        fi
+    done
+}
+
+abort_drill_status() {
+    launch "$1" 4096 /host/forge-service quorum-status "$config"
+    complete "$1" 15 4096
+    [ "$(line_count "$out/$1.out")" -eq 1 ] ||
+        fail "wrong number of quorum status rows for $1"
+    # Match each field exactly once in the compact JSON status. The field
+    # order is immaterial, including the nested array of current groups.
+    awk -v state="$2" -v aborts="$3" -v revision="$abort_route_revision" \
+        -v source="$source_triple" -v target="$target_triple" '
+        BEGIN {
+            expected["aborts"] = aborts
+            expected["actions"] = "160"
+            expected["destination"] = (state == "copying" ? "[" target "]" : "null")
+            expected["generation"] = "1"
+            expected["groups"] = "[[" source "]]"
+            expected["objects"] = "160"
+            expected["revision"] = revision
+            expected["state"] = "\"" state "\""
+            expected["weight"] = (state == "copying" ? "1" : "null")
+            expected["worker_revision"] = "null"
+        }
+        NR == 1 && /^\{.*\}$/ {
+            row = substr($0, 2, length($0) - 2)
+            while (length(row)) {
+                if (!match(row, /^"[a-z_]+":/)) exit 1
+                key = substr(row, 2, RLENGTH - 3)
+                row = substr(row, RLENGTH + 1)
+                if (!(key in expected) || index(row, expected[key]) != 1) exit 1
+                row = substr(row, length(expected[key]) + 1)
+                delete expected[key]
+                if (length(row)) {
+                    if (substr(row, 1, 1) != "," || length(row) == 1) exit 1
+                    row = substr(row, 2)
+                }
+            }
+            valid = 1
+        }
+        END {
+            if (NR != 1 || !valid) exit 1
+            for (key in expected) exit 1
+        }' "$out/$1.out" ||
+        fail "unexpected $2 status for $1 at revision $abort_route_revision"
+    abort_drill_config
 }
 
 abort_drill_prepare() {
@@ -49,21 +85,22 @@ abort_drill_prepare() {
         END { if (NR != 1 || !found) exit 1 }' "$out/$1.out") ||
         fail "invalid prepare acknowledgement for $1"
     abort_drill_route "$1-route"
-    [ "$abort_route_revision" = "$abort_prepared_revision" ] &&
-        [ "$abort_route_value" != "$abort_active_value" ] ||
+    [ "$abort_route_revision" = "$abort_prepared_revision" ] ||
         fail "prepare acknowledgement does not match durable copying state for $1"
-    abort_drill_config
+    abort_pending_route=$1-route
+    abort_drill_status "$1-status" copying "$2"
     mark "abort_drill_prepared role=$1 generation=1 weight=1 revision=$abort_prepared_revision"
 }
 
 abort_drill_refusal() {
     launch "$1" 4096 /host/forge-service quorum-abort "$config" 1 1 "$2" "$3"
     collect "$1" 15 4096
-    [ "$collected" -eq 1 ] && [ ! -s "$out/$1.out" ] && [ -s "$out/$1.err" ] ||
+    [ "$collected" -eq 1 ] && [ ! -s "$out/$1.out" ] &&
+        grep -Fq 'abort does not match the prepared placement revision' "$out/$1.err" ||
         fail "expected a clean abort refusal for $1 (status $collected)"
     abort_drill_route "$1-route"
     [ "$abort_route_revision" = "$abort_prepared_revision" ] &&
-        [ "$abort_route_value" = "$abort_pending_value" ] ||
+        cmp -s "$out/$1-route.bin" "$out/$abort_pending_route.bin" ||
         fail "refused abort changed the prepared route for $1"
     abort_drill_config
     mark "abort_drill_refused role=$1 requested_revision=$3 prepared_revision=$abort_prepared_revision"
@@ -75,9 +112,10 @@ abort_drill_commit() {
     complete "$1" 30 4096
     abort_drill_route "$1-route"
     [ "$abort_route_revision" -gt "$abort_prepared_revision" ] &&
-        [ "$abort_route_value" = "$abort_active_value" ] ||
-        fail "abort did not durably restore generation one for $1"
-    abort_drill_config
+        [ "$(line_count "$out/$1.out")" -eq 1 ] &&
+        grep -Fxq "state=active generation=1 revision=$abort_route_revision aborted=$abort_prepared_revision" "$out/$1.out" ||
+        fail "abort acknowledgement does not match durable active state for $1"
+    abort_drill_status "$1-status" active "$2"
     mark "abort_drill_active role=$1 generation=1 revision=$abort_route_revision"
 }
 
@@ -98,19 +136,23 @@ test_abort() {
     cp "$config" "$out/abort-original.conf" || fail 'cannot preserve original quorum configuration'
 
     abort_drill_route abort-route-initial
-    abort_active_value=$abort_route_value
+    cmp -s "$out/abort-route-initial.bin" "$out/abort-original.conf" ||
+        fail 'initial catalog route differs from the original configuration'
     abort_initial_revision=$abort_route_revision
-    abort_drill_prepare abort-prepare-first
+    abort_drill_status abort-initial-status active 0
+
+    abort_drill_prepare abort-prepare-first 0
     abort_first_revision=$abort_prepared_revision
-    abort_first_value=$abort_route_value
-    abort_pending_value=$abort_first_value
     [ "$abort_first_revision" -gt "$abort_initial_revision" ] ||
         fail 'first prepare did not advance the route revision'
+    abort_drill_distinct abort-prepare-first-route abort-route-initial
 
     stop_server owner-4 KILL 137
+    abort_drill_status abort-copying-owner-down copying 0
     abort_drill_refusal abort-refuse-wrong-triple "$other_triple" "$abort_first_revision"
     abort_drill_refusal abort-refuse-old-active "$target_triple" "$abort_initial_revision"
-    abort_drill_commit abort-first
+    abort_drill_commit abort-first 1
+    abort_drill_distinct abort-first-route abort-route-initial abort-prepare-first-route
     abort_first_active_revision=$abort_route_revision
     probe abort-verify-owner-down verify 0 160
     abort_drill_probe_ports "$out/abort-verify-owner-down.jsonl"
@@ -126,13 +168,13 @@ test_abort() {
     listener owner-4 19104
     mark 'abort_drill_owner_reopened role=owner-4 port=19104'
 
-    abort_drill_prepare abort-prepare-second
-    abort_pending_value=$abort_route_value
-    [ "$abort_prepared_revision" -gt "$abort_first_active_revision" ] &&
-        [ "$abort_pending_value" = "$abort_first_value" ] ||
-        fail 'repeated prepare did not publish identical route bytes at a later revision'
+    abort_drill_prepare abort-prepare-second 1
+    [ "$abort_prepared_revision" -gt "$abort_first_active_revision" ] ||
+        fail 'second prepare did not advance the route revision'
+    abort_drill_distinct abort-prepare-second-route abort-route-initial abort-prepare-first-route abort-first-route
     abort_drill_refusal abort-refuse-first-prepare "$target_triple" "$abort_first_revision"
-    abort_drill_commit abort-second
+    abort_drill_commit abort-second 2
+    abort_drill_distinct abort-second-route abort-route-initial abort-prepare-first-route abort-first-route abort-prepare-second-route
     probe abort-verify-final verify 0 160
     abort_drill_probe_ports "$out/abort-verify-final.jsonl"
     abort_drill_config
