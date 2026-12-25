@@ -147,6 +147,14 @@ CARGO_BUILD_JOBS=1 cargo run --release --locked --offline \
 ```
 
 Each phase must contain `node1.log` through `node10.log` and `host.log`.
+At shutdown the launcher must match the control guest's ready and complete
+boot IDs before writing one
+`LAN phase=PHASE boot=UUID slot=SLOT sent=N dropped=N retries=N` row for
+each isolated network. Use the current phase, control boot ID and network
+slots 1 through 3 in order. Keep fresh and reopen counters separate. The
+reader rejects logs with swapped phases or unbound counter rows. It
+relies on the launcher for disk attachment, network assignment and the
+relative timing of the control and role events.
 Require exit zero and schema `forge-quorum-outage-guests-v1`. The verifier
 checks 20 distinct boots, nine role-volume receipts, the ordered outage
 trace and 33 probe rows, bootstrap and placement agreement, and three
@@ -158,7 +166,7 @@ The retained complete capture contained six repairs across router
 replacement at snapshot revision 29 and zero before voter rejoin at
 revision 30. CONFIG remained at revision 7 through cold reopen. The
 replay accepted nine objects, nine actions, 18 routed verifications and
-27 direct copies, with 68,218 microseconds of first-CAS-write overlap.
+27 direct copies, with 64,330 microseconds of first-CAS-write overlap.
 All three switch networks recorded zero drops and zero retries in both
 phases. These counts describe one fixture on one host. The overlap
 measures client operations, and the switch counters measure packet sends.

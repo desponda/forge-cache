@@ -1,9 +1,7 @@
 //! Join bounded serial and switch logs from both ten-guest boots.
 //! Volume receipts name the previous boot in the same slot. The control
 //! guest independently checks the bootstrap, membership and replica data.
-use super::{
-    Phase, Result, evidence, lan, outage_cold, outage_control, outage_role, read_log, require,
-};
+use super::{Phase, Result, evidence, outage_cold, outage_control, outage_role, read_log, require};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path};
 
@@ -92,12 +90,32 @@ fn controller(fresh: &mut Vec<&str>, cold: &[&str]) -> Result<(String, String, V
     ))
 }
 
+fn networks(log: &str, phase: Phase, boot: &str) -> Result<[Value; 3]> {
+    let mut lines = log.lines();
+    let mut counters = [Value::Null, Value::Null, Value::Null];
+    for (index, row) in counters.iter_mut().enumerate() {
+        let slot = index + 1;
+        let prefix = format!("LAN phase={} boot={boot} slot={slot} ", phase.name());
+        let fields = lines
+            .next()
+            .and_then(|line| line.strip_prefix(&prefix))
+            .ok_or("wrong switch phase, control boot or network slot")?;
+        *row = super::lan_counters(fields)?;
+        require(
+            row["sent"].as_u64().is_some_and(|n| n > 0) && row["dropped"] == 0,
+            "silent or dropping guest network",
+        )?;
+    }
+    require(lines.next().is_none(), "surplus switch receipt")?;
+    Ok(counters)
+}
+
 pub(super) fn check(root: &Path) -> Result<Value> {
     let mut kernel = String::new();
     let mut boots = BTreeSet::new();
     let mut voters = BTreeSet::new();
     let mut cluster = None;
-    let mut audit = Value::Null;
+    let mut receipt = None;
     let log = |phase: Phase, name: &str| {
         let file = root.join(phase.name()).join(name);
         read_log(&file).map_err(|e| format!("{}: {e}", file.display()))
@@ -110,7 +128,11 @@ pub(super) fn check(root: &Path) -> Result<Value> {
         let mut cold = events(&b, &mut kernel)?;
         let (u, v) = if id == 1 {
             let (u, v, summary) = controller(&mut first, &cold)?;
-            audit = summary;
+            receipt = Some((
+                summary,
+                networks(&log(Phase::Fresh, "host.log")?, Phase::Fresh, &u)?,
+                networks(&log(Phase::Reopen, "host.log")?, Phase::Reopen, &v)?,
+            ));
             (u, v)
         } else {
             let (u, members) = outage_role::check(&first, Phase::Fresh, id)?;
@@ -134,26 +156,39 @@ pub(super) fn check(root: &Path) -> Result<Value> {
         )?;
     }
     require(voters.len() == 3, "missing voter identity")?;
-    let networks = |phase| -> Result<[Value; 3]> {
-        let counters = lan::<3>(&log(phase, "host.log")?)?;
-        for row in &counters {
-            require(
-                row["sent"].as_u64().is_some_and(|n| n > 0) && row["dropped"] == 0,
-                "silent or dropping guest network",
-            )?;
-        }
-        Ok(counters)
-    };
+    let (audit, fresh, reopened) = receipt.ok_or("missing controller")?;
     Ok(
         json!({"schema":"forge-quorum-outage-guests-v1","unique_boots":boots.len(),
         "kernel":kernel,"matched_role_disks":9,"audit":audit,
-        "fresh_lan":networks(Phase::Fresh)?,"reopen_lan":networks(Phase::Reopen)?}),
+        "fresh_lan":fresh,"reopen_lan":reopened}),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn networks_belong_to_one_control_boot_in_slot_order() {
+        let rows = (1..=3)
+            .map(|slot| format!("LAN phase=fresh boot=a slot={slot} sent=1 dropped=0 retries=2\n"))
+            .collect::<String>();
+        let verify = |text: &str| networks(text, Phase::Fresh, "a");
+        assert_eq!(verify(&rows).unwrap()[2]["retries"], 2);
+        assert!(networks(&rows, Phase::Reopen, "a").is_err());
+        assert!(networks(&rows, Phase::Fresh, "b").is_err());
+        for invalid in [
+            rows.replace("slot=1", "slot=2"),
+            rows.replace("boot=a slot=2", "boot=z slot=2"),
+            rows.replace("phase=fresh boot=a slot=3 ", ""),
+            rows.replace("sent=1", "sent=0"),
+            rows.replace("dropped=0", "dropped=1"),
+            rows.lines().take(2).collect::<Vec<_>>().join("\n"),
+            rows.repeat(2),
+        ] {
+            assert!(verify(&invalid).is_err());
+        }
+    }
+
     #[test]
     fn cross_slot_and_cross_trial_receipts_do_not_match() {
         let events = vec!["OUTAGE_DISK role=owner slot=2 previous=first", "ready"];

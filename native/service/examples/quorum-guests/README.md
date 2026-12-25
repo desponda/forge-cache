@@ -32,9 +32,17 @@ and `host.log` in each. Node 1 is the control guest, nodes 2–7 are owners
 and nodes 8–10 are voters. All 22 files must be regular files, with a final
 newline and at most 64 KiB each. Each guest log must begin with the same
 Linux ARM64 kernel preamble and end with `FORGE_VM_EXIT=0`. Every guest
-boot ID must be unique. `host.log` has exactly three `LAN sent=N dropped=N
-retries=N` rows in launcher order. The verifier requires nonzero sends and
-zero drops on each network and reports all three counters.
+boot ID must be unique. The launcher writes exactly three rows to
+`host.log` in network slot order after the guests stop.
+
+```text
+LAN phase=PHASE boot=UUID slot=SLOT sent=N dropped=N retries=N
+```
+
+Use the directory name (`fresh` or `reopen`), the matched control guest's
+`CONTROL_READY` boot UUID and the one-based network slot (1 through 3).
+The verifier rejects swapped phases, wrong boot IDs, reordered or missing
+slots, zero sends and nonzero drops. It reports all three counters.
 
 Replay requires the exact fresh control event order and all 33 outage
 probe records. It checks the independent per-item identity, lane, CAS and
@@ -63,7 +71,10 @@ or incomplete evidence produces a diagnostic on stderr and a nonzero exit.
 
 The reader checks saved evidence offline. Disk matching checks the
 guest-written volume receipts. Keep the launcher's slot-to-image map for
-the actual attachment record. Timing establishes overlap between client
+the actual attachment record. The launcher supplies the phase and network
+association and coordinates the control and role events. Offline replay
+checks these associations and ordering within each log. Separate guest
+clocks cannot establish a total order. Timing establishes overlap between client
 CAS calls in the fixture. It cannot establish simultaneous disk writes,
 physical-device performance or independent-host recovery.
 

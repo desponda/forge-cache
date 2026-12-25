@@ -216,7 +216,9 @@ Require exit zero and `forge-quorum-outage-guests-v1`. The offline replay
 requires both clean guest boots per slot, exact outage publication and
 verification receipts, and unchanged catalog status and ordered owner
 pins across reboot. It binds the nine owner and voter volume receipts
-to their fresh boot IDs. Earlier captures missing the fresh catalog and
+to their fresh boot IDs. Switch rows must match the phase, control boot
+and network slot. Keep the launcher logs as evidence of cross-guest timing
+and disk assignments. Earlier captures missing the fresh catalog and
 copy summaries or the cold volume receipts fail replay. The separate
 seven-guest profile still uses `quorum-guests ROOT`.
 [Verifier input and output](../native/service/examples/quorum-guests/README.md#ten-guest-owner-and-voter-outage)
@@ -225,7 +227,7 @@ The complete capture passed with 20 unique boots, nine matched role
 volumes, six repairs before and after router replacement, and zero repairs
 before voter rejoin. CONFIG stayed at revision 7. The verifier accepted
 18 routed checks and 27 active copies across nine objects and actions.
-The 68,218-microsecond client CAS overlap and three drop-free switch
+The 64,330-microsecond client CAS overlap and three drop-free switch
 networks per phase describe this single-host correctness run. Qualify
 physical-device costs, independent host failures and power-loss behavior
 separately.

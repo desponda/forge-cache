@@ -243,21 +243,21 @@ fn counter(field: &str, prefix: &str) -> Result<u64> {
     text.parse().map_err(|_| "LAN counter out of range".into())
 }
 
-fn lan<const N: usize>(text: &str) -> Result<[Value; N]> {
-    let parse = |line: &str| -> Result<Value> {
-        let words = line.split(' ').collect::<Vec<_>>();
-        let ["LAN", sent, dropped, retries] = words.as_slice() else {
-            return Err("invalid host LAN counter line".into());
-        };
-        Ok(json!({
-            "sent": counter(sent, "sent=")?,
-            "dropped": counter(dropped, "dropped=")?,
-            "retries": counter(retries, "retries=")?,
-        }))
+fn lan_counters(line: &str) -> Result<Value> {
+    let words = line.split(' ').collect::<Vec<_>>();
+    let [sent, dropped, retries] = words.as_slice() else {
+        return Err("invalid host LAN counter line".into());
     };
+    Ok(json!({
+        "sent": counter(sent, "sent=")?,
+        "dropped": counter(dropped, "dropped=")?,
+        "retries": counter(retries, "retries=")?,
+    }))
+}
+fn lan<const N: usize>(text: &str) -> Result<[Value; N]> {
     text.lines()
         .take(N + 1)
-        .map(parse)
+        .map(|line| lan_counters(line.strip_prefix("LAN ").ok_or("invalid LAN prefix")?))
         .collect::<Result<Vec<_>>>()?
         .try_into()
         .map_err(|_| format!("expected exactly {N} LAN counter lines"))
