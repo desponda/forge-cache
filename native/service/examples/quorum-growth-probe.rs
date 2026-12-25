@@ -30,6 +30,7 @@ use std::{
     env,
     error::Error,
     io::{self, Write},
+    ops::RangeInclusive,
     process::ExitCode,
     time::{Duration, Instant},
 };
@@ -172,16 +173,22 @@ fn emit(mut row: Value) -> Result<()> {
     Ok(())
 }
 
+fn freshness_pages(first: u64, count: u64) -> impl Iterator<Item = RangeInclusive<u64>> {
+    // Options have already checked the last ID. Work in offsets so even
+    // a final page ending at u64::MAX needs no one-past-the-end ID.
+    (0..count)
+        .step_by(PREFLIGHT_ITEMS as usize)
+        .map(move |offset| {
+            let last = (offset + PREFLIGHT_ITEMS).min(count) - 1;
+            (first + offset)..=(first + last)
+        })
+}
+
 async fn require_fresh(options: &Options, routers: &mut [Router; 2]) -> Result<()> {
     let [a, b] = routers;
-    let mut offset = 0;
-    while offset < options.count {
-        let end = (offset + PREFLIGHT_ITEMS).min(options.count);
-        let digests: Vec<_> = (offset..end)
-            .map(|index| Record::new(options.first + index).digest)
-            .collect();
+    for page in freshness_pages(options.first, options.count) {
+        let digests: Vec<_> = page.map(|id| Record::new(id).digest).collect();
         tokio::try_join!(a.require_missing(&digests), b.require_missing(&digests))?;
-        offset = end;
     }
     Ok(())
 }
@@ -297,6 +304,20 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preflight_pages_visit_each_id_once_through_a_short_final_page() {
+        let first = u64::MAX - 1024;
+        let pages: Vec<_> = freshness_pages(first, 1025).collect();
+        assert_eq!(pages.len(), 33);
+        for (page, ids) in pages[..32].iter().enumerate() {
+            let start = first + (page as u64) * 32;
+            assert_eq!(*ids.start(), start);
+            assert_eq!(*ids.end(), start + 31);
+        }
+        assert_eq!(pages[32], u64::MAX..=u64::MAX);
+        assert_eq!(freshness_pages(1024, 4096).count(), 128);
+    }
 
     #[test]
     fn dispatch_preserves_routed_cli_and_requires_exact_direct_arguments() {

@@ -236,14 +236,7 @@ impl Router {
                 })),
         )
         .await?;
-        let mut actual = reply.missing_blob_digests;
-        let mut expected = digests.to_vec();
-        let by_digest = |a: &api::Digest, b: &api::Digest| {
-            a.hash.cmp(&b.hash).then(a.size_bytes.cmp(&b.size_bytes))
-        };
-        actual.sort_unstable_by(by_digest);
-        expected.sort_unstable_by(by_digest);
-        if actual != expected {
+        if !same_digests(digests, reply.missing_blob_digests) {
             return Err(failure(format!(
                 "router {}: expected a fresh blob cohort",
                 self.port
@@ -352,6 +345,19 @@ impl Router {
     }
 }
 
+fn same_digests(expected: &[api::Digest], mut actual: Vec<api::Digest>) -> bool {
+    if actual.len() != expected.len() {
+        return false;
+    }
+    let mut expected = expected.to_vec();
+    let by_digest = |a: &api::Digest, b: &api::Digest| {
+        a.hash.cmp(&b.hash).then(a.size_bytes.cmp(&b.size_bytes))
+    };
+    actual.sort_unstable_by(by_digest);
+    expected.sort_unstable_by(by_digest);
+    actual == expected
+}
+
 fn check_item(
     role: &str,
     port: u16,
@@ -388,8 +394,33 @@ fn verify_read(
 }
 
 #[cfg(test)]
+#[path = "rpc_owner_test.rs"]
+mod owner_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn freshness_rejects_duplicate_stale_or_mis_sized_page_entries() {
+        let make_digest = |hash: &str| api::Digest {
+            hash: hash.into(),
+            size_bytes: 131072,
+        };
+        let a = make_digest("463935080e6fac58b272167ebefe56f13551f59c3b96f4450e7d79d1db451aad");
+        let b = make_digest("677af1d06ac7f291064d996893b4fce34d14a401e01a2ebee3b563d5a9c8d761");
+        let expected = [a.clone(), b.clone()];
+        let stale = make_digest("5919d38277c7f5dfa1da43ab8baed63ae4373a3ede3c394a10392de5375cf805");
+        assert!(same_digests(&expected, vec![b.clone(), a.clone()]));
+        assert!(!same_digests(&expected, vec![b.clone()]));
+        assert!(!same_digests(&expected, vec![a.clone(), a.clone()]));
+        assert!(!same_digests(&expected, vec![a.clone(), stale]));
+        let wrong_size = api::Digest {
+            size_bytes: b.size_bytes - 1,
+            ..b
+        };
+        assert!(!same_digests(&expected, vec![a, wrong_size]));
+    }
 
     #[test]
     fn loopback_does_not_select_guest_network_by_port() {
@@ -463,10 +494,16 @@ mod tests {
             )
         };
         assert!(check(vec![good.clone()]).is_ok());
+        assert!(check(vec![]).is_err());
         assert!(check(vec![good.clone(), good.clone()]).is_err());
         let mut wrong_bytes = good.clone();
-        wrong_bytes.data = b"wrong bytes".to_vec().into();
+        let mut corrupted = record.data.clone();
+        corrupted[record.data.len() - 1] ^= 1;
+        wrong_bytes.data = corrupted.into();
         assert!(check(vec![wrong_bytes]).is_err());
+        let mut other_id = good.clone();
+        other_id.digest = Some(Record::new(1024).digest);
+        assert!(check(vec![other_id]).is_err());
         let mut wrong_digest = good.clone();
         wrong_digest.digest.as_mut().unwrap().size_bytes += 1;
         assert!(check(vec![wrong_digest]).is_err());
