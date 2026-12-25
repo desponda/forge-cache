@@ -143,6 +143,13 @@ fn migrate<'a>(
     let current = history.last().ok_or("missing placement")?;
     let mut stats = Progress::default();
     let new_group = current.weights().len();
+    // The locked, stopped sources cannot change during either pass. Hold one
+    // metadata view per member for both union deduplication and the reverse
+    // check. Never retain a view of a destination across a batch write.
+    let indexes = sources
+        .iter()
+        .map(Store::presence_index)
+        .collect::<std::io::Result<Vec<_>>>()?;
     for (i, source) in sources.iter().enumerate() {
         let mut batch = Batch::default();
         let group = i / 3;
@@ -156,7 +163,7 @@ fn migrate<'a>(
                 return Ok(());
             }
             // Count the source union exactly without retaining keys.
-            for earlier in &sources[group * 3..i] {
+            for earlier in &indexes[group * 3..i] {
                 if earlier.contains(key, entry.size)? {
                     return Ok(());
                 }
@@ -187,7 +194,7 @@ fn migrate<'a>(
         // detect one foreign object replacing a required object.
         let group = current.route(&entry.digest);
         let mut found = false;
-        for source in &sources[group * 3..(group * 3 + 3).min(sources.len())] {
+        for source in &indexes[group * 3..(group * 3 + 3).min(indexes.len())] {
             if source.contains(entry.digest, entry.size)? {
                 found = true;
                 break;
@@ -300,6 +307,53 @@ mod tests {
     use super::*;
     use crate::cas_dir::Dir;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn migration_preserves_every_nonempty_replica_subset_across_pages() {
+        let dirs: Vec<_> = (0..6).map(|_| Dir::new()).collect();
+        let open = |i: usize| Store::open(&dirs[i].0, 1 << 20, 512, 512).unwrap();
+        let history = [Placement::initial(1).unwrap()];
+        let next = history[0].append(1).unwrap();
+        let mut sources = [open(0), open(1), open(2)];
+        let mut targets = [open(3), open(4), open(5)];
+        let objects = (0u32..)
+            .map(|n| {
+                let data = n.to_le_bytes();
+                (Sha256::digest(data).into(), data)
+            })
+            .filter(|(key, _)| next.route(key) == 1)
+            .take(7 * 24)
+            .collect::<Vec<_>>();
+        // Each source holds 96 rows. Include source-only rows on the final
+        // member, overlapping pairs and complete triples, in digest order.
+        for (i, store) in sources.iter_mut().enumerate() {
+            let rows: Vec<_> = objects
+                .iter()
+                .enumerate()
+                .filter(|(n, _)| (n % 7 + 1) & (1 << i) != 0)
+                .map(|(_, (key, bytes))| (*key, bytes.as_slice()))
+                .collect();
+            assert_eq!(rows.len(), 96);
+            for result in store.put_batch(&rows).unwrap() {
+                result.unwrap();
+            }
+        }
+        let (stats, _) = migrate(&sources, &mut targets, &history, &next).unwrap();
+        assert_eq!(
+            (stats.scanned, stats.copied, stats.caught_up, stats.bytes),
+            (288, 168, 168, 672)
+        );
+        for target in &targets {
+            for (key, bytes) in &objects {
+                assert_eq!(target.get(*key, 4).unwrap().unwrap(), bytes);
+            }
+        }
+        let (retry, _) = migrate(&sources, &mut targets, &history, &next).unwrap();
+        assert_eq!(
+            (retry.scanned, retry.copied, retry.caught_up),
+            (288, 168, 0)
+        );
+    }
 
     #[test]
     fn partial_prefill_is_completed_and_extra_rows_are_rejected() {

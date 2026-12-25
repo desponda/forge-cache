@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     Store, existing_store, open_store,
-    wire::forge::migration::v1::{ListRequest, migration_client::MigrationClient},
+    wire::forge::migration::v1::{Entry, ListRequest, migration_client::MigrationClient},
 };
 use forge_service::store::OBJECT_LIMIT;
 use sha2::{Digest, Sha256};
@@ -25,6 +25,7 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const MARKER: &str = "prefill.v1";
+const COPY_BYTE_LIMIT: u64 = 1 << 30;
 
 pub(super) struct Stage {
     previous: [u8; 32],
@@ -201,7 +202,59 @@ struct CopyJob {
     bytes: u64,
 }
 
+struct PlannedPage {
+    copies: Vec<([u8; 32], u64)>,
+    end: Result<Option<[u8; 32]>>,
+}
+
 impl CopyJob {
+    fn plan_page(
+        &self,
+        group: usize,
+        mut cursor: Option<[u8; 32]>,
+        entries: &[Entry],
+    ) -> PlannedPage {
+        let mut copies = Vec::new();
+        let mut indexes: Vec<_> = self.targets.iter().map(|store| (store, None)).collect();
+        let mut remaining = self.remaining;
+        let mut bytes = self.bytes;
+        let end = (|| {
+            'entries: for entry in entries {
+                let key: [u8; 32] = entry.digest.as_slice().try_into()?;
+                if cursor.is_some_and(|prev| prev >= key)
+                    || !(1..=OBJECT_LIMIT as u64).contains(&entry.size)
+                {
+                    return Err("invalid migration entry".into());
+                }
+                cursor = Some(key);
+                if self.current.route(&key) != group
+                    || self.next.route(&key) != self.current.weights().len()
+                {
+                    continue;
+                }
+                for (store, index) in &mut indexes {
+                    let index = match index {
+                        Some(index) => index,
+                        None => index.insert(store.presence_index()?),
+                    };
+                    if !index.contains(key, entry.size)? {
+                        copies.push((key, entry.size));
+                        remaining -= 1;
+                        bytes += entry.size;
+                        if remaining == 0 || bytes >= COPY_BYTE_LIMIT {
+                            break 'entries;
+                        }
+                        // Match complete()'s short circuit. Later targets
+                        // need no probe once this entry requires a copy.
+                        continue 'entries;
+                    }
+                }
+            }
+            Ok(cursor)
+        })();
+        PlannedPage { copies, end }
+    }
+
     async fn source(
         &mut self,
         peer: &Frontend,
@@ -248,33 +301,26 @@ impl CopyJob {
                 return Err("invalid migration page length".into());
             }
             self.pages += 1;
-            for entry in page.entries {
-                let key: [u8; 32] = entry.digest.as_slice().try_into()?;
-                if cursor.is_some_and(|prev| prev >= key)
-                    || !(1..=OBJECT_LIMIT as u64).contains(&entry.size)
-                {
-                    return Err("invalid migration entry".into());
-                }
-                cursor = Some(key);
-                if self.current.route(&key) != group
-                    || self.next.route(&key) != self.current.weights().len()
-                    || complete(&self.targets, key, entry.size)?
-                {
-                    continue;
-                }
-                let mut data = Vec::with_capacity(entry.size as usize);
+            // A page is strictly increasing, and earlier copies can only
+            // admit their own keys. Thus a copy cannot change a later
+            // presence decision. Drop all revisions before reading or
+            // writing, and report planning errors after earlier copies.
+            let plan = self.plan_page(group, cursor, &page.entries);
+            for (key, size) in plan.copies {
+                let mut data = Vec::with_capacity(size as usize);
                 if self.pace.next > tokio::time::Instant::now() {
                     tokio::time::sleep_until(self.pace.next).await;
                 }
                 // A delayed wakeup cannot earn a second immediate dispatch.
-                self.pace.schedule(tokio::time::Instant::now(), entry.size);
-                read_peer(peer, key, entry.size, &mut data).await?;
+                self.pace.schedule(tokio::time::Instant::now(), size);
+                read_peer(peer, key, size, &mut data).await?;
                 batch.push(&mut self.targets, key, data)?;
-                self.bytes += entry.size;
+                self.bytes += size;
                 self.remaining -= 1;
-                if self.remaining == 0 || self.bytes >= 1 << 30 {
-                    return Ok(cursor);
-                }
+            }
+            cursor = plan.end?;
+            if self.remaining == 0 || self.bytes >= COPY_BYTE_LIMIT {
+                return Ok(cursor);
             }
             if self.pages >= 1024 || !page.more {
                 return Ok(if self.pages >= 1024 {
