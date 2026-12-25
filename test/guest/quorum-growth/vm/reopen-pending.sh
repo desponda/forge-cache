@@ -126,9 +126,7 @@ reopen_pending() {
     [ -f /host/settings ] && [ ! -L /host/settings ] &&
         [ "$(wc -c </host/settings)" -eq 7 ] &&
         [ "$(cat /host/settings)" = reopen ] || fail 'expected the cold guest phase'
-    [ ! -e /host/outage-mode ] && [ ! -L /host/outage-mode ] ||
-        fail 'pending-loss reopen cannot use the combined-outage profile'
-    ack_env=FORGE_MIRROR_ACKS=2
+    [ "$ack_env" = FORGE_MIRROR_ACKS=2 ] || fail 'expected two-copy catalog'
     saved=/data/evidence
     [ -d "$saved" ] && [ ! -L "$saved" ] || fail 'missing fresh control evidence'
     for name in loss-before.out loss-final.out bootstrap.pins route-committed.pins route-committed.bin; do

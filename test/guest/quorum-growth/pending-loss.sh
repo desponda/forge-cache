@@ -47,28 +47,6 @@ reopen_owner() {
     listener "owner-$1-restored" "$port"
 }
 
-loss_fence_config() {
-    [ -s "$out/$1.bin" ] && [ "$(wc -c <"$out/$1.bin")" -le 4096 ] ||
-        fail "missing guest CONFIG at $1"
-    outage_config_value=$(base64 <"$out/$1.bin") || fail "cannot encode guest CONFIG at $1"
-    outage_config_value=$(printf '%s' "$outage_config_value" | tr -d '\n')
-}
-
-loss_disconnect_guests() {
-    loss_fence_config route-pending
-    outage_control_fence before 1 2 3
-    awk '
-        NR == 1 { cluster = $1 }
-        NF != 2 || $1 != cluster || seen[$2]++ { bad = 1 }
-        END { exit !(NR == 3 && !bad) }
-    ' "$out/guest-fault-voter-1.identity" "$out/guest-fault-voter-2.identity" \
-        "$out/guest-fault-voter-3.identity" || fail 'expected three distinct guest voters in one cluster'
-    outage_control_request offline 0 25
-    outage_control_fence disconnected 1 2
-    outage_control_state=offline
-    mark 'fault_pair_disconnected owner=6 voter=3'
-}
-
 loss_require_marker_count() {
     outage_scan /host
     [ "$outage_count" = "$1" ] && [ "$outage_stop" = 0 ] ||
@@ -89,7 +67,7 @@ pending_loss() {
     # No operator abort and no worker. The first upload must recover before
     # any further writes can supply copies or change the failure evidence.
     if [ "$remote" = 1 ]; then
-        loss_disconnect_guests
+        disconnect_pair
     else
         stop_server owner-5 KILL 137
     fi
@@ -130,7 +108,7 @@ pending_loss() {
     # and repeat the append on the running routers, then verify the new copies.
     if [ "$remote" = 1 ]; then
         restore_owner
-        loss_fence_config route-aborted
+        outage_pin_config route-aborted
         outage_control_fence owner-rejoined 1 2
         loss_require_marker_count 4 grow
     else
@@ -151,7 +129,7 @@ pending_loss() {
     loss_status loss-final
     loss_probe final "$out/loss-final.out"
     if [ "$remote" = 1 ]; then
-        loss_fence_config route-committed
+        outage_pin_config route-committed
         outage_control_fence committed 1 2
         loss_require_marker_count 4 audit
         mark 'pending_loss_verified source=21 destination=21 routes=14 write_statuses=14 voters=2'
