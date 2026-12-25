@@ -15,6 +15,8 @@ flowchart TD
 
 When configured for [strict reopen](decisions/0014-reopen.md), the serving process requires both existing store files. A standard owner must recover its durable member identity. An authority must recover the committed layout, member identities and matching action-store receipt. The default still supports initializing a new store. After segment I/O failure, a handle stops appending and charges the attempted reservation until reopen. A [full disk drill](VOLUME_RECOVERY.md#full-disk-drill) separates this charge from the visible file length and the committed data boundary.
 
+The [offline K3s lifecycle lab](K3S_REOPEN.md) exercises two isolated layouts using retained local-path claims. The chart rolls one owner forward from initialization to strict reopen. The four-guest fixture replaces the authority and one owner while preserving repair debt and acknowledged blobs. An offline Rust verifier checks the recorded Kubernetes identities and workload reports. The four guests use one physical host. The lab does not change the stock chart or the service's normal request path.
+
 ## Static cluster mode
 
 The optional [guest lab](GUEST_DISKS.md) assigns up to four ordered triples of private point-to-point links to isolated test VMs. One router owns action metadata, membership and repair debt on its own volume. Each owner has its own ext4 filesystem. The owner port selects a fixed link, and restart checks enforce the committed layout and pinned identities. The ordinary service listeners bind loopback. The explicit guest topology supports the [fixed-placement scale sweep](GUEST_SCALE.md) and [live append with direct replica audit](GUEST_EXPANSION.md). Its address checks assume trusted links and all guests share a physical failure domain.

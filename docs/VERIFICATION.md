@@ -1,6 +1,26 @@
 # Verification and benchmark protocol
 
-Run the [isolated guest protocol](GUEST_DISKS.md) for persistent disk, unavailable owner and independent replica checks. On Linux include `cargo test --locked --offline --manifest-path native/service/Cargo.toml --features guest-lab --tests --example guest-load --example disk-deltas --example disk-reopen --example disk-receipts --example guest-summary --example guest-usage --example guest-cost` to cover guest dispatch and the evidence readers.
+Run the [isolated guest protocol](GUEST_DISKS.md) for persistent disk, unavailable owner and independent replica checks. On Linux from the repository root, run the guest-lab CI command:
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --features guest-lab \
+  --bin forge-service --test guest_cli --example guest-load --example guest-k3s \
+  --example disk-reopen --example disk-deltas --example disk-receipts --example pressure-reopen \
+  --example guest-usage --example guest-summary --example guest-cost \
+  --example guest-cost-replay --example guest-expansion-cost
+```
+
+The `guest-k3s` tests consume synthetic evidence offline. Run the
+[K3s lifecycle lab](K3S_REOPEN.md) separately in disposable guests and
+replay the private control console with `guest-k3s verdict chart` or
+`guest-k3s verdict distributed`. The [recorded candidate runs](K3S_REOPEN.md#recorded-candidate-runs)
+include both inline chart binding witnesses and the direct read on the
+returning owner. Use `distributed-routed` only for older routed-only logs.
+
+With Helm on PATH, run the offline mount and cleanup faults using
+`cargo run --locked --offline --manifest-path native/service/Cargo.toml --example guest-k3s-audit`.
+The fixture uses a local stand-in for kubectl. It renders the actual audit template
+and checks the container, writable root mount, claim identity and deletion rules.
 
 The [guest scale cost verifier](GUEST_SCALE.md#phase-cost-verifier) has
 a CLI replay using deterministic snapshots. Run it on Linux from the
