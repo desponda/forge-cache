@@ -14,6 +14,14 @@ pub(super) fn transient(error: &Status) -> bool {
         && error.message() != crate::incoming::WRONG_MEMBER
 }
 
+pub(super) fn mirror_outage(error: &Status, disconnect_only: bool) -> bool {
+    if disconnect_only {
+        crate::frontend::disconnected(error)
+    } else {
+        transient(error)
+    }
+}
+
 // A failed connect can consume seconds and still surface as Unavailable.
 // Allow fast refusals to recover on the next call. Never turn a member
 // mismatch or an application error into an excuse to omit a future write.
@@ -40,6 +48,12 @@ fn order_page(
 }
 
 impl Cluster {
+    pub(super) fn mirror_requires_disconnect(&self) -> bool {
+        // A hint from an earlier outage cannot vouch for the typed pin
+        // at the endpoint now. Each large two-copy wave observes it anew.
+        self.tolerate_one && self.spool.is_some()
+    }
+
     // An omitted call consumes the same allowance as a failed call.
     // Always contact the other two, even if their hints are also set.
     pub(super) async fn mirror<T>(
@@ -49,7 +63,12 @@ impl Cluster {
         skipped: &mut bool,
         call: impl Future<Output = Result<T, Status>>,
     ) -> Result<Option<T>, Status> {
-        if self.tolerate_one && !*skipped && self.rotation.cooling(group, member) {
+        let disconnect_only = self.mirror_requires_disconnect();
+        if self.tolerate_one
+            && !disconnect_only
+            && !*skipped
+            && self.rotation.cooling(group, member)
+        {
             if let Some(metrics) = self.mirror_metrics(group) {
                 metrics.peers[member].skipped_calls.add(1);
             }
@@ -59,7 +78,7 @@ impl Cluster {
         match self.observe_mirror(group, member, call).await {
             Ok(reply) => Ok(Some(reply)),
             Err(error) => {
-                if self.tolerate_one && !*skipped && transient(&error) {
+                if self.tolerate_one && !*skipped && mirror_outage(&error, disconnect_only) {
                     *skipped = true;
                     Ok(None)
                 } else {
