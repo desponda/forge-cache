@@ -1,4 +1,4 @@
-//! Exercise the public write-status RPC across an installed catalog prepare.
+//! Exercise the public write-status RPC across catalog placement changes.
 
 use super::*;
 use crate::{
@@ -79,6 +79,26 @@ async fn expect_complete(router: &Cluster, data: &[u8]) {
     assert_eq!(reply.committed_size, data.len() as i64);
 }
 
+fn router_fixture(fixture: &Fixture, old: [&Owner; 3]) -> (Arc<Catalog>, Cluster) {
+    let catalog = Arc::new(
+        Catalog::new(&Config {
+            cluster_id: CLUSTER,
+            member_ids: VOTERS,
+            endpoints: fixture.catalog.base.endpoints,
+            groups: vec![old.map(|owner| owner.port)],
+            members: Members {
+                ids: old.map(|owner| owner.pin).into(),
+                generation: 1,
+                added: Vec::new(),
+            },
+        })
+        .unwrap(),
+    );
+    *fixture.ledger() = Ledger::new(&catalog.config, [0; 3]);
+    let router = base_router(catalog.clone()).unwrap();
+    (catalog, router)
+}
+
 #[tokio::test]
 async fn pending_write_status_distinguishes_receipts_before_and_after_prepare() {
     // In the equal-weight first append the original group retains ranks
@@ -101,22 +121,7 @@ async fn pending_write_status_distinguishes_receipts_before_and_after_prepare() 
     };
 
     let fixture = Fixture::start([0; 3]).await;
-    let catalog = Arc::new(
-        Catalog::new(&Config {
-            cluster_id: CLUSTER,
-            member_ids: VOTERS,
-            endpoints: fixture.catalog.base.endpoints,
-            groups: vec![[a.port, b.port, c.port]],
-            members: Members {
-                ids: vec![a.pin, b.pin, c.pin],
-                generation: 1,
-                added: Vec::new(),
-            },
-        })
-        .unwrap(),
-    );
-    *fixture.ledger() = Ledger::new(&catalog.config, [0; 3]);
-    let router = base_router(catalog.clone()).unwrap();
+    let (catalog, router) = router_fixture(&fixture, [a, b, c]);
 
     for owner in [a, b, c] {
         owner.put(OLD);
@@ -190,4 +195,72 @@ async fn pending_write_status_distinguishes_receipts_before_and_after_prepare() 
         ledger.assert_accounting([3, 0, 0]);
     }
     jobs.shutdown().await;
+}
+
+#[tokio::test]
+async fn empty_write_status_refreshes_an_idle_router_after_activation() {
+    let root = crate::cas_dir::Dir::new();
+    let mut original = JoinSet::new();
+    let mut replacement = JoinSet::new();
+    let mut owners = Vec::with_capacity(6);
+    for (label, jobs) in [
+        ("original", &mut original),
+        ("replacement", &mut replacement),
+    ] {
+        for index in 0..3 {
+            let path = root.0.join(format!("{label}-{index}"));
+            std::fs::create_dir(&path).unwrap();
+            owners.push(Owner::start(&path, jobs).await);
+        }
+    }
+    let [a, b, c, x, y, z] = owners.as_slice() else {
+        panic!("expected six owners");
+    };
+    let fixture = Fixture::start([0; 3]).await;
+    let (catalog, router) = router_fixture(&fixture, [a, b, c]);
+    let empty: Key = Sha256::digest([]).into();
+    assert_eq!(u16::from_le_bytes([empty[0], empty[1]]), 45283);
+    // Start with the original route installed. Keep the router idle while
+    // both subsequent CONFIG revisions are committed by another actor.
+    catalog.ready().await.unwrap();
+    let (initial, revision) = router.routed().unwrap();
+    assert_eq!((initial.shard(&empty), revision), (0, 1));
+    let pending = Routes::decode(&catalog.base, &catalog.config, 0)
+        .unwrap()
+        .begin(
+            &catalog.base,
+            [x.port, y.port, z.port],
+            [x.pin, y.pin, z.pin],
+            1,
+        )
+        .unwrap();
+    let active = pending.finish().unwrap();
+    {
+        let mut ledger = fixture.ledger();
+        for routes in [pending, active] {
+            ledger.write([put(CONFIG, routes.encode(&catalog.base).unwrap())]);
+        }
+        assert_eq!(ledger.revision, 3);
+    }
+    assert_eq!(catalog.installed().unwrap().unwrap().revision, 1);
+    // The old listeners have never received an RPC from this router, so
+    // stopping the servers leaves no established streams on the old triple.
+    original.shutdown().await;
+
+    // Standard owners can answer for canonical empty content without a put.
+    // Only a fresh route can reach the new triple for bucket 45283.
+    expect_complete(&router, &[]).await;
+    let (current, revision) = router.routed().unwrap();
+    assert_eq!((current.shard(&empty), revision), (1, 3));
+    let epoch = catalog.installed().unwrap().unwrap();
+    assert_eq!(epoch.routes.current.generation, 2);
+    assert!(epoch.routes.next.is_none());
+    {
+        let ledger = fixture.ledger();
+        assert_eq!(ledger.revision, 3);
+        assert!(!ledger.rows.contains_key(&object((empty, 0))));
+        ledger.assert_read_only();
+        ledger.assert_accounting([0; 3]);
+    }
+    replacement.shutdown().await;
 }
