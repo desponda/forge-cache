@@ -33,6 +33,23 @@ impl Router {
         self.0.borrow().clone()
     }
 
+    // An old worker must never pin a routing snapshot through drain. Cancellation
+    // can leave a blocking transaction in flight, so retirement also checks the
+    // committed generation under the store lock.
+    pub(in crate::frontend::cluster) async fn recover(&self) {
+        let mut revision = self.0.subscribe();
+        loop {
+            let (cluster, generation) = {
+                let route = revision.borrow_and_update();
+                (route.cluster.clone(), route.generation)
+            };
+            tokio::select! {
+                _ = cluster.recover(generation) => return,
+                changed = revision.changed() => if changed.is_err() { return; }
+            }
+        }
+    }
+
     pub(super) fn swap(&self, route: Arc<Route>) -> Arc<Route> {
         self.0.send_replace(route)
     }

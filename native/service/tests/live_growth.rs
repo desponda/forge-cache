@@ -11,6 +11,8 @@ mod cas_dir;
 mod frontend;
 #[path = "live_growth/gate.rs"]
 mod gate;
+#[path = "live_growth/loss.rs"]
+mod loss;
 #[allow(dead_code)]
 #[path = "../examples/prefill-load/oracle.rs"]
 mod oracle;

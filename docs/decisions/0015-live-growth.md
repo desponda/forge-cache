@@ -78,8 +78,45 @@ required acknowledgements, no outstanding repair worker and dedicated
 standard owners with inventory enabled. It does not handle online
 shrink, automatic decommissioning, or authority failover. A service
 with independent frontends must prevent stale write routing across
-generations. Any future degraded-write path must bind outstanding
-repair obligations to the correct placement before retiring them.
+generations.
+
+## Degraded writes and repair
+
+The second profile keeps the operator's two-copy setting on the
+authoritative group. A candidate group has no durable placement of its
+own. Allowing a missing copy there could leave the only repair entry
+pointing at the old group. Force three acknowledgements on the candidate
+until publication. The audit also checks every assigned member.
+
+A foreground operation can encounter a target timeout while the
+background copy is finishing. Retrying only on the old group and merely
+notifying the copy task could acknowledge a key already behind the
+cursor. Each transition has one decision shared by all its handlers.
+Only one of cancellation and publication can move it out of the copying
+state. A failed target call may rely on the original quorum only if the
+decision is cancellation. The coordinator must own publication before
+persisting any change. A canceled transition must drain before another
+attempt starts. A transient per-item rejection follows the same rule
+without clearing invalid inputs or other item failures.
+
+A slow replica must not hide an integrity error already returned by
+another replica. Each parallel upload call expires at the same midpoint,
+so the router can inspect every outcome before deciding to cancel.
+Malformed replies and identity mismatches take precedence over capacity
+errors. A capacity error alone still fails the committed write policy.
+Presence and status checks have no remaining original write to reserve
+time for, so they share the full lookup deadline.
+
+Repair entries describe immutable digests. Keep them across the switch
+and re-evaluate them on the new map. A worker subscribes to route changes
+without retaining the RPC snapshot during drain. Replacing the route
+cancels its scan. A blocking completion already in progress can outlive
+this cancellation, so the worker must also match its generation against
+the durable receipt under the same store write lock used for publication.
+The check applies to normal and assisted retirement batches. A stale
+worker leaves the entries for the new worker. Restart uses the persisted
+map and queue. The pinned edge repair endpoint cannot change generations
+in place and remains excluded.
 
 See [operator procedure](../LIVE_GROWTH.md),
 [regressions](../VERIFICATION.md#live-capacity-expansion) and the

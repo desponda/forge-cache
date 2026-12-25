@@ -724,7 +724,7 @@ On Linux run the focused recovery and wire tests from the repository root.
 
 ```sh
 cargo test --locked --manifest-path native/service/Cargo.toml --lib --bin forge-service \
-  --test live_growth --test strict_reopen --test membership_rollback \
+  --test live_growth --test live_quorum --test strict_reopen --test membership_rollback \
   --test authority_volume_recovery --test growth_dependencies
 ```
 
@@ -738,7 +738,25 @@ a single connection to a bounded RAM frontend across two appends, checks
 cache hits, queries fresh edges, reopens all nine owners, and reads the
 known bytes independently of frontend RAM. Store tests inject faults on
 both sides of the prepare, finalization and interrupted-prepare cleanup
-syncs. This evidence covers trusted loopback and process loss only.
+syncs.
+
+The two-acknowledgement test holds a copy, stops one new owner and
+requires a foreground batch containing both moving and stationary keys
+to succeed on the old map before the hold expires. It checks all three
+reopened stores directly and retries the append without restarting the
+router. A second test stops an owner after publication and checks repair
+on the newly selected triple with the same router, then repeats with a
+router kill and an on-disk check of the debt before recovery. A unit test
+rejects stale retirement against a newer receipt. The handoff test
+creates missing-copy debt before growth, checks that it survives an
+aborted append, then requires exact bytes on every new owner before
+the final ledger is empty.
+
+The parallel upload fixtures mix a stalled or overloaded destination with
+a wrong member or bad size. They require the hard error and zero writes
+on the original map. Another pair delays the source lookup beyond the
+write midpoint and checks both placements before the overall deadline.
+This evidence covers trusted loopback and process loss only.
 
 For persistent-volume replay, follow the [seven-guest append and cold per-owner audit](GUEST_EXPANSION.md). Preserve the recorded pre-publication progress predicate and verify both the retained copies on the original group and the expected final placement. Use the [scale sweep](GUEST_SCALE.md) for matched fixed-placement trials and the client calibration and phase accounting commands. These checks exercise virtual disks on one physical host.
 

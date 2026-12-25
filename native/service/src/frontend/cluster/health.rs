@@ -120,7 +120,8 @@ async fn probe(endpoint: Endpoint, identity: [u8; 32], deadline: Instant) -> &'s
             }
         }
         Err(status)
-            if status.code() == Code::Unavailable && status.message() == "wrong storage member" =>
+            if status.code() == Code::Unavailable
+                && status.message() == crate::incoming::WRONG_MEMBER =>
         {
             // The admission layer rejects the pin for both an unexpected store
             // and a non-member role. A read-only follow-up can identify the role.

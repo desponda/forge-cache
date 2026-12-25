@@ -1,5 +1,5 @@
 use super::{
-    super::{Authority, Placement, connect, rotation},
+    super::{Authority, Placement, connect, rotation, wave::Waves},
     *,
 };
 use crate::{
@@ -18,7 +18,7 @@ use std::{
     net::Ipv4Addr,
     sync::{Arc, Mutex},
 };
-use tokio::{net::TcpListener, task::JoinSet};
+use tokio::{net::TcpListener, sync::Notify, task::JoinSet, time::sleep};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{
     Streaming,
@@ -29,6 +29,7 @@ use tonic::{
 const STAYS: &[u8] = b"bridge-d";
 const MOVES: &[u8] = b"bridge-a";
 const REJECTED: &[u8] = b"bridge-b";
+const PERMANENT: &[u8] = b"bridge-c";
 
 #[derive(Clone, Copy)]
 enum Fault {
@@ -38,6 +39,13 @@ enum Fault {
     BadStatus,
     FailRpc,
     WrongSize,
+    WrongMember,
+    WrongItemMember,
+    TransientItems(Code),
+    StallUpload,
+    UploadWrongMember,
+    UploadResourceExhausted,
+    SlowLookup,
 }
 
 #[derive(Clone, Copy)]
@@ -64,6 +72,7 @@ struct Owner {
     visits: Arc<Mutex<Vec<Visit>>>,
     fault: Fault,
     proof: Arc<Mutex<[Proof; 2]>>,
+    upload_gate: Option<Arc<Notify>>,
 }
 
 impl Owner {
@@ -91,6 +100,12 @@ impl Owner {
             Proof::Complete
         }
     }
+
+    async fn delay_lookup(&self) {
+        if matches!(self.fault, Fault::SlowLookup) {
+            sleep(Duration::from_millis(2700)).await;
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -106,6 +121,7 @@ impl ContentAddressableStorage for Owner {
         let moving = put(MOVES).digest.unwrap();
         let requested_moving = request.blob_digests.contains(&moving);
         self.record(Visit::Lookup(self.member, request.blob_digests))?;
+        self.delay_lookup().await;
         let missing_blob_digests = match self.proof() {
             Proof::Missing if requested_moving => vec![moving],
             Proof::WrongSize if requested_moving => vec![api::Digest {
@@ -131,20 +147,33 @@ impl ContentAddressableStorage for Owner {
         let writes = request.requests;
         let mut responses: Vec<_> = writes
             .iter()
-            .map(|put| WriteItem {
-                digest: put.digest.clone(),
-                status: (matches!(self.fault, Fault::RejectItem) && put.data == REJECTED).then(
-                    || crate::rpc::Status {
-                        code: Code::ResourceExhausted as i32,
+            .map(|put| {
+                let code = match (self.fault, put.data.as_slice()) {
+                    (Fault::RejectItem, REJECTED) => Some(Code::ResourceExhausted),
+                    (Fault::TransientItems(code), REJECTED) => Some(code),
+                    (Fault::TransientItems(_), PERMANENT) => Some(Code::DataLoss),
+                    _ => None,
+                };
+                WriteItem {
+                    digest: put.digest.clone(),
+                    status: code.map(|code| crate::rpc::Status {
+                        code: code as i32,
                         ..Default::default()
-                    },
-                ),
+                    }),
+                }
             })
             .collect();
         self.record(Visit::Batch(self.member, writes))?;
         match self.fault {
             Fault::FailRpc => return Err(Status::unavailable("destination unavailable")),
             Fault::WrongDigest => responses[0].digest.as_mut().unwrap().size_bytes += 1,
+            Fault::WrongItemMember => {
+                responses[0].status = Some(crate::rpc::Status {
+                    code: Code::Unavailable as i32,
+                    message: "wrong storage member".to_owned(),
+                    ..Default::default()
+                });
+            }
             Fault::BadStatus => {
                 responses[0].status = Some(crate::rpc::Status {
                     code: 100,
@@ -167,6 +196,7 @@ impl ByteStream for Owner {
         let name = request.into_inner().resource_name;
         let (key, size) = crate::bytestream::resource(&name, true)?;
         self.record(Visit::Status(self.member, name))?;
+        self.delay_lookup().await;
         let mut reply = QueryWriteStatusResponse {
             complete: true,
             committed_size: size as i64,
@@ -196,8 +226,22 @@ impl ByteStream for Owner {
         assert!(frames.message().await?.is_none());
         let size = frame.data.len() as i64;
         self.record(Visit::Upload(self.member, frame))?;
+        if let Some(gate) = &self.upload_gate {
+            // Only return the hard response when the first target has entered
+            // its stalled or capacity-refused upload.
+            match self.member {
+                3 => gate.notify_one(),
+                4 => gate.notified().await,
+                _ => {}
+            }
+        }
         match self.fault {
             Fault::FailRpc => Err(Status::unavailable("destination unavailable")),
+            Fault::StallUpload => std::future::pending().await,
+            Fault::UploadWrongMember => Err(Status::unavailable(crate::incoming::WRONG_MEMBER)),
+            Fault::UploadResourceExhausted => {
+                Err(Status::resource_exhausted("fixture target upload capacity"))
+            }
             Fault::WrongSize => Ok(Response::new(WriteResponse {
                 committed_size: size - 1,
             })),
@@ -213,10 +257,37 @@ struct Fixture {
     visits: Arc<Mutex<Vec<Visit>>>,
     router: Cluster,
     proof: Arc<Mutex<[Proof; 2]>>,
+    _action_dir: Option<crate::cas_dir::Dir>,
 }
 
 impl Fixture {
     async fn start(fault: Fault) -> Self {
+        Self::start_with(false, Fault::None, (5, fault)).await
+    }
+
+    async fn start_with(two_ack: bool, source_fault: Fault, target: (usize, Fault)) -> Self {
+        let mut faults = [Fault::None; 6];
+        faults[2] = source_fault;
+        faults[target.0] = target.1;
+        Self::start_layout(two_ack, faults, None, None).await
+    }
+
+    async fn parallel(faults: [Fault; 6], synchronize_uploads: bool) -> Self {
+        Self::start_layout(
+            true,
+            faults,
+            Some(Arc::new(Waves::default())),
+            synchronize_uploads.then(|| Arc::new(Notify::new())),
+        )
+        .await
+    }
+
+    async fn start_layout(
+        two_ack: bool,
+        faults: [Fault; 6],
+        waves: Option<Arc<Waves>>,
+        upload_gate: Option<Arc<Notify>>,
+    ) -> Self {
         let visits = Arc::new(Mutex::new(Vec::new()));
         let proof = Arc::new(Mutex::new([Proof::Complete; 2]));
         let mut servers = JoinSet::new();
@@ -224,19 +295,24 @@ impl Fixture {
         for (member, port) in ports.iter_mut().flatten().enumerate() {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             *port = listener.local_addr().unwrap().port();
+            let fault = faults[member];
+            let id = if matches!(fault, Fault::WrongMember) {
+                77
+            } else {
+                member as u8 + 1
+            };
+            let identity = crate::incoming::member_header(&[id; 32]);
             let owner = Owner {
                 member,
-                identity: crate::incoming::member_header(&[member as u8 + 1; 32])
-                    .to_str()
-                    .unwrap()
-                    .parse()
-                    .unwrap(),
+                identity: identity.to_str().unwrap().parse().unwrap(),
                 visits: Arc::clone(&visits),
-                fault: if member == 5 { fault } else { Fault::None },
+                fault,
                 proof: Arc::clone(&proof),
+                upload_gate: upload_gate.clone(),
             };
             servers.spawn(async move {
                 Server::builder()
+                    .layer(crate::incoming::AdmissionLayer::new(Some(identity)))
                     .add_service(ContentAddressableStorageServer::new(owner.clone()))
                     .add_service(ByteStreamServer::new(owner))
                     .serve_with_incoming(TcpListenerStream::new(listener))
@@ -251,20 +327,27 @@ impl Fixture {
         let initial = Placement::initial(1).unwrap();
         let expanded = initial.append(1).unwrap();
         // Fixed vectors from an independent ranking of all 65,536 buckets.
-        for (payload, group) in [(STAYS, 0), (MOVES, 1), (REJECTED, 1)] {
+        for (payload, group) in [(STAYS, 0), (MOVES, 1), (REJECTED, 1), (PERMANENT, 1)] {
             let key = Sha256::digest(payload).into();
             assert_eq!(expanded.route(&key), group);
         }
+        let action_dir = two_ack.then(crate::cas_dir::Dir::new);
+        let actions = match &action_dir {
+            Some(dir) => Authority::Local(crate::Cache::new(
+                crate::Store::open(&dir.0, 16 << 20, 1024, 4096).unwrap(),
+            )),
+            None => Authority::Remote(Arc::new(peers[0][0].clone())),
+        };
         let staging = Cluster {
             shards: Arc::new(peers.clone()),
-            actions: Authority::Remote(Arc::new(peers[0][0].clone())),
+            actions,
             staging: None,
             debt: None,
-            tolerate_one: false,
+            tolerate_one: two_ack,
             early_fallback: false,
             local_verify: false,
             proofs: Arc::default(),
-            waves: None,
+            waves,
             rotation: Arc::new(rotation::Rotation::new(2)),
             placement: Arc::new(expanded),
             metrics: None,
@@ -273,7 +356,7 @@ impl Fixture {
             shards: Arc::new(vec![peers.remove(0)]),
             rotation: Arc::new(rotation::Rotation::new(1)),
             placement: Arc::new(initial),
-            staging: Some(Arc::new(staging.clone())),
+            staging: Some(super::super::live::Bridge::new(staging.clone())),
             ..staging
         };
         Self {
@@ -281,6 +364,7 @@ impl Fixture {
             visits,
             router,
             proof,
+            _action_dir: action_dir,
         }
     }
 
@@ -336,7 +420,33 @@ impl Fixture {
     }
 
     fn check_visits(&self, expected: Vec<Visit>) {
-        assert_eq!(std::mem::take(&mut *self.visits.lock().unwrap()), expected);
+        assert_eq!(self.take_visits(), expected);
+    }
+
+    fn take_visits(&self) -> Vec<Visit> {
+        std::mem::take(&mut *self.visits.lock().unwrap())
+    }
+
+    fn check_unordered_visits(&self, expected: impl Fn(usize) -> Visit) {
+        let visits = self.take_visits();
+        assert_eq!(visits.len(), 6, "{visits:?}");
+        for member in 0..6 {
+            assert!(visits.contains(&expected(member)), "{visits:?}");
+        }
+    }
+
+    fn check_debt(&self, blobs: &[&[u8]]) {
+        let actions = self.router.local_actions().unwrap();
+        let backend = actions.store.read().unwrap();
+        let crate::Backend::Standard(store) = &*backend else {
+            panic!("expected a standard action store");
+        };
+        let mut expected: Vec<([u8; 32], u64)> = blobs
+            .iter()
+            .map(|bytes| (Sha256::digest(bytes).into(), bytes.len() as u64))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(store.pending_repairs(None).unwrap(), expected);
     }
 
     async fn finish(mut self, expected: Vec<Visit>) {
@@ -601,4 +711,346 @@ async fn live_presence_checks_only_moving_digests_and_preserves_missing_duplicat
                 .collect(),
         )
         .await;
+}
+
+#[tokio::test]
+async fn quorum_batch_falls_back_for_transient_items_only_and_records_original_debt() {
+    for transient in [
+        Code::Unavailable,
+        Code::DeadlineExceeded,
+        Code::ResourceExhausted,
+    ] {
+        let fixture =
+            Fixture::start_with(true, Fault::FailRpc, (4, Fault::TransientItems(transient))).await;
+        let [stay, moves, rejected, permanent] = [STAYS, MOVES, REJECTED, PERMANENT].map(put);
+        let mut invalid_duplicate = rejected.clone();
+        invalid_duplicate.data[0] ^= 1;
+        let input = [
+            rejected.clone(),
+            stay.clone(),
+            invalid_duplicate,
+            permanent.clone(),
+            moves.clone(),
+            rejected.clone(),
+        ];
+        let replies = fixture.batch(input.to_vec()).await.unwrap();
+        assert_eq!(replies.len(), input.len());
+        let outcomes = [
+            Code::Ok,
+            Code::Ok,
+            Code::InvalidArgument,
+            Code::DataLoss,
+            Code::Ok,
+            Code::Ok,
+        ];
+        for ((reply, put), expected) in replies.iter().zip(input).zip(outcomes) {
+            assert_eq!(reply.digest, put.digest);
+            assert_eq!(
+                code(reply.status.as_ref()),
+                expected,
+                "{transient:?}: {reply:?}"
+            );
+        }
+        // The failed target positions are absent from the third target
+        // request. Only transient ones reappear at the original owners.
+        let full_target = vec![rejected.clone(), permanent, moves.clone(), rejected.clone()];
+        let valid_source = vec![rejected.clone(), stay, moves.clone(), rejected];
+        let visits = [
+            Visit::Batch(3, full_target.clone()),
+            Visit::Batch(4, full_target),
+            Visit::Batch(5, vec![moves]),
+        ]
+        .into_iter()
+        .chain((0..3).map(|i| Visit::Batch(i, valid_source.clone())))
+        .collect();
+        // The original third owner also refused. Its debt must contain only
+        // acknowledged keys, once per digest even for valid duplicates.
+        fixture.check_debt(&[STAYS, MOVES, REJECTED]);
+        fixture.finish(visits).await;
+    }
+}
+
+#[tokio::test]
+async fn quorum_bytestream_survives_destination_refusal_or_stall_on_the_original_quorum() {
+    for fault in [Fault::FailRpc, Fault::StallUpload] {
+        let mut fixture = Fixture::start_with(true, Fault::FailRpc, (5, fault)).await;
+        let mut client = fixture.bytestream().await;
+        let frame = upload_frame(MOVES);
+        let reply = timeout_at(
+            Instant::now() + Duration::from_secs(6),
+            client.write(tokio_stream::iter([frame.clone()])),
+        )
+        .await
+        .expect("a stalled destination must leave time for the source")
+        .expect("the original two acknowledgements and debt suffice")
+        .into_inner();
+        assert_eq!(reply.committed_size, frame.data.len() as i64);
+        fixture.check_debt(&[MOVES]);
+        fixture
+            .finish(
+                (3..6)
+                    .chain(0..3)
+                    .map(|i| Visit::Upload(i, frame.clone()))
+                    .collect(),
+            )
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn quorum_batch_rejects_wrong_member_and_malformed_reply_without_touching_source() {
+    for (fault, expected_code, expected_message, end) in [
+        (
+            Fault::WrongMember,
+            Code::Unavailable,
+            "wrong storage member",
+            5,
+        ),
+        (
+            Fault::WrongItemMember,
+            Code::Unavailable,
+            "wrong storage member",
+            6,
+        ),
+        (
+            Fault::WrongDigest,
+            Code::DataLoss,
+            "inconsistent replica response",
+            6,
+        ),
+        (
+            Fault::BadStatus,
+            Code::DataLoss,
+            "inconsistent replica response",
+            6,
+        ),
+    ] {
+        let fixture = Fixture::start_with(true, Fault::None, (5, fault)).await;
+        let moves = put(MOVES);
+        let error = fixture.batch(vec![moves.clone()]).await.unwrap_err();
+        assert_eq!(error.code(), expected_code);
+        assert_eq!(error.message(), expected_message);
+        fixture.check_debt(&[]);
+        fixture
+            .finish(
+                (3..end)
+                    .map(|i| Visit::Batch(i, vec![moves.clone()]))
+                    .collect(),
+            )
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn quorum_bytestream_rejects_wrong_member_and_bad_ack_without_touching_source() {
+    for (fault, expected_code, expected_message, end) in [
+        (
+            Fault::WrongMember,
+            Code::Unavailable,
+            "wrong storage member",
+            5,
+        ),
+        (
+            Fault::WrongSize,
+            Code::DataLoss,
+            "unexpected replica acknowledgement",
+            6,
+        ),
+    ] {
+        let mut fixture = Fixture::start_with(true, Fault::None, (5, fault)).await;
+        let mut client = fixture.bytestream().await;
+        let frame = upload_frame(MOVES);
+        let error = client
+            .write(tokio_stream::iter([frame.clone()]))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), expected_code);
+        assert_eq!(error.message(), expected_message);
+        fixture.check_debt(&[]);
+        fixture
+            .finish((3..end).map(|i| Visit::Upload(i, frame.clone())).collect())
+            .await;
+    }
+}
+
+async fn mixed_upload_fails_without_source_writes(first: Fault, hard: Fault, expected: Status) {
+    let mut fixture = Fixture::parallel(
+        [
+            Fault::None,
+            Fault::None,
+            Fault::None,
+            first,
+            hard,
+            Fault::None,
+        ],
+        true,
+    )
+    .await;
+    let frame = upload_frame(MOVES);
+    let mut client = fixture.bytestream().await;
+    let reply = timeout_at(
+        Instant::now() + Duration::from_secs(5),
+        client.write(tokio_stream::iter([frame.clone()])),
+    )
+    .await
+    .expect("mixed upload finishes within the foreground budget");
+    let visits = fixture.take_visits();
+    assert!(
+        visits.contains(&Visit::Upload(3, frame.clone())),
+        "{visits:?}"
+    );
+    assert!(visits.contains(&Visit::Upload(4, frame)), "{visits:?}");
+    assert!(
+        visits
+            .iter()
+            .all(|visit| matches!(visit, Visit::Upload(member, _) if *member >= 3)),
+        "the original group received writes after a hard destination response: {visits:?}"
+    );
+    let error = reply.expect_err("the hard destination response must fail the upload");
+    assert_eq!(error.code(), expected.code());
+    assert_eq!(error.message(), expected.message());
+    fixture.check_debt(&[]);
+    fixture.finish(vec![]).await;
+}
+
+#[tokio::test]
+async fn quorum_parallel_upload_preserves_wrong_member_while_another_peer_stalls() {
+    mixed_upload_fails_without_source_writes(
+        Fault::StallUpload,
+        Fault::UploadWrongMember,
+        Status::unavailable(crate::incoming::WRONG_MEMBER),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn quorum_parallel_upload_preserves_bad_ack_while_another_peer_stalls() {
+    mixed_upload_fails_without_source_writes(
+        Fault::StallUpload,
+        Fault::WrongSize,
+        Status::data_loss("unexpected replica acknowledgement"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn quorum_parallel_upload_prioritizes_hard_response_over_capacity_refusal() {
+    mixed_upload_fails_without_source_writes(
+        Fault::UploadResourceExhausted,
+        Fault::WrongSize,
+        Status::data_loss("unexpected replica acknowledgement"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn quorum_parallel_upload_with_only_a_stall_can_still_fall_back() {
+    let mut faults = [Fault::None; 6];
+    faults[2] = Fault::FailRpc;
+    faults[3] = Fault::StallUpload;
+    let mut fixture = Fixture::parallel(faults, false).await;
+    let mut client = fixture.bytestream().await;
+    let frame = upload_frame(MOVES);
+    let reply = timeout_at(
+        Instant::now() + Duration::from_secs(5),
+        client.write(tokio_stream::iter([frame.clone()])),
+    )
+    .await
+    .expect("the destination stall leaves time for original quorum")
+    .expect("an otherwise healthy wave permits fallback")
+    .into_inner();
+    assert_eq!(reply.committed_size, frame.data.len() as i64);
+    fixture.check_debt(&[MOVES]);
+    fixture.check_unordered_visits(|member| Visit::Upload(member, frame.clone()));
+    fixture.finish(vec![]).await;
+}
+
+#[tokio::test]
+async fn quorum_presence_uses_remaining_lookup_budget_after_a_slow_source() {
+    let mut faults = [Fault::None; 6];
+    faults[2] = Fault::SlowLookup;
+    let fixture = Fixture::parallel(faults, false).await;
+    let digest = put(MOVES).digest.unwrap();
+    let missing = timeout_at(
+        Instant::now() + Duration::from_secs(5),
+        fixture.missing(std::slice::from_ref(&digest)),
+    )
+    .await
+    .expect("both placements fit in the lookup budget")
+    .unwrap();
+    assert!(missing.is_empty());
+    fixture.check_unordered_visits(|member| Visit::Lookup(member, vec![digest.clone()]));
+    fixture.finish(vec![]).await;
+}
+
+#[tokio::test]
+async fn quorum_write_status_uses_remaining_lookup_budget_after_a_slow_source() {
+    let mut faults = [Fault::None; 6];
+    faults[2] = Fault::SlowLookup;
+    let mut fixture = Fixture::parallel(faults, false).await;
+    let mut client = fixture.bytestream().await;
+    let frame = upload_frame(MOVES);
+    let status = QueryWriteStatusRequest {
+        resource_name: frame.resource_name,
+    };
+    let reply = timeout_at(
+        Instant::now() + Duration::from_secs(5),
+        client.query_write_status(status.clone()),
+    )
+    .await
+    .expect("both placements fit in the write status budget")
+    .unwrap()
+    .into_inner();
+    assert!(reply.complete);
+    assert_eq!(reply.committed_size, frame.data.len() as i64);
+    fixture.check_unordered_visits(|member| Visit::Status(member, status.resource_name.clone()));
+    fixture.finish(vec![]).await;
+}
+
+#[tokio::test]
+async fn quorum_status_and_presence_do_not_confirm_old_only_bytes_during_copy() {
+    let mut fixture = Fixture::start_with(true, Fault::None, (5, Fault::None)).await;
+    let mut client = fixture.bytestream().await;
+    let moving = put(MOVES).digest.unwrap();
+    let status = QueryWriteStatusRequest {
+        resource_name: upload_frame(MOVES).resource_name,
+    };
+    let visits = || {
+        (0..6)
+            .map(|i| Visit::Lookup(i, vec![moving.clone()]))
+            .chain((0..6).map(|i| Visit::Status(i, status.resource_name.clone())))
+            .collect()
+    };
+
+    fixture.proof.lock().unwrap()[1] = Proof::Missing;
+    assert_eq!(
+        fixture
+            .missing(std::slice::from_ref(&moving))
+            .await
+            .unwrap()
+            .as_slice(),
+        std::slice::from_ref(&moving)
+    );
+    let error = client.query_write_status(status.clone()).await.unwrap_err();
+    assert_eq!(error.code(), Code::NotFound);
+    fixture.check_visits(visits());
+
+    fixture.proof.lock().unwrap()[1] = Proof::Complete;
+    assert!(
+        fixture
+            .missing(std::slice::from_ref(&moving))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let response = client
+        .query_write_status(status.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(response.complete);
+    assert_eq!(response.committed_size, moving.size_bytes);
+
+    fixture.check_debt(&[]);
+    fixture.finish(visits()).await;
 }

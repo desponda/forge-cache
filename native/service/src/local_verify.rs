@@ -29,7 +29,7 @@ impl ContentVerifier for Verifier {
             .next()
             .ok_or_else(|| Status::failed_precondition("expected a pinned verification request"))?;
         if pin.as_encoded_bytes() != self.identity.as_bytes() || pins.next().is_some() {
-            return Err(Status::unavailable("wrong storage member"));
+            return Err(Status::unavailable(crate::incoming::WRONG_MEMBER));
         }
         let invalid_identity =
             || Status::failed_precondition("invalid verification owner identity");
