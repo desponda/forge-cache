@@ -27,6 +27,7 @@ const CAP: u64 = 192 << 20;
 const START: Duration = Duration::from_secs(10);
 const CLIENT: Duration = Duration::from_secs(120);
 const STOP: Duration = Duration::from_secs(5);
+const REAP: Duration = Duration::from_secs(1);
 const NAMES: [&str; 2] = ["baseline", "candidate"];
 
 #[derive(Clone, Copy)]
@@ -203,14 +204,29 @@ async fn replay(options: &Options, binary: usize, folder: &Path, sequence: &str)
         sequence,
     ]);
     let mut client = Process::start(&mut client_command, folder)?;
-    let output = timeout(CLIENT, client.wait()).await;
-    drop(client);
+    let output: Result<String> = timeout(CLIENT, client.wait())
+        .await
+        .map_err(|_| "rpc-replay command deadline".into())
+        .and_then(|result| result.map_err(Into::into));
+    let client_reaped = client.stop(REAP);
     // Attempt normal shutdown even when the client fails. Stop both children
     // before returning any evidence or opening this directory again.
     let stopped = shutdown(&mut owner).await;
-    let output = output.map_err(|_| "rpc-replay command deadline")??;
-    stopped?;
-    receipt::parse(&output, sequence, options.ticks)
+    let owner_reaped = owner.stop(REAP);
+    let mut result = output.and_then(|output| {
+        stopped?;
+        receipt::parse(&output, sequence, options.ticks)
+    });
+    for error in [client_reaped.err(), owner_reaped.err()]
+        .into_iter()
+        .flatten()
+    {
+        result = Err(match result {
+            Ok(_) => error.into(),
+            Err(previous) => format!("{previous}\n{error}").into(),
+        });
+    }
+    result
 }
 
 async fn run_matrix(options: &Options) -> Result<()> {
