@@ -12,6 +12,8 @@ FORGE_INVENTORY_PORT=9093 forge-service cluster "$ACTION_DIR" 9092 9101,9102,910
 curl --fail --silent --show-error http://127.0.0.1:9093/metrics
 ```
 
+With [router RAM](ROUTER_RAM.md) enabled, the same report includes [RAM metrics](RAM_METRICS.md) once per process. A resident hit increments the RAM counter without selecting an owner. With RAM disabled, the mirror report is unchanged.
+
 Use the router's printed address in the scrape URL. The HTTP Host must match the address, omitting the port when it is 80. Any process with access to the host's loopback listener can scrape it. The listener accepts only origin-form `GET /metrics` and rejects requests with an Origin header. It allows four active connections, caps the HTTP/1 header buffer at 8 KiB and the response body at 16 KiB, closes each connection after one request, and terminates stalled connections after five seconds. These caps are separate from the router's REAPI limits.
 
 For a shared catalog, use the acknowledgement policy recorded at enrollment.

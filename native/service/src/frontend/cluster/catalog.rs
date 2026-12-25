@@ -101,8 +101,19 @@ struct Policy {
 }
 
 fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
-    if role != Role::Router && std::env::var_os("FORGE_INVENTORY_PORT").is_some() {
-        return Err("FORGE_INVENTORY_PORT requires a serving quorum router".into());
+    if role != Role::Router {
+        if std::env::var_os("FORGE_INVENTORY_PORT").is_some() {
+            return Err("FORGE_INVENTORY_PORT requires a serving quorum router".into());
+        }
+        for name in [
+            "FORGE_FRONTEND_RAM_BYTES",
+            "FORGE_FRONTEND_RAM_ADMISSION",
+            "FORGE_FRONTEND_RAM_COALESCE",
+        ] {
+            if std::env::var_os(name).is_some() {
+                return Err(format!("{name} requires a serving quorum router").into());
+            }
+        }
     }
     let two_copy = match crate::limit("FORGE_MIRROR_ACKS", 3)? {
         2 => true,
@@ -110,6 +121,7 @@ fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
         _ => return Err("quorum routers require two or three mirror acknowledgements".into()),
     };
     for name in [
+        "FORGE_FRONTEND_METRICS_PORT",
         "FORGE_RETENTION",
         "FORGE_TRACK_OWNERS",
         "FORGE_SHARE_READS",
@@ -190,6 +202,7 @@ pub(crate) async fn run(file: &str, port: u16) -> Result<(), Box<dyn Error>> {
     let mut catalog = Catalog::new(&config)?;
     catalog.listener = addr.port();
     let inventory = super::metrics_listener().await?;
+    let ram = super::super::ram::Cache::from_env(inventory.is_some())?;
     if let Some(listener) = &inventory {
         let port = listener.local_addr()?.port();
         config.validate(port)?;
@@ -197,15 +210,14 @@ pub(crate) async fn run(file: &str, port: u16) -> Result<(), Box<dyn Error>> {
     }
     catalog.client.check_membership().await?;
     catalog.ready().await?;
-    let router = base_router(Arc::new(catalog))?;
+    let mut router = base_router(Arc::new(catalog))?;
+    router.ram = ram.clone();
     router.routed()?;
     if let Some(inventory) = inventory {
         let metrics = router.metrics.clone().expect("configured quorum listener");
         println!("{addr} inventory={}", inventory.local_addr()?);
         tokio::spawn(super::super::metrics_http::serve(inventory, move |out| {
-            metrics
-                .render(out)
-                .map_err(|_| hyper::StatusCode::INTERNAL_SERVER_ERROR)
+            metrics.render_with_ram(ram.as_deref(), out)
         }));
     } else {
         println!("{addr}");
@@ -229,6 +241,7 @@ fn base_router(catalog: Arc<Catalog>) -> Result<Cluster, Box<dyn Error>> {
         tolerate_one: config.two_copy,
         early_fallback: false,
         local_verify: catalog.local_verify,
+        ram: None,
         proofs: Arc::default(),
         waves: None,
         rotation: Arc::new(rotation::Rotation::new(peers.len())),

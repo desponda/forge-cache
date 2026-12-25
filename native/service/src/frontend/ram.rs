@@ -119,6 +119,18 @@ impl Drop for FillAttempt<'_> {
 }
 
 impl Cache {
+    pub(super) fn from_env(
+        observed: bool,
+    ) -> Result<Option<Arc<Self>>, Box<dyn std::error::Error>> {
+        let admission =
+            Admission::parse(std::env::var_os("FORGE_FRONTEND_RAM_ADMISSION").as_deref())?;
+        Ok(Self::configured(
+            crate::limit("FORGE_FRONTEND_RAM_BYTES", 0)?,
+            admission,
+            observed,
+        )?)
+    }
+
     pub(super) fn configured(
         capacity: u64,
         admission: Admission,
@@ -153,8 +165,12 @@ impl Cache {
     }
 
     pub(super) fn get(&self, range: &ReadRange) -> Option<Bytes> {
+        self.lookup((range.key, range.size))
+    }
+
+    pub(super) fn lookup(&self, key: Key) -> Option<Bytes> {
         let mut clock = self.0.lock().unwrap();
-        let result = clock.get((range.key, range.size));
+        let result = clock.get(key);
         if let Some(counts) = &mut clock.counts {
             let counter = if result.is_some() {
                 &mut counts.hits
@@ -180,6 +196,41 @@ impl Cache {
             && range.end == range.size
             && range.size <= MAX_OBJECT
             && range.size <= self.0.lock().unwrap().capacity as u64
+    }
+
+    // A decoded BatchReadBlobs item may be a short slice of a large response.
+    // Keep only the verified item's own bytes, copied outside the clock lock.
+    // A first observation under second-hit admission needs no allocation.
+    pub(super) fn admit_batch(&self, key: Key, data: &Bytes) {
+        if key.1 > MAX_OBJECT || data.len() as u64 != key.1 {
+            return;
+        }
+        {
+            let mut clock = self.0.lock().unwrap();
+            if data.len() > clock.capacity {
+                return;
+            }
+            clock.verified();
+            if clock.get(key).is_some() || !clock.promote(key) {
+                return;
+            }
+        }
+        let owned = Bytes::copy_from_slice(data);
+        let mut clock = self.0.lock().unwrap();
+        // A concurrent stream or batch may have published the same object.
+        if !clock.index.contains_key(&key) {
+            clock.retain(key, owned);
+        }
+    }
+
+    pub(super) fn fail_batch(&self, key: Key) {
+        let mut clock = self.0.lock().unwrap();
+        if key.1 <= MAX_OBJECT
+            && key.1 <= clock.capacity as u64
+            && let Some(counts) = &mut clock.counts
+        {
+            counts.failures = counts.failures.saturating_add(1);
+        }
     }
 
     pub(super) fn coalesces(&self) -> bool {
@@ -263,7 +314,41 @@ impl Cache {
         range: &ReadRange,
         deadline: Instant,
     ) -> Result<Bytes, Status> {
+        self.fill_verified(range, deadline, Self::receive(input, range, deadline))
+            .await
+    }
+
+    // The cluster already checks the whole object and final RPC status. The
+    // single-upstream adapter does that work in receive() below. A cancelled
+    // or failed transfer never admits bytes or advances probation.
+    pub(super) async fn fill_verified(
+        &self,
+        range: &ReadRange,
+        deadline: Instant,
+        verified: impl Future<Output = Result<Vec<u8>, Status>>,
+    ) -> FillResult {
         let mut attempt = FillAttempt(Some(self));
+        let bytes = timeout_at(deadline, verified)
+            .await
+            .map_err(|_| Status::deadline_exceeded("read timed out"))??;
+        if bytes.len() as u64 != range.size || !self.can_fill(range) {
+            return Err(Status::data_loss("incomplete verified fill"));
+        }
+        let bytes = Bytes::from(bytes.into_boxed_slice());
+        let mut clock = self.0.lock().unwrap();
+        if Instant::now() >= deadline {
+            return Err(Status::deadline_exceeded("read timed out"));
+        }
+        clock.verified();
+        attempt.0 = None;
+        Ok(clock.insert((range.key, range.size), bytes))
+    }
+
+    async fn receive(
+        input: impl Future<Output = Result<Streaming<ReadResponse>, Status>>,
+        range: &ReadRange,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, Status> {
         let mut input = input.await?;
         let size = range.size as usize;
         let mut bytes = Vec::with_capacity(size);
@@ -284,19 +369,11 @@ impl Cache {
                 return Err(Status::deadline_exceeded("read timed out"));
             }
         }
+        super::completion::finish(&mut input).await?;
         if bytes.len() != size || <[u8; 32]>::from(hash.finalize()) != range.key {
             return Err(Status::data_loss("owner blob failed verification"));
         }
-        if Instant::now() >= deadline {
-            return Err(Status::deadline_exceeded("read timed out"));
-        }
-        let mut clock = self.0.lock().unwrap();
-        // Verification counts even when second-hit records only a probation marker.
-        if let Some(counts) = &mut clock.counts {
-            counts.verified_fills = counts.verified_fills.saturating_add(1);
-        }
-        attempt.0 = None;
-        Ok(clock.insert((range.key, range.size), bytes.into()))
+        Ok(bytes)
     }
 }
 
@@ -321,17 +398,35 @@ impl Clock {
         Some(entry.bytes.clone())
     }
 
+    fn verified(&mut self) {
+        // Count verified observations, including probation markers.
+        if let Some(counts) = &mut self.counts {
+            counts.verified_fills = counts.verified_fills.saturating_add(1);
+        }
+    }
+
+    fn promote(&mut self, key: Key) -> bool {
+        self.probation.as_mut().is_none_or(|p| p.admit(key))
+    }
+
     fn insert(&mut self, key: Key, bytes: Bytes) -> Bytes {
         // Keep any existing immutable resident when a verified fill completes.
         if let Some(data) = self.get(key) {
             return data;
         }
-        if self
-            .probation
-            .as_mut()
-            .is_some_and(|probation| !probation.admit(key))
+        if self.promote(key) {
+            self.retain(key, bytes.clone());
+        }
+        bytes
+    }
+
+    fn retain(&mut self, key: Key, bytes: Bytes) {
+        // A concurrent miss can record a probation marker while a batch
+        // copies bytes. It must not outlive the new resident's eviction.
+        if let Some(p) = &mut self.probation
+            && let Some(slot) = p.index.remove(&key)
         {
-            return bytes;
+            p.slots[slot] = None;
         }
         while self.used + bytes.len() > self.capacity || self.vacant.is_empty() {
             self.evict();
@@ -340,12 +435,11 @@ impl Clock {
         self.used += bytes.len();
         self.slots[slot] = Some(Entry {
             key,
-            bytes: bytes.clone(),
+            bytes,
             referenced: false,
         });
         self.index.insert(key, slot);
         self.occupied.push_back(slot);
-        bytes
     }
 
     fn evict(&mut self) {
