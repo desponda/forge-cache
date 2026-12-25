@@ -1,9 +1,15 @@
 //! Raw ByteStream acknowledgements after a complete pinned owner upload.
-use super::{Upload, replay_upload, write_channel};
+use super::{Cluster, Upload, VerifiedUpload, replay_upload, write_channel};
 use crate::{
+    Cache, Store,
     bytestream::FRAME,
     cas_dir::Dir,
-    frontend::{Frontend, owner::Owner, spool_lease::SpoolLease},
+    frontend::{
+        Frontend,
+        cluster::{Authority, Placement, live::Bridge, rotation},
+        owner::Owner,
+        spool_lease::SpoolLease,
+    },
     incoming::{REPLICA, member_header},
     wire::google::bytestream::{WriteRequest, WriteResponse},
 };
@@ -23,7 +29,10 @@ use std::{
     net::Ipv4Addr,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering::Relaxed},
+        atomic::{
+            AtomicUsize,
+            Ordering::{Relaxed, SeqCst},
+        },
     },
     time::Duration,
 };
@@ -180,6 +189,10 @@ struct Peer {
 
 impl Peer {
     async fn start(fixture: Arc<Fixture>, wire: Wire) -> Self {
+        Self::start_after(fixture, wire, Vec::new()).await
+    }
+
+    async fn start_after(fixture: Arc<Fixture>, wire: Wire, prior: Vec<Arc<Visits>>) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let visits = Arc::new(Visits::default());
@@ -191,6 +204,7 @@ impl Peer {
                 let (socket, _) = listener.accept().await.unwrap();
                 let fixture = fixture.clone();
                 let observed = observed.clone();
+                let prior = prior.clone();
                 connections.spawn(async move {
                     let _ = http2::Builder::new(TokioExecutor::new())
                         .serve_connection(
@@ -198,10 +212,15 @@ impl Peer {
                             service_fn(move |request| {
                                 let fixture = fixture.clone();
                                 let observed = observed.clone();
+                                let prior = prior.clone();
                                 async move {
                                     observed.calls.fetch_add(1, Relaxed);
+                                    assert!(
+                                        prior.iter().all(|peer| peer.complete.load(SeqCst) == 1),
+                                        "source dispatched before the destination triple finished"
+                                    );
                                     fixture.read_upload(request).await;
-                                    observed.complete.fetch_add(1, Relaxed);
+                                    observed.complete.fetch_add(1, SeqCst);
                                     // Real Write replies do not echo the replica pin.
                                     Ok::<_, Infallible>(response(wire))
                                 }
@@ -337,4 +356,116 @@ async fn buffered_write_requires_unambiguous_owner_completion() {
 #[tokio::test]
 async fn sealed_replay_requires_unambiguous_owner_completion() {
     exercise(Sender::Replay).await;
+}
+
+#[tokio::test]
+async fn sealed_live_upload_stages_before_source_and_fails_closed_on_bad_target() {
+    let base = Placement::initial(1).unwrap();
+    let next = Arc::new(base.append(1).unwrap());
+    let base = Arc::new(base);
+    let mut fixture = Fixture::new();
+    for variant in 0..=u8::MAX {
+        fixture.data[0] = variant;
+        let digest = Sha256::digest(&fixture.data);
+        fixture.resource = format!("uploads/ack-fixture/blobs/{digest:x}/{LEN}");
+        fixture.digest = digest.into();
+        if next.route(&fixture.digest) == 1 {
+            break;
+        }
+    }
+    assert_eq!(base.route(&fixture.digest), 0);
+    assert_eq!(next.route(&fixture.digest), 1);
+    let fixture = Arc::new(fixture);
+    let scratch = Dir::new();
+    let dir = Dir::new();
+    let lease = SpoolLease::open(&scratch.0, 1, LEN as u64).unwrap();
+    let actions = Authority::Local(Cache::new(Store::open(&dir.0, 4096, 8, 16).unwrap()));
+
+    for wire in [Wire::Clean, Wire::LateError] {
+        let destination = [
+            Peer::start(fixture.clone(), Wire::Clean).await,
+            Peer::start(fixture.clone(), Wire::Clean).await,
+            Peer::start(fixture.clone(), wire).await,
+        ];
+        let prior: Vec<_> = destination.iter().map(|peer| peer.visits.clone()).collect();
+        let source = [
+            Peer::start_after(fixture.clone(), Wire::Clean, prior.clone()).await,
+            Peer::start_after(fixture.clone(), Wire::Clean, prior.clone()).await,
+            Peer::start_after(fixture.clone(), Wire::Clean, prior).await,
+        ];
+        let mut current = Cluster {
+            staging: None,
+            spool: Some(lease.clone()),
+            shards: Arc::new(vec![source.each_ref().map(|peer| peer.frontend.clone())]),
+            actions: actions.clone(),
+            debt: None,
+            tolerate_one: false,
+            early_fallback: false,
+            local_verify: false,
+            ram: None,
+            proofs: Arc::default(),
+            waves: None,
+            rotation: Arc::new(rotation::Rotation::new(1)),
+            placement: base.clone(),
+            metrics: None,
+        };
+        current.staging = Some(Bridge::new(Cluster {
+            shards: Arc::new(vec![
+                current.shards[0].clone(),
+                destination.each_ref().map(|peer| peer.frontend.clone()),
+            ]),
+            rotation: Arc::new(rotation::Rotation::new(2)),
+            placement: next.clone(),
+            ..current.clone()
+        }));
+        let transfer = source[0].frontend.transfers.clone();
+        let upload = || VerifiedUpload::Sealed {
+            spool: lease
+                .create(LEN as u64)
+                .unwrap()
+                .append(0, &fixture.data)
+                .unwrap()
+                .seal(fixture.digest)
+                .unwrap(),
+            transfer: Arc::new(transfer.clone().try_acquire_owned().unwrap()),
+        };
+        let write = |route: Cluster| {
+            let payload = upload();
+            let fixture = fixture.clone();
+            async move {
+                timeout(
+                    WAIT,
+                    route.write_verified(fixture.digest, &fixture.resource, payload),
+                )
+                .await
+                .expect("sealed bridge deadline")
+            }
+        };
+        let result = write(current.clone()).await;
+        for peer in &destination {
+            peer.check().await;
+        }
+        if matches!(wire, Wire::LateError) {
+            assert_eq!(result.unwrap_err().code(), Code::DataLoss);
+            assert!(
+                source
+                    .iter()
+                    .all(|peer| peer.visits.calls.load(Relaxed) == 0)
+            );
+            // Once an independent coordinator aborts, a fresh request on
+            // the original route can use the same caller and spool budget.
+            current.staging = None;
+            assert_eq!(
+                write(current).await.unwrap().into_inner().committed_size,
+                LEN as i64
+            );
+        } else {
+            assert_eq!(result.unwrap().into_inner().committed_size, LEN as i64);
+        }
+        for peer in &source {
+            peer.check().await;
+        }
+        assert_eq!(transfer.available_permits(), 1);
+        assert!(lease.reserve(LEN as u64).is_ok());
+    }
 }

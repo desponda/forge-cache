@@ -1,5 +1,5 @@
 use super::{
-    Cluster, WaveKind,
+    Authority, Cluster, WaveKind,
     cas::{check_live_write_time, live_lookup, live_write},
     ranges::Plan,
 };
@@ -8,6 +8,7 @@ use crate::frontend::{
     Frontend, OWNER_TIMEOUT,
     completion::{self, after_evidence},
     forward_until, ram,
+    spool_lease::SpoolFile,
     stream::{Upload, frames, owner_write_status},
 };
 use crate::wire::google::bytestream::{
@@ -35,6 +36,24 @@ pub(super) mod replay_upload;
 mod spool_pressure;
 #[cfg(test)]
 mod status_tests;
+
+#[derive(Clone)]
+enum VerifiedUpload {
+    Buffered(Arc<Upload>),
+    Sealed {
+        spool: Arc<SpoolFile>,
+        transfer: Arc<OwnedSemaphorePermit>,
+    },
+}
+
+impl VerifiedUpload {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Buffered(payload) => payload.bytes.len() as u64,
+            Self::Sealed { spool, .. } => spool.len(),
+        }
+    }
+}
 
 enum ReadAttempt {
     Verified,
@@ -326,11 +345,22 @@ impl Cluster {
         &self,
         key: [u8; 32],
         name: &str,
-        payload: Arc<Upload>,
+        payload: VerifiedUpload,
         until: Option<Instant>,
     ) -> Result<bool, Status> {
         check_live_write_time(until)?;
         let group = self.shard(&key);
+        let payload = match payload {
+            VerifiedUpload::Buffered(payload) => payload,
+            VerifiedUpload::Sealed { spool, transfer } => {
+                let until = until.ok_or_else(|| Status::internal("missing replay deadline"))?;
+                self.mirror_wave(group, WaveKind::Upload, async move |channel| {
+                    replay_upload::send(channel, name, spool.clone(), transfer.clone(), until).await
+                })
+                .await?;
+                return Ok(false);
+            }
+        };
         let name = name.to_owned();
         let size = payload.bytes.len() as u64;
         let acknowledgements = self
@@ -352,6 +382,67 @@ impl Cluster {
             return Ok(self.catalog().is_some());
         }
         Ok(false)
+    }
+
+    async fn write_verified(
+        &self,
+        key: [u8; 32],
+        name: &str,
+        payload: VerifiedUpload,
+    ) -> Result<Response<WriteResponse>, Status> {
+        let sealed = matches!(&payload, VerifiedUpload::Sealed { .. });
+        if sealed && (self.tolerate_one || !matches!(&self.actions, Authority::Local(_))) {
+            return Err(Status::failed_precondition(
+                "sealed uploads require a strict local authority",
+            ));
+        }
+        let size = payload.len();
+        let receipt = [(key, size)];
+        let publication = if let Some(catalog) = self.catalog()
+            && !catalog.preflight(&receipt).await?.is_empty()
+        {
+            Some(catalog)
+        } else {
+            None
+        };
+        // Select placement after verification. The live authority's outer
+        // handler holds its route and writer guard through both waves.
+        let (view, revision) = self.routed()?;
+        let route = view.as_ref();
+        let replay_deadline = sealed.then(|| Instant::now() + OWNER_TIMEOUT);
+        let (recorded, writer, revision) = if let Some(target) = route.destination()
+            && target.shard(&key) != route.shard(&key)
+        {
+            let until = replay_deadline.unwrap_or_else(|| Instant::now() + PEER_TIMEOUT);
+            live_write(until, async {
+                // Per-peer deadlines retain observed failures from a wave
+                // while leaving the source enough time after a permitted abort.
+                let end = route.destination_deadline(until);
+                let staged = route.resolve_destination(
+                    target
+                        .write_upload(key, name, payload.clone(), Some(end))
+                        .await,
+                );
+                let (writer, revision) = self.after_destination(route, revision, staged).await?;
+                let recorded = writer.write_upload(key, name, payload, Some(until)).await?;
+                Ok((recorded, writer, revision))
+            })
+            .await?
+        } else {
+            let recorded = route
+                .write_upload(key, name, payload, replay_deadline)
+                .await?;
+            (recorded, std::borrow::Cow::Borrowed(route), revision)
+        };
+        // The degraded path already published the receipt atomically
+        // with the ticket. Do not repeat that metadata operation.
+        if !recorded && let Some(catalog) = publication {
+            self.publish_routed(catalog, &writer, revision, &receipt)
+                .await?;
+        }
+        Ok(Response::new(WriteResponse {
+            committed_size: size as i64,
+        }))
     }
 
     async fn read_candidate(
@@ -608,17 +699,16 @@ impl ByteStream for Cluster {
             match input {
                 RouterUpload::Buffered(key, name, bytes) => ((key, name, bytes), permit),
                 RouterUpload::Sealed(key, name, spool) => {
-                    // Only fixed strict placements have spool support.
-                    // Replicas share one verified file and one deadline.
-                    let transfer = Arc::new(permit);
-                    let committed_size = spool.len() as i64;
-                    let until = Instant::now() + OWNER_TIMEOUT;
-                    self.mirror_wave(self.shard(&key), WaveKind::Upload, async move |channel| {
-                        replay_upload::send(channel, &name, spool.clone(), transfer.clone(), until)
-                            .await
-                    })
-                    .await?;
-                    return Ok(Response::new(WriteResponse { committed_size }));
+                    return self
+                        .write_verified(
+                            key,
+                            &name,
+                            VerifiedUpload::Sealed {
+                                spool,
+                                transfer: Arc::new(permit),
+                            },
+                        )
+                        .await;
                 }
             }
         } else {
@@ -634,55 +724,15 @@ impl ByteStream for Cluster {
         if <[u8; 32]>::from(hash.finalize()) != key {
             return Err(Status::invalid_argument("upload digest mismatch"));
         }
-        let committed_size = bytes.len() as i64;
-        let receipt = [(key, committed_size as u64)];
-        let publication = if let Some(catalog) = self.catalog()
-            && !catalog.preflight(&receipt).await?.is_empty()
-        {
-            Some(catalog)
-        } else {
-            None
-        };
-        let payload = Arc::new(Upload {
-            bytes,
-            _transfer: permit,
-        });
-        let (view, revision) = self.routed()?;
-        let route = view.as_ref();
-        // Both placements share the same upload and its transfer lease.
-        // A target failure may use the original quorum only after rollback wins.
-        let (recorded, writer, revision) = if let Some(target) = route.destination()
-            && target.shard(&key) != route.shard(&key)
-        {
-            let until = Instant::now() + PEER_TIMEOUT;
-            live_write(until, async {
-                // Time each peer against one midpoint. Timing out the
-                // whole wave can discard a completed integrity failure
-                // while a different destination is still silent.
-                let end = route.destination_deadline(until);
-                let staged = route.resolve_destination(
-                    target
-                        .write_upload(key, &name, Arc::clone(&payload), Some(end))
-                        .await,
-                );
-                let (writer, revision) = self.after_destination(route, revision, staged).await?;
-                let recorded = writer
-                    .write_upload(key, &name, payload, Some(until))
-                    .await?;
-                Ok((recorded, writer, revision))
-            })
-            .await?
-        } else {
-            let recorded = route.write_upload(key, &name, payload, None).await?;
-            (recorded, std::borrow::Cow::Borrowed(route), revision)
-        };
-        // The degraded path already published the receipt atomically
-        // with the ticket. Do not repeat that metadata operation.
-        if !recorded && let Some(catalog) = publication {
-            self.publish_routed(catalog, &writer, revision, &receipt)
-                .await?;
-        }
-        Ok(Response::new(WriteResponse { committed_size }))
+        self.write_verified(
+            key,
+            &name,
+            VerifiedUpload::Buffered(Arc::new(Upload {
+                bytes,
+                _transfer: permit,
+            })),
+        )
+        .await
     }
 
     async fn query_write_status(

@@ -41,14 +41,19 @@ enum Wire {
 }
 
 fn query() -> QueryWriteStatusRequest {
+    large_query(SIZE, [0xa3; 32])
+}
+
+fn large_query(size: i64, key: [u8; 32]) -> QueryWriteStatusRequest {
+    let digest = sha2::digest::Output::<Sha256>::from(key);
     QueryWriteStatusRequest {
-        resource_name: format!("uploads/recovery-proof/blobs/{}/{SIZE}", "a3".repeat(32)),
+        resource_name: format!("uploads/recovery-proof/blobs/{digest:x}/{size}"),
     }
 }
 
-fn frame(complete: bool) -> Frame<Bytes> {
+fn frame(complete: bool, size: i64) -> Frame<Bytes> {
     let payload = QueryWriteStatusResponse {
-        committed_size: if complete { SIZE } else { 7 },
+        committed_size: if complete { size } else { 7 },
         complete,
     }
     .encode_to_vec();
@@ -58,15 +63,18 @@ fn frame(complete: bool) -> Frame<Bytes> {
     Frame::data(bytes.into())
 }
 
-fn reply(wire: Wire) -> HttpResponse<Body> {
+fn reply(wire: Wire, size: i64) -> HttpResponse<Body> {
     match wire {
         Wire::Missing => return Status::not_found("owner has no upload").into_http(),
         Wire::Unavailable => return Status::unavailable("fixture owner unavailable").into_http(),
         _ => {}
     }
-    let mut frames = vec![Ok::<_, Infallible>(frame(!matches!(wire, Wire::Partial)))];
+    let mut frames = vec![Ok::<_, Infallible>(frame(
+        !matches!(wire, Wire::Partial),
+        size,
+    ))];
     if matches!(wire, Wire::ExtraPartial) {
-        frames.push(Ok(frame(false)));
+        frames.push(Ok(frame(false, size)));
     }
     let mut trailers = HeaderMap::new();
     let status = match wire {
@@ -93,6 +101,10 @@ struct Peer {
 
 impl Peer {
     async fn start(id: u8, wire: Wire) -> Self {
+        Self::expecting(id, wire, query(), SIZE).await
+    }
+
+    async fn expecting(id: u8, wire: Wire, query: QueryWriteStatusRequest, size: i64) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let pin = member_header(&[id; 32]);
@@ -107,6 +119,7 @@ impl Peer {
                     service_fn(move |request: HttpRequest<hyper::body::Incoming>| {
                         let observed = observed.clone();
                         let expected = expected.clone();
+                        let query = query.clone();
                         async move {
                             assert_eq!(request.method(), Method::POST);
                             assert_eq!(request.uri().path(), PATH);
@@ -125,9 +138,9 @@ impl Peer {
                                 u32::from_be_bytes(header[1..].try_into().unwrap()) as usize,
                                 payload.len()
                             );
-                            assert_eq!(QueryWriteStatusRequest::decode(payload).unwrap(), query());
+                            assert_eq!(QueryWriteStatusRequest::decode(payload).unwrap(), query);
                             assert_eq!(observed.fetch_add(1, Relaxed), 0);
-                            Ok::<_, Infallible>(reply(wire))
+                            Ok::<_, Infallible>(reply(wire, size))
                         }
                     }),
                 )
@@ -247,5 +260,93 @@ async fn cluster_recovery_never_omits_or_accepts_a_contradicted_status() {
                 ),
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn large_query_requires_both_placements_during_handoff() {
+    use crate::frontend::cluster::live::Bridge;
+
+    let base = Arc::new(Placement::initial(1).unwrap());
+    let next = Arc::new(base.append(1).unwrap());
+    let key = (0..=u16::MAX)
+        .map(|bucket| {
+            let mut key = [0; 32];
+            key[..2].copy_from_slice(&bucket.to_le_bytes());
+            key
+        })
+        .find(|key| next.route(key) == 1)
+        .unwrap();
+    let size = OBJECT_LIMIT as i64 + 1;
+    let request = large_query(size, key);
+    let dir = Dir::new();
+    let actions = Authority::Local(Cache::new(Store::open(&dir.0, 4096, 8, 16).unwrap()));
+
+    for (after_cutover, pending) in [
+        (false, Wire::Missing),
+        (false, Wire::Complete),
+        (true, Wire::Complete),
+    ] {
+        let old = [
+            Peer::expecting(1, Wire::Complete, request.clone(), size).await,
+            Peer::expecting(2, Wire::Complete, request.clone(), size).await,
+            Peer::expecting(3, Wire::Complete, request.clone(), size).await,
+        ];
+        let added = [
+            Peer::expecting(4, pending, request.clone(), size).await,
+            Peer::expecting(5, Wire::Complete, request.clone(), size).await,
+            Peer::expecting(6, Wire::Complete, request.clone(), size).await,
+        ];
+        let mut source = Cluster {
+            staging: None,
+            spool: None,
+            shards: Arc::new(vec![old.each_ref().map(|peer| peer.frontend.clone())]),
+            actions: actions.clone(),
+            debt: None,
+            tolerate_one: false,
+            early_fallback: false,
+            local_verify: false,
+            ram: None,
+            proofs: Arc::default(),
+            waves: None,
+            rotation: Arc::new(rotation::Rotation::new(1)),
+            placement: base.clone(),
+            metrics: None,
+        };
+        let target = Cluster {
+            shards: Arc::new(vec![
+                source.shards[0].clone(),
+                added.each_ref().map(|peer| peer.frontend.clone()),
+            ]),
+            rotation: Arc::new(rotation::Rotation::new(2)),
+            placement: next.clone(),
+            ..source.clone()
+        };
+        let route = if after_cutover {
+            target
+        } else {
+            source.staging = Some(Bridge::new(target));
+            source
+        };
+        let result = timeout(
+            WAIT,
+            route.query_write_status(Request::new(request.clone())),
+        )
+        .await
+        .expect("large status deadline");
+        if matches!(pending, Wire::Missing) {
+            assert_eq!(result.unwrap_err().code(), Code::NotFound);
+            assert_eq!(added[0].calls.load(Relaxed), 1);
+        } else {
+            let reply = result.unwrap().into_inner();
+            assert!(reply.complete);
+            assert_eq!(reply.committed_size, size);
+            assert!(added.iter().all(|peer| peer.calls.load(Relaxed) == 1));
+        }
+        let expected_old = usize::from(!after_cutover);
+        assert!(
+            old.iter()
+                .all(|peer| peer.calls.load(Relaxed) == expected_old)
+        );
     }
 }
