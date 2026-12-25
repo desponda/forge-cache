@@ -43,6 +43,8 @@ Use [the live expansion procedure](LIVE_GROWTH.md) for a local strict router wit
 
 Keep the old owner stopped during maintenance. In particular, avoid force-deleting a pod whose node is unreachable. Establish that the writer is dead and the volume fenced before replacement. [Kubernetes StatefulSet pod identity and force deletion](https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/)
 
+To rehearse pod replacement and claim retention with synthetic blobs, use the [offline K3s lab](K3S_REOPEN.md#single-node-chart-reopen) only in its disposable guests. Its offline verifier compares the original and replacement pod identities, the PVC and PV binding, and the reported exact-byte checks. For an operator-managed release, record the intended binding independently and verify known output bytes before bringing clients back.
+
 ## Inventory and metrics
 
 Set `inventory.enabled: true` to bind an HTTP listener on `127.0.0.1:9093` inside the pod. A custom `inventory.port` accepts 1024–65535 except 9092. Use the configured port as the remote port in the tunnel. The dashboard is at `/`, paged inventory at `/api/inventory`, and Prometheus text at `/metrics`. With retention off, set `inventory.trackOwners: true` to enable `/api/ownership?hash=<sha256>`. Retention enables ownership internally when it runs with inventory.
