@@ -225,3 +225,65 @@ fn fallback_first_dispatcher_returns_before_second_admission_finishes() {
 fn fallback_first_follower_returns_before_second_admission_finishes() {
     check_fallback(false);
 }
+
+#[test]
+fn fallback_suffix_keeps_independent_turns_after_cancellation_and_new_arrival() {
+    let dir = Dir::new();
+    let mut owner = Store::open(&dir.0, CAPACITY, 8, 8).unwrap();
+    owner.put(Sha256::digest(FIRST).into(), FIRST).unwrap();
+    let store = RwLock::new(Backend::from(owner));
+    let queue = Queue::default();
+    let abandoned = b"cancelled while the suffix is in the FIFO";
+    let last = b"last caller in the original fallback";
+    let newcomer = b"submitted after fallback selection";
+    let (_first_alive, mut first_reply) = enqueue(&queue, FIRST);
+    let (cancel, mut cancel_reply) = enqueue(&queue, abandoned);
+    let (_second_alive, mut second_reply) = enqueue(&queue, SECOND);
+    let (_last_alive, mut last_reply) = enqueue(&queue, last);
+
+    // The resident first item prevents grouping this prefix. Once it has
+    // replied, the still-fresh suffix would pass a second group check.
+    let prefix = queue.pending.lock().unwrap().jobs.drain(..).collect();
+    queue.dispatch(&mut store.write().unwrap(), prefix);
+    check_receipt(first_reply.try_recv().expect("first fallback receipt"));
+    assert_eq!(queue.stream_groups(), 0);
+    drop(cancel);
+    let (_newcomer_alive, mut newcomer_reply) = enqueue(&queue, newcomer);
+
+    check_receipt(queue.wait(&store, &mut second_reply));
+    assert_eq!(
+        cancel_reply.try_recv().unwrap().unwrap_err().code(),
+        tonic::Code::Cancelled
+    );
+    for reply in [&mut last_reply, &mut newcomer_reply] {
+        assert!(matches!(
+            reply.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+    assert_eq!(queue.stream_groups(), 0);
+    check_receipt(queue.wait(&store, &mut last_reply));
+    assert!(matches!(
+        newcomer_reply.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    check_receipt(queue.wait(&store, &mut newcomer_reply));
+    drop(store);
+
+    let reopened = Store::open_existing(&dir.0, CAPACITY, 8, 8).unwrap();
+    for data in [FIRST, SECOND, last, newcomer] {
+        assert_eq!(
+            reopened
+                .get(Sha256::digest(data).into(), data.len() as u64)
+                .unwrap()
+                .as_deref(),
+            Some(data)
+        );
+    }
+    assert!(
+        reopened
+            .get(Sha256::digest(abandoned).into(), abandoned.len() as u64)
+            .unwrap()
+            .is_none()
+    );
+}
