@@ -33,7 +33,7 @@ service=native/service/target/release/forge-service
 
 ## Machine-checkable CLI inventory
 
-The checker reads this JSON inventory, confirms each usage clause still appears in the Rust CLI usage text, and checks listed fixture evidence in the repository. `minArgs` and `maxArgs` count tokens following `forge-service`; `null` means the command accepts a bounded or unbounded tail.
+The checker discovers command names from the service usage text and uses this JSON inventory to validate argument counts and listed fixture evidence. A documented command whose inventory entry disappears fails the check. `minArgs` and `maxArgs` count tokens following `forge-service`; `null` means the command accepts a bounded or unbounded tail.
 
 ```json maintenance-cli-inventory
 {

@@ -17,7 +17,7 @@ use tonic::{
     transport::{Channel, Endpoint},
 };
 
-const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct Blob {
     pub(super) bytes: Vec<u8>,
@@ -62,11 +62,10 @@ fn request<T>(body: T) -> Request<T> {
 pub(super) struct Client(Channel);
 impl Client {
     pub(super) async fn connect(service: &Service) -> Result<Self> {
-        let channel = Endpoint::from_shared(format!("http://{}", service.ready.address))?
+        let endpoint = Endpoint::from_shared(format!("http://{}", service.ready.address))?
             .connect_timeout(RPC_TIMEOUT)
-            .timeout(RPC_TIMEOUT)
-            .connect()
-            .await?;
+            .timeout(RPC_TIMEOUT);
+        let channel = tokio::time::timeout(RPC_TIMEOUT, endpoint.connect()).await??;
         Ok(Self(channel))
     }
 
@@ -74,22 +73,26 @@ impl Client {
         &self,
         blobs: &[&Blob],
     ) -> std::result::Result<Vec<api::batch_update_blobs_response::Response>, Status> {
-        Ok(ContentAddressableStorageClient::new(self.0.clone())
-            .batch_update_blobs(request(api::BatchUpdateBlobsRequest {
-                digest_function: 1,
-                requests: blobs
-                    .iter()
-                    .map(|blob| api::batch_update_blobs_request::Request {
-                        digest: Some(blob.digest.clone()),
-                        data: blob.bytes.clone(),
-                        ..Default::default()
-                    })
-                    .collect(),
-                ..Default::default()
-            }))
-            .await?
-            .into_inner()
-            .responses)
+        Ok(rpc_deadline(
+            RPC_TIMEOUT,
+            ContentAddressableStorageClient::new(self.0.clone()).batch_update_blobs(request(
+                api::BatchUpdateBlobsRequest {
+                    digest_function: 1,
+                    requests: blobs
+                        .iter()
+                        .map(|blob| api::batch_update_blobs_request::Request {
+                            digest: Some(blob.digest.clone()),
+                            data: blob.bytes.clone(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+            )),
+        )
+        .await?
+        .into_inner()
+        .responses)
     }
 
     pub(super) async fn put(&self, blobs: &[&Blob]) -> Result<()> {
@@ -115,27 +118,31 @@ impl Client {
             .chain(absent)
             .map(|blob| blob.digest.clone())
             .collect();
-        let missing = client
-            .find_missing_blobs(request(api::FindMissingBlobsRequest {
+        let missing = rpc_deadline(
+            RPC_TIMEOUT,
+            client.find_missing_blobs(request(api::FindMissingBlobsRequest {
                 digest_function: 1,
                 blob_digests: digests.clone(),
                 ..Default::default()
-            }))
-            .await?
-            .into_inner()
-            .missing_blob_digests;
+            })),
+        )
+        .await?
+        .into_inner()
+        .missing_blob_digests;
         if !missing.iter().eq(absent.iter().map(|blob| &blob.digest)) {
             return Err(format!("unexpected missing digests: {missing:?}").into());
         }
-        let replies = client
-            .batch_read_blobs(request(api::BatchReadBlobsRequest {
+        let replies = rpc_deadline(
+            RPC_TIMEOUT,
+            client.batch_read_blobs(request(api::BatchReadBlobsRequest {
                 digest_function: 1,
                 digests,
                 ..Default::default()
-            }))
-            .await?
-            .into_inner()
-            .responses;
+            })),
+        )
+        .await?
+        .into_inner()
+        .responses;
         if replies.len() != present.len() + absent.len() {
             return Err("wrong number of CAS read results".into());
         }
@@ -157,30 +164,38 @@ impl Client {
     }
 
     pub(super) async fn write(&self, blob: &Blob) -> std::result::Result<i64, Status> {
-        Ok(ByteStreamClient::new(self.0.clone())
-            .write(request(tokio_stream::iter([WriteRequest {
-                resource_name: blob.upload_name("space-test"),
-                data: blob.bytes.clone(),
-                finish_write: true,
-                ..Default::default()
-            }])))
-            .await?
-            .into_inner()
-            .committed_size)
+        Ok(rpc_deadline(
+            RPC_TIMEOUT,
+            ByteStreamClient::new(self.0.clone()).write(request(tokio_stream::iter([
+                WriteRequest {
+                    resource_name: blob.upload_name("space-test"),
+                    data: blob.bytes.clone(),
+                    finish_write: true,
+                    ..Default::default()
+                },
+            ]))),
+        )
+        .await?
+        .into_inner()
+        .committed_size)
     }
 
     pub(super) async fn action(
         &self,
         key: &api::Digest,
     ) -> std::result::Result<api::ActionResult, Status> {
-        Ok(ActionCacheClient::new(self.0.clone())
-            .get_action_result(request(api::GetActionResultRequest {
-                action_digest: Some(key.clone()),
-                digest_function: 1,
-                ..Default::default()
-            }))
-            .await?
-            .into_inner())
+        Ok(rpc_deadline(
+            RPC_TIMEOUT,
+            ActionCacheClient::new(self.0.clone()).get_action_result(request(
+                api::GetActionResultRequest {
+                    action_digest: Some(key.clone()),
+                    digest_function: 1,
+                    ..Default::default()
+                },
+            )),
+        )
+        .await?
+        .into_inner())
     }
 
     pub(super) async fn update(
@@ -188,14 +203,94 @@ impl Client {
         key: &api::Digest,
         result: &api::ActionResult,
     ) -> std::result::Result<api::ActionResult, Status> {
-        Ok(ActionCacheClient::new(self.0.clone())
-            .update_action_result(request(api::UpdateActionResultRequest {
-                action_digest: Some(key.clone()),
-                action_result: Some(result.clone()),
-                digest_function: 1,
-                ..Default::default()
-            }))
-            .await?
-            .into_inner())
+        Ok(rpc_deadline(
+            RPC_TIMEOUT,
+            ActionCacheClient::new(self.0.clone()).update_action_result(request(
+                api::UpdateActionResultRequest {
+                    action_digest: Some(key.clone()),
+                    action_result: Some(result.clone()),
+                    digest_function: 1,
+                    ..Default::default()
+                },
+            )),
+        )
+        .await?
+        .into_inner())
+    }
+}
+
+pub(crate) async fn rpc_deadline<T>(
+    limit: Duration,
+    call: impl std::future::Future<Output = std::result::Result<T, Status>>,
+) -> std::result::Result<T, Status> {
+    tokio::time::timeout(limit, call).await.map_err(|_| {
+        Status::deadline_exceeded("verifier RPC deadline before body and trailers completed")
+    })?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::StreamBody;
+    use hyper::{
+        Response,
+        body::{Bytes, Frame},
+        service::service_fn,
+    };
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use std::convert::Infallible;
+    use tokio::{io::duplex, time::timeout};
+    use tokio_stream::StreamExt;
+
+    #[tokio::test]
+    async fn complete_rpc_deadline_includes_data_and_trailers() {
+        for data_first in [false, true] {
+            let (client_io, server_io) = duplex(4096);
+            let server = tokio::spawn(async move {
+                hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(server_io),
+                        service_fn(move |_| async move {
+                            // A valid empty protobuf response frame may arrive, but
+                            // the peer never closes the body or sends grpc-status.
+                            let frame = data_first.then(|| {
+                                Ok::<_, Infallible>(Frame::data(Bytes::from_static(&[
+                                    0, 0, 0, 0, 0,
+                                ])))
+                            });
+                            let body = tokio_stream::iter(frame).chain(tokio_stream::pending());
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .header("content-type", "application/grpc")
+                                    .body(StreamBody::new(body))
+                                    .unwrap(),
+                            )
+                        }),
+                    )
+                    .await
+            });
+            let slot = std::sync::Mutex::new(Some(client_io));
+            let channel = Endpoint::from_static("http://[::1]:1")
+                .timeout(Duration::from_millis(100))
+                .connect_with_connector(tower::service_fn(move |_| {
+                    std::future::ready(Ok::<_, std::io::Error>(TokioIo::new(
+                        slot.lock().unwrap().take().unwrap(),
+                    )))
+                }))
+                .await
+                .unwrap();
+            let mut client = ContentAddressableStorageClient::new(channel);
+            let result = timeout(
+                Duration::from_secs(1),
+                rpc_deadline(
+                    Duration::from_millis(150),
+                    client.batch_read_blobs(api::BatchReadBlobsRequest::default()),
+                ),
+            )
+            .await
+            .expect("headers arrived but the RPC hung");
+            assert_eq!(result.unwrap_err().code(), Code::DeadlineExceeded);
+            server.abort();
+        }
     }
 }

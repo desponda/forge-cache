@@ -87,11 +87,20 @@ fn form<'a>(forms: &'a [Value], args: &[&str]) -> Result<&'a Value> {
 struct Scan<'a> {
     root: &'a Path,
     forms: &'a [Value],
+    usage: &'a str,
     documented: BTreeSet<&'a str>,
     errors: Vec<String>,
 }
 
 impl<'a> Scan<'a> {
+    fn in_service_usage(&self, command: &str) -> bool {
+        self.usage
+            .split(" | ")
+            .skip(1)
+            .filter_map(|form| form.split_whitespace().next())
+            .any(|names| names.split('/').any(|name| name == command))
+    }
+
     fn issue(&mut self, file: &str, error: &str) {
         self.errors.push(format!("{file}: {error}"));
     }
@@ -160,10 +169,9 @@ impl<'a> Scan<'a> {
             .then_some(i)
         }) {
             self.invocation(&tokens[i + 1..], file);
-        } else if tokens
-            .first()
-            .is_some_and(|first| self.forms.iter().any(|form| named(form, first)))
-        {
+        } else if tokens.first().is_some_and(|first| {
+            self.in_service_usage(first) || self.forms.iter().any(|form| named(form, first))
+        }) {
             self.invocation(&tokens, file);
         }
     }
@@ -251,16 +259,21 @@ impl<'a> Scan<'a> {
             let is_inline_invocation = if first == "forge-service" {
                 tokens.len() > 1
             } else {
-                self.forms
+                let mut matching = self
+                    .forms
                     .iter()
                     .filter(|form| named(form, first))
-                    .any(|form| {
-                        // A bare command name or subcommand mention in prose is
-                        // not an invocation. Fenced examples always check arity.
+                    .peekable();
+                if matching.peek().is_none() {
+                    tokens.len() > 1 && self.in_service_usage(first)
+                } else {
+                    // Ignore prose mentions without arguments.
+                    matching.any(|form| {
                         form["prefix"]
                             .as_array()
                             .is_some_and(|prefix| tokens.len() > prefix.len())
                     })
+                }
             };
             if is_inline_invocation {
                 self.line(line, file, &aliases);
@@ -330,6 +343,7 @@ pub(super) fn check(root: &Path) -> Result<String> {
     let mut scan = Scan {
         root,
         forms: list(&data, "forms")?,
+        usage,
         documented: BTreeSet::new(),
         errors: Vec::new(),
     };
@@ -376,6 +390,7 @@ mod tests {
         let mut scan = Scan {
             root: Path::new(env!("CARGO_MANIFEST_DIR")),
             forms: &forms,
+            usage: "",
             documented: BTreeSet::new(),
             errors: Vec::new(),
         };
@@ -413,6 +428,7 @@ mod tests {
         let mut scan = Scan {
             root: Path::new(env!("CARGO_MANIFEST_DIR")),
             forms: &forms,
+            usage: "",
             documented: BTreeSet::new(),
             errors: Vec::new(),
         };
@@ -433,6 +449,27 @@ mod tests {
                 "live guide: missing arguments for grow-live: got 4, need 5",
                 "live guide: extra arguments for cluster-current: got 4, max 3",
             ]
+        );
+    }
+
+    #[test]
+    fn missing_inventory_form_is_found_from_service_usage() {
+        let forms =
+            [json!({"id":"cluster-current","prefix":["cluster-current"],"minArgs":3,"maxArgs":3})];
+        let mut scan = Scan {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")),
+            forms: &forms,
+            usage: "DIR PORT | grow-live ACTION_DIR GENERATION WEIGHT PORTS | cluster-current ACTION_DIR PORT",
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.guide(
+            "`grow-live` is also mentioned in prose.\n\n```sh\ngrow-live A 1 2 3,4,5\n```\n",
+            "growth guide",
+        );
+        assert_eq!(
+            scan.errors,
+            ["growth guide: unknown forge-service command grow-live"]
         );
     }
 }

@@ -108,6 +108,11 @@ impl Options {
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
     let result = match args.peek().and_then(|arg| arg.to_str()) {
+        #[cfg(target_os = "linux")]
+        Some("--native-cli-worker") => {
+            args.next();
+            Some(native_cli::run_worker(args.by_ref()))
+        }
         Some("native-cli") => {
             args.next();
             #[cfg(target_os = "linux")]

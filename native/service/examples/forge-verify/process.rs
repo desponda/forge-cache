@@ -43,7 +43,7 @@ pub(super) fn output(
     timeout: Duration,
     output_limit: usize,
 ) -> Result<std::process::Output, String> {
-    capture_output(command, timeout, None, output_limit)
+    capture_output(command, timeout, None, output_limit, true)
 }
 
 #[cfg(target_os = "linux")]
@@ -53,7 +53,20 @@ pub(super) fn output_until(
     deadline: Instant,
     output_limit: usize,
 ) -> Result<std::process::Output, String> {
-    capture_output(command, timeout, Some(deadline), output_limit)
+    capture_output(command, timeout, Some(deadline), output_limit, true)
+}
+
+/// The CLI worker already runs in a private process group. A per-command
+/// timeout kills just its direct child, leaving the outer watchdog in charge
+/// of the whole group.
+#[cfg(target_os = "linux")]
+pub(super) fn output_child_until(
+    command: &mut Command,
+    timeout: Duration,
+    deadline: Instant,
+    output_limit: usize,
+) -> Result<std::process::Output, String> {
+    capture_output(command, timeout, Some(deadline), output_limit, false)
 }
 
 fn capture_output(
@@ -61,6 +74,7 @@ fn capture_output(
     timeout: Duration,
     deadline: Option<Instant>,
     output_limit: usize,
+    own_group: bool,
 ) -> Result<std::process::Output, String> {
     let program = command.get_program().to_string_lossy().into_owned();
     command
@@ -68,7 +82,9 @@ fn capture_output(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(command, 0);
+    if own_group {
+        std::os::unix::process::CommandExt::process_group(command, 0);
+    }
     let start = Instant::now();
     if deadline.is_some_and(|deadline| start >= deadline) {
         return Err(format!("{program}: native CLI fixture deadline"));
@@ -81,7 +97,7 @@ fn capture_output(
 
     let outcome = collect(&mut child, stdout, stderr, start, timeout, deadline);
     if outcome.is_err() {
-        terminate(child, deadline);
+        terminate(child, deadline, own_group);
     }
     let (status, stdout, stderr) = outcome.map_err(|error| format!("{program}: {error}"))?;
     Ok(std::process::Output {
@@ -165,9 +181,11 @@ fn collect(
     }
 }
 
-fn terminate(mut child: Child, deadline: Option<Instant>) {
+fn terminate(mut child: Child, deadline: Option<Instant>, own_group: bool) {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let _ = own_group;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
+    if own_group {
         unsafe extern "C" {
             fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
         }

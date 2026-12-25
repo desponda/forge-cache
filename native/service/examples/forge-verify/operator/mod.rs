@@ -1,7 +1,7 @@
 //! Binary-driven startup and cluster diagnostic checks on disposable stores.
 mod config;
 mod health;
-mod rpc;
+pub(super) mod rpc;
 mod shutdown;
 mod space;
 
