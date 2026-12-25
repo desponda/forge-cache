@@ -235,15 +235,20 @@ async fn live_edge_follows_two_appends_on_one_connection_and_reads_without_autho
     let between = choose(6, place, [1, 2], 128..255);
     let final_action_output = choose(7, place, [0, 2], 128..255);
     let outage = choose(8, place, [1, 2], 128..255);
+    let outage_middle = choose(9, place, [1, 1], 128..255);
 
     let source = Triple::start(&root, "first", false).await;
     let first = Triple::start(&root, "second", true).await;
     let second = Triple::start(&root, "third", true).await;
     let groups = [source.ports(), first.ports(), second.ports()];
     let mut live = router(&root, &authority, 0, &groups[..1]);
-    let mut command = cli(&authority, "cluster-live-edge");
-    command.arg("0").arg(live.ready.address.port().to_string());
-    let edge = root.start(command, START).expect("start strict live edge");
+    let start_edge = || {
+        let mut command = cli(&authority, "cluster-live-edge");
+        command.arg("0").arg(live.ready.address.port().to_string());
+        root.start(command, START).expect("start strict live edge")
+    };
+    let edge = start_edge();
+    let idle_edge = start_edge();
     let client = single_connection(edge.ready.address).await;
 
     write(&client, &seed).await;
@@ -313,6 +318,7 @@ async fn live_edge_follows_two_appends_on_one_connection_and_reads_without_autho
     // Explicit physical history for all known keys across group 0, 1 and 2.
     // A key first written after a switch must be absent from obsolete groups.
     write_stream(&client, &outage).await;
+    write_stream(&client, &outage_middle).await;
     let ledger = [
         (&seed[0], [true, false, false]),
         (&seed[1], [true, true, true]),
@@ -322,6 +328,7 @@ async fn live_edge_follows_two_appends_on_one_connection_and_reads_without_autho
         (&behind_two, [false, true, true]),
         (&final_action_output, [false, false, true]),
         (&outage, [false, false, true]),
+        (&outage_middle, [false, true, false]),
     ];
     let expected = |group: usize| {
         ledger
@@ -350,7 +357,18 @@ async fn live_edge_follows_two_appends_on_one_connection_and_reads_without_autho
     // in the last group, and the edge's upstream authority is down.
     read(&client, &[(&outage, true), (stay, true), (&seed[2], true)]).await;
 
+    // The second edge has served no RPCs since starting in generation 1.
+    // Both appended groups have exclusive copies in this first batch.
+    let idle_client = single_connection(idle_edge.ready.address).await;
+    read(
+        &idle_client,
+        &[(&outage, true), (stay, true), (&outage_middle, true)],
+    )
+    .await;
+
+    drop(idle_client);
     drop(client);
+    stop(idle_edge);
     stop(edge);
     for (group, triple) in [source, first, second].into_iter().enumerate() {
         triple.check_after_close(&expected(group));
