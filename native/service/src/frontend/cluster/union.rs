@@ -1,12 +1,15 @@
 //! A bounded union of three independently observed CAS inventory pages.
 use super::Frontend;
-use crate::migration::Profile;
 #[cfg(test)]
 use crate::wire::forge::migration::v1::migration_client::MigrationClient;
 use crate::wire::forge::migration::v1::{ListRequest, ListResponse};
+use crate::{
+    frontend::completion,
+    migration::{LARGE_INVENTORY, LARGE_INVENTORY_VERSION, Profile},
+};
 use std::{error::Error, time::Duration};
 use tokio::time::Instant;
-use tonic::Status;
+use tonic::{Request, Status, metadata::MetadataValue};
 
 #[cfg(test)]
 mod live_tests;
@@ -47,7 +50,7 @@ pub(super) async fn observed(
 /// Query the three pinned owners once each. Every call reads fresh store
 /// revisions, so inserts at or before the returned cursor require a new pass.
 pub(super) async fn page(peers: &[Frontend], after: Option<Key>, limit: usize) -> Result<Page> {
-    collect(peers, after, limit, false).await
+    collect(peers, after, limit, false, Profile::Standard).await
 }
 
 /// Moving writes are already staged before reaching the source. A live
@@ -57,17 +60,36 @@ pub(super) async fn live_page(
     after: Option<Key>,
     limit: usize,
 ) -> Result<Page> {
-    collect(peers, after, limit, true).await
+    collect(peers, after, limit, true, Profile::Standard).await
 }
 
-async fn collect(peers: &[Frontend], after: Option<Key>, limit: usize, live: bool) -> Result<Page> {
+/// Walk one page only after all three pinned owners confirm the selected profile.
+pub(super) async fn live_profile_page(
+    peers: &[Frontend],
+    after: Option<Key>,
+    limit: usize,
+    profile: Profile,
+) -> Result<Page> {
+    match profile {
+        Profile::Standard => live_page(peers, after, limit).await,
+        Profile::Large => collect(peers, after, limit, true, profile).await,
+    }
+}
+
+async fn collect(
+    peers: &[Frontend],
+    after: Option<Key>,
+    limit: usize,
+    live: bool,
+    profile: Profile,
+) -> Result<Page> {
     let [a, b, c] = check_query(peers, limit)?;
     let (a, b, c) = tokio::join!(
-        fetch(a, after, live),
-        fetch(b, after, live),
-        fetch(c, after, live)
+        fetch(a, after, live, profile),
+        fetch(b, after, live, profile),
+        fetch(c, after, live, profile)
     );
-    merge([a?, b?, c?], after, limit)
+    merge([a?, b?, c?], after, limit, profile)
 }
 
 fn check_query(peers: &[Frontend], limit: usize) -> Result<&[Frontend; 3]> {
@@ -97,26 +119,69 @@ fn request(after: Option<Key>) -> ListRequest {
 async fn fetch_once(
     peer: &Frontend,
     request: ListRequest,
+    profile: Profile,
 ) -> std::result::Result<ListResponse, Status> {
-    crate::frontend::completion::unary(
-        peer.unary_channel()?,
-        request,
-        "/forge.migration.v1.Migration/ListCas",
-        tonic_prost::ProstCodec::default(),
-        8192,
-        |_| Status::data_loss("invalid inventory completion after a page"),
-    )
-    .await
+    fn invalid() -> Status {
+        Status::data_loss("invalid inventory profile or completion")
+    }
+
+    // The pinned channel checks the status envelope before tonic decodes it.
+    let mut client =
+        tonic::client::Grpc::new(peer.unary_channel()?).max_decoding_message_size(8192);
+    client
+        .ready()
+        .await
+        .map_err(|_| Status::unavailable("owner unavailable"))?;
+    let mut request = Request::new(request);
+    if matches!(profile, Profile::Large) {
+        request.metadata_mut().insert(
+            LARGE_INVENTORY,
+            MetadataValue::from_static(LARGE_INVENTORY_VERSION),
+        );
+    }
+    let reply = client
+        .server_streaming(
+            request,
+            hyper::http::uri::PathAndQuery::from_static("/forge.migration.v1.Migration/ListCas"),
+            tonic_prost::ProstCodec::default(),
+        )
+        .await?;
+    if !profile.accepts(reply.metadata()) {
+        return Err(invalid());
+    }
+    let mut body = completion::body(reply)?;
+    let page = body
+        .message()
+        .await
+        .map_err(|error| match profile {
+            Profile::Standard => error,
+            Profile::Large => invalid(),
+        })?
+        .ok_or_else(invalid)?;
+    if body.message().await.map_err(|_| invalid())?.is_some()
+        || completion::finish(&mut body)
+            .await
+            .map_err(|_| invalid())?
+            .contains_key(LARGE_INVENTORY)
+    {
+        return Err(invalid());
+    }
+    Ok(page)
 }
 
-async fn fetch(peer: &Frontend, after: Option<Key>, live: bool) -> Result<ListResponse> {
+async fn fetch(
+    peer: &Frontend,
+    after: Option<Key>,
+    live: bool,
+    profile: Profile,
+) -> Result<ListResponse> {
     let request = request(after);
     // Preserve the original per-owner deadline, including retries. Drop the
     // call and channel before yielding so sleep cannot hold a unary permit.
     Ok(tokio::time::timeout(Duration::from_secs(5), async {
         let mut retries = 0;
         loop {
-            let result = fetch_once(peer, request.clone()).await;
+            let result = fetch_once(peer, request.clone(), profile).await;
             match result {
                 Err(error)
                     if live
@@ -135,8 +200,13 @@ async fn fetch(peer: &Frontend, after: Option<Key>, live: bool) -> Result<ListRe
     .await??)
 }
 
-fn merge(pages: [ListResponse; 3], after: Option<Key>, limit: usize) -> Result<Page> {
-    let observation = observed::merge_pages(pages.map(Some), after, limit, Profile::Standard)?;
+fn merge(
+    pages: [ListResponse; 3],
+    after: Option<Key>,
+    limit: usize,
+    profile: Profile,
+) -> Result<Page> {
+    let observation = observed::merge_pages(pages.map(Some), after, limit, profile)?;
     let rows = observation
         .rows
         .into_iter()
@@ -150,6 +220,10 @@ mod tests {
     use super::*;
     use crate::wire::forge::migration::v1::Entry;
     use forge_service::store::OBJECT_LIMIT;
+
+    fn merge(pages: [ListResponse; 3], after: Option<Key>, limit: usize) -> Result<Page> {
+        super::merge(pages, after, limit, Profile::Standard)
+    }
 
     fn key(number: u16) -> Key {
         let mut key = [0; 32];

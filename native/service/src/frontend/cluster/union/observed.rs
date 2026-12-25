@@ -1,18 +1,12 @@
 //! Merge independently observed pages without treating a failed RPC as absence.
 
 use super::{
-    Frontend, Key, ListRequest, ListResponse, Observation, ROWS, Result, check_limit, fetch_once,
-    request,
+    Frontend, Key, ListResponse, Observation, ROWS, Result, check_limit, fetch_once, request,
 };
-use crate::{
-    frontend::completion,
-    migration::{LARGE_INVENTORY, LARGE_INVENTORY_VERSION, Profile},
-};
-use hyper::body::Body as _;
+use crate::migration::Profile;
 use std::{collections::BTreeMap, error::Error};
 use tokio::time::{Instant, timeout_at};
-use tonic::{Code, Request, Status};
-use tower::ServiceExt as _;
+use tonic::{Code, Status};
 
 pub(super) async fn observe_peer(
     peer: &Frontend,
@@ -20,79 +14,12 @@ pub(super) async fn observe_peer(
     until: Instant,
     profile: Profile,
 ) -> std::result::Result<Option<ListResponse>, Status> {
-    let result = timeout_at(until, async {
-        let request = request(after);
-        match profile {
-            Profile::Standard => fetch_once(peer, request).await,
-            Profile::Large => large_page(peer, request).await,
-        }
-    })
-    .await;
+    let result = timeout_at(until, fetch_once(peer, request(after), profile)).await;
     match result {
         Ok(Ok(page)) => Ok(Some(page)),
         Ok(Err(error)) if !unavailable(&error) => Err(error),
         Ok(Err(_)) | Err(_) => Ok(None),
     }
-}
-
-async fn large_page(
-    peer: &Frontend,
-    request: ListRequest,
-) -> std::result::Result<ListResponse, Status> {
-    fn invalid() -> Status {
-        Status::data_loss("invalid large inventory profile or completion")
-    }
-
-    // A trailers-only refusal has no positive profile evidence. Keep its
-    // status, but never turn contradictory initial headers into absence.
-    let channel =
-        peer.unary_channel()?
-            .map_response(|reply: hyper::Response<tonic::body::Body>| {
-                let statuses = reply.headers().get_all("grpc-status");
-                let mut statuses = statuses.iter();
-                if statuses.next().is_some()
-                    && (!reply.body().is_end_stream() || statuses.next().is_some())
-                {
-                    invalid().into_http()
-                } else {
-                    reply
-                }
-            });
-    let mut client = tonic::client::Grpc::new(channel).max_decoding_message_size(8192);
-    client
-        .ready()
-        .await
-        .map_err(|_| Status::unavailable("owner unavailable"))?;
-    let mut request = Request::new(request);
-    request.metadata_mut().insert(
-        LARGE_INVENTORY,
-        tonic::metadata::MetadataValue::from_static(LARGE_INVENTORY_VERSION),
-    );
-    let reply = client
-        .server_streaming(
-            request,
-            hyper::http::uri::PathAndQuery::from_static("/forge.migration.v1.Migration/ListCas"),
-            tonic_prost::ProstCodec::default(),
-        )
-        .await?;
-    if !Profile::Large.accepts(reply.metadata()) {
-        return Err(invalid());
-    }
-    let mut body = completion::body(reply)?;
-    let page = body
-        .message()
-        .await
-        .map_err(|_| invalid())?
-        .ok_or_else(invalid)?;
-    if body.message().await.map_err(|_| invalid())?.is_some()
-        || completion::finish(&mut body)
-            .await
-            .map_err(|_| invalid())?
-            .contains_key(LARGE_INVENTORY)
-    {
-        return Err(invalid());
-    }
-    Ok(page)
 }
 
 fn unavailable(error: &Status) -> bool {
@@ -233,7 +160,8 @@ mod tests {
             super::super::merge(
                 [answer.clone(), source(&[], false), source(&[], false)],
                 None,
-                32
+                32,
+                Profile::Standard
             )
             .is_err()
         );

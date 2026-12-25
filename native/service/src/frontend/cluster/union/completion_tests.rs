@@ -120,6 +120,11 @@ struct Peer {
 
 impl Peer {
     async fn start(id: u8, wire: Wire) -> Self {
+        let large = matches!(wire, Wire::Large { .. });
+        Self::start_with_request(id, wire, large, None).await
+    }
+
+    async fn start_with_request(id: u8, wire: Wire, large: bool, after: Option<Key>) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let pin = member_header(&[id; 32]);
@@ -142,8 +147,7 @@ impl Peer {
                             assert!(pins.next().is_none());
                             let profile = request.headers().get_all("x-forge-large-inventory-v1");
                             let mut profile = profile.iter();
-                            let expected = matches!(wire, Wire::Large { .. })
-                                .then(|| HeaderValue::from_static("1"));
+                            let expected = large.then(|| HeaderValue::from_static("1"));
                             assert_eq!(profile.next(), expected.as_ref());
                             assert!(profile.next().is_none());
                             let payload = Limited::new(request.into_body(), 1024)
@@ -151,7 +155,16 @@ impl Peer {
                                 .await
                                 .unwrap()
                                 .to_bytes();
-                            assert_eq!(&payload[..], &[0; 5], "expected one empty cursor request");
+                            let header = u32::try_from(payload.len() - 5).unwrap().to_be_bytes();
+                            assert_eq!(
+                                &payload[..5],
+                                &[0, header[0], header[1], header[2], header[3]]
+                            );
+                            let decoded = ListRequest::decode(&payload[5..]).unwrap();
+                            assert_eq!(
+                                decoded.after,
+                                after.as_ref().map_or(&[][..], |key| &key[..])
+                            );
                             count.fetch_add(1, Relaxed);
                             Ok::<_, Infallible>(response(id, wire))
                         }
@@ -170,6 +183,147 @@ impl Peer {
             server,
         }
     }
+}
+
+async fn strict(
+    profile: Profile,
+    after: Option<Key>,
+    limit: usize,
+    replies: [(u8, Wire); 3],
+) -> Result<Page> {
+    let [(a, first), (b, second), (c, third)] = replies;
+    let large = matches!(profile, Profile::Large);
+    let peers = [
+        Peer::start_with_request(a, first, large, after).await,
+        Peer::start_with_request(b, second, large, after).await,
+        Peer::start_with_request(c, third, large, after).await,
+    ];
+    let frontends = peers.each_ref().map(|peer| peer.frontend.clone());
+    let page = timeout(WAIT, live_profile_page(&frontends, after, limit, profile))
+        .await
+        .expect("strict inventory deadline");
+    assert_eq!(
+        peers.each_ref().map(|peer| peer.calls.load(Relaxed)),
+        [1; 3]
+    );
+    page
+}
+
+fn marked(size: u64) -> Wire {
+    Wire::Large {
+        headers: &["1"],
+        trailer: None,
+        size,
+    }
+}
+
+#[tokio::test]
+async fn strict_large_inventory_honors_limits_order_and_cursor() {
+    let low = (16 << 20) + 1;
+    let high = 128 << 20;
+    let first = strict(
+        Profile::Large,
+        None,
+        2,
+        [(4, marked(high)), (2, marked(low)), (3, marked(high))],
+    )
+    .await
+    .unwrap();
+    assert_eq!(first, (vec![([2; 32], low), ([3; 32], high)], true));
+    let last = strict(
+        Profile::Large,
+        Some([3; 32]),
+        3,
+        [(4, marked(high)), (5, marked(low)), (6, marked(high))],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        last,
+        (
+            vec![([4; 32], high), ([5; 32], low), ([6; 32], high)],
+            false
+        )
+    );
+
+    for (cursor, middle) in [
+        (None, (5, marked(high + 1))),
+        (Some([3; 32]), (3, marked(low))),
+    ] {
+        let error = strict(
+            Profile::Large,
+            cursor,
+            1,
+            [(4, marked(low)), middle, (6, marked(high))],
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("invalid migration entry"));
+    }
+}
+
+#[tokio::test]
+async fn strict_inventory_requires_all_three_matching_profile_replies() {
+    for (wire, code) in [
+        (Wire::Unavailable, Code::Unavailable),
+        (Wire::Clean, Code::DataLoss),
+        (
+            Wire::Large {
+                headers: &["1", "1"],
+                trailer: None,
+                size: 128,
+            },
+            Code::DataLoss,
+        ),
+        (
+            Wire::Large {
+                headers: &["1"],
+                trailer: Some("1"),
+                size: 128,
+            },
+            Code::DataLoss,
+        ),
+    ] {
+        let error = strict(
+            Profile::Large,
+            None,
+            1,
+            [(1, marked(16)), (2, wire), (3, marked(32))],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<Status>().unwrap().code(),
+            code,
+            "{wire:?}"
+        );
+    }
+    let unmarked_oversize = Wire::Large {
+        headers: &[],
+        trailer: None,
+        size: (16 << 20) + 1,
+    };
+    let error = strict(
+        Profile::Standard,
+        None,
+        1,
+        [(1, Wire::Clean), (2, unmarked_oversize), (3, Wire::Clean)],
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("invalid migration entry"));
+    let error = strict(
+        Profile::Standard,
+        None,
+        1,
+        [(1, Wire::Clean), (2, marked(128)), (3, Wire::Clean)],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<Status>().unwrap().code(),
+        Code::DataLoss
+    );
 }
 
 impl Drop for Peer {
