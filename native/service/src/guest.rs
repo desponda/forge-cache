@@ -1,9 +1,32 @@
-//! Isolated three-link Linux guest experiment. No discovery or routed peers.
+//! Isolated point-to-point Linux guest experiment. No discovery or routed peers.
 use std::net::{Ipv4Addr, SocketAddr};
+
+// The existing membership format stores ordered port triples. The lab
+// pins a distinct point-to-point link to each port for every restart.
+const PORTS: [[u16; 3]; 4] = [
+    [19101, 19102, 19103],
+    [19104, 19105, 19106],
+    [19107, 19108, 19109],
+    [19110, 19111, 19112],
+];
+
+pub fn layout(count: &[String]) -> Result<Vec<String>, &'static str> {
+    let count = match count {
+        [] => 1,
+        [n] if n == "1" => 1,
+        [n] if n == "2" => 2,
+        [n] if n == "4" => 4,
+        _ => return Err("expected 1, 2 or 4 guest groups"),
+    };
+    Ok(PORTS[..count]
+        .iter()
+        .map(|[a, b, c]| format!("{a},{b},{c}"))
+        .collect())
+}
 
 pub fn owner(port: u16) -> Option<Ipv4Addr> {
     match port {
-        19101..=19103 => Some(Ipv4Addr::new(192, 0, 2, 2 + 4 * (port - 19101) as u8)),
+        19101..=19112 => Some(Ipv4Addr::new(192, 0, 2, 2 + 4 * (port - 19101) as u8)),
         _ => None,
     }
 }
@@ -27,8 +50,8 @@ pub fn validate(groups: &[[u16; 3]]) -> Result<(), &'static str> {
 }
 
 fn validate_links(groups: &[[u16; 3]]) -> Result<(), &'static str> {
-    if groups != [[19101, 19102, 19103]] {
-        return Err("expected exactly one isolated guest triple");
+    if !matches!(groups.len(), 1 | 2 | 4) || PORTS.get(..groups.len()) != Some(groups) {
+        return Err("expected consecutive guest triples in link order");
     }
     Ok(())
 }
@@ -44,14 +67,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stable_initial_placement_only() {
+        assert_eq!(layout(&[]).unwrap(), ["19101,19102,19103"]);
+        for n in [1, 2, 4] {
+            assert!(validate_links(&PORTS[..n]).is_ok());
+            let args = layout(&[n.to_string()]).unwrap();
+            assert_eq!(args.len(), n);
+            for (index, triple) in args.iter().enumerate() {
+                let first = 19101 + 3 * index;
+                assert_eq!(triple, &format!("{first},{},{}", first + 1, first + 2));
+            }
+        }
+        assert!(validate_links(&[]).is_err());
+        assert!(validate_links(&PORTS[..3]).is_err());
+        assert!(validate_links(&[PORTS[0], PORTS[0]]).is_err());
+        assert!(validate_links(&[PORTS[1], PORTS[0]]).is_err());
+        assert!(layout(&["1".into(), "2".into()]).is_err());
+    }
+
+    #[test]
     fn distinct_point_to_point_links() {
         assert!(validate_links(&[[19101, 19102, 19103]]).is_ok());
         assert!(validate_links(&[[19102, 19101, 19103]]).is_err());
         assert!(validate_links(&[[19101, 19102, 19103], [1, 2, 3]]).is_err());
         assert_eq!(destination(19101).unwrap(), Ipv4Addr::LOCALHOST);
-        for (port, octet) in [(19101, 2), (19102, 6), (19103, 10)] {
+        for (port, octet) in (19101..=19112).zip((2..=46).step_by(4)) {
             let local = SocketAddr::from(([192, 0, 2, octet], port));
-            for sender in 0..=11 {
+            for sender in 0..=47 {
                 assert_eq!(
                     accepts(local, ([192, 0, 2, sender], 40000).into()),
                     sender == octet - 1
@@ -62,6 +104,6 @@ mod tests {
                 ([192, 0, 2, octet - 1], 40000).into()
             ));
         }
-        assert!(owner(19100).is_none() && owner(19104).is_none());
+        assert!(owner(19100).is_none() && owner(19113).is_none());
     }
 }
