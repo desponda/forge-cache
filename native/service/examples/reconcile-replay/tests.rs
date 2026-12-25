@@ -123,3 +123,81 @@ fn cli_keeps_seed_defaults_and_range() {
     assert!(parse(&["service", "385"]).is_err());
     assert!(parse(&["service", "64", "extra"]).is_err());
 }
+
+#[tokio::test]
+async fn expired_run_reaps_a_started_owner_and_the_inflight_page() {
+    use rustix::{
+        io::Errno,
+        process::{Pid, WaitId, WaitIdOptions, waitid},
+    };
+
+    let root = Arc::new(TestRoot::new().unwrap());
+    let mut harness = Harness {
+        binary: "/bin/sh".into(),
+        action: root.store("actions").unwrap(),
+        clock: Clock(Instant::now() - RUN),
+        root,
+        nodes: std::array::from_fn(|_| None),
+        page: None,
+        cleanup_errors: Vec::new(),
+    };
+
+    // The script has no subprocess. Readiness arrives only after writing
+    // its PID. It remains stopped until the fixture sends SIGKILL.
+    let mut owner = Command::new("/bin/sh");
+    owner.args([
+        "-c",
+        "printf '%s\n' \"$$\" > owner-pid; printf '127.0.0.1:12345\n'; kill -STOP \"$$\"",
+    ]);
+    harness.nodes[0] = Some(harness.root.start(owner, CHILD).unwrap());
+    let owner_pid = fs::read_to_string(harness.root.path().join("owner-pid")).unwrap();
+    let owner_pid = Pid::from_raw(owner_pid.trim().parse().unwrap()).unwrap();
+
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "kill -STOP \"$$\""]);
+    let page = harness
+        .page
+        .insert(PageChild::start(command, Arc::clone(&harness.root)).unwrap());
+    let page_pid = Pid::from_raw(page.pid().try_into().unwrap()).unwrap();
+    let result: Result<()> = tokio::time::timeout(Duration::ZERO, page.output())
+        .await
+        .map(|_| ())
+        .map_err(|_| "reconcile page timed out".into());
+    assert!(result.is_err());
+    assert!(harness.clock.remaining().is_zero());
+
+    let cleanup = harness.cleanup().await;
+    let mut report = json!({});
+    assert!(verdict(&mut report, result, cleanup).is_err());
+    assert_eq!(report["error"], "reconcile page timed out");
+    assert!(report.get("cleanupError").is_none(), "{report}");
+    for pid in [owner_pid, page_pid] {
+        let status = waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+        );
+        assert!(
+            matches!(status, Err(Errno::CHILD)),
+            "child {pid:?} was not reaped: {status:?}"
+        );
+    }
+}
+
+#[test]
+fn report_preserves_primary_error_when_cleanup_also_fails() {
+    let mut report = json!({});
+    let error = verdict(
+        &mut report,
+        Err("interrupted by SIGTERM".into()),
+        Err("node 0: exit timed out".into()),
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "interrupted by SIGTERM");
+    assert_eq!(report["error"], "interrupted by SIGTERM");
+    assert_eq!(report["cleanupError"], "node 0: exit timed out");
+
+    let mut report = json!({});
+    assert!(verdict(&mut report, Ok(()), Err("page reap timed out".into())).is_err());
+    assert_eq!(report["error"], "page reap timed out");
+    assert_eq!(report["cleanupError"], "page reap timed out");
+}

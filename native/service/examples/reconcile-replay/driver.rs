@@ -9,7 +9,8 @@ use std::{
     env,
     ffi::OsString,
     fs,
-    io::{self, Read, Write},
+    io::{self, Write},
+    net::SocketAddrV4,
     os::unix::process::ExitStatusExt,
     path::PathBuf,
     process::Command,
@@ -18,15 +19,19 @@ use std::{
 };
 use tokio::{
     signal::unix::{SignalKind, signal},
+    task::spawn_blocking,
     time::{sleep, timeout_at},
 };
 
 #[path = "observation.rs"]
 mod observation;
+#[path = "process.rs"]
+mod process;
 #[path = "shake.rs"]
 mod shake;
 
 use observation::{Readers, Window};
+use process::PageChild;
 
 const USAGE: &str = "usage: reconcile-replay FORGE_SERVICE [SEED_KEYS (64–384)]";
 const OWNERS: usize = 3;
@@ -148,31 +153,25 @@ fn choose_inserts(boundary: &str) -> Result<(Vec<Entry>, Vec<Entry>)> {
 }
 
 struct Node {
-    service: Service,
+    address: SocketAddrV4,
+    inventory: Option<SocketAddrV4>,
     cas: Client,
 }
 
 impl Node {
     fn port(&self) -> u16 {
-        self.service.ready.address.port()
-    }
-
-    fn stop(self) -> Result<()> {
-        let Self { mut service, cas } = self;
-        drop(cas);
-        let exit = service.crash(EXIT)?;
-        require(
-            exit.status.signal() == Some(9),
-            "expected SIGKILL on the disposable process",
-        )
+        self.address.port()
     }
 }
 
 struct Harness {
     binary: PathBuf,
-    root: TestRoot,
+    root: Arc<TestRoot>,
     clock: Clock,
     action: PathBuf,
+    nodes: [Option<Service>; OWNERS + 1],
+    page: Option<PageChild>,
+    cleanup_errors: Vec<String>,
 }
 
 impl Harness {
@@ -188,7 +187,7 @@ impl Harness {
         command
     }
 
-    async fn serve(&self, slot: usize, peers: Option<&str>) -> Result<Node> {
+    async fn serve(&mut self, slot: usize, peers: Option<&str>) -> Result<Node> {
         let mut command = self.command();
         if let Some(peers) = peers {
             command.arg("cluster").arg(&self.action).args(["0", peers]);
@@ -200,71 +199,104 @@ impl Harness {
                 .env("FORGE_PREFILL_SOURCE", "1")
                 .env("FORGE_INVENTORY_PORT", "0");
         }
-        let service = self
-            .root
-            .start_until(command, CHILD, self.clock.deadline())?;
+        let ready = self.clock.remaining().min(CHILD);
+        require(!ready.is_zero(), "reconcile run exceeded its time budget")?;
+        // The readiness wait uses the run budget. Store the live handle
+        // without that deadline so a later SIGKILL still gets a reap window.
+        let service = match self.root.start(command, ready) {
+            Ok(service) => self.nodes[slot].insert(service),
+            Err(mut error) => {
+                if let Some(cleanup) = error.cleanup_error.take() {
+                    self.cleanup_errors
+                        .push(format!("node {slot} startup: {cleanup}"));
+                }
+                return Err(error.into());
+            }
+        };
+        require(
+            !self.clock.remaining().is_zero(),
+            "reconcile run exceeded its time budget",
+        )?;
         require(
             service.ready.inventory.is_some() == peers.is_none(),
             "unexpected inventory listener",
         )?;
-        let cas = Client::connect(&service).await?;
-        Ok(Node { service, cas })
+        let address = service.ready.address;
+        let inventory = service.ready.inventory;
+        let cas = Client::connect(service).await?;
+        Ok(Node {
+            address,
+            inventory,
+            cas,
+        })
     }
 
-    async fn reconcile(&self, cursor: &str) -> Result<(Window, Vec<u8>)> {
+    async fn reconcile(&mut self, cursor: &str) -> Result<(Window, Vec<u8>)> {
         let mut command = self.command();
         command
             .arg("reconcile")
             .arg(&self.action)
             .args(["1", "0", &PAGE_ROWS.to_string(), cursor]);
         let issued = self.clock.now();
-        let (mut pipe, writer) = io::pipe()?;
-        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-        fcntl_setfl(&pipe, fcntl_getfl(&pipe)? | OFlags::NONBLOCK)?;
-        let mut child = self.root.start_report(command, writer)?;
         let budget = self.clock.remaining().min(CHILD);
-        // The report handle and the shared supervisor own the child and
-        // its scratch directory even if the observing future is cancelled.
-        let (output, exit) = tokio::time::timeout(budget, async {
-            let mut bytes = Vec::new();
-            let mut exit = None;
-            let mut eof = false;
-            let mut chunk = [0; 4096];
-            loop {
-                if !eof {
-                    match pipe.read(&mut chunk) {
-                        Ok(0) => eof = true,
-                        Ok(read) => {
-                            require(
-                                bytes.len() + read <= 4096,
-                                "reconcile stdout exceeded 4096 bytes",
-                            )?;
-                            bytes.extend_from_slice(&chunk[..read]);
-                        }
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                            ) => {}
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                if exit.is_none() {
-                    exit = child.try_wait()?;
-                }
-                if eof && let Some(exit) = exit {
-                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>((bytes, exit));
-                }
-                sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .map_err(|_| "reconcile page timed out")??;
+        require(!budget.is_zero(), "reconcile page timed out")?;
+        require(self.page.is_none(), "reconcile command still tracked")?;
+        let page = self
+            .page
+            .insert(PageChild::start(command, Arc::clone(&self.root))?);
+        let output = tokio::time::timeout(budget, page.output())
+            .await
+            .map_err(|_| "reconcile page timed out")??;
+        drop(self.page.take());
         let ended = self.clock.now();
-        if !exit.status.success() {
-            return Err(format!("reconcile exited {}: {}", exit.status, exit.stderr).into());
+        if !output.status.success() {
+            return Err(format!(
+                "reconcile exited {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
         }
-        Ok((Window { issued, ended }, output))
+        Ok((Window { issued, ended }, output.stdout))
+    }
+
+    async fn cleanup(&mut self) -> Result<()> {
+        let deadline = Instant::now() + EXIT;
+        let mut reapers = Vec::new();
+        for (slot, service) in self.nodes.iter_mut().enumerate() {
+            if let Some(mut service) = service.take() {
+                reapers.push((
+                    slot,
+                    spawn_blocking(move || {
+                        let exit =
+                            service.crash(deadline.saturating_duration_since(Instant::now()))?;
+                        require(
+                            exit.status.signal() == Some(9),
+                            &format!("expected SIGKILL, got {}: {}", exit.status, exit.stderr),
+                        )
+                    }),
+                ));
+            }
+        }
+        if let Some(mut page) = self.page.take()
+            && let Err(error) = page.stop(deadline).await
+        {
+            self.cleanup_errors.push(format!("reconcile page: {error}"));
+        }
+        for (slot, reaper) in reapers {
+            match reaper.await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => self.cleanup_errors.push(format!("node {slot}: {error}")),
+                Err(error) => self
+                    .cleanup_errors
+                    .push(format!("node {slot} reaper: {error}")),
+            }
+        }
+        if self.cleanup_errors.is_empty() {
+            Ok(())
+        } else {
+            Err(self.cleanup_errors.join("\n").into())
+        }
     }
 }
 
@@ -301,11 +333,7 @@ async fn inventory(
 ) -> Result<[usize; OWNERS]> {
     let read = |slot: usize| {
         observation::inventory(
-            owners[slot]
-                .service
-                .ready
-                .inventory
-                .expect("checked dashboard"),
+            owners[slot].inventory.expect("checked dashboard"),
             ledger.values().filter(move |entry| entry.present(slot)),
             clock,
         )
@@ -512,7 +540,7 @@ async fn execute(
 
     for (lane, target) in targets.into_iter().enumerate() {
         readers
-            .start(router.service.ready.address, target, lane, harness.clock)
+            .start(router.address, target, lane, harness.clock)
             .await?;
     }
     report["baseline"] = json!({"issuedMs": harness.clock.now()});
@@ -552,14 +580,18 @@ async fn execute(
     report["inventories"]["secondPass"] = json!(inventory(&owners, &ledger, harness.clock).await?);
     report["verifiedCopies"] = json!(final_bytes(&owners, &ledger).await?);
 
-    let mut cleanup = router.stop();
-    for owner in owners {
-        cleanup = cleanup.and(owner.stop());
-    }
+    Ok(())
+}
+
+fn verdict(report: &mut Value, run: Result<()>, cleanup: Result<()>) -> Result<()> {
     if let Err(error) = &cleanup {
         report["cleanupError"] = json!(error.to_string());
     }
-    cleanup
+    let result = run.and(cleanup);
+    if let Err(error) = &result {
+        report["error"] = json!(error.to_string());
+    }
+    result
 }
 
 pub(super) fn run() -> Result<()> {
@@ -575,8 +607,11 @@ pub(super) fn run() -> Result<()> {
     let mut harness = Harness {
         binary: program,
         action: root.store("actions")?.canonicalize()?,
-        root,
+        root: Arc::new(root),
         clock,
+        nodes: std::array::from_fn(|_| None),
+        page: None,
+        cleanup_errors: Vec::new(),
     };
     let arch = match env::consts::ARCH {
         "aarch64" => "arm64",
@@ -610,9 +645,8 @@ pub(super) fn run() -> Result<()> {
         readers.add_report(&mut report);
         result
     });
-    if let Err(error) = &result {
-        report["error"] = json!(error.to_string());
-    }
+    let cleanup = runtime.block_on(harness.cleanup());
+    let result = verdict(&mut report, result, cleanup);
     drop(harness);
     report["totalMs"] = json!(clock.now());
     let mut stdout = io::stdout().lock();
