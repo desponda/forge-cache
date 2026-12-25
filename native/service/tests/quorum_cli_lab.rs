@@ -352,6 +352,55 @@ fn inherited_policy_is_validated_by_both_guest_quorum_commands() {
 }
 
 #[test]
+fn local_verification_opt_in_is_reserved_for_quorum_copy_workers() {
+    let root = TestRoot::new().unwrap();
+    let path = root.path().join("absent.conf");
+    let args = ["1", "1", "19104,19105,19106", "42"];
+    for prefix in ["", "guest-"] {
+        for (operator, tail) in OPERATORS {
+            let mode = format!("{prefix}quorum-{operator}");
+            let worker = matches!(operator, "grow" | "resume");
+            for (setting, reason) in [
+                ("0", "No such file or directory"),
+                (
+                    "1",
+                    if worker {
+                        "No such file or directory"
+                    } else {
+                        "quorum routers do not support local verification"
+                    },
+                ),
+                ("2", "FORGE_LOCAL_VERIFY must be 0 or 1"),
+                ("invalid", "InvalidDigit"),
+            ] {
+                let mut child = service(&mode);
+                child
+                    .arg(&path)
+                    .args(&args[..tail])
+                    .env("FORGE_LOCAL_VERIFY", setting);
+                reject(&root, child, reason);
+                absent(&path);
+                assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+            }
+            if worker {
+                let mut child = service(&mode);
+                child
+                    .arg(&path)
+                    .args(&args[..tail])
+                    .env("FORGE_LOCAL_VERIFY", "1")
+                    .env("FORGE_MIRROR_ACKS", "2");
+                reject(
+                    &root,
+                    child,
+                    "quorum routers require three mirror acknowledgements",
+                );
+                absent(&path);
+            }
+        }
+    }
+}
+
+#[test]
 fn standard_owner_in_guest_build_still_binds_ipv4_loopback() {
     let root = TestRoot::new().unwrap();
     let dir = root.store("ordinary-owner").unwrap();
