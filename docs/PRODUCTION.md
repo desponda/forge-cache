@@ -28,17 +28,35 @@ replacement. The short drill pauses traffic while both routers are down.
 
 The [128 MiB dedicated owner](LARGE_OBJECTS.md) isolates scratch space,
 append recovery and verified range reads on one filesystem. The
-[large-object cluster](LARGE_CLUSTER.md) uses one local action authority,
-profile-bound owner pins and strict three-copy acknowledgements during
-live appends. Its absolute scratch directory supports two files of up to
-128 MiB each across foreground reads, writes and copying. Account for
-owner staging and durable copies separately. Qualify concurrent transfers
+[large-object cluster](LARGE_CLUSTER.md) uses one local action authority
+and profile-bound owner pins. Three acknowledgements are the default.
+The [opt-in two-ack append procedure](LARGE_REPAIR.md#append-a-triple-while-serving)
+requires healthy pinned owners and an empty durable repair ledger to start
+the bridge. Debt admission stays fenced during the transition. A moving
+write requires all three destination acknowledgements before all three
+current acknowledgements. Steady two-ack operation can resume on the
+committed generation after publication.
+
+Run the [large two-ack Linux drills](VERIFICATION.md#large-two-ack-recovery-and-live-append)
+before qualifying that profile. Require exact owner bytes, recovery with
+the ordered committed membership and attribution of every repair
+obligation to its generation. Demonstrate that an abort preserves the
+old layout and acknowledged writes, that retries work with verified
+staged copies, and that a stale writer or repair cannot mutate the new
+ledger. Test interrupted publication and a strict reopen on the
+original volumes. The loopback drills exercise one authority and one
+physical failure domain.
+
+Budget the shared two-file, 256 MiB authority scratch allowance across
+foreground reads, uploads and background work. Budget owner staging,
+durable copies and index growth separately. Qualify concurrent transfers
 against a hard memory budget and nearly full devices. Interrupt each
 replica during admission and verify acknowledgements and retries after
-cold reopen. Measure foreground refusals and p99 through append and
-reopen. Include scratch, page cache, index growth, network and device
-writes in the cost record. Independent failure-domain and authority-loss
-qualification remains open.
+cold reopen. Measure p99 and refusals during append, abort, rejoin and
+restart. Keep repair obligations, payload transfers, scratch, page cache
+and device I/O as separate observations. [Large repair measurement protocol](LARGE_REPAIR_COST.md)
+Independent host and disk loss, power-loss recovery, sustained mixed load
+and authority-loss qualification remain open.
 
 [Guest kernels on one machine](GUEST_DISKS.md) exercise separate page caches, block queues and network timeouts. They share a physical failure domain. Require independent hosts, durable metadata quorum, physical storage counters and sustained churn before drawing deployment conclusions.
 

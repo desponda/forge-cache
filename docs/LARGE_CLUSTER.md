@@ -59,8 +59,10 @@ Keep owner retention, owner tracking, prefill source and local replica
 verification disabled.
 On the authority, leave `FORGE_CLUSTER_READ_FALLBACK` unset or set it
 to `0`. The `1` early-fallback setting is incompatible with this
-profile. The profile requires three acknowledgements and streamed
-verification. Use the explicit local `cluster` authority. Support for the
+profile. This procedure uses three acknowledgements and streamed
+verification. For a local authority using two acknowledgements, follow the
+[repair and growth runbook](LARGE_REPAIR.md) instead. Both procedures
+require an explicit local `cluster` authority. Support for the
 ordinary cluster profile, `cluster-current`, edges, shared-catalog
 routers and offline placement workflows remains outside this profile.
 

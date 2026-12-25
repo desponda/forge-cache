@@ -114,8 +114,15 @@ Nine separate drills passed on a disposable Linux ext4 guest at
 `8d35ad94`, including a 128 MiB transfer, a moving nested Tree output,
 loss of a destination after acknowledgement and a quota refusal followed
 by a retry. The guest used a single host.
-Next quantify foreground tail latency and refusals when migration and
-clients contend for scratch on nearly full persistent volumes.
+An [opt-in two-ack authority](LARGE_REPAIR.md) also supports live
+append with an empty repair ledger. The [Linux recovery drills](VERIFICATION.md#large-two-ack-recovery-and-live-append)
+passed on a disposable ext4 guest at `75c01dcf` with the growth-fence
+unit tests enabled. They exercised a 128 MiB repair, a failed append
+followed by a retry on the same authority, refusal with debt and a
+post-append owner outage. These runs share one physical host.
+Next quantify foreground tail latency and refusals when repair, migration
+and clients contend for scratch on nearly full persistent volumes. Measure
+[traffic and storage costs](LARGE_REPAIR_COST.md) during loss and rejoin.
 
 A [seven-guest persistent-volume trial](GUEST_EXPANSION.md) added one triple during foreground reads and writes, reopened the committed layout and directly verified 2,832 copies across six owners. A fresh router read all 336 moved keys while the original three storage services stayed offline. All seven guests shared one physical host. Next qualify repeated appends and simultaneous failure during sustained foreground traffic on persistent volumes.
 

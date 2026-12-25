@@ -98,6 +98,9 @@ mod debt;
 #[path = "store/tests/debt_fault.rs"]
 mod debt_fault;
 #[cfg(test)]
+#[path = "store/tests/repair_presence.rs"]
+mod repair_presence;
+#[cfg(test)]
 #[path = "store/tests/failed_sync.rs"]
 mod failed_sync;
 #[cfg(test)]

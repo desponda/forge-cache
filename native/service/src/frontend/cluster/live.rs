@@ -8,6 +8,8 @@ mod confirmation;
 mod control;
 mod copy;
 mod follow;
+#[cfg(test)]
+mod growth_fence_tests;
 mod lease;
 pub(super) use follow::{Follower, follower_pin};
 #[cfg(test)]
@@ -266,6 +268,12 @@ impl State {
         } else {
             None
         };
+        // The ledger check can wait on a writer even after all owner
+        // probes have succeeded. Do not expose a candidate if the caller
+        // ended the request during that wait, even for a single RPC.
+        if let Err(error) = check_control(client) {
+            return Ok(Err(error));
+        }
         let bridge = Bridge::new(plan.route.cluster.clone());
         transition.cluster.staging = Some(bridge.clone());
         let previous = self.router.swap(Arc::new(transition));

@@ -10,8 +10,8 @@ Transfer larger blobs using ByteStream with identity encoding, a
 SHA-256 digest and the default instance.
 
 The direct owner and the large authority apply the same ActionCache limit
-of **64 MiB total** across distinct file, stdout and stderr dependencies
-in a result. Repeated references count once.
+of **64 MiB total** across distinct file, stdout, stderr and supported
+directory dependencies in a result. Repeated references count once.
 For example, a 128 MiB CAS artifact can use direct ByteStream transfer,
 but the owner refuses an action result that references it. Account for
 the combined output size when qualifying builds for remote cache hits.
@@ -34,7 +34,13 @@ cluster enrollment uses the standard owner identity header. Guest owners
 and the stock Helm chart use standard volumes. Use the large volume with
 the direct-owner recovery procedure or the large-object authority.
 For online expansion with large owners, enable `FORGE_LARGE_INVENTORY=1`
-and follow the [large-cluster runbook](LARGE_CLUSTER.md#append-a-triple-while-serving).
+on every source and destination owner. Use the
+[large-cluster runbook](LARGE_CLUSTER.md#append-a-triple-while-serving)
+for three acknowledgements or the [large repair runbook](LARGE_REPAIR.md)
+for a two-ack authority. Set the acknowledgement policy on the authority.
+Owner storage and staging limits remain the same in both modes.
+The [repair cost protocol](LARGE_REPAIR_COST.md) accounts separately for
+durable payload, scratch replay and verification traffic.
 The standard offline maintenance, repair, scrub, reclaim and growth
 tools use standard volumes.
 Single-owner frontends advertise a 16 MiB ceiling. Use a direct connection
@@ -224,7 +230,9 @@ the format.
 
 On Linux, use the focused direct-owner tests with cached dependencies.
 Use the separate [large-router suite](VERIFICATION.md#large-object-authorities)
-for fixed placement, triple verification, and authority scratch pressure.
+for router startup, live growth, triple verification and authority scratch
+pressure. Use the [two-ack recovery drill](LARGE_REPAIR.md#verify-in-a-disposable-lab)
+for owner loss, repair and strict authority reopen.
 
 ```sh
 CARGO_BUILD_JOBS=1 cargo test --offline --locked \

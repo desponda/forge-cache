@@ -170,8 +170,25 @@ publishing the next membership and action receipt. Membership and owner
 RPC pins bind the large profile. Strict reopen uses the full committed
 list in order. The 128 MiB limit applies to ByteStream. Batch requests
 retain the 3 MiB aggregate limit, and an action can reference up to 64 MiB
-of distinct output dependencies. Two-ack writes, edges and shared-catalog
-routing are unsupported for this profile.
+of distinct output dependencies. Edges and shared-catalog routing remain
+outside this profile.
+
+With [two acknowledgements](LARGE_REPAIR.md) the local authority can
+accept a write after a locally observed owner disconnect. It durably records
+the exact digest and length before replying. A large sealed transfer must
+not have begun replay to that owner. A missing third reply alone cannot
+justify success. When a peer is absent, a presence check for two copies
+also requires a matching repair row. Publishing an action still verifies
+all three copies of its output closure.
+
+Repair shares the scratch pool, uses at most one reservation at a time
+and verifies all three copies before retiring the row. A live append
+requires an empty repair ledger. The authority excludes new repair rows
+while installing the bridge and copying, auditing and publishing the next
+placement. An aborted transition restores the previous policy. A committed
+transition enables two acknowledgements for the new generation. Repair
+insertion and retirement check the placement receipt while holding the
+writer lock, including work that outlives a cancelled request.
 
 Standard owners hash each complete buffered ByteStream upload in its bounded
 storage worker before taking the writer lock. Admission still checks the disk
