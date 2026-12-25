@@ -1,5 +1,9 @@
 {
   "name": "Forge Cache Linux",
-  "image": "mcr.microsoft.com/devcontainers/javascript-node:24-bookworm",
-  "postCreateCommand": "npm ci --ignore-scripts"
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": "."
+  },
+  "remoteUser": "vscode",
+  "updateRemoteUserUID": true
 }
