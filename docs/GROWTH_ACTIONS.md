@@ -49,7 +49,7 @@ Within each profile the process I/O counters matched across every trial. Small r
 
 ## Single-scan comparison
 
-Offline growth scans the action index once after the destination inventory checks. Each moved dependency is verified against all three targets before its exact digest and size enter a set limited to 4,096 successful entries. When full, the set retains its existing entries and subsequent misses repeat all three reads. It expires before publication. Rebuild still checks the single replacement owner separately.
+In the original single-scan implementation, growth scanned the action index once after the destination inventory checks. It reread all three copies of each newly encountered dependency. A memo held up to 4,096 successful digest and size pairs for that scan. Additional distinct dependencies and uncached repeats required all three payload reads. The later destination reuse experiment below supersedes this behavior.
 
 The full paired run compared release revisions `b1c515d` and `d9f50d6` with Rust 1.101.0 on Linux ARM64 7.3.9, four virtual CPUs and tmpfs. All 20 trials verified 512 actions, 3,096 source copies and 3,072 destination copies apiece. Values appear in pair order within each row.
 
@@ -61,3 +61,30 @@ The full paired run compared release revisions `b1c515d` and `d9f50d6` with Rust
 | Disjoint | Single scan | 1701.7, 1720.8, 1697.0, 1694.1, 1687.8 | 1697.0 | 480763193 | 15664 |
 
 Shared dependencies reduced median process reads by 41.8% and median cutover by 26.5%. The slowest prior trial remains unexplained. The disjoint control showed no read reduction and a 1.5 ms increase in median time. Median wchar stayed at 216,555,438 bytes throughout. This measures the stopped command on memory-backed storage. Client drain, process restarts and device traffic remain outside the timing.
+
+## Wide dependency profile
+
+`--wide` runs two pairs with 2,304 actions and 4,608 moved 8 KiB objects. The disjoint case checks all 4,608 distinct dependencies, exceeding the 4,096-entry verification cache. The shared control checks the same two dependencies across all actions. Both cases move 36 MiB per target under a 64 MiB per-store payload quota and verify all three moved copies, the old copies and every saved action. Each trial retains the existing 30-second cutover deadline.
+
+```sh
+"$bench" "$baseline" --compare "$candidate" --wide > /tmp/growth-actions-wide.jsonl
+```
+
+This runs eight private stopped trials and alternates binary and case order. `--wide` also accepts one binary. `--full` and `--wide` select separate profiles, while the default and full corpus fingerprints retain their existing values. Record the two binary hashes, corpus fingerprint and all trial records with the comparison.
+
+## Destination scan reuse
+
+The final scan already reads and verifies every payload on every destination. It checks source membership, placement, counts and logical bytes. Keep immutable references to the three stores for the subsequent action pass. A moved dependency requires exact digest and length membership on each destination. Earlier success can serve a repeated reference within the same action scan, up to 4,096 cached pairs. Later misses repeat three metadata lookups. No result crosses an invocation or applies to live traffic. A single-owner rebuild continues to read its replacement payloads independently.
+
+This relies on exclusive ownership throughout stopped growth. A missing target, scan failure or invalid dependency aborts before publishing membership. New media damage after verification is outside the scan guarantee. Do not extend this approach to a concurrent writer or a retained result after restart.
+
+Paired ARM64 Linux 7.3.9 trials used four virtual CPUs, tmpfs and Rust 1.101.0. The release baseline at `30c39db` used SHA-256 prefix `863c675107a7`. The candidate with the destination scan change used `dc7a3054722b`. Corpus fingerprints start with `94b134e3301c` for full and `4f0d810f3451` for wide. Run the comparison commands above for each profile. All 28 trials passed action, source and destination checks. Times are rounded to milliseconds in pair order.
+
+| Profile | Dependencies | Baseline ms | Reuse ms | Baseline rchar | Reuse rchar |
+| --- | --- | --- | --- | ---: | ---: |
+| Full | Shared | 1593, 1351, 1308, 1314, 1315 | 1490, 1391, 1459, 1439, 1311 | 279829817 | 279436601 |
+| Full | Disjoint | 2049, 2037, 1891, 2173, 1829 | 1312, 1303, 1422, 2876, 1359 | 480763193 | 279436601 |
+| Wide | Shared | 603, 586 | 588, 589 | 166767929 | 166718777 |
+| Wide | Disjoint | 826, 822 | 595, 600 | 279964985 | 166718777 |
+
+Full disjoint median process reads fell 41.9% and median time fell from 2037 to 1359 ms. Full shared median time increased from 1315 to 1439 ms with almost unchanged read traffic. The 2876 ms candidate trial was slower than every baseline disjoint trial. This host also ran other local work during the full profile. Rerun on isolated persistent storage before drawing latency conclusions. Wide disjoint median time fell from 824 to 598 ms, with median high water increasing from 19272 to 20286 KiB. Median `wchar` stayed at 216555438 bytes for full and 129791023 for wide.

@@ -16,7 +16,7 @@ Require [router range verification](ROUTER_MEMORY.md) to cover terminal errors, 
 
 Bound verification scratch and retained output independently. [Cold verification](COLD_RSS.md) must reject corrupt chunks outside a returned slice. An offline payload check must revalidate data after a warm proof.
 
-Offline expansion must reject a missing, wrong-size or corrupt moved dependency on any destination before publishing membership. Measure [cutover work](GROWTH_ACTIONS.md) separately from serving latency and end-to-end interruption.
+Offline expansion must reject a missing, wrong-size or corrupt moved dependency on any destination before publishing membership. Reuse a verification result only under continuous exclusive ownership of the unchanged stores. Test references beyond the bounded memo and measure [cutover work](GROWTH_ACTIONS.md) separately from end-to-end interruption.
 
 A wrong storage member response fails the mirrored operation even in two-ack mode. Before enabling [parallel calls](REPLICA_BOUNDS.md) by default, demonstrate bounded transport memory through cancellation and owner retirement, durable repair convergence after interruption, and stable tail latency with concurrent clients across groups.
 

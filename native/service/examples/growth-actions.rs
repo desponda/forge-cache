@@ -19,18 +19,48 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Key = [u8; 32];
-const BLOCK: usize = 64 << 10;
 const RETAINED: usize = 8;
 const BASE: [u16; 3] = [9101, 9102, 9103];
 const INCOMING: [u16; 3] = [9201, 9202, 9203];
-const MAX_BYTES: u64 = 96 << 20;
-const MAX_OBJECTS: u64 = 2048;
 const MAX_PARTS: u64 = 8192;
 const CUTOVER_LIMIT: Duration = Duration::from_secs(30);
 const REAP_LIMIT: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(2);
 const OUTPUT_LIMIT: usize = 8192;
 const SEED: u64 = 0x9036_8338_2b85_dad1;
+
+#[derive(Clone, Copy)]
+struct Profile {
+    name: &'static str,
+    actions: usize,
+    pairs: usize,
+    object_bytes: usize,
+    max_bytes: u64,
+    max_objects: u64,
+}
+
+const SMALL: Profile = Profile {
+    name: "small",
+    actions: 32,
+    pairs: 1,
+    object_bytes: 64 << 10,
+    max_bytes: 96 << 20,
+    max_objects: 2048,
+};
+const FULL: Profile = Profile {
+    name: "full",
+    actions: 512,
+    pairs: 5,
+    ..SMALL
+};
+const WIDE: Profile = Profile {
+    name: "wide",
+    actions: 2304,
+    pairs: 2,
+    object_bytes: 8 << 10,
+    max_bytes: 64 << 20,
+    max_objects: 8192,
+};
 
 struct Scratch {
     path: PathBuf,
@@ -113,9 +143,9 @@ fn route_oracle() -> Vec<bool> {
     moved
 }
 
-fn payload(id: u64) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(BLOCK);
-    for word in 0..(BLOCK as u64 / 8) {
+fn payload(id: u64, object_bytes: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(object_bytes);
+    for word in 0..(object_bytes as u64 / 8) {
         let n = (SEED ^ (id << 32)).wrapping_add(word.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         bytes.extend(mix(n).to_le_bytes());
     }
@@ -128,23 +158,26 @@ struct Blob {
 }
 
 struct Fixture {
+    profile: Profile,
     moved: Vec<Blob>,
     retained: Vec<Blob>,
 }
 
 impl Fixture {
-    fn new(actions: usize) -> Result<Self> {
+    fn new(profile: Profile) -> Result<Self> {
         let oracle = route_oracle();
         let mut fixture = Self {
+            profile,
             moved: Vec::new(),
             retained: Vec::new(),
         };
         let mut keys = HashSet::new();
-        for id in 0..(actions as u64 * 12) {
-            let key = key(&payload(id));
+        let moved = profile.actions * 2;
+        for id in 0..(profile.actions as u64 * 12) {
+            let key = key(&payload(id, profile.object_bytes));
             let bucket = usize::from(u16::from_le_bytes([key[0], key[1]]));
             let (blobs, limit) = if oracle[bucket] {
-                (&mut fixture.moved, actions * 2)
+                (&mut fixture.moved, moved)
             } else {
                 (&mut fixture.retained, RETAINED)
             };
@@ -152,7 +185,7 @@ impl Fixture {
                 assert!(keys.insert(key), "duplicate fixture digest");
                 blobs.push(Blob { id, key });
             }
-            if fixture.moved.len() == actions * 2 && fixture.retained.len() == RETAINED {
+            if fixture.moved.len() == moved && fixture.retained.len() == RETAINED {
                 return Ok(fixture);
             }
         }
@@ -163,6 +196,10 @@ impl Fixture {
         self.moved.iter().chain(&self.retained)
     }
 
+    fn moved_bytes(&self) -> usize {
+        self.moved.len() * self.profile.object_bytes
+    }
+
     fn action(&self, ordinal: usize, shared: bool) -> Vec<u8> {
         let base = if shared { 0 } else { ordinal * 2 };
         let digest = |offset: usize| {
@@ -171,7 +208,7 @@ impl Fixture {
                     "{:x}",
                     sha2::digest::Output::<Sha256>::from(self.moved[base + offset].key)
                 ),
-                size_bytes: BLOCK as i64,
+                size_bytes: self.profile.object_bytes as i64,
             })
         };
         WireAction {
@@ -221,8 +258,8 @@ fn triple([a, b, c]: [u16; 3]) -> String {
     format!("{a},{b},{c}")
 }
 
-fn open(dir: &Path) -> io::Result<Store> {
-    Store::open(dir, MAX_BYTES, MAX_OBJECTS, MAX_PARTS)
+fn open(dir: &Path, profile: Profile) -> io::Result<Store> {
+    Store::open(dir, profile.max_bytes, profile.max_objects, MAX_PARTS)
 }
 
 struct Cluster {
@@ -233,7 +270,8 @@ struct Cluster {
 }
 
 impl Cluster {
-    fn seed(root: &Path, fixture: &Fixture, actions: usize, shared: bool) -> Result<Self> {
+    fn seed(root: &Path, fixture: &Fixture, shared: bool) -> Result<Self> {
+        let profile = fixture.profile;
         let path = root.join("actions");
         let owners = std::array::from_fn(|i| root.join(format!("owner-{i}")));
         for dir in owners.iter().chain([&path]) {
@@ -250,7 +288,7 @@ impl Cluster {
         let mut sources = Vec::new();
         let mut ids = [[0; 32]; 3];
         for (dir, id) in owners.iter().zip(&mut ids) {
-            let mut store = open(dir)?;
+            let mut store = open(dir, profile)?;
             *id = store.ensure_member_id()?;
             members.extend(*id);
             sources.push(store);
@@ -263,7 +301,10 @@ impl Cluster {
         fs::write(path.join("members.v1"), &members)?;
         let blobs: Vec<_> = fixture.all().collect();
         for batch in blobs.chunks(32) {
-            let data: Vec<_> = batch.iter().map(|blob| payload(blob.id)).collect();
+            let data: Vec<_> = batch
+                .iter()
+                .map(|blob| payload(blob.id, profile.object_bytes))
+                .collect();
             let items: Vec<_> = batch
                 .iter()
                 .zip(&data)
@@ -275,10 +316,10 @@ impl Cluster {
                 }
             }
         }
-        let mut authority = open(&path)?;
+        let mut authority = open(&path, profile)?;
         authority.accept_placement(1, key(&members))?;
         let mut action_bytes = 0;
-        for ordinal in 0..actions {
+        for ordinal in 0..profile.actions {
             let (key, size) = action_key(ordinal);
             let result = fixture.action(ordinal, shared);
             authority.put_action(key, size, &result)?;
@@ -292,12 +333,12 @@ impl Cluster {
         })
     }
 
-    fn command(&self, binary: &Path) -> Command {
+    fn command(&self, binary: &Path, profile: Profile) -> Command {
         let mut command = Command::new(binary);
         command
             .env_clear()
-            .env("FORGE_MAX_BYTES", MAX_BYTES.to_string())
-            .env("FORGE_MAX_OBJECTS", MAX_OBJECTS.to_string())
+            .env("FORGE_MAX_BYTES", profile.max_bytes.to_string())
+            .env("FORGE_MAX_OBJECTS", profile.max_objects.to_string())
             .env("FORGE_MAX_PARTS", MAX_PARTS.to_string())
             .arg("grow")
             .arg(&self.actions)
@@ -307,10 +348,12 @@ impl Cluster {
         command
     }
 
-    fn verify(&self, fixture: &Fixture, actions: usize, shared: bool) -> Result<()> {
+    fn verify(&self, fixture: &Fixture, shared: bool) -> Result<()> {
+        let profile = fixture.profile;
+        let bytes = profile.object_bytes;
         let mut member_ids = Vec::new();
         for (i, dir) in self.owners.iter().enumerate() {
-            let owner = open(dir)?;
+            let owner = open(dir, profile)?;
             member_ids.push(owner.member_id()?.ok_or("unassigned member after grow")?);
             let expected = fixture.moved.len() + if i < 3 { RETAINED } else { 0 };
             let summary = owner.inventory_summary()?;
@@ -321,18 +364,18 @@ impl Cluster {
             );
             for blob in &fixture.moved {
                 assert_eq!(
-                    owner.get(blob.key, BLOCK as u64)?.as_deref(),
-                    Some(payload(blob.id).as_slice()),
+                    owner.get(blob.key, bytes as u64)?.as_deref(),
+                    Some(payload(blob.id, bytes).as_slice()),
                     "owner {i}, moved object {}",
                     blob.id
                 );
             }
             for blob in &fixture.retained {
-                let actual = owner.get(blob.key, BLOCK as u64)?;
+                let actual = owner.get(blob.key, bytes as u64)?;
                 if i < 3 {
                     assert_eq!(
                         actual.as_deref(),
-                        Some(payload(blob.id).as_slice()),
+                        Some(payload(blob.id, bytes).as_slice()),
                         "source {i}, retained object {}",
                         blob.id
                     );
@@ -347,7 +390,7 @@ impl Cluster {
         }
         assert_eq!(member_ids[..3], self.initial_ids);
         assert_eq!(member_ids.iter().collect::<HashSet<_>>().len(), 6);
-        let authority = open(&self.actions)?;
+        let authority = open(&self.actions, profile)?;
         let members = fs::read(self.actions.join("members.v1"))?;
         let mut expected_prefix = b"forge-members-v2\0".to_vec();
         expected_prefix.extend(2u64.to_le_bytes());
@@ -364,9 +407,9 @@ impl Cluster {
         let summary = authority.inventory_summary()?;
         assert_eq!(
             (summary.objects, summary.actions, summary.action_bytes),
-            (0, actions as u64, self.action_bytes as u64)
+            (0, profile.actions as u64, self.action_bytes as u64)
         );
-        for ordinal in 0..actions {
+        for ordinal in 0..profile.actions {
             let (key, size) = action_key(ordinal);
             assert_eq!(
                 authority.get_action(key, size)?.as_deref(),
@@ -481,7 +524,7 @@ fn cutover(mut command: Command, scratch: &Scratch) -> Result<(String, Value)> {
     ))
 }
 
-fn verify_report(report: &str, moved: usize) -> Result<()> {
+fn verify_report(report: &str, fixture: &Fixture) -> Result<()> {
     let numbers: BTreeMap<_, _> = report
         .split_whitespace()
         .filter_map(|field| field.split_once('='))
@@ -489,9 +532,9 @@ fn verify_report(report: &str, moved: usize) -> Result<()> {
     for (field, expected) in [
         ("generation", 2),
         ("copies", 3),
-        ("moved_objects", moved),
-        ("logical_bytes", moved * BLOCK),
-        ("scanned_entries", (moved + RETAINED) * 3),
+        ("moved_objects", fixture.moved.len()),
+        ("logical_bytes", fixture.moved_bytes()),
+        ("scanned_entries", fixture.all().count() * 3),
     ] {
         if numbers
             .get(field)
@@ -511,15 +554,16 @@ fn trial(
     binary: &Path,
     binary_hash: &str,
     fixture: &Fixture,
-    actions: usize,
     shared: bool,
     pair: usize,
 ) -> Result<()> {
+    let profile = fixture.profile;
+    let actions = profile.actions;
     let scratch = Scratch::new()?;
-    let cluster = Cluster::seed(&scratch.path, fixture, actions, shared)?;
-    let (report, measurement) = cutover(cluster.command(binary), &scratch)?;
-    verify_report(&report, fixture.moved.len())?;
-    cluster.verify(fixture, actions, shared)?;
+    let cluster = Cluster::seed(&scratch.path, fixture, shared)?;
+    let (report, measurement) = cutover(cluster.command(binary, profile), &scratch)?;
+    verify_report(&report, fixture)?;
+    cluster.verify(fixture, shared)?;
     println!(
         "{}",
         json!({
@@ -529,7 +573,7 @@ fn trial(
             "dependency_references": 2 * actions,
             "distinct_moved_dependencies": if shared { 2 } else { 2 * actions },
             "moved_objects": fixture.moved.len(), "retained_objects": fixture.retained.len(),
-            "logical_bytes_per_new_replica": fixture.moved.len() * BLOCK,
+            "logical_bytes_per_new_replica": fixture.moved_bytes(),
             "verified_source_copies": (fixture.moved.len() + fixture.retained.len()) * 3,
             "verified_target_copies": fixture.moved.len() * 3,
             "verified_actions": actions, "cutover": measurement,
@@ -549,15 +593,16 @@ fn executable(path: &Path) -> Result<(PathBuf, String)> {
 }
 
 fn main() -> Result<()> {
-    let usage = "usage: growth-actions FORGE_SERVICE [--compare FORGE_SERVICE] [--full]";
+    let usage = "usage: growth-actions FORGE_SERVICE [--compare FORGE_SERVICE] [--full | --wide]";
     let mut args = env::args_os().skip(1);
     let first = args.next().ok_or(usage)?;
     let mut compare = None;
-    let mut full = false;
+    let mut profile = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--compare") if compare.is_none() => compare = Some(args.next().ok_or(usage)?),
-            Some("--full") if !full => full = true,
+            Some("--full") if profile.is_none() => profile = Some(FULL),
+            Some("--wide") if profile.is_none() => profile = Some(WIDE),
             _ => return Err(usage.into()),
         }
     }
@@ -565,24 +610,25 @@ fn main() -> Result<()> {
     if let Some(compare) = compare {
         binaries.push(executable(Path::new(&compare))?);
     }
-    let (actions, pairs) = if full { (512, 5) } else { (32, 1) };
-    let fixture = Fixture::new(actions)?;
+    let profile = profile.unwrap_or(SMALL);
+    let fixture = Fixture::new(profile)?;
     let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")?;
     let fs_type = rustix::fs::statfs(env::temp_dir())?.f_type;
     println!(
         "{}",
         json!({
-            "type": "workload", "version": "growth-actions-v1", "profile": if full { "full" } else { "small" },
-            "actions": actions, "pairs": pairs, "object_bytes": BLOCK, "corpus_sha256": fixture.fingerprint(),
+            "type": "workload", "version": "growth-actions-v1", "profile": profile.name,
+            "actions": profile.actions, "pairs": profile.pairs, "object_bytes": profile.object_bytes,
+            "corpus_sha256": fixture.fingerprint(),
             "seed": format!("0x{SEED:016x}"), "arch": env::consts::ARCH, "kernel": kernel.trim(), "fs_type": fs_type,
             "binary_sha256": binaries.iter().map(|(_, hash)| hash).collect::<Vec<_>>(),
         })
     );
-    for pair in 0..pairs {
+    for pair in 0..profile.pairs {
         for shared in [pair % 2 == 0, pair % 2 != 0] {
             for index in 0..binaries.len() {
                 let (path, hash) = &binaries[(index + pair) % binaries.len()];
-                trial(path, hash, &fixture, actions, shared, pair + 1)?;
+                trial(path, hash, &fixture, shared, pair + 1)?;
             }
         }
     }
@@ -593,14 +639,13 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn corpus_and_action_references_match_the_control() -> Result<()> {
-        let fixture = Fixture::new(32)?;
-        assert_eq!(fixture.moved.len(), 64);
+    fn check_references(fixture: &Fixture, distinct: usize) -> Result<()> {
+        let profile = fixture.profile;
+        assert_eq!(fixture.moved.len(), distinct);
         assert_eq!(fixture.retained.len(), 8);
         let mut shared_refs = HashSet::new();
         let mut disjoint_refs = HashSet::new();
-        for ordinal in 0..32 {
+        for ordinal in 0..profile.actions {
             let shared = fixture.action(ordinal, true);
             let disjoint = fixture.action(ordinal, false);
             assert_eq!(shared.len(), disjoint.len());
@@ -608,13 +653,39 @@ mod tests {
                 let action = WireAction::decode(encoded.as_slice())?;
                 assert_eq!(action.exit_code, ordinal as i32);
                 for digest in [action.stdout_digest.unwrap(), action.stderr_digest.unwrap()] {
-                    assert_eq!(digest.size_bytes, BLOCK as i64);
-                    seen.insert(digest.hash);
+                    assert_eq!(digest.size_bytes, profile.object_bytes as i64);
+                    let is_new = seen.insert(digest.hash);
+                    if ordinal == 0 {
+                        assert!(is_new, "the two output roles must differ");
+                    }
                 }
             }
         }
-        assert_eq!((shared_refs.len(), disjoint_refs.len()), (2, 64));
+        assert_eq!((shared_refs.len(), disjoint_refs.len()), (2, distinct));
         assert!(shared_refs.is_subset(&disjoint_refs));
+        Ok(())
+    }
+
+    #[test]
+    fn existing_workloads_keep_their_corpora() -> Result<()> {
+        let small = Fixture::new(SMALL)?;
+        check_references(&small, 64)?;
+        assert_eq!(
+            small.fingerprint(),
+            "a66acfa68a04b24a0e53b891b57efa5c16af7c40e3ec4d39fb1bb0d45b44df7e"
+        );
+        assert_eq!(
+            Fixture::new(FULL)?.fingerprint(),
+            "94b134e3301c565af84a0fcb57d701af41c117f20d59a6c4f43b4f564362f101"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wide_corpus_crosses_the_dependency_cache_with_bounded_payload() -> Result<()> {
+        let fixture = Fixture::new(WIDE)?;
+        check_references(&fixture, 4608)?;
+        assert_eq!(fixture.moved_bytes(), 36 << 20);
         Ok(())
     }
 

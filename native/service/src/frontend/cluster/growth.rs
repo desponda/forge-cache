@@ -5,7 +5,7 @@ use super::{
     members::{Members, lock},
     prefill, read_layout,
     rebuild::{
-        check_growth_actions, open_actions, scan, sync_target, write_committed_report, write_report,
+        VerifiedGrowth, open_actions, scan, sync_target, write_committed_report, write_report,
     },
 };
 use crate::{Store, existing_store, open_store};
@@ -140,12 +140,12 @@ struct Progress {
     bytes: u64,
 }
 
-fn migrate(
+fn migrate<'a>(
     sources: &[Store],
-    targets: &mut [Store],
+    targets: &'a mut [Store],
     history: &[Placement],
     next: &Placement,
-) -> Result<Progress> {
+) -> Result<(Progress, VerifiedGrowth<'a>)> {
     let current = history.last().ok_or("missing placement")?;
     let mut stats = Progress::default();
     let new_group = current.weights().len();
@@ -183,39 +183,33 @@ fn migrate(
         })?;
         batch.flush(targets)?;
     }
-    for target in targets.iter() {
-        let mut checked = 0;
-        let mut bytes = 0;
-        scan(target, |entry| {
-            if entry.kind != Kind::Cas
-                || next.route(&entry.digest) != new_group
-                || !target.verify(entry.digest, entry.size)?
-            {
-                return Err("migration verification failed".into());
-            }
-            // Completed prefill objects must still be present in the
-            // authoritative source union. Count equality alone cannot
-            // detect one foreign object replacing a required object.
-            let group = current.route(&entry.digest);
-            let mut found = false;
-            for source in &sources[group * 3..(group * 3 + 3).min(sources.len())] {
-                if source.contains(entry.digest, entry.size)? {
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                return Err("unrecognized prefill object".into());
-            }
-            checked += 1;
-            bytes += entry.size;
-            Ok(())
-        })?;
-        if checked != stats.copied || bytes != stats.bytes {
-            return Err("migration object count mismatch".into());
+    let mut totals = [(0u64, 0u64); 3];
+    let verified = VerifiedGrowth::scan(targets, |slot, entry| {
+        if next.route(&entry.digest) != new_group {
+            return Err("migration verification failed".into());
         }
+        // Completed prefill objects must still be present in the
+        // authoritative source union. Count equality alone cannot
+        // detect one foreign object replacing a required object.
+        let group = current.route(&entry.digest);
+        let mut found = false;
+        for source in &sources[group * 3..(group * 3 + 3).min(sources.len())] {
+            if source.contains(entry.digest, entry.size)? {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err("unrecognized prefill object".into());
+        }
+        totals[slot].0 += 1;
+        totals[slot].1 += entry.size;
+        Ok(())
+    })?;
+    if totals != [(stats.copied, stats.bytes); 3] {
+        return Err("migration object count mismatch".into());
     }
-    Ok(stats)
+    Ok((stats, verified))
 }
 
 pub(crate) fn grow(
@@ -296,8 +290,8 @@ fn run_growth(
         }
         targets
     };
-    let stats = migrate(&sources, &mut targets, &history, &next)?;
-    check_growth_actions(&actions, &targets, old / 3, &next)?;
+    let (stats, verified) = migrate(&sources, &mut targets, &history, &next)?;
+    verified.check_actions(&actions, old / 3, &next)?;
     for path in &paths[old..] {
         sync_target(Path::new(path))?;
     }
@@ -331,11 +325,12 @@ mod tests {
         let (key, data) = entries.next().unwrap();
         sources[0].put(key, &data).unwrap();
         targets[0].put(key, &data).unwrap();
-        let pass = migrate(&sources, &mut targets, &history, &next).unwrap();
+        let (pass, _) = migrate(&sources, &mut targets, &history, &next).unwrap();
         assert_eq!((pass.copied, pass.caught_up), (1, 1));
         assert_eq!(
             migrate(&sources, &mut targets, &history, &next)
                 .unwrap()
+                .0
                 .caught_up,
             0
         );
@@ -375,7 +370,7 @@ mod tests {
         assert!(migrate(&sources, &mut failed, &history, &next).is_err());
         assert!(failed[0].inventory().unwrap().summary().objects > 0);
         let mut fresh = [open(4, 16 << 20), open(5, 16 << 20), open(6, 16 << 20)];
-        let result = migrate(&sources, &mut fresh, &history, &next).unwrap();
+        let (result, _) = migrate(&sources, &mut fresh, &history, &next).unwrap();
         assert_eq!(result.copied, inputs.len() as u64 + 1);
         assert_eq!(result.bytes, (inputs.len() * 4 + data.len()) as u64);
         for store in sources.iter().chain(&fresh) {

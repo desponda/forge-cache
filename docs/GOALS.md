@@ -20,7 +20,7 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 [Local edges](EDGE.md) separate CAS routing from the action process. [Two-group load](EDGE_LOAD.md) improved with two edges and flattened with four. Measure independent host scaling and action-authority availability before generalizing.
 
-[Single-pass growth verification](GROWTH_ACTIONS.md#single-scan-comparison) reduced cutover reads with shared dependencies. Distinct outputs still require full validation. Measure stopped time on persistent storage including drain and restart.
+[Stopped expansion](GROWTH_ACTIONS.md) reuses the full verification of each destination while the same target handles remain immutable. Measure real device traffic, client drain and restart. Publishing a larger placement still requires downtime.
 
 [Parallel replica calls](WAVE_LOAD.md) improve single-client throughput on loopback. Keep them opt-in until concurrent tail latency, transport memory during stalls and recovery across multiple groups are measured. Shortening the stopped growth phase remains a priority.
 
