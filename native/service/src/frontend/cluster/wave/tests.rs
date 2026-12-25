@@ -144,3 +144,51 @@ fn strict_mode_requires_all_three_replies() {
     assert_eq!(error.code(), Code::Unavailable);
     assert_eq!(error.message(), "mirror reply omitted");
 }
+
+#[test]
+fn pair_releases_partial_reservations_and_retained_bodies_block_reuse() {
+    let waves = Waves::default();
+    let common = Arc::new(Semaphore::new(4));
+    let occupied = common.clone().try_acquire_many_owned(4).unwrap();
+    assert!(waves.pair(&common).is_none());
+    assert_eq!(waves.lookup.extra.available_permits(), 2);
+    assert_eq!(waves.sibling.available_permits(), 3);
+    drop(occupied);
+    let pair = waves.pair(&common).unwrap();
+    assert_eq!(common.available_permits(), 3);
+    assert_eq!(waves.sibling.available_permits(), 0);
+    assert_eq!(waves.lookup.extra.available_permits(), 0);
+    assert!(waves.pair(&common).is_none());
+    let [body, other, last] = pair.second;
+    drop((other, last, pair.first, pair._wave));
+    assert_eq!(common.available_permits(), 4);
+    assert_eq!(waves.sibling.available_permits(), 2);
+    assert!(waves.pair(&common).is_none());
+    assert_eq!(waves.lookup.extra.available_permits(), 2);
+    drop(body);
+    assert!(waves.pair(&common).is_some());
+}
+
+#[tokio::test]
+async fn presence_wait_is_bounded_and_cancellation_leaves_no_slot_reserved() {
+    use tokio::time::{Duration, Instant};
+    let pool = Arc::new(Semaphore::new(1));
+    let held = pool.clone().try_acquire_owned().unwrap();
+    let kind = WaveKind::Presence(Instant::now() + Duration::from_secs(5));
+    {
+        let pending = kind.reserve(&pool, "busy");
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("wait bypassed a held body"),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+    let expired = WaveKind::Presence(Instant::now());
+    let error = expired.reserve(&pool, "busy").await.unwrap_err();
+    assert_eq!(error.code(), Code::ResourceExhausted);
+    drop(held);
+    let free = pool.clone().try_acquire_owned().unwrap();
+    drop(free);
+    assert_eq!(pool.available_permits(), 1);
+}

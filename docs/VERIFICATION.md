@@ -14,6 +14,8 @@ Run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --t
 
 ## Parallel mirrors
 
+On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test group_parallel --example group-load --bin forge-service` for group barriers, contention, slot lifetime and placement-order failures. Follow [the mixed presence comparison](GROUP_LOAD.md) to check refusals alongside successful latency.
+
 On Linux run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service --test wave_overlap --test wave_failure --test wave_pressure --test wave_integrity --test wave_missing --example wave-load`. Use the [paired release workload](WAVE_LOAD.md) for throughput and [replica bounds](REPLICA_BOUNDS.md) for remaining stress cases.
 
 ## Node reference baseline

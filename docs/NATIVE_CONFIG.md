@@ -49,7 +49,7 @@ The frontend rejects `FORGE_INVENTORY_PORT`, `FORGE_PREFILL_SOURCE`, `FORGE_TRAC
 | --- | --- | --- | --- |
 | `FORGE_LOCAL_VERIFY` | `0` | `0` or `1` | Opt in on every trusted standard owner before enabling the cluster authority. Owners verify action outputs locally. Edges, single-owner frontends and retaining stores reject enablement. |
 | `FORGE_EDGE_REPAIR` | `0` | `0` or `1` | Enable on both the local authority and edges with `FORGE_MIRROR_ACKS=2` to [record degraded writes](EDGE.md). Ignored by standalone owners and frontends. |
-| `FORGE_CLUSTER_PARALLEL` | `0` | `0` or `1` | Cluster only. Allow [one overlapping upload and one overlapping lookup](REPLICA_BOUNDS.md) per router. |
+| `FORGE_CLUSTER_PARALLEL` | `0` | `0` or `1` | Cluster only. Allow [one upload wave and one lookup wave with up to two presence groups](REPLICA_BOUNDS.md) per router. |
 | `FORGE_CLUSTER_READ_FALLBACK` | `0` | `0` or `1` | Cluster ByteStream reads only. After 200 ms without a first frame, try other replicas before retrying the primary. |
 | `FORGE_MIRROR_ACKS` | `3` | `2` or `3` | Cluster authority and edges. Ignored by standalone owners and frontends. An edge also requires paired repair support for two acknowledgements. `2` allows one owner per shard to be unavailable for a write and records a durable repair obligation. Other values fail startup. |
 | `FORGE_PREFILL_DEFER` | `0` | `0` or `1` | The prefill command can defer one unavailable source per group per invocation. Review deferred counts and repeat a strict sweep after recovery. |

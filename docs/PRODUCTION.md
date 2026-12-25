@@ -26,6 +26,8 @@ A wrong storage member response fails the mirrored operation even in two-ack mod
 
 ## Horizontal architecture to validate
 
+For [multi-group presence](GROUP_LOAD.md), compare verified throughput at fixed p99 and refusal limits. Include retained request bodies after cancellation, process memory and simultaneous writes. The local paired test does not establish node scaling.
+
 [Local edges](EDGE.md) exercise multiple processes on one host. Require independent failure domains, authenticated routing and metadata quorum before relying on this topology for host loss. Measure latency and refusals alongside aggregate throughput.
 
 - **Request path.** Stateless REAPI front ends route by trust domain and digest to versioned virtual shards. Avoid a central service on each hit. Separate admission for reads, writes and maintenance. Use bounded streaming and cancellation throughout.
