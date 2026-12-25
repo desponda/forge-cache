@@ -4,6 +4,10 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+Use the [release candidate roadmap](ROADMAP.md) for the order of work,
+the supported profile and the next acceptance check. The results below
+record what individual configurations have demonstrated.
+
 [Directory outputs](DIRECTORY_OUTPUTS.md) extend file action reuse to a
 bounded set of nested outputs. Keep publication opt-in through the reader
 upgrade. Verify repair and restart with the complete file and directory

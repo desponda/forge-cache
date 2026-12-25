@@ -4,6 +4,8 @@ Forge Cache is a remote build cache for Bazel. It reuses build outputs across ma
 
 **Pre-production.** The Rust server supports trusted clients on a single host. See the [production requirements](docs/PRODUCTION.md) for open reliability and scaling work. The project license is pending owner selection. Vendored schemas retain their upstream terms.
 
+Follow the [release candidate roadmap](docs/ROADMAP.md) for the current milestone, test evidence and remaining release gates.
+
 ## Rust service
 
 The [Rust server](docs/decisions/0004-rust-reapi.md) supports a subset of the Remote Execution API over gRPC. On Linux with Rust 1.89 or newer, start it with a fresh, private directory.
