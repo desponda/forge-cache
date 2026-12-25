@@ -472,6 +472,76 @@ async fn surviving_body_from_a_previous_walk_forces_serial_dispatch() {
 }
 
 #[tokio::test]
+async fn retry_waits_for_the_previous_shared_body_without_displacing_foreground() {
+    let fixture = Fixture::new([
+        Peer {
+            write: Some(Semaphore::new(0)),
+            ..Peer::default()
+        },
+        Peer::default(),
+        Peer::default(),
+    ])
+    .await;
+    let owner = &fixture.source[0];
+    let shared = &owner.upload_bodies;
+    // Model cancellation after HTTP/2 takes ownership of queued DATA. Only
+    // the old body retains this shared charge. Its transfer slot is free.
+    let prior_copy = Arc::new(shared.clone().try_acquire_owned().unwrap());
+    let draining_body = Arc::clone(&prior_copy);
+    *fixture.budget.last.lock().unwrap() = Arc::downgrade(&prior_copy);
+    drop(prior_copy);
+    assert_eq!(owner.transfers.available_permits(), 4);
+    assert_eq!(fixture.budget.sibling.available_permits(), 1);
+
+    let started = Instant::now();
+    let observe_old_charge = async {
+        loop {
+            assert_eq!(
+                fixture.writes(),
+                [0; 3],
+                "retry dispatched before the old body drained"
+            );
+            let foreground = shared
+                .clone()
+                .try_acquire_many_owned(3)
+                .expect("the old shared body must leave three foreground slots");
+            drop(foreground);
+            sleep(PERMIT_POLL).await;
+        }
+    };
+    let error = tokio::select! {
+        _ = observe_old_charge => unreachable!(),
+        result = timeout(PERMIT_WAIT + LIMIT, fixture.copy(true)) => {
+            result.expect("retry did not stop within its admission budget").unwrap_err()
+        }
+    };
+    assert_eq!(error.code(), Code::ResourceExhausted);
+    assert!(started.elapsed() >= PERMIT_WAIT);
+    assert_eq!(fixture.writes(), [0; 3]);
+    assert_eq!(shared.available_permits(), 3);
+    assert_eq!(owner.transfers.available_permits(), 4);
+
+    drop(draining_body);
+    assert_eq!(shared.available_permits(), 4);
+    let release_current = async {
+        until(|| fixture.writes()[0] == 1).await;
+        let _foreground = shared
+            .clone()
+            .try_acquire_many_owned(3)
+            .expect("the new shared body must leave three foreground slots");
+        fixture.peers[0].write.as_ref().unwrap().add_permits(1);
+    };
+    let (result, ()) = timeout(PERMIT_WAIT + LIMIT + LIMIT, async {
+        tokio::join!(fixture.copy(true), release_current)
+    })
+    .await
+    .expect("retry did not make progress after old body drained");
+    assert_eq!(result.unwrap(), 3);
+    assert_eq!(fixture.writes(), [1; 3]);
+    assert_eq!(owner.transfers.available_permits(), 4);
+}
+
+#[tokio::test]
 async fn stalled_growth_pair_leaves_room_for_every_remaining_foreground_transfer() {
     let fixture = Fixture::new(std::array::from_fn(|_| Peer {
         write: Some(Semaphore::new(0)),
