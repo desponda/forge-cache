@@ -164,7 +164,7 @@ pub(super) async fn write_peer(
     write_channel(channel, name, payload, Instant::now() + PEER_TIMEOUT).await
 }
 
-async fn write_channel(
+pub(super) async fn write_channel(
     channel: crate::frontend::RequestChannel,
     name: String,
     payload: &Arc<Upload>,
