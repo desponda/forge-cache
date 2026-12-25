@@ -26,6 +26,8 @@ use tonic::{Code, Request, Response, Status, Streaming, codegen::BoxStream};
 pub(super) const PEER_TIMEOUT: Duration = Duration::from_secs(5);
 const FIRST_FRAME_BUDGET: Duration = Duration::from_millis(200);
 
+#[cfg(test)]
+mod ack_tests;
 mod replay_fetch;
 mod replay_response;
 mod replay_upload;
