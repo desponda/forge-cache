@@ -66,7 +66,7 @@ jobs:
           target/debug/examples/forge-verify context --check-only
           target/debug/examples/forge-verify checks
           python3 ../../scripts/check-build-context.py
-          node ../../scripts/native-config.mjs target/debug/forge-service
+          target/debug/examples/forge-verify native-config target/debug/forge-service
           node ../../scripts/native-mirror-metrics.mjs target/debug/forge-service
           node ../../scripts/native-ram-metrics.mjs target/debug/forge-service
           node ../../scripts/native-ram-coalescing.mjs target/debug/forge-service
@@ -79,7 +79,7 @@ jobs:
           node ../../scripts/native-frontend.mjs target/debug/forge-service
           node ../../scripts/native-ram.mjs target/debug/forge-service
           node ../../scripts/native-ram-admission.mjs target/debug/forge-service
-          node ../../scripts/native-health.mjs target/debug/forge-service
+          target/debug/examples/forge-verify native-health target/debug/forge-service
           node ../../scripts/native-capacity.mjs target/debug/forge-service
           node ../../scripts/native-space.mjs target/debug/forge-service
           node ../../scripts/native-repair-status.mjs target/debug/forge-service

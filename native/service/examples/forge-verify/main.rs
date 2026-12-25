@@ -2,7 +2,13 @@ mod checks;
 mod context;
 #[cfg(target_os = "linux")]
 mod native_cli;
+#[cfg(target_os = "linux")]
+mod operator;
 mod process;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "../../tests/support/mod.rs"]
+mod support;
 #[cfg(target_os = "linux")]
 mod codec {
     pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
@@ -13,7 +19,9 @@ use std::{env, ffi::OsString, path::PathBuf, process::ExitCode, time::Duration};
 const USAGE: &str = "Usage: forge-verify context [--check-only] [--root CHECKOUT] [--ignore FILE] \
                      [--cargo EXECUTABLE] [--target TRIPLE] [--timeout SECONDS]\n       \
                      forge-verify checks [--root CHECKOUT]\n       \
-                     forge-verify native-cli FORGE_SERVICE";
+                     forge-verify native-cli FORGE_SERVICE\n       \
+                     forge-verify native-config FORGE_SERVICE\n       \
+                     forge-verify native-health FORGE_SERVICE";
 
 struct Options {
     root: PathBuf,
@@ -105,6 +113,15 @@ fn main() -> ExitCode {
             let result = native_cli::run(args.by_ref());
             #[cfg(not(target_os = "linux"))]
             let result = Err("native-cli requires Linux".into());
+            Some(result)
+        }
+        Some(command @ ("native-config" | "native-health")) => {
+            let command = command.to_owned();
+            args.next();
+            #[cfg(target_os = "linux")]
+            let result = operator::run(&command, args.by_ref()).map_err(|error| error.to_string());
+            #[cfg(not(target_os = "linux"))]
+            let result = Err(format!("{command} requires Linux"));
             Some(result)
         }
         _ => None,

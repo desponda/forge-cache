@@ -41,8 +41,8 @@ The checker reads this JSON inventory, confirms each usage clause still appears 
   "forms": [
     { "id": "owner", "usage": "DIR PORT", "default": true, "prefix": [], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "scripts/native-reconcile.mjs", "text": "[dir, port]" }] },
     { "id": "frontend", "usage": "frontend OWNER_PORT PORT", "prefix": ["frontend"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "scripts/native-ram.mjs", "text": "['frontend', String(port), '0']" }] },
-    { "id": "cluster", "usage": "cluster ACTION_DIR PORT P1,P2,P3 ...", "prefix": ["cluster"], "minArgs": 4, "maxArgs": null, "evidence": [{ "file": "scripts/native-health.mjs", "text": "['cluster', actions, 0," }] },
-    { "id": "cluster-health", "usage": "cluster-health ACTION_DIR", "prefix": ["cluster-health"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "scripts/native-health.mjs", "text": "command('cluster-health', code)" }] },
+    { "id": "cluster", "usage": "cluster ACTION_DIR PORT P1,P2,P3 ...", "prefix": ["cluster"], "minArgs": 4, "maxArgs": null, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": ".arg(\"cluster\")" }] },
+    { "id": "cluster-health", "usage": "cluster-health ACTION_DIR", "prefix": ["cluster-health"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": "command(\"cluster-health\", code)" }] },
     { "id": "repair-status", "usage": "repair-status ACTION_DIR", "prefix": ["repair-status"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "scripts/native-repair-status.mjs", "text": "['repair-status', actions]" }] },
     { "id": "inspect-cluster", "usage": "inspect-cluster ACTION_DIR", "prefix": ["inspect-cluster"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "scripts/native-cluster.mjs", "text": "['inspect-cluster', join(root, name)]" }] },
     { "id": "plan-growth", "usage": "plan-growth ACTION_DIR WEIGHT", "prefix": ["plan-growth"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "scripts/native-cluster.mjs", "text": "['plan-growth', join(root, name), '2']" }] },

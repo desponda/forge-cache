@@ -830,7 +830,15 @@ Run `python3 scripts/check-service-context.py` and `python3 scripts/check-chart.
 with Helm 3 and PyYAML installed. The context check covers the current
 ignore patterns. Build the service image separately to verify Docker behavior.
 
-On Linux run `node scripts/native-health.mjs native/service/target/debug/forge-service` and `node scripts/native-capacity.mjs native/service/target/debug/forge-service` after the debug build. These passed in an ARM64 Linux VM alongside 198 Rust tests. See [probe interpretation](HEALTH.md) and [accounting](CAPACITY.md).
+Build and run the binary-driven configuration and health fixtures with the default service build. Both generate their own fixture data in the local temporary directory.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin=forge-service --example forge-verify
+native/service/target/debug/examples/forge-verify native-config native/service/target/debug/forge-service
+native/service/target/debug/examples/forge-verify native-health native/service/target/debug/forge-service
+```
+
+The previous Node health fixture and the capacity fixture passed in an ARM64 Linux VM alongside 198 Rust tests. See [probe interpretation](HEALTH.md) and [accounting](CAPACITY.md). The capacity fixture still runs with `node scripts/native-capacity.mjs native/service/target/debug/forge-service`.
 
 ## After expansion
 

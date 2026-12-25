@@ -1,13 +1,10 @@
 //! Verify the real native CLI against disposable owners on loopback.
-#[allow(dead_code)]
-#[path = "../../tests/support/mod.rs"]
-mod support;
-
 #[allow(dead_code, clippy::doc_lazy_continuation)]
 mod wire {
     tonic::include_proto!("api");
 }
 
+use super::support::{Service, TestRoot};
 use regex::Regex;
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -20,7 +17,6 @@ use std::{
     process::Command,
     time::Duration,
 };
-use support::{Service, TestRoot};
 use tonic::{
     Code,
     transport::{Channel, Endpoint},

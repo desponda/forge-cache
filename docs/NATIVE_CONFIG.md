@@ -80,10 +80,11 @@ cargo run --locked --manifest-path native/service/Cargo.toml --example forge-ver
 
 It discovers production `FORGE_` names in Rust source, requires each supported setting in this reference, checks declared role rejection text and checks that the usage text retains its listed maintenance commands. Synthetic drift cases cover a new undocumented setting, test hooks, benchmark-only source paths, role error changes and a missing usage command.
 
-Run the binary-driven configuration fixture on Linux after building the native service:
+From the repository root on Linux with the locked Rust dependencies cached, run the binary-driven configuration fixture:
 
 ```sh
-node scripts/native-config.mjs target/release/forge-service
+cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin=forge-service --example forge-verify
+native/service/target/debug/examples/forge-verify native-config native/service/target/debug/forge-service
 ```
 
 It checks missing-argument usage, malformed owner configuration and storage-only setting rejection by frontend and router processes. It uses temporary directories and loopback-only inputs.
