@@ -9,7 +9,10 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Request, Response, Status, Streaming, codegen::BoxStream};
 
+mod large;
+mod staging;
 mod timed;
+pub(crate) use staging::Budget;
 pub(crate) use timed::timed;
 
 // Queue before decoding upload frames or allocating a read buffer.
@@ -87,18 +90,43 @@ pub(crate) fn validate_read(r: &ReadRequest) -> Result<ReadRange, Status> {
 }
 
 pub(crate) async fn upload(
-    mut input: Streaming<WriteRequest>,
+    input: Streaming<WriteRequest>,
 ) -> Result<([u8; 32], String, Vec<u8>), Status> {
+    match receive(input, None).await? {
+        Upload::Buffered(key, name, bytes) => Ok((key, name, bytes)),
+        Upload::Staged(_) => Err(Status::internal("unexpected staged upload")),
+    }
+}
+
+enum Upload {
+    Buffered([u8; 32], String, Vec<u8>),
+    Staged(staging::Prepared),
+}
+
+// Use the same resource, offset, length and clean-EOF rules for memory
+// and scratch uploads. A frontend never passes an owner staging budget.
+async fn receive(
+    mut input: Streaming<WriteRequest>,
+    staging: Option<(&Budget, &mut Option<OwnedSemaphorePermit>)>,
+) -> Result<Upload, Status> {
     let mut frame = input
         .message()
         .await?
         .ok_or_else(|| Status::invalid_argument("empty stream"))?;
     let name = std::mem::take(&mut frame.resource_name);
     let (key, size) = resource(&name, true)?;
-    if size > OBJECT_LIMIT as u64 {
-        return Err(Status::invalid_argument("blob exceeds 16 MiB"));
-    }
-    let mut bytes = Vec::with_capacity(size as usize);
+    let mut bytes = Vec::new();
+    let mut scratch = if size > OBJECT_LIMIT as u64 {
+        let (budget, permit) =
+            staging.ok_or_else(|| Status::invalid_argument("blob exceeds 16 MiB"))?;
+        let reserved = budget.reserve(key, size).map_err(large::scratch_error)?;
+        let writer = large::blocking(permit, move || reserved.open()).await?;
+        Some((writer, permit))
+    } else {
+        bytes.reserve_exact(size as usize);
+        None
+    };
+    let mut offset = 0;
     let mut frames = 0;
     loop {
         frames += 1;
@@ -108,15 +136,23 @@ pub(crate) async fn upload(
         if !frame.resource_name.is_empty() && frame.resource_name != name {
             return Err(Status::invalid_argument("upload resource changed"));
         }
-        if frame.write_offset != bytes.len() as i64 {
+        if frame.write_offset != offset as i64 {
             return Err(Status::out_of_range("unexpected write offset"));
         }
-        if frame.data.len() > size as usize - bytes.len() {
+        let len = frame.data.len() as u64;
+        if len > size - offset {
             return Err(Status::invalid_argument("excess upload data"));
         }
-        bytes.extend_from_slice(&frame.data);
+        if let Some((writer, permit)) = scratch.take() {
+            let data = frame.data;
+            let writer = large::blocking(permit, move || writer.append(offset, &data)).await?;
+            scratch = Some((writer, permit));
+        } else {
+            bytes.extend_from_slice(&frame.data);
+        }
+        offset += len;
         if frame.finish_write {
-            if bytes.len() as u64 != size || input.message().await?.is_some() {
+            if offset != size || input.message().await?.is_some() {
                 return Err(Status::invalid_argument("incorrect upload termination"));
             }
             break;
@@ -126,7 +162,12 @@ pub(crate) async fn upload(
             .await?
             .ok_or_else(|| Status::invalid_argument("unfinished upload"))?;
     }
-    Ok((key, name, bytes))
+    match scratch {
+        Some((writer, permit)) => Ok(Upload::Staged(
+            large::blocking(permit, move || writer.prepare()).await?,
+        )),
+        None => Ok(Upload::Buffered(key, name, bytes)),
+    }
 }
 
 #[tonic::async_trait]
@@ -143,6 +184,12 @@ impl ByteStream for Cache {
             end,
         } = validate_read(&r)?;
         let permit = transfer(&self.transfers, &self.transfer_waiters).await?;
+        if size > OBJECT_LIMIT as u64 {
+            if self.staging.is_none() || size > staging::MAX_BYTES {
+                return Err(Status::not_found("missing blob"));
+            }
+            return large::read(self, key, size, start as usize..end as usize, permit).await;
+        }
         let flights = self.flights.clone();
         let (mut data, permit) = self
             .run(move |store| {
@@ -160,9 +207,6 @@ impl ByteStream for Cache {
                 } else {
                     // Range buffers never enter the whole-object flight table.
                     flights.record_origin();
-                    if size > OBJECT_LIMIT as u64 {
-                        return Err(missing());
-                    }
                     db.get_range(key, size, start as usize..end as usize)
                         .map_err(storage_error)?
                         .map(Bytes::from)
@@ -188,16 +232,26 @@ impl ByteStream for Cache {
         &self,
         request: Request<Streaming<WriteRequest>>,
     ) -> Result<Response<WriteResponse>, Status> {
-        let permit = transfer(&self.transfers, &self.transfer_waiters).await?;
-        let (key, _, bytes) = upload(request.into_inner()).await?;
-        let size = bytes.len();
+        let mut permit = Some(transfer(&self.transfers, &self.transfer_waiters).await?);
+        let staging = self.staging.as_ref().map(|budget| (budget, &mut permit));
+        let upload = receive(request.into_inner(), staging).await?;
         self.run(move |store| {
             let _hold = permit;
-            store
+            let mut db = store
                 .write()
-                .map_err(|_| Status::internal("store unavailable"))?
-                .put(key, &bytes)
-                .map_err(storage_error)?;
+                .map_err(|_| Status::internal("store unavailable"))?;
+            let size = match upload {
+                Upload::Buffered(key, _, bytes) => {
+                    db.put(key, &bytes).map_err(storage_error)?;
+                    bytes.len() as u64
+                }
+                Upload::Staged(prepared) => {
+                    let crate::Backend::Standard(owner) = &mut *db else {
+                        return Err(Status::internal("large owner policy changed"));
+                    };
+                    prepared.admit(owner).map_err(storage_error)?
+                }
+            };
             Ok(WriteResponse {
                 committed_size: size as i64,
             })
