@@ -259,7 +259,7 @@ impl ContentAddressableStorage for Peer {
         assert_eq!(request.metadata().get(PIN), Some(&self.identity));
         let request = request.into_inner();
         let digest = blob_digest(&self.resource);
-        assert_eq!(request.digests, [digest.clone()]);
+        assert_eq!(request.digests, std::slice::from_ref(&digest));
         assert_eq!(request.digest_function, 1);
         assert!(request.instance_name.is_empty());
         let mut reply = Response::new(BatchReadBlobsResponse {
