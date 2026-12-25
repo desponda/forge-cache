@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256, digest::Output};
 use std::{
     error::Error,
+    future::Future,
     io::{self, Write},
     net::Ipv4Addr,
     path::Path,
@@ -123,6 +124,14 @@ async fn require_refused(port: u16) -> Result<()> {
     }
 }
 
+async fn while_missing<T>(port: u16, observe: impl Future<Output = Result<T>>) -> Result<T> {
+    require_refused(port).await?;
+    let observation = observe.await?;
+    // A supervisor can restart the missing owner during survivor reads.
+    require_refused(port).await?;
+    Ok(observation)
+}
+
 pub(crate) async fn run(
     dir: &str,
     authority_port: u16,
@@ -173,15 +182,17 @@ pub(crate) async fn run(
     let a_peer = peer(a_port, a)?;
     let b_peer = peer(b_port, b)?;
     let pin = action_pin(root, &base, &members, authority_port)?;
-    let ((), page) = timeout(DEADLINE, async {
-        require_refused(missing).await?;
-        // The same-UID authority socket confirms the live route, including
-        // the pinned identities. A valid but stale file alone is insufficient.
-        tokio::try_join!(
-            repair_status::confirm(root, &pin),
-            union::survivors([&a_peer, &b_peer], after, max_rows)
-        )
-    })
+    // The same-UID authority socket confirms the live route, including the
+    // pinned identities. Both refusal probes share the observation deadline.
+    let ((), page) = timeout(
+        DEADLINE,
+        while_missing(missing, async {
+            tokio::try_join!(
+                repair_status::confirm(root, &pin),
+                union::survivors([&a_peer, &b_peer], after, max_rows)
+            )
+        }),
+    )
     .await
     .map_err(|_| "replacement preflight timed out")??;
     drop(guard);

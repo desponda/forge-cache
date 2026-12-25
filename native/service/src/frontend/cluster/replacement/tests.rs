@@ -1,5 +1,27 @@
 use super::*;
 
+#[tokio::test]
+async fn replacement_refuses_a_missing_owner_that_returns_during_observation() {
+    let reserve = tokio::net::TcpSocket::new_v4().unwrap();
+    reserve.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let port = reserve.local_addr().unwrap().port();
+    let error = timeout(
+        DEADLINE,
+        while_missing(port, async {
+            // Hold the listener through the second probe by returning it as the
+            // observation. A pre-probe alone would report success in this case.
+            Ok(reserve.listen(1).unwrap())
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "selected missing owner has a listening endpoint"
+    );
+}
+
 #[test]
 fn replacement_cursor_is_exclusive_and_bound_to_the_membership_and_port() {
     let cursor = Cursor::new(b"generation one and its members", 9102);

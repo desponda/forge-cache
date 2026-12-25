@@ -34,19 +34,27 @@ service=native/service/target/release/forge-service
 
 `reconcile` accepts 1–128 inventory rows and returns a cursor bound to group and membership. Repeat a successful page with its `next_cursor` until `done`; restart at `start` after a membership change. `reclaim` accepts 1–8 victims per page and requires every current owner directory in the exact membership order. Preview and apply both check current replicas. An apply can have committed earlier victims before a later error; preserve the failed page's input cursor for retry.
 
-`replacement-preflight` samples the two surviving standard owners while the
-local action authority is running. Enable `FORGE_PREFILL_SOURCE=1` on both
-survivors. The selected missing port must refuse a loopback connection. Each
-call shares a two-second RPC and connection budget. Each survivor reads up to
-128 rows plus one existence check. The report covers up to 128 union rows
-and counts logical bytes observed on one or both survivors. A conflicting size
-for the same digest fails the page. Use `next_cursor` at the same generation and
-missing port. `done` exhausts the observed suffix. A fresh pass is required
-to see inserts behind the cursor. The command checks indexes and membership.
-Payload integrity, missing-owner contents, action closure and capacity remain
-unverified. Actual replacement still uses the offline `rebuild` command.
-
 `maintenance preview` is read-only with respect to cache entries. `evict` removes one manifest and invalidates dependent action results; repeating it is safe. `trim` reclaims only an audited unpublished suffix. `compact` moves verified live chunks into bounded interior gaps. Keep the owner stopped for all four maintenance operations and reopen it to verify retained content after an error.
+
+## Live replacement preflight
+
+Keep the local action authority running and enable `FORGE_PREFILL_SOURCE=1`
+on both surviving standard owners. Run `inspect-cluster` to get the committed
+generation and the missing port's triple. Use that generation and the live
+authority's listener port in the [preflight command](#command-examples).
+
+Each call requires both pinned inventories and a refused loopback connection
+to the missing port before and after sampling. Those checks share two seconds.
+Each survivor reads at most 128 rows plus one existence check. The report
+counts current objects and logical bytes observed on one or both survivors and
+lists historical rows separately. A conflicting size or unavailable survivor
+fails the page. Keep the input cursor on failure and retry it after restoring
+the same pinned survivors. A new membership requires starting at `start`.
+
+Use `next_cursor` until `done`, which exhausts the observed suffix. Objects
+inserted before the cursor require a new pass from `start`. Missing-owner
+contents, payload integrity, action closure and capacity remain unverified.
+The existing offline `rebuild` procedure performs replacement.
 
 ## Quorum growth and recovery
 

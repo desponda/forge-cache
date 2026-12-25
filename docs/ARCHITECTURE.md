@@ -74,7 +74,7 @@ The [offline K3s lifecycle lab](K3S_REOPEN.md) exercises two isolated layouts us
 
 ## Static cluster mode
 
-The [replacement preflight](MAINTENANCE_COMMANDS.md#command-examples) checks
+The [replacement preflight](MAINTENANCE_COMMANDS.md#live-replacement-preflight) checks
 the live local authority against the committed map and merges one index page
 from each surviving pinned owner. It leaves all publication and replacement to
 the existing offline procedure.

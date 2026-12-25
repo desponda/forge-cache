@@ -1115,20 +1115,27 @@ the only available owner of the affected shard.
 
 The static cluster contract checks first boot with a missing owner, duplicate identities, re-enrollment refusal, live locks, wrong sources and rejection of both an unrecognized volume and the retired volume at the original port. The replacement must recover distinct partial writes from both survivors. Other Rust tests cover identity commit faults, membership sync failures on either side of rename, corrupt input, pagination and insufficient destination capacity. [Run the static cluster tests](#sharded-mirrors)
 
-Run the live [replacement preflight](MAINTENANCE_COMMANDS.md#command-examples)
+Run the live [replacement preflight](MAINTENANCE_COMMANDS.md#live-replacement-preflight)
 fixture on Linux with locked dependencies cached.
 
 ```sh
 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
   --test owner_capacity replacement_preflight
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test owner_capacity live_union_estimate_matches_stopped_growth_and_historical_paging
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --bin forge-service replacement_refuses_a_missing_owner_that_returns_during_observation
 ```
 
-The fixture walks the two surviving inventories with overlapping and unequal
-pages. It checks exact union and disagreement totals by digest order, rejects
-a reachable missing port, wrong generation, changed cursor and wrong owner
-identity, and resumes the same cursor after the pinned owner returns. It also
-checks that missing-owner-only keys never enter the report and that placement,
-membership and both survivors' CAS contents are preserved.
+The outage fixture checks exact union counts and byte totals, then inserts
+objects on both sides of a saved cursor. It refuses continuation during loss of
+a survivor and against a same-port substitute, then resumes at the same cursor
+after strict reopen of the pinned survivor. A fresh pass finds the insertion
+behind the cursor. Direct reads on all three owners, the stored action and the
+durable generation receipt check for unintended changes. The growth fixture
+checks a genuinely stale generation-1 request after generation 2 is published.
+The focused unit fixture starts a listener during sampling to exercise the
+second missing-port probe.
 
 For a fresh cluster, start all owners before the router. To upgrade a known port-only cluster, stop the router and upgrade all owners together. Inspect each store and confirm the original port assignments. With every owner running, execute the following once from the repository root.
 
