@@ -364,52 +364,56 @@ async fn duplicate_recreates_owner_copy_without_an_extra_catalog_lookup() {
 
     write_batch(&router, &[0]).await;
     let fresh = catalog.take_events();
-    assert_eq!(fresh.first(), Some(&Event::Lookup(vec![0])));
-    assert_eq!(fresh.last(), Some(&Event::Publish(0)));
-    assert!(
-        fresh.len() == 2
-            || fresh
-                == [
-                    Event::Lookup(vec![0]),
-                    Event::Lookup(vec![0]),
-                    Event::Publish(0)
-                ],
-        "unexpected fresh publication sequence: {fresh:?}",
+    assert_eq!(
+        fresh,
+        [
+            Event::Lookup(vec![0]),
+            Event::Lookup(vec![0]),
+            Event::Publish(0)
+        ]
     );
     assert_eq!(catalog.committed(), (2, [Some(2), None]));
     for owner in &owners {
         owner_bytes(owner, 0, true).await;
     }
 
-    // Remove the receipt's bytes from one isolated physical store and reopen
-    // it at the same pinned address. Use a fresh router to avoid stale TCP.
-    stop(&mut router);
-    stop(&mut owners[1]);
-    {
-        let mut store = Store::open_existing(&paths[1], 16 << 20, 1024, 4096).unwrap();
-        let key = Sha256::digest(BODIES[0]).into();
-        let (actions, _) = store
-            .evict(key, |_| panic!("fixture has no actions"))
-            .unwrap()
-            .expect("evict previously visible local blob");
-        assert_eq!(actions, 0);
-    }
-    let mut reopen = root.owner(&paths[1], ports[1]);
-    reopen.env("FORGE_REQUIRE_EXISTING_STORE", "1");
-    owners[1] = root.start(reopen, START).unwrap();
-    assert_eq!(pin(&owners[1]).await, second);
-    owner_bytes(&owners[1], 0, false).await;
+    // Each protocol must independently restore the missing copy. Use a
+    // fresh router after each owner restart to avoid stale TCP.
+    for stream in [false, true] {
+        stop(&mut router);
+        stop(&mut owners[1]);
+        {
+            let mut store = Store::open_existing(&paths[1], 16 << 20, 1024, 4096).unwrap();
+            let key = Sha256::digest(BODIES[0]).into();
+            let (actions, _) = store
+                .evict(key, |_| panic!("fixture has no actions"))
+                .unwrap()
+                .expect("evict previously visible local blob");
+            assert_eq!(actions, 0);
+        }
+        let mut reopen = root.owner(&paths[1], ports[1]);
+        reopen.env("FORGE_REQUIRE_EXISTING_STORE", "1");
+        owners[1] = root.start(reopen, START).unwrap();
+        assert_eq!(pin(&owners[1]).await, second);
+        owner_bytes(&owners[1], 0, false).await;
 
-    let mut router = start_router(&root, &metadata.config);
-    assert_eq!(catalog.take_events(), [Event::Bootstrap]);
-    write_batch(&router, &[0]).await;
-    let duplicate = catalog.take_events();
-    repeat_stream(&router, BODIES[0]).await;
-    assert_eq!(catalog.take_events(), [Event::Lookup(vec![0])]);
-    for owner in &owners {
-        owner_bytes(owner, 0, true).await;
+        router = start_router(&root, &metadata.config);
+        assert_eq!(catalog.take_events(), [Event::Bootstrap]);
+        if stream {
+            repeat_stream(&router, BODIES[0]).await;
+        } else {
+            write_batch(&router, &[0]).await;
+        }
+        assert_eq!(
+            catalog.take_events(),
+            [Event::Lookup(vec![0])],
+            "duplicate stream={stream}"
+        );
+        for owner in &owners {
+            owner_bytes(owner, 0, true).await;
+        }
+        assert_eq!(catalog.committed(), (2, [Some(2), None]));
     }
-    assert_eq!(catalog.committed(), (2, [Some(2), None]));
 
     write_batch(&router, &[0, 1, 0]).await;
     let mixed = catalog.take_events();
@@ -432,9 +436,4 @@ async fn duplicate_recreates_owner_copy_without_an_extra_catalog_lookup() {
         stop(owner);
     }
     metadata.tasks.shutdown().await;
-    assert_eq!(
-        duplicate,
-        [Event::Lookup(vec![0])],
-        "already-published immutable receipt needs only the preflight lookup"
-    );
 }
