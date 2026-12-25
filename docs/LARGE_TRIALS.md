@@ -22,7 +22,49 @@ Each input is limited to 256 KiB and each line to 16 KiB. The reader requires di
 - `logical_bytes` is the payload the driver sent or verified. `rchar` and `wchar` count bytes through process I/O calls. The task's `read_bytes`, `write_bytes` and `cancelled_write_bytes` are separate process counters. Keep all three and do not subtract cancellations to infer net writes. The report cannot attribute `rchar` to scratch, payload or index files. Use per-file tracing or an instrumented byte-count fixture for that claim.
 - The optional guest disk window uses one `FORGE_BLOCK_STAT_BEFORE=DEVICE` line before the workload header and one `FORGE_BLOCK_STAT_AFTER=DEVICE` line before the exit marker, after the final case. Each device name is followed by a space and the 17 counters from that dedicated device's Linux `/sys/class/block/DEVICE/stat`. Use the same device for both samples. The reader retains both rows and converts sector deltas to 512-byte units. The counters cover the whole guest device across the invocation, including starts and reopens. Report them separately from per-process and per-phase figures. They do not establish host device traffic or device amplification. Historical 17-number rows with no device label are retained as raw rows without conversion.
 
-The reference four-case guest capture recorded 402,653,184 process `rchar` bytes and zero process `read_bytes` on both 128 MiB upload phases. The duplicate grew the segment by zero bytes, while process `write_bytes` still advanced by 134,217,728. That capture provides one service arm and unlabeled guest block rows. It cannot establish an implementation delta or how the process reads were distributed across files.
+An earlier unpaired capture recorded 402,653,184 process `rchar` bytes and zero process `read_bytes` on both 128 MiB upload phases. The duplicate grew the segment by zero bytes, while process `write_bytes` still advanced by 134,217,728. That capture provides one service arm and unlabeled guest block rows. It cannot establish an implementation delta or how the process reads were distributed across files.
+
+## Reproduce the one-pass comparison
+
+Build `forge-service` at both `cde988d` and `1bf7a11`. Build the driver once at `1bf7a11` and use that executable for both arms. Use cached dependencies and the same ARM64 Linux musl toolchain from each checkout.
+
+```sh
+# At both service revisions.
+CARGO_BUILD_JOBS=1 cargo build --offline --locked --release \
+  --target aarch64-unknown-linux-musl \
+  --manifest-path native/service/Cargo.toml --bin forge-service
+
+# At 1bf7a11 only.
+CARGO_BUILD_JOBS=1 cargo build --offline --locked --release \
+  --target aarch64-unknown-linux-musl \
+  --manifest-path native/service/Cargo.toml --example streamed-owner-cost
+```
+
+Use a fresh guest and ext4 volume for each invocation. Run control and candidate for pair 1, candidate and control for pair 2, then control and candidate for pair 3. Set `DRIVER` and `FORGE_SERVICE` to the local executables, `TMPDIR` to the mounted scratch filesystem and `DEVICE` to its dedicated guest block device. Run all four cases in each invocation. If the guest harness emits the exit marker, let it supply the single marker.
+
+```sh
+export TMPDIR
+printf 'FORGE_BLOCK_STAT_BEFORE=%s ' "$DEVICE"
+cat "/sys/class/block/$DEVICE/stat" || exit 1
+status=0
+"$DRIVER" "$FORGE_SERVICE" || status=$?
+sync || exit 1
+printf 'FORGE_BLOCK_STAT_AFTER=%s ' "$DEVICE"
+cat "/sys/class/block/$DEVICE/stat" || exit 1
+printf 'FORGE_VM_EXIT=%s\n' "$status"
+exit "$status"
+```
+
+Pass all six logs to `large-trials` in pair order, with control before candidate in the argument list. The samples bracket the entire four-case invocation and the final `sync`. The guest block device read exactly 28,672 bytes in all six runs. Guest write bytes and paired differences were:
+
+| Pair | Control write bytes | Candidate write bytes | Candidate minus control |
+| --- | ---: | ---: | ---: |
+| 1 | 242,360,320 | 242,368,512 | +8,192 |
+| 2 | 242,376,704 | 242,380,800 | +4,096 |
+| 3 | 242,368,512 | 242,380,800 | +12,288 |
+| Median [min, max] | 242,368,512 [242,360,320, 242,376,704] | 242,380,800 [242,368,512, 242,380,800] | +8,192 [+4,096, +12,288] |
+
+The guest device shows no block-read reduction and slightly more guest block writes in each pair, even as the owner process reads fewer bytes through I/O calls. The device samples cover startup, all four payload sizes, reopens and filesystem activity. They cannot allocate the small write difference to a case or phase, or establish a physical host write difference. [Owner phase timings and process counters](STREAMED_OWNER_COST.md#matched-one-pass-staging-results)
 
 Run the synthetic parser and pairing tests on Linux.
 
