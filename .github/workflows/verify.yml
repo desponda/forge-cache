@@ -74,6 +74,8 @@ jobs:
           PATH="$PWD/target/debug/examples:$PATH" sh ../../test/k3s/traffic/test-ledger.sh
           sh ../../test/k3s/traffic/test-status.sh
           sh ../../test/k3s/traffic/test-direct.sh
+          cargo test --locked --offline --example growth-trials
+          sh ../../test/guest/growth-trials/test-run-pairs.sh
           cargo build --locked --offline --example disk-deltas --example guest-usage --example guest-cost --example guest-summary --example guest-cost-replay
           timeout -k 5 30 target/debug/examples/guest-cost-replay target/debug/examples/disk-deltas target/debug/examples/guest-usage target/debug/examples/guest-cost target/debug/examples/guest-summary
           cargo run --locked --offline --example guest-k3s-audit

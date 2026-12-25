@@ -86,7 +86,10 @@ impl ActionCache for Router {
         request: Request<api::UpdateActionResultRequest>,
     ) -> Result<Response<api::ActionResult>, Status> {
         match self.access(false).await? {
-            Access::Direct(route, _lease) => route.cluster.update_action_result(request).await,
+            Access::Direct(route, _lease) => {
+                let _writer = route.cluster.foreground_writer();
+                route.cluster.update_action_result(request).await
+            }
             Access::Delegate(authority) => authority.update_action_result(request).await,
         }
     }
@@ -108,7 +111,10 @@ impl ContentAddressableStorage for Router {
         request: Request<api::BatchUpdateBlobsRequest>,
     ) -> Result<Response<api::BatchUpdateBlobsResponse>, Status> {
         match self.access(false).await? {
-            Access::Direct(route, _lease) => route.cluster.batch_update_blobs(request).await,
+            Access::Direct(route, _lease) => {
+                let _writer = route.cluster.foreground_writer();
+                route.cluster.batch_update_blobs(request).await
+            }
             Access::Delegate(authority) => authority.batch_update_blobs(request).await,
         }
     }
@@ -139,7 +145,10 @@ impl ByteStream for Router {
         request: Request<Streaming<WriteRequest>>,
     ) -> Result<Response<WriteResponse>, Status> {
         match self.access(false).await? {
-            Access::Direct(route, _lease) => route.cluster.write(request).await,
+            Access::Direct(route, _lease) => {
+                let _writer = route.cluster.foreground_writer();
+                route.cluster.write(request).await
+            }
             Access::Delegate(authority) => authority.write(request).await,
         }
     }
