@@ -8,6 +8,8 @@ mod confirmation;
 mod control;
 mod copy;
 mod follow;
+#[cfg(test)]
+mod growth_fence_tests;
 mod lease;
 pub(super) use follow::{Follower, follower_pin};
 #[cfg(test)]
@@ -139,6 +141,35 @@ impl State {
         await_inventory_plan(client, self.inventory_plan(request, current, guard, next)).await
     }
 
+    // Check committed inventory before installing a route that needs all
+    // three owners. A failed probe must not interrupt a healthy degraded
+    // writer. The ledger can change during these RPCs, so the authoritative
+    // empty check remains part of freezing admission in execute_plan.
+    async fn check_large_sources(cluster: &Cluster) -> Result<()> {
+        cluster
+            .local_actions()?
+            .run(|store| {
+                let db = store
+                    .read()
+                    .map_err(|_| tonic::Status::internal("action store unavailable"))?;
+                if !db
+                    .pending_repairs(None)
+                    .map_err(crate::storage_error)?
+                    .is_empty()
+                {
+                    return Err(tonic::Status::failed_precondition(
+                        "repair backlog is not empty",
+                    ));
+                }
+                Ok(())
+            })
+            .await?;
+        for triple in cluster.shards.iter() {
+            union::live_profile_page(triple, None, 1, crate::migration::Profile::Large).await?;
+        }
+        Ok(())
+    }
+
     async fn inventory_plan(
         &self,
         request: control::Request,
@@ -161,6 +192,9 @@ impl State {
         let groups = next.ports(&self.base)?;
         #[cfg(feature = "guest-lab")]
         crate::guest::validate(&groups)?;
+        if current.cluster.ledger_generation.is_some() {
+            Self::check_large_sources(&current.cluster).await?;
+        }
         let ids = Members::discover_profile(&[request.ports], large)
             .await?
             .ids;
@@ -189,6 +223,7 @@ impl State {
         }
         shards.push(triple);
         let cluster = Cluster {
+            ledger_generation: current.cluster.ledger_generation.map(|_| next.generation),
             shards: Arc::new(shards),
             placement: Arc::new(current.cluster.placement.append(request.weight)?),
             rotation: Arc::new(rotation::Rotation::new(groups.len())),
@@ -231,7 +266,54 @@ impl State {
             Ok(plan) => plan,
             Err(error) => return Ok(Err(error)),
         };
+        self.execute_plan(plan, client).await
+    }
+
+    async fn execute_plan(
+        &mut self,
+        plan: Plan,
+        client: &mut UnixStream,
+    ) -> Result<Result<String>> {
         let mut transition = self.router.snapshot().as_ref().clone();
+        // Serialize the zero-backlog test with repair insertion, including
+        // blocking jobs left behind by cancelled handlers. No transaction or
+        // store lock is held across a peer RPC. The marker travels with the
+        // publication job even if this authority shuts down during commit.
+        let freeze = if transition.cluster.ledger_generation.is_some() {
+            let Some(cache) = transition.cluster.local_actions().ok() else {
+                return Ok(Err("large repair admission requires local storage".into()));
+            };
+            let fence = cache
+                .run(|store| {
+                    let db = store
+                        .read()
+                        .map_err(|_| tonic::Status::internal("action store unavailable"))?;
+                    db.freeze_empty_repairs()
+                        .map_err(|e| tonic::Status::failed_precondition(e.to_string()))
+                })
+                .await;
+            match fence {
+                Ok(fence) => {
+                    transition.cluster.tolerate_one = false;
+                    Some(fence.into_inner())
+                }
+                Err(reason) => {
+                    return Ok(Err(format!(
+                        "large repair freeze refused: {}",
+                        reason.message()
+                    )
+                    .into()));
+                }
+            }
+        } else {
+            None
+        };
+        // The ledger check can wait on a writer even after all owner
+        // probes have succeeded. Do not expose a candidate if the caller
+        // ended the request during that wait, even for a single RPC.
+        if let Err(error) = check_control(client) {
+            return Ok(Err(error));
+        }
         let bridge = Bridge::new(plan.route.cluster.clone());
         transition.cluster.staging = Some(bridge.clone());
         let previous = self.router.swap(Arc::new(transition));
@@ -273,7 +355,7 @@ impl State {
         // Move the fence into the blocking job as well. A shutdown cannot
         // release it in the middle of a durable publication.
         let announced = route.clone();
-        let _guard = tokio::task::spawn_blocking(move || -> io::Result<File> {
+        let (_guard, _freeze) = tokio::task::spawn_blocking(move || -> io::Result<_> {
             let mut backend = store
                 .write()
                 .map_err(|_| io::Error::other("action store unavailable"))?;
@@ -290,7 +372,7 @@ impl State {
             {
                 eprintln!("idle edges will need a live placement confirmation ({e})");
             }
-            Ok(guard)
+            Ok((guard, freeze))
         })
         .await??;
         self.admission.replace_action_pin(pin);
@@ -357,7 +439,15 @@ async fn migrate(
     })
     .await
     .map_err(|_| "pre-transition RPCs did not drain")?;
-    let report = copy::migrate(&previous.cluster, &next.cluster, writers, copy_budget).await?;
-    let actions = audit::verify(&next.cluster).await?;
+    // The live routes keep their steady-state acknowledgement policy.
+    // Copy and audit use strict views throughout a debt-fenced transition.
+    let mut source = previous.cluster.clone();
+    let mut target = next.cluster.clone();
+    if source.ledger_generation.is_some() {
+        source.tolerate_one = false;
+        target.tolerate_one = false;
+    }
+    let report = copy::migrate(&source, &target, writers, copy_budget).await?;
+    let actions = audit::verify(&target).await?;
     Ok((report, actions))
 }

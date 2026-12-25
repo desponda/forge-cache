@@ -1,4 +1,4 @@
-//! Real startup boundaries for the opt-in, strict large-object authority.
+//! Real startup boundaries for the opt-in large-object authority.
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
@@ -220,7 +220,8 @@ fn large_authority_refuses_incompatible_startup_and_preserves_its_receipt() {
             3,
         ),
         ("missing-triples", vec![], Some(scratch.as_path()), 3),
-        ("two-acks", vec![large], Some(scratch.as_path()), 2),
+        ("invalid-acks", vec![large], Some(scratch.as_path()), 1),
+        ("mixed-two-acks", vec![mixed], Some(scratch.as_path()), 2),
         ("mixed-owners", vec![mixed], Some(scratch.as_path()), 3),
         ("ordinary-owners", vec![regular], Some(scratch.as_path()), 3),
         ("ordinary-enrollment", vec![large], None, 3),
@@ -235,6 +236,13 @@ fn large_authority_refuses_incompatible_startup_and_preserves_its_receipt() {
         scratch_empty(&scratch);
     }
     assert!(!absent_scratch.try_exists().unwrap());
+
+    let rejected = root.store("large-edge-repair").unwrap();
+    let mut delegated = authority_command(&root, &rejected, &[large], Some(&scratch), 2, false);
+    delegated.env("FORGE_EDGE_REPAIR", "1");
+    refuse(&root, delegated, "large cluster cannot delegate repairs");
+    unbound(&rejected);
+    scratch_empty(&scratch);
 
     let dir = root.store("large-authority").unwrap();
     let launch =
@@ -310,7 +318,18 @@ fn large_authority_refuses_incompatible_startup_and_preserves_its_receipt() {
     );
     unbound(&fresh);
 
+    stop(start(
+        &root,
+        launch(Some(&scratch), 2, true),
+        "large two-ack restart with one member offline",
+    ));
+    assert_eq!(Receipt::read(&dir), receipt);
     stop(first);
+    refuse(
+        &root,
+        launch(Some(&scratch), 2, true),
+        "large two-ack restart with two absent members",
+    );
     refuse(
         &root,
         launch(Some(&scratch), 3, true),

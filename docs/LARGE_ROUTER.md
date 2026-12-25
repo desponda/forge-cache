@@ -3,10 +3,10 @@
 Use this profile for SHA-256 CAS objects up to **128 MiB** in the default
 instance on a trusted Linux loopback installation. It uses one local
 `cluster` authority and starts with 1, 2, 4, or 8 triples of dedicated
-storage owners. Use the [large-cluster runbook](LARGE_CLUSTER.md) to
-prepare and append a triple with live growth.
-Each digest maps to one triple. The authority keeps the action index locally.
-[Dedicated owner setup](LARGE_OBJECTS.md)
+storage owners. Each digest maps to one triple. The authority keeps the
+action index locally. Use the [large-cluster runbook](LARGE_CLUSTER.md)
+for three acknowledgements, or the [large repair runbook](LARGE_REPAIR.md)
+for explicit two-ack operation and its live growth procedure.
 
 ## Start a placement
 
@@ -38,10 +38,13 @@ environment. Leave router `FORGE_LOCAL_VERIFY`,
 router uses serial mirror calls by default. Use the explicit `cluster`
 command with the full committed list of triples in order on restart.
 This placement excludes `cluster-current`, edges, shared-catalog routers,
-two-copy writes, and standard offline repair, scrub and reclaim tools.
+and standard offline repair, scrub and reclaim tools. For local two-ack
+operation, set `FORGE_MIRROR_ACKS=2` on the authority and use the
+[large repair runbook](LARGE_REPAIR.md).
 
 Budget **two 128 MiB scratch files** on the router, shared by large reads
-and writes, and **another two 128 MiB files per owner** on its store
+and writes, live growth and automatic repair. Budget **another two
+128 MiB files per owner** on its store
 filesystem. A router and one triple sharing a filesystem can charge up to
 **1 GiB of logical scratch space** together. Provision that space alongside
 durable storage quotas (`FORGE_MAX_BYTES` defaults to 1 GiB per owner),
@@ -49,7 +52,8 @@ indexes, the action store, filesystem overhead, and operating headroom.
 The admission budgets do not reserve blocks or bound process memory.
 Scratch files are anonymous and disposable after a process exits.
 Recheck the scratch mount, available space, inodes, and permissions before
-reopening. [Owner scratch and quota details](LARGE_OBJECTS.md#capacity-and-transfer-cost)
+reopening. [Owner scratch and quota details](LARGE_OBJECTS.md#capacity-and-transfer-cost) ·
+[Large repair cost protocol](LARGE_REPAIR_COST.md)
 
 The optional [router RAM cache](ROUTER_RAM.md) admits verified objects of
 up to 4 MiB. Reads above 16 MiB verify the full response from a pinned
@@ -74,11 +78,20 @@ Use exact ByteStream readback to check content. [Dashboard views and paging](CLU
 | RPC | Behavior in this profile |
 | --- | --- |
 | `GetCapabilities` | Advertises the 128 MiB CAS object ceiling and 3 MiB aggregate batch limit. |
-| ByteStream `Write` | Objects over 16 MiB use scratch. The router requires the exact declared length, digest, contiguous offsets, a finish frame, and a clean request end before replaying to the pinned triple. All three owners must acknowledge the exact committed size. |
+| ByteStream `Write` | Objects over 16 MiB use scratch. The router requires the exact declared length, digest, contiguous offsets, a finish frame, and a clean request end before replaying to the pinned triple. Three acknowledgements are the default. In steady two-ack mode, two exact acknowledgements require durable repair debt for the exact digest and length. |
 | ByteStream `Read` | A large read, even for a short range, fetches and verifies a whole copy before sending bytes. It can try another pinned owner within the deadline. Scratch replay authenticates every intersecting 64 KiB block. Check terminal RPC status before accepting a response. |
-| `QueryWriteStatus` and `FindMissingBlobs` | Check the pinned triple. A complete upload status requires all three owners. A missing copy is visible through presence checks, and an unavailable member can make either RPC fail. |
+| `QueryWriteStatus` and `FindMissingBlobs` | Check the pinned triple. A complete upload status under the default policy requires all three owners. With an eligible omission in two-ack mode, both confirming replies and matching durable debt are required. Presence can report a miss for a digest with no matching debt during an omission. |
 | `BatchUpdateBlobs` and `BatchReadBlobs` | Use these within the 3 MiB aggregate limit. Use ByteStream for larger payloads. |
-| `UpdateActionResult` and `GetActionResult` | Action results use the local authority index. The limit is 64 MiB of distinct output dependency bytes, including stdout and stderr. Updates verify every required copy. Gets verify a readable copy of each dependency. |
+| `UpdateActionResult` and `GetActionResult` | Action results use the local authority index. The limit is 64 MiB of distinct output dependency bytes, including stdout, stderr and supported directory outputs. Updates verify all three required copies per triple under either CAS policy. Gets verify a readable copy of each dependency. |
+
+In two-ack mode, only a socket refusal or reset classified by the authority
+can justify omitting a peer. For a sealed upload, it must occur before
+local replay starts for that peer. A degraded acknowledgement requires a
+fresh attempt at each pin, including during cooldown. A timeout or wire
+`Unavailable` causes refusal.
+Live growth requires a healthy placement and
+zero debt. The bridge freezes debt and requires three copies on the current
+triple and on the destination triple when the object moves.
 
 If the router refuses with `RESOURCE_EXHAUSTED`, check active transfer and
 scratch use first. Wait for an active replay to finish before retrying. A
@@ -150,7 +163,11 @@ a complete capabilities reply. A timeout, an RPC refusal, a wrong profile,
 or a second disconnected endpoint fails startup.
 
 After reopening with an owner offline, the router can read from a verified
-survivor. New writes to that triple fail until all three can acknowledge.
+survivor. With the default policy, new writes to that triple fail until
+all three can acknowledge. With two-ack enabled, eligible writes can
+succeed with two exact acknowledgements and a durable repair ticket.
+Use `repair-status` to check pending debt in that profile. Drain it fully
+before restarting with three acknowledgements.
 Restore the missing owner on its original volume and port. The router
 uses the same profile-bound pin when that endpoint reconnects. A standard
 owner with the same ID rejects that pin. Use matching authority and

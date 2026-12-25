@@ -2,6 +2,8 @@
 //! one group stalls, allow one other group to use spare transfer capacity.
 use super::super::{catalog::RepairPage, placement::MAX_GROUPS};
 use super::{Cluster, Item, order_page, repair, transient};
+use crate::frontend::{cluster::stream::replay_fetch, spool_lease::SpoolLease};
+use forge_service::store::OBJECT_LIMIT;
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
@@ -184,7 +186,46 @@ async fn retry_assist_permit(slots: &Arc<Semaphore>) -> OwnedSemaphorePermit {
     }
 }
 
-impl Worker<'_> {
+async fn copy(
+    cluster: &Cluster,
+    lease: Option<&SpoolLease>,
+    group: usize,
+    (key, size): Item,
+    permit: OwnedSemaphorePermit,
+    first: usize,
+) -> CopyResult {
+    let peers = &cluster.shards[group];
+    match lease {
+        Some(lease) if size > OBJECT_LIMIT as u64 => {
+            repair::copy_large_verified(peers, key, size, permit, lease, first).await
+        }
+        _ => repair::copy_verified(peers, key, size, permit, cluster.local_verify, first).await,
+    }
+}
+
+fn assist_size_limit(spooled: bool, primary_size: u64) -> u64 {
+    if spooled && primary_size > OBJECT_LIMIT as u64 {
+        // The background lease only admits one spool file. Use spare
+        // transfer capacity for an eligible buffered job while this runs.
+        OBJECT_LIMIT as u64
+    } else {
+        u64::MAX
+    }
+}
+
+impl<'a> Worker<'a> {
+    fn repair_spool(&self) -> Option<&'a SpoolLease> {
+        let cluster = self.cluster;
+        if matches!(&self.retirement, Retirement::Local(_))
+            && cluster.tolerate_one
+            && cluster.staging.is_none()
+        {
+            cluster.spool.as_ref()
+        } else {
+            None
+        }
+    }
+
     async fn process(&mut self, mut page: Vec<Item>) {
         let cluster = self.cluster;
         self.deferred.fill(false);
@@ -204,12 +245,12 @@ impl Worker<'_> {
                 }
                 continue;
             };
-            let primary = repair::copy_verified(
-                &cluster.shards[group],
-                key,
-                size,
+            let primary = copy(
+                cluster,
+                self.repair_spool(),
+                group,
+                item,
                 permit,
-                cluster.local_verify,
                 self.retry_first[group],
             );
             tokio::pin!(primary);
@@ -237,14 +278,23 @@ impl Worker<'_> {
             self.observe(primary_group, primary_item, result);
             return;
         }
-        let Some(other) = page.iter().map(|(key, _)| cluster.shard(key)).find(|&g| {
-            g != primary_group && !self.deferred[g] && self.retry_at[g] <= Instant::now()
-        }) else {
+        let helper_size = assist_size_limit(self.repair_spool().is_some(), primary_item.1);
+        let Some(other) = page
+            .iter()
+            .filter(|(_, size)| *size <= helper_size)
+            .map(|(key, _)| cluster.shard(key))
+            .find(|&g| {
+                g != primary_group && !self.deferred[g] && self.retry_at[g] <= Instant::now()
+            })
+        else {
             self.observe(primary_group, primary_item, primary.await);
             return;
         };
-        while let Some(pos) = page.iter().position(|(key, _)| cluster.shard(key) == other) {
-            let item @ (key, size) = page[pos];
+        while let Some(pos) = page
+            .iter()
+            .position(|(key, size)| *size <= helper_size && cluster.shard(key) == other)
+        {
+            let item = page[pos];
             let slots = &cluster.transport().transfers;
             tokio::select! {
                 biased;
@@ -252,7 +302,7 @@ impl Worker<'_> {
                     self.observe(primary_group, primary_item, result);
                     return;
                 }
-                () = pace(size) => {}
+                () = pace(item.1) => {}
             }
             let permit = match repair::background_permit(slots) {
                 Some(permit) => permit,
@@ -276,12 +326,12 @@ impl Worker<'_> {
                 }
             };
             page.remove(pos);
-            let helper = repair::copy_verified(
-                &cluster.shards[other],
-                key,
-                size,
+            let helper = copy(
+                cluster,
+                self.repair_spool(),
+                other,
+                item,
                 permit,
-                cluster.local_verify,
                 self.retry_first[other],
             );
             tokio::pin!(helper);
@@ -353,7 +403,7 @@ impl Worker<'_> {
             );
             self.last_warning = Some(now);
         }
-        if transient(&error) {
+        if transient(&error) && !replay_fetch::is_local_failure(&error) {
             // Probe the failed slot first on the next attempt. This avoids
             // downloading healthy copies on every sweep of a long outage.
             // A successful repair still checks every original pin.
@@ -418,6 +468,8 @@ impl Worker<'_> {
     }
 }
 
+#[cfg(test)]
+mod large_tests;
 #[cfg(test)]
 mod tests;
 

@@ -479,6 +479,89 @@ CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/
 The drills exercise a single action authority on loopback. Capacity and
 latency under sustained load require separate measurement.
 
+### Large two-ack recovery and live append
+
+Follow the [large two-ack operator procedure](LARGE_REPAIR.md#append-a-triple-while-serving).
+Use the explicit Linux loopback authority with an existing private scratch
+directory and pinned large owners. Run from the repository root with locked
+dependencies cached. Place `TMPDIR` on a disposable filesystem that supports
+`O_TMPFILE` and read-only reopening through `/proc/self/fd`. Leave space
+for six owner volumes, the action index, retained source copies and scratch.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --release --manifest-path native/service/Cargo.toml \
+  --test large_router_policy --test large_two_ack --test large_ack_fences \
+  --test large_rejoin --test large_healthy_append --test large_ledger_reopen -- --test-threads=1
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service frontend::cluster::live::growth_fence_tests::
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service frontend::cluster::stream::buffered_budget_tests::
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --lib store::repair_presence::
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service frontend::cluster::cas::large_unary_tests::
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service frontend::cluster::actions::large_two_ack_tests::
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service frontend::cluster::repair::large::tests::
+```
+
+- Require exact durable debt across an authority restart with an owner
+  absent. Restore the original owner and verify all copies directly after
+  strict reopen. Require three-ack startup to refuse while debt exists and
+  to succeed after a drain and audit.
+- Fill the ledger to 65,536 entries with one acknowledged object and
+  synthetic rows. Retrying that object must preserve its obligation.
+  A new degraded write must fail at capacity even if both reachable
+  owners stored the bytes. A restart cannot turn that refusal into
+  completed status while the third owner is absent.
+- End a grow request while the authority is waiting for the ledger lock.
+  Require the original route to stay installed throughout. Repeat with
+  an empty ledger and an unavailable original inventory. Even a brief
+  switch to the three-ack bridge fails these checks. An expired buffered
+  upload must never reach a peer or start a repair.
+- Reject a wrong pin, an owner quota refusal or loss of a second owner
+  without creating new debt for the failed write. Preserve existing debt
+  when repair or rollback is refused. Exercise a small batch and buffered
+  ByteStream repair after a wrong member briefly occupies the original port.
+- Require a weighted live append to refuse outstanding debt without
+  publication. Drain with the original owners, then append on the same
+  running authority and verify the moved object on each new owner.
+  Strictly reopen with the complete triples in committed order. Take one
+  new-group owner offline, acknowledge a fresh large write, verify its
+  exact generation-2 repair obligation across restart and independently
+  read all three copies after repair.
+- Verify complete owner responses before counting presence or repair
+  evidence. An owner-originated `UNAVAILABLE` cannot substitute for a
+  locally observed socket failure. An action update requires all three
+  verified dependency copies, including nested Tree files. A repair
+  requires a clean post-upload readback before it can retire its ticket.
+
+Run the two ignored two-ack drills separately. Use six dedicated owner
+stores for the loss drill. For the ceiling drill, provision at least
+1 GiB available on the private test filesystem. That run retains a
+128 MiB object and a second object above 16 MiB across three owners
+alongside scratch and indexes.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --release --manifest-path native/service/Cargo.toml \
+  --test large_growth_loss large_two_ack_aborted_append_keeps_old_debt_and_retries_on_the_same_authority \
+  -- --ignored --exact --test-threads=1
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --release --manifest-path native/service/Cargo.toml \
+  --test large_two_ack maximum_large_acknowledgement_survives_and_repairs \
+  -- --ignored --exact --test-threads=1
+```
+
+The loss drill holds a copy to the last destination while a stationary
+write succeeds on the current placement. It then removes the destination
+and requires an abort, preserves the stationary acknowledgement, admits
+degraded debt on the old route, and retries online after repair. After
+publication it tests new-group repair and stale generation refusal.
+The ceiling drill exercises outage and restart at the maximum object size
+with a fixed placement. These are bounded process drills on one physical
+host. Collect p99, refusals, scratch occupancy and device traffic in
+separate trials. [Large repair measurement protocol](LARGE_REPAIR_COST.md)
+
 ## Rust REAPI service
 
 For a dedicated owner, run the [large upload tests](LARGE_OBJECTS.md#verification)

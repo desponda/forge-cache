@@ -383,7 +383,11 @@ impl Members {
     }
 
     pub(super) fn snapshot(dir: &Path, base: &[Ports]) -> Result<Self> {
-        Ok(Self::read(dir, base, false)?.0)
+        Self::snapshot_profile(dir, base, false)
+    }
+
+    pub(super) fn snapshot_profile(dir: &Path, base: &[Ports], large: bool) -> Result<Self> {
+        Ok(Self::read(dir, base, large)?.0)
     }
 
     fn read(dir: &Path, base: &[Ports], large: bool) -> Result<(Self, File)> {

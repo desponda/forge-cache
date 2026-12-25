@@ -68,6 +68,9 @@ type Ports = [u16; 3];
 #[derive(Clone)]
 struct Cluster {
     staging: Option<Arc<live::Bridge>>,
+    // A cancelled RPC can leave a blocking repair commit in flight.
+    // Large repair tickets may only be added on their original placement.
+    ledger_generation: Option<u64>,
     shards: Arc<Vec<[Frontend; 3]>>,
     actions: Authority,
     debt: Option<Arc<edge_repair::Endpoint>>,
@@ -356,7 +359,8 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         .map(|a| a.port());
     let check_ports =
         |groups: &[Ports], authority| check_ports(groups, authority, address.port(), metrics_port);
-    let spool = large::configure(root, tolerate_one, local_verify, early_fallback)?;
+    let spool = large::configure(root, edge_repair, local_verify, early_fallback)?;
+    let large_repair = spool.is_some() && tolerate_one;
     let mut lease = None;
     let (ports, membership, guard, authority_port) = match role {
         Role::Authority(Layout::Exact(groups)) if spool.is_some() => {
@@ -460,7 +464,20 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     let mut debt = None;
     let (actions, recover, admission) = match role {
         Role::Authority(_) => {
-            let mut store = crate::open_local_store_mode(dir, require_existing)?;
+            // Read large debt with its own size policy even during strict
+            // rollback. The check below rejects a nonempty backlog before
+            // serving and distinguishes valid debt from a corrupt row.
+            let mut store = if spool.is_some() {
+                forge_service::store::Store::open_large_authority(
+                    root,
+                    crate::limit("FORGE_MAX_BYTES", 1 << 30)?,
+                    crate::limit("FORGE_MAX_OBJECTS", 65536)?,
+                    crate::limit("FORGE_MAX_PARTS", 262144)?,
+                    require_existing,
+                )?
+            } else {
+                crate::open_local_store_mode(dir, require_existing)?
+            };
             if require_existing {
                 membership.require_receipt(&ports, &mut store)?;
             } else {
@@ -475,7 +492,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
                 server = Some((endpoint, socket));
             }
             let recover = tolerate_one || !store.pending_repairs(None)?.is_empty();
-            if spool.is_some() && recover {
+            if spool.is_some() && !large_repair && recover {
                 return Err("large cluster cannot admit pending repairs".into());
             }
             let admission = crate::incoming::AdmissionLayer::default()
@@ -516,6 +533,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     };
     let router = Cluster {
         staging: None,
+        ledger_generation: large_repair.then_some(membership.generation),
         debt,
         tolerate_one,
         early_fallback,
@@ -561,7 +579,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
                 &admission,
             )?);
         }
-        if router.spool.is_none()
+        if (router.spool.is_none() || large_repair)
             && let Err(error) = repair_status::start(root, &routes)
         {
             eprintln!("repair status listener unavailable ({error})");

@@ -45,6 +45,12 @@ For workloads with concurrent requests for the same blob, set `FORGE_SHARE_READS
 
 ### Sharded cache on Linux
 
+For blobs over 16 MiB, use the dedicated [large-object cluster](docs/LARGE_CLUSTER.md).
+It supports ByteStream uploads through 128 MiB. The optional
+[two-ack policy](docs/LARGE_REPAIR.md) lets CAS writes continue through
+a qualifying owner disconnect. Action publication still checks every
+output copy. Live expansion needs healthy owners and an empty repair queue.
+
 Run [your first cached Bazel build](docs/FIRST_BUILD.md) to verify remote
 hits, inspect the stored bundles and repeat the build after a restart.
 For a trusted Linux host, the following foreground command starts a

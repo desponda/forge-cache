@@ -154,7 +154,7 @@ impl Store {
         use redb::TableHandle;
         member::read_for(&tx, self.format)?;
         placement::read(&tx)?;
-        debt::audit(&tx)?;
+        debt::audit(&tx, self.repair_policy)?;
         let known = [
             OBJECTS.name(),
             CHUNKS.name(),
