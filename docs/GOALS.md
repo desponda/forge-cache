@@ -9,9 +9,13 @@ The [shared catalog](QUORUM.md) supports independent routers during
 records after reboot and agreed on eight conflicting updates. A separate
 ten-guest run replaced a stopped copy worker while serving writes, then
 checked all 256 objects and actions after a cold boot. Both used one
-physical machine. Next combine a missing owner and a missing voter in an
-explicit two-ack profile, prove repair after restart, and measure extra
-metadata writes, stranded bytes and latency during expansion.
+physical machine. A [combined outage trial](../test/guest/quorum-growth/vm/OUTAGE.md)
+after an append recorded six missing copies while one owner and one voter
+were offline. All six tickets survived both router restarts. The owner
+returned first, all 27 copies verified with two voters, and a cold reboot
+preserved the nine objects and actions. Next measure redundant repair
+traffic when several routers see the same page, verify foreground tail
+latency during catch-up and repeat across physical failure domains.
 
 The final [Rust workload drivers](TOOLING.md#migration-inventory) cover
 allocation, restart, growth, rolling recovery, repair, reconciliation, scrub,

@@ -3,7 +3,7 @@
 The [shared catalog](QUORUM.md) coordinates independent routers.
 Routers share CAS publication receipts, encoded action results and accounting
 in a dedicated three-voter etcd cluster. Owners still hold the bytes. New
-receipts require all three owners and a conditional catalog transaction.
+receipts require all three owners by default and a conditional catalog transaction.
 Metadata read pages and publication pages are individually consistent.
 [Decision 0018](decisions/0018-shared-catalog.md) explains concurrent writers,
 ambiguous commits and usage accounting. During an
@@ -11,7 +11,12 @@ ambiguous commits and usage accounting. During an
 bootstrap remains unchanged. A prepared route requires moving uploads to
 reach the next triple first and the current triple second. A worker verifies
 the receipts through a fixed count and revision, then conditionally commits
-the new placement. The shared catalog still requires strict replication.
+the new placement. An [explicit two-copy policy](decisions/0020-catalog-repair.md)
+can admit writes with a missing owner on the active placement. Its catalog
+transaction creates or renews a repair ticket with the immutable receipt.
+Prepare and the insertion of the first outstanding ticket are mutually
+exclusive. The pending placement requires all three owners in each
+participating group until activation or abort.
 
 For large artifacts a [dedicated Linux owner](decisions/0017-large-owner.md)
 can stage uploads to a private scratch file, verify content before publication
