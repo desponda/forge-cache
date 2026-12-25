@@ -11,6 +11,8 @@ fn load(mode: &str, first: u64, count: u64) -> Value {
         "totalBytes": count * 131072,
         "batchItems": 16,
         "rpcCalls": count.div_ceil(16),
+        "elapsedMs": 1000.0,
+        "rpcMs": {"p50": 1.0, "p95": 1.0, "p99": 1.0},
     })
 }
 
@@ -21,6 +23,14 @@ fn scale_load(mode: &str, first: u64, count: u64) -> Value {
     record["clients"] = json!(2);
     record["successfulRpcCalls"] = record["rpcCalls"].clone();
     record["failedRpcCalls"] = json!(0);
+    record["rpcMs"]["samples"] = record["rpcCalls"].clone();
+    record["itemsPerSecond"] = json!(count);
+    record["bytesPerSecond"] = json!(count * 131072);
+    record["completedItemsByInitialGroup"] = json!({
+        "1": [count],
+        "2": [count, 0],
+        "4": [count, 0, 0, 0],
+    });
     record["failures"] = json!([]);
     record["passed"] = json!(true);
     record
@@ -226,6 +236,124 @@ fn larger_topologies_count_all_and_only_the_configured_guests() {
         sample["devices"].as_array_mut().unwrap().pop();
         assert!(summarize(&manifest(vec![], vec![sample])).is_err());
     }
+}
+
+#[test]
+fn paired_phases_preserve_guest_device_labels_across_topology_changes() {
+    let mut larger = phase(
+        "large",
+        "mixed",
+        vec![],
+        (1..=7).rev().map(|i| device(i, 0, 0, None)).collect(),
+    );
+    larger["groups"] = json!(2);
+    let mut returns = larger.clone();
+    returns["phase"] = json!("returns");
+    let mut fixture = manifest(
+        vec![],
+        vec![
+            larger,
+            phase("small", "mixed", vec![], idle_devices()),
+            returns,
+        ],
+    );
+    assert!(summarize(&fixture).is_ok());
+    for (phase, index, guest) in [(1, 0, 1), (2, 0, 7)] {
+        let previous = fixture["phases"][phase]["devices"][index]["device"].take();
+        fixture["phases"][phase]["devices"][index]["device"] = json!("vdb");
+        let error = summarize(&fixture).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("device label changed for guest {guest}")),
+            "{error}"
+        );
+        fixture["phases"][phase]["devices"][index]["device"] = previous;
+    }
+}
+
+#[test]
+fn every_load_requires_elapsed_and_rpc_evidence() {
+    for report in [load("seed", 0, 1), scale_load("seed", 0, 1)] {
+        for field in ["elapsedMs", "rpcMs"] {
+            let mut missing = report.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            let input = manifest(
+                vec![missing.clone()],
+                vec![phase("idle", "mixed", vec![], idle_devices())],
+            );
+            assert!(
+                summarize(&input).is_err(),
+                "baseline accepted missing {field}"
+            );
+            let input = manifest(
+                vec![],
+                vec![phase("seed", "seed", vec![missing], idle_devices())],
+            );
+            assert!(summarize(&input).is_err(), "phase accepted missing {field}");
+        }
+        for bad in [json!(0), json!(-1), json!("1000"), Value::Null] {
+            let mut invalid = report.clone();
+            invalid["elapsedMs"] = bad.clone();
+            assert!(parse_load(&invalid).is_err(), "accepted elapsedMs={bad}");
+            invalid = report.clone();
+            invalid["rpcMs"]["p95"] = bad.clone();
+            assert!(parse_load(&invalid).is_err(), "accepted p95={bad}");
+        }
+        let mut missing = report.clone();
+        missing["rpcMs"].as_object_mut().unwrap().remove("p99");
+        assert!(parse_load(&missing).is_err());
+    }
+}
+
+#[test]
+fn rpc_percentiles_match_order_elapsed_and_sample_ranks() {
+    // 17 items yield two RPCs. The p95 and p99 therefore refer to the same RPC.
+    for report in [load("seed", 0, 17), scale_load("seed", 0, 17)] {
+        let mut sample = report;
+        sample["rpcMs"]["p95"] = json!(2.0);
+        sample["rpcMs"]["p99"] = json!(2.0);
+        assert!(parse_load(&sample).is_ok());
+        for (field, bad) in [("p50", 3.0), ("p95", 1.5), ("p99", 3.0)] {
+            let mut invalid = sample.clone();
+            invalid["rpcMs"][field] = json!(bad);
+            assert!(parse_load(&invalid).is_err(), "accepted {field}={bad}");
+        }
+        sample["rpcMs"]["p95"] = json!(1001.0);
+        sample["rpcMs"]["p99"] = json!(1001.0);
+        assert!(parse_load(&sample).is_err(), "p99 exceeded elapsed time");
+    }
+
+    let mut scaled = scale_load("seed", 0, 17);
+    scaled["rpcMs"].as_object_mut().unwrap().remove("samples");
+    assert!(parse_load(&scaled).is_err());
+    scaled["rpcMs"]["samples"] = json!(1);
+    assert!(parse_load(&scaled).is_err());
+    let mut serial = load("seed", 0, 17);
+    serial["rpcMs"]["samples"] = json!(2);
+    assert!(parse_load(&serial).is_err());
+}
+
+#[test]
+fn scaled_reports_require_consistent_rates_and_group_projections() {
+    let sample = scale_load("seed", 0, 17);
+    assert!(parse_load(&sample).is_ok());
+    for field in [
+        "itemsPerSecond",
+        "bytesPerSecond",
+        "completedItemsByInitialGroup",
+    ] {
+        let mut invalid = sample.clone();
+        invalid.as_object_mut().unwrap().remove(field);
+        assert!(parse_load(&invalid).is_err(), "accepted missing {field}");
+    }
+    let mut invalid = sample.clone();
+    invalid["bytesPerSecond"] = json!(17 * 131071);
+    assert!(parse_load(&invalid).is_err());
+    let mut invalid = sample.clone();
+    invalid["completedItemsByInitialGroup"]["2"] = json!([16, 1]);
+    assert!(parse_load(&invalid).is_err());
+    let mut invalid = sample;
+    invalid["completedItemsByInitialGroup"]["4"] = json!([u64::MAX, 1, 1, 0]);
+    assert!(parse_load(&invalid).is_err());
 }
 
 #[test]

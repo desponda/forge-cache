@@ -1,12 +1,14 @@
 //! Offline accounting for a single isolated guest trial.
 //!
 //! Run `guest-cost MANIFEST.json` or pipe a manifest into `guest-cost -`.
+//! A valid manifest yields one JSON result on stdout. A validation error
+//! exits unsuccessfully with a diagnostic on stderr and no result.
 //! Each phase must cover the same interval on every device. Capture one
 //! `disk-deltas BEFORE AFTER 0` JSON object per guest over that interval and
 //! embed whole, successful `guest-load seed|verify` or `guest-load scale`
 //! reports. Take disk snapshots on the same device and boot on both ends.
-//! Establish fresh corpus and idle phase boundaries in the runner. The saved
-//! delta format cannot prove either boundary or device provenance.
+//! Establish fresh corpus and phase boundaries in the runner. The saved
+//! deltas carry no snapshot timestamps, device IDs or boot IDs.
 //!
 //! Manifest schema (angle brackets stand for JSON values):
 //! ```text
@@ -18,6 +20,10 @@
 //!     <owner records for guests 2, 3 and 4>]}]}
 //! ```
 //! Supply one device per numbered guest, with owners 2 through 1+3*groups.
+//! Across phases, each recurring guest number must retain its device label,
+//! including after a phase where the guest is absent. The label and role
+//! describe the declared topology. Actual device identity and interval
+//! alignment still require separate capture evidence.
 //! `network` is optional or null. When present, supply phase byte deltas for
 //! the guest's isolated experiment links, excluding loopback. Unknown network
 //! or flush data makes the aggregate for that scope null. Zero remains zero.
@@ -32,6 +38,11 @@
 //! A `mixed` phase permits concurrent/background work and either report mode,
 //! including no client work. Mixed verifies do not count as stable hits.
 //! All inputs refer to one router (port 19000) and one guest-load corpus.
+//! Each load report must include positive elapsed time and ordered RPC
+//! percentiles consistent with elapsed time and the batch count. The scaled
+//! report must also include the completed RPC sample count, rates, and
+//! internally consistent initial-group projections. Those projections
+//! describe workload distribution under modulo placement.
 //! Reject repeat seed ranges: acknowledgements for a retried/replayed range
 //! cannot show which writes first introduced its bytes.
 //!
@@ -52,7 +63,7 @@ mod tests;
 
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
     io::{self, Write},
     num::NonZeroU64,
@@ -90,6 +101,68 @@ struct Load {
     bytes: u64,
 }
 
+fn positive_metric(report: &Value, field: &str) -> io::Result<f64> {
+    report[field]
+        .as_f64()
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .ok_or_else(|| invalid(format!("expected a positive finite {field}")))
+}
+
+fn check_rpc_timing(report: &Value, batches: u64, elapsed_ms: f64) -> io::Result<()> {
+    let rpc = &report["rpcMs"];
+    let p50 = positive_metric(rpc, "p50")?;
+    let p95 = positive_metric(rpc, "p95")?;
+    let p99 = positive_metric(rpc, "p99")?;
+    let rank = |percentile: u64| (batches * percentile).div_ceil(100);
+    require(
+        p50 <= p95
+            && p95 <= p99
+            && p99 <= elapsed_ms
+            && (rank(50) != rank(95) || p50 == p95)
+            && (rank(95) != rank(99) || p95 == p99),
+        "RPC percentiles disagree with order, sample ranks or elapsed time",
+    )
+}
+
+fn check_scale_metrics(report: &Value, count: u64, elapsed_ms: f64) -> io::Result<()> {
+    let seconds = elapsed_ms / 1000.0;
+    for (field, total) in [
+        ("itemsPerSecond", count),
+        ("bytesPerSecond", count * BLOB_BYTES),
+    ] {
+        let expected = total as f64 / seconds;
+        let reported = positive_metric(report, field)?;
+        require(
+            (reported / expected - 1.0).abs() <= 1e-12,
+            "scaled workload rates disagree with completed totals and elapsed time",
+        )?;
+    }
+
+    let distribution = &report["completedItemsByInitialGroup"];
+    let four = input::list(distribution, "4", 4)?;
+    let [a, b, c, d] = four else {
+        return Err(invalid("expected four initial-group projections"));
+    };
+    let group_count = |value: &Value| {
+        value
+            .as_u64()
+            .filter(|&value| value <= count)
+            .ok_or_else(|| invalid("invalid initial-group item count"))
+    };
+    let (a, b, c, d) = (
+        group_count(a)?,
+        group_count(b)?,
+        group_count(c)?,
+        group_count(d)?,
+    );
+    require(
+        a + b + c + d == count
+            && distribution["1"] == json!([count])
+            && distribution["2"] == json!([a + c, b + d]),
+        "scaled workload initial-group projections disagree",
+    )
+}
+
 fn parse_load(report: &Value) -> io::Result<Load> {
     let mode = match text(report, "mode")? {
         "seed" => Mode::Seed,
@@ -112,12 +185,15 @@ fn parse_load(report: &Value) -> io::Result<Load> {
             && number(report, "rpcCalls")? == batches,
         "guest-load router, payload or RPC counts differ from the workload",
     )?;
+    let elapsed_ms = positive_metric(report, "elapsedMs")?;
+    check_rpc_timing(report, batches, elapsed_ms)?;
     match text(report, "workload")? {
         "guest-load-v1" => {
             require(
-                ["passed", "failures", "failedRpcCalls", "requestedCount"]
-                    .iter()
-                    .all(|field| report.get(field).is_none()),
+                report["rpcMs"].get("samples").is_none()
+                    && ["passed", "failures", "failedRpcCalls", "requestedCount"]
+                        .iter()
+                        .all(|field| report.get(field).is_none()),
                 "unexpected scale fields in a serial guest-load report",
             )?;
         }
@@ -128,9 +204,11 @@ fn parse_load(report: &Value) -> io::Result<Load> {
                     && number(report, "requestedCount")? == count
                     && number(report, "successfulRpcCalls")? == batches
                     && number(report, "failedRpcCalls")? == 0
+                    && number(&report["rpcMs"], "samples")? == batches
                     && (1..=4).contains(&number(report, "clients")?),
                 "incomplete or failed scaled guest-load report",
             )?;
+            check_scale_metrics(report, count, elapsed_ms)?;
         }
         _ => return Err(invalid("unknown guest-load workload")),
     }
@@ -278,7 +356,11 @@ fn parse_loads(record: &Value, key: &str) -> io::Result<Vec<Load>> {
         .collect()
 }
 
-fn phase_report(phase: &Value, corpus: &mut Corpus) -> io::Result<Value> {
+fn phase_report<'a>(
+    phase: &'a Value,
+    corpus: &mut Corpus,
+    device_labels: &mut BTreeMap<u64, &'a str>,
+) -> io::Result<Value> {
     let name = label(phase, "phase")?;
     let kind = text(phase, "kind")?;
     let groups = number(phase, "groups")?;
@@ -333,6 +415,15 @@ fn phase_report(phase: &Value, corpus: &mut Corpus) -> io::Result<Value> {
         devices.iter().map(|d| d.guest).eq(1..=guest_count),
         "expected one router device and every configured owner device",
     )?;
+    for device in &devices {
+        let previous = device_labels.entry(device.guest).or_insert(device.device);
+        if *previous != device.device {
+            return Err(invalid(format!(
+                "device label changed for guest {} from {previous} to {}",
+                device.guest, device.device,
+            )));
+        }
+    }
     let three_copies = unique
         .checked_mul(REPLICAS)
         .ok_or_else(|| invalid("replica reference overflows u64"))?;
@@ -378,11 +469,12 @@ fn summarize(manifest: &Value) -> io::Result<Value> {
     let phases = input::list(manifest, "phases", MAX_PHASES)?;
     require(!phases.is_empty(), "expected at least one phase")?;
     let mut names = BTreeSet::new();
+    let mut device_labels = BTreeMap::new();
     let mut reports = Vec::with_capacity(phases.len());
     for phase in phases {
         let name = label(phase, "phase")?;
         require(names.insert(name), "duplicate phase name")?;
-        let report = phase_report(phase, &mut corpus)
+        let report = phase_report(phase, &mut corpus, &mut device_labels)
             .map_err(|error| invalid(format!("phase {name}: {error}")))?;
         reports.push(report);
     }
