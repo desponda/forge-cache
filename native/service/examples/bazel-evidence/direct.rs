@@ -19,6 +19,7 @@ use tonic::{
 
 const MEMBER: &str = "x-forge-static-replica-v1";
 const LIMIT: usize = 64 << 10;
+const FILE_LIMIT: usize = 16;
 
 pub(super) struct Owner {
     endpoint: Endpoint,
@@ -63,22 +64,54 @@ async fn open(endpoint: &Endpoint) -> Result<(Channel, MetadataValue<Ascii>)> {
     Ok((connection, identity(reply.metadata())?))
 }
 
+fn loopback(port: u16) -> Result<Endpoint> {
+    if port == 0 {
+        return Err("direct owner port must be nonzero".into());
+    }
+    Endpoint::from_shared(format!("http://127.0.0.1:{port}")).map_err(|e| e.to_string())
+}
+
 impl Owner {
     pub(super) fn capture(port: u16) -> Result<Self> {
-        let endpoint =
-            Endpoint::from_shared(format!("http://127.0.0.1:{port}")).map_err(|e| e.to_string())?;
+        let endpoint = loopback(port)?;
         let (_, pin) = bounded(open(&endpoint))?;
         Ok(Self { endpoint, pin })
     }
 
+    pub(super) fn pin(&self) -> Result<String> {
+        self.pin
+            .to_str()
+            .map(str::to_owned)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Retain the original owner identity when changing its loopback port.
+    /// Verification confirms that identity before issuing any payload requests.
+    pub(super) fn at(&self, port: u16) -> Result<Self> {
+        Ok(Self {
+            endpoint: loopback(port)?,
+            pin: self.pin.clone(),
+        })
+    }
+
     pub(super) fn check(&self, expected: [&Artifact; 2]) -> Result<()> {
+        self.verify(&expected)
+    }
+
+    pub(super) fn verify(&self, files: &[&Artifact]) -> Result<()> {
+        if !(1..=FILE_LIMIT).contains(&files.len()) {
+            return Err("direct verification requires 1 through 16 artifacts".into());
+        }
+        if files.iter().any(|file| file.bytes > LIMIT) {
+            return Err("fixture payload exceeds direct read limit".into());
+        }
         bounded(async {
             let (channel, id) = open(&self.endpoint).await?;
             if self.pin != id {
                 return Err("owner changed identity".into());
             }
             let mut client = ByteStreamClient::new(channel).max_decoding_message_size(LIMIT + 16);
-            for file in expected {
+            for file in files {
                 read(&mut client, file, Some(&self.pin)).await?;
             }
             Ok(())
@@ -86,11 +119,26 @@ impl Owner {
     }
 }
 
+pub(super) fn verify_group(owners: &[Owner; 3], files: &[&Artifact]) -> Result<()> {
+    for (i, owner) in owners.iter().enumerate() {
+        if owners[..i].iter().any(|prior| prior.pin == owner.pin) {
+            return Err("direct verification requires three distinct owner identities".into());
+        }
+    }
+    for owner in owners {
+        owner.verify(files)?;
+    }
+    Ok(())
+}
+
 pub(super) async fn read(
     client: &mut ByteStreamClient<Channel>,
     file: &Artifact,
     pin: Option<&MetadataValue<Ascii>>,
 ) -> Result<()> {
+    if file.bytes > LIMIT {
+        return Err("fixture payload exceeds direct read limit".into());
+    }
     let mut request = Request::new(ReadRequest {
         resource_name: format!("blobs/{}/{}", file.sha256, file.bytes),
         ..Default::default()
@@ -103,68 +151,29 @@ pub(super) async fn read(
         .await
         .map_err(|e| format!("fixture ByteStream read: {e}"))?
         .into_inner();
-    let mut bytes = Vec::new();
+    let mut remaining = file.bytes;
+    let mut hash = Sha256::new();
     // Require clean terminal status even after the expected byte count.
     while let Some(frame) = body
         .message()
         .await
         .map_err(|e| format!("fixture ByteStream completion: {e}"))?
     {
-        if frame.data.is_empty()
-            || frame.data.len() > LIMIT.min(file.bytes).saturating_sub(bytes.len())
-        {
+        if frame.data.is_empty() || frame.data.len() > remaining {
             return Err("unexpected fixture payload size".into());
         }
-        bytes.extend_from_slice(&frame.data);
+        remaining -= frame.data.len();
+        hash.update(&frame.data);
     }
-    verify(&bytes, file)
+    verify(remaining, hash, file)
 }
 
-fn verify(bytes: &[u8], file: &Artifact) -> Result<()> {
-    if bytes.len() != file.bytes || format!("{:x}", Sha256::digest(bytes)) != file.sha256 {
+fn verify(remaining: usize, hash: Sha256, file: &Artifact) -> Result<()> {
+    if remaining != 0 || format!("{:x}", hash.finalize()) != file.sha256 {
         return Err(format!("cache failed to reproduce {}", file.sha256));
     }
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_repair_row_with_missing_or_incorrect_bytes_is_insufficient() {
-        let valid = b"edited object";
-        let file = Artifact {
-            bytes: valid.len(),
-            sha256: format!("{:x}", Sha256::digest(valid)),
-        };
-        verify(valid, &file).unwrap();
-        for damaged in [
-            &valid[..valid.len() - 1],
-            b"edited objecT",
-            b"edited object!",
-            b"",
-        ] {
-            assert!(verify(damaged, &file).is_err());
-        }
-    }
-
-    #[test]
-    fn only_one_standard_identity_can_pin_the_returning_owner() {
-        let mut headers = MetadataMap::new();
-        assert!(identity(&headers).is_err());
-        for id in [
-            "0".repeat(64),
-            "f".repeat(63),
-            "F".repeat(64),
-            "a".repeat(65),
-        ] {
-            headers.insert(MEMBER, id.parse().unwrap());
-            assert!(identity(&headers).is_err());
-        }
-        headers.insert(MEMBER, "9".repeat(64).parse().unwrap());
-        let good = identity(&headers).unwrap();
-        headers.append(MEMBER, good);
-        assert!(identity(&headers).is_err());
-    }
-}
+mod tests;
