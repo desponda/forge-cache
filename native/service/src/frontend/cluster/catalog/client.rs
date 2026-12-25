@@ -32,8 +32,12 @@ fn unavailable() -> Status {
 }
 
 fn channel(port: u16) -> Channel {
-    Channel::from_shared(format!("http://127.0.0.1:{port}"))
-        .expect("loopback endpoint with numeric port")
+    #[cfg(not(feature = "guest-lab"))]
+    let ip=std::net::Ipv4Addr::LOCALHOST;
+    #[cfg(feature = "guest-lab")]
+    let ip=crate::guest::metadata(port);
+    Channel::from_shared(format!("http://{ip}:{port}"))
+        .expect("fixed IPv4 address with numeric port")
         .buffer_size(4)
         .concurrency_limit(4)
         .connect_timeout(Duration::from_millis(350))

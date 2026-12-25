@@ -387,6 +387,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     #[cfg(feature = "guest-lab")]
     match args.as_slice() {
+        [_, cmd, file] if cmd == "guest-quorum-init" => {
+            guest::router();
+            return frontend::cluster::quorum_init(file,"19201,19202,19203",&guest::layout(&[])?).await;
+        }
+        [_, cmd, file, port] if cmd == "guest-quorum-router" => {
+            guest::router();
+            return frontend::cluster::quorum_router(file,port.parse()?).await;
+        }
         [_, cmd, dir, port] if cmd == "guest-owner" => {
             return serve_owner(dir, port, true).await;
         }
