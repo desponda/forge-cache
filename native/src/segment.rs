@@ -1,5 +1,7 @@
 mod append;
 mod stream;
+#[cfg(test)]
+mod transaction_tests;
 
 use crate::MAX;
 pub use append::AppendWindow;

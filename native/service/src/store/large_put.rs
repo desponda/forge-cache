@@ -234,6 +234,28 @@ fn append_missing(
     plan: &Plan,
     chunks: &mut redb::Table<'_, &'static Key, (u64, u32)>,
 ) -> io::Result<()> {
+    if plan.missing.is_empty() {
+        return Ok(());
+    }
+    let mut offset = segment.append_transaction(plan.missing_bytes, |window| {
+        replay_missing(reader, plan, window)
+    })?;
+    // Index only a completely synchronized extent, including the final
+    // partial group. No scratch bytes are read again for this step.
+    for chunk in &plan.missing {
+        chunks
+            .insert(&chunk.hash, (offset, chunk.len as u32))
+            .map_err(Error::other)?;
+        offset += chunk.len as u64;
+    }
+    Ok(())
+}
+
+fn replay_missing(
+    reader: &mut (impl Read + Seek),
+    plan: &Plan,
+    window: &mut forge_storage::segment::AppendWindow<'_>,
+) -> io::Result<()> {
     let mut buffer = vec![0; (plan.missing_bytes as usize).min(GROUP_BYTES)];
     let mut pending = plan.missing.as_slice();
     while !pending.is_empty() {
@@ -272,13 +294,7 @@ fn append_missing(
                 bytes
             })
             .collect();
-        let mut offset = segment.append_slices(&slices)?;
-        for chunk in group {
-            chunks
-                .insert(&chunk.hash, (offset, chunk.len as u32))
-                .map_err(Error::other)?;
-            offset += chunk.len as u64;
-        }
+        window.write_group(&slices)?;
         pending = rest;
     }
     Ok(())
@@ -614,8 +630,16 @@ mod tests {
             commit(&mut store).unwrap_err().kind(),
             ErrorKind::InvalidData
         );
-        let charged = GROUP_BYTES as u64 + 5;
-        assert_eq!(store.payload.len(), charged);
+        // The first window reached disk. Its unsynced suffix must stay
+        // unpublished and the full reservation remains fenced until reopen.
+        assert_eq!(
+            std::fs::metadata(dir.0.join("payload.v1.seg"))
+                .unwrap()
+                .len(),
+            GROUP_BYTES as u64 + 5
+        );
+        assert_eq!(store.payload.len(), capacity);
+        assert!(store.payload.ensure_writable().is_err());
         assert_eq!(store.indexed_bytes, Some(5));
         assert_eq!(inventory(&store, key), (None, 1, (1, 5)));
         assert_eq!(store.get(prior, 5).unwrap(), Some(b"prior".to_vec()));
