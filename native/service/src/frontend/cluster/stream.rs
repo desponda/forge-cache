@@ -305,35 +305,39 @@ impl Cluster {
         Ok(replies.iter().any(Option::is_none))
     }
 
+    /// The last wave consumes the caller's reference. Once its HTTP/2
+    /// bodies drain, no upload slot is held by a repair transaction.
+    /// Return whether the repair record also published the receipt.
     async fn write_upload(
         &self,
         key: [u8; 32],
         name: &str,
-        payload: &Arc<Upload>,
+        payload: Arc<Upload>,
         until: Option<Instant>,
-    ) -> Result<(), Status> {
+    ) -> Result<bool, Status> {
         check_live_write_time(until)?;
         let group = self.shard(&key);
         let name = name.to_owned();
-        let wave_payload = Arc::clone(payload);
+        let size = payload.bytes.len() as u64;
         let acknowledgements = self
             .mirror_wave(group, WaveKind::Upload, async move |channel| {
                 write_channel(
                     channel,
                     name.clone(),
-                    &wave_payload,
+                    &payload,
                     until.unwrap_or_else(|| Instant::now() + PEER_TIMEOUT),
                 )
                 .await
             })
             .await?;
         if acknowledgements.iter().any(Option::is_none) {
-            self.record(vec![(key, payload.bytes.len() as u64)]).await?;
+            self.record(vec![(key, size)]).await?;
             if let Some(metrics) = self.mirror_metrics(group) {
                 metrics.degraded_write_items.add(1);
             }
+            return Ok(self.catalog().is_some());
         }
-        Ok(())
+        Ok(false)
     }
 
     async fn read_candidate(
@@ -508,9 +512,9 @@ impl ByteStream for Cluster {
         });
         let (view, revision) = self.routed()?;
         let route = view.as_ref();
-        // Both placements borrow the same upload and its transfer lease.
+        // Both placements share the same upload and its transfer lease.
         // A target failure may use the original quorum only after rollback wins.
-        if let Some(target) = route.destination()
+        let recorded = if let Some(target) = route.destination()
             && target.shard(&key) != route.shard(&key)
         {
             let until = Instant::now() + PEER_TIMEOUT;
@@ -520,18 +524,19 @@ impl ByteStream for Cluster {
                 // while a different destination is still silent.
                 let end = route.destination_deadline(until);
                 route.resolve_destination(
-                    target.write_upload(key, &name, &payload, Some(end)).await,
+                    target
+                        .write_upload(key, &name, Arc::clone(&payload), Some(end))
+                        .await,
                 )?;
-                route.write_upload(key, &name, &payload, Some(until)).await
+                route.write_upload(key, &name, payload, Some(until)).await
             })
-            .await?;
+            .await?
         } else {
-            route.write_upload(key, &name, &payload, None).await?;
-        }
-        // Each HTTP/2 body retains its own reference until drained. Once
-        // the owners replied, metadata I/O needs only the digest and size.
-        drop(payload);
-        if let Some(catalog) = publication {
+            route.write_upload(key, &name, payload, None).await?
+        };
+        // The degraded path already published the receipt atomically
+        // with the ticket. Do not repeat that metadata operation.
+        if !recorded && let Some(catalog) = publication {
             self.publish_routed(catalog, route, revision, &receipt)
                 .await?;
         }
@@ -581,6 +586,11 @@ impl ByteStream for Cluster {
         } else if route
             .upload_status_omitted(group, request, size, false)
             .await?
+            // A quorum receipt comes from a three-copy proof or an atomic
+            // two-copy proof with durable debt. Retirement verifies all
+            // copies first. An already repaired blob stays complete while a
+            // different owner is unavailable. Local receipts lack this fence.
+            && receipt.is_none()
             && !route.repair_pending(key, size).await?
         {
             // Two owner commits can outlive a cancelled request whose

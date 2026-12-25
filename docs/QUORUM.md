@@ -14,7 +14,7 @@ expose the experimental catalog or issue writes directly to its members.
 | Concurrent independent action writers | Conditional transactions through a common quorum | One publishing authority |
 | Restart a router | Start another with the same configuration and route clients to it | Recover the local action volume |
 | One metadata voter unavailable | Remaining majority can serve after any election | No external voters |
-| One storage owner unavailable | Existing data can be read, new data needs all three copies | [Two-ack recovery](CLUSTER_PRESSURE.md) is available with a durable repair queue |
+| One storage owner unavailable | Existing data can be read with a voter majority and a verified copy. New writes default to three copies. An explicitly enrolled two-copy catalog can publish degraded writes during active placement. | [Two-ack recovery](CLUSTER_PRESSURE.md) is available with a durable local repair queue |
 | Expand while routers serve | [Online quorum append](QUORUM_GROWTH.md) with destination-first writes and conditional publication | [Online expansion](LIVE_GROWTH.md) coordinated by the local authority |
 | Placement | Start with one, two, four or eight ordered triples. Append one weighted triple at a time up to eight groups. | See [cluster operation](NATIVE_CONFIG.md) |
 
@@ -55,29 +55,60 @@ is a different member. Use strict reopen on the owner processes.
 
 Startup verifies the saved configuration and current voting membership.
 The printed router address confirms a bound listener. Check owner readiness
-with real reads and writes before sending traffic. Use the
-[configuration reference](NATIVE_CONFIG.md) for accepted settings. Use the
+with real reads and writes before sending traffic. See the
+[configuration reference](NATIVE_CONFIG.md) for general service settings. Use the
 `guest-lab` build and its fixed private links only in the isolated
 [seven-guest recovery](../test/guest/quorum/GUEST.md) or
 [quorum growth](QUORUM_GROWTH.md) lab.
+
+### Enroll a two-copy catalog
+
+Start with a separate fresh lab, an empty dedicated catalog and fresh owner
+stores. The bootstrap file and catalog bind the acknowledgement policy at
+enrollment. The original three-copy format stays the default. Keep all
+routers and operators on binaries that understand the enrolled format.
+Every `quorum-*` invocation on a two-copy catalog needs
+`FORGE_MIRROR_ACKS=2`, including status, resume and abort. Missing the
+setting selects three and fails startup against a two-copy file. A
+three-copy file similarly refuses `2`. Use a per-process setting so the
+supervisor applies it again on restart.
+
+```sh
+FORGE_MIRROR_ACKS=2 "$FORGE" quorum-init "$CONFIG" 2379,2381,2383 19101,19102,19103
+FORGE_MIRROR_ACKS=2 "$FORGE" quorum-router "$CONFIG" 19000
+FORGE_MIRROR_ACKS=2 "$FORGE" quorum-router "$CONFIG" 19001
+FORGE_MIRROR_ACKS=2 "$FORGE" quorum-status "$CONFIG"
+```
+
+For this fresh enrollment require `acks: 2`, `repairs: 0`, `state: active`
+and generation 1 with the expected ordered groups. Use routed reads and
+writes to validate the resulting service. Changing the setting on an
+existing catalog is unsupported. Preserve the original file and metadata
+together. A policy mismatch calls for correcting the process configuration.
 
 ## Publication and limits
 
 * A nonempty object becomes visible when the router commits a receipt for
   the exact digest and size after all required owner acknowledgements.
-  The active triple must acknowledge every write. A moving write during
-  prepare requires the target triple first. The canonical empty object
-  is implicit and has no receipt. Directly reading a private owner can reveal an
-  uncommitted copy. Routed presence, reads, completion queries and action
-  dependencies cannot use it. Receipts alone do not prove current storage
-  health. A completion query also checks all three active owners, plus the
-  pending triple for a moving receipt published during prepare.
+  Three copies are required by default. During an active two-copy
+  placement, one transient owner failure or a cooldown omission can be
+  tolerated when both other owners acknowledge and the catalog commits
+  repair debt. A second omission, identity mismatch or storage capacity
+  error cannot satisfy this rule. A moving write during prepare requires
+  the target triple first, then the entire current triple. The canonical
+  empty object is implicit and has no receipt. A direct read on a private
+  owner can reveal an uncommitted copy. Routed presence, reads, completion
+  queries and action dependencies cannot use it. Receipts alone do not prove current storage
+  health. A completion query checks the owners under the current policy.
+  Under prepare it also checks the pending triple for a moving receipt
+  published during prepare.
 * Each preflight reads up to 64 distinct keys per linearizable transaction.
   A large request can observe different committed revisions across pages.
   An existing immutable receipt needs no second catalog read for publication.
   Both write APIs still resend the payload and require owner replies, so
-  retrying can restore a missing copy. An already published duplicate can
-  complete if quorum is lost after preflight. A new receipt requires a commit.
+  retrying can restore a missing copy. A duplicate that receives all
+  required replies without incurring repair debt can complete if quorum is
+  lost after preflight. New receipts and degraded writes require a commit.
 * A publication page contains at most 60 new receipts. A fresh snapshot
   checks the quota and current receipts after owner I/O. Snapshot validation
   binds the CONFIG creation revision to the usage namespace. The transaction
@@ -88,10 +119,14 @@ with real reads and writes before sending traffic. Use the
   on definite contention or quota refusal. A lost mutation response is
   ambiguous. Never infer absence from a timeout. Recheck visibility through
   a healthy router before deciding which immutable data to retry.
-* An action publication requires receipts for its referenced CAS objects
-  and verifies the bytes on every active owner for each output's group.
-  Moving outputs must also be verified on the pending group. A definite
-  missing copy can be staged from verified source bytes and checked again.
+* An action publication requires receipts for its referenced CAS objects.
+  It verifies each dependency on all active owners by default. On an
+  active two-copy placement it may verify two copies when the third is
+  transiently unavailable or missing. Any repair tickets required by that
+  verification commit before the action update. During prepare, all
+  current copies must verify. Moving outputs must also be verified on the
+  pending group. A definite missing destination copy can be staged from
+  verified source bytes and checked again.
   The action and accounting update commit together under that placement
   fence. Concurrent updates to one key can both succeed in order. Read the
   authoritative result after an ambiguous response. Blind replay could
@@ -100,12 +135,60 @@ with real reads and writes before sending traffic. Use the
   The per-endpoint attempt budget is 1.8 seconds. Read-only requests can try
   another pinned endpoint on unavailability. Mutations receive no automatic
   transport replay. Latency across all pages and retries can be longer.
+  Loss of a voter majority can block routed reads of published data as
+  well as fresh writes. The owner copies alone cannot authorize visibility.
 * Fixed live limits are 65,536 blob receipts, 16,384 actions, 1 MiB per
   encoded action and 64 MiB of total action payload. Owners keep the
   16 MiB standard object limit and their own byte, object and part quotas.
   Account separately for etcd history, log files, snapshots, indexes and
   physical bytes left by incomplete writes. The catalog has no reclamation
   protocol. Stop adding data before either tier fills.
+
+### Observe and recover the shared repair backlog
+
+For a degraded immutable write, the router commits the receipt, the
+repair ticket and any quota or queue count changes in one conditional
+transaction per page. Tickets are keyed by digest and size. A degraded
+retry renews the ticket revision without charging a second slot. New
+tickets compare the active placement, so prepare and degraded publication
+cannot both commit against the same prior state. The cap is 4,096 pending
+tickets across the catalog. A full queue can return `ResourceExhausted`
+after owner writes. A failed batch can leave earlier pages committed.
+Check routed visibility and bytes before retrying only the necessary
+immutable writes. For an uncertain action update read the current result
+before choosing whether to write again.
+
+1. Check `quorum-status` using the enrolled policy. Record `acks`,
+   `repairs`, `state`, `generation`, and `revision`. `repairs` is the
+   catalog-wide committed ticket count. It can change between samples and
+   says nothing about the bytes on any particular owner. If the command
+   fails, preserve the error and restore access to a pinned voter majority
+   before interpreting the count.
+2. Restore the same pinned owner on its original volume and port with
+   `FORGE_REQUIRE_EXISTING_STORE=1`. Keep a matching two-copy router
+   running or start one from the original bootstrap file. Each such
+   router can pick up outstanding work after restart. Router-local
+   progress is disposable. The tickets and counter persist in etcd.
+3. Watch the count and router logs while verifying acknowledged data.
+   Repair streams a verified source, checks the existing copies, fills
+   definite misses and verifies the new copies. It leaves the obligation
+   pending on unavailable or corrupt peers, failed verification, or an
+   unconfirmed metadata update. Retirement compares the placement and
+   exact ticket revision and removes the ticket and decrements the count
+   together. Concurrent routers can duplicate the verification work.
+4. If debt stalls, reduce incoming work and check owner space, identity,
+   health and voter connectivity. Background repair defers when it cannot
+   reserve capacity while leaving a foreground transfer slot free. At
+   sustained load there is no guaranteed drain time. Keep owner volumes,
+   catalog records and the bootstrap intact. `repair-status` and `repair`
+   operate on the local authority. The shared catalog uses `quorum-status`
+   for backlog observation and router-driven repair.
+
+Confirm a return to zero and independently verify the affected objects on
+their active owners before relying on restored redundancy. Zero describes
+tracked obligations at the sampled revision. Continue checking payloads,
+action outputs and space separately. Never clear tickets or reset the
+counter to admit writes or force growth.
 
 ## Placement during online growth
 
@@ -119,10 +202,10 @@ configuration and the router's known history.
 
 | Catalog state | Routing and publication |
 | --- | --- |
-| Original generation active | Reads and writes use the original placement. Each new receipt requires all three owner acknowledgements and a conditional catalog transaction. |
-| Append prepared (`copying`) | Reads use the current generation. Stationary writes still use its triple. Moving writes require the pending triple first, then the current triple. A completion query for a receipt predating prepare verifies the current triple. A moving receipt created during prepare requires both triples. |
-| Successor active | The new generation serves the committed placement. The router checks completion on the new active triple. Historical source bytes may remain on disk. |
-| Append aborted | The prior generation stays active and the CONFIG revision advances. The pending worker loses its publication fence. Destination bytes already written may remain on disk. |
+| Original generation active | Reads and writes use the original placement and the enrolled acknowledgement policy. |
+| Append prepared (`copying`) | In a two-copy catalog, prepare requires zero repairs and pauses degraded publication. Reads use the current generation. Stationary writes require its entire triple. Moving writes require the pending triple first, then the current triple. A completion query for a receipt predating prepare verifies the current triple. A moving receipt created during prepare requires both triples. |
+| Successor active | The new generation serves the committed placement under the enrolled policy. Historical source bytes may remain on disk. |
+| Append aborted | The prior generation stays active under the enrolled policy and the CONFIG revision advances. The pending worker loses its publication fence. Destination bytes already written may remain on disk. |
 
 When a definite route change invalidates a new receipt's proofs, the router
 re-establishes the required owner evidence and retries conditional publication

@@ -40,7 +40,6 @@ jobs:
         run: |
           python3 scripts/check-service-context.py
           python3 scripts/check-service-image.py --self-test
-          python3 scripts/test-build-context.py
           /usr/bin/python3 deploy/helm/test_check_owner_resources.py
           helm version
           /usr/bin/python3 scripts/check-chart.py
@@ -73,9 +72,11 @@ jobs:
             --example quorum-growth-probe
           sh ../../test/guest/quorum/test-restart.sh
           sh ../../test/guest/quorum/test-voter.sh
-          for fixture in run.sh abort.sh vm/boot.sh vm/owner.sh vm/voter.sh vm/reopen.sh; do
-            sh -n "../../test/guest/quorum-growth/$fixture"
+          for fixture in ../../test/guest/quorum-growth/*.sh ../../test/guest/quorum-growth/vm/*.sh; do
+            sh -n "$fixture"
           done
+          sh ../../test/guest/quorum-growth/test-outage-evidence.sh
+          sh ../../test/guest/quorum-growth/vm/outage-test.sh
           cargo test --locked --offline --example growth-trials
           sh ../../test/guest/growth-trials/test-run-pairs.sh
           cargo build --locked --offline --example disk-deltas --example guest-usage --example guest-cost --example guest-summary --example guest-cost-replay
@@ -87,10 +88,13 @@ jobs:
             --example prefill-replay --example reclaim-replay \
             --example writer-wait-replay --example streamed-owner-cost --example large-trials \
             --example forge-verify --example image-contract --example dependency-check
+          cargo test --locked --offline --example admission-trial --example rpc-replay \
+            --example allocation-replay --example restart-replay --example growth-replay \
+            --example rolling-replay --example reconcile-replay --example scrub-replay
           cargo run --locked --offline --example dependency-check -- Cargo.toml
           cargo build --locked --offline --example bazel-evidence --example forge-verify
           target/debug/examples/forge-verify context --check-only
-          python3 ../../scripts/check-build-context.py
+          target/debug/examples/forge-verify context
           target/debug/examples/forge-verify native-config target/debug/forge-service
           target/debug/examples/forge-verify native-maintenance-fences target/debug/forge-service
           target/debug/examples/forge-verify native-shutdown target/debug/forge-service

@@ -9,6 +9,9 @@ use wire::google::bytestream::{
     byte_stream_client::ByteStreamClient,
 };
 
+#[path = "upload_lifetime/degraded.rs"]
+mod degraded;
+
 const SLOTS: usize = 4;
 const LENGTH: usize = 8 * 1024;
 const OVERLAP: Duration = Duration::from_millis(750);

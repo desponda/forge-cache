@@ -1,9 +1,19 @@
-//! Verify saved receipts from the fixed seven-guest catalog drill.
+//! Verify saved receipts for the seven-guest catalog and ten-guest outage drills.
 #![forbid(unsafe_code)]
 
 #[path = "support/evidence_json.rs"]
 mod evidence;
 
+#[path = "quorum-guests/outage.rs"]
+mod outage;
+#[path = "quorum-guests/outage_cold.rs"]
+mod outage_cold;
+#[path = "quorum-guests/outage_control.rs"]
+mod outage_control;
+#[path = "quorum-guests/outage_receipts.rs"]
+mod outage_receipts;
+#[path = "quorum-guests/outage_role.rs"]
+mod outage_role;
 #[path = "quorum-guests/router.rs"]
 mod router;
 #[cfg(test)]
@@ -233,23 +243,24 @@ fn counter(field: &str, prefix: &str) -> Result<u64> {
     text.parse().map_err(|_| "LAN counter out of range".into())
 }
 
-fn lan(text: &str) -> Result<[Value; 2]> {
-    let rows = text.lines().collect::<Vec<_>>();
-    let [first, second] = rows.as_slice() else {
-        return Err("expected exactly two LAN counter lines".into());
+fn lan_counters(line: &str) -> Result<Value> {
+    let words = line.split(' ').collect::<Vec<_>>();
+    let [sent, dropped, retries] = words.as_slice() else {
+        return Err("invalid host LAN counter line".into());
     };
-    let parse = |line: &str| -> Result<Value> {
-        let words = line.split(' ').collect::<Vec<_>>();
-        let ["LAN", sent, dropped, retries] = words.as_slice() else {
-            return Err("invalid host LAN counter line".into());
-        };
-        Ok(json!({
-            "sent": counter(sent, "sent=")?,
-            "dropped": counter(dropped, "dropped=")?,
-            "retries": counter(retries, "retries=")?,
-        }))
-    };
-    Ok([parse(first)?, parse(second)?])
+    Ok(json!({
+        "sent": counter(sent, "sent=")?,
+        "dropped": counter(dropped, "dropped=")?,
+        "retries": counter(retries, "retries=")?,
+    }))
+}
+fn lan<const N: usize>(text: &str) -> Result<[Value; N]> {
+    text.lines()
+        .take(N + 1)
+        .map(|line| lan_counters(line.strip_prefix("LAN ").ok_or("invalid LAN prefix")?))
+        .collect::<Result<Vec<_>>>()?
+        .try_into()
+        .map_err(|_| format!("expected exactly {N} LAN counter lines"))
 }
 
 struct PhaseReceipt {
@@ -365,9 +376,13 @@ fn check(root: &Path) -> Result<Value> {
 
 fn run() -> Result<Value> {
     let mut args = std::env::args_os().skip(1);
-    let path = args.next().ok_or("usage: quorum-guests ROOT")?;
-    require(args.next().is_none(), "usage: quorum-guests ROOT")?;
-    check(Path::new(&path))
+    let usage = "usage: quorum-guests [outage] ROOT";
+    let path = args.next().ok_or(usage)?;
+    match (args.next(), args.next()) {
+        (None, None) => check(Path::new(&path)),
+        (Some(dir), None) if path == "outage" => outage::check(Path::new(&dir)),
+        _ => Err(usage.into()),
+    }
 }
 
 fn main() -> ExitCode {

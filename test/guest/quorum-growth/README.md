@@ -87,8 +87,22 @@ guest links and does not attach them to a host interface or an uplink.
 
 ### Stage and boot each phase
 
-The host launcher is supplied separately. Its reference invocation is
-`./scale 3` from the phase directory. That directory contains `scale`,
+The repository supplies the guest roles and control scripts. Bring an
+external launcher and Linux guest image satisfying this contract. The
+[loopback drill](#warm-loopback-drill) needs only one guest. The original
+ten-guest run used an arm64 Alpine 7.3.9-0-virt kernel with a local
+initramfs and a host launcher built for Apple Virtualization. Their SHA-256
+digests identify the historical environment. These binaries are not part
+of a clean checkout.
+
+| Historical input | SHA-256 |
+| --- | --- |
+| Image | `9704c5270982d8e4fabf85a9aa3a0457c130c582be47ec1b8396e784486a779a` |
+| initrd | `6a19c41a1bf19195d0aef728cea9907b80e181084be5648ed009f7e9c9045a1b` |
+| scale | `52e16795861f231130453380482267686b73da4a0d3889438e4a21712b6427e5` |
+
+The reference invocation was `./scale 3` from the phase directory. That
+directory contains `scale`,
 `Image`, `initrd`, `bin/` for the read-only guest share, and
 `images/nodeN/disk.img` and `nodeN.log` for each guest from 1 through 10.
 Create empty serial logs before launch and capture launcher stdout and
@@ -176,3 +190,7 @@ The cold phase verifies survival across orderly guest shutdown and a
 new kernel boot on retained volumes. The lab shares one physical host.
 Power loss, independent host failure, and sustained production traffic
 remain separate [production gates](../../../docs/PRODUCTION.md).
+
+For the opt-in combined owner and voter outage profile, use the
+[ten-guest recovery procedure](vm/OUTAGE.md). It keeps this default drill
+unchanged and requires an explicit host marker in both boot phases.

@@ -30,6 +30,19 @@ awk '$2=="/data" || $2 ~ /^\/data\// {bad=1}
      END {exit bad || n!=1 || ro!=1}' /proc/mounts || fail 'unexpected mounts'
 timeout -k 1 15 mount -t ext4 -o rw,noatime /dev/vda /data
 
+mode=guest
+if [ -e /host/outage-mode ] || [ -L /host/outage-mode ]; then
+    [ -f /host/outage-mode ] && [ ! -L /host/outage-mode ] &&
+        [ ! -s /host/outage-mode ] || fail 'invalid outage mode marker'
+    mode=guest-repair
+fi
+
+if [ -e /host/traffic-plan ] || [ -L /host/traffic-plan ]; then
+    [ "$phase" = fresh ] && [ "$mode" = guest ] &&
+        [ -f /host/traffic-plan ] && [ ! -L /host/traffic-plan ] ||
+        fail 'traffic trial requires fresh guests and no outage marker'
+fi
+
 control() {
     [ ! -e /sys/class/net/eth3 ] || fail 'unexpected control interface'
     ip link set lo up
@@ -59,9 +72,25 @@ control() {
     timeout -k 1 70 sh -c 'until test -f /host/go; do sleep .1; done'
     export TMPDIR=/data
     if [ "$phase" = fresh ]; then
-        sh /host/growth.sh guest
+        sh /host/growth.sh "$mode"
+        if [ "$mode" = guest-repair ]; then
+            # Retain the bounded per-item receipt outside the guest.
+            cat /data/evidence/outage.out
+        fi
         sha256sum /data/catalog.conf
         cat /data/evidence/grow.out
+        if [ -f /host/traffic-plan ]; then
+            cat /data/evidence/traffic-before.nic /data/evidence/traffic-after.nic
+            cat /data/evidence/traffic-direct.jsonl
+        fi
+        if [ "$mode" = guest-repair ]; then
+            # Bind the cold checks to the actual generation and ordered
+            # owner identities that completed the fresh repair.
+            printf 'OUTAGE_CATALOG '
+            cat /data/evidence/active.out
+            printf 'OUTAGE_COPIES '
+            cat /data/evidence/direct-all.jsonl
+        fi
     else
         sh /host/reopen.sh
     fi

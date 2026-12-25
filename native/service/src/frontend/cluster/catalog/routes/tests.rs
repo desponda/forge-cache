@@ -8,6 +8,7 @@ fn fixture(groups: usize) -> Config {
         groups: (0..groups)
             .map(|index| [22001, 22002, 22003].map(|port| port + 3 * index as u16))
             .collect(),
+        two_copy: false,
         members: Members {
             ids: (1..=groups * 3).map(|index| [index as u8; 32]).collect(),
             generation: 1,
@@ -71,6 +72,34 @@ fn initial_steady_state_is_the_exact_existing_config() {
     }
     let base = fixture(1);
     assert!(Routes::decode(&base, &frame(&base, &initial(&base)), 0).is_err());
+}
+
+#[test]
+fn each_policy_pins_bootstrap_and_expanded_routes() {
+    let strict = fixture(1);
+    let mut two_copy = strict.clone();
+    two_copy.two_copy = true;
+    for (base, other) in [(&strict, &two_copy), (&two_copy, &strict)] {
+        let bootstrap = base.encode().unwrap();
+        assert_eq!(initial(base).encode(base).unwrap(), bootstrap);
+        assert!(Routes::decode(other, &bootstrap, 0).is_err());
+
+        let pending = initial(base).begin(base, FIRST, PINS_A, 1).unwrap();
+        let active = pending.finish().unwrap();
+        for routes in [pending, active] {
+            let bytes = routes.encode(base).unwrap();
+            let loaded = Routes::decode(base, &bytes, 0).unwrap();
+            assert_eq!(loaded.encode(base).unwrap(), bytes);
+            assert!(Routes::decode(other, &bytes, 0).is_err());
+        }
+    }
+
+    let mut pending = initial(&two_copy)
+        .begin(&two_copy, FIRST, PINS_A, 1)
+        .unwrap();
+    pending.next.as_mut().unwrap().ids[0] = [99; 32];
+    assert!(pending.encode(&two_copy).is_err());
+    assert!(Routes::decode(&two_copy, &frame(&two_copy, &pending), 0).is_err());
 }
 
 #[test]

@@ -18,6 +18,29 @@ and exact route, action and replica agreement after a second boot. Also
 exercise cancellation when a prepared destination goes offline. Keep
 strict catalog results separate from the local two-copy profile.
 
+For the [opt-in shared two-copy policy](decisions/0020-catalog-repair.md)
+use both the [process exercise](QUORUM_DRILL.md#combined-owner-and-voter-outage-after-an-append)
+and the [ten-guest recovery procedure](../test/guest/quorum-growth/vm/OUTAGE.md).
+Retain both sets of serial logs. On a Linux build host run these checks
+from the repository root. Set `OUTAGE_ROOT` to the parent of the two
+phase directories `fresh` and `reopen`.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service --test quorum_contract --test catalog_presence --example quorum-guests
+sh test/guest/quorum-growth/test-outage-evidence.sh
+sh test/guest/quorum-growth/vm/outage-test.sh
+cargo run --locked --offline --manifest-path native/service/Cargo.toml \
+  --example quorum-guests -- outage "$OUTAGE_ROOT"
+```
+
+Require matching cold volume receipts on all nine owner and voter disks.
+The first paired run predated these receipts. A replay of those earlier
+logs must fail. The repeat verifies all 20 boots, the eight paired writes,
+six outstanding tickets on both sides of the router restart, a zero queue
+with the third voter still offline and identical catalog and replica
+identities after a full restart. The host checker assumes a trusted log
+collector. Preserve the source revision and disk map with the logs.
 
 Run the [isolated guest protocol](GUEST_DISKS.md) for persistent disk, unavailable owner and independent replica checks. On Linux from the repository root, run the guest-lab CI command:
 
@@ -396,13 +419,15 @@ Against 6dce0a5 on a shared Linux overlay filesystem, adjacent reads alone reduc
 
 ## Durable admissions over gRPC
 
-With the Node 24 client dependencies installed, build two release binaries from separate revisions and run on Linux. Use an existing private directory on the filesystem under test for TMPDIR.
+Build the two service release binaries from separate revisions. On Linux, build the Rust trial runner and its sibling RPC client into the same release examples directory. Use an existing private directory on the test filesystem for `TMPDIR`.
 
-    TMPDIR=/absolute/path/to/scratch python3 scripts/admit.py /path/to/baseline /path/to/candidate > admissions.jsonl
+    cargo build --locked --release --manifest-path native/service/Cargo.toml --example admission-trial --example rpc-replay
+    TMPDIR=/absolute/path/to/scratch native/service/target/release/examples/admission-trial \
+      /path/to/baseline /path/to/candidate > admissions.jsonl
 
-Version 1 alternates six pairs with fresh 192 MiB stores. Each process receives distinct 60 KiB objects over one loopback channel. Time 128 calls each at widths one and sixteen after 16 and eight warmup calls respectively, then 512 warm reads after 32 warmup reads. Report per-call latency and blobs per second. The client checks every returned digest and byte, terminates the server, reopens the store and verifies all 2,320 objects. A failure stops the run. Confirm twelve rows and compare medians by binary, operation and width. The process CPU counters exclude client CPU. The restart check does not simulate power loss.
+Version 1 alternates six pairs with fresh 192 MiB stores. Each process receives distinct 60 KiB objects over one loopback channel. Time 128 calls each at widths one and sixteen after 16 and eight warmup calls respectively, then 512 warm reads after 32 warmup reads. Per-RPC latency runs through receipt of the decoded reply. Timed phase elapsed includes response verification and excludes warmup. The runner terminates the server, reopens the store and verifies all 2,320 objects. A failure stops the run. Confirm twelve rows and compare medians by binary, operation and width. Use the same driver build for both arms. Each row identifies the two service binaries and the RPC client by hash. Linux procfs CPU samples report server and client separately. The restart check does not simulate power loss.
 
-A six-pair development run against 6dce0a5 used the same v1 request sequence and restart checks on shared Linux overlay storage. The client was subsequently packaged with independent proto loading. All 27,840 reopened blobs matched. Median trial results follow.
+A historical six-pair development run against `6dce0a5` used the same v1 request sequence and restart checks on shared Linux overlay storage. The Node client was subsequently packaged with independent proto loading. The Python runner and Node client are available in the [grouped-write checkout](https://github.com/desponda/forge-cache/tree/785dc4d785f885f2005cc02e4e45cd05d6c659b3) at `scripts/admit.py` and `tools/admit.mjs`. All 27,840 reopened blobs matched. Median trial results follow.
 
 | Workload | Blobs/s before → after | RPC p50 ms | RPC p95 ms | RPC p99 ms |
 | --- | --- | --- | --- | --- |
@@ -420,9 +445,29 @@ The service tests cover the 64-chunk group boundary with a rejected item and the
 
 ## Concurrent singleton uploads
 
-Run `python3 scripts/admit.py --concurrent BASELINE_BINARY CANDIDATE_BINARY` using the same environment as the serial test. Workload v2 uses one loopback channel, one outstanding singleton per lane, 64 warmups and 512 timed uploads. Each lane visits its own deterministic partition of distinct 60 KiB blobs. Each of six pairs rotates the order of 1, 4 and 8 lanes and alternates server order. Check all 36 rows, including 576 verified blobs per reopen. Compare medians of the trial statistics by lane count.
+Use the same release examples and test filesystem as the serial trial.
 
-An initial dedicated writer improved eight-lane throughput but reduced single-lane throughput from 297 to 261 uploads/s. The next experiment kept the uncontended write on its original worker. A development run against e7d926d measured the following on shared Linux overlay storage. The client used the same fixture and partitioning before integration into the benchmark runner.
+    TMPDIR=/absolute/path/to/scratch native/service/target/release/examples/admission-trial \
+      --concurrent /path/to/baseline /path/to/candidate > concurrent.jsonl
+
+Workload v2 uses one loopback channel, one outstanding singleton per lane, 64 warmups and 512 timed uploads. Each lane visits its own deterministic partition of distinct 60 KiB blobs. Each of six pairs rotates the order of 1, 4 and 8 lanes and alternates server order. Check all 36 rows, including 576 verified blobs per reopen. Compare medians of the trial statistics by lane count.
+
+At eight lanes, even a same-binary trial can return gRPC `RESOURCE_EXHAUSTED` with the message `RPC capacity exhausted`. The owner shares eight unary permits across requests and retains permits through response delivery. Any refusal, including during warmup, fails the run. Keep the original lane counts and retry-free workload. Save stderr and any emitted rows as failure evidence and require all 36 verified rows and a zero exit status for a successful comparison. The failure diagnostic identifies the round, arm, stage, phase, lane, operation and request index when an RPC fails.
+
+The Linux ARM64 replay with the original response wrapper had one complete
+36-row run and two runs that stopped at a capacity refusal. One failed in
+round one. The other failed in round four on measured request 483, lane
+three, with eight lanes. Both used the same owner executable for the two arms.
+Five independent lifetime assertions failed before the
+[terminal response change](TRANSPORT_PRESSURE.md#terminal-response-ownership).
+The isolated fix at `5bbe542` completed three same-binary runs with 108
+rows, 55,296 measured uploads, 62,208 verified objects after reopen and zero
+reported errors. The subsequent integrated run completed both the 12-row
+serial and 36-row concurrent matrices with 48,576 reopened objects. These
+checks establish local behavior on a temporary filesystem. They provide no
+paired speedup estimate or guarantee against overload.
+
+An initial dedicated writer improved eight-lane throughput but reduced single-lane throughput from 297 to 261 uploads/s. The next experiment kept the uncontended write on its original worker. A historical development run against `e7d926d` measured the following on shared Linux overlay storage. The Node client used the same fixture and partitioning before integration into the Python runner. Both historical drivers are available in the [contended-commit checkout](https://github.com/desponda/forge-cache/tree/e46ada0b440a27facf2db7230b57c212b79694a8).
 
 | Lanes | Uploads/s before → after | p50 ms | p95 ms | p99 ms | Server CPU µs/upload |
 | --- | --- | --- | --- | --- | --- |
@@ -481,20 +526,21 @@ The grouped placement fixture mixes one retained chunk, two new chunks and one r
 
 ## Frontend read bursts
 
-Run the v1 loopback workload after the [Rust service build](#rust-reapi-service) with storage overrides unset.
+Run the v1 loopback workload on Linux from the repository root with storage overrides unset.
 
-    FORGE_SHARE_READS=0 node tools/frontend-bursts.mjs native/service/target/release/forge-service
-    FORGE_SHARE_READS=1 node tools/frontend-bursts.mjs native/service/target/release/forge-service
+    cargo build --locked --release --manifest-path native/service/Cargo.toml --bin forge-service --example rpc-replay
+    FORGE_SHARE_READS=0 native/service/target/release/examples/rpc-replay bursts native/service/target/release/forge-service
+    FORGE_SHARE_READS=1 native/service/target/release/examples/rpc-replay bursts native/service/target/release/forge-service
 
 Run `cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service frontend::batch` for deterministic overlap. The handler test polls both requests before dispatch and counts owner operations with and without leader cancellation. The [frontend contract tests](FRONTEND_CONTRACT.md) also require DATA_LOSS on malformed singleton replies with sharing enabled. A new read after dispatch must not inherit an older pending miss.
 
-Use the same script for each binary. Start at least six fresh pairs, alternating binary order. Collect one JSON line per process. The script starts one storage owner with metrics and one frontend. It uploads four deterministic blobs per size (seed 42) directly to the owner. A single gRPC client sends four simultaneous singleton BatchReadBlobs calls through the frontend, rotating the key between bursts. Compare four requests for one digest with four different digests. Each cell runs four warmup bursts and 32 measured bursts. Wait for all four responses and verify their bytes before the next burst.
+Use the same release replay driver for both arms. Start at least six fresh pairs, alternating arm order. Collect one JSON line per invocation. The driver starts one storage owner with metrics and one frontend. It uploads four deterministic blobs per size (seed 42) directly to the owner. A single gRPC channel carries four simultaneous singleton BatchReadBlobs calls through the frontend, rotating the key between bursts. Compare four requests for one digest with four different digests. Each cell runs four warmup bursts and 32 measured bursts. The driver waits for all four responses and verifies their bytes before the next burst.
 
-For each size and pattern, report successful owner calls, verified bytes and the median and range of each latency percentile across trials. RPC times end when the client callback runs. Checking earlier replies on the same event loop can delay later callbacks. Cell elapsed time includes client verification. The 128 samples per cell give a noisy p99. Each distinct-key cell must reach the owner 128 times. The same-key count can range from 32 to 128 depending on overlap. Check that hits equal calls and bytes equal calls times object size. These counters cover origin traffic only. This synthetic workload does not measure disk writes or predict a real build's hit rate.
+For each size and pattern, report successful owner calls, verified bytes and the median and range of each latency percentile across trials. Rust RPC times run through receipt of the decoded reply. Cell elapsed time includes client verification. The 128 samples per cell give a noisy p99. Each distinct-key cell must reach the owner 128 times. The same-key count can range from 32 to 128 depending on overlap. Check that hits equal calls and bytes equal calls times object size. These counters cover origin traffic only. This synthetic workload does not measure disk writes or predict a real build's hit rate.
 
 ### Why sharing defaults to off
 
-In six alternating pairs on a shared Linux host, the forwarding baseline and the prototype with sharing and immutable response buffers each served 3,072 measured reads. The prototype preceded the runtime switch. Trials used the v1 request pattern above, Node 24.22.3 and release builds. No project builds ran during these pairs. Each row gives six prototype owner call counts and the medians of per-trial client percentiles in milliseconds. Each baseline cell made 128 owner calls.
+In six historical alternating pairs on a shared Linux host, the forwarding baseline and the prototype with sharing and immutable response buffers each served 3,072 measured reads. The prototype preceded the runtime switch. Trials used the v1 request pattern above, Node 24.22.3 and release builds. Node RPC times ended at callback execution, so checking earlier replies on the same event loop could delay later callbacks. No project builds ran during these pairs. Each row gives six prototype owner call counts and the medians of per-trial client percentiles in milliseconds. Each baseline cell made 128 owner calls.
 
 | Bytes | Pattern | Prototype owner calls by trial | p50 baseline → prototype | p95 | p99 |
 | --- | --- | --- | --- | --- | --- |
@@ -507,9 +553,9 @@ Every payload matched. With different keys, combined owner and frontend CPU per 
 
 ### Sharing off and on in the same release build
 
-The follow-up on [PR #60](https://github.com/desponda/forge-cache/pull/60) used one release binary for both settings (SHA-256 `83acbd00eff3ffdbacb226fb922c22fb5998cc0c97bc8de74c60bc309cc75461`). Six pairs alternated the order of `FORGE_SHARE_READS=0` and `1` on the frontend. Each trial started a fresh owner and frontend on Linux loopback. Node 24.22.3 sent the v1 bursts above over one channel, with four warmups and 32 timed four-way bursts per cell. All 6,144 timed responses matched their expected digests and bytes.
+The historical follow-up used one release binary for both settings (SHA-256 `83acbd00eff3ffdbacb226fb922c22fb5998cc0c97bc8de74c60bc309cc75461`). Six pairs alternated the order of `FORGE_SHARE_READS=0` and `1` on the frontend. Each trial started a fresh owner and frontend on Linux loopback. Node 24.22.3 sent the v1 bursts above over one channel, with four warmups and 32 timed four-way bursts per cell. All 6,144 timed responses matched their expected digests and bytes. [PR #60](https://github.com/desponda/forge-cache/pull/60) · [Historical burst driver](https://github.com/desponda/forge-cache/blob/53d9d35a41c7d95e8e999299ee173a6001fde967/tools/frontend-bursts.mjs)
 
-Owner calls are listed in pair order. Each timing is the median [minimum–maximum] across six trials in milliseconds. Client percentiles use nearest rank over 128 RPCs per trial. CPU sums owner and frontend task scheduling time per trial, excluding the client. The separate measurement harness sampled Linux /proc task schedstat counters before and after each cell. The checked-in client reports RPC timings and storage counters only.
+Owner calls are listed in pair order. Each timing is the median [minimum–maximum] across six trials in milliseconds. Client percentiles use nearest rank over 128 RPCs per trial. CPU sums owner and frontend task scheduling time per trial, excluding the client. The separate measurement harness sampled Linux /proc task schedstat counters before and after each cell. The Rust burst driver reports RPC timings and storage counters.
 
 | Size | Keys | Sharing | Owner calls | p50 | p95 | p99 | CPU |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -937,18 +983,22 @@ Use the [planning report](GROWTH_PLANNING.md) before starting a transfer. Check 
 
 The static cluster contract distinguishes bytes on two surviving owners from a completed upload with durable repair debt. It checks degraded CAS and ByteStream writes, action publication, status and presence, refusal after a second outage, and verified reads from the single survivor. It kills the router before the missing member rejoins and verifies all acknowledged bytes directly on that owner before issuing another routed request. The rotation test checks two complete cycles of owner selections for both unary and stream reads, with exactly one owner serving each healthy request. The broader repair tests cover 65,536 repair entries, atomic overflow refusal, deduplication, checksums, failed sync and reopen. [Run the static cluster tests](#sharded-mirrors) [Two-ack recovery](decisions/0009-rolling-restarts.md)
 
-Run the separate replays from the repository root on Linux. The rolling load uses the Node prerequisites. The Bazel replay uses Bazel and Python. Build the Rust mirror driver with cached Cargo dependencies.
+Run the separate replays from the repository root on Linux. Build the Rust rolling and mirror drivers with cached Cargo dependencies. The Bazel replay uses Bazel and Python.
 
     cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
-      --bin forge-service --example replica-reads
+      --bin forge-service --example rolling-replay --example replica-reads
     service=native/service/target/release/forge-service
-    node scripts/native-rolling-load.mjs "$service" "$service"
+    native/service/target/release/examples/rolling-replay rolling "$service" "$service"
     native/service/target/release/examples/replica-reads mirror "$service" > mirror.jsonl
     python3 test/bazel/check.py "$service" --rolling-restart
 
+The two service paths select the strict and two-ack binaries in that order. For strict mode alone, run `native/service/target/release/examples/rolling-replay rolling --strict-only "$service"`. The Rust tonic client emits `forge-rolling-load-v1` rows with `driver: "rust"` and `node: null`. Use matching drivers when comparing timing samples.
+
 The Bazel replay checks clean builds during a simultaneous outage of one owner in each of two groups, edits spanning both groups, warm reuse and restart. The separate Rust [staggered restart](STAGGER.md) workload covers overlapping outages in four groups. [Read fallback](READ_FALLBACK.md#reproduce) covers a connected owner that stops responding.
 
-Rolling load v1 runs each policy with three successive owner stops. Each phase issues 40 waves with a hot read, a distinct 4096-byte write and an action lookup. Recheck every acknowledged payload on every owner before exiting. With only 40 samples the per-phase p99 is a maximum. In three paired release runs on a four-vCPU ARM64 Linux VM with tmpfs, each policy served all 360 outage reads and all 360 action lookups. Strict mode accepted 0/360 fresh writes during outages and 350/360 during the returning phases. Two-ack mode accepted 360/360 in each phase. The returning owners held the entire pre-restart ledger at observations 1581–1882 ms after starting recovery. Polling every 150 ms gives upper bounds. These results do not measure independent disks or sustained repair capacity.
+Rolling load v1 runs each policy with three successive owner stops. Each phase issues 40 waves with a hot read, a distinct 4096-byte write and an action lookup. The driver rechecks every acknowledged payload on every owner before exiting. With only 40 samples the per-phase p99 is a maximum.
+
+In three historical paired Node release runs on a four-vCPU ARM64 Linux VM with tmpfs, each policy served all 360 outage reads and all 360 action lookups. Strict mode accepted 0/360 fresh writes during outages and 350/360 during the returning phases. Two-ack mode accepted 360/360 in each phase. The returning owners held the entire pre-restart ledger at observations 1581–1882 ms after starting recovery. Polling every 150 ms gives upper bounds. The runs used one host and a finite recovery window.
 
 The Rust mirror driver emits one v1 JSON row with four cases. Inspect each
 case's error counts and owner hit deltas. A report can include measured RPC
@@ -998,6 +1048,7 @@ cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin=f
 service=native/service/target/debug/forge-service
 verify=native/service/target/debug/examples/forge-verify
 "$verify" context --check-only
+"$verify" context
 "$verify" native-cli "$service"
 "$verify" native-config "$service"
 "$verify" native-health "$service"
@@ -1010,9 +1061,11 @@ verify=native/service/target/debug/examples/forge-verify
 See the [maintenance CLI fixture](CLI.md#executable-contract-check),
 [filesystem reserve](SPACE.md#verification), [shutdown check](#native-shutdown),
 [maintenance fences](MAINTENANCE_FENCES.md), and [inventory pins](CAPACITY.md#inventory-pin-lifetime)
-for exact assertions. The inventory pin fixture waits for the real 30-second lease. Run `python3 scripts/check-service-context.py` and
-`python3 scripts/check-chart.py` with Helm 3 and PyYAML installed. Build the service
-image separately to verify Docker behavior.
+for exact assertions. The inventory pin fixture waits for the real 30-second lease.
+The [full build-context check](BUILD_CONTEXT.md) reconstructs the tracked COPY
+inputs and compiles the service in a temporary directory. Run
+`python3 scripts/check-chart.py` with Helm 3 and PyYAML for the chart checks.
+Build the service image separately to verify Docker behavior.
 
 The previous Node health and capacity fixtures passed in an ARM64 Linux VM alongside 198 Rust tests. Run the [Rust owner capacity and growth estimate tests](OWNER_CAPACITY_TESTS.md) for current coverage. See [probe interpretation](HEALTH.md) and [accounting](CAPACITY.md).
 
@@ -1041,7 +1094,14 @@ control profiles with per-owner read accounting.
 
 Run the [reclaim lifecycle checks](#reclaim-and-repair-contracts) for historical replica recovery.
 
-Run `node scripts/native-growth-load.mjs native/service/target/release/forge-service` for one fresh expansion followed by one with prefill. Three ARM64 Linux tmpfs trials on the prefill implementation at `ddad381` moved 556 of 1,088 objects (15,978,496 of 31,158,272 logical bytes). Prefill copied 524 objects before reconciliation caught 32. Fresh growth took 348, 331 and 332 ms. Prefill took 821, 823 and 845 ms followed by stopped commands of 171, 170 and 172 ms. Fixed trial order and memory-backed storage limit interpretation. These command timings exclude shutdown, restart, readiness and reclamation.
+On Linux, run one fresh expansion followed by one with prefill. Select the test filesystem with `TMPDIR`.
+
+    cargo build --locked --release --manifest-path native/service/Cargo.toml --bin forge-service --example growth-replay
+    native/service/target/release/examples/growth-replay load native/service/target/release/forge-service > growth.jsonl
+
+The driver reports the prefill and stopped command durations from launch through exit and output capture. These intervals exclude owner and router shutdown, restart, readiness, and reclamation. Use the same release replay driver and mode for both revisions in a timing comparison.
+
+Three historical ARM64 Linux tmpfs trials with the Node driver against the prefill implementation at `ddad381` moved 556 of 1,088 objects (15,978,496 of 31,158,272 logical bytes). Prefill copied 524 objects before reconciliation caught 32. Fresh growth took 348, 331 and 332 ms. Prefill took 821, 823 and 845 ms followed by stopped commands of 171, 170 and 172 ms. Fixed trial order and memory-backed storage limit interpretation.
 
 ## Frontend RAM verification
 
@@ -1080,13 +1140,32 @@ Run `python3 scripts/check-service-image.py --self-test` for offline image harne
 
 Reproduce the [cluster and frontend trials](CLUSTER_LOAD.md) with the release executable. The [RAM wire suite](RAM_ADMISSION_TESTS.md) checks the first-hit and second-hit owner-call counts. Run `python3 -m unittest discover -s test/bazel -p 'test_*.py'` for offline checks and follow [Bazel weighted growth](BAZEL_GROWTH.md) for the live replay.
 
+Run the native lifecycle replays from the repository root on Linux with cached Cargo dependencies. Use a private `TMPDIR` on the filesystem under test and run each workload separately.
+
+    cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+      --bin forge-service --example allocation-replay --example restart-replay --example growth-replay \
+      --example rolling-replay --example reconcile-replay --example scrub-replay
+    service=native/service/target/release/forge-service
+    examples=native/service/target/release/examples
+    "$examples/allocation-replay" "$service" > allocation.jsonl
+    "$examples/restart-replay" "$service" > restart.jsonl
+    "$examples/growth-replay" plan "$service" > growth-plan.jsonl
+    "$examples/rolling-replay" repair "$service" 4000 > repair-load.jsonl
+    "$examples/reconcile-replay" "$service" 192 > reconcile-load.jsonl
+    "$examples/scrub-replay" "$service" serial-first > scrub-serial-first.jsonl
+    "$examples/scrub-replay" "$service" parallel-first > scrub-parallel-first.jsonl
+
+The [allocation replay](ALLOCATION_LOAD.md) runs 16 churn cycles in each pin condition. The [restart replay](RESTART_COST.md) defaults to 64 and 1,024 objects at 4 KiB each. The restart matrix accepts up to four distinct counts, five trials and 4 or 16 KiB objects, subject to 64 MiB per cell and 4 GiB across the matrix. The [growth planner](GROWTH_PLANNING.md) uses the `plan` subcommand. Use `load` for the [fresh and prefilled expansion comparison](#after-expansion). The [rolling command](#rolling-owner-restarts) separately compares acknowledgement policies.
+
+The [repair replay](REPAIR_LOAD.md) accepts 1,000–6,000 ms for the acknowledgement window. The [reconciliation replay](RECONCILE_LOAD.md) accepts 64–384 seed keys. The commands above use the defaults for both. The [scrub replay](SCRUB_LOAD.md) checks 256 replicated blobs in each timing case and runs the outage and cursor recovery checks after both modes. It defaults to `serial-first`. Keep driver and service revisions with the output. The legacy clients replaced by these replays are available at `98f2367`. Use the revisions named with individual measurements when reproducing historical results.
+
 ## Operator regression suite
 
 Follow the [CLI contracts](CLI.md), [capacity fixture](CAPACITY.md), [reserve checks](SPACE.md), [repair status](REPAIR_STATUS.md), [growth estimate](ESTIMATE.md), [outage matrix](MATRIX.md), [cluster pressure](CLUSTER_PRESSURE.md) and [Bazel replacement replay](BAZEL_REBUILD.md). For larger experiments run the [weighted placement oracle](GROWTH_SHAPE.md) and [reconciliation workload](RECONCILE_LOAD.md).
 
 ## Maintenance and telemetry
 
-Run the [Rust repository checks](#operator-checks) and `python3 scripts/test-build-context.py`. With the locked Linux dependencies already cached, also run `python3 scripts/check-build-context.py`. Run `python3 deploy/helm/test_check_owner_resources.py` with PyYAML. Follow the [CLI inventory](MAINTENANCE_COMMANDS.md), [configuration reference](NATIVE_CONFIG.md), [maintenance locks](MAINTENANCE_FENCES.md), [batch reclaim](RECLAIM_BATCH.md), [scrub](SCRUB.md), [mirror metrics](MIRROR_METRICS.md) and [RAM metrics](RAM_METRICS.md) guides for executable checks. Reproduce the [mixed admission](RAM_LOAD.md) and [allocation](ALLOCATION_LOAD.md) experiments with the release service.
+Run the [Rust repository checks](#operator-checks) and the [build-context fixtures and full check](BUILD_CONTEXT.md). Run `python3 deploy/helm/test_check_owner_resources.py` with PyYAML. Follow the [CLI inventory](MAINTENANCE_COMMANDS.md), [configuration reference](NATIVE_CONFIG.md), [maintenance locks](MAINTENANCE_FENCES.md), [batch reclaim](RECLAIM_BATCH.md), [scrub](SCRUB.md), [mirror metrics](MIRROR_METRICS.md) and [RAM metrics](RAM_METRICS.md) guides for executable checks. Reproduce the [mixed admission](RAM_LOAD.md) and [allocation](ALLOCATION_LOAD.md) experiments with the release service.
 
 ## Read concurrency experiments
 
@@ -1129,6 +1208,12 @@ Linux CI runs the [weighted-growth evidence tests](../native/service/examples/ba
 
 ## Retention fence transport race
 
-When a victim fails verification the owner drops its server immediately. The client may see a status or an HTTP/2 NO_ERROR reset without status trailers. In the latter case the retention fixture recognizes only the exact grpc-js reset diagnostic. It still requires process exit code 1 within five seconds, the retention fence diagnostic, unchanged segment contents and the original object after restoration and reopen. A generic INTERNAL error fails the fixture.
+When a victim fails verification the owner drops its server immediately. Run the Rust fixture on Linux.
+
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --test retention_contract a_failed_victim_check_exits_without_replacing_the_damaged_extent
+
+The tonic fixture recognizes the HTTP/2 `NO_ERROR` reset through the transport cause, and accepts a broken pipe or connection reset only with an actual I/O cause. It requires process exit code 1 within five seconds, the retention fence diagnostic, unchanged segment contents and the original object after restoration and reopen. A generic `INTERNAL` error fails the fixture.
+
+The historical Node fixture at `96596a1` recognized only the exact grpc-js diagnostic when the client received an HTTP/2 `NO_ERROR` reset without status trailers.
 
 Linux verification has a 25-minute outer deadline after a ten-minute run expired during Bazel replay. Per-command deadlines and the Windows job limit remain unchanged.

@@ -2,7 +2,11 @@
 //! replacement that changes a pinned owner identity.
 use super::*;
 use forge_service::store::Store;
-use std::{fs::File, io, net::Ipv4Addr};
+use std::{
+    fs::File,
+    io,
+    net::{Ipv4Addr, TcpListener as PortReservation},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -16,6 +20,69 @@ const WRONG_AUTHORITY: &str = "wrong storage member";
 const WRONG_GENERATION: &str = "edge membership changed unexpectedly";
 const FRAME_BYTES: usize = 64 * 1024;
 const STREAM_DEADLINE: Duration = Duration::from_secs(28);
+
+fn stable_candidates(first: u16, last: u16) -> impl Iterator<Item = u16> {
+    (1024..first)
+        .rev()
+        .take(32)
+        .chain((last.max(1023)..=u16::MAX).skip(1).take(32))
+}
+
+fn reserve_stable_endpoints() -> io::Result<[PortReservation; 4]> {
+    // This fixture reuses the same three owner ports and authority port
+    // across outages. Sibling tests bind port zero, and clients also use
+    // the kernel's ephemeral pool. Stay outside that pool while offline.
+    let range = fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")?;
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Linux ephemeral port range",
+        )
+    };
+    let mut bounds = range.split_ascii_whitespace();
+    let first = bounds
+        .next()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(invalid)?;
+    let last = bounds
+        .next()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(invalid)?;
+    if first == 0 || first > last || bounds.next().is_some() {
+        return Err(invalid());
+    }
+
+    let mut reservations = Vec::with_capacity(4);
+    for port in stable_candidates(first, last) {
+        match PortReservation::bind((Ipv4Addr::LOCALHOST, port)) {
+            Ok(listener) => reservations.push(listener),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+        if reservations.len() == 4 {
+            break;
+        }
+    }
+    reservations.try_into().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("could not reserve four loopback ports outside {first}..={last}"),
+        )
+    })
+}
+
+fn release(reservation: PortReservation) -> u16 {
+    let port = reservation.local_addr().unwrap().port();
+    drop(reservation);
+    port
+}
 
 // Only the held upload uses this HTTP/2 connection. A stream WINDOW_UPDATE
 // proves the edge polled request DATA. Client-side body polling alone would
@@ -192,7 +259,12 @@ async fn exercise() {
     let root = TestRoot::new().unwrap();
     let actions = root.store("policy-actions").unwrap();
     let dirs = std::array::from_fn::<_, 3, _>(|i| root.store(&format!("owner-{i}")).unwrap());
-    let owners = dirs.each_ref().map(|path| owner(&root, path, 0));
+    let [a, b, c, authority_port] =
+        reserve_stable_endpoints().expect("reserve stable fixture ports");
+    let mut owner_ports = [a, b, c].into_iter();
+    let owners = dirs
+        .each_ref()
+        .map(|path| owner(&root, path, release(owner_ports.next().unwrap())));
     let ports = owners.each_ref().map(|owner| owner.ready.address.port());
     let initial = Placement::initial(1).unwrap();
     let (
@@ -208,8 +280,8 @@ async fn exercise() {
     let known = &seed[0];
     let streamed = &seed[1];
 
-    let strict = authority(&root, &actions, 0, ports, 3);
-    let port = strict.ready.address.port();
+    let port = release(authority_port);
+    let strict = authority(&root, &actions, port, ports, 3);
     let members = actions.join("members.v1");
     let original_members = fs::read(&members).unwrap();
     let old_edge = root
@@ -454,4 +526,21 @@ async fn live_edge_fences_ack_policy_and_offline_member_replacement() {
     timeout(Duration::from_secs(90), exercise())
         .await
         .expect("live edge policy fixture deadline");
+}
+
+#[test]
+fn stable_endpoint_candidates_avoid_the_configured_ephemeral_range() {
+    assert_eq!(stable_candidates(32768, 60999).next(), Some(32767));
+    assert_eq!(stable_candidates(1024, 32000).next(), Some(32001));
+    assert_eq!(stable_candidates(32000, u16::MAX).count(), 32);
+    assert_eq!(stable_candidates(1024, u16::MAX).count(), 0);
+    for (first, last) in [(32768, 60999), (1024, 32000), (32000, u16::MAX)] {
+        let candidates: Vec<_> = stable_candidates(first, last).collect();
+        assert!(candidates.len() <= 64);
+        assert!(
+            candidates
+                .iter()
+                .all(|port| *port >= 1024 && !(first..=last).contains(port))
+        );
+    }
 }

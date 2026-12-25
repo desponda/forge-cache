@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::time::timeout;
 use tonic::{
-    Request, Response, Status,
+    Code, Request, Response, Status,
     metadata::{Ascii, MetadataMap, MetadataValue},
     transport::{Channel, Endpoint},
 };
@@ -63,6 +63,7 @@ impl Network {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Router {
     port: u16,
     cas: ContentAddressableStorageClient<Channel>,
@@ -246,6 +247,25 @@ impl Router {
         Ok(())
     }
 
+    pub(super) async fn require_action_missing(&mut self, record: &Record) -> Result<()> {
+        let result = timeout(RPC, self.actions.get_action_result(action_request(record)))
+            .await
+            .map_err(|_| failure(format!("router {} GetActionResult deadline", self.port)))?;
+        match result {
+            Err(status) if is_missing_action(&status) => Ok(()),
+            Err(status) => Err(failure(format!(
+                "router {} GetActionResult freshness check: {status}",
+                self.port
+            ))
+            .into()),
+            Ok(_) => Err(failure(format!(
+                "router {}: expected a fresh action, found {}",
+                self.port, record.action.hash
+            ))
+            .into()),
+        }
+    }
+
     pub(super) async fn write_blob(&mut self, record: &Record) -> Result<()> {
         let reply = rpc(
             self.port,
@@ -322,12 +342,7 @@ impl Router {
         let result = rpc(
             self.port,
             "GetActionResult",
-            self.actions
-                .get_action_result(request(api::GetActionResultRequest {
-                    action_digest: Some(record.action.clone()),
-                    digest_function: SHA256,
-                    ..Default::default()
-                })),
+            self.actions.get_action_result(action_request(record)),
         )
         .await?;
         self.check_action("GetActionResult", record, result)
@@ -343,6 +358,18 @@ impl Router {
         }
         Ok(())
     }
+}
+
+fn action_request(record: &Record) -> Request<api::GetActionResultRequest> {
+    request(api::GetActionResultRequest {
+        action_digest: Some(record.action.clone()),
+        digest_function: SHA256,
+        ..Default::default()
+    })
+}
+
+fn is_missing_action(status: &Status) -> bool {
+    status.code() == Code::NotFound && status.message() == "missing action"
 }
 
 fn same_digests(expected: &[api::Digest], mut actual: Vec<api::Digest>) -> bool {
@@ -400,6 +427,13 @@ mod owner_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn action_freshness_requires_the_exact_miss() {
+        assert!(is_missing_action(&Status::not_found("missing action")));
+        assert!(!is_missing_action(&Status::not_found("missing blob")));
+        assert!(!is_missing_action(&Status::unavailable("missing action")));
+    }
 
     #[test]
     fn freshness_rejects_duplicate_stale_or_mis_sized_page_entries() {

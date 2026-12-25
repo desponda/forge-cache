@@ -37,9 +37,17 @@ absent. Only the explicit initialization command can create it. The quorum
 command names are reserved at the command position. Use an explicit path
 such as `./quorum-router` for an owner directory named after a command.
 
-All quorum commands accept `FORGE_MIRROR_ACKS` unset or `3` and
-`FORGE_LOCAL_VERIFY` unset or `0`. Unset the following variables for these
-commands. Any presence, including a disabled or empty value, causes refusal.
+`FORGE_MIRROR_ACKS` accepts `2` or `3` for quorum commands. The default is
+`3`. `quorum-init` records the choice in the immutable bootstrap file and
+catalog. Match it on every router and operator invocation, including status,
+prepare, grow, resume and abort. Enable `2` explicitly from the first init
+against an empty catalog. Use a separate bootstrap file and empty catalog
+namespace to choose a different policy. Keep the original file with the
+catalog on restart and recovery.
+
+Quorum commands accept `FORGE_LOCAL_VERIFY` unset or `0`. Unset the
+following variables for these commands. Any presence, including a disabled
+or empty value, causes refusal.
 
 - `FORGE_RETENTION`, `FORGE_TRACK_OWNERS`, `FORGE_SHARE_READS` and `FORGE_PREFILL_SOURCE`
 - `FORGE_MIN_FREE_BYTES`, `FORGE_INVENTORY_PORT`, `FORGE_REQUIRE_EXISTING_STORE` and `FORGE_LARGE_BLOBS`
@@ -57,6 +65,33 @@ bytes in total. Keep owner strict-reopen settings in the owner environment.
 `ACTION_DIR` layout. Keep these formats separate. See
 [shared metadata](QUORUM.md) for the visibility contract and fault drills.
 
+### Quorum two-copy repair
+
+On an active placement with `FORGE_MIRROR_ACKS=2`, a nonempty CAS write can
+complete with one owner unavailable in its assigned triple. It requires two
+pinned owner acknowledgements and an etcd transaction that makes the blob
+receipt visible and records the repair obligation. Acknowledged work remains
+in the shared catalog when routers stop. Running routers scan fixed-size
+pages and retire a ticket only after verifying all three pinned copies and
+matching the ticket and placement revisions. Use `quorum-status CONFIG` to
+read the shared queue count. Local action-store and edge repair controls
+apply to their own authority.
+
+The catalog supports at most 4,096 outstanding tickets, keyed by digest and
+size. Another degraded write to an already queued object renews its ticket
+without increasing the count. A new ticket at the limit returns
+`RESOURCE_EXHAUSTED` with `catalog repair backlog full`. Restore the missing
+owners with their original stores and ports and allow a matching two-copy
+router to drain the queue. A failed or ambiguous metadata response requires
+checking the catalog before relying on the write outcome.
+
+The two-copy bootstrap uses `forge-catalog-config-2a`, and the strict
+bootstrap uses `forge-catalog-config-v1`. Use binaries that understand the
+chosen format. A mismatched invocation reports
+`FORGE_MIRROR_ACKS must match the immutable catalog configuration`. A parsed
+acknowledgement count other than `2` or `3` reports
+`quorum routers require two or three mirror acknowledgements`.
+
 ### Online quorum growth
 
 Keep the immutable `CONFIG` file and the three pinned catalog voters, and
@@ -70,25 +105,39 @@ routers with growth-capable routers in the same catalog.
 An append adds one ordered triple at a time, up to eight groups. Pass the
 current positive `GENERATION`, `WEIGHT` from `1` to `256`, and three distinct
 nonzero destination ports that do not overlap the voters or current owners.
-Prepare verifies the storage identities. Reads use the current placement
-during copying. A moving write needs all three destination acknowledgements
-before all three current acknowledgements. A stationary write needs its
-three current acknowledgements.
+Use `quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3` to record the append
+or `quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3` to record it and run the
+copy. Prepare verifies the storage identities. In the two-copy profile, a new
+prepare and the first prepare performed by `quorum-grow` require a zero
+repair count in the same catalog transaction that records the pending
+placement. If the operation reports an unconfirmed transition, check
+`quorum-status CONFIG` for the actual placement and repair count before
+retrying the same append.
+
+Reads use the current placement during copying. Both profiles require three
+acknowledgements per triple while a prepare is pending. A moving write
+needs all three destination acknowledgements before all three current
+acknowledgements. A stationary write needs all three current
+acknowledgements. Cutover or abort restores the bootstrapped policy on the
+active placement.
 
 `quorum-status CONFIG` prints one JSON object. `state` is `active` or
 `copying`. It reports the current `generation`, ordered `groups`, catalog
 `revision`, `aborts`, and the catalog counts `objects` and `actions`.
+`acks` is the bootstrapped policy and `repairs` is the outstanding ticket
+count. A strict catalog reports zero repairs.
 `destination` and `weight` are null without a prepare. `worker_revision` is
 null when there is no worker claim for the current prepare. Use status to
 resolve uncertain outcomes before retrying. Use owner readback to verify
 physical copies.
 
 For takeover, stop the previous worker and prevent its supervisor from
-restarting it. Read status again and give `quorum-resume` the exact positive
-`worker_revision` for the matching append. For cancellation, give
-`quorum-abort` the exact positive configuration `revision` for the matching
-prepare. Both take signed 64-bit revision arguments and reject stale
-values. Abort can clear a prepare with the destination offline if the
+restarting it. Read status again and pass its exact `worker_revision` to
+`quorum-resume CONFIG GENERATION WEIGHT P1,P2,P3 WORKER_REVISION`. For
+cancellation, pass the matching prepare's configuration `revision` to
+`quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION`. Both require a
+positive signed 64-bit revision and reject stale values. Abort can clear a
+prepare with the destination offline if the
 metadata quorum remains available. It leaves the current placement active
 and can leave copied bytes at the destination. Follow the
 [quorum growth procedure](QUORUM_GROWTH.md) to verify recovery.
@@ -159,7 +208,7 @@ The frontend rejects `FORGE_INVENTORY_PORT`, `FORGE_PREFILL_SOURCE`, `FORGE_TRAC
 | `FORGE_EDGE_REPAIR` | `0` | `0` or `1` | Enable on both the local authority and edges with `FORGE_MIRROR_ACKS=2` to [record degraded writes](EDGE.md). Ignored by standalone owners and frontends. |
 | `FORGE_CLUSTER_PARALLEL` | `0` | `0` or `1` | Cluster only. Allow [one upload wave and one lookup wave with up to two presence or batch read groups](REPLICA_BOUNDS.md) per router. Serial batch updates share the 100 ms unary admission window. |
 | `FORGE_CLUSTER_READ_FALLBACK` | `0` | `0` or `1` | Cluster ByteStream reads only. After 200 ms without a first frame, try other replicas before retrying the primary. |
-| `FORGE_MIRROR_ACKS` | `3` | `2` or `3` for the local cluster authority and edges. Quorum commands require `3`. | Ignored by standalone owners and frontends. A static edge also requires paired repair support for two acknowledgements. `2` allows one owner per shard to be unavailable for a write and records a durable repair obligation. Other values fail startup. |
+| `FORGE_MIRROR_ACKS` | `3` | `2` or `3` for the local cluster authority, edges and quorum commands. | Ignored by standalone owners and frontends. A static edge also requires paired repair support for two acknowledgements. Quorum commands must match the immutable policy set by `quorum-init`. Quorum appends temporarily require three acknowledgements per triple in both profiles. |
 | `FORGE_PREFILL_DEFER` | `0` | `0` or `1` | The prefill command can defer one unavailable source per group per invocation. Review deferred counts and repeat a strict sweep after recovery. |
 | `FORGE_PREFILL_MIB_PER_SECOND` | `64` | `1`–`4096` MiB/s | Paces logical transfer bytes for `prefill`, `quorum-grow` and `quorum-resume`. `quorum-prepare` also validates it before changing placement. Running owners, frontends and routers do not read it. |
 | `FORGE_SCRUB_PARALLEL` | `0` (serial) | `0` or `1` | `scrub` command only. `1` reads one digest across three replicas concurrently when their payload buffers fit within 16 MiB. Larger digests use serial reads. |
@@ -223,11 +272,11 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
     { "name": "FORGE_FRONTEND_RAM_COALESCE", "role": "frontend", "default": "0", "accepted": "0 or 1", "restrictions": "requires a positive RAM budget to share fills; validated while RAM is disabled", "source": "native/service/src/frontend/ram.rs" },
     { "name": "FORGE_FRONTEND_METRICS_PORT", "role": "frontend", "default": "unset", "accepted": "port 0-65535", "restrictions": "loopback /metrics; cannot equal owner port", "source": "native/service/src/frontend/ram_metrics.rs" },
     { "name": "FORGE_SHARE_READS", "role": "frontend", "default": "0", "accepted": "0 or 1", "restrictions": "cluster router rejects it", "source": "native/service/src/frontend.rs", "rejections": [{ "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
-    { "name": "FORGE_LOCAL_VERIFY", "role": "owner and local cluster authority", "default": "0", "accepted": "0 or 1", "restrictions": "enable only on trusted standard owners and the local cluster authority. Quorum commands and large-blob owners refuse enablement", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend/cluster/catalog.rs", "setting": "local_verification()", "text": "quorum routers do not support local verification" }] },
+    { "name": "FORGE_LOCAL_VERIFY", "role": "owner, local cluster authority and quorum copy worker", "default": "0", "accepted": "0 or 1", "restrictions": "enable only on trusted standard owners, local cluster authorities and quorum growth or resume workers. Quorum routers and large-blob owners refuse enablement", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend/cluster/catalog.rs", "setting": "local_verification()", "text": "quorum routers do not support local verification" }] },
     { "name": "FORGE_EDGE_REPAIR", "role": "cluster router", "default": "0", "accepted": "0 or 1", "restrictions": "requires two acknowledgements on the authority and edge", "source": "native/service/src/frontend/cluster.rs" },
     { "name": "FORGE_CLUSTER_PARALLEL", "role": "cluster router", "default": "0", "accepted": "0 or 1", "restrictions": "Parallel ByteStream writes, status, CAS presence and batch reads. Serial batch updates use bounded unary admission.", "source": "native/service/src/frontend/cluster.rs" },
     { "name": "FORGE_CLUSTER_READ_FALLBACK", "role": "cluster router", "default": "0", "accepted": "0 or 1", "restrictions": "ByteStream reads only", "source": "native/service/src/frontend/cluster.rs" },
-    { "name": "FORGE_MIRROR_ACKS", "role": "local cluster router and edges; quorum commands", "default": "3", "accepted": "2 or 3 for local cluster roles; 3 for quorum commands", "restrictions": "other values fail startup", "source": "native/service/src/frontend/cluster.rs", "rejections": [{ "file": "native/service/src/frontend/cluster/catalog.rs", "text": "quorum routers require three mirror acknowledgements" }] },
+    { "name": "FORGE_MIRROR_ACKS", "role": "local cluster router and edges; quorum commands", "default": "3", "accepted": "2 or 3 for local cluster roles and quorum commands", "restrictions": "quorum-init records the immutable policy; later quorum invocations require a match; pending appends use three acknowledgements per triple", "source": "native/service/src/frontend/cluster.rs", "rejections": [{ "file": "native/service/src/frontend/cluster/catalog.rs", "text": "quorum routers require two or three mirror acknowledgements" }, { "file": "native/service/src/frontend/cluster/catalog.rs", "text": "FORGE_MIRROR_ACKS must match the immutable catalog configuration" }, { "file": "native/service/src/frontend/cluster/catalog/operations/debt.rs", "setting": "record::MAX_DEBT", "text": "catalog repair backlog full" }] },
     { "name": "FORGE_PREFILL_DEFER", "role": "prefill command", "default": "0", "accepted": "0 or 1", "restrictions": "one unavailable source per group per invocation", "source": "native/service/src/frontend/cluster/prefill.rs" },
     { "name": "FORGE_PREFILL_MIB_PER_SECOND", "role": "prefill, quorum-prepare, quorum-grow and quorum-resume commands", "default": "64", "accepted": "1-4096 MiB/s", "restrictions": "quorum-prepare validates the rate; not read by running services", "source": "native/service/src/frontend/cluster/prefill.rs" },
     { "name": "FORGE_SCRUB_PARALLEL", "role": "scrub command", "default": "0 (serial)", "accepted": "0 or 1", "restrictions": "at most 16 MiB of client payload buffers; larger digests use serial reads", "source": "native/service/src/frontend/cluster/scrub.rs" }

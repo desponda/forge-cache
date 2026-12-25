@@ -3,7 +3,7 @@
 The [shared catalog](QUORUM.md) coordinates independent routers.
 Routers share CAS publication receipts, encoded action results and accounting
 in a dedicated three-voter etcd cluster. Owners still hold the bytes. New
-receipts require all three owners and a conditional catalog transaction.
+receipts require all three owners by default and a conditional catalog transaction.
 Metadata read pages and publication pages are individually consistent.
 [Decision 0018](decisions/0018-shared-catalog.md) explains concurrent writers,
 ambiguous commits and usage accounting. During an
@@ -11,7 +11,12 @@ ambiguous commits and usage accounting. During an
 bootstrap remains unchanged. A prepared route requires moving uploads to
 reach the next triple first and the current triple second. A worker verifies
 the receipts through a fixed count and revision, then conditionally commits
-the new placement. The shared catalog still requires strict replication.
+the new placement. An [explicit two-copy policy](decisions/0020-catalog-repair.md)
+can admit writes with a missing owner on the active placement. Its catalog
+transaction creates or renews a repair ticket with the immutable receipt.
+Prepare and the insertion of the first outstanding ticket are mutually
+exclusive. The pending placement requires all three owners in each
+participating group until activation or abort.
 
 For large artifacts a [dedicated Linux owner](decisions/0017-large-owner.md)
 can stage uploads to a private scratch file, verify content before publication
@@ -86,7 +91,7 @@ When a cold slice omits at least 1 MiB, the Store authenticates the object in [b
 
 ## Capacity and recovery
 
-Both server roles [admit requests before protobuf decoding](decisions/0004-rust-reapi.md#transport-admission). Eight unary calls and eight ByteStream reads can hold response buffers independently per process. An exhausted pool returns RESOURCE_EXHAUSTED. If response bytes or a body remain charged for 45 seconds, a periodic check closes the whole connection. Other RPCs multiplexed on it can also fail. Check publication before retrying a write. ByteStream writes use transfer admission before polling upload messages. The frontend also [charges outgoing unary bodies](decisions/0006-frontend-storage.md#loopback-prototype) against its four owner calls until both the client call and retained request data are released. If a unary, Read or upload permit remains charged for 45 seconds from dispatch, the frontend retires the shared owner channel. This can interrupt other calls. It never replays writes.
+Both server roles [admit requests before protobuf decoding](decisions/0004-rust-reapi.md#transport-admission). Eight unary calls and eight ByteStream reads can hold response buffers independently per process. An exhausted pool returns RESOURCE_EXHAUSTED. Each response holds one permit until both the producing body and all queued data slices finish. The wrapper releases its own reference on trailers, end of stream or error, even if the transport keeps the wrapper alive. An outstanding data slice keeps its reference and remains subject to drain enforcement. If response bytes or a body remain charged for 45 seconds, a periodic check closes the whole connection. Other RPCs multiplexed on it can also fail. Check publication before retrying a write. ByteStream writes use transfer admission before polling upload messages. The frontend also [charges outgoing unary bodies](decisions/0006-frontend-storage.md#loopback-prototype) against its four owner calls until both the client call and retained request data are released. If a unary, Read or upload permit remains charged for 45 seconds from dispatch, the frontend retires the shared owner channel. This can interrupt other calls. It never replays writes.
 
 The byte budget covers segment length plus live encoded action bytes. Separate limits bound objects and ordered references. Each action consumes a slot in both limits. Writes that need more than the remaining budget fail. Allow additional space for the index, pinned revisions and temporary files.
 

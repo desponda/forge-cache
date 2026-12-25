@@ -157,7 +157,7 @@ impl Queue {
 
 // The live status sampler admits one snapshot per second. Only a busy
 // response may be retried. Validate the very first completed snapshot.
-async fn queue(binary: &Path, root: &Path, actions: &Path) -> Result<Queue> {
+async fn queue(binary: &Path, root: &Arc<TrialDir>, actions: &Path) -> Result<Queue> {
     timeout(Duration::from_secs(4), async {
         loop {
             match sample(binary, root, actions).await {
@@ -170,17 +170,17 @@ async fn queue(binary: &Path, root: &Path, actions: &Path) -> Result<Queue> {
     .map_err(|_| "repair snapshot deadline exceeded")?
 }
 
-async fn sample(binary: &Path, root: &Path, actions: &Path) -> Result<Queue> {
-    let mut command = command(binary, root);
+async fn sample(binary: &Path, root: &Arc<TrialDir>, actions: &Path) -> Result<Queue> {
+    let mut command = command(binary, &root.0);
     command.arg("repair-status").arg(actions);
-    let mut process = process::Process::start(&mut command, root)?;
+    let mut process = process::Process::start_in(&mut command, root)?;
     let stdout = timeout(Duration::from_secs(3), process.wait()).await??;
     Queue::parse(&serde_json::from_str(&stdout)?)
 }
 
 async fn await_drain(
     binary: &Path,
-    root: &Path,
+    root: &Arc<TrialDir>,
     actions: &Path,
     budget: Duration,
 ) -> Result<Instant> {
@@ -341,7 +341,7 @@ async fn run(binary: &Path, calls: usize) -> Result<()> {
 
     let healthy = timeout(PHASE_LIMIT, traffic::measure(&clients, &dataset[0])).await??;
     phase("healthy", &healthy, calls);
-    await_drain(binary, &root.0, &actions, Duration::from_secs(4)).await?;
+    await_drain(binary, &root, &actions, Duration::from_secs(4)).await?;
 
     let mut stopping = owners[RETURNING_OWNER].take().unwrap();
     let restart_port = stopping.address.port();
@@ -355,7 +355,7 @@ async fn run(binary: &Path, calls: usize) -> Result<()> {
         .acknowledged()
         .filter(|blob| blob.group() == 0)
         .count() as u64;
-    let snapshot = queue(binary, &root.0, &actions).await?;
+    let snapshot = queue(binary, &root, &actions).await?;
     let covered = snapshot.covers_offline(affected, (calls / 2) as u64);
     let mut degraded_status = Vec::new();
     for (edge, client) in clients.iter().take(2).enumerate() {
@@ -378,7 +378,7 @@ async fn run(binary: &Path, calls: usize) -> Result<()> {
     owners[RETURNING_OWNER] = Some(returned);
     phase("owner_rejoining", &recovery, calls);
 
-    let drained = await_drain(binary, &root.0, &actions, REPAIR_LIMIT).await?;
+    let drained = await_drain(binary, &root, &actions, REPAIR_LIMIT).await?;
     let acknowledged: Vec<_> = [&healthy, &offline, &recovery]
         .into_iter()
         .flat_map(traffic::Phase::acknowledged)
@@ -526,7 +526,7 @@ async fn run_isolation(binary: &Path) -> Result<()> {
     if !offline.passed(ISOLATION_CALLS) || offline.acknowledged().count() != ISOLATION_CALLS {
         return Err("isolation requires every fixture write to be acknowledged".into());
     }
-    let initial = queue(binary, &root.0, &actions).await?;
+    let initial = queue(binary, &root, &actions).await?;
     if initial != Queue([per_group; 2]) {
         return Err(format!("unexpected initial isolation debt {initial:?}").into());
     }
@@ -559,7 +559,7 @@ async fn run_isolation(binary: &Path) -> Result<()> {
     })
     .await
     .map_err(|_| "second group did not drain while first stayed offline")??;
-    let isolated = queue(binary, &root.0, &actions).await?;
+    let isolated = queue(binary, &root, &actions).await?;
     if isolated != Queue([per_group, 0]) {
         return Err(format!("unexpected debt at isolated drain {isolated:?}").into());
     }
@@ -569,7 +569,7 @@ async fn run_isolation(binary: &Path) -> Result<()> {
 
     owners[RETURNING_OWNER] =
         Some(owner(binary, &root, &paths[RETURNING_OWNER], ports[0], false).await?);
-    await_drain(binary, &root.0, &actions, REPAIR_LIMIT).await?;
+    await_drain(binary, &root, &actions, REPAIR_LIMIT).await?;
     let copies = timeout(VERIFY_LIMIT, verify(&owners, blobs)).await??;
     stop_trial(edges, authority, owners).await?;
     println!(

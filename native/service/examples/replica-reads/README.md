@@ -2,9 +2,12 @@
 
 Run these local workloads on Linux with an already built Forge service and
 the locked Cargo dependencies cached. Use a disposable filesystem for
-`TMPDIR`. Record the service revision, build profile, CPU count, memory
-and filesystem alongside the JSONL. Run the JavaScript and Rust clients
-against the same service and profile during parity review.
+`TMPDIR`. Record the service revision, driver revision, build profile, CPU
+count, memory and filesystem alongside the JSONL. Use the same Rust driver
+for comparisons. Historical client parity runs use the same service and
+profile with the [stagger driver](https://github.com/desponda/forge-cache/blob/ebd8afbca9c592e6e6f5a980be6c7985593bd0b4/scripts/native-cluster-stagger.mjs)
+or [fallback driver](https://github.com/desponda/forge-cache/blob/ebd8afbca9c592e6e6f5a980be6c7985593bd0b4/scripts/native-degraded-read.mjs)
+from the pre-retirement checkout.
 
 ```sh
 cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \

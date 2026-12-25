@@ -13,8 +13,14 @@ The [online catalog expansion](QUORUM_GROWTH.md) drill covers interrupted
 copying and cold restart in ten guests. Still require independent disks and
 hosts, p99 latency and refusals through cutover, concurrent client retries,
 capacity pressure on a destination and a safe policy to reclaim retained
-copies. Test concurrent loss of a voter and a storage owner before claiming
-degraded writes with this topology.
+copies. The [two-copy outage trial](../test/guest/quorum-growth/vm/OUTAGE.md)
+exercised concurrent loss of a voter and an owner after activation. Before
+rollout, repeat on independent hosts under sustained traffic. Vary the
+number of routers and measure repeated source reads, attempted repairs,
+confirmed retirements, metadata contention and time to restore all copies.
+Verify bounded refusal at full backlog and no stale retirement when a
+ticket is renewed. Measure client-visible interruptions during router
+replacement. The short drill pauses traffic while both routers are down.
 
 The [128 MiB dedicated owner](LARGE_OBJECTS.md) isolates scratch space,
 append recovery and verified range reads on one filesystem. Before extending

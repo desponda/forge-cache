@@ -1,6 +1,7 @@
 //! Fixed three-voter etcd client. A linearizable read may try
 //! another voter. A sent mutation is never reissued on transport failure.
 use super::wire::*;
+use forge_service::store::OBJECT_LIMIT;
 use prost::Message;
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
@@ -17,6 +18,7 @@ const MEMBERS: &str = "/etcdserverpb.Cluster/MemberList";
 const ATTEMPT: Duration = Duration::from_millis(1800);
 const MAX_WIRE: usize = (1 << 20) + (32 << 10);
 pub(super) const LIMIT: usize = 64;
+use super::record::DEBT_PREFIX;
 
 pub(super) struct Client {
     channels: [Channel; 3],
@@ -183,9 +185,18 @@ impl Client {
         if request.ops.is_empty()
             || request.ops.len() > LIMIT + 2
             || request.conditions.len() > LIMIT + 3
-            || request.ops.iter().any(|op| {
-                matches!(&op.op, Some(RequestOp::Get(get))
-                    if !get.end.is_empty() || get.limit != 0 || get.order != 0)
+            || request.ops.iter().any(|op| match &op.op {
+                Some(RequestOp::Get(get)) => {
+                    !get.end.is_empty() || get.limit != 0 || get.order != 0
+                }
+                Some(RequestOp::Delete(delete)) => {
+                    !valid_debt_key(&delete.key)
+                        || !request
+                            .conditions
+                            .iter()
+                            .any(|condition| condition.checks_revision(&delete.key))
+                }
+                _ => false,
             })
         {
             return Err(Status::internal("invalid metadata transaction shape"));
@@ -207,10 +218,30 @@ impl Client {
         worker: Compare,
         cursor: Option<&[u8]>,
     ) -> Result<(Vec<Entry>, bool), Status> {
-        let mut request = page::request(revision, cursor)?;
+        let mut request = page::request(revision, cursor, page::Collection::Receipts)?;
         request.conditions.push(worker);
         self.send(&request, true, |voter, reply| {
-            page::validate(self.cluster, voter, revision, cursor, reply)
+            page::validate(
+                self.cluster,
+                voter,
+                revision,
+                cursor,
+                reply,
+                page::Collection::Receipts,
+            )
+        })
+        .await
+    }
+
+    pub(super) async fn repair_page(
+        &self,
+        revision: i64,
+        cursor: Option<&[u8]>,
+    ) -> Result<(Vec<Entry>, bool), Status> {
+        let collection = page::Collection::Repairs;
+        let request = page::request(revision, cursor, collection)?;
+        self.send(&request, true, |voter, reply| {
+            page::validate(self.cluster, voter, revision, cursor, reply, collection)
         })
         .await
     }
@@ -242,6 +273,13 @@ impl Client {
         }
         Err(unavailable())
     }
+}
+
+fn valid_debt_key(key: &[u8]) -> bool {
+    key.strip_prefix(DEBT_PREFIX)
+        .and_then(|suffix| suffix.get(32..))
+        .and_then(|size| <[u8; 8]>::try_from(size).ok())
+        .is_some_and(|size| (1..=OBJECT_LIMIT as u64).contains(&u64::from_be_bytes(size)))
 }
 
 fn checked_header(cluster: u64, member: u64, header: Option<Header>) -> Result<Header, Status> {
@@ -295,6 +333,9 @@ fn validate(
                 rows.push(row);
             }
             (Some(RequestOp::Put(_)), Some(ResponseOp::Written(_))) => rows.push(None),
+            (Some(RequestOp::Delete(_)), Some(ResponseOp::Deleted(Deleted { deleted: 1 }))) => {
+                rows.push(None)
+            }
             _ => return Err(invalid()),
         }
     }
