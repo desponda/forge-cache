@@ -2,26 +2,30 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dashboard_capacity_reports_pinned_quota_and_partial_owner_loss() {
-    timeout(Duration::from_secs(40), exercise())
+    timeout(Duration::from_secs(60), exercise())
         .await
         .expect("capacity dashboard fixture deadline");
 }
 
 async fn exercise() {
     let root = TestRoot::new().unwrap();
-    let mut owners: [Service; 3] = std::array::from_fn(|slot| {
-        let path = root.store(&format!("owner-{slot}")).unwrap();
-        let mut command = root.owner(&path, 0);
-        command
-            .env("TOKIO_WORKER_THREADS", "2")
-            .env("FORGE_PREFILL_SOURCE", "1")
-            .env("FORGE_MAX_BYTES", "1024")
-            .env("FORGE_MAX_OBJECTS", "8")
-            .env("FORGE_MAX_PARTS", "16");
-        root.start(command, START)
-            .expect("start capacity fixture owner")
+    let mut owners: [[Service; 3]; 2] = std::array::from_fn(|group| {
+        std::array::from_fn(|slot| {
+            let path = root.store(&format!("owner-{group}-{slot}")).unwrap();
+            let mut command = root.owner(&path, 0);
+            command
+                .env("TOKIO_WORKER_THREADS", "2")
+                .env("FORGE_PREFILL_SOURCE", "1")
+                .env("FORGE_MAX_BYTES", ((group + 1) * 1024).to_string())
+                .env("FORGE_MAX_OBJECTS", "8")
+                .env("FORGE_MAX_PARTS", "16");
+            root.start(command, START)
+                .expect("start capacity fixture owner")
+        })
     });
-    let ports = [owners.each_ref().map(|owner| owner.ready.address.port())];
+    let ports = owners
+        .each_ref()
+        .map(|group| group.each_ref().map(|owner| owner.ready.address.port()));
     let mut disabled = root.router(&root.store("without-dashboard").unwrap(), 0, &ports);
     disabled
         .env("FORGE_INVENTORY_PORT", "0")
@@ -57,20 +61,28 @@ async fn exercise() {
     }
 
     let cold = get_json(address, "/api/capacity").await;
+    assert_eq!(cold["generation"], 1);
     assert_eq!(cold["complete"], true);
+    assert_eq!(cold["groups"].as_array().unwrap().len(), 2);
     assert_eq!(
         cold["groups"][0]["quota_headroom"],
         json!({"bytes":"1024", "objects":"8", "parts":"16"})
     );
 
     let blob = Blob::new("capacity owner-only fixture", b"owner-only payload");
-    let client = Client::connect(owners[1].ready.address).await;
+    let client = Client::connect(owners[0][1].ready.address).await;
     rpc(client.put_batch(&[&blob])).await.unwrap();
+    let other = Blob::new(
+        "second capacity shard",
+        b"different size in the second shard",
+    );
+    let second_client = Client::connect(owners[1][0].ready.address).await;
+    rpc(second_client.put_batch(&[&other])).await.unwrap();
     let page = get_json(address, "/api/capacity").await;
     assert_eq!(page["generation"], 1);
     assert_eq!(page["complete"], true);
     let groups = page["groups"].as_array().unwrap();
-    assert_eq!(groups.len(), 1);
+    assert_eq!(groups.len(), 2);
     let group = &groups[0];
     assert_eq!(group["group"], 0);
     let rows = group["owners"].as_array().unwrap();
@@ -90,6 +102,7 @@ async fn exercise() {
             row["capacity"].get("indexed_chunk_bytes"),
             Some(&Value::Null)
         );
+        assert_eq!(row["capacity"]["payload_file_bytes"], used.to_string());
     }
     assert_eq!(
         group["quota_headroom"],
@@ -97,6 +110,34 @@ async fn exercise() {
             "bytes": (1024-usage).to_string(), "objects": "7", "parts": "15"
         })
     );
+    let second_group = &groups[1];
+    assert_eq!(second_group["group"], 1);
+    assert_eq!(
+        cold["groups"][1]["quota_headroom"],
+        json!({
+            "bytes": "2048", "objects": "8", "parts": "16"
+        })
+    );
+    assert_eq!(
+        second_group["quota_headroom"],
+        json!({
+            "bytes": (2048 - other.data.len()).to_string(), "objects": "7", "parts": "15"
+        })
+    );
+    let second_rows = second_group["owners"].as_array().unwrap();
+    assert_eq!(second_rows.len(), 3);
+    for (slot, row) in second_rows.iter().enumerate() {
+        assert_eq!(row["slot"], slot);
+        assert_eq!(row["status"], "ok");
+        let used = if slot == 0 { other.data.len() } else { 0 };
+        assert_eq!(
+            row["capacity"]["bytes"],
+            json!({
+                "limit": "2048", "used": used.to_string(), "remaining": (2048-used).to_string()
+            })
+        );
+        assert_eq!(row["capacity"]["payload_file_bytes"], used.to_string());
+    }
     let html = http::request(address, Method::GET, "/capacity", &[]).await;
     assert_eq!(html.status, 200);
     assert!(html.body.contains("href=\"/api/capacity\""));
@@ -104,10 +145,29 @@ async fn exercise() {
     assert!(html.body.contains(&format!("{usage} / 1024")));
     assert!(!html.body.contains(&blob.digest.hash));
 
-    stop(&mut owners[2]);
+    stop(&mut owners[0][2]);
     let partial = get_json(address, "/api/capacity").await;
     assert_eq!(partial["generation"], 1);
     assert_eq!(partial["complete"], false);
+    assert_eq!(partial["groups"].as_array().unwrap().len(), 2);
+    // A later, healthy group cannot replace the failed group or promote the
+    // whole snapshot to complete. The second group's independent sample stays.
+    let observed_second = &partial["groups"][1];
+    assert_eq!(observed_second["group"], 1);
+    assert_eq!(
+        observed_second["quota_headroom"],
+        second_group["quota_headroom"]
+    );
+    let observed_rows = observed_second["owners"].as_array().unwrap();
+    assert_eq!(observed_rows.len(), 3);
+    for (slot, row) in observed_rows.iter().enumerate() {
+        assert_eq!(row["slot"], slot);
+        assert_eq!(row["status"], "ok");
+        assert_eq!(
+            row["capacity"]["bytes"],
+            second_rows[slot]["capacity"]["bytes"]
+        );
+    }
     assert_eq!(
         partial["groups"][0].get("quota_headroom"),
         Some(&Value::Null)
@@ -131,14 +191,20 @@ async fn exercise() {
     assert_eq!(html.status, 200);
     assert!(html.body.contains("Partial observation"));
     assert!(html.body.contains("Group quota headroom is unknown."));
+    assert!(html.body.contains("Shard 1"));
+    assert!(html.body.contains(&format!("{} / 2048", other.data.len())));
 
     client.verify_batch(&[(&blob, true)]).await;
-    Client::connect(owners[0].ready.address)
+    second_client
+        .verify_batch(&[(&other, true), (&blob, false)])
+        .await;
+    Client::connect(owners[0][0].ready.address)
         .await
         .verify_batch(&[(&blob, false)])
         .await;
     stop(&mut router);
-    for owner in &mut owners[..2] {
+    let [first, second] = &mut owners;
+    for owner in first[..2].iter_mut().chain(second) {
         stop(owner);
     }
 }
