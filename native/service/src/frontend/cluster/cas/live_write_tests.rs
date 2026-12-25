@@ -273,7 +273,7 @@ impl Fixture {
             shards: Arc::new(vec![peers.remove(0)]),
             rotation: Arc::new(rotation::Rotation::new(1)),
             placement: Arc::new(initial),
-            staging: Some(Arc::new(staging.clone())),
+            staging: Some(super::super::live::Bridge::new(staging.clone())),
             ..staging
         };
         Self {

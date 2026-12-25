@@ -21,7 +21,7 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status, Streaming, codegen::BoxStream};
 
 // Leave time for fallback and downstream delivery even if a peer stalls.
-const PEER_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const PEER_TIMEOUT: Duration = Duration::from_secs(5);
 const FIRST_FRAME_BUDGET: Duration = Duration::from_millis(200);
 
 enum ReadAttempt {
@@ -476,15 +476,17 @@ impl ByteStream for Cluster {
             _transfer: permit,
         });
         // Both placements borrow the same upload and its transfer lease.
-        // A failure can leave earlier copies committed. Never replay it here.
-        if let Some(target) = self.write_staging()?
+        // A target failure may use the original quorum only after rollback wins.
+        if let Some(target) = self.destination()
             && target.shard(&key) != self.shard(&key)
         {
             let until = Instant::now() + PEER_TIMEOUT;
             live_write(until, async {
-                target
-                    .write_upload(key, &name, &payload, Some(until))
-                    .await?;
+                self.stage(
+                    until,
+                    target.write_upload(key, &name, &payload, Some(until)),
+                )
+                .await?;
                 self.write_upload(key, &name, &payload, Some(until)).await
             })
             .await?;
@@ -501,18 +503,24 @@ impl ByteStream for Cluster {
         let request = request.into_inner();
         let (key, size) = resource(&request.resource_name, true)?;
         let group = self.shard(&key);
-        if let Some(target) = self.staging.as_deref()
+        if let Some(target) = self.destination()
             && target.shard(&key) != group
         {
             // A cancelled pre-transition upload can finish on the old
             // owners after the growth inventory has passed its digest.
-            live_lookup(Instant::now() + PEER_TIMEOUT, async {
-                if self
+            let until = Instant::now() + PEER_TIMEOUT;
+            live_lookup(until, async {
+                let omitted = self
                     .upload_status_omitted(group, request.clone(), size, false)
-                    .await?
-                    || target
-                        .upload_status_omitted(target.shard(&key), request, size, true)
+                    .await?;
+                if (omitted && !self.repair_pending(key, size).await?)
+                    || self
+                        .stage(
+                            until,
+                            target.upload_status_omitted(target.shard(&key), request, size, true),
+                        )
                         .await?
+                        == Some(true)
                 {
                     return Err(Status::not_found("retry upload to confirm both placements"));
                 }

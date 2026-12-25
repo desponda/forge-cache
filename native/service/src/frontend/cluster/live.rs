@@ -2,6 +2,8 @@
 //! route remains authoritative until destination-first writes and a complete
 //! inventory walk cover every key that will move.
 mod audit;
+mod bridge;
+pub(super) use bridge::Bridge;
 mod control;
 mod copy;
 mod route;
@@ -185,21 +187,22 @@ impl State {
             Err(error) => return Ok(Err(error)),
         };
         let mut transition = self.router.snapshot().as_ref().clone();
-        // Only the committed layout may accrue repair debt. Require all three
-        // future owners before acknowledging any write against both layouts.
-        transition.cluster.staging = Some(Arc::new(Cluster {
-            tolerate_one: false,
-            ..plan.route.cluster.clone()
-        }));
+        let bridge = Bridge::new(plan.route.cluster.clone());
+        transition.cluster.staging = Some(bridge.clone());
         let previous = self.router.swap(Arc::new(transition));
         let mut byte = [0];
         let copied = tokio::select! {
             biased;
             _=client.read(&mut byte)=>Err("control connection closed or sent extra input".into()),
+            _=bridge.cancelled()=>Err("destination lost, retaining original placement".into()),
             result=migrate(&previous,&plan.route)=>result,
         };
         let (report, actions) = match copied {
-            Ok(report) => report,
+            Ok(report) if bridge.publish() => report,
+            Ok(_) => {
+                self.retired = Arc::downgrade(&self.router.swap(previous));
+                return Ok(Err("destination lost, retaining original placement".into()));
+            }
             Err(error) => {
                 self.retired = Arc::downgrade(&self.router.swap(previous));
                 return Ok(Err(error));

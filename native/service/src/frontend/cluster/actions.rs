@@ -27,8 +27,10 @@ impl Cluster {
             if self.verify_dependency(key, size, publish).await? {
                 pending.push((key, size));
             }
-            if publish && let Some(target) = self.write_staging()? {
-                super::live::stage_output(self, target, key, size).await?;
+            if publish && let Some(target) = self.destination() {
+                let until = tokio::time::Instant::now() + super::stream::PEER_TIMEOUT;
+                self.stage(until, super::live::stage_output(self, target, key, size))
+                    .await?;
             }
         }
         self.record(pending).await

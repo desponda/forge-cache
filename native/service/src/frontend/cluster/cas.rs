@@ -335,16 +335,6 @@ impl Cluster {
         vec![Vec::new(); self.shards.len()]
     }
 
-    pub(super) fn write_staging(&self) -> Result<Option<&Self>, Status> {
-        let staging = self.staging.as_deref();
-        if staging.is_some_and(|staging| staging.tolerate_one) {
-            return Err(Status::failed_precondition(
-                "live growth requires strict destination CAS writes",
-            ));
-        }
-        Ok(staging)
-    }
-
     async fn update_groups(
         &self,
         request: &api::BatchUpdateBlobsRequest,
@@ -421,7 +411,7 @@ impl ContentAddressableStorage for Cluster {
             .map(parse)
             .collect::<Result<Vec<_>, _>>()?;
         let mut groups = self.groups();
-        let target = self.staging.as_deref();
+        let target = self.destination();
         let mut moving = None;
         for (i, (key, _)) in keys.iter().enumerate() {
             let source = self.shard(key);
@@ -437,23 +427,28 @@ impl ContentAddressableStorage for Cluster {
         // can safely resubmit the immutable bytes to the complete set.
         let kind = self.unary_kind();
         let missing = if let Some((target, moving)) = target.zip(moving) {
-            live_lookup(deadline(), async {
+            let until = deadline();
+            live_lookup(until, async {
                 let mut missing = self.missing_groups(groups, &r, &keys, kind).await?;
                 for (group, mut positions) in moving.into_iter().enumerate() {
                     positions.retain(|&i| !missing.contains(&keys[i]));
                     if !positions.is_empty() {
-                        missing.extend(
-                            target
-                                .missing_group(
+                        if let Some(absent) = self
+                            .stage(
+                                until,
+                                target.missing_group(
                                     group,
                                     positions,
                                     &r,
                                     &keys,
                                     LookupDispatch::Serial,
                                     kind,
-                                )
-                                .await?,
-                        );
+                                ),
+                            )
+                            .await?
+                        {
+                            missing.extend(absent);
+                        }
                     }
                 }
                 Ok(missing)
@@ -481,9 +476,7 @@ impl ContentAddressableStorage for Cluster {
         scope(&r.instance_name, r.digest_function, r.requests.len())?;
         batch(r.requests.iter().filter_map(|item| item.digest.as_ref()))?;
         let mut groups = self.groups();
-        let mut staging = self
-            .write_staging()?
-            .map(|target| (target, target.groups()));
+        let mut staging = self.destination().map(|target| (target, target.groups()));
         let mut responses = Vec::with_capacity(r.requests.len());
         for (i, item) in r.requests.iter().enumerate() {
             let digest = item.digest.clone().unwrap_or_default();
@@ -516,11 +509,22 @@ impl ContentAddressableStorage for Cluster {
         {
             let until = deadline();
             live_write(until, async {
-                target
-                    .update_groups(&r, moving, &mut responses, kind, Some(until))
-                    .await?;
+                self.stage(
+                    until,
+                    target.update_groups(&r, moving, &mut responses, kind, Some(until)),
+                )
+                .await?;
+                // Only valid requests appear in groups. A transient item
+                // rejection may use the old placement once publication is
+                // fenced. Never clear a malformed or integrity response.
                 for group in &mut groups {
-                    group.retain(|&i| responses[i].status.is_none());
+                    group.retain(|&i| {
+                        let status = &mut responses[i].status;
+                        if self.rollback_for(code(status.as_ref())) {
+                            *status = None;
+                        }
+                        status.is_none()
+                    });
                 }
                 self.update_groups(&r, groups, &mut responses, kind, Some(until))
                     .await

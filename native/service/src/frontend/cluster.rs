@@ -57,7 +57,7 @@ type Ports = [u16; 3];
 
 #[derive(Clone)]
 struct Cluster {
-    staging: Option<Arc<Cluster>>,
+    staging: Option<Arc<live::Bridge>>,
     shards: Arc<Vec<[Frontend; 3]>>,
     actions: Authority,
     debt: Option<Arc<edge_repair::Endpoint>>,
