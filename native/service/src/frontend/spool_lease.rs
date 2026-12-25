@@ -4,6 +4,7 @@
 //! keeps that descriptor alive through its reservation, including while Arc
 //! replay readers retain the spool after the router drops its lease handle.
 
+use forge_service::store::LARGE_OBJECT_LIMIT;
 use rustix::fs::{Mode, OFlags, open, openat};
 use sha2::{Digest, Sha256};
 use std::{
@@ -15,11 +16,14 @@ use std::{
     },
     path::Path,
     sync::{Arc, Mutex},
+    time::Duration,
 };
+use tokio::time::{Instant, sleep_until};
 
 struct Usage {
     files: usize,
     bytes: u64,
+    background: bool,
 }
 
 struct Inner {
@@ -57,10 +61,19 @@ pub(crate) struct SpoolFile {
 pub(super) struct Reservation {
     inner: Arc<Inner>,
     bytes: u64,
+    background: bool,
+}
+
+enum Admission {
+    Foreground,
+    Background { leave_room: bool },
 }
 
 const READ_WINDOW: usize = 64 << 10;
 const PROBE_BYTES: &[u8; 8] = b"Fspool!\0";
+const BACKGROUND_GRACE: Duration = Duration::from_millis(50);
+const BACKGROUND_WAIT: Duration = Duration::from_secs(2);
+const BACKGROUND_POLL: Duration = Duration::from_millis(25);
 
 impl SpoolLease {
     /// Exclusively lease a dedicated directory and bound aggregate scratch.
@@ -83,7 +96,11 @@ impl SpoolLease {
                 root,
                 max_files,
                 max_bytes,
-                usage: Mutex::new(Usage { files: 0, bytes: 0 }),
+                usage: Mutex::new(Usage {
+                    files: 0,
+                    bytes: 0,
+                    background: false,
+                }),
             }),
         };
         lease.probe()?;
@@ -126,7 +143,40 @@ impl SpoolLease {
     /// Account for the full request before starting an expensive owner
     /// read. A miss drops the reservation without ever opening a file.
     pub(super) fn reserve(&self, len: u64) -> io::Result<Reservation> {
-        Reservation::take(Arc::clone(&self.inner), len)
+        Reservation::take(&self.inner, len, Admission::Foreground)
+    }
+
+    /// Give foreground arrivals a short preference before borrowing the
+    /// final slot. Waiters own no reservation and retry only allocator pressure.
+    pub(super) async fn reserve_background(&self, len: u64) -> io::Result<Reservation> {
+        let start = Instant::now();
+        let grace = start + BACKGROUND_GRACE;
+        let deadline = start + BACKGROUND_WAIT;
+        loop {
+            let now = Instant::now();
+            if let Some(reservation) = self.try_background(len, now - start)? {
+                if Instant::now() >= deadline {
+                    return Err(busy());
+                }
+                return Ok(reservation);
+            }
+            let next = (now + BACKGROUND_POLL).min(deadline);
+            sleep_until(if now < grace { next.min(grace) } else { next }).await;
+        }
+    }
+
+    fn try_background(&self, len: u64, elapsed: Duration) -> io::Result<Option<Reservation>> {
+        if elapsed >= BACKGROUND_WAIT {
+            return Err(busy());
+        }
+        let mode = Admission::Background {
+            leave_room: elapsed < BACKGROUND_GRACE,
+        };
+        match Reservation::take(&self.inner, len, mode) {
+            Ok(reservation) => Ok(Some(reservation)),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn create(&self, len: u64) -> io::Result<SpoolWriter> {
@@ -277,7 +327,7 @@ impl SpoolFile {
 }
 
 impl Reservation {
-    fn take(inner: Arc<Inner>, bytes: u64) -> io::Result<Self> {
+    fn take(inner: &Arc<Inner>, bytes: u64, admission: Admission) -> io::Result<Self> {
         if bytes > inner.max_bytes {
             return Err(invalid("spool exceeds byte limit"));
         }
@@ -295,10 +345,25 @@ impl Reservation {
             .checked_add(bytes)
             .filter(|&total| total <= inner.max_bytes)
             .ok_or_else(busy)?;
+        let background = if let Admission::Background { leave_room } = admission {
+            let foreground_bytes = inner.max_bytes.min(LARGE_OBJECT_LIMIT as u64);
+            let leaves_room =
+                next_files < inner.max_files && inner.max_bytes - next_bytes >= foreground_bytes;
+            if usage.background || (leave_room && !leaves_room) {
+                return Err(busy());
+            }
+            true
+        } else {
+            false
+        };
         usage.files = next_files;
         usage.bytes = next_bytes;
-        drop(usage);
-        Ok(Self { inner, bytes })
+        usage.background |= background;
+        Ok(Self {
+            inner: Arc::clone(inner),
+            bytes,
+            background,
+        })
     }
 }
 
@@ -306,8 +371,12 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         if let Ok(mut usage) = self.inner.usage.lock() {
             debug_assert!(usage.files > 0 && usage.bytes >= self.bytes);
+            debug_assert!(!self.background || usage.background);
             usage.files -= 1;
             usage.bytes -= self.bytes;
+            if self.background {
+                usage.background = false;
+            }
         }
     }
 }
@@ -350,6 +419,9 @@ fn busy() -> io::Error {
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, message)
 }
+
+#[cfg(test)]
+mod background_tests;
 
 #[cfg(test)]
 mod tests {
