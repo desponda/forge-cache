@@ -256,6 +256,15 @@ impl<'a> Fleet<'a> {
     }
 
     pub(crate) fn maintenance(&mut self, args: &[String], expected_code: i32) -> Result<String> {
+        self.maintenance_with(args, expected_code, || Ok(()))
+    }
+
+    pub(super) fn maintenance_with(
+        &mut self,
+        args: &[String],
+        expected_code: i32,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<String> {
         self.check_running()?;
         let logs = Logs::new(self.root, "maintenance");
         let mut command = command(self.owner, self.root);
@@ -287,6 +296,7 @@ impl<'a> Fleet<'a> {
                 if Instant::now() >= deadline {
                     return Err(format!("maintenance timed out after {MAINTENANCE:?}"));
                 }
+                check()?;
                 process::pause(deadline);
             }
         })();

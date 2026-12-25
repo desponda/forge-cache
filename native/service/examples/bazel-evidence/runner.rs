@@ -37,6 +37,7 @@ pub(crate) enum Mode {
     RollingRestart,
     WeightedGrowth,
     LiveGrowth,
+    LiveRecovery,
     Rebuild,
     TreeOutputs,
     TreeShards,
@@ -253,6 +254,8 @@ fn run_scenario(root: &Path, owner: &Path, bazel: &Path, jobs: u8, mode: Mode) -
         #[cfg(target_os = "linux")]
         Mode::LiveGrowth => crate::expansion::run_live(root, owner, bazel, jobs),
         #[cfg(target_os = "linux")]
+        Mode::LiveRecovery => crate::recovery::run(root, owner, bazel, jobs),
+        #[cfg(target_os = "linux")]
         Mode::Rebuild => crate::replacement::run(root, owner, bazel, jobs),
         #[cfg(target_os = "linux")]
         Mode::TreeOutputs | Mode::TreeShards => {
@@ -384,6 +387,7 @@ impl<'a> Replay<'a> {
         self.build_checked(phase, flags, check_owner, || {
             evidence::verify(self.root, phase, index, &misses)
         })
+        .inspect(|report| crate::print_report(phase, report))
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -395,6 +399,7 @@ impl<'a> Replay<'a> {
         self.build_checked(phase, self.tree_flags(phase), check_owner, || {
             crate::tree_fixture::verify(self.root, phase)
         })
+        .inspect(|report| crate::print_report(phase, report))
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -409,6 +414,42 @@ impl<'a> Replay<'a> {
         } else {
             &["--noremote_cache_compression"]
         }
+    }
+
+    /// Keep a read-only replay from repopulating a missing result.
+    #[cfg(target_os = "linux")]
+    pub(super) fn recovery_build(
+        &self,
+        phase: &str,
+        expected_local: &[&str],
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<Report> {
+        let mut flags = vec![
+            "--output_groups=+source_index",
+            "--noremote_cache_compression",
+        ];
+        if expected_local.is_empty() {
+            flags.push("--noremote_upload_local_results");
+        }
+        let misses = expected_local
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>();
+        self.build_checked(phase, &flags, check, || {
+            let log = evidence::read_file(&self.root.join(format!("{phase}.log")), 1 << 20)?;
+            let log = std::str::from_utf8(&log).map_err(|_| "invalid Bazel console output")?;
+            if log.lines().any(|line| {
+                let text = line.to_ascii_lowercase();
+                text.contains("error:")
+                    || (text.contains("warning:")
+                        && ["cache", "rpc", "upload", "remote"]
+                            .iter()
+                            .any(|word| text.contains(word)))
+            }) {
+                return Err("Bazel reported a remote cache problem".into());
+            }
+            evidence::verify(self.root, phase, true, &misses)
+        })
     }
 
     fn build_command(&self, phase: &str, flags: &[&str]) -> Result<Command> {
@@ -461,7 +502,7 @@ impl<'a> Replay<'a> {
         Process::start(command, &name, &output, None)?.finish(BUILD_TIMEOUT, &mut check_owner)?;
         let report = verify().map_err(|e| process::with_log(format!("{phase}: {e}"), &output))?;
         check_owner().map_err(|error| process::with_log(format!("{phase}: {error}"), &output))?;
-        crate::print_report(phase, &report);
+
         Ok(report)
     }
 

@@ -109,6 +109,7 @@ fn run_options_accept_each_mode_and_either_flag_order() {
         ("--rolling-restart", Mode::RollingRestart),
         ("--weighted-growth", Mode::WeightedGrowth),
         ("--live-growth", Mode::LiveGrowth),
+        ("--live-recovery", Mode::LiveRecovery),
         ("--rebuild", Mode::Rebuild),
     ] {
         assert_eq!(options(&[flag]), Ok((3, mode)));
@@ -297,6 +298,7 @@ fn wrong_version_stops_before_owner_and_mode_requires_executable() {
         Mode::RollingRestart,
         Mode::WeightedGrowth,
         Mode::LiveGrowth,
+        Mode::LiveRecovery,
         Mode::Rebuild,
         Mode::TreeOutputs,
         Mode::TreeShards,

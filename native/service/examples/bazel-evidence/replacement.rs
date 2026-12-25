@@ -175,7 +175,7 @@ fn restart(fleet: &mut Fleet<'_>, name: &str, port: u16, shards: &[String]) -> R
     Ok(())
 }
 
-fn health(
+pub(super) fn health(
     fleet: &mut Fleet<'_>,
     actions: &str,
     groups: [[u16; 3]; 2],
