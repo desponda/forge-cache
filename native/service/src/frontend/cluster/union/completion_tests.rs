@@ -1,0 +1,235 @@
+//! Raw gRPC responses that the generated unary decoder can normalize.
+use super::*;
+use crate::{
+    frontend::owner::Owner,
+    incoming::{REPLICA, member_header},
+    wire::forge::migration::v1::Entry,
+};
+use http_body_util::{BodyExt, Limited, StreamBody};
+use hyper::{
+    Method, Request, Response,
+    body::{Bytes, Frame, Incoming},
+    header::{HeaderMap, HeaderValue},
+    server::conn::http2,
+    service::service_fn,
+};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use prost::Message;
+use std::{
+    convert::Infallible,
+    net::Ipv4Addr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+};
+use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
+use tonic::{Code, body::Body, transport::Endpoint};
+
+const LIST: &str = "/forge.migration.v1.Migration/ListCas";
+const WAIT: Duration = Duration::from_secs(3);
+const STATUS: &str = "grpc-status";
+
+#[derive(Clone, Copy, Debug)]
+enum Wire {
+    Clean,
+    Unavailable,
+    ExtraMessage,
+    InitialStatus(&'static str),
+    ConflictingTrailers([&'static str; 2]),
+    LateUnavailable,
+}
+
+fn row(id: u8) -> ListResponse {
+    ListResponse {
+        entries: vec![Entry {
+            digest: vec![id; 32],
+            size: 40 + u64::from(id),
+        }],
+        more: false,
+    }
+}
+
+fn message(id: u8) -> Frame<Bytes> {
+    let payload = row(id).encode_to_vec();
+    let mut bytes = vec![0]; // Uncompressed gRPC message flag.
+    bytes.extend(u32::try_from(payload.len()).unwrap().to_be_bytes());
+    bytes.extend(payload);
+    Frame::data(bytes.into())
+}
+
+fn response(id: u8, wire: Wire) -> Response<Body> {
+    let mut reply = Response::builder().header("content-type", "application/grpc");
+    if matches!(wire, Wire::Unavailable) {
+        // A genuine trailers-only status terminates the initial headers.
+        return reply.header(STATUS, "14").body(Body::empty()).unwrap();
+    }
+    let mut frames = vec![Ok::<_, Status>(message(id))];
+    let mut trailers = HeaderMap::new();
+    trailers.insert(STATUS, HeaderValue::from_static("0"));
+    match wire {
+        Wire::Clean => (),
+        Wire::Unavailable => unreachable!(),
+        Wire::ExtraMessage => frames.push(Ok(message(id + 90))),
+        Wire::InitialStatus(first) => {
+            reply = reply.header(STATUS, first);
+            let conflicting = if first == "0" { "14" } else { "0" };
+            trailers.insert(STATUS, HeaderValue::from_static(conflicting));
+        }
+        Wire::ConflictingTrailers([first, second]) => {
+            trailers.insert(STATUS, HeaderValue::from_static(first));
+            trailers.append(STATUS, HeaderValue::from_static(second));
+        }
+        Wire::LateUnavailable => {
+            trailers.insert(STATUS, HeaderValue::from_static("14"));
+        }
+    }
+    frames.push(Ok(Frame::trailers(trailers)));
+    reply
+        .body(Body::new(StreamBody::new(tokio_stream::iter(frames))))
+        .unwrap()
+}
+
+struct Peer {
+    frontend: Frontend,
+    calls: Arc<AtomicUsize>,
+    server: JoinHandle<()>,
+}
+
+impl Peer {
+    async fn start(id: u8, wire: Wire) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pin = member_header(&[id; 32]);
+        let expected = pin.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _ = http2::Builder::new(TokioExecutor::new())
+                .serve_connection(
+                    TokioIo::new(socket),
+                    service_fn(move |request: Request<Incoming>| {
+                        let count = count.clone();
+                        let expected = expected.clone();
+                        async move {
+                            assert_eq!(request.method(), Method::POST);
+                            assert_eq!(request.uri().path(), LIST);
+                            let mut pins = request.headers().get_all(REPLICA).iter();
+                            assert_eq!(pins.next(), Some(&expected));
+                            assert!(pins.next().is_none());
+                            let payload = Limited::new(request.into_body(), 1024)
+                                .collect()
+                                .await
+                                .unwrap()
+                                .to_bytes();
+                            assert_eq!(&payload[..], &[0; 5], "expected one empty cursor request");
+                            count.fetch_add(1, Relaxed);
+                            Ok::<_, Infallible>(response(id, wire))
+                        }
+                    }),
+                )
+                .await;
+        });
+        let endpoint = Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect_timeout(WAIT);
+        let mut frontend = Frontend::new(Owner::new(endpoint, addr.port()), false);
+        frontend.replica = Some(pin);
+        Self {
+            frontend,
+            calls,
+            server,
+        }
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn observe(middle: Wire) -> Result<Observation> {
+    let peers = [
+        Peer::start(1, Wire::Clean).await,
+        Peer::start(2, middle).await,
+        Peer::start(3, Wire::Clean).await,
+    ];
+    let frontends = peers.each_ref().map(|peer| peer.frontend.clone());
+    let page = timeout(WAIT, observed(&frontends, None, 32))
+        .await
+        .expect("observed page deadline");
+    assert_eq!(
+        peers.each_ref().map(|peer| peer.calls.load(Relaxed)),
+        [1; 3]
+    );
+    page
+}
+
+#[tokio::test]
+async fn generated_list_cas_uses_the_first_message_and_first_status() {
+    for (wire, code) in [
+        (Wire::ExtraMessage, Code::Ok),
+        (Wire::ConflictingTrailers(["0", "14"]), Code::Ok),
+        (Wire::ConflictingTrailers(["14", "0"]), Code::Unavailable),
+        (Wire::InitialStatus("14"), Code::Unavailable),
+    ] {
+        let peer = Peer::start(2, wire).await;
+        let mut client = MigrationClient::new(peer.frontend.unary_channel().unwrap());
+        let reply = timeout(WAIT, client.list_cas(ListRequest { after: Vec::new() }))
+            .await
+            .expect("generated client deadline");
+        if code == Code::Ok {
+            assert_eq!(reply.unwrap().into_inner(), row(2), "{wire:?}");
+        } else {
+            assert_eq!(reply.unwrap_err().code(), code, "{wire:?}");
+        }
+        assert_eq!(peer.calls.load(Relaxed), 1);
+    }
+}
+
+#[tokio::test]
+async fn observed_accepts_clean_pages_and_legitimate_trailers_only_unavailable() {
+    let page = observe(Wire::Clean).await.unwrap();
+    assert_eq!(page.available, [true; 3]);
+    assert_eq!(
+        page.rows,
+        [
+            ([1; 32], 41, [Some(true), Some(false), Some(false)]),
+            ([2; 32], 42, [Some(false), Some(true), Some(false)]),
+            ([3; 32], 43, [Some(false), Some(false), Some(true)]),
+        ]
+    );
+    assert!(!page.more);
+
+    let page = observe(Wire::Unavailable).await.unwrap();
+    assert_eq!(page.available, [true, false, true]);
+    assert_eq!(
+        page.rows,
+        [
+            ([1; 32], 41, [Some(true), None, Some(false)]),
+            ([3; 32], 43, [Some(false), None, Some(true)]),
+        ]
+    );
+    assert!(!page.more);
+}
+
+#[tokio::test]
+async fn observed_rejects_the_whole_page_on_ambiguous_completion() {
+    for wire in [
+        Wire::ExtraMessage,
+        Wire::ConflictingTrailers(["0", "14"]),
+        Wire::ConflictingTrailers(["14", "0"]),
+        Wire::InitialStatus("0"),
+        Wire::InitialStatus("14"),
+        Wire::LateUnavailable,
+    ] {
+        let error = match observe(wire).await {
+            Ok(page) => panic!("accepted malformed {wire:?}: {page:?}"),
+            Err(error) => error,
+        };
+        let status = error.downcast_ref::<Status>().expect("gRPC failure");
+        assert_eq!(status.code(), Code::DataLoss, "{wire:?}: {status}");
+    }
+}
