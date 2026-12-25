@@ -1,4 +1,4 @@
-//! Fail one redb sync without discarding writes already in the OS page cache.
+//! Inject redb I/O errors while retaining the ordinary file backend.
 use crate::store::Store;
 use redb::{
     Database, StorageBackend,
@@ -7,10 +7,10 @@ use redb::{
 use std::{
     fs::OpenOptions,
     io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -23,6 +23,8 @@ pub(super) enum Timing {
 #[derive(Debug, Default)]
 pub(super) struct Trigger {
     fault: Mutex<Option<(usize, Timing)>>,
+    write_after_payload: Mutex<Option<(PathBuf, u64)>>,
+    write_failed: AtomicBool,
     written: AtomicU64,
     syncs: AtomicU64,
 }
@@ -44,6 +46,14 @@ impl Trigger {
     pub(super) fn fired(&self) -> bool {
         matches!(*self.fault.lock().unwrap(), Some((0, _)))
     }
+
+    pub(super) fn arm_post_payload_write(&self, payload: &Path, end: u64) {
+        *self.write_after_payload.lock().unwrap() = Some((payload.to_path_buf(), end));
+    }
+
+    pub(super) fn write_failed(&self) -> bool {
+        self.write_failed.load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Debug)]
@@ -53,9 +63,13 @@ struct Backend {
 }
 
 pub(super) fn inject(store: &mut Store, dir: &Path) -> Arc<Trigger> {
+    inject_with_cache_size(store, dir, 16 << 20)
+}
+
+pub(super) fn inject_with_cache_size(store: &mut Store, dir: &Path, bytes: usize) -> Arc<Trigger> {
     // Release the index lock while retaining the segment lock and Store state.
     let mut builder = Database::builder();
-    builder.set_cache_size(16 << 20);
+    builder.set_cache_size(bytes);
     store.db = Arc::new(builder.create_with_backend(InMemoryBackend::new()).unwrap());
     let file = OpenOptions::new()
         .read(true)
@@ -88,6 +102,16 @@ impl StorageBackend for Backend {
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        {
+            let mut state = self.trigger.write_after_payload.lock().unwrap();
+            if let Some((path, end)) = state.as_ref()
+                && path.metadata()?.len() >= *end
+            {
+                *state = None;
+                self.trigger.write_failed.store(true, Ordering::Relaxed);
+                return Err(io::Error::other("injected redb write after payload sync"));
+            }
+        }
         self.file.write(offset, data)?;
         self.trigger
             .written

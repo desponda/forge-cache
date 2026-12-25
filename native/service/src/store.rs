@@ -145,22 +145,41 @@ impl Store {
         Ok(&self.db)
     }
 
-    /// Register a nonblocking signal for the first uncertain commit. The
-    /// callback runs under exclusive ownership, even if the caller disconnected.
+    /// Register a nonblocking restart signal for a failed index publication.
+    /// The callback runs under exclusive ownership, even if the caller disconnected.
     pub fn on_commit_failure(&mut self, signal: impl FnOnce() + Send + Sync + 'static) {
         self.on_commit_failure = Some(Box::new(signal));
+    }
+
+    fn fence_index(&mut self) {
+        self.uncertain = true;
+        if let Some(signal) = self.on_commit_failure.take() {
+            signal();
+        }
     }
 
     fn commit(&mut self, tx: redb::WriteTransaction) -> io::Result<()> {
         self.uncertain = true;
         if let Err(error) = tx.commit() {
-            if let Some(signal) = self.on_commit_failure.take() {
-                signal();
-            }
+            self.fence_index();
             return Err(Error::other(error));
         }
         self.uncertain = false;
         Ok(())
+    }
+
+    fn post_payload_index_error(&mut self, start: u64, error: redb::StorageError) -> Error {
+        // redb can write dirty pages while staging the chunk or usage rows.
+        // An I/O error there can disable the index before commit is called.
+        if self.payload.len() > start
+            && matches!(
+                error,
+                redb::StorageError::Io(_) | redb::StorageError::PreviousIo
+            )
+        {
+            self.fence_index();
+        }
+        Error::other(error)
     }
 
     pub fn open(dir: &Path, max_bytes: u64, max_objects: u64, max_parts: u64) -> io::Result<Self> {
@@ -520,9 +539,9 @@ impl Store {
                 start_end
             };
             for &(hash, part) in &missing {
-                chunks
-                    .insert(&hash, (offset, part.len() as u32))
-                    .map_err(Error::other)?;
+                if let Err(error) = chunks.insert(&hash, (offset, part.len() as u32)) {
+                    return Err(self.post_payload_index_error(start_end, error));
+                }
                 offset += part.len() as u64;
             }
             // Only new accepted manifests count. Repeated references matter,
@@ -559,7 +578,7 @@ impl Store {
             };
             usage
                 .insert(0, (parts, committed_end))
-                .map_err(Error::other)?;
+                .map_err(|error| self.post_payload_index_error(start_end, error))?;
         }
         // Existing unpublished bytes are already below start_end. An uncertain
         // commit must leave the count unavailable until another scan.
