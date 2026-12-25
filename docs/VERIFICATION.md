@@ -431,6 +431,52 @@ On Linux, run the [durable append fault target](DURABLE_FAULTS.md). Use a local 
 
 Every acknowledged upload must survive. The eight valid items in a single interrupted batch must be either all visible or all absent. Unacknowledged singletons may commit independently. File notifications can arrive after a commit. These tests cover process loss and cannot distinguish individual sync boundaries or establish power-loss safety.
 
+## Supervised local cluster
+
+Run from the repository root on Linux with procfs mounted, a
+disposable writable temp directory and the locked dependencies cached.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --locked --offline \
+  --manifest-path native/service/Cargo.toml --test local_cluster --test pinned_store
+CARGO_BUILD_JOBS=1 cargo test --locked --offline \
+  --manifest-path native/service/Cargo.toml --bin forge-service local_cluster::
+```
+
+Check that strict mode still stops the group after an owner exit. In
+two-ack mode, check exact CAS bytes and durable repair debt while the same
+router and both surviving owners remain up. A safe reopen restores only
+the failed owner and allows debt to drain. Missing or substituted files
+and repeat crashes within the 60-second budget leave the owner offline.
+Check that the launcher creates no replacement store and rejects a
+substituted index even with the expected member ID. Verify that early
+shutdown and a root change while waiting for replacement readiness both
+reap the tracked child. Router loss, root identity loss and a second
+simultaneous managed owner outage must stop the launcher. A cold
+launcher restart must refuse if any committed owner is unavailable.
+
+Run the ignored drill separately to exercise the real 60-second retry.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --locked --offline \
+  --manifest-path native/service/Cargo.toml --test local_cluster \
+  delayed_return::restored_owner_rejoins_after_delayed_retry_and_drains_debt \
+  -- --ignored --exact
+```
+
+The drill restores the original volume and checks that the replacement
+uses the original owner ID and files, verifies both prior and degraded
+write bytes, and waits for repair debt to drain while the router and
+surviving owners keep their process identities. These expectations cover
+one Linux host. See the [foreground runbook](LOCAL_CLUSTER.md).
+
+An ARM64 Linux guest run of the quickstart seeded eight 128 KiB blobs
+and checked every byte before and after a strict restart. The live append
+scanned eight objects, moved three and wrote nine destination copies.
+Both triples reported full health at generation two. The client verified
+the same eight objects after the append and again after a second strict
+restart. All six owners shared a physical host.
+
 ## Persistent volume recovery
 
 Run on Linux from the repository root. For the offline chart check, use
