@@ -163,6 +163,7 @@ impl Cluster {
 enum Role<'a> {
     Authority(Option<&'a [String]>),
     Edge(u16),
+    Following(u16),
 }
 
 pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), Box<dyn Error>> {
@@ -177,6 +178,10 @@ pub(crate) async fn current(dir: &str, port: u16) -> Result<(), Box<dyn Error>> 
 
 pub(crate) async fn edge(dir: &str, port: u16, authority: u16) -> Result<(), Box<dyn Error>> {
     launch(dir, port, Role::Edge(authority)).await
+}
+
+pub(crate) async fn follow(dir: &str, port: u16, authority: u16) -> Result<(), Box<dyn Error>> {
+    launch(dir, port, Role::Following(authority)).await
 }
 
 // Trusted local routing fence, never a credential. Include the directory
@@ -199,6 +204,27 @@ fn action_pin(
     Ok(format!("action-v1-{hash:x}"))
 }
 
+fn check_ports(
+    groups: &[Ports],
+    authority: u16,
+    listener: u16,
+    metrics_port: Option<u16>,
+) -> Result<(), Box<dyn Error>> {
+    if groups
+        .iter()
+        .flatten()
+        .any(|&p| p == listener || p == authority)
+    {
+        return Err("router or action authority overlaps storage member".into());
+    }
+    if let Some(bound) = metrics_port
+        && (bound == authority || groups.iter().flatten().any(|&p| p == bound))
+    {
+        return Err("router metrics cannot bind an owner port".into());
+    }
+    Ok(())
+}
+
 async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Error>> {
     let require_existing =
         crate::require_existing_store()? || matches!(role, Role::Authority(None));
@@ -215,7 +241,8 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         }
     }
     let local_verify = crate::local_verification()?;
-    if local_verify && matches!(role, Role::Edge(_)) {
+    let following = matches!(role, Role::Following(_));
+    if local_verify && !matches!(role, Role::Authority(_)) {
         return Err("local verification requires an owner or cluster authority".into());
     }
     let waves = match crate::limit("FORGE_CLUSTER_PARALLEL", 0)? {
@@ -252,21 +279,9 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         .map(TcpListener::local_addr)
         .transpose()?
         .map(|a| a.port());
-    let check_ports = |groups: &[Ports], authority: u16| -> Result<(), Box<dyn Error>> {
-        if groups
-            .iter()
-            .flatten()
-            .any(|&p| p == address.port() || p == authority)
-        {
-            return Err("router or action authority overlaps storage member".into());
-        }
-        if let Some(bound) = metrics_port
-            && (bound == authority || groups.iter().flatten().any(|&p| p == bound))
-        {
-            return Err("router metrics cannot bind an owner port".into());
-        }
-        Ok(())
-    };
+    let check_ports =
+        |groups: &[Ports], authority| check_ports(groups, authority, address.port(), metrics_port);
+    let mut lease = None;
     let (ports, membership, guard, authority_port) = match role {
         Role::Authority(Some(groups)) if !require_existing => {
             let requested = layout(groups, address.port())?;
@@ -284,7 +299,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
             if membership.ports(&ports)? != requested {
                 return Err("cluster groups differ from committed membership".into());
             }
-            (ports, membership, guard, address.port())
+            (ports, membership, Some(guard), address.port())
         }
         Role::Authority(groups) => {
             let guard = members::lock(root, true)?;
@@ -300,15 +315,27 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
             {
                 return Err("cluster groups differ from committed membership".into());
             }
-            (ports, membership, guard, address.port())
+            (ports, membership, Some(guard), address.port())
         }
-        Role::Edge(authority) => {
-            if (tolerate_one && !edge_repair) || authority == 0 || authority == address.port() {
+        Role::Edge(authority) | Role::Following(authority) => {
+            if following && edge_repair {
+                return Err("live edges delegate repair to the authority".into());
+            }
+            if (tolerate_one && !edge_repair && !following)
+                || authority == 0
+                || authority == address.port()
+            {
                 return Err(
                     "edge requires strict acknowledgements unless edge repair is enabled, and a separate action authority".into(),
                 );
             }
-            let guard = members::lock(root, true)?;
+            let guard = if following {
+                let (index, guard) = live::Follower::open(root)?;
+                lease = Some(index);
+                guard
+            } else {
+                Some(members::lock(root, true)?)
+            };
             let ports = read_layout(dir)?;
             let membership = members::Members::snapshot(root, &ports)?;
             check_ports(&membership.ports(&ports)?, authority)?;
@@ -321,6 +348,11 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         .ok_or("missing placement")?;
     let peers = membership.connect(&ports)?;
     let pin = action_pin(root, &ports, &membership, authority_port)?;
+    let follower_pin = if !edge_repair && !matches!(role, Role::Edge(_)) {
+        Some(live::follower_pin(root, authority_port, tolerate_one)?)
+    } else {
+        None
+    };
     let (notify, failed) = tokio::sync::oneshot::channel();
     let mut server = None;
     let mut debt = None;
@@ -341,12 +373,17 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
                 server = Some((endpoint, socket));
             }
             let recover = tolerate_one || !store.pending_repairs(None)?.is_empty();
-            let admission =
-                crate::incoming::AdmissionLayer::default().with_action_pin(Some(pin.parse()?));
+            let admission = crate::incoming::AdmissionLayer::default()
+                .with_action_pin(Some(pin.parse()?))
+                .with_follower_pin(follower_pin.as_deref().map(str::parse).transpose()?);
             (Authority::Local(Cache::new(store)), recover, admission)
         }
-        Role::Edge(_) => {
-            repair_status::confirm(root, &pin).await?;
+        Role::Edge(_) | Role::Following(_) => {
+            if following {
+                repair_status::confirm_route(root, &pin, follower_pin.as_deref()).await?;
+            } else {
+                repair_status::confirm(root, &pin).await?;
+            }
             if edge_repair {
                 let endpoint = edge_repair::Endpoint::new(pin.clone())?;
                 endpoint.send(debt_wire::Request::Probe).await?;
@@ -355,7 +392,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
             // Share the router's unary/body budget, including cancelled action RPCs.
             let authority = Frontend {
                 owner: connect_owner(authority_port)?,
-                replica: Some(pin.parse()?),
+                replica: Some(follower_pin.as_deref().unwrap_or(&pin).parse()?),
                 ..peers[0][0].clone()
             };
             (
@@ -386,6 +423,17 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         generation: membership.generation,
         fingerprint: repair_status::fingerprint(&membership, &ports)?,
         action_pin: pin,
+        follower_pin,
+        follower: lease.map(|index| {
+            Arc::new(live::Follower::new(
+                index,
+                ports.clone(),
+                membership.clone(),
+                authority_port,
+                address.port(),
+                metrics_port,
+            ))
+        }),
     });
     let mut growth = None;
     if matches!(role, Role::Authority(_)) {
@@ -402,8 +450,10 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         if let Err(error) = repair_status::start(root, &routes) {
             eprintln!("repair status listener unavailable ({error})");
         }
-        // The database lock now excludes offline operations. Edges have
-        // no database handle and must keep the shared lock through drain.
+    }
+    // Static edges retain their shared lock through drain. The authority
+    // owns the database lock. A live edge leases placement per direct read.
+    if !matches!(role, Role::Edge(_)) {
         drop(guard);
     }
     if shutdown.requested().await {

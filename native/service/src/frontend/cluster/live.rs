@@ -6,6 +6,9 @@ mod bridge;
 pub(super) use bridge::Bridge;
 mod control;
 mod copy;
+mod follow;
+mod lease;
+pub(super) use follow::{Follower, follower_pin};
 mod route;
 pub(crate) use control::grow_live;
 pub(super) use control::serve;
@@ -108,7 +111,7 @@ impl State {
         let base = self.base.clone();
         let (guard, mut next) = tokio::task::spawn_blocking(move || -> io::Result<_> {
             let load = || -> Result<_> {
-                let guard = members::lock(&root, false)?;
+                let guard = follow::exclusive(&root)?;
                 if read_layout(root.to_str().ok_or("invalid action path")?)? != base {
                     return Err("base layout changed".into());
                 }
@@ -165,6 +168,8 @@ impl State {
             generation: next.generation,
             fingerprint,
             action_pin,
+            follower_pin: current.follower_pin.clone(),
+            follower: None,
         });
         Ok(Plan {
             guard,

@@ -56,7 +56,11 @@ pub(in crate::frontend::cluster) fn try_intent(root: &Path) -> io::Result<File> 
 }
 
 impl LeaseIndex {
-    /// The caller already holds the shared lock while validating its route.
+    pub(super) fn root(&self) -> &Path {
+        &self.path
+    }
+
+    /// Callers must validate the snapshot or delegate if publication is busy.
     /// Keep the directory and both files open so their identities cannot be
     /// recycled while this route is live.
     pub(in crate::frontend::cluster) fn capture(root: &Path) -> io::Result<Self> {
