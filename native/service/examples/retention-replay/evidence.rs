@@ -256,7 +256,7 @@ fn writes(row: &Value, case: Case, elapsed: u64) -> Result<Map<String, Value>> {
     let mut success = Vec::new();
     let mut results = Vec::with_capacity(WRITES);
     let mut remaining = elapsed;
-    for wave in values.chunks_exact(4) {
+    for wave in values.as_chunks::<4>().0 {
         let mut longest = 0;
         for result in wave {
             let ok = result["ok"].as_bool().ok_or("missing write outcome")?;

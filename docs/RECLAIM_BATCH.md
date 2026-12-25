@@ -44,16 +44,19 @@ The batch fixture grows a 130-object source into a weighted six-owner cluster. I
 
 Use the release executable on the intended filesystem. The default runs one small-object pair. The optional pair count accepts 1 through 4, and the profile can be `small` or `shared`.
 
-    cargo build --locked --release --manifest-path native/service/Cargo.toml
+    cargo build --locked --release --manifest-path native/service/Cargo.toml \
+      --bin forge-service --example reclaim-replay
     service=native/service/target/release/forge-service
-    node scripts/native-reclaim-batch-load.mjs "$service" 4 small > reclaim-batch-small.jsonl
-    node scripts/native-reclaim-batch-load.mjs "$service" 4 shared > reclaim-batch-shared.jsonl
+    native/service/target/release/examples/reclaim-replay batch "$service" 4 small > reclaim-batch-small.jsonl
+    native/service/target/release/examples/reclaim-replay batch "$service" 4 shared > reclaim-batch-shared.jsonl
+
+Use one Rust driver build across measurements. Treat earlier JavaScript timings as historical because the client and process supervision changed.
 
 The two profiles preserve the synthetic input objects from the reclaim cost harness at `fefe543`. Each arm starts with fresh private stores and the same weighted 1:2 growth, action output closure, quotas, and seeded segment layout. The small source has 256 objects of 4 KiB. The shared source has 40 objects of 528,384 bytes with two references per object to the same 256 KiB chunk. Both have 16 historical manifests, split between an interior run and a tail run. Each arm reclaims one old owner. One-page apply uses eight victims per command. Batch apply uses limits of 64 victims and 16 pages so each complete workload fits in one exclusive open. The order alternates each pair, with only one cluster active at a time.
 
 A checked preview obtains the cursor scope outside the measurements. Before each apply pass, the harness measures a command with no rows and then a scan across the same retained suffix for both arms. The controls perform zero replica reads, source audits and victim commits. The small suffix crosses the 128-row page boundary and shows the elapsed cost of an extra command and store open while visiting the same rows. The shared suffix fits one page and gives a one-command comparison. The actual apply comparison includes the saved opens, the saved audit, and the effect of different transaction and cache lifetimes. The scan control helps interpret that difference without attributing the remaining wall time to one component. All commands see warm caches.
 
-The script checks exact victim order and cursors, exact inventories on every owner before and after maintenance, positive and negative payload reads at each restarted owner, and the routed action files, stdout dependency, and exit code. It checks that apply preserves the entire source segment and that membership and placement files stay byte-for-byte identical. Both arms must recover 65,536 bytes of segment length through separate trim and compaction and return identical verified evidence. In the shared profile, the surviving references still keep the common 256 KiB chunk.
+The driver checks exact victim order and cursors, exact inventories on every owner before and after maintenance, positive and negative payload reads at each restarted owner, and the routed action files, stdout dependency, and exit code. It checks that apply preserves the entire source segment and that membership and placement files stay byte-for-byte identical. Both arms must recover 65,536 bytes of segment length through separate trim and compaction and return identical verified evidence. In the shared profile, the surviving references still keep the common 256 KiB chunk.
 
 Output is one JSONL object per completed pair with the binary hash, host metadata, invocation timings, scan controls, source audits, and verified inventory. The legacy command's audit count is inferred from its nonempty victim invocations. The batch command reports its count and the driver checks it. Modeled audit bytes use the number of remaining source objects and their logical size. They exclude target verification, per-victim rereads, and device I/O. Segment and index file lengths and allocated blocks are sampled before apply, after apply, after trim, and after compaction. Compare both files when assessing reclaimed allocation. The byte counts do not measure device writes or guarantee immediately reusable volume space.
 

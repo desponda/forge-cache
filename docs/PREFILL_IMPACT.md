@@ -1,14 +1,17 @@
 # Foreground read impact during live prefill
 
-This paired fixture measures single-host contention between CAS reads and [live prefill](VERIFICATION.md#live-prefill). It also checks that stopped reconciliation catches new writes behind a saved cursor. Run on Linux with Node 24 from the repository root.
+This paired fixture measures single-host contention between CAS reads and [live prefill](VERIFICATION.md#live-prefill). It also checks that stopped reconciliation catches new writes behind a saved cursor. Run on Linux from the repository root.
 
 ```sh
-npm ci
-cargo build --locked --release --manifest-path native/service/Cargo.toml
-node scripts/native-prefill-impact.mjs native/service/target/release/forge-service
+cargo build --locked --release --manifest-path native/service/Cargo.toml \
+  --bin forge-service --example prefill-replay
+bin=native/service/target/release
+timeout -k 5 240 "$bin/examples/prefill-replay" "$bin/forge-service"
 ```
 
 One invocation emits one JSON row with workload `native-prefill-impact-v1`. Stores are disposable private directories under `TMPDIR`. Use the same build, host, filesystem and client configuration across runs. Record those details with the raw rows. Compare paired changes and their range over repeated invocations. The fixture always runs the baseline first, so cache warmth and run order can affect the comparison.
+
+Use one driver revision for both sides of a timing comparison. The Rust driver retains the original corpus and cursor assertions. Tonic and Tokio now handle foreground calls and deadlines. The process monitor polls for exit every 10 ms, which can affect command durations. Treat earlier JavaScript timing results as historical.
 
 ## Read windows
 

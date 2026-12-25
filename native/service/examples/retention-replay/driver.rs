@@ -130,11 +130,14 @@ async fn upload(
     let start = Instant::now();
     // A wire success is counted before decoding its individual CAS outcome.
     let response = client.update(blob).await?;
-    let ns = nanos(start.elapsed());
+    let reply = start.elapsed();
     let mut stamp = window.get();
     stamp.replies += 1;
     window.set(stamp);
     let ok = wire::write_outcome(response, blob, require_ok)?;
+    // Churn includes the checked singleton result in its sample. The
+    // concurrent pressure profiles stop at transport completion.
+    let ns = nanos(if require_ok { start.elapsed() } else { reply });
     Ok(Write { ok, ns })
 }
 
@@ -150,7 +153,7 @@ async fn write_all(
             results.push(upload(client, blob, window, true).await?);
         }
     } else {
-        for wave in blobs.chunks_exact(4) {
+        for wave in blobs.as_chunks::<4>().0 {
             let (a, b, c, d) = tokio::try_join!(
                 upload(client, &wave[0], window, false),
                 upload(client, &wave[1], window, false),
@@ -235,7 +238,7 @@ async fn audit(
         Vec::new()
     } else {
         let mut hits = Vec::new();
-        for (group, chunk) in blobs.chunks_exact(4).enumerate() {
+        for (group, chunk) in blobs.as_chunks::<4>().0.iter().enumerate() {
             for (index, found) in client
                 .read(&chunk.iter().collect::<Vec<_>>())
                 .await?
@@ -274,6 +277,15 @@ async fn audit(
 }
 
 fn counters(body: &str) -> Result<Map<String, Value>> {
+    // A new retention outcome must not vanish when projecting named
+    // samples into evidence. Each of the expected names occurs once.
+    require(
+        body.lines()
+            .filter(|line| line.starts_with("forge_cache_retention_"))
+            .count()
+            == NAMES.len(),
+        "unexpected retention counter set",
+    )?;
     NAMES
         .into_iter()
         .map(|key| {
@@ -295,6 +307,26 @@ fn counters(body: &str) -> Result<Map<String, Value>> {
             Ok((key.to_owned(), json!(value.parse::<u64>()?)))
         })
         .collect()
+}
+
+#[test]
+fn retention_samples_cannot_disappear_before_evidence_validation() {
+    let sample = NAMES
+        .map(|name| match name {
+            "inspections" | "candidates" | "rotations" => {
+                format!("forge_cache_retention_{name}_total 0\n")
+            }
+            _ => format!("forge_cache_retention_items_total{{outcome=\"{name}\"}} 0\n"),
+        })
+        .concat();
+    assert_eq!(counters(&sample).unwrap().len(), NAMES.len());
+    for extra in [
+        "forge_cache_retention_items_total{outcome=\"io_error\"} 1",
+        "forge_cache_retention_retries_total 3",
+        "forge_cache_retention_items_total{outcome=\"invalid\"} 0",
+    ] {
+        assert!(counters(&format!("{sample}{extra}")).is_err(), "{extra}");
+    }
 }
 
 fn upload_counters(body: &str) -> Vec<&str> {

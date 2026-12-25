@@ -67,6 +67,7 @@ jobs:
           cargo build --locked
           cargo test --locked --offline --example bazel-evidence --example ram-load \
             --example replica-reads --example retention-replay --example retention-model \
+            --example prefill-replay --example reclaim-replay \
             --example writer-wait-replay --example streamed-owner-cost --example large-trials \
             --example forge-verify --example image-contract --example dependency-check
           cargo run --locked --offline --example dependency-check -- Cargo.toml

@@ -43,7 +43,12 @@ fn permute(state: &mut [u64; 25]) {
             let delta = parity[(x + 4) % 5] ^ parity[(x + 1) % 5].rotate_left(1);
             rotated[y + 5 * ((2 * x + 3 * y) % 5)] = (word ^ delta).rotate_left(ROTATE[index]);
         }
-        for (row, source) in state.chunks_exact_mut(5).zip(rotated.chunks_exact(5)) {
+        for (row, source) in state
+            .as_chunks_mut::<5>()
+            .0
+            .iter_mut()
+            .zip(rotated.as_chunks::<5>().0)
+        {
             for (x, word) in row.iter_mut().enumerate() {
                 *word = source[x] ^ (!source[(x + 1) % 5] & source[(x + 2) % 5]);
             }
@@ -59,8 +64,8 @@ pub(super) fn digest(label: &[u8]) -> Vec<u8> {
     block[label.len()] = 0x1f;
     block[RATE - 1] |= 0x80;
     let mut state = [0; 25];
-    for (lane, bytes) in state.iter_mut().zip(block.chunks_exact(8)) {
-        *lane = u64::from_le_bytes(bytes.try_into().unwrap());
+    for (lane, bytes) in state.iter_mut().zip(block.as_chunks::<8>().0) {
+        *lane = u64::from_le_bytes(*bytes);
     }
     let mut result = vec![0; OBJECT_BYTES];
     for chunk in result.chunks_mut(RATE) {

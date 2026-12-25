@@ -3,12 +3,13 @@ mod fixture;
 #[allow(dead_code)]
 #[path = "../prefill-load/oracle.rs"]
 mod oracle;
+#[allow(dead_code)]
 #[path = "../growth-load/process.rs"]
 mod process;
 #[path = "traffic.rs"]
 mod traffic;
 
-#[allow(clippy::doc_lazy_continuation)]
+#[allow(dead_code, clippy::doc_lazy_continuation)]
 pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/api.rs"));
 }
@@ -235,7 +236,12 @@ async fn measure(binary: PathBuf) -> Result<Value> {
         owners.push(owner);
         ports.push(port);
     }
-    let mut groups = ports.chunks_exact(3).map(triple).collect::<Vec<_>>();
+    let mut groups = ports
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|group| triple(group))
+        .collect::<Vec<_>>();
     let (router, port) = lab.router(0, &groups).await?;
     let seed = fixture.groups.iter().flatten().collect::<Vec<_>>();
     let mut client = traffic::client(port);

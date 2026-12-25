@@ -4,11 +4,13 @@ This paired benchmark compares a victim budget of one with a budget of eight und
 
 ## Run
 
-Use Node 24 and the Linux release binary. Run from the repository root. Set `TMPDIR` to a disposable directory on the filesystem under test.
+Build the Rust driver and Linux release binary. Run from the repository root. Set `TMPDIR` to a disposable directory on the filesystem under test.
 
-    npm ci --ignore-scripts
-    cargo build --locked --release --manifest-path native/service/Cargo.toml
-    node scripts/native-reclaim-load.mjs native/service/target/release/forge-service 4 > reclaim-cost.jsonl
+    cargo build --locked --release --manifest-path native/service/Cargo.toml \
+      --bin forge-service --example reclaim-replay
+    native/service/target/release/examples/reclaim-replay single native/service/target/release/forge-service 4 > reclaim-cost.jsonl
+
+Use the same driver build for both arms. Earlier JavaScript timings are historical because the process monitor and the client library changed.
 
 The default is one pair. The optional argument accepts one to four pairs, with order 1 then 8 in odd pairs and 8 then 1 in even pairs. Each trial builds its own stores and performs weighted growth. Only one cluster runs at a time. Each owner has a 16 MiB payload quota, 1,024 object slots and 4,096 part slots. The fixture uses synthetic bytes and private loopback listeners, at most seven live service processes, bounded RPC and command deadlines, and fresh temporary directories. There is no cache flush between phases. Setup, reads for verification, the no-victim control, trim and compaction are outside the timed apply pass.
 
@@ -37,7 +39,7 @@ One ARM64 Linux release pair at `3a680b7` on memory-backed storage took 1,355 ms
 
 Run the opt-in profile with the same binary. The default shared-chunk workload above remains unchanged.
 
-    node scripts/native-reclaim-load.mjs native/service/target/release/forge-service 3 small > reclaim-small-cost.jsonl
+    native/service/target/release/examples/reclaim-replay single native/service/target/release/forge-service 3 small > reclaim-small-cost.jsonl
 
 The small profile seeds 256 distinct 4,096-byte objects per old owner, with 16 historical copies to remove. It uses the same 1:2 append, storage limits, interior and tail victim layout, trim and compaction checks, and post-restart verification. An independently ranked digest range contains the 16 moving keys and 64 retained keys. The remaining 176 retained keys sort after every moving key. This provides an all-retained suffix large enough to match any victim page without changing the source or its row count.
 
