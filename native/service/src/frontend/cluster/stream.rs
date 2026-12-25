@@ -524,11 +524,10 @@ impl ByteStream for Cluster {
         let request = request.into_inner();
         let (key, size) = resource(&request.resource_name, true)?;
         if let Some(catalog) = self.catalog() {
+            // A receipt gates visibility. An offline eviction can remove a
+            // physical copy without changing any pinned owner identity.
+            // Require the same current owner status as a strict upload.
             catalog.require(&[(key, size)]).await?;
-            return Ok(Response::new(QueryWriteStatusResponse {
-                committed_size: size as i64,
-                complete: true,
-            }));
         }
         let group = self.shard(&key);
         if let Some(target) = self.destination()

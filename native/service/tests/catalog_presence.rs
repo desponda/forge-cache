@@ -5,6 +5,8 @@
 #[allow(dead_code)]
 mod support;
 
+#[path = "catalog_presence/owner_status.rs"]
+mod owner_status;
 #[path = "catalog_presence/upload_lifetime.rs"]
 mod upload_lifetime;
 
@@ -281,6 +283,7 @@ struct MetadataFixture {
     ready: Transaction,
     probe: Transaction,
     usage: Vec<u8>,
+    published_probe: Option<Row>,
     uploads: Option<upload_lifetime::Publications>,
 }
 
@@ -301,6 +304,11 @@ impl Endpoint for Catalog {
             return Err(error);
         }
         let mut responses = Vec::new();
+        let revision = self
+            .1
+            .published_probe
+            .as_ref()
+            .map_or(1, |row| row.revision);
         if request == self.1.bootstrap {
             responses.push(ReadReply {
                 range: Some(RangeReply {
@@ -321,10 +329,15 @@ impl Endpoint for Catalog {
                 .as_ref()
                 .is_some_and(|uploads| uploads.is_unpublished_read(&request))
         {
+            let receipt = self
+                .1
+                .published_probe
+                .as_ref()
+                .filter(|_| request == self.1.probe);
             responses.push(ReadReply {
                 range: Some(RangeReply {
-                    rows: vec![],
-                    count: 0,
+                    rows: receipt.cloned().into_iter().collect(),
+                    count: i64::from(receipt.is_some()),
                 }),
             });
         } else if request != self.1.ready {
@@ -337,15 +350,18 @@ impl Endpoint for Catalog {
                 rows: vec![Row {
                     key: USAGE.to_vec(),
                     created: 1,
-                    revision: 1,
-                    version: 1,
+                    revision,
+                    version: revision,
                     value: self.1.usage.clone(),
                 }],
                 count: 1,
             }),
         });
         Ok(TransactionReply {
-            header: Some(header(self.0)),
+            header: Some(Header {
+                revision,
+                ..header(self.0)
+            }),
             applied: true,
             responses,
         })
@@ -397,6 +413,7 @@ fn catalog_fixture(config: Vec<u8>) -> MetadataFixture {
         ready,
         probe,
         usage: seal(USAGE, &[0; 24]),
+        published_probe: None,
         uploads: None,
     }
 }
@@ -521,7 +538,7 @@ fn refused(phase: &str, result: Result<Digests, Status>) {
 
 struct MetadataLab {
     config: PathBuf,
-    first_voter: SocketAddrV4,
+    voters: [SocketAddrV4; 3],
     fixture: Arc<MetadataFixture>,
     tasks: JoinSet<()>,
 }
@@ -555,7 +572,7 @@ async fn start_metadata(
     }
     MetadataLab {
         config,
-        first_voter: SocketAddrV4::new(Ipv4Addr::LOCALHOST, voters[0]),
+        voters: voters.map(|port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
         fixture,
         tasks,
     }
@@ -622,7 +639,7 @@ async fn catalog_readiness_requires_two_available_pinned_owners() {
     let three_down = probe(&router).await;
 
     let reply =
-        unary::<_, TransactionReply>(metadata.first_voter, TXN, metadata.fixture.probe.clone())
+        unary::<_, TransactionReply>(metadata.voters[0], TXN, metadata.fixture.probe.clone())
             .await
             .expect("metadata remained healthy")
             .into_inner();

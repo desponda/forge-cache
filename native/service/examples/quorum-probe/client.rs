@@ -585,12 +585,7 @@ impl Client {
         // statuses. A top-level RPC error cannot witness this read path.
         refused_read_items(self.batch_read_reply(&blobs).await??, blobs)?;
         for blob in blobs {
-            // This is a historical publication receipt, independent of the
-            // current reachability of the payload owners.
-            let status = self.query(blob.upload()).await??;
-            if !status.complete || status.committed_size != blob.digest.size_bytes {
-                return Err(failure("committed upload lost its exact receipt").into());
-            }
+            expect_owner_refusal("QueryWriteStatus", self.query(blob.upload()).await?)?;
             expect_owner_refusal("ByteStream.Read", self.read_reply(blob, 0, 0, &[]).await?)?;
         }
         expect_error(

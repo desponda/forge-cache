@@ -51,12 +51,12 @@ status or `FAILED_PRECONDITION` for its unpublished output closure.
 `owner-outage` requires retryable errors from FindMissingBlobs, GetActionResult,
 and a changed UpdateActionResult under the original action key. All three
 blob resubmissions must fail. BatchReadBlobs and each full ByteStream read
-must fail without any payload bytes. QueryWriteStatus must return the exact
-committed size for each historical receipt and `NOT_FOUND` for the unpublished
-companion stream upload. A completed upload records durable publication at
-write time. Current availability is checked separately by the read probes.
+must fail without any payload bytes. QueryWriteStatus requires the original
+publication and confirmation from all three owners. It must return a
+retryable owner failure for each published blob during the outage and
+`NOT_FOUND` for the unpublished companion stream upload.
 For two records the receipt counts two refused action reads, two refused
-action replacements, six refused blob writes, two retryable presence
+action replacements, six refused blob writes, eight retryable presence
 probes, and zero verified records or bytes. Run `missing` on the companion
 range and `verify` on the original record range after strict owner reopen.
 

@@ -76,17 +76,18 @@ pub(super) struct Publications {
 impl Publications {
     fn new(
         objects: &[Object; SLOTS],
-        ready: &Transaction,
-        config_fingerprint: &[u8],
+        fixture: &MetadataFixture,
         pauses: mpsc::Sender<Pause>,
     ) -> Self {
+        let config_fingerprint = Sha256::digest(&fixture.config);
         let reads = objects.each_ref().map(|object| {
-            let mut read = ready.clone();
+            let mut read = fixture.ready.clone();
             read.success.insert(0, get(&object.key));
             read
         });
         let writes = objects.each_ref().map(|object| {
-            let mut comparisons = ready.comparisons.clone();
+            let mut comparisons = fixture.bootstrap.comparisons.clone();
+            comparisons.extend(fixture.ready.comparisons.clone());
             comparisons.push(
                 Revision {
                     target: 2,
@@ -109,7 +110,7 @@ impl Publications {
             usage[7] = 1;
             Transaction {
                 comparisons,
-                success: vec![put(&object.key, config_fingerprint), put(USAGE, &usage)],
+                success: vec![put(&object.key, &config_fingerprint), put(USAGE, &usage)],
                 failure: vec![],
             }
         });
@@ -258,14 +259,8 @@ async fn blocked_catalog_publications_leave_the_transfer_pool_available() {
     let objects = std::array::from_fn(Object::new);
     let (sender, mut pauses) = mpsc::channel(SLOTS);
     let mut metadata = start_metadata(&root, ports, [first, second, third], |bytes| {
-        let fingerprint = Sha256::digest(&bytes);
         let mut fixture = catalog_fixture(bytes);
-        fixture.uploads = Some(Publications::new(
-            &objects,
-            &fixture.ready,
-            &fingerprint,
-            sender,
-        ));
+        fixture.uploads = Some(Publications::new(&objects, &fixture, sender));
         fixture
     })
     .await;

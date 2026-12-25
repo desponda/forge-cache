@@ -95,7 +95,7 @@ fn exact_forge_and_probe_commands() {
 #[test]
 fn owner_outage_receipt_requires_every_refusal() {
     const OUTAGE: &str = concat!(
-        r#"{"count":2,"first":0,"missing_records":0,"mode":"owner-outage","port":3214,"refused_action_reads":2,"refused_action_updates":2,"refused_blob_writes":6,"refused_first":0,"retryable_presence_probes":2,"schema":"forge-quorum-probe-v1","verified_bytes":0,"verified_records":0}"#,
+        r#"{"count":2,"first":0,"missing_records":0,"mode":"owner-outage","port":3214,"refused_action_reads":2,"refused_action_updates":2,"refused_blob_writes":6,"refused_first":0,"retryable_presence_probes":8,"schema":"forge-quorum-probe-v1","verified_bytes":0,"verified_records":0}"#,
         "\n"
     );
     let check = |receipt: &str| Probe::OwnerOutage.receipt(receipt.as_bytes(), 3214, 0, 2);

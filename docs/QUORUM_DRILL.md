@@ -68,7 +68,7 @@ the probe fails the drill. [Probe modes and receipt contract](../native/service/
 | Router replacement | A new router A verifies all 24 acknowledged records while `m1` remains stopped. |
 | Two voters stopped, then restored | Router A observes refusal for fresh IDs 24–27. After `m1` and `m2` reopen, all three voters pass health and router B verifies definitive absence of IDs 24–27 and exact records for IDs 0–23. |
 | One payload owner stopped | Router A verifies IDs 0–23 and observes refusal of new writes to their companion range starting at 2147483648. |
-| All payload owners stopped, cold variant | With all three voters healthy, `owner-outage` on IDs 0–1 requires zero verified bytes, refused action reads and replacements, refused blob resubmissions and retryable presence failures. The probe checks that reads emit zero payload bytes and existing upload receipts still report their committed sizes. |
+| All payload owners stopped, cold variant | With all three voters healthy, `owner-outage` on IDs 0–1 requires zero verified bytes, refused action reads and replacements, refused blob resubmissions and eight retryable presence failures. Two missing-blob queries and all six published upload queries must report an owner failure. Unpublished upload queries must still miss. |
 | Cold process reopen, cold variant | After all previous children are reaped, the controller reopens the same voter and owner directories on their prior ports. It verifies the unchanged config bytes and owner directory, index and payload file identities. Both routers check the full 24-record companion range is missing and verify all 24 original records. |
 
 ```text

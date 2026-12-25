@@ -49,10 +49,10 @@ After the one-owner trial, the controller kills and reaps the other two
 owners and checks all three etcd members for health. While every owner is
 down, `owner-outage` checks acknowledged IDs 0 and 1. Its receipt requires
 two refused action reads, two refused action replacements, six refused
-blob resubmissions, two retryable presence failures, and zero verified
+blob resubmissions, eight retryable presence failures, and zero verified
 records or bytes. Inside the probe, BatchReadBlobs and ByteStream.Read must
-emit zero payload bytes, all six existing upload receipts must retain their
-exact committed sizes, and both unpublished companion uploads must return
+emit zero payload bytes, all six published upload queries must return a
+retryable owner failure, and both unpublished companion uploads must return
 `NOT_FOUND`.
 
 The controller then kills and reaps both routers and all three etcd members

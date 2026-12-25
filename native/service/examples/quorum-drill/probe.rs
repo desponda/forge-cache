@@ -52,7 +52,7 @@ impl Probe {
         };
         let retryable_range = match self {
             Self::ReadOnly => 0..=4 * count,
-            Self::OwnerOutage => count..=count,
+            Self::OwnerOutage => 4 * count..=4 * count,
             _ => 0..=0,
         };
         let retryable = actual["retryable_presence_probes"]

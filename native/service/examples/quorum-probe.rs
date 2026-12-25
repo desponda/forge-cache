@@ -271,7 +271,8 @@ async fn check_record(
             evidence.refused_blob_writes += 3;
             evidence.refused_action_updates += 1;
             evidence.refused_action_reads += 1;
-            evidence.retryable_presence_probes += 1;
+            // One missing-blob lookup and three exact upload queries.
+            evidence.retryable_presence_probes += 4;
             return Ok(());
         }
         Mode::Verify | Mode::ReadOnly | Mode::OwnerAudit => (),
