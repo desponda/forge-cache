@@ -34,3 +34,8 @@ Rust 1.101.0 release build `a81b5639b1cb27c14957224b62264b5230005587` ran on an 
 | Owner-local | 135,022,376 (135,013,758–135,032,039) | 25 (24–26) | 113 (112–116) | 4288.5, 4282.0, 4282.4, 4271.2, 4284.5 |
 
 Owner-local verification cut median RX by 50.0% and median authority CPU by 56.1%. Both modes reached zero on the fifth status sample in every full trial. These timings leave any change below the status polling interval unresolved.
+
+An independent five-pair rerun on the same VM configuration measured
+median RX of 270,035,208 versus 135,034,930 bytes and median authority
+CPU of 59 versus 22 ticks. See [foreground pressure](REJOIN_PRESSURE.md#verification-mode-under-load)
+for the latency comparison during paced uploads.

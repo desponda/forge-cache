@@ -29,7 +29,8 @@ use tokio::{
 use traffic::{BYTES, Blob, LANES, SEED};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const USAGE: &str = "rejoin-load FORGE_SERVICE [--quick | --isolation | --pressure]";
+const USAGE: &str =
+    "rejoin-load FORGE_SERVICE [--quick | --isolation | --pressure | --pressure-local]";
 const OWNER_COUNT: usize = 6;
 const RETURNING_OWNER: usize = 0;
 const SECOND_RETURNING_OWNER: usize = 3;
@@ -68,8 +69,17 @@ fn enable_repair(command: &mut Command) {
         .env("FORGE_EDGE_REPAIR", "1");
 }
 
-async fn owner(binary: &Path, root: &Arc<TrialDir>, store: &Path, port: u16) -> Result<Node> {
+async fn owner(
+    binary: &Path,
+    root: &Arc<TrialDir>,
+    store: &Path,
+    port: u16,
+    local_verify: bool,
+) -> Result<Node> {
     let mut command = command(binary, &root.0);
+    if local_verify {
+        command.env("FORGE_LOCAL_VERIFY", "1");
+    }
     command.arg(store).arg(port.to_string());
     let node = start(command, root, "storage owner").await?;
     if port != 0 && node.address.port() != port {
@@ -240,7 +250,7 @@ struct Trial {
 }
 
 impl Trial {
-    async fn start(binary: &Path, observe_metrics: bool) -> Result<Self> {
+    async fn start(binary: &Path, observe_metrics: bool, local_verify: bool) -> Result<Self> {
         let root = Arc::new(TrialDir::new()?);
         let actions = root.0.join("authority");
         fs::create_dir(&actions)?;
@@ -248,10 +258,13 @@ impl Trial {
         let mut owners = Vec::with_capacity(OWNER_COUNT);
         for store in &paths {
             fs::create_dir(store)?;
-            owners.push(Some(owner(binary, &root, store, 0).await?));
+            owners.push(Some(owner(binary, &root, store, 0, local_verify).await?));
         }
         let mut launch = command(binary, &root.0);
         enable_repair(&mut launch);
+        if local_verify {
+            launch.env("FORGE_LOCAL_VERIFY", "1");
+        }
         launch
             .arg("cluster")
             .arg(&actions)
@@ -323,7 +336,7 @@ async fn run(binary: &Path, calls: usize) -> Result<()> {
         authority,
         edges,
         ..
-    } = Trial::start(binary, false).await?;
+    } = Trial::start(binary, false, false).await?;
     let clients = warmed_clients(&edges, &dataset[0][..2]).await?;
 
     let healthy = timeout(PHASE_LIMIT, traffic::measure(&clients, &dataset[0])).await??;
@@ -357,7 +370,7 @@ async fn run(binary: &Path, calls: usize) -> Result<()> {
 
     let restart_started = Instant::now();
     let restart = async {
-        let node = owner(binary, &root, &paths[RETURNING_OWNER], restart_port).await?;
+        let node = owner(binary, &root, &paths[RETURNING_OWNER], restart_port, false).await?;
         Ok::<_, Box<dyn std::error::Error>>((node, Instant::now()))
     };
     let writing = timeout(PHASE_LIMIT, traffic::measure(&clients, &dataset[2]));
@@ -495,7 +508,7 @@ async fn run_isolation(binary: &Path) -> Result<()> {
         authority,
         edges,
         metrics,
-    } = Trial::start(binary, true).await?;
+    } = Trial::start(binary, true, false).await?;
     let address = metrics.ok_or("missing authority metrics address")?;
     let clients = warmed_clients(&edges, &blobs[..2]).await?;
     let mut ports = [0; 2];
@@ -524,8 +537,16 @@ async fn run_isolation(binary: &Path) -> Result<()> {
     if before.completed != [0, 0] {
         return Err("repair completed while both members were offline".into());
     }
-    owners[SECOND_RETURNING_OWNER] =
-        Some(owner(binary, &root, &paths[SECOND_RETURNING_OWNER], ports[1]).await?);
+    owners[SECOND_RETURNING_OWNER] = Some(
+        owner(
+            binary,
+            &root,
+            &paths[SECOND_RETURNING_OWNER],
+            ports[1],
+            false,
+        )
+        .await?,
+    );
     let ready = Instant::now();
     let (drained, at_drain) = timeout(REPAIR_LIMIT, async {
         loop {
@@ -546,7 +567,8 @@ async fn run_isolation(binary: &Path) -> Result<()> {
         .checked_sub(before.failed[0])
         .ok_or("blocked-group failure counter regressed")?;
 
-    owners[RETURNING_OWNER] = Some(owner(binary, &root, &paths[RETURNING_OWNER], ports[0]).await?);
+    owners[RETURNING_OWNER] =
+        Some(owner(binary, &root, &paths[RETURNING_OWNER], ports[0], false).await?);
     await_drain(binary, &root.0, &actions, REPAIR_LIMIT).await?;
     let copies = timeout(VERIFY_LIMIT, verify(&owners, blobs)).await??;
     stop_trial(edges, authority, owners).await?;
@@ -566,7 +588,7 @@ async fn run_isolation(binary: &Path) -> Result<()> {
 enum Profile {
     Traffic(usize),
     Isolation,
-    Pressure,
+    Pressure { local_verify: bool },
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -580,7 +602,15 @@ pub async fn main() -> Result<()> {
         [binary] => (binary, Profile::Traffic(32)),
         [binary, quick] if quick == "--quick" => (binary, Profile::Traffic(8)),
         [binary, isolation] if isolation == "--isolation" => (binary, Profile::Isolation),
-        [binary, pressure] if pressure == "--pressure" => (binary, Profile::Pressure),
+        [binary, pressure] if pressure == "--pressure" => (
+            binary,
+            Profile::Pressure {
+                local_verify: false,
+            },
+        ),
+        [binary, pressure] if pressure == "--pressure-local" => {
+            (binary, Profile::Pressure { local_verify: true })
+        }
         _ => return Err(USAGE.into()),
     };
     let binary = PathBuf::from(binary).canonicalize()?;
@@ -596,7 +626,7 @@ pub async fn main() -> Result<()> {
             match profile {
                 Profile::Traffic(calls) => run(&binary, calls).await,
                 Profile::Isolation => run_isolation(&binary).await,
-                Profile::Pressure => pressure::run(&binary).await,
+                Profile::Pressure { local_verify } => pressure::run(&binary, local_verify).await,
             }
         }) => result.map_err(|_| "rejoin-load run deadline exceeded")?,
     }

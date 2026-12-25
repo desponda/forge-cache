@@ -6,6 +6,8 @@ The [static cluster experiment](decisions/0007-sharded-mirrors.md) checks proces
 
 ## Data contract
 
+With [owner-local checks](decisions/0011-owner-verification.md#automatic-repair), enable owners before the authority and reverse the order for rollback. Monitor pending age during the transition. A missing verifier can delay completion even after a successful write. Compare owner CPU, device reads and foreground latency alongside [repair traffic](REPAIR_COST.md).
+
 Exercise [foreground repair](REJOIN_PRESSURE.md) with two and three occupied router slots. Record transfer deferrals, oldest pending age, write p99, verified throughput, outstanding bytes and physical device writes while owners rejoin. A finite run draining after traffic stops cannot establish a sustained recovery rate.
 
 For [repair completion](decisions/0013-repair-completion.md), test interrupted commits, queue saturation, stalled members and actual disk writes. Count completed obligations only after the index commit. Measure delay to recover usable backlog capacity under sustained churn.
