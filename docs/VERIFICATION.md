@@ -222,6 +222,10 @@ On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo
 
 On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --bin forge-service --test recovery_progress --example rejoin-load` before the [repair isolation comparison](REJOIN_ISOLATION.md). Confirm the exact remaining digests and lengths across router restarts.
 
+Use the [scrub checks](SCRUB.md#verification) to verify the exact busy-owner
+retry, unchanged peer cursors and single-attempt reconciliation. Keep the
+quota-limited repair worker live while checking the partial inventory.
+
 Run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --lib --test rejoin_concurrent --test edge_debt_batch --test edge_debt_live --test outage_scrub --example rejoin-load -- --show-output` on Linux. Check the completion test output for index write bytes and sync calls. Follow the [restart load procedure](REJOIN_LOAD.md) to measure acknowledgement rates and inspect all assigned copies.
 
 On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test edge_debt_batch --test edge_debt_live --test edge_lifecycle --bin forge-service`. Verify exact repair entries after authority restart, separate groups, duplicate batch items, degraded upload status and repair completion. Exercise the [rollout order](EDGE.md#degraded-writes-during-owner-restarts) before enabling the local option.
