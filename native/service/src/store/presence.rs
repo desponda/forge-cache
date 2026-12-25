@@ -1,0 +1,149 @@
+use super::{Key, OBJECT_LIMIT, OBJECTS, Store, digest};
+use redb::ReadOnlyTable;
+use std::io::{self, Error};
+use std::marker::PhantomData;
+
+/// A metadata view for repeated presence checks during one immutable store borrow.
+pub struct PresenceIndex<'store> {
+    objects: ReadOnlyTable<&'static Key, (u32, &'static [u8])>,
+    // The table owns its redb snapshot. Keep the Store borrowed while it lives.
+    store: PhantomData<&'store Store>,
+}
+
+fn immediate_presence(key: &Key, size: u64) -> Option<bool> {
+    if size == 0 {
+        return Some(*key == digest(&[]));
+    }
+    (size > OBJECT_LIMIT as u64).then_some(false)
+}
+
+impl PresenceIndex<'_> {
+    /// Check the indexed size. A successful get separately verifies content.
+    pub fn contains(&self, key: Key, size: u64) -> io::Result<bool> {
+        if let Some(present) = immediate_presence(&key, size) {
+            return Ok(present);
+        }
+        self.contains_indexed(&key, size)
+    }
+
+    fn contains_indexed(&self, key: &Key, size: u64) -> io::Result<bool> {
+        Ok(self
+            .objects
+            .get(key)
+            .map_err(Error::other)?
+            .is_some_and(|row| u64::from(row.value().0) == size))
+    }
+}
+
+impl Store {
+    /// Open one object table for repeated metadata lookups. Drop the view before mutating the store.
+    ///
+    /// ```compile_fail
+    /// use forge_service::store::Store;
+    /// use std::io;
+    ///
+    /// fn write_while_view_is_live(store: &mut Store, key: [u8; 32], data: &[u8]) -> io::Result<bool> {
+    ///     let view = store.presence_index()?;
+    ///     store.put(key, data)?;
+    ///     view.contains(key, data.len() as u64)
+    /// }
+    /// ```
+    pub fn presence_index(&self) -> io::Result<PresenceIndex<'_>> {
+        let tx = self.index()?.begin_read().map_err(Error::other)?;
+        let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
+        Ok(PresenceIndex {
+            objects,
+            store: PhantomData,
+        })
+    }
+
+    /// Metadata presence only. A successful get separately verifies content.
+    pub fn contains(&self, key: Key, size: u64) -> io::Result<bool> {
+        if let Some(present) = immediate_presence(&key, size) {
+            return Ok(present);
+        }
+        self.presence_index()?.contains_indexed(&key, size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::cas_dir::Dir;
+    use std::fs::OpenOptions;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::FileExt;
+
+    #[test]
+    fn presence_view_matches_single_lookups() {
+        let dir = Dir::new();
+        let mut store = Store::open(&dir.0, 4096, 8, 8).unwrap();
+        let data = b"present";
+        let size = data.len() as u64;
+        let present = digest(data);
+        let missing = digest(b"missing");
+        let empty = digest(&[]);
+        store.put(present, data).unwrap();
+
+        let view = store.presence_index().unwrap();
+        for (key, size, expected) in [
+            (present, size, true),
+            (present, size + 1, false),
+            (missing, size, false),
+            (empty, 0, true),
+            (present, 0, false),
+            (empty, size, false),
+            (present, OBJECT_LIMIT as u64, false),
+            (present, OBJECT_LIMIT as u64 + 1, false),
+            (present, u64::MAX, false),
+            (present, size, true),
+        ] {
+            assert_eq!(view.contains(key, size).unwrap(), expected);
+            assert_eq!(store.contains(key, size).unwrap(), expected);
+        }
+
+        drop(view);
+        store.put(missing, b"missing").unwrap();
+        let view = store.presence_index().unwrap();
+        assert!(view.contains(missing, size).unwrap());
+    }
+
+    #[test]
+    fn presence_view_checks_metadata_without_reading_corrupt_payload() {
+        let dir = Dir::new();
+        let mut store = Store::open(&dir.0, 4096, 8, 8).unwrap();
+        let data = b"present";
+        let key = digest(data);
+        let size = data.len() as u64;
+        store.put(key, data).unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(dir.0.join("payload.v1.seg"))
+            .unwrap()
+            .write_all_at(b"!", 0)
+            .unwrap();
+
+        let view = store.presence_index().unwrap();
+        assert!(view.contains(key, size).unwrap());
+        assert!(store.contains(key, size).unwrap());
+        assert_eq!(
+            store.get(key, size).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn single_presence_fast_paths_do_not_open_an_uncertain_index() {
+        let dir = Dir::new();
+        let mut store = Store::open(&dir.0, 4096, 8, 8).unwrap();
+        store.uncertain = true;
+        assert!(store.contains(digest(&[]), 0).unwrap());
+        assert!(!store.contains(digest(b"nonempty"), 0).unwrap());
+        assert!(!store.contains(digest(b"nonempty"), u64::MAX).unwrap());
+        assert_eq!(
+            store.contains(digest(b"a"), 1).unwrap_err().kind(),
+            ErrorKind::Other
+        );
+        assert!(matches!(store.presence_index(), Err(e) if e.kind() == ErrorKind::Other));
+    }
+}
