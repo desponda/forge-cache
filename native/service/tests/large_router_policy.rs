@@ -298,10 +298,30 @@ fn large_authority_refuses_incompatible_startup_and_preserves_its_receipt() {
         .unwrap();
     refuse(
         &root,
-        launch(Some(&scratch), 3, true),
-        "strict large reopen with an absent member",
+        launch(Some(&scratch), 3, false),
+        "large startup without strict reopen and with an absent member",
     );
     assert_eq!(Receipt::read(&dir), receipt);
+    let fresh = root.store("fresh-with-owner-offline").unwrap();
+    refuse(
+        &root,
+        authority_command(&root, &fresh, &[large], Some(&scratch), 3, false),
+        "fresh large enrollment with an absent member",
+    );
+    unbound(&fresh);
+
+    stop(first);
+    refuse(
+        &root,
+        launch(Some(&scratch), 3, true),
+        "strict large reopen with two absent members",
+    );
+    assert_eq!(Receipt::read(&dir), receipt);
+    let first = start(
+        &root,
+        owner_command(&root, &dedicated_dirs[0], large[0], true, true),
+        "first dedicated owner reopened",
+    );
 
     let unpinned = root.store("unpinned-owner").unwrap();
     let mut command = owner_command(&root, &unpinned, large[1], false, false);

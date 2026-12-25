@@ -1,7 +1,11 @@
 //! Placement stays fixed across member replacement. A separate durable
 //! snapshot lets live single-object repair share the same member fence.
 use super::{Frontend, Ports, connect, layout, manifest, placement::Placement, read_layout};
-use crate::{api, frontend::CapabilitiesClient, incoming};
+use crate::{
+    api,
+    frontend::{CapabilitiesClient, completion, disconnected, owner_unavailable},
+    incoming,
+};
 use forge_service::store::LARGE_OBJECT_LIMIT;
 use hyper::header::HeaderValue;
 use sha2::{Digest, Sha256};
@@ -32,16 +36,16 @@ async fn capabilities(peer: &Frontend) -> Result<tonic::Response<api::ServerCapa
 fn verify_large_member(
     pin: &HeaderValue,
     response: &tonic::Response<api::ServerCapabilities>,
-) -> Result<()> {
+) -> std::result::Result<(), &'static str> {
     if response.metadata().contains_key(incoming::REPLICA) {
-        return Err("large owner advertises a conflicting standard identity".into());
+        return Err("large owner advertises a conflicting standard identity");
     }
     let identities = response.metadata().get_all(incoming::LARGE_REPLICA);
     let mut identities = identities.iter();
     if identities.next().map(|id| id.as_encoded_bytes()) != Some(pin.as_bytes())
         || identities.next().is_some()
     {
-        return Err("large owner identity mismatch".into());
+        return Err("large owner identity mismatch");
     }
     if response
         .get_ref()
@@ -50,29 +54,100 @@ fn verify_large_member(
         .map(|cas| cas.max_cas_blob_size_bytes)
         != Some(LARGE_OBJECT_LIMIT as i64)
     {
-        return Err("large owner must advertise the exact large CAS blob limit".into());
+        return Err("large owner must advertise the exact large CAS blob limit");
     }
     Ok(())
 }
 
-pub(super) async fn require_large_members(peers: &mut [[Frontend; 3]]) -> Result<()> {
+pub(super) async fn require_large_members(
+    peers: &mut [[Frontend; 3]],
+    require_existing: bool,
+) -> Result<()> {
     if peers.is_empty() || peers.len() > super::placement::MAX_GROUPS {
         return Err("invalid large owner group count".into());
     }
+    // Permit one missing endpoint in the entire persisted placement. This
+    // affects startup admission only. Owner requests retain the typed pins
+    // and the router still requires three acknowledgements for writes.
+    let mut offline = false;
     for (position, peer) in peers.iter_mut().flatten().enumerate() {
-        require_large_member(peer)
-            .await
-            .map_err(|error| format!("large owner at position {}: {error}", position + 1))?;
+        match require_large_member(peer).await {
+            Ok(()) => {}
+            Err(error) if require_existing && !offline && disconnected(&error) => offline = true,
+            Err(error) => {
+                return Err(format!("large owner at position {}: {error}", position + 1).into());
+            }
+        }
     }
     Ok(())
 }
 
-async fn require_large_member(peer: &mut Frontend) -> Result<()> {
+async fn require_large_member(peer: &mut Frontend) -> std::result::Result<(), tonic::Status> {
     // The probe uses the same profile-bound pin as future owner calls,
     // while the response must still advertise the exact persisted identity.
-    let identity = peer.replica.take().ok_or("owner is not pinned")?;
+    let identity = peer
+        .replica
+        .take()
+        .ok_or_else(|| tonic::Status::failed_precondition("owner is not pinned"))?;
     peer.replica = Some(incoming::large_member_pin(&identity));
-    verify_large_member(&identity, &capabilities(peer).await?)
+    let response = tokio::time::timeout(Duration::from_secs(3), large_capabilities(peer))
+        .await
+        .map_err(|_| tonic::Status::deadline_exceeded("owner capabilities timed out"))??;
+    verify_large_member(&identity, &response).map_err(tonic::Status::data_loss)
+}
+
+async fn large_capabilities(
+    peer: &Frontend,
+) -> std::result::Result<tonic::Response<api::ServerCapabilities>, tonic::Status> {
+    let mut client =
+        tonic::client::Grpc::new(peer.unary_channel()?).max_decoding_message_size(4096);
+    client
+        .ready()
+        .await
+        .map_err(|_| tonic::Status::unavailable("owner channel unavailable"))?;
+    let response = client
+        .server_streaming(
+            tonic::Request::new(api::GetCapabilitiesRequest::default()),
+            hyper::http::uri::PathAndQuery::from_static(
+                "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities",
+            ),
+            tonic_prost::ProstCodec::default(),
+        )
+        .await
+        .map_err(large_probe_error)?;
+    // Once headers arrive, an interrupted or malformed response can never
+    // be classified as an offline owner. Require exactly one response.
+    let metadata = response.metadata().clone();
+    let mut body = completion::body(response)?;
+    let malformed = || tonic::Status::data_loss("invalid large owner capabilities response");
+    let capabilities = body.message().await?.ok_or_else(malformed)?;
+    if body.message().await?.is_some() {
+        return Err(malformed());
+    }
+    let trailers = completion::finish(&mut body).await?;
+    if trailers.contains_key(incoming::REPLICA) || trailers.contains_key(incoming::LARGE_REPLICA) {
+        return Err(malformed());
+    }
+    Ok(tonic::Response::from_parts(
+        metadata,
+        capabilities,
+        Default::default(),
+    ))
+}
+
+fn large_probe_error(error: tonic::Status) -> tonic::Status {
+    if !matches!(
+        error.code(),
+        tonic::Code::Unknown | tonic::Code::Cancelled | tonic::Code::Unavailable
+    ) {
+        return error;
+    }
+    let unavailable = owner_unavailable(&error);
+    if disconnected(&unavailable) {
+        unavailable
+    } else {
+        error
+    }
 }
 
 pub(super) fn lock(dir: &Path, shared: bool) -> Result<File> {
@@ -445,7 +520,30 @@ mod tests {
 
     #[tokio::test]
     async fn large_membership_rejects_an_empty_owner_list() {
-        assert!(require_large_members(&mut []).await.is_err());
+        assert!(require_large_members(&mut [], true).await.is_err());
+    }
+
+    #[test]
+    fn large_probe_requires_socket_failure_to_count_as_offline() {
+        use std::{io, sync::Arc};
+        use tonic::Status;
+
+        for refusal in [
+            Status::unavailable(incoming::WRONG_MEMBER),
+            Status::unavailable("owner unavailable"),
+            Status::not_found("owner not found"),
+            Status::deadline_exceeded("owner capabilities timed out"),
+            Status::data_loss("invalid large owner capabilities response"),
+            Status::resource_exhausted("owner unary queue full"),
+        ] {
+            let code = refusal.code();
+            let actual = large_probe_error(refusal);
+            assert_eq!(actual.code(), code);
+            assert!(!disconnected(&actual));
+        }
+        let mut failure = Status::unknown("socket unavailable");
+        failure.set_source(Arc::new(io::Error::from(io::ErrorKind::ConnectionRefused)));
+        assert!(disconnected(&large_probe_error(failure)));
     }
 
     fn large_capabilities(max: Option<i64>) -> tonic::Response<api::ServerCapabilities> {
