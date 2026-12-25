@@ -70,6 +70,42 @@ fn expect_health(fixture: &Fixture, pins: &[[u8; 32]], statuses: [&str; 3], repa
     );
 }
 
+fn reserve_offline_port(port: u16) -> tokio::net::TcpSocket {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    // Match the owner's SO_REUSEADDR while binding across TIME_WAIT, then
+    // exclude other reuse-enabled listeners for the duration of the outage.
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind((Ipv4Addr::LOCALHOST, port).into()).unwrap();
+    socket.set_reuseaddr(false).unwrap();
+    socket
+}
+
+#[tokio::test]
+async fn offline_port_survives_owner_active_close_and_excludes_listeners() {
+    use tokio::{io::AsyncReadExt, net::TcpStream};
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    drop(listener);
+    drop(server);
+    // The owner sends the first FIN, leaving its local endpoint in TIME_WAIT.
+    assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    drop(client);
+
+    let reserved = reserve_offline_port(addr.port());
+    assert_eq!(
+        TcpListener::bind(addr).await.unwrap_err().kind(),
+        io::ErrorKind::AddrInUse
+    );
+    assert_eq!(
+        TcpStream::connect(addr).await.unwrap_err().kind(),
+        io::ErrorKind::ConnectionRefused
+    );
+    drop(reserved);
+    let _restarted = TcpListener::bind(addr).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quorum_health_reports_config_revision_and_ordered_pin_failures() {
     let mut fixture = Fixture::start().await;
@@ -85,8 +121,7 @@ async fn quorum_health_reports_config_revision_and_ordered_pin_failures() {
     let slot = 1;
     let port = fixture.groups[0][slot];
     stop(&mut fixture.owners[slot].take().unwrap());
-    let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.bind((Ipv4Addr::LOCALHOST, port).into()).unwrap();
+    let socket = reserve_offline_port(port);
     write_blob(fixture.routers[0].ready.address, MOVING)
         .await
         .expect("publish with one active owner offline");
