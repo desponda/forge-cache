@@ -54,6 +54,11 @@ impl Store {
 
             // The exclusive Store borrow keeps these read revisions stable.
             let summary = self.inventory_summary()?;
+            // The parent consumes its entire manifest and every other
+            // object needs at least one reference.
+            if summary.cas_parts - summary.objects < (keys.len() - 1) as u64 {
+                return Err(corrupt());
+            }
             let committed = self.payload.committed_reader(summary.committed_end)?;
             let chunks = tx.open_table(CHUNKS).map_err(Error::other)?;
             let mut mapping = Vec::with_capacity(keys.len());
@@ -101,6 +106,11 @@ impl Store {
                 return Err(corrupt());
             }
 
+            // Each physical chunk has at least one reference. Repeated
+            // parent parts consume additional references to the same chunk.
+            if summary.cas_parts - summary.chunks < (mapping.len() - seen.len()) as u64 {
+                return Err(corrupt());
+            }
             let count = missing.len() as u64;
             if count > summary.objects_quota.remaining || count > summary.parts_quota.remaining {
                 return Err(full());
@@ -164,6 +174,51 @@ mod tests {
             Some(vec![(key, size)])
         );
         assert_eq!(trace.io_counts(), before);
+    }
+
+    #[test]
+    fn mapping_rejects_part_usage_that_omits_parent_references() {
+        const CHUNK: usize = 256 << 10;
+        let repeated = vec![31; CHUNK];
+        let parent = [&repeated[..], &repeated].concat();
+        let key = digest(&parent);
+        let size = parent.len() as u64;
+        let shared = digest(&repeated);
+
+        for (sibling, reported) in [
+            (b"sibling".to_vec(), 2),
+            ([vec![32; CHUNK], b"sibling".to_vec()].concat(), 3),
+        ] {
+            let dir = Dir::new();
+            let mut store = Store::open(&dir.0, 1 << 20, 8, 8).unwrap();
+            store.put(key, &parent).unwrap();
+            store.put(digest(&sibling), &sibling).unwrap();
+            let end = store.payload.len();
+
+            // Reporting only the number of physical chunks passes the
+            // summary, but omits the parent's repeated reference. With
+            // a two-part sibling, the object-count bound also passes.
+            let tx = store.index().unwrap().begin_write().unwrap();
+            tx.open_table(USAGE)
+                .unwrap()
+                .insert(0, (reported, end))
+                .unwrap();
+            tx.commit().unwrap();
+            let before = store.inventory_summary().unwrap();
+            assert_eq!(
+                (before.objects, before.chunks, before.cas_parts),
+                (2, reported, reported)
+            );
+            let trace = inject(&mut store, &dir.0);
+            let io = trace.io_counts();
+            assert_eq!(
+                store.chunk_mapping(key, size).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            assert!(!store.contains(shared, CHUNK as u64).unwrap());
+            assert_eq!(store.inventory_summary().unwrap(), before);
+            assert_eq!(trace.io_counts(), io);
+        }
     }
 
     #[test]
