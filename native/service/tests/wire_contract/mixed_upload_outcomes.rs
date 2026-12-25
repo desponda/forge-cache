@@ -152,5 +152,9 @@ async fn mixed_upload_acknowledgements_survive_quota_contention_and_strict_reope
         [resident.data.as_slice(), winner.data.as_slice()].concat()
     );
     drop(client);
-    stop(owner);
+    // Let the single-threaded runtime drive the HTTP/2 close while the
+    // child drains, instead of blocking the same runtime waiting for exit.
+    tokio::task::spawn_blocking(move || stop(owner))
+        .await
+        .unwrap();
 }
