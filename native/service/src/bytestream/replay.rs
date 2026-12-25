@@ -198,6 +198,9 @@ mod tests {
         let dir = Dir::new();
         let lease = SpoolLease::open(&dir.0, 1, 8).unwrap();
         let mut replay = ReplayReader::new(seal(&lease, b"12345678"));
+        assert_eq!(replay.seek(SeekFrom::Start(0)).unwrap(), 0);
+        assert_eq!(replay.seek(SeekFrom::Current(1)).unwrap(), 1);
+        assert_eq!(replay.seek(SeekFrom::End(0)).unwrap(), 8);
         for seek in [
             SeekFrom::Start(9),
             SeekFrom::Current(1),
@@ -205,10 +208,12 @@ mod tests {
             SeekFrom::End(-9),
             SeekFrom::End(i64::MAX),
         ] {
+            let before = replay.stream_position().unwrap();
             assert_eq!(
                 replay.seek(seek).unwrap_err().kind(),
                 ErrorKind::InvalidInput
             );
+            assert_eq!(replay.stream_position().unwrap(), before);
         }
     }
 
@@ -216,14 +221,23 @@ mod tests {
     fn large_replays_advance_in_bounded_read_at_windows() {
         const WINDOW: usize = 64 << 10;
         let dir = Dir::new();
-        let payload = vec![0x5a; WINDOW * 2 + 7];
+        let payload: Vec<u8> = (0..WINDOW * 2 + 7)
+            .map(|index| (index % 251) as u8)
+            .collect();
         let lease = SpoolLease::open(&dir.0, 1, payload.len() as u64).unwrap();
         let mut replay = ReplayReader::new(seal(&lease, &payload));
         let mut output = vec![0; payload.len()];
+        let mut offset = 0;
         for expected in [WINDOW, WINDOW, 7] {
-            assert_eq!(replay.read(&mut output[..]).unwrap(), expected);
+            let end = offset + expected;
+            assert_eq!(replay.read(&mut output[offset..end]).unwrap(), expected);
+            offset = end;
         }
-        assert_eq!(output, payload);
+        let mismatch = output
+            .iter()
+            .zip(&payload)
+            .position(|(actual, expected)| actual != expected);
+        assert!(mismatch.is_none(), "replay differs at byte {mismatch:?}");
         assert_eq!(replay.read(&mut output).unwrap(), 0);
     }
 }
