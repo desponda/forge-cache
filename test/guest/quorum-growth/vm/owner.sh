@@ -245,27 +245,40 @@ stop_daemon() {
         "$label" "$slot" "$phase" "$boot" "$daemon_status"
 }
 
-owner_main() {
-    role=owner label=OWNER
-    [ "$#" = 2 ] || fail 'usage: sh owner.sh SLOT fresh|reopen'
-    slot=$1 phase=$2
-    case "$slot" in [1-6]) ;; *) fail 'owner slot must be 1..6' ;; esac
-    case "$phase" in fresh) existing=0 ;; reopen) existing=1 ;; *) fail 'invalid phase' ;; esac
-    address=192.0.2.$((2 + 4*(slot-1)))
-    subnet=192.0.2.$((4*(slot-1)))/30 prefix=30
-    port=$((19100 + slot))
-    endpoint=$address:$port
-    [ -x /host/forge-service ] || fail 'missing /host/forge-service'
-    prepare
-    configure_link
-    if [ "$phase" = fresh ]; then
+# A second daemon on the same boot must use the strict reopen path.
+# Keep the original running receipt until final shutdown.
+run_role() {
+    action=$1
+    case "$role:$slot:$phase" in
+        owner:6:fresh|voter:3:fresh)
+            if exists "$shared/outage-mode"; then
+                regular "$shared/outage-mode" && [ ! -s "$shared/outage-mode" ] ||
+                    fail 'invalid outage mode marker'
+                . "$shared/outage.sh"
+                outage_arm
+            fi
+            ;;
+    esac
+    write_receipt running
+    "$action" "$phase"
+    if [ "${outage_state-}" = armed ]; then
+        outage_ready_and_wait "$action"
+    else
+        ready_and_wait
+    fi
+    stop_daemon
+}
+
+start_owner() {
+    if [ "$1" = fresh ]; then
+        existing=0
         mkdir /data/store
     else
+        existing=1
         directory /data/store && regular /data/store/index.v1.redb &&
             [ -s /data/store/index.v1.redb ] && regular /data/store/payload.v1.seg ||
             fail 'strict reopen requires the original owner index and segment'
     fi
-    write_receipt running
     start_daemon FORGE_REQUIRE_EXISTING_STORE="$existing" FORGE_PREFILL_SOURCE=1 \
         FORGE_MAX_BYTES=67108864 FORGE_MAX_OBJECTS=1024 FORGE_MAX_PARTS=4096 \
         /host/forge-service guest-owner /data/store "$port"
@@ -275,8 +288,22 @@ owner_main() {
         [ "$(seconds)" -lt "$listen_end" ] || fail 'owner readiness deadline'
         sleep .1
     done
-    ready_and_wait
-    stop_daemon
+}
+
+owner_main() {
+    role=owner label=OWNER
+    [ "$#" = 2 ] || fail 'usage: sh owner.sh SLOT fresh|reopen'
+    slot=$1 phase=$2
+    case "$slot" in [1-6]) ;; *) fail 'owner slot must be 1..6' ;; esac
+    case "$phase" in fresh|reopen) ;; *) fail 'invalid phase' ;; esac
+    address=192.0.2.$((2 + 4*(slot-1)))
+    subnet=192.0.2.$((4*(slot-1)))/30 prefix=30
+    port=$((19100 + slot))
+    endpoint=$address:$port
+    [ -x /host/forge-service ] || fail 'missing /host/forge-service'
+    prepare
+    configure_link
+    run_role start_owner
 }
 
 case "${0##*/}" in

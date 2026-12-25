@@ -102,7 +102,7 @@ debt_range_rows() {
 }
 
 check_debt() {
-    [ "$#" -eq 2 ] && [ "$remote" = 0 ] || fail 'expected loopback check_debt LABEL EXPECTED'
+    [ "$#" -eq 2 ] && [ "$repair" = 1 ] || fail 'expected repair check_debt LABEL EXPECTED'
     case "$1" in ''|*[!a-zA-Z0-9_-]*) fail 'invalid debt audit label';; esac
     [ "${#1}" -le 48 ] || fail 'oversized debt audit label'
     case "$2" in 0|6) ;; *) fail 'expected zero or six repair rows';; esac

@@ -1,9 +1,9 @@
 #!/bin/sh
-# Sourced by run.sh in a disposable loopback guest only. Every control
+# Sourced by run.sh in a disposable control or loopback guest. Every control
 # command is launched under the common output, time and process guards.
 
 repair_status() {
-    launch "$1" 4096 /host/forge-service quorum-status "$config"
+    launch "$1" 4096 /host/forge-service "${prefix}"quorum-status "$config"
     complete "$1" 12 4096
     [ "$(line_count "$out/$1.out")" = 1 ] &&
         grep -F '"state":"active"' "$out/$1.out" |
@@ -18,7 +18,7 @@ repair_status() {
 
 repair_trial() {
     probe seed seed 255 1
-    launch grow 4096 /host/forge-service quorum-grow "$config" 1 1 "$target_triple"
+    launch grow 4096 /host/forge-service "${prefix}"quorum-grow "$config" 1 1 "$target_triple"
     complete grow 60 4096
     snapshot_config route-committed
     route_pins route-committed committed
@@ -76,17 +76,19 @@ repair_trial() {
     probe verify-final verify 255 9
     stop_server router-a-reopen TERM 0
     stop_server router-b-reopen TERM 0
-    for label in owner-1 owner-2 owner-3 owner-4 owner-5 owner-6-rejoined; do
-        stop_server "$label" TERM 0
-    done
-    for label in voter-1 voter-2 voter-3-rejoined; do
-        running "$label" || fail "$label exited before shutdown"
-        kill -TERM "$running_pid"
-    done
-    for label in voter-1 voter-2 voter-3-rejoined; do
-        collect "$label" 18 16384
-        case "$collected" in 0|143) ;; *) fail "$label exit $collected after TERM";; esac
-        mark "stopped role=$label signal=TERM status=$collected"
-    done
+    if [ "$remote" = 0 ]; then
+        for label in owner-1 owner-2 owner-3 owner-4 owner-5 owner-6-rejoined; do
+            stop_server "$label" TERM 0
+        done
+        for label in voter-1 voter-2 voter-3-rejoined; do
+            running "$label" || fail "$label exited before shutdown"
+            kill -TERM "$running_pid"
+        done
+        for label in voter-1 voter-2 voter-3-rejoined; do
+            collect "$label" 18 16384
+            case "$collected" in 0|143) ;; *) fail "$label exit $collected after TERM";; esac
+            mark "stopped role=$label signal=TERM status=$collected"
+        done
+    fi
     mark 'outage_complete objects=9 actions=9 routes=18 copies=27 repaired=6 owed=0'
 }

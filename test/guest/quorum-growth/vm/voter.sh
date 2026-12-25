@@ -7,7 +7,7 @@ role=voter label=VOTER
 [ "$#" = 2 ] || fail 'usage: sh voter.sh SLOT fresh|reopen'
 slot=$1 phase=$2
 case "$slot" in [1-3]) ;; *) fail 'voter slot must be 1..3' ;; esac
-case "$phase" in fresh) cluster_state=new ;; reopen) cluster_state=existing ;; *) fail 'invalid phase' ;; esac
+case "$phase" in fresh|reopen) ;; *) fail 'invalid phase' ;; esac
 address=198.51.100.$((slot+1))
 subnet=198.51.100.0/24 prefix=24
 endpoint=http://$address:$((19200+slot))
@@ -81,35 +81,42 @@ capture_identity() {
     printf 'slot=%s\n' "$slot" >>"$scratch/current"
 }
 
+start_voter() {
+    if [ "$1" = fresh ]; then
+        cluster_state=new
+        mkdir "$data"
+    else
+        cluster_state=existing
+        strict_voter
+    fi
+    start_daemon /host/etcd \
+        --name "voter$slot" --data-dir "$data" \
+        --listen-client-urls "$endpoint" --advertise-client-urls "$endpoint" \
+        --listen-peer-urls "$peer" --initial-advertise-peer-urls "$peer" \
+        --initial-cluster "$topology" --initial-cluster-token forge-quorum-growth-v1 \
+        --initial-cluster-state "$cluster_state" --log-level warn --quota-backend-bytes 16777216 \
+        --max-wals 2 --max-snapshots 2
+    health_end=$(( $(seconds) + 45 ))
+    until capture_identity; do
+        budget
+        [ "$(seconds)" -lt "$health_end" ] || fail 'healthy voter identity deadline'
+        sleep .5
+    done
+    budget
+    if [ "$1" = fresh ]; then
+        # The scratch directory lives on another filesystem. Stage the identity
+        # on ext4 so publication uses a same-filesystem rename.
+        pending=$(mktemp /data/.quorum-voter.XXXXXX)
+        cat "$scratch/current" >"$pending"
+        mv "$pending" "$identity"
+        timeout -k 1 5 sync || fail 'cannot sync voter identity'
+    else
+        cmp -s "$identity" "$scratch/current" || fail 'voter or cluster identity changed on reopen'
+    fi
+    printf 'VOTER_IDENTITY slot=%s phase=%s %s\n' "$slot" "$phase" "$(head -n 1 "$identity")"
+}
+
 [ -x /host/etcd ] && [ -x /host/etcdctl ] || fail 'missing /host/etcd or /host/etcdctl'
 prepare
 configure_link
-if [ "$phase" = fresh ]; then mkdir "$data"; else strict_voter; fi
-write_receipt running
-start_daemon /host/etcd \
-    --name "voter$slot" --data-dir "$data" \
-    --listen-client-urls "$endpoint" --advertise-client-urls "$endpoint" \
-    --listen-peer-urls "$peer" --initial-advertise-peer-urls "$peer" \
-    --initial-cluster "$topology" --initial-cluster-token forge-quorum-growth-v1 \
-    --initial-cluster-state "$cluster_state" --log-level warn --quota-backend-bytes 16777216 \
-    --max-wals 2 --max-snapshots 2
-health_end=$(( $(seconds) + 45 ))
-until capture_identity; do
-    budget
-    [ "$(seconds)" -lt "$health_end" ] || fail 'healthy voter identity deadline'
-    sleep .5
-done
-budget
-if [ "$phase" = fresh ]; then
-    # The scratch directory lives on another filesystem. Stage the identity
-    # on ext4 so publication uses a same-filesystem rename.
-    pending=$(mktemp /data/.quorum-voter.XXXXXX)
-    cat "$scratch/current" >"$pending"
-    mv "$pending" "$identity"
-    timeout -k 1 5 sync || fail 'cannot sync voter identity'
-else
-    cmp -s "$identity" "$scratch/current" || fail 'voter or cluster identity changed on reopen'
-fi
-printf 'VOTER_IDENTITY slot=%s phase=%s %s\n' "$slot" "$phase" "$(head -n 1 "$identity")"
-ready_and_wait
-stop_daemon
+run_role start_voter

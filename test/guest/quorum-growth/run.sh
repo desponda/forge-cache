@@ -15,11 +15,15 @@ magic=666f7267652d636174616c6f672d636f6e6669672d763100
 case "$#:${1:-}" in
     0:) remote=0 prefix= first_voter=127.0.0.1 abort_count=0200000000000000 ;;
     1:guest) remote=1 prefix=guest- first_voter=198.51.100.2 abort_count=0000000000000000 ;;
-    1:repair)
-        remote=0 repair=1 prefix= first_voter=127.0.0.1 abort_count=0000000000000000
+    1:repair|1:guest-repair)
+        case "$1" in
+            guest-repair) remote=1 prefix=guest- first_voter=198.51.100.2 ;;
+            repair) remote=0 prefix= first_voter=127.0.0.1 ;;
+        esac
+        repair=1 abort_count=0000000000000000
         magic=666f7267652d636174616c6f672d636f6e6669672d326100
         ;;
-    *) fail 'usage: sh run.sh [guest|repair]' ;;
+    *) fail 'usage: sh run.sh [guest|repair|guest-repair]' ;;
 esac
 [ -r /proc/uptime ] || fail 'expected Linux procfs'
 awk '$2 == "/data" {
@@ -55,6 +59,9 @@ source_triple=19101,19102,19103
 target_triple=19104,19105,19106
 other_triple=19105,19104,19106
 endpoints=http://127.0.0.1:19201,http://127.0.0.1:19202,http://127.0.0.1:19203
+if [ "$remote" = 1 ]; then
+    endpoints=http://198.51.100.2:19201,http://198.51.100.3:19202,http://198.51.100.4:19203
+fi
 peer_roster=voter1=http://127.0.0.1:19301,voter2=http://127.0.0.1:19302,voter3=http://127.0.0.1:19303
 
 uptime() { IFS=' ' read -r up _ </proc/uptime && printf '%s\n' "$up"; }
@@ -155,7 +162,7 @@ launch() {
     # Only catalog participants use the opt-in policy. Keep it out of
     # owner, client, and etcd environments.
     if [ "$repair" = 1 ] && [ "$1" = /host/forge-service ]; then
-        case "$2" in quorum-*) set -- env FORGE_MIRROR_ACKS=2 "$@" ;; esac
+        case "$2" in quorum-*|guest-quorum-*) set -- env FORGE_MIRROR_ACKS=2 "$@" ;; esac
     fi
     [ ! -e "$jobs/$launch_name" ] || fail "duplicate job $launch_name"
     mkfifo "$out/$launch_name.out.pipe" "$out/$launch_name.err.pipe"
@@ -523,7 +530,12 @@ bootstrap_pins
 start_router router-a-initial "$router_a"
 start_router router-b-initial "$router_b"
 if [ "$repair" = 1 ]; then
-    . /host/faults.sh
+    if [ "$remote" = 1 ]; then
+        . /host/outage.sh
+        . /host/outage-control.sh
+    else
+        . /host/faults.sh
+    fi
     . /host/debt.sh
     . /host/repair.sh
     repair_trial

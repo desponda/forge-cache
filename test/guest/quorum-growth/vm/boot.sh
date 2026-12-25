@@ -30,6 +30,13 @@ awk '$2=="/data" || $2 ~ /^\/data\// {bad=1}
      END {exit bad || n!=1 || ro!=1}' /proc/mounts || fail 'unexpected mounts'
 timeout -k 1 15 mount -t ext4 -o rw,noatime /dev/vda /data
 
+mode=guest
+if [ -e /host/outage-mode ] || [ -L /host/outage-mode ]; then
+    [ -f /host/outage-mode ] && [ ! -L /host/outage-mode ] &&
+        [ ! -s /host/outage-mode ] || fail 'invalid outage mode marker'
+    mode=guest-repair
+fi
+
 control() {
     [ ! -e /sys/class/net/eth3 ] || fail 'unexpected control interface'
     ip link set lo up
@@ -59,7 +66,11 @@ control() {
     timeout -k 1 70 sh -c 'until test -f /host/go; do sleep .1; done'
     export TMPDIR=/data
     if [ "$phase" = fresh ]; then
-        sh /host/growth.sh guest
+        sh /host/growth.sh "$mode"
+        if [ "$mode" = guest-repair ]; then
+            # Retain the bounded per-item receipt outside the guest.
+            cat /data/evidence/outage.out
+        fi
         sha256sum /data/catalog.conf
         cat /data/evidence/grow.out
     else
