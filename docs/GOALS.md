@@ -113,7 +113,7 @@ The [tail reuse tests](decisions/0005-offline-eviction.md#verification) cover pa
 
 | Capability | Current limit | Evidence to close |
 | --- | --- | --- |
-| ByteStream | Buffered up to 16 MiB, retry from zero | Stream larger artifacts under a fixed memory budget. Verify interrupted uploads, offsets, limits, retries and cancellation without corrupt successful reads. |
+| ByteStream | Buffered up to 16 MiB by default. The [dedicated owner](LARGE_OBJECTS.md) stages up to 128 MiB with two scratch slots and retry from zero. | Bound replicated staging and verified reads across owner restart. Measure memory, filesystem traffic and tail latency under concurrent transfers. |
 | Directory results | File outputs only | Rebuild nested trees after a clean hit. Withhold one child and verify a safe miss. Include empty directories and missing logs. |
 | Compression | Identity only | Negotiate Zstandard. Bound decompressed bytes, reject malformed streams and compare CPU to wire savings. |
 | Instances | Default only | Issue identical keys in two namespaces. Prove tenant isolation through storage, admission and cached reads. |

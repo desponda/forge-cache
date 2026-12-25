@@ -188,6 +188,13 @@ Each 64 MiB store gets 16 warmup PUT/GET pairs, then 128 distinct 60 KiB PUTs ea
 
 ## Rust REAPI service
 
+For a dedicated owner, run the [large upload tests](LARGE_OBJECTS.md#verification)
+and the [direct cost driver](STREAMED_OWNER_COST.md). Include the live
+file-size fault in `large_interrupted`. After a later append fails, require
+exact readback, action lookup and status for the earlier large object, no
+publication of the interrupted upload and rejection of a new write that
+could reuse every stored chunk. Separately test recovery after process loss.
+
 On Linux with Rust 1.89 or newer, run from the repository root. Leave the inventory port unset for fixtures that parse a single gRPC address at startup.
 
     unset FORGE_INVENTORY_PORT FORGE_TRACK_OWNERS FORGE_RETENTION
@@ -272,6 +279,8 @@ The chart check requires Helm and PyYAML. The tests distinguish an uninitialized
 Run `cargo test --locked --lib failed_` in `native/service` on Linux. A test backend wraps redb’s file backend and returns an error immediately before or after a selected real sync. The original twelve cases cover batch publication, action replacement and both eviction phases after one-phase and two-phase commits. An error before sync leaves writes in the OS page cache. An error after the final sync tests a lost acknowledgement. Neither simulates power loss.
 
 The handle must reject new index operations, including trimming. Before reopening, check that the physical suffix remains intact. Reopen, verify the complete recovered revision, audit the payload and action references, then trim twice. The second trim must reclaim zero bytes.
+
+Run `cargo test --offline --locked --lib post_payload_index` in `native/service` on Linux for redb page-write failures before commit. The fixtures force dirty-page writes while admitting standard and large CAS data after payload sync and while staging an action replacement. Check a single restart signal, unchanged acknowledged bytes after strict reopen, and a successful retry. Check that invalid input and quota refusals send no restart signal. At exact quota the standard CAS case requires audited offline trim, and the large CAS case recovers the unpublished suffix during exclusive reopen.
 
 The same command also exercises four compaction failures. Inject an error immediately before or after each of the two index syncs while moving two distinct 4 KiB chunks. Both the source and destination bytes must survive the error. Require either the complete original layout or the complete relocated layout on reopen. Losing the acknowledgement after the final sync must retain the relocated layout. Trim, retry compaction if needed, refill to capacity and reopen to check retained bytes and the action result.
 

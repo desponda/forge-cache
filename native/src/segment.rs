@@ -21,7 +21,9 @@ pub struct Segment {
     file: Arc<File>,
     max_bytes: u64,
     end: u64,
-    failed: bool,
+    // A failed append can reserve a tail beyond the last known intact
+    // prefix. In-place failures do not establish any safe snapshot.
+    fenced_prefix: Option<u64>,
 }
 
 impl Segment {
@@ -57,7 +59,7 @@ impl Segment {
             file: Arc::new(file),
             max_bytes,
             end,
-            failed: false,
+            fenced_prefix: None,
         })
     }
 
@@ -66,7 +68,7 @@ impl Segment {
     /// A failed mutation can leave the handle fenced until reopening. Direct
     /// verified reads of previously published locations can still succeed.
     pub fn ensure_writable(&self) -> io::Result<()> {
-        if self.failed {
+        if self.fenced_prefix.is_some() {
             return Err(Error::other("segment requires recovery"));
         }
         Ok(())
@@ -124,7 +126,7 @@ impl Segment {
             .ok_or_else(|| Error::new(ErrorKind::StorageFull, "segment capacity exceeded"))?;
 
         // A failed write or sync may have persisted any prefix. Never reuse it.
-        self.failed = true;
+        self.fenced_prefix = Some(start);
         self.end = end;
         let mut offset = start;
         for data in chunks {
@@ -138,7 +140,7 @@ impl Segment {
         self.file.sync_data()?;
         #[cfg(test)]
         append_fault::check(append_fault::Point::AfterSync)?;
-        self.failed = false;
+        self.fenced_prefix = None;
         Ok(start)
     }
 
@@ -205,7 +207,7 @@ impl Segment {
             offset += u64::from(len);
         }
 
-        self.failed = true;
+        self.fenced_prefix = Some(0);
         for ((_, data), target) in chunks.iter().zip(&targets) {
             self.file.write_all_at(data, target.offset)?;
         }
@@ -213,7 +215,7 @@ impl Segment {
         for target in &targets {
             self.read(target)?;
         }
-        self.failed = false;
+        self.fenced_prefix = None;
         Ok(())
     }
 
@@ -249,7 +251,7 @@ impl Segment {
             }
             targets.push((*offset, end));
         }
-        self.failed = true;
+        self.fenced_prefix = Some(0);
         for (src, offset) in moves {
             let data = self.read(src)?;
             self.file.write_all_at(&data, *offset)?;
@@ -261,7 +263,7 @@ impl Segment {
                 ..src.clone()
             })?;
         }
-        self.failed = false;
+        self.fenced_prefix = None;
         Ok(())
     }
 
@@ -276,11 +278,11 @@ impl Segment {
             )
         })?;
         if reclaimed != 0 {
-            self.failed = true;
+            self.fenced_prefix = Some(0);
             self.file.set_len(verified_end)?;
             self.file.sync_all()?;
             self.end = verified_end;
-            self.failed = false;
+            self.fenced_prefix = None;
         }
         Ok(reclaimed)
     }
@@ -362,9 +364,22 @@ impl Segment {
     /// The shared file description keeps the writer lock until the last reader drops.
     pub fn reader(&self) -> io::Result<SegmentReader> {
         self.ensure_writable()?;
+        self.committed_reader(self.end)
+    }
+
+    /// The trusted index supplies the end of its committed immutable prefix.
+    /// A failed append fences all writes and unrestricted snapshots. Allow
+    /// verified reads only up to the earlier of that prefix and the append.
+    pub fn committed_reader(&self, committed_end: u64) -> io::Result<SegmentReader> {
+        if committed_end > self.fenced_prefix.unwrap_or(self.end) {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "committed snapshot exceeds readable segment prefix",
+            ));
+        }
         Ok(SegmentReader {
             file: Arc::clone(&self.file),
-            end: self.end,
+            end: committed_end,
         })
     }
 }
@@ -521,6 +536,11 @@ fn failed_append_fences_publication_and_reserves_tail_until_reopen() {
             assert_eq!(failure.to_string(), "segment requires recovery");
         }
         assert!(segment.reader().is_err());
+        assert!(segment.committed_reader(5).is_err());
+        let prefix = segment.committed_reader(4).unwrap();
+        assert_eq!(prefix.read(&kept).unwrap(), b"kept");
+        assert!(prefix.read(&location(4, b"abc")).is_err());
+        drop(prefix);
         assert_eq!(std::fs::read(&path).unwrap(), observed);
         drop(segment);
 
@@ -769,7 +789,8 @@ mod read_many_tests {
             assert_eq!(file.file.metadata().unwrap().len(), actual);
         }
         let mut file = segment(b"data");
-        file.failed = true;
+        file.fenced_prefix = Some(0);
+        assert!(file.committed_reader(1).is_err());
         assert!(file.validate_for_maintenance().is_err());
         assert!(file.discard_unpublished_tail(0).is_err());
         assert_eq!(file.file.metadata().unwrap().len(), 4);
