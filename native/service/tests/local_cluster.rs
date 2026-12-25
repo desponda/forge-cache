@@ -2,6 +2,8 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
+#[path = "local_cluster/capacity.rs"]
+mod capacity;
 #[path = "local_cluster/config.rs"]
 mod config;
 #[path = "local_cluster/delayed_return.rs"]
