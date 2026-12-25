@@ -9,9 +9,6 @@ use std::{
 use tokio::net::TcpStream;
 use tower::service_fn;
 
-#[allow(dead_code)]
-#[path = "../live_growth/gate.rs"]
-mod gate;
 use super::growth::WEIGHT;
 const QUOTA: usize = 64 << 20;
 const MIGRATION: Duration = Duration::from_secs(60);

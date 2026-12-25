@@ -15,6 +15,7 @@ use std::{
     process::Command,
 };
 use tokio::{sync::oneshot, task::JoinSet, time::MissedTickBehavior};
+use tokio_stream::StreamExt as _;
 
 const SAMPLE_PERIOD: Duration = Duration::from_millis(25);
 const MAX_STATUS: u64 = 16 << 10;
@@ -341,10 +342,26 @@ async fn large_cluster_observes_overlapping_upload_scratch() {
         let one = wait_for_scratch(&router, 1, 2 * WRITE_FRAME).await;
         check_status(&mut client, None, &uploads[0], None).await;
 
-        let reply = client
-            .write(upload())
-            .await
-            .expect("one cancelled Write frees one slot");
+        // The last file descriptor may close just before the reservation
+        // and transfer permits drop. Only these pre-admission refusals are
+        // safe to retry. A lost reply after admission must fail the drill.
+        let retry_by = tokio::time::Instant::now() + Duration::from_secs(1);
+        let reply = loop {
+            match client.write(upload()).await {
+                Ok(reply) => break reply,
+                Err(status)
+                    if status.code() == Code::ResourceExhausted
+                        && matches!(
+                            status.message(),
+                            "upload staging busy" | "transfer capacity exhausted"
+                        )
+                        && tokio::time::Instant::now() < retry_by =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(status) => panic!("unexpected replacement failure: {status}"),
+            }
+        };
         assert_eq!(reply.into_inner().committed_size, digests[2].size_bytes);
         check_status(&mut client, None, &uploads[2], Some(digests[2].size_bytes)).await;
         let after_retry = wait_for_scratch(&router, 1, 2 * WRITE_FRAME).await;

@@ -4,10 +4,6 @@ use super::*;
 use std::{io::Read as _, process::Command};
 use tokio::task::JoinHandle;
 
-#[allow(dead_code)]
-#[path = "../live_growth/gate.rs"]
-mod gate;
-
 struct Blob {
     digest: api::Digest,
     resource: String,

@@ -9,6 +9,9 @@
 mod cancel;
 #[path = "large_cluster/envelope.rs"]
 mod envelope;
+#[allow(dead_code)]
+#[path = "live_growth/gate.rs"]
+mod gate;
 #[path = "large_cluster/growth.rs"]
 mod growth;
 #[path = "large_cluster/growth_fault.rs"]
@@ -16,6 +19,8 @@ mod growth_fault;
 #[allow(dead_code)]
 #[path = "telemetry/http.rs"]
 mod http;
+#[path = "large_cluster/lost_target.rs"]
+mod lost_target;
 #[allow(dead_code)]
 #[path = "../examples/prefill-load/oracle.rs"]
 mod oracle;
