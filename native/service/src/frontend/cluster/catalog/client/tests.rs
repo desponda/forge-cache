@@ -52,6 +52,75 @@ fn written() -> Reply {
     }
 }
 
+fn debt_key(size: u64) -> Vec<u8> {
+    let mut key = b"/forge/v1/d/0123456789abcdefghijklmnopqrstuv".to_vec();
+    key.extend_from_slice(&size.to_be_bytes());
+    key
+}
+
+fn retire(key: Vec<u8>) -> Txn {
+    Txn {
+        conditions: vec![Compare::revision(&key, 29)],
+        ops: vec![Op::delete(key)],
+    }
+}
+
+fn deleted(count: i64) -> Reply {
+    Reply {
+        op: Some(ResponseOp::Deleted(Deleted { deleted: count })),
+    }
+}
+
+#[test]
+fn delete_requires_one_applied_row_and_preserves_the_result_slot() {
+    let mut request = retire(debt_key(258));
+    request.ops.insert(0, Op::get(b"first"));
+    request.ops.push(Op::put(b"count".to_vec(), vec![1]));
+    let reply = TxnReply {
+        header: Some(header(VOTERS[0])),
+        applied: true,
+        responses: vec![read(Some(entry(b"first", b"value"))), deleted(1), written()],
+    };
+    let rows = validate(CLUSTER, VOTERS[0], &request, reply.clone())
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].as_ref().unwrap().key, b"first");
+    assert!(rows[1..].iter().all(Option::is_none));
+
+    for malformed in [deleted(0), deleted(2), deleted(-1), written(), read(None)] {
+        let mut bad = reply.clone();
+        bad.responses[1] = malformed;
+        assert_eq!(
+            validate(CLUSTER, VOTERS[0], &request, bad)
+                .unwrap_err()
+                .code(),
+            Code::DataLoss
+        );
+    }
+
+    let rejected = TxnReply {
+        applied: false,
+        responses: Vec::new(),
+        ..reply.clone()
+    };
+    assert!(
+        validate(CLUSTER, VOTERS[0], &request, rejected)
+            .unwrap()
+            .is_none()
+    );
+    let falsely_applied = TxnReply {
+        applied: false,
+        ..reply
+    };
+    assert_eq!(
+        validate(CLUSTER, VOTERS[0], &request, falsely_applied)
+            .unwrap_err()
+            .code(),
+        Code::DataLoss
+    );
+}
+
 fn success() -> TxnReply {
     TxnReply {
         header: Some(header(VOTERS[0])),
@@ -444,6 +513,7 @@ mod transport {
                     }
                     Some(RequestOp::Get(get)) => read(Some(entry(&get.key, b"verified response"))),
                     Some(RequestOp::Put(_)) => written(),
+                    Some(RequestOp::Delete(_)) => deleted(1),
                     None => panic!("malformed fixture request"),
                 })
                 .collect();
@@ -662,6 +732,70 @@ mod transport {
             );
             assert_eq!(fixture.counts(), [1, 0, 0]);
             assert_eq!(fixture.observed[0].first_bytes(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_refuses_non_debt_keys_and_missing_revision_fences_before_dispatch() {
+        let fixture = Fixture::new([None; 3]);
+        let key = debt_key(258);
+        let mut wrong_prefix = key.clone();
+        wrong_prefix[10] = b'b';
+        let mut too_long = key.clone();
+        too_long.push(0);
+        for invalid in [
+            Vec::new(),
+            b"/forge/v1/d/".to_vec(),
+            b"/forge/v1/debt".to_vec(),
+            wrong_prefix,
+            key[..key.len() - 1].to_vec(),
+            too_long,
+            debt_key(0),
+            debt_key(OBJECT_LIMIT as u64 + 1),
+        ] {
+            let result = fixture.client.transact(retire(invalid)).await;
+            assert_eq!(result.unwrap_err().code(), Code::Internal);
+        }
+
+        for conditions in [
+            vec![],
+            vec![Compare::revision(b"/forge/v1/debt", 29)],
+            vec![Compare::exists(&key)],
+            vec![Compare::value(&key, b"value")],
+            vec![Compare::revision(&key, 0)],
+            vec![Compare::revision(&key, -1)],
+        ] {
+            let mut request = retire(key.clone());
+            request.conditions = conditions;
+            assert_eq!(
+                fixture.client.transact(request).await.unwrap_err().code(),
+                Code::Internal
+            );
+        }
+        assert_eq!(fixture.counts(), [0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn exact_delete_sends_once_even_when_its_result_is_ambiguous() {
+        for (size, status) in [
+            (1, None),
+            (OBJECT_LIMIT as u64, None),
+            (258, Some(Code::Unavailable)),
+            (258, Some(Code::DeadlineExceeded)),
+        ] {
+            let fixture = Fixture::new([status, None, None]);
+            let request = retire(debt_key(size));
+            let sent = request.encode_to_vec();
+            let result = fixture.client.transact(request).await;
+            if status.is_none() {
+                let rows = result.unwrap().unwrap();
+                assert_eq!(rows.len(), 1);
+                assert!(rows[0].is_none());
+            } else {
+                assert_eq!(result.unwrap_err().code(), Code::Unavailable);
+            }
+            assert_eq!(fixture.counts(), [1, 0, 0]);
+            assert_eq!(fixture.observed[0].first_bytes(), sent);
         }
     }
 
