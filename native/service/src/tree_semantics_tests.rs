@@ -1,6 +1,6 @@
 //! REAPI Tree closure fixtures built with the vendored message types.
 
-use super::*;
+use super::parse_tree;
 use crate::api::{Digest, Directory, DirectoryNode, FileNode, Tree};
 use prost::Message;
 use sha2::{Digest as _, Sha256};

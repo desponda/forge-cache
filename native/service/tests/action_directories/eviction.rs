@@ -1,11 +1,10 @@
 //! Offline eviction must follow the resolved directory closure.
 
 use super::*;
-use std::process::Command;
-
-#[allow(dead_code)]
-#[path = "../../examples/forge-verify/process.rs"]
-mod process;
+use std::{
+    io::{Read as _, pipe},
+    process::Command,
+};
 
 const MAINTENANCE: Duration = Duration::from_secs(10);
 
@@ -56,18 +55,21 @@ async fn maintenance(
         .args(["maintenance", operation])
         .arg(path)
         .arg(&victim.digest.hash);
-    let output =
-        tokio::task::spawn_blocking(move || process::output(&mut command, MAINTENANCE, 4096))
-            .await
-            .unwrap()
-            .unwrap_or_else(|error| panic!("{operation}: {error}"));
+    let (reader, writer) = pipe().unwrap();
+    let report = root.start_report(command, writer).unwrap();
+    let output = tokio::task::spawn_blocking(move || report.wait(MAINTENANCE))
+        .await
+        .unwrap()
+        .unwrap_or_else(|error| panic!("{operation}: {error}"));
+    let mut stdout = Vec::new();
+    reader.take(4097).read_to_end(&mut stdout).unwrap();
+    assert!(
+        stdout.len() <= 4096,
+        "{operation}: oversized maintenance response"
+    );
     assert!(output.status.success(), "{operation}: {output:?}");
     assert!(output.stderr.is_empty(), "{operation}: {output:?}");
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        expected,
-        "{operation}"
-    );
+    assert_eq!(String::from_utf8(stdout).unwrap(), expected, "{operation}");
 }
 
 async fn evict(kind: Victim) {

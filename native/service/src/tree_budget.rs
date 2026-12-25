@@ -25,19 +25,23 @@ const HASH: u8 = 0x0a;
 const SIZE: u8 = 0x10;
 const EXECUTABLE: u8 = 0x20;
 
-pub(crate) fn check(mut wire: &[u8]) -> Result<(), Status> {
+pub(crate) fn check(mut wire: &[u8]) -> Result<Vec<&[u8]>, Status> {
     if wire.len() > MAX_BYTES {
         return Err(Status::resource_exhausted("Tree exceeds 1 MiB"));
     }
     let mut nodes = MAX_NODES;
-    directory(field(&mut wire, ROOT)?, &mut nodes)?;
+    let root = field(&mut wire, ROOT)?;
+    directory(root, &mut nodes)?;
+    // Keep the exact slices. Directory identity uses the bytes in CAS.
+    let mut records = vec![root];
     let mut children = MAX_DIRECTORIES - 1;
     while !wire.is_empty() {
         let child = field(&mut wire, CHILD)?;
         charge(&mut children, "too many Tree directories")?;
         directory(child, &mut nodes)?;
+        records.push(child);
     }
-    Ok(())
+    Ok(records)
 }
 
 fn invalid() -> Status {

@@ -164,7 +164,8 @@ mod tests {
     #[test]
     fn rejects_truncated_wrong_version_wrong_count_and_noncanonical_records() {
         let original = encode_tree(LEGACY, &[LEFT, RIGHT]).unwrap();
-        let invalid = |bytes| assert_eq!(split(bytes).unwrap_err().kind(), ErrorKind::InvalidData);
+        let invalid =
+            |bytes: &[u8]| assert_eq!(split(bytes).unwrap_err().kind(), ErrorKind::InvalidData);
         for len in 1..original.len() {
             invalid(&original[..len]);
         }
