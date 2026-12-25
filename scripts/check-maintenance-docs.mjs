@@ -8,7 +8,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const guideFiles = [
   'README.md', 'docs/HEALTH.md', 'docs/OPERATIONS.md', 'docs/RECLAIM.md', 'docs/RECLAIM_BATCH.md',
   'docs/RECONCILE.md', 'docs/SCRUB.md', 'docs/REPAIR_STATUS.md', 'docs/ESTIMATE.md',
-  'docs/MAINTENANCE_COMMANDS.md',
+  'docs/MAINTENANCE_COMMANDS.md', 'docs/LIVE_GROWTH.md',
 ];
 const read = file => readFileSync(path.join(root, file), 'utf8');
 const inventoryDoc = read('docs/MAINTENANCE_COMMANDS.md');
@@ -99,7 +99,7 @@ function checkLine(line, file, aliases, documented) {
   const first = tokens[0];
   if (first && ['maintenance', 'scrub', 'reconcile', 'reclaim', 'reclaim-batch', 'inspect-cluster', 'cluster-health', 'repair-status',
     'plan-growth', 'estimate-growth',
-    'prefill', 'grow', 'finish-growth', 'enroll', 'repair', 'rebuild', 'check'].includes(first)) {
+    'prefill', 'grow-live', 'cluster-current', 'grow', 'finish-growth', 'enroll', 'repair', 'rebuild', 'check'].includes(first)) {
     const id = checkInvocation(tokens, file);
     if (id) documented.add(id);
   }
@@ -146,7 +146,7 @@ function activeCommands(markdown, file, documented) {
     const tokens = tokenize(code.trim());
     const bare = tokens[0] === 'forge-service' ? tokens.length > 1
       : tokens[0] === 'maintenance' ? tokens.length > 2 : tokens.length > 1;
-    if (bare && /^(?:forge-service|(?:maintenance|scrub|reconcile|reclaim-batch|reclaim|inspect-cluster|cluster-health|repair-status|plan-growth|estimate-growth|prefill|grow|finish-growth|enroll|repair|rebuild|check)\b)/.test(code.trim())) {
+    if (bare && /^(?:forge-service|(?:maintenance|scrub|reconcile|reclaim-batch|reclaim|inspect-cluster|cluster-health|repair-status|plan-growth|estimate-growth|prefill|grow-live|cluster-current|grow|finish-growth|enroll|repair|rebuild|check)\b)/.test(code.trim())) {
       checkLine(code.trim(), file, new Map(), documented);
     }
   }

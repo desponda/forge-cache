@@ -1,6 +1,6 @@
 # Native maintenance command contract
 
-These local commands use the Rust service binary from the same checkout. Keep the action directory and owner directories in membership order. Stop the router and every owner before offline maintenance, growth, replacement or reclaim. Keep loopback endpoints trusted and use synthetic disposable data for the contract checks.
+These local commands use the Rust service binary from the same checkout. Keep the action directory and owner directories in membership order. Stop the router and every owner for offline maintenance, offline growth, replacement or reclaim. For [live expansion](LIVE_GROWTH.md), keep the authority and all owners running. Use the committed generation when requesting an append. Use `cluster-current` to reopen the committed layout on subsequent starts. Keep loopback endpoints trusted and use synthetic disposable data for the contract checks.
 
 ## Command examples
 
@@ -9,6 +9,8 @@ service=native/service/target/release/forge-service
 "$service" cluster-health "$ACTION_DIR"
 "$service" inspect-cluster "$ACTION_DIR"
 "$service" repair-status "$ACTION_DIR"
+"$service" cluster-current "$ACTION_DIR" "$PORT"
+"$service" grow-live "$ACTION_DIR" "$GENERATION" 2 "$P1,$P2,$P3"
 "$service" plan-growth "$ACTION_DIR" 2
 "$service" estimate-growth "$ACTION_DIR" 2 0 32 start
 "$service" enroll "$LEGACY_ACTION_DIR"
@@ -46,6 +48,8 @@ The checker reads this JSON inventory, confirms each usage clause still appears 
     { "id": "plan-growth", "usage": "plan-growth ACTION_DIR WEIGHT", "prefix": ["plan-growth"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "scripts/native-cluster.mjs", "text": "['plan-growth', join(root, name), '2']" }] },
     { "id": "estimate-growth", "usage": "estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR", "prefix": ["estimate-growth"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "scripts/native-estimate.mjs", "text": "command('estimate-growth', dir, weight, group, max, cursor)" }] },
     { "id": "prefill", "usage": "prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3", "prefix": ["prefill"], "minArgs": 8, "maxArgs": 8, "evidence": [{ "file": "scripts/native-cluster.mjs", "text": "transfer('prefill', 2," }] },
+    { "id": "cluster-current", "usage": "cluster-current ACTION_DIR PORT", "prefix": ["cluster-current"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/strict_reopen.rs", "text": "cluster-current" }] },
+    { "id": "grow-live", "usage": "grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3", "prefix": ["grow-live"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/live_growth.rs", "text": "grow-live" }] },
     { "id": "growth", "usage": "grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3", "prefix": ["grow"], "aliases": ["finish-growth"], "minArgs": 10, "maxArgs": null, "evidence": [{ "file": "scripts/native-cluster.mjs", "text": "live ? 'finish-growth' : 'grow'" }] },
     { "id": "scrub", "usage": "scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR", "prefix": ["scrub"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "scripts/native-scrub.mjs", "text": "command('scrub', action" }] },
     { "id": "reconcile", "usage": "reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR", "prefix": ["reconcile"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "scripts/native-reconcile.mjs", "text": "'reconcile', directory, String(generation)" }] },

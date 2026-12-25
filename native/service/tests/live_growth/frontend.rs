@@ -400,6 +400,17 @@ async fn persistent_ram_frontend_and_fresh_edges_survive_two_live_appends() {
         }
     }
     stop(reopened);
+
+    // A supervisor can keep the same command for future generations.
+    let mut restart = cli(&authority, "cluster-current");
+    restart.arg(port.to_string());
+    let current = root
+        .start(restart, START)
+        .expect("follow committed placement without static arguments");
+    let channel = channel(current.ready.address);
+    read(&channel, &acknowledged).await;
+    action_at(&channel, &second_action.0, &second_action.1).await;
+    stop(current);
     for group in groups {
         group.services.into_iter().for_each(stop);
     }

@@ -701,6 +701,28 @@ To replace the first member of the second triple in the README example, stop the
 
 After success start the new directory on 9201 and restart the survivors and router on their original ports. Confirm a complete write and FindMissingBlobs on the affected shard and read known outputs directly from the new owner. A failed rebuild can leave a partial destination. Preserve it and both source stores, especially after an uncertain directory sync. On restart the router accepts only the selected identity. Check a three-member presence query against the recovered configuration before resuming traffic. Do not edit the map or reuse a partially built directory for another attempt.
 
+### Live capacity expansion
+
+On Linux run the focused recovery and wire tests from the repository root.
+
+```sh
+cargo test --locked --manifest-path native/service/Cargo.toml --lib --bin forge-service \
+  --test live_growth --test strict_reopen --test membership_rollback \
+  --test authority_volume_recovery --test growth_dependencies
+```
+
+[Operator steps](LIVE_GROWTH.md) and the [protocol decision](decisions/0015-live-growth.md)
+describe a live append with three required acknowledgements. The test
+gates real owner writes and confirms foreground progress before releasing
+the copy. It exercises a held old-only upload, a lost destination, CLI
+cancellation, an authority kill, retry, action publication while copying
+and a low digest inserted after the scan passed it. A separate test keeps
+a single connection to a bounded RAM frontend across two appends, checks
+cache hits, queries fresh edges, reopens all nine owners, and reads the
+known bytes independently of frontend RAM. Store tests inject faults on
+both sides of the prepare, finalization and interrupted-prepare cleanup
+syncs. This evidence covers trusted loopback and process loss only.
+
 ### Weighted growth
 
 On Linux, run the [sharded mirrors](#sharded-mirrors) fixture for the nine-owner case. It checks independent vectors for weights 1, 1, 2. Two old groups each release 16,384 of their 32,768 partitions. The fixture scans 14 source rows and copies four distinct objects totaling 19 logical bytes to each of three members. Two objects exist on only one source apiece. Verify placement directly on all nine endpoints, restart twice, rebuild one member of an original group and one member of the new group, and recheck actions.

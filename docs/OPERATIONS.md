@@ -30,6 +30,10 @@ inventory:
 
 Treat the claim template and existing claim name as fixed for the lifetime of a release. Follow the CSI driver's PVC expansion procedure for an existing volume. Verify the realized capacity before increasing `cache.maxMiB`. The chart still checks the original generated template request. Plan a separate release and dedicated claim for a different StorageClass, claim template or existing claim name. Carry forward the complete known-good store only after stopping the old owner and verifying the volume handoff.
 
+## Adding a group while serving
+
+Use [the live expansion procedure](LIVE_GROWTH.md) for a local strict router with standard owners and inventory enabled. Verify the target volumes first and keep the existing listener and owners running. The single-owner Helm chart does not manage sharded placement or coordinate this operation.
+
 ## Reopening a volume
 
 1. Identify the intended claim and bound PV. Confirm the previous owner has stopped and the volume has detached where applicable. For release `build`, the generated claim is `data-forge-build-0`. The chart requests `Retain` on both StatefulSet deletion and scale-down. Reinstalling the same release can reopen the retained claim. A supplied claim is managed independently. Record claim identity, storage class, access mode and capacity before uninstall or reattachment.

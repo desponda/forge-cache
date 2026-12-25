@@ -1,6 +1,6 @@
 use super::{
     Cluster, WaveKind,
-    cas::{check_live_write_time, live_write},
+    cas::{check_live_write_time, live_lookup, live_write},
     ranges::Plan,
 };
 use crate::bytestream::{FRAME, resource, timed, transfer, upload, validate_read};
@@ -275,6 +275,35 @@ async fn collect(
 }
 
 impl Cluster {
+    async fn upload_status_omitted(
+        &self,
+        group: usize,
+        request: QueryWriteStatusRequest,
+        size: u64,
+        serial: bool,
+    ) -> Result<bool, Status> {
+        let query = async move |channel: crate::frontend::RequestChannel| {
+            let mut client = ByteStreamClient::new(channel).max_decoding_message_size(128);
+            let call = client.query_write_status(request.clone());
+            let reply = forward_until(call, Instant::now() + PEER_TIMEOUT)
+                .await?
+                .into_inner();
+            if !reply.complete {
+                return Err(Status::not_found("incomplete replica"));
+            }
+            if reply.committed_size != size as i64 {
+                return Err(Status::data_loss("unexpected replica size"));
+            }
+            Ok(())
+        };
+        let replies = if serial {
+            self.serial_lookup(group, WaveKind::Lookup, query).await?
+        } else {
+            self.mirror_wave(group, WaveKind::Lookup, query).await?
+        };
+        Ok(replies.iter().any(Option::is_none))
+    }
+
     async fn write_upload(
         &self,
         key: [u8; 32],
@@ -472,29 +501,32 @@ impl ByteStream for Cluster {
         let request = request.into_inner();
         let (key, size) = resource(&request.resource_name, true)?;
         let group = self.shard(&key);
-        let replies = self
-            .mirror_wave(group, WaveKind::Lookup, async move |channel| {
-                let mut client = ByteStreamClient::new(channel).max_decoding_message_size(128);
-                let call = client.query_write_status(request.clone());
-                let reply = forward_until(call, Instant::now() + PEER_TIMEOUT)
+        if let Some(target) = self.staging.as_deref()
+            && target.shard(&key) != group
+        {
+            // A cancelled pre-transition upload can finish on the old
+            // owners after the growth inventory has passed its digest.
+            live_lookup(Instant::now() + PEER_TIMEOUT, async {
+                if self
+                    .upload_status_omitted(group, request.clone(), size, false)
                     .await?
-                    .into_inner();
-                if !reply.complete {
-                    return Err(Status::not_found("incomplete replica"));
-                }
-                if reply.committed_size != size as i64 {
-                    return Err(Status::data_loss("unexpected replica size"));
+                    || target
+                        .upload_status_omitted(target.shard(&key), request, size, true)
+                        .await?
+                {
+                    return Err(Status::not_found("retry upload to confirm both placements"));
                 }
                 Ok(())
             })
             .await?;
-        if replies.iter().any(Option::is_none) {
+        } else if self
+            .upload_status_omitted(group, request, size, false)
+            .await?
+            && !self.repair_pending(key, size).await?
+        {
             // Two owner commits can outlive a cancelled request whose
             // repair transaction never committed. A query is read-only.
-            let pending = self.repair_pending(key, size).await?;
-            if !pending {
-                return Err(Status::not_found("retry upload to confirm replication"));
-            }
+            return Err(Status::not_found("retry upload to confirm replication"));
         }
         Ok(Response::new(QueryWriteStatusResponse {
             committed_size: size as i64,
