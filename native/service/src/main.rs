@@ -113,6 +113,16 @@ impl Cache {
         &self,
         work: impl FnOnce(&RwLock<Backend>) -> Result<T, Status> + Send + 'static,
     ) -> Result<Response<T>, Status> {
+        self.start_work(work)?
+            .await
+            .map_err(|_| Status::internal("storage worker failed"))?
+            .map(Response::new)
+    }
+
+    fn start_work<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&RwLock<Backend>) -> Result<T, Status> + Send + 'static,
+    ) -> Result<tokio::task::JoinHandle<Result<T, Status>>, Status> {
         // Cancellation of the RPC must not free a slot while sync I/O is in progress.
         let slot = self
             .slots
@@ -120,12 +130,10 @@ impl Cache {
             .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted("storage busy"))?;
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || {
+        Ok(tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            work(&store).map(Response::new)
-        })
-        .await
-        .map_err(|_| Status::internal("storage worker failed"))?
+            work(&store)
+        }))
     }
 }
 

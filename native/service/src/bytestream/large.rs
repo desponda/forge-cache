@@ -55,19 +55,19 @@ pub(super) async fn read(
     permit: OwnedSemaphorePermit,
 ) -> Result<Response<BoxStream<ReadResponse>>, Status> {
     cache.flights.record_origin();
-    let (read, permit) = cache
-        .run(move |db| {
-            let db = db
-                .read()
-                .map_err(|_| Status::internal("store unavailable"))?;
-            let reader = db
-                .large_read(key, size, range)
-                .map_err(storage_error)?
-                .ok_or_else(|| Status::not_found("missing blob"))?;
-            Ok((reader, Arc::new(permit)))
-        })
-        .await?
-        .into_inner();
+    let mut worker = AbortQueued(cache.start_work(move |db| {
+        let db = db
+            .read()
+            .map_err(|_| Status::internal("store unavailable"))?;
+        let reader = db
+            .large_read(key, size, range)
+            .map_err(storage_error)?
+            .ok_or_else(|| Status::not_found("missing blob"))?;
+        Ok((reader, Arc::new(permit)))
+    })?);
+    let (read, permit) = (&mut worker.0)
+        .await
+        .map_err(|_| Status::internal("storage worker failed"))??;
     let frames = Frames {
         state: State::Ready(read),
         data: Bytes::new(),
@@ -79,7 +79,7 @@ pub(super) async fn read(
 
 enum State {
     Ready(LargeRead),
-    Pending(JoinHandle<io::Result<(LargeRead, Option<Vec<u8>>)>>),
+    Pending(AbortQueued<io::Result<(LargeRead, Option<Vec<u8>>)>>),
     Done,
 }
 
@@ -105,13 +105,14 @@ impl Stream for Frames {
                     // The HTTP body may time out during a positioned read.
                     // Keep its transfer charge alive until the worker exits.
                     let permit = self.permit.clone();
-                    self.state = State::Pending(tokio::task::spawn_blocking(move || {
+                    let worker = tokio::task::spawn_blocking(move || {
                         let _guard = permit;
                         let data = reader.next_chunk()?;
                         Ok((reader, data))
-                    }));
+                    });
+                    self.state = State::Pending(AbortQueued(worker));
                 }
-                State::Pending(mut worker) => match Pin::new(&mut worker).poll(cx) {
+                State::Pending(mut worker) => match Pin::new(&mut worker.0).poll(cx) {
                     Poll::Pending => {
                         self.state = State::Pending(worker);
                         return Poll::Pending;
