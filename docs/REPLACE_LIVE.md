@@ -1,9 +1,7 @@
 # Replace an unavailable local mirror while serving
 
-This runbook follows replacement integration revision `debba8bf`.
-Main at `714a0e1` lacks both replacement command handlers. Use a single
-replacement-capable build for the authority, owners and CLI. Keep that build
-through strict recovery, including after a lost reply.
+Use one replacement-capable build for the authority, owners and command
+line tools through strict recovery, including after a lost reply.
 
 Replace one unavailable standard owner in a three-owner group behind an
 explicit Linux loopback `cluster` authority with `FORGE_MIRROR_ACKS=2`.
@@ -53,30 +51,24 @@ held only by the unavailable owner.
 
 ## Prepare and fence the same-port candidate
 
-Start a fresh standard owner on a distinct, empty volume and a temporary
-unused loopback port to assign its durable identity. Set `CANDIDATE_DIR`
-to that volume's private directory and `PROVISION_PORT` to the temporary
-port. Keep owner flags separate from router flags.
+Use a separate volume. Verify its mount and prepare an empty, private
+directory owned by the service account with mode 0700. Run as that user
+with `/proc` available and no `FORGE_*` environment settings. The
+command does not bind a port or change the running cluster.
 
 ```sh
-FORGE_PREFILL_SOURCE=1 FORGE_REQUIRE_EXISTING_STORE=0 \
-  forge-service "$CANDIDATE_DIR" "$PROVISION_PORT"
+CANDIDATE_HEX=$(forge-service prepare-member "$CANDIDATE_DIR") || exit 1
 ```
 
-Use a local REAPI client to call `Capabilities/GetCapabilities` for the
-default instance on the temporary port. Require a successful RPC, the
-standard 16 MiB CAS limit and exactly one response metadata value named
-`x-forge-static-replica-v1`. Record its 64 lowercase hex characters as
-`CANDIDATE_HEX`. This example uses an existing local `grpcurl` client and
-the checkout's vendored schema.
+Keep the 64 lowercase hex characters it prints. If you lose the output,
+retry on the same unused volume. A complete empty standard owner with
+its identity already committed returns the same identity. An incomplete
+pair, a busy volume, a payload tail, existing data, unexpected files or
+a different storage profile can cause refusal. Inspect the volume before
+proceeding. Do not remove files to force a retry. Once the volume is in
+use, retain the original preparation receipt.
 
-```sh
-grpcurl -plaintext -v -import-path proto \
-  -proto build/bazel/remote/execution/v2/remote_execution.proto -d '{}' \
-  "127.0.0.1:$PROVISION_PORT" build.bazel.remote.execution.v2.Capabilities/GetCapabilities
-```
-
-Stop and reap the temporary process. Keep the target port vacant. Use
+Keep the target port vacant. Use
 `ATTEMPT=1` for the first attempt on this authority. Each fresh attempt
 uses the next consecutive ID after the last resolved attempt and a new
 candidate identity. Abandonment consumes that identity. The history is

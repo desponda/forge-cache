@@ -145,7 +145,15 @@ impl Store {
         if self.format == StoreFormat::Mapping {
             return self.member_id()?.ok_or_else(corrupt);
         }
-        let old = state(&self.index()?.begin_read().map_err(Error::other)?)?;
+        let tx = self.index()?.begin_read().map_err(Error::other)?;
+        if placement::read(&tx)?.is_some() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "an action authority cannot receive a storage identity",
+            ));
+        }
+        let old = state(&tx)?;
+        drop(tx);
         if let Some(id) = old.id {
             return Ok(id);
         }

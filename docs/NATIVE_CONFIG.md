@@ -308,17 +308,17 @@ cursor. A changed membership requires a new pass from `start`.
 The report describes sampled metadata. Payloads, action dependencies
 and destination capacity still require verification.
 
-Provision the candidate in a fresh, separate directory.
+Prepare a fresh, private directory on the candidate volume. Use a clean
+environment with no `FORGE_*` variables. This Linux command provisions a
+standard owner without opening a listener. Preserve the returned identity.
 
 ```sh
-FORGE_REQUIRE_EXISTING_STORE=0 FORGE_PREFILL_SOURCE=1 forge-service "$CANDIDATE_DIR" 0
+CANDIDATE=$(forge-service prepare-member "$CANDIDATE_DIR") || exit 1
 ```
 
-Use the loopback port printed by that owner. Obtain its persisted identity from
-the `x-forge-static-replica-v1` response header on a direct
-`Capabilities/GetCapabilities` call without a request pin. Stop and
-reap that process before reusing the directory. Use its 64 lowercase hex
-characters as `CANDIDATE`. Set `ATTEMPT` to `1` for the first replacement
+A retry on that same unused standard volume returns its existing identity.
+See [candidate preparation](REPLACE_LIVE.md#prepare-and-fence-the-same-port-candidate)
+for file and ownership requirements. Set `ATTEMPT` to `1` for the first replacement
 and increment the last resolved attempt number for each fresh attempt,
 up to 4096.
 Run all control commands locally as the authority's effective user.
@@ -442,7 +442,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
 
 ```json native-config-inventory
 {
-  "usageCommands": ["local-cluster", "quorum-init", "quorum-router", "quorum-status", "quorum-health", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "replacement-preflight", "replace-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
+  "usageCommands": ["local-cluster", "quorum-init", "quorum-router", "quorum-status", "quorum-health", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "prepare-member", "replacement-preflight", "replace-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
   "variables": [
     { "name": "FORGE_MAX_BYTES", "role": "owner and cluster router local stores", "default": "1073741824 bytes", "accepted": "unsigned byte count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_OBJECTS", "role": "owner and cluster router local stores", "default": "65536", "accepted": "unsigned count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
