@@ -94,8 +94,12 @@ RAM residency independently of current owner availability.
   reply can fail the page while ordinary service RPCs still work. Check the
   owner flags, versions and logs. An unsupported RPC provides no copy evidence.
 - A temporarily unavailable view can return `503`, for example when no owner
-  inventory answers or when an action index sample is busy. Wait and retry
-  the same page. For persistent CAS failures use
+  inventory answers or when an action index sample is busy. HTML GETs show
+  an unavailable page with a retry link and navigation to the other views.
+  On a CAS page, select another shard to inspect that group independently.
+  During a busy observation, wait and retry when the observation slot is
+  free. The diagnostic displays no copy evidence. JSON endpoints still
+  return `503` with an empty body in these cases. For persistent CAS failures use
   `"$service" cluster-health "$demo/actions"` to check endpoint response and
   identity. Check inventory support and stored bytes separately.
   [Health diagnostics](HEALTH.md)
@@ -120,6 +124,8 @@ index, response and in-flight memory. [Router RAM limits](ROUTER_RAM.md)
 
 From the repository root, with the locked dependencies cached, run the local
 process suites for opt-in, copy visibility, pagination and action metadata.
+The cluster dashboard suite also checks navigation to a healthy shard
+after all owners of the default shard stop.
 
 ```sh
 CARGO_BUILD_JOBS=1 cargo test --offline --locked \

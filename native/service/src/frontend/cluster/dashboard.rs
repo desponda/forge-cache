@@ -5,6 +5,7 @@ mod html;
 mod query;
 
 use super::{Cluster, Frontend, live, union};
+use crate::frontend::metrics_http::Rendered;
 use hyper::StatusCode;
 use query::View;
 use serde_json::{Value, json};
@@ -13,6 +14,7 @@ use tokio::sync::Semaphore;
 
 const PAGE: usize = 32;
 const BUSY: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+const HTML: &str = "text/html; charset=utf-8";
 type Key = ([u8; 32], u64);
 
 #[derive(Clone)]
@@ -33,27 +35,31 @@ impl Dashboard {
         }
     }
 
-    pub(in crate::frontend) async fn render(
-        &self,
-        target: &str,
-    ) -> Result<(&'static str, String), StatusCode> {
+    pub(in crate::frontend) async fn render(&self, target: &str) -> Rendered {
         let (view, api) = query::parse(target)?;
         let route = self.routes.snapshot();
         let cluster = &route.cluster;
-        let mut page = match view {
-            View::Cas(group, after) => self.cas(cluster, group, after).await?,
-            View::Hot(after) => hot(cluster, after)?,
-            View::Actions(after) => {
-                let page = actions::page(cluster, self.actions.clone(), after, PAGE).await?;
-                keys(page.rows, page.more)
-            }
+        let observation = match view {
+            View::Cas(group, after) => self.cas(cluster, group, after).await,
+            View::Hot(after) => hot(cluster, after),
+            View::Actions(after) => actions::page(cluster, self.actions.clone(), after, PAGE)
+                .await
+                .map(|page| keys(page.rows, page.more)),
         };
-        page["generation"] = json!(route.generation);
+        let generation = route.generation;
+        let groups = cluster.shards.len();
         drop(route);
+        let mut page = match observation {
+            Err(BUSY) if !api => {
+                return Ok((BUSY, HTML, html::unavailable(&view, generation, groups)));
+            }
+            other => other?,
+        };
+        page["generation"] = json!(generation);
         if api {
-            Ok(("application/json", page.to_string()))
+            Ok((StatusCode::OK, "application/json", page.to_string()))
         } else {
-            Ok(("text/html; charset=utf-8", html::render(&view, &page)))
+            Ok((StatusCode::OK, HTML, html::render(&view, &page)))
         }
     }
 
@@ -121,4 +127,54 @@ fn keys(items: Vec<Key>, more: bool) -> Value {
         .map(|(key, size)| json!({"hash":hex(&key), "size":size}))
         .collect();
     json!({"rows":rows, "next":next})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Cache, Store,
+        cas_dir::Dir,
+        frontend::cluster::{Authority, Placement, rotation},
+    };
+
+    #[tokio::test]
+    async fn busy_action_view_preserves_status_and_json_error_contract() {
+        let dir = Dir::new();
+        let cluster = Cluster {
+            staging: None,
+            shards: Arc::default(),
+            actions: Authority::Local(Cache::new(Store::open(&dir.0, 4096, 8, 16).unwrap())),
+            debt: None,
+            tolerate_one: false,
+            early_fallback: false,
+            local_verify: false,
+            ram: None,
+            proofs: Arc::default(),
+            waves: None,
+            rotation: Arc::new(rotation::Rotation::new(1)),
+            placement: Arc::new(Placement::initial(1).unwrap()),
+            metrics: None,
+        };
+        let dashboard = Dashboard::new(live::Router::new(live::Route {
+            cluster,
+            generation: 1,
+            fingerprint: String::new(),
+            action_pin: String::new(),
+            follower_pin: None,
+            follower: None,
+        }));
+        let busy = dashboard.actions.try_acquire().unwrap();
+        let (status, mime, body) = dashboard.render("/actions").await.unwrap();
+        assert_eq!((status, mime), (StatusCode::SERVICE_UNAVAILABLE, HTML));
+        assert!(body.contains("Inventory unavailable"));
+        assert!(body.contains("href=\"/hot\""));
+        assert!(!body.contains("<table"));
+        assert_eq!(dashboard.render("/api/actions").await, Err(BUSY));
+        drop(busy);
+        assert_eq!(
+            dashboard.render("/actions").await.unwrap().0,
+            StatusCode::OK
+        );
+    }
 }

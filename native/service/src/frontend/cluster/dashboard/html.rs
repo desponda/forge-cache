@@ -42,8 +42,8 @@ fn availability(page: &Value) -> [Option<bool>; 3] {
     std::array::from_fn(|slot| page["available"][slot].as_bool())
 }
 
-fn observation(out: &mut String, page: &Value, group: usize) {
-    let count = page["groups"].as_u64().unwrap_or(0).min(MAX_GROUPS as u64);
+fn shards(out: &mut String, group: usize, count: u64) {
+    let count = count.min(MAX_GROUPS as u64);
     if count != 0 {
         out.push_str("<nav class=shards aria-label=\"CAS shards\">");
         for shard in 0..count {
@@ -59,6 +59,10 @@ fn observation(out: &mut String, page: &Value, group: usize) {
         }
         out.push_str("</nav>");
     }
+}
+
+fn observation(out: &mut String, page: &Value, group: usize) {
+    shards(out, group, page["groups"].as_u64().unwrap_or(0));
     let answered = availability(page)
         .iter()
         .filter(|&&owner| owner == Some(true))
@@ -159,6 +163,19 @@ fn table(out: &mut String, page: &Value, view: &View, heading: &str) {
 }
 
 pub(super) fn render(view: &View, page: &Value) -> String {
+    render_page(view, Content::Data(page))
+}
+
+pub(super) fn unavailable(view: &View, generation: u64, groups: usize) -> String {
+    render_page(view, Content::Unavailable { generation, groups })
+}
+
+enum Content<'a> {
+    Data(&'a Value),
+    Unavailable { generation: u64, groups: usize },
+}
+
+fn render_page(view: &View, content: Content<'_>) -> String {
     let (heading, path, api, group, cursor) = match view {
         View::Cas(group, after) => (
             "CAS shards",
@@ -186,7 +203,10 @@ pub(super) fn render(view: &View, page: &Value) -> String {
                 .map(|(key, size)| format!("{}-{size}", hex(key))),
         ),
     };
-    let mut out = String::with_capacity(16 << 10);
+    let mut out = String::with_capacity(match content {
+        Content::Data(_) => 16 << 10,
+        Content::Unavailable { .. } => CSS.len() + 1024,
+    });
     let _ = write!(
         out,
         "<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content=\"width=device-width, initial-scale=1\"><title>{heading} · Forge Cache</title><style>{CSS}</style></head><body><header class=masthead><div class=shell><span class=brand>Forge Cache</span><nav aria-label=\"Inventory views\">"
@@ -203,14 +223,30 @@ pub(super) fn render(view: &View, page: &Value) -> String {
         };
         let _ = write!(out, "<a href=\"{href}\"{current}>{label}</a>");
     }
-    let generation = page["generation"]
-        .as_u64()
-        .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+    let generation = match content {
+        Content::Data(page) => page["generation"].as_u64(),
+        Content::Unavailable { generation, .. } => Some(generation),
+    }
+    .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
     let json = target(api, group, cursor.as_deref());
     let _ = write!(
         out,
         "</nav></div></header><main class=shell><div class=heading><div><h1>{heading}</h1><p>Placement generation {generation}</p></div><a class=button href=\"{json}\">View JSON</a></div>"
     );
+    let page = match content {
+        Content::Data(page) => page,
+        Content::Unavailable { groups, .. } => {
+            if let Some(group) = group {
+                shards(&mut out, group, groups as u64);
+            }
+            let retry = target(path, group, cursor.as_deref());
+            let _ = write!(
+                out,
+                "<aside class=\"observation partial\"><strong>Inventory unavailable</strong><p>This page could not be sampled. Retry shortly or choose another view.</p></aside><nav class=pager aria-label=\"Inventory navigation\"><a class=button href=\"{retry}\">Retry this page</a></nav></main></body></html>"
+            );
+            return out;
+        }
+    };
     match view {
         View::Cas(group, _) => observation(&mut out, page, *group),
         View::Hot(_) => out.push_str("<p class=note>Resident keys in this router’s RAM cache. Membership can change between requests.</p>"),
@@ -324,5 +360,37 @@ mod tests {
         assert!(hot.contains("Router RAM cache is disabled."));
         assert!(hot.contains("href=\"/api/hot\""));
         assert!(!hot.contains("rel=next"));
+    }
+
+    #[test]
+    fn unavailable_inventory_keeps_navigation_without_copy_evidence() {
+        let cursor = hex(&[1; 32]);
+        for (view, retry) in [
+            (
+                View::Cas(0, Some([1; 32])),
+                format!("/?group=0&amp;after={cursor}"),
+            ),
+            (
+                View::Hot(Some(([1; 32], 0))),
+                format!("/hot?after={cursor}-0"),
+            ),
+            (View::Actions(None), "/actions".to_owned()),
+        ] {
+            let html = unavailable(&view, 7, usize::MAX);
+            assert!(html.contains("Placement generation 7"));
+            assert!(html.contains("Inventory unavailable"));
+            assert!(html.contains("href=\"/hot\""));
+            assert!(html.contains("href=\"/actions\""));
+            assert!(html.contains(&format!("href=\"{retry}\"")));
+            assert!(!html.contains("<table"));
+            assert!(!html.contains("owners answered"));
+            assert!(!html.contains("rel=next"));
+            assert!(html.len() < 8 << 10);
+            if matches!(view, View::Cas(..)) {
+                assert_eq!(html.matches("aria-label=\"CAS shards\"").count(), 1);
+                assert!(html.contains("href=\"/?group=1\""));
+                assert!(!html.contains(&format!("?group={MAX_GROUPS}")));
+            }
+        }
     }
 }

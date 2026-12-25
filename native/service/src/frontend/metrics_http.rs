@@ -86,7 +86,7 @@ fn route<B>(request: &Request<B>, host: &str, pages: bool) -> Result<Target, Sta
     Err(StatusCode::NOT_FOUND)
 }
 
-type Rendered = Result<(&'static str, String), StatusCode>;
+pub(super) type Rendered = Result<(StatusCode, &'static str, String), StatusCode>;
 
 fn metrics_report(render: impl FnOnce(&mut dyn fmt::Write) -> Result<(), StatusCode>) -> Rendered {
     let mut report = Report::default();
@@ -94,20 +94,24 @@ fn metrics_report(render: impl FnOnce(&mut dyn fmt::Write) -> Result<(), StatusC
     if report.overflowed {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
-    Ok(("text/plain; version=0.0.4; charset=utf-8", report.text))
+    Ok((
+        StatusCode::OK,
+        "text/plain; version=0.0.4; charset=utf-8",
+        report.text,
+    ))
 }
 
 fn page_report(result: Rendered) -> Rendered {
-    let (mime, body) = result?;
+    let (code, mime, body) = result?;
     if body.len() > MAX_PAGE_BYTES {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
-    Ok((mime, body))
+    Ok((code, mime, body))
 }
 
 fn response(result: Rendered) -> Response<Full<Bytes>> {
     let (code, mime, body) = match result {
-        Ok((mime, body)) => (StatusCode::OK, mime, Bytes::from(body)),
+        Ok((code, mime, body)) => (code, mime, Bytes::from(body)),
         Err(code) => (code, "text/plain", Bytes::new()),
     };
     let mut response = Response::builder()
@@ -331,14 +335,24 @@ mod tests {
     #[tokio::test]
     async fn dashboard_response_cap_counts_bytes_and_discards_overflow() {
         let data = "é".repeat(MAX_PAGE_BYTES / 2);
-        let ok = response(page_report(Ok(("text/html; charset=utf-8", data.clone()))));
-        assert_eq!(ok.status(), StatusCode::OK);
-        assert_eq!(ok.headers()["content-type"], "text/html; charset=utf-8");
-        assert_eq!(ok.headers()["cache-control"], "no-store");
-        assert_eq!(ok.headers()["x-content-type-options"], "nosniff");
-        assert_eq!(ok.into_body().collect().await.unwrap().to_bytes(), data);
+        for code in [StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE] {
+            let reply = response(page_report(Ok((
+                code,
+                "text/html; charset=utf-8",
+                data.clone(),
+            ))));
+            assert_eq!(reply.status(), code);
+            assert_eq!(reply.headers()["content-type"], "text/html; charset=utf-8");
+            assert_eq!(reply.headers()["cache-control"], "no-store");
+            assert_eq!(reply.headers()["x-content-type-options"], "nosniff");
+            assert_eq!(reply.into_body().collect().await.unwrap().to_bytes(), data);
+        }
 
-        let overflow = response(page_report(Ok(("text/html; charset=utf-8", data + "!"))));
+        let overflow = response(page_report(Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "text/html; charset=utf-8",
+            data + "!",
+        ))));
         assert_eq!(overflow.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(
             overflow

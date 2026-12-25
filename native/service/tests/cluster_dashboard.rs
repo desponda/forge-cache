@@ -134,6 +134,92 @@ async fn cluster_dashboard_keeps_reachability_contents_ram_and_actions_distinct(
         .expect("dashboard topology deadline");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dashboard_outage_page_links_to_the_healthy_group() {
+    timeout(Duration::from_secs(45), outage_navigation())
+        .await
+        .expect("dashboard outage topology deadline");
+}
+
+async fn outage_navigation() {
+    let root = TestRoot::new().unwrap();
+    let mut owners: [[Service; 3]; 2] = std::array::from_fn(|group| {
+        std::array::from_fn(|slot| {
+            let path = root.store(&format!("owner-{group}-{slot}")).unwrap();
+            let mut command = root.owner(&path, 0);
+            command
+                .env("FORGE_PREFILL_SOURCE", "1")
+                .env("TOKIO_WORKER_THREADS", "2");
+            root.start(command, START).expect("start inventory owner")
+        })
+    });
+    let ports = owners
+        .each_ref()
+        .map(|group| group.each_ref().map(|owner| owner.ready.address.port()));
+    let path = root.store("outage-dashboard").unwrap();
+    let mut command = root.router(&path, 0, &ports);
+    command
+        .env("FORGE_INVENTORY_PORT", "0")
+        .env("FORGE_CLUSTER_DASHBOARD", "1")
+        .env("TOKIO_WORKER_THREADS", "2");
+    let mut router = root.start(command, START).expect("start dashboard router");
+    let address = router.ready.inventory.unwrap();
+
+    let blob = Blob::new("healthy inventory record", b"group one fixture 1");
+    let client = Client::connect_once(router.ready.address).await;
+    rpc(client.put_batch(&[&blob])).await.unwrap();
+    html(address, "/", None).await;
+    for owner in &mut owners[0] {
+        stop(owner);
+    }
+
+    let response = http::request(address, Method::GET, "/", &[]).await;
+    assert_eq!(response.status, 503);
+    assert_eq!(response.headers["content-type"], "text/html; charset=utf-8");
+    assert_eq!(response.headers["cache-control"], "no-store");
+    assert!(response.body.contains("Inventory unavailable"));
+    assert!(response.body.len() < 8 << 10);
+    assert!(!response.body.contains("<table"));
+    assert!(!response.body.contains(&blob.digest.hash));
+    for link in ["/?group=1", "/hot", "/actions"] {
+        assert!(response.body.contains(&format!("href=\"{link}\"")));
+        html(
+            address,
+            link,
+            (link == "/?group=1").then_some(blob.digest.hash.as_str()),
+        )
+        .await;
+    }
+
+    let healthy = get_json(address, "/api/cluster?group=1").await;
+    assert_eq!(healthy["group"], 1);
+    assert_eq!(healthy["groups"], 2);
+    assert_eq!(healthy["available"], json!([true, true, true]));
+    assert_eq!(healthy["complete"], true);
+    assert_eq!(rows(&healthy).len(), 1);
+    identity(&rows(&healthy)[0], &blob.digest);
+    assert_eq!(rows(&healthy)[0]["assigned_group"], 1);
+    assert_eq!(rows(&healthy)[0]["copies"], json!([true, true, true]));
+
+    for (method, target, status) in [
+        (Method::GET, "/api/cluster", 503),
+        (Method::HEAD, "/", 405),
+        (Method::GET, "/unknown", 404),
+        (Method::GET, "/?group=2", 400),
+    ] {
+        let response = http::request(address, method, target, &[]).await;
+        assert_eq!(response.status, status, "{target}");
+        assert_eq!(response.headers["content-type"], "text/plain");
+        assert!(response.body.is_empty(), "{target}");
+    }
+
+    drop(client);
+    stop(&mut router);
+    for owner in &mut owners[1] {
+        stop(owner);
+    }
+}
+
 async fn exercise() {
     let root = TestRoot::new().unwrap();
     let mut owners: [Service; 3] = std::array::from_fn(|index| {
