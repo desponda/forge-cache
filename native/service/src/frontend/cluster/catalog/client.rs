@@ -63,16 +63,27 @@ where
         // A mutation result is meaningful only after exactly one message
         // and a successful terminal status, both inside this attempt.
         async {
-            let mut stream = grpc
+            let response = grpc
                 .server_streaming(
                     request,
                     PathAndQuery::from_static(path),
                     ProstCodec::default(),
                 )
-                .await?
-                .into_inner();
+                .await?;
+            // Initial status denotes a trailers-only response. It cannot
+            // acknowledge a transaction that requires a reply message.
+            if response.metadata().contains_key("grpc-status") {
+                return Err(invalid());
+            }
+            let mut stream = response.into_inner();
             let reply = stream.message().await?.ok_or_else(invalid)?;
             if stream.message().await?.is_some() {
+                return Err(invalid());
+            }
+            let trailers = stream.trailers().await?.ok_or_else(invalid)?;
+            let values = trailers.get_all("grpc-status");
+            let mut status = values.iter();
+            if !matches!(status.next(), Some(value) if value == "0") || status.next().is_some() {
                 return Err(invalid());
             }
             Ok(reply)
