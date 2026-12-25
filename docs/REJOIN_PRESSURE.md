@@ -63,3 +63,19 @@ The baseline missed the 18-second repair deadline. The candidate passed
 three repetitions, including deferral while three slots were occupied.
 The workload measures recovery of a fixed backlog during uploads to a
 healthy group. It does not measure a growing backlog or physical writes.
+
+## Verification mode under load
+
+Use the same release service for both runs. Alternate `--pressure` and
+`--pressure-local` within successive pairs. The second mode enables
+`FORGE_LOCAL_VERIFY=1` on every owner, including the returning process,
+and on the authority. Keep the edges unchanged. Use the
+[paired summary](PRESSURE_SUMMARY.md) to check the logs.
+
+Six alternating ARM64 Linux tmpfs pairs completed 96 repairs and
+acknowledged 14 foreground writes per measured interval in both modes,
+without refusals. Median foreground p99 was 901.6 ms streamed
+(876.0–906.1) and 908.9 ms local (892.7–912.3). The median paired
+increase was 7.0 ms. Each upload includes 840 ms of deliberate pacing.
+This small sample cannot resolve production tail latency. See the
+[separate idle measurement](REPAIR_COST.md) for traffic and CPU costs.

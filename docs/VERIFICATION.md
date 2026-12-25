@@ -2,6 +2,8 @@
 
 Run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test batch_fairness --test mixed_foreground --example readwidth-load` on Linux. Compare [owner restart traffic](READWIDTH_RESTART.md) under the same read fanout and record failed trials.
 
+Run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test repair_verification --example repair-cost --example pressure-summary --example rejoin-load` on Linux. Compare [isolated repair](REPAIR_COST.md) and [paced writes](REJOIN_PRESSURE.md#verification-mode-under-load) separately. Check [paired trial summaries](PRESSURE_SUMMARY.md) against the original logs.
+
 On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test recovery_transfers --example rejoin-load --bin forge-service` and the [foreground repair workload](REJOIN_PRESSURE.md). Verify progress while two uploads hold slots, deferral with three held, and every copy after completion.
 
 On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --bin forge-service --test recovery_progress --example rejoin-load` before the [repair isolation comparison](REJOIN_ISOLATION.md). Confirm the exact remaining digests and lengths across router restarts.
