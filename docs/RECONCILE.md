@@ -18,6 +18,14 @@ All three owners must respond. For each selected key the command reads and verif
 
 Each invocation visits 1–128 rows at the operator's chosen limit, or fewer at the end or the 64 MiB logical byte ceiling. It processes one digest at a time with one source buffer of at most 16 MiB, streaming verification of all subsequent copies, plus transport overhead. It waits one millisecond per current digest plus its size at 32 MiB/s before dispatch. Verification reads, writes and rereads can transfer several times the logical byte count. These limits apply per process. Run one sweep at a time and watch foreground latency and capacity. An interrupted sweep does not roll back writes. A long page can delay placement changes.
 
-Run `node scripts/native-reconcile.mjs native/service/target/debug/forge-service` after building the service on Linux. The fixture uses disposable stores on a single host.
+## Verification
 
-On ARM64 Linux, the wire fixture seeded 132 distinct objects with exactly one copy each across three owners. A 128-row page restored 256 missing copies and the final four rows restored eight more. Replaying both pages wrote zero copies. A corrupt third member stopped repair of that digest before a missing second copy was filled. This test measures correctness with tiny inputs. It does not establish repair throughput or storage durability.
+Run from the repository root on Linux. Cargo builds the service and the test uses disposable stores on one host.
+
+```sh
+cargo test --locked --manifest-path native/service/Cargo.toml --test reconcile_contract
+```
+
+The Rust test seeds 132 distinct objects with one copy each. It sorts the independently generated digests to verify exact per-owner placement after the first page, tail repair and idempotent replay. It also requires exit code 1, empty stdout and the matching stderr diagnostic for wrong generation, malformed cursors, invalid row limits, reordered membership, a same-port substitute and a corrupt replica. The original owner must reopen on the same port with an existing store. [Reconciliation contract test](../native/service/tests/reconcile_contract.rs)
+
+In the historical ARM64 Linux run, the Node wire fixture seeded 132 distinct objects with exactly one copy each across three owners. A 128-row page restored 256 missing copies and the final four rows restored eight more. Replaying both pages wrote zero copies. A corrupt third member stopped repair of that digest before a missing second copy was filled. This test measures correctness with tiny inputs. It does not establish repair throughput or storage durability.
