@@ -107,7 +107,7 @@ enum Upload {
 // and scratch uploads. A frontend never passes an owner staging budget.
 async fn receive(
     mut input: Streaming<WriteRequest>,
-    budget: Option<&Budget>,
+    staging: Option<(&Budget, &mut Option<OwnedSemaphorePermit>)>,
 ) -> Result<Upload, Status> {
     let mut frame = input
         .message()
@@ -115,15 +115,17 @@ async fn receive(
         .ok_or_else(|| Status::invalid_argument("empty stream"))?;
     let name = std::mem::take(&mut frame.resource_name);
     let (key, size) = resource(&name, true)?;
-    let mut scratch = None;
     let mut bytes = Vec::new();
-    if size > OBJECT_LIMIT as u64 {
-        let budget = budget.ok_or_else(|| Status::invalid_argument("blob exceeds 16 MiB"))?;
+    let mut scratch = if size > OBJECT_LIMIT as u64 {
+        let (budget, permit) =
+            staging.ok_or_else(|| Status::invalid_argument("blob exceeds 16 MiB"))?;
         let reserved = budget.reserve(key, size).map_err(large::scratch_error)?;
-        scratch = Some(large::blocking(move || reserved.open()).await?);
+        let writer = large::blocking(permit, move || reserved.open()).await?;
+        Some((writer, permit))
     } else {
         bytes.reserve_exact(size as usize);
-    }
+        None
+    };
     let mut offset = 0;
     let mut frames = 0;
     loop {
@@ -141,9 +143,10 @@ async fn receive(
         if len > size - offset {
             return Err(Status::invalid_argument("excess upload data"));
         }
-        if let Some(writer) = scratch.take() {
+        if let Some((writer, permit)) = scratch.take() {
             let data = frame.data;
-            scratch = Some(large::blocking(move || writer.append(offset, &data)).await?);
+            let writer = large::blocking(permit, move || writer.append(offset, &data)).await?;
+            scratch = Some((writer, permit));
         } else {
             bytes.extend_from_slice(&frame.data);
         }
@@ -160,8 +163,8 @@ async fn receive(
             .ok_or_else(|| Status::invalid_argument("unfinished upload"))?;
     }
     match scratch {
-        Some(writer) => Ok(Upload::Staged(
-            large::blocking(move || writer.seal()).await?,
+        Some((writer, permit)) => Ok(Upload::Staged(
+            large::blocking(permit, move || writer.seal()).await?,
         )),
         None => Ok(Upload::Buffered(key, name, bytes)),
     }
@@ -229,8 +232,9 @@ impl ByteStream for Cache {
         &self,
         request: Request<Streaming<WriteRequest>>,
     ) -> Result<Response<WriteResponse>, Status> {
-        let permit = transfer(&self.transfers, &self.transfer_waiters).await?;
-        let upload = receive(request.into_inner(), self.staging.as_ref()).await?;
+        let mut permit = Some(transfer(&self.transfers, &self.transfer_waiters).await?);
+        let staging = self.staging.as_ref().map(|budget| (budget, &mut permit));
+        let upload = receive(request.into_inner(), staging).await?;
         self.run(move |store| {
             let _hold = permit;
             let mut db = store

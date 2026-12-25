@@ -129,6 +129,62 @@ fn request(
         .unwrap()
 }
 
+#[test]
+fn cancelled_staged_upload_holds_transfer_permit_until_scratch_job_exits() {
+    let dir = Dir::new();
+    let mut cache = Cache::new(store(&dir));
+    let budget = Budget::open_with_floor(&dir.0, 0).unwrap();
+    cache.staging = Some(budget.clone());
+    let transfers = cache.transfers.clone();
+    let capacity = transfers.available_permits();
+    let other = budget.reserve([0; 32], SIZE as u64).unwrap();
+    let routes = Routes::new(ByteStreamServer::new(cache));
+    let first = grpc_frame(WriteRequest {
+        resource_name: format!("uploads/blocked/blobs/{:064x}/{SIZE}", 0),
+        data: vec![0],
+        ..Default::default()
+    });
+
+    runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (started, ready) = oneshot::channel();
+            let (release, wait) = mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = wait.recv_timeout(DEADLINE);
+            });
+            timeout(DEADLINE, ready).await.unwrap().unwrap();
+
+            // The first frame queues scratch open behind the only worker.
+            // A live reservation confirms the job was dispatched.
+            let input = iter([Ok(first)]).chain(tokio_stream::pending());
+            let mut call = Box::pin(routes.oneshot(request(input)));
+            poll_fn(|cx| {
+                assert!(call.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            assert!(matches!(budget.reserve([0; 32], SIZE as u64), Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock));
+            assert_eq!(transfers.available_permits(), capacity - 1);
+
+            drop(call);
+            assert_eq!(transfers.available_permits(), capacity - 1);
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            let permits = timeout(DEADLINE, transfers.acquire_many(capacity as u32))
+                .await
+                .expect("scratch worker kept its transfer permit after exit")
+                .unwrap();
+            assert!(budget.reserve([0; 32], SIZE as u64).is_ok());
+            drop((permits, other));
+        });
+}
+
 #[tokio::test]
 async fn queued_write_leaves_body_unpolled_and_name_limits_count_bytes() {
     let dir = Dir::new();
