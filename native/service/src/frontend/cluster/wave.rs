@@ -119,7 +119,11 @@ fn decide<T>(
             }
             Some(Err(error)) => {
                 failed += 1;
-                first.get_or_insert(error);
+                // A separate refusal from the application or local
+                // scheduler cannot be turned into a disconnect by a sibling.
+                if first.as_ref().is_none_or(crate::frontend::disconnected) {
+                    first = Some(error);
+                }
             }
             None => failed += 1,
         }

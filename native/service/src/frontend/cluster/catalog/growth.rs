@@ -99,15 +99,15 @@ impl Catalog {
     pub(in super::super) async fn abandon_pending(
         &self,
         revision: i64,
-    ) -> std::result::Result<bool, Status> {
+    ) -> std::result::Result<Option<i64>, Status> {
         if !self.base.two_copy || revision <= 0 {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(before) = self
             .installed()?
             .filter(|epoch| epoch.revision == revision && epoch.routes.next.is_some())
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let after = before
             .routes
@@ -115,7 +115,7 @@ impl Catalog {
             .map_err(|error| Status::failed_precondition(error.to_string()))?;
         self.advance_if_confirmed(&before, &after, None)
             .await
-            .map(|observed| observed.is_some())
+            .map(|observed| observed.map(|epoch| epoch.revision))
             .map_err(|error| match error.downcast::<Status>() {
                 Ok(status) => *status,
                 Err(error) => Status::failed_precondition(error.to_string()),
@@ -449,10 +449,10 @@ mod abandonment_tests {
     async fn foreground_abort_refuses_ineligible_installed_epochs() {
         for two_copy in [false, true] {
             let catalog = catalog(two_copy);
-            assert!(!catalog.abandon_pending(1).await.unwrap());
+            assert_eq!(catalog.abandon_pending(1).await.unwrap(), None);
             let active = Routes::decode(&catalog.base, &catalog.config, 0).unwrap();
             install(&catalog, &active, 1);
-            assert!(!catalog.abandon_pending(1).await.unwrap());
+            assert_eq!(catalog.abandon_pending(1).await.unwrap(), None);
 
             let pending = active
                 .begin(
@@ -464,15 +464,15 @@ mod abandonment_tests {
                 .unwrap();
             install(&catalog, &pending, 5);
             for other in [0, 1, 4, 6] {
-                assert!(!catalog.abandon_pending(other).await.unwrap());
+                assert_eq!(catalog.abandon_pending(other).await.unwrap(), None);
             }
             if !two_copy {
-                assert!(!catalog.abandon_pending(5).await.unwrap());
+                assert_eq!(catalog.abandon_pending(5).await.unwrap(), None);
             }
 
             let aborted = pending.abort().unwrap();
             install(&catalog, &aborted, 8);
-            assert!(!catalog.abandon_pending(8).await.unwrap());
+            assert_eq!(catalog.abandon_pending(8).await.unwrap(), None);
             let again = aborted
                 .begin(
                     &catalog.base,
@@ -482,10 +482,10 @@ mod abandonment_tests {
                 )
                 .unwrap();
             install(&catalog, &again, 11);
-            assert!(!catalog.abandon_pending(5).await.unwrap());
+            assert_eq!(catalog.abandon_pending(5).await.unwrap(), None);
             install(&catalog, &again.finish().unwrap(), 14);
-            assert!(!catalog.abandon_pending(11).await.unwrap());
-            assert!(!catalog.abandon_pending(14).await.unwrap());
+            assert_eq!(catalog.abandon_pending(11).await.unwrap(), None);
+            assert_eq!(catalog.abandon_pending(14).await.unwrap(), None);
         }
     }
 }

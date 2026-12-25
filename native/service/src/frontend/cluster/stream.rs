@@ -514,7 +514,7 @@ impl ByteStream for Cluster {
         let route = view.as_ref();
         // Both placements share the same upload and its transfer lease.
         // A target failure may use the original quorum only after rollback wins.
-        let recorded = if let Some(target) = route.destination()
+        let (recorded, writer, revision) = if let Some(target) = route.destination()
             && target.shard(&key) != route.shard(&key)
         {
             let until = Instant::now() + PEER_TIMEOUT;
@@ -523,21 +523,26 @@ impl ByteStream for Cluster {
                 // whole wave can discard a completed integrity failure
                 // while a different destination is still silent.
                 let end = route.destination_deadline(until);
-                route.resolve_destination(
+                let staged = route.resolve_destination(
                     target
                         .write_upload(key, &name, Arc::clone(&payload), Some(end))
                         .await,
-                )?;
-                route.write_upload(key, &name, payload, Some(until)).await
+                );
+                let (writer, revision) = self.after_destination(route, revision, staged).await?;
+                let recorded = writer
+                    .write_upload(key, &name, payload, Some(until))
+                    .await?;
+                Ok((recorded, writer, revision))
             })
             .await?
         } else {
-            route.write_upload(key, &name, payload, None).await?
+            let recorded = route.write_upload(key, &name, payload, None).await?;
+            (recorded, std::borrow::Cow::Borrowed(route), revision)
         };
         // The degraded path already published the receipt atomically
         // with the ticket. Do not repeat that metadata operation.
         if !recorded && let Some(catalog) = publication {
-            self.publish_routed(catalog, route, revision, &receipt)
+            self.publish_routed(catalog, &writer, revision, &receipt)
                 .await?;
         }
         Ok(Response::new(WriteResponse { committed_size }))

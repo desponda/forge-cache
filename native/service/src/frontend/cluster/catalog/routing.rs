@@ -214,6 +214,38 @@ impl Cluster {
         ))
     }
 
+    /// Resume on the original placement only after observing its exact
+    /// abort revision. A concurrent activation or new prepare needs a fresh
+    /// request. Local live authorities already resolved their own decision.
+    pub(in super::super) async fn after_destination<'a, T>(
+        &'a self,
+        source: &'a Self,
+        revision: i64,
+        result: Result<T, Status>,
+    ) -> Result<(Cow<'a, Self>, i64), Status> {
+        let Err(error) = result else {
+            return Ok((Cow::Borrowed(source), revision));
+        };
+        let Some(catalog) = self.catalog() else {
+            return Err(error);
+        };
+        if !crate::frontend::disconnected(&error) || source.destination().is_none() {
+            return Err(error);
+        }
+        let Some(aborted) = catalog.abandon_pending(revision).await? else {
+            return Err(error);
+        };
+        let (active, observed) = self.routed()?;
+        if observed != aborted
+            || !active.tolerate_one
+            || active.destination().is_some()
+            || active.shards.len() != source.shards.len()
+        {
+            return Err(Status::aborted("placement changed after abort"));
+        }
+        Ok((active, observed))
+    }
+
     /// Use only after admission by the catalog. A later installed epoch
     /// is safe because published blob receipts are immutable.
     pub(in super::super) fn routed(&self) -> Result<(Cow<'_, Self>, i64), Status> {
@@ -238,8 +270,8 @@ impl Cluster {
             target.tolerate_one = false;
             current.staging = Some(Bridge::new(target));
         }
-        // A quorum append has no process-local rollback. A destination
-        // failure must never turn into a source-only acknowledgement.
+        // A quorum append has no process-local rollback. Restoring the
+        // two-copy policy requires a confirmed catalog transition.
         debug_assert!(current.staging.is_none() || !current.tolerate_one);
         Ok((Cow::Owned(current), epoch.revision))
     }

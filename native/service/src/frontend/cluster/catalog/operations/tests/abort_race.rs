@@ -46,7 +46,10 @@ async fn foreground_abandon_loses_to_worker_activation_at_the_compare() {
     // The worker wins after the writer's last placement read but before
     // the abandonment transaction compares CONFIG.
     fixture.fault(Fault::Concurrent(vec![put(CONFIG, finished.clone())]));
-    assert!(!writer.abandon_pending(pending.revision).await.unwrap());
+    assert_eq!(
+        writer.abandon_pending(pending.revision).await.unwrap(),
+        None
+    );
     let activated = writer.installed().unwrap().unwrap();
     assert_eq!(activated.routes.current.generation, 2);
     assert_eq!(activated.routes.current.added, [(TARGET, 2)]);
@@ -92,13 +95,13 @@ async fn delayed_foreground_abandon_cannot_clear_an_identical_new_prepare() {
     assert_ne!(old.bytes, new.bytes);
     let (attempted, committed) = mutations(&fixture.ledger());
 
-    assert!(!writer.abandon_pending(old.revision).await.unwrap());
+    assert_eq!(writer.abandon_pending(old.revision).await.unwrap(), None);
     let observed = writer.installed().unwrap().unwrap();
     assert_eq!(observed.revision, new.revision);
     assert_eq!(observed.routes.aborts, 1);
     assert_eq!(observed.routes.next.as_ref().unwrap().added, [(TARGET, 2)]);
     let reads = fixture.ledger().calls.reads;
-    assert!(!writer.abandon_pending(old.revision).await.unwrap());
+    assert_eq!(writer.abandon_pending(old.revision).await.unwrap(), None);
     assert_eq!(fixture.ledger().calls.reads, reads);
     assert!(
         !writer
@@ -124,7 +127,10 @@ async fn delayed_foreground_abandon_cannot_clear_an_identical_new_prepare() {
     }
 
     // A caller admitted on the replacement revision can abandon it.
-    assert!(writer.abandon_pending(new.revision).await.unwrap());
+    assert_eq!(
+        writer.abandon_pending(new.revision).await.unwrap(),
+        Some(new.revision + 1)
+    );
     let ledger = fixture.ledger();
     assert_eq!(mutations(&ledger), (attempted + 2, committed + 1));
     assert_eq!(ledger.rows[CONFIG].version, 5);
@@ -141,7 +147,10 @@ async fn lost_foreground_abort_reply_is_confirmed_without_mutation_replay() {
     let (attempted, committed) = mutations(&fixture.ledger());
 
     fixture.fault(Fault::LoseReply);
-    assert!(writer.abandon_pending(pending.revision).await.unwrap());
+    assert_eq!(
+        writer.abandon_pending(pending.revision).await.unwrap(),
+        Some(worker.0 + 1)
+    );
     let stopped = writer.installed().unwrap().unwrap();
     assert_eq!(stopped.revision, worker.0 + 1);
     assert_eq!(stopped.routes.current.ids, active.routes.current.ids);
