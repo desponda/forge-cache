@@ -264,6 +264,41 @@ Historical. In the [reference checkout](BOUNDED.md) on Linux with Node 24, Pytho
 
 Each 64 MiB store gets 16 warmup PUT/GET pairs, then 128 distinct 60 KiB PUTs each followed by an immediate GET. This tests low occupancy and warm reads. The client includes TCP connection setup in latency. GET validation falls outside request latency but inside elapsed time. Server CPU covers the measured loop. Peak process RSS includes startup. Node also starts an idle gRPC listener. Both use SQLite WAL/FULL. Rust separately syncs segments and limits physical segment length. Node limits live unique payload. Do not extrapolate to eviction, concurrent load or equal device writes.
 
+## Large-object authorities
+
+Use the [large-router setup and recovery guide](LARGE_ROUTER.md) for the
+fixed loopback profile. Run these focused Linux checks from the repository
+root with the locked dependencies cached.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_router_policy --test large_cluster --test large_cluster_action
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service spool
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service frontend::cluster::stream::replay_
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service scratch_cancel_skips_queued_replay_before_its_deadline
+```
+
+Require startup refusal for incompatible roles, profiles, scratch leases and
+owner identities. Check exact 16 MiB plus 37 byte readback through the router
+and on all three owners after strict restart. Exercise scratch exhaustion
+before owner I/O, cancellation and response framing, and reject action
+publication when a required large replica fails verification.
+
+For the ignored exact-limit case, use a private `TMPDIR` on an isolated ext4
+test volume with space for three copies, indexes and scratch.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster large_cluster_accepts_exactly_128_mib -- --ignored --exact
+```
+
+These checks cover a single physical failure domain. Follow the
+[production requirements](PRODUCTION.md) for independent hosts, disk
+failure, and sustained resource qualification.
+
 ## Rust REAPI service
 
 For a dedicated owner, run the [large upload tests](LARGE_OBJECTS.md#verification)

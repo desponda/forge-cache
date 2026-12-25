@@ -18,9 +18,10 @@ Each digest maps to one triple. The authority keeps the action index locally.
   Give each authority exclusive use of its scratch directory. The serving user
   needs `O_TMPFILE` support and read-only reopening through `/proc/self/fd`.
   Pass the exact ordered triples to `forge-service cluster ACTION_DIR PORT
-  P1,P2,P3 ...`, set `FORGE_MIRROR_ACKS=3`, and leave local verification and
-  early read fallback disabled. Keep `FORGE_LARGE_BLOBS` in the owner
-  environments. Use this fixed-authority command for every restart.
+  P1,P2,P3 ...`, set `FORGE_MIRROR_ACKS=3`, and leave `FORGE_LOCAL_VERIFY`,
+  `FORGE_CLUSTER_READ_FALLBACK`, and `FORGE_EDGE_REPAIR` unset or `0`.
+  Keep `FORGE_LARGE_BLOBS` in the owner environments. Use this
+  fixed-authority command for every restart.
 - Size router scratch for **two 128 MiB files**, shared by large reads and
   writes. Budget **another two 128 MiB files per owner**, on that owner's
   store filesystem. A router and one triple sharing a filesystem can therefore
@@ -75,25 +76,7 @@ Before resuming writes, verify exact bytes and terminal status for known
 acknowledged objects through the router and directly on each owner in the
 assigned triple. Check known action results and their outputs.
 
-Run the process tests and bounded scratch checks from the repository root
-on Linux with the locked dependencies cached.
-
-```sh
-CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
-  --test large_router_policy --test large_cluster --test large_cluster_action
-CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
-  --bin forge-service spool_pressure_refuses_before_owner_io_and_recovers
-```
-
-The process tests cover startup refusals, exact 16 MiB plus 37 byte readback
-after restart, and rejection of action publication on replica corruption.
-For the ignored 128 MiB boundary test, set `TMPDIR` to a private directory
-on an isolated ext4 test volume sized for three copies, indexes, and scratch.
-
-```sh
-CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
-  --test large_cluster large_cluster_accepts_exactly_128_mib -- --ignored --exact
-```
-
-These tests exercise one physical failure domain. Independent host, device,
-and sustained-load evidence remains part of the [production gates](PRODUCTION.md).
+Run the [large-router verification commands](VERIFICATION.md#large-object-authorities)
+for startup policy, strict restart, scratch exhaustion and cancellation,
+replica corruption during action publication, and the isolated 128 MiB
+boundary case.
