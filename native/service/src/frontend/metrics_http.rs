@@ -75,12 +75,7 @@ fn route<B>(request: &Request<B>, host: &str, pages: bool) -> Result<Target, Sta
     if target.as_str() == "/metrics" {
         return Ok(Target::Metrics);
     }
-    if pages
-        && matches!(
-            target.path(),
-            "/" | "/api/cluster" | "/hot" | "/api/hot" | "/actions" | "/api/actions"
-        )
-    {
+    if pages && Dashboard::accepts_path(target.path()) {
         return Ok(Target::Page(target.clone()));
     }
     Err(StatusCode::NOT_FOUND)
@@ -281,6 +276,41 @@ mod tests {
                 panic!("forbidden request reached renderer")
             });
             assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[test]
+    fn lookup_targets_preserve_the_query_and_require_dashboard_access() {
+        for path in ["/lookup", "/api/lookup"] {
+            let url = format!("{path}?hash={}", "0".repeat(64));
+            let mut request = get(&url);
+            assert!(matches!(
+                route(&request, HOST, false),
+                Err(StatusCode::NOT_FOUND)
+            ));
+            let Ok(Target::Page(target)) = route(&request, HOST, true) else {
+                panic!("expected dashboard route for {url}");
+            };
+            assert_eq!(target.as_str(), url);
+            assert!(matches!(
+                route(&request, "127.0.0.1:9094", true),
+                Err(StatusCode::FORBIDDEN)
+            ));
+            *request.method_mut() = Method::HEAD;
+            assert!(matches!(
+                route(&request, HOST, true),
+                Err(StatusCode::METHOD_NOT_ALLOWED)
+            ));
+        }
+        for target in [
+            "/lookup/?hash=0",
+            "/api/%6cookup?hash=0",
+            "http://127.0.0.1:9093/api/lookup?hash=0",
+        ] {
+            assert!(matches!(
+                route(&get(target), HOST, true),
+                Err(StatusCode::NOT_FOUND)
+            ));
         }
     }
 

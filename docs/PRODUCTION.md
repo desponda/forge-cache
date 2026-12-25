@@ -142,6 +142,12 @@ Limit [reclamation](RECLAIM.md) to offline, small dedicated CAS stores with orig
 
 ## Online inventory limits
 
+The [cluster digest view](CLUSTER_DASHBOARD.md) is a point observation of
+up to three indexes. During a move, keep its generation with the result.
+Only answering members can provide negative evidence. Check content
+integrity separately and measure the impact of concurrent inventory
+traffic on build latency before opening the view to many operators.
+
 A [live sweep](RECONCILE.md) observes independent owner revisions. Test concurrent member loss, foreground pressure and restart on persistent devices. Keep concurrency under operator control until shared maintenance admission is available.
 
 ## Stalled mirror limits

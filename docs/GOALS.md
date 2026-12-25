@@ -249,6 +249,12 @@ Run separate clean output bases with disk caching disabled. Change a leaf input,
 | Tracing | No export | Correlate sampled requests across frontend, storage and maintenance. Test exporter failure, bounded queues and privacy. |
 | Kubernetes | [One local replica with a CAS readiness check](../deploy/helm/forge-cache/README.md). The [isolated lifecycle lab](K3S_REOPEN.md) records strict chart reopen and four-guest repair on retained local-path claims. | [Foreground pod loss](K3S_REOPEN.md#foreground-traffic-and-repair) recovered six writes and verified 114 copies directly on the owners. Keep traffic active through authority replacement and test separate hosts, missing volumes, pressure, upgrade and rollback. Gate a frontend Deployment and storage StatefulSet on authenticated transport, isolated claims and meaningful readiness. |
 
+The [cluster dashboard](CLUSTER_DASHBOARD.md) can now locate an exact CAS
+digest on its assigned triple without scanning other shards. Test operator
+workflows for concurrent expansion and repair on independent volumes.
+Use the [first build](FIRST_BUILD.md) to connect reported metadata to
+actual Bazel hits after a restart.
+
 The [optional dashboard](decisions/0004-rust-reapi.md#local-inventory) serves one expiring snapshot with indexed chunk bytes and interior gaps. A two-page fixture verifies stable totals during an upload. Measure startup scan time across catalog sizes. Measure foreground latency, index growth and failed page requests with inspection disabled, idle and active. Report unknown provenance explicitly.
 
 ### Distribution

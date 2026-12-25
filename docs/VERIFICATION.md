@@ -460,6 +460,31 @@ Every acknowledged upload must survive. The eight valid items in a single interr
 
 ## Supervised local cluster
 
+Run the [first build](FIRST_BUILD.md) with the managed launcher. Expect
+three local actions, then three remote hits before and after strict
+reopen. Warm builds disable uploads. Try [digest lookup](CLUSTER_DASHBOARD.md)
+with a bundle hash from the result. The Linux dashboard tests check
+index hits, gaps, unreachable owners, terminal errors and the new assigned
+group after a live append. To separate a local execution from an unavailable
+remote or a missing payload, use the [diagnosis guide](CACHE_DIAGNOSIS.md).
+
+In a single ARM64 Linux guest on ext4, Bazel 7.6.1 as an unprivileged user
+produced 0/3, 3/3 and 3/3 remote hits in those phases. The 43-byte admin
+bundle was indexed on all three owners. In the separate [owner lifecycle
+drill](OWNER_LIFECYCLE.md), two acknowledgements admitted all eight new
+blobs during one outage and queued eight repairs. Strict mode refused the
+seed until the owner returned. Both runs verified 16 blobs after a stopped
+replacement and 24 after live expansion, including 15 that changed groups.
+The final scrub found no errors. These are process and guest disk checks
+on one host. Repeat the [device measurement](MEASURING_WRITES.md) on the
+intended storage before drawing conclusions about physical write costs.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service --test cluster_dashboard --test cluster_dashboard_pages \
+  --test cluster_dashboard_actions --test cluster_dashboard_policy
+```
+
 Run from the repository root on Linux with procfs mounted, a
 disposable writable temp directory and the locked dependencies cached.
 
