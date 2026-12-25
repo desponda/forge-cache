@@ -221,7 +221,7 @@ fn successful_sequence_and_stop_failure() {
         steps.extend(cleanup("owner"));
         if exit == 0 && !oom {
             let (result, warnings) = run(steps);
-            let report = result.ok().expect("complete good sequence");
+            let report = result.expect("complete good sequence");
             assert_eq!(report.image_id, IMAGE);
             assert!(report.stopped_in < Duration::from_secs(45));
             assert!(warnings.is_empty());
@@ -334,8 +334,7 @@ fn cleanup_and_root_probe_refusals() {
 
     let mut steps = create(&inspected_container());
     let inspect = steps.pop().unwrap();
-    let create = steps.last_mut().unwrap();
-    create.result = Err(Failure::Timeout);
+    steps.last_mut().unwrap().result = Err(Failure::Timeout);
     let mut recovery = inspect;
     recovery.args = &["inspect", "--type", "container", NAME];
     recovery.seconds = 10;

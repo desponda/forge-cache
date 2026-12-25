@@ -94,16 +94,15 @@ fn runtime(_image: &str, _settings: &smoke::Settings) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let mode = match parse(
-        std::env::args_os()
-            .skip(1)
-            .map(|arg| {
-                arg.into_string()
-                    .map_err(|_| "arguments must be UTF-8".to_owned())
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .and_then(parse),
-    ) {
+    let mode = match std::env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| "arguments must be UTF-8".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .and_then(parse)
+    {
         Ok(mode) => mode,
         Err(err) => {
             eprintln!("{err}\n{USAGE}");

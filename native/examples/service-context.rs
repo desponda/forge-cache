@@ -203,7 +203,7 @@ impl Rules {
             .map(|(offset, _)| &path[..offset])
             .chain([path]);
         candidates
-            .filter_map(|candidate| self.patterns.matches(candidate).iter().last())
+            .filter_map(|candidate| self.patterns.matches(candidate).iter().next_back())
             .max()
             .is_none_or(|index| self.include[index])
     }
