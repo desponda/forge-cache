@@ -184,13 +184,18 @@ impl<'a> Scan<'a> {
         for token in &tokens {
             self.path(token, file);
         }
-        if tokens.first() == Some(&"node") {
-            return;
-        }
+        // Cargo selects a build target with --bin. Likewise a replay
+        // command takes the service executable as an argument. Continue
+        // checking real invocations, including env prefixes and kubectl exec.
+        let command = tokens
+            .iter()
+            .position(|t| !matches!(*t, "env" | "exec") && !ASSIGNMENT.is_match(t));
         if let Some(i) = tokens.iter().enumerate().find_map(|(i, token)| {
-            (*token == "forge-service"
-                || (i == 0 && token.ends_with("/forge-service"))
-                || aliases.contains(*token))
+            let invoked = command == Some(i) || (i > 0 && tokens[i - 1] == "--");
+            let target =
+                i > 0 && tokens[i - 1] == "--bin" && command.is_some_and(|n| tokens[n] == "cargo");
+            ((*token == "forge-service" && !target)
+                || (invoked && (token.ends_with("/forge-service") || aliases.contains(*token))))
             .then_some(i)
         }) {
             self.invocation(&tokens[i + 1..], file);
@@ -398,6 +403,29 @@ pub(super) fn check(root: &Path) -> Result<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn distinguishes_build_targets_and_replay_inputs_from_commands() {
+        let mut scan = Scan {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")),
+            forms: &[],
+            usage: "",
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.shell(
+            r#"service=native/service/target/release/forge-service
+               cargo build --bin forge-service --example rpc-replay
+               FORGE_SHARE_READS=1 "$replay" bursts "$service"
+               env FORGE_SHARE_READS=1 "$service" stale
+               kubectl exec pod -- forge-service stale"#,
+            "guide.md",
+        );
+        assert_eq!(
+            scan.errors,
+            ["guide.md: unknown forge-service command stale"; 2]
+        );
+    }
 
     #[test]
     fn recognizes_stale_bare_commands_without_usage_or_inventory_entries() {
