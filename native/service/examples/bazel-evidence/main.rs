@@ -36,6 +36,8 @@ mod replacement;
 mod rolling;
 #[cfg(unix)]
 mod runner;
+#[cfg(unix)]
+mod tree_fixture;
 
 use std::borrow::Borrow;
 use std::path::Path;
@@ -47,6 +49,9 @@ const USAGE: &str = concat!(
     "bazel-evidence cost-fixture ROOT\n",
     "bazel-evidence cost-edit ROOT\n",
     "bazel-evidence cost-verify ROOT control|cold|warm|edit|reopen\n",
+    "bazel-evidence tree-fixture ROOT\n",
+    "bazel-evidence tree-edit ROOT\n",
+    "bazel-evidence tree-verify ROOT control|cold|warm|edit|reopen\n",
     "bazel-evidence run FORGE_SERVICE BAZEL [--jobs=1|--jobs=3] ",
     "[--cluster|--rolling-restart|--weighted-growth|--live-growth|--rebuild]",
 );
@@ -88,6 +93,19 @@ fn run(args: &[String]) -> evidence::Result<()> {
         [command, root] if command == "cost-edit" => cost_fixture::edit(Path::new(root)),
         [command, root, phase] if command == "cost-verify" => {
             print_report(phase, cost_verify::verify(Path::new(root), phase)?);
+            Ok(())
+        }
+        #[cfg(unix)]
+        [command, root] if command == "tree-fixture" => {
+            tree_fixture::fixture(Path::new(root)).map_err(|error| error.to_string())
+        }
+        #[cfg(unix)]
+        [command, root] if command == "tree-edit" => {
+            tree_fixture::edit(Path::new(root)).map_err(|error| error.to_string())
+        }
+        #[cfg(unix)]
+        [command, root, phase] if command == "tree-verify" => {
+            print_report(phase, tree_fixture::verify(Path::new(root), phase)?);
             Ok(())
         }
         [command, root] if command == "fixture" => evidence::create_fixture(Path::new(root)),

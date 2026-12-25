@@ -162,23 +162,10 @@ const ACTIONS: [(&str, &str); 2] = [
 
 /// Build with Bazel 7.6.1 using a fresh `--output_base=root/<phase>`,
 /// `--execution_log_json_file=root/<phase>.json`, and `--remote_download_outputs=all`.
-/// `hits` is in producer, consumer order. Verify before the next build updates
-/// `bazel-bin`. The log must list the declared tree root. Its descendants are
-/// checked on disk, without relying on a directory digest in the log.
-pub(super) fn verify(
-    root: &Path,
-    phase: &str,
-    edited: bool,
-    hits: [bool; 2],
-) -> evidence::Result<Report> {
-    if phase.is_empty()
-        || matches!(phase, "fixture" | "user")
-        || !phase
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
-        return Err(format!("invalid tree phase {phase:?}"));
-    }
+/// Verify before the next build updates `bazel-bin`. The log must list the
+/// declared tree root. Its descendants are checked on disk.
+pub(super) fn verify(root: &Path, phase: &str) -> evidence::Result<Report> {
+    let (edited, hit) = phase_policy(phase)?;
     let workspace = root.join("fixture");
     let base = root.join(phase);
     require_directory(&base)?;
@@ -206,7 +193,7 @@ pub(super) fn verify(
     let log = root.join(format!("{phase}.json"));
     let bytes = evidence::read_file(&log, evidence::LOG_LIMIT)?;
     let text = std::str::from_utf8(&bytes).map_err(|err| format!("{}: {err}", log.display()))?;
-    verify_log(text, prefix, hits, &data, &script, &summary)
+    verify_log(text, prefix, [hit; 2], &data, &script, &summary)
         .map_err(|err| format!("{}: {err}", log.display()))?;
 
     evidence::verify_file(&workspace.join("data.in"), data.bytes)?;
@@ -233,12 +220,24 @@ pub(super) fn verify(
         }
         artifacts.insert(file.path.to_owned(), verified);
     }
-    let hits = hits.into_iter().filter(|&hit| hit).count();
+    let hits = if hit { ACTIONS.len() } else { 0 };
     Ok(Report {
         hits,
         misses: ACTIONS.len() - hits,
         artifacts,
     })
+}
+
+fn phase_policy(phase: &str) -> evidence::Result<(bool, bool)> {
+    match phase {
+        "control" | "cold" => Ok((false, false)),
+        "warm" => Ok((false, true)),
+        "edit" => Ok((true, false)),
+        "reopen" => Ok((true, true)),
+        _ => Err(format!(
+            "invalid tree phase {phase:?}; expected control, cold, warm, edit or reopen"
+        )),
+    }
 }
 
 fn require_directory(path: &Path) -> evidence::Result<()> {
@@ -421,6 +420,22 @@ mod tests {
     }
 
     #[test]
+    fn cli_phases_pin_revision_and_cache_expectations() {
+        for (phase, expected) in [
+            ("control", (false, false)),
+            ("cold", (false, false)),
+            ("warm", (false, true)),
+            ("edit", (true, false)),
+            ("reopen", (true, true)),
+        ] {
+            assert_eq!(phase_policy(phase), Ok(expected));
+        }
+        for phase in ["", "../warm", "fixture", "WARM", "restart"] {
+            assert!(phase_policy(phase).is_err(), "accepted phase {phase:?}");
+        }
+    }
+
+    #[test]
     fn logs_require_both_actions_and_current_input_and_output_digests() {
         let [data, _, script, summary] = expected_files(true);
         let hits = [true, false];
@@ -479,16 +494,12 @@ mod tests {
         let hits = [true; 2];
         let [producer, consumer] = log(false, hits);
         fs::write(root.join("warm.json"), format!("{producer}\n{consumer}")).unwrap();
-        let report = verify(root, "warm", false, hits).unwrap();
+        let report = verify(root, "warm").unwrap();
         assert_eq!(
             (report.hits, report.misses, report.artifacts.len()),
             (2, 0, 4)
         );
-        let verify_error = || {
-            verify(root, "warm", false, hits)
-                .err()
-                .expect("accepted bad tree")
-        };
+        let verify_error = || verify(root, "warm").err().expect("accepted bad tree");
         let empty = bin.join("artifact.tree/nested/empty.bin");
         fs::write(&empty, b"x").unwrap();
         assert!(verify_error().contains("empty.bin"));
