@@ -572,6 +572,27 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn large_reopen_matches_the_expanded_membership_against_its_original_base() {
+        use super::super::{bind_manifest, large, profile_manifest};
+
+        let dir = Dir::new();
+        let expected = profile_manifest(&BASE, "forge-large-static-v1").unwrap();
+        bind_manifest(&dir.0, expected.clone(), File::sync_all).unwrap();
+        grown_members().publish(&dir.0, &BASE).unwrap();
+        let membership = fs::read(dir.0.join(FILE)).unwrap();
+        for strict in [true, false] {
+            assert!(large::enroll(&dir.0, &BASE, strict).await.is_err());
+            let mut wrong = EXPANDED;
+            wrong[1].swap(0, 1);
+            assert!(large::enroll(&dir.0, &wrong, strict).await.is_err());
+            assert!(large::enroll(&dir.0, &EXPANDED, strict).await.is_ok());
+        }
+        assert_eq!(fs::read_to_string(dir.0.join("placement.v1")).unwrap(), expected);
+        assert_eq!(fs::read(dir.0.join(FILE)).unwrap(), membership);
+        assert!(read_layout(dir.0.to_str().unwrap()).is_err());
+    }
+
     #[test]
     fn strict_receipt_check_never_adopts_missing_or_different_membership() {
         let dir = Dir::new();
