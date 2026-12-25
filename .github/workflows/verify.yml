@@ -81,6 +81,9 @@ jobs:
             --example prefill-replay --example reclaim-replay \
             --example writer-wait-replay --example streamed-owner-cost --example large-trials \
             --example forge-verify --example image-contract --example dependency-check
+          cargo test --locked --offline --example admission-trial --example rpc-replay \
+            --example allocation-replay --example restart-replay --example growth-replay \
+            --example rolling-replay --example reconcile-replay --example scrub-replay
           cargo run --locked --offline --example dependency-check -- Cargo.toml
           cargo build --locked --offline --example bazel-evidence --example forge-verify
           target/debug/examples/forge-verify context --check-only
