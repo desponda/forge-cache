@@ -5,7 +5,7 @@ use super::{
     wire::{Compare, Entry, Op, Txn},
 };
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use tonic::Status;
 
 type Blob = (Key, u64);
@@ -116,21 +116,53 @@ impl Catalog {
         Ok(snapshot)
     }
 
-    pub(in super::super) async fn missing(&self, items: &[Blob]) -> Result<HashSet<Blob>, Status> {
+    async fn inspect(&self, items: &[Blob]) -> Result<(HashSet<Blob>, Option<Usage>), Status> {
         let mut missing = HashSet::new();
+        let mut usage = None;
         for page in distinct(items).chunks(LIMIT) {
             let keys: Vec<_> = page
                 .iter()
                 .map(|&(k, n)| record::object_key(k, n))
                 .collect();
             let snapshot = self.blobs(&keys).await?;
+            usage = Some(snapshot.usage);
             for (blob, row) in page.iter().zip(snapshot.rows) {
                 if row.is_none() {
                     missing.insert(*blob);
                 }
             }
         }
-        Ok(missing)
+        Ok((missing, usage))
+    }
+
+    pub(in super::super) async fn missing(&self, items: &[Blob]) -> Result<HashSet<Blob>, Status> {
+        self.inspect(items).await.map(|(missing, _)| missing)
+    }
+
+    /// Check the entire validated request before allowing any owner I/O.
+    /// Receipts are immutable. A concurrent publication of an earlier key
+    /// can make this estimate conservative. This is not a reservation, so
+    /// each commit still checks the latest counters and their revision.
+    pub(in super::super) async fn preflight(&self, items: &[Blob]) -> Result<(), Status> {
+        if items.len() > crate::ITEMS {
+            return Err(Status::resource_exhausted("too many entries"));
+        }
+        let mut sizes = HashMap::with_capacity(items.len());
+        for &(key, size) in items {
+            if sizes
+                .insert(key, size)
+                .is_some_and(|previous| previous != size)
+            {
+                return Err(Status::invalid_argument("conflicting object sizes"));
+            }
+        }
+        drop(sizes);
+        let (missing, usage) = self.inspect(items).await?;
+        let Some(usage) = usage else {
+            return self.ready().await;
+        };
+        usage.add_blobs(missing.len() as u64)?;
+        Ok(())
     }
 
     pub(in super::super) async fn require(&self, items: &[Blob]) -> Result<(), Status> {

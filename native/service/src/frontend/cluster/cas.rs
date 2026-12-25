@@ -83,6 +83,14 @@ fn code(result: Option<&crate::rpc::Status>) -> Code {
     result.map_or(Code::Ok, |s| Code::from_i32(s.code))
 }
 
+fn successful_items(responses: &[WriteItem]) -> Result<Vec<BlobKey>, Status> {
+    responses
+        .iter()
+        .filter(|item| code(item.status.as_ref()) == Code::Ok)
+        .map(|item| parse(item.digest.as_ref().ok_or_else(malformed)?))
+        .collect()
+}
+
 fn apply_write_replies(
     positions: &[usize],
     responses: &mut [WriteItem],
@@ -491,9 +499,6 @@ impl ContentAddressableStorage for Cluster {
         let r = request.into_inner();
         scope(&r.instance_name, r.digest_function, r.requests.len())?;
         batch(r.requests.iter().filter_map(|item| item.digest.as_ref()))?;
-        if let Some(catalog) = self.catalog() {
-            catalog.ready().await?;
-        }
         let mut groups = self.groups();
         let mut staging = self.destination().map(|target| (target, target.groups()));
         let mut responses = Vec::with_capacity(r.requests.len());
@@ -521,6 +526,9 @@ impl ContentAddressableStorage for Cluster {
                 digest: Some(digest),
                 status: outcome,
             });
+        }
+        if let Some(catalog) = self.catalog() {
+            catalog.preflight(&successful_items(&responses)?).await?;
         }
         let kind = self.unary_kind();
         if let Some((target, moving)) = staging
@@ -558,12 +566,24 @@ impl ContentAddressableStorage for Cluster {
                 .await?;
         }
         if let Some(catalog) = self.catalog() {
-            let accepted = responses
-                .iter()
-                .filter(|item| code(item.status.as_ref()) == Code::Ok)
-                .map(|item| parse(item.digest.as_ref().ok_or_else(malformed)?))
-                .collect::<Result<Vec<_>, _>>()?;
-            catalog.publish(&accepted).await?;
+            let accepted = successful_items(&responses)?;
+            if let Err(error) = catalog.publish(&accepted).await {
+                if !matches!(error.code(), Code::ResourceExhausted | Code::Aborted) {
+                    return Err(error);
+                }
+                // A later page can lose the last free slots to another
+                // router. Report exactly the receipts that are visible,
+                // including any already-committed prefix. Never replay a
+                // mutation to resolve an ambiguous response.
+                let absent = catalog.missing(&accepted).await?;
+                for item in &mut responses {
+                    if code(item.status.as_ref()) == Code::Ok
+                        && absent.contains(&parse(item.digest.as_ref().ok_or_else(malformed)?)?)
+                    {
+                        item.status = failure(error.code());
+                    }
+                }
+            }
         }
         Ok(Response::new(api::BatchUpdateBlobsResponse { responses }))
     }

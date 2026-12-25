@@ -482,7 +482,7 @@ impl ByteStream for Cluster {
         }
         let committed_size = bytes.len() as i64;
         if let Some(catalog) = self.catalog() {
-            catalog.ready().await?;
+            catalog.preflight(&[(key, committed_size as u64)]).await?;
         }
         let payload = Arc::new(Upload {
             bytes,
