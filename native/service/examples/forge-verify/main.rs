@@ -26,7 +26,9 @@ const USAGE: &str = "Usage: forge-verify context [--check-only] [--root CHECKOUT
                      forge-verify native-config FORGE_SERVICE\n       \
                      forge-verify native-health FORGE_SERVICE\n       \
                      forge-verify native-space FORGE_SERVICE\n       \
-                     forge-verify native-shutdown FORGE_SERVICE";
+                     forge-verify native-shutdown FORGE_SERVICE\n       \
+                     forge-verify native-maintenance-fences FORGE_SERVICE\n       \
+                     forge-verify native-inventory-pins FORGE_SERVICE";
 
 struct Options {
     root: PathBuf,
@@ -122,7 +124,12 @@ fn main() -> ExitCode {
             Some(result)
         }
         Some(
-            command @ ("native-config" | "native-health" | "native-space" | "native-shutdown"),
+            command @ ("native-config"
+            | "native-health"
+            | "native-space"
+            | "native-shutdown"
+            | "native-maintenance-fences"
+            | "native-inventory-pins"),
         ) => {
             let command = command.to_owned();
             args.next();

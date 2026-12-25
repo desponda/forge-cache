@@ -1,6 +1,8 @@
 //! Binary-driven startup and cluster diagnostic checks on disposable stores.
 mod config;
 mod health;
+mod inventory_pins;
+mod maintenance_fences;
 pub(super) mod rpc;
 mod shutdown;
 mod space;
@@ -36,6 +38,14 @@ pub(super) fn run(subcommand: &str, args: impl Iterator<Item = OsString>) -> Res
             .enable_all()
             .build()?
             .block_on(shutdown::exercise(&fixture)),
+        "native-maintenance-fences" => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(maintenance_fences::exercise(&fixture)),
+        "native-inventory-pins" => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(inventory_pins::exercise(&fixture)),
         "native-space" => tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?

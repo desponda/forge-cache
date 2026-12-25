@@ -1,11 +1,10 @@
 # Maintenance lock verification
 
-From the repository root on Linux with Node 24, use the locked dependencies and build the native service.
+From the repository root on Linux with the locked Cargo dependencies cached, build the native service and verifier.
 
 ```sh
-npm ci --ignore-scripts
-cargo build --locked --release --manifest-path native/service/Cargo.toml
-node scripts/native-maintenance-fences.mjs native/service/target/release/forge-service
+cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin=forge-service --example forge-verify
+native/service/target/debug/examples/forge-verify native-maintenance-fences native/service/target/debug/forge-service
 ```
 
 The fixture uses private temporary directories, loopback listeners, two small blobs linked by an action result, and a disposable tail blob. Child startup, exit and cleanup waits have deadlines. Maintenance commands have a 15-second timeout and each gRPC call has a five-second deadline.

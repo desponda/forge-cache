@@ -847,11 +847,14 @@ verify=native/service/target/debug/examples/forge-verify
 "$verify" native-health "$service"
 "$verify" native-space "$service"
 "$verify" native-shutdown "$service"
+"$verify" native-maintenance-fences "$service"
+"$verify" native-inventory-pins "$service"
 ```
 
 See the [maintenance CLI fixture](CLI.md#executable-contract-check),
-[filesystem reserve](SPACE.md#verification), and [shutdown check](#native-shutdown)
-for exact assertions. Run `python3 scripts/check-service-context.py` and
+[filesystem reserve](SPACE.md#verification), [shutdown check](#native-shutdown),
+[maintenance fences](MAINTENANCE_FENCES.md), and [inventory pins](CAPACITY.md#inventory-pin-lifetime)
+for exact assertions. The inventory pin fixture waits for the real 30-second lease. Run `python3 scripts/check-service-context.py` and
 `python3 scripts/check-chart.py` with Helm 3 and PyYAML installed. Build the service
 image separately to verify Docker behavior.
 

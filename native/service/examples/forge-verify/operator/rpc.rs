@@ -122,7 +122,7 @@ impl Client {
             RPC_TIMEOUT,
             client.find_missing_blobs(request(api::FindMissingBlobsRequest {
                 digest_function: 1,
-                blob_digests: digests.clone(),
+                blob_digests: digests,
                 ..Default::default()
             })),
         )
@@ -132,6 +132,17 @@ impl Client {
         if !missing.iter().eq(absent.iter().map(|blob| &blob.digest)) {
             return Err(format!("unexpected missing digests: {missing:?}").into());
         }
+        self.read(present, absent).await
+    }
+
+    pub(super) async fn read(&self, present: &[&Blob], absent: &[&Blob]) -> Result<()> {
+        let mut client =
+            ContentAddressableStorageClient::new(self.0.clone()).max_decoding_message_size(4 << 20);
+        let digests = present
+            .iter()
+            .chain(absent)
+            .map(|blob| blob.digest.clone())
+            .collect();
         let replies = rpc_deadline(
             RPC_TIMEOUT,
             client.batch_read_blobs(request(api::BatchReadBlobsRequest {
