@@ -70,7 +70,7 @@ impl Plan {
 }
 
 #[derive(Debug)]
-struct Cpu {
+pub(super) struct Cpu {
     start: u64,
     user: u64,
     system: u64,
@@ -95,7 +95,7 @@ impl Cpu {
         })
     }
 
-    fn since(&self, before: &Self) -> Result<[u64; 2]> {
+    pub(super) fn since(&self, before: &Self) -> Result<[u64; 2]> {
         if self.start != before.start {
             return Err("owner changed during measurement".into());
         }
@@ -110,7 +110,7 @@ impl Cpu {
     }
 }
 
-fn owner_counters(owner: &mut Server) -> Result<(Cpu, [u64; IO.len()])> {
+pub(super) fn owner_counters(owner: &mut Server) -> Result<(Cpu, [u64; IO.len()])> {
     owner.running()?;
     let pid = owner.pid();
     let cpu = Cpu::parse(&sample::bounded(&format!("/proc/{pid}/stat"))?)?;
@@ -140,7 +140,7 @@ async fn start(
     Ok((owner, format!("http://{address}")))
 }
 
-async fn connect(address: &str) -> Result<Client> {
+pub(super) async fn connect(address: &str) -> Result<Client> {
     let limit = Duration::from_secs(5);
     let channel = timeout(
         limit,

@@ -95,3 +95,38 @@ I/O accounting. Page-cache hits and filesystem writeback can separate
 these counters from file reads or device activity. None measures
 physical media traffic or bytes hashed. This driver does not attribute
 CPU to the writer lock, and no throughput improvement is assumed.
+
+## Fresh 400 MiB upload companion
+
+On Linux use the same release probe with a private `TMPDIR` on a dedicated
+filesystem mounted on a whole block device. The probe creates an empty
+standard owner with a 1 GiB logical limit and clears inherited owner
+settings. Run one trial per command for each of 1, 4 and 8 lanes.
+
+```sh
+TMPDIR="$TRIAL_SCRATCH" "$probe" fresh "$candidate" 4 > fresh.json
+```
+
+The corpus is 3,200 ordered 131,072-byte objects. Preflight checks the
+framed payloads and refuses any shared CDC chunk. Match
+`workload.ordered_sha256` across lane counts and executable pairs.
+Connections persist across 128-object windows. Each window prepares at
+most 16 MiB of payload before its upload timer starts. The report keeps
+setup, preparation, upload windows, the full upload phase, filesystem
+drain and strict readback times separately. Each object has one planned
+write and one receipt, including failures and objects never attempted
+after the deadline.
+
+The owner process counters span the upload phase, including preparation
+gaps. The guest device counters span the baseline sample after the
+initial filesystem sync through the post-upload filesystem sync.
+That window includes writeback and flushes caused by the final sync.
+The device counters use 512-byte accounting sectors and cover the
+whole guest device. They may include other traffic on that device.
+The probe samples before stopping the owner or starting readback.
+
+After the sync, the probe kills and reaps the owner, strictly reopens
+the same volume and checks every planned object byte-for-byte against
+its generated payload and independently hashes the returned stream.
+An upload error still fails the trial if later readback finds the
+object. Keep the complete result and command exit status for each arm.
