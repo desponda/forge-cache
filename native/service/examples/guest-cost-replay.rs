@@ -1,15 +1,23 @@
 //! Deterministic CLI replay for the offline guest evidence tools.
-#![forbid(unsafe_code)]
+//! Each child has three seconds and up to 1 MiB of output per stream.
+#![deny(unsafe_code)]
+
+// The shared harness uses a Unix process-group signal for cleanup.
+#[allow(dead_code, unsafe_code)]
+#[path = "forge-verify/process.rs"]
+mod process;
 
 use serde_json::{Value, json};
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
     process::{Command, Output},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+const CAPTURE_LIMIT: usize = 1 << 20;
 
 struct Scratch(PathBuf);
 
@@ -47,7 +55,12 @@ impl Drop for Scratch {
 }
 
 fn run(program: &Path, args: &[&Path]) -> io::Result<Output> {
-    Command::new(program).args(args).output()
+    process::output(
+        Command::new(program).args(args),
+        COMMAND_TIMEOUT,
+        CAPTURE_LIMIT,
+    )
+    .map_err(io::Error::other)
 }
 
 fn read(program: &Path, args: &[&Path]) -> Result<Value> {
@@ -441,4 +454,71 @@ fn main() -> Result<()> {
     check_repeated_boots(&scratch, tools.summary, [&baseline, &middle, &widest])?;
     println!("Verified disk, process, phase cost and paired scale CLI fixtures");
     Ok(())
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    fn shell(script: &str, arg: &Path) -> io::Result<Output> {
+        run(
+            Path::new("/bin/sh"),
+            &[
+                Path::new("-c"),
+                Path::new(script),
+                Path::new("capture"),
+                arg,
+            ],
+        )
+    }
+
+    #[test]
+    fn rejects_a_finite_oversized_capture_on_either_stream() {
+        let scratch = Scratch::create().unwrap();
+        let path = scratch.save("payload", []).unwrap();
+        let payload = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        payload.set_len(1 << 20).unwrap();
+        let at_limit = shell("exec /bin/cat \"$1\"", &path).unwrap();
+        assert!(at_limit.status.success());
+        assert_eq!(at_limit.stdout.len(), 1 << 20);
+
+        payload.set_len((1 << 20) + 1).unwrap();
+        for script in ["exec /bin/cat \"$1\"", "exec /bin/cat \"$1\" >&2"] {
+            let result = shell(script, &path);
+            let Err(error) = result else {
+                panic!("accepted capture exceeding 1 MiB");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("exceeded the 1 MiB output limit"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn times_out_and_reaps_the_child() {
+        let scratch = Scratch::create().unwrap();
+        let pid_file = scratch.0.join("pid");
+        let result = shell(
+            "printf '%s\\n' \"$$\" > \"$1\"; exec /bin/sleep 5",
+            &pid_file,
+        );
+        let Err(error) = result else {
+            panic!("accepted a child that ran past the deadline");
+        };
+        assert!(error.to_string().contains("command exceeded 3s"), "{error}");
+        let pid: u32 = fs::read_to_string(pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(pid > 1);
+        let poll = shell("kill -0 \"$1\" 2>/dev/null", Path::new(&pid.to_string())).unwrap();
+        assert!(
+            !poll.status.success(),
+            "timed out child {pid} was still present"
+        );
+    }
 }
