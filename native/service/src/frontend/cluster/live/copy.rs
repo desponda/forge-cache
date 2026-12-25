@@ -206,7 +206,12 @@ async fn copy_object(
     let mut writes = 0;
     for (peer, absent) in destinations.iter().zip(missing) {
         if absent {
-            stream::write_peer(peer, stream::blob_name(key, size), &payload).await?;
+            stream::write_peer(
+                peer,
+                format!("uploads/growth/{}", stream::blob_name(key, size)),
+                &payload,
+            )
+            .await?;
             stream::check_peer(peer, key, size, local_verify).await?;
             writes += 1;
         }

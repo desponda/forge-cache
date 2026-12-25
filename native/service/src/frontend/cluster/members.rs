@@ -32,6 +32,7 @@ pub(super) fn lock(dir: &Path, shared: bool) -> Result<File> {
     Ok(f)
 }
 
+#[derive(Clone)]
 pub(super) struct Members {
     pub(super) ids: Vec<[u8; 32]>,
     pub(super) generation: u64,
@@ -39,7 +40,7 @@ pub(super) struct Members {
 }
 
 impl Members {
-    fn fingerprint(&self, base: &[Ports]) -> Result<[u8; 32]> {
+    pub(super) fn fingerprint(&self, base: &[Ports]) -> Result<[u8; 32]> {
         Ok(Sha256::digest(self.encode(base)?).into())
     }
 
@@ -50,14 +51,14 @@ impl Members {
         Ok(())
     }
 
-    pub(super) fn require_receipt(&self, base: &[Ports], store: &crate::Store) -> Result<()> {
-        if store.placement_receipt()? != Some((self.generation, self.fingerprint(base)?)) {
-            return Err("missing or mismatched membership receipt in action directory".into());
-        }
+    pub(super) fn require_receipt(&self, base: &[Ports], store: &mut crate::Store) -> Result<()> {
+        store
+            .resume_placement(self.generation, self.fingerprint(base)?)
+            .map_err(|e| format!("membership receipt in action directory: {e}"))?;
         Ok(())
     }
 
-    async fn discover(ports: &[Ports]) -> Result<Self> {
+    pub(super) async fn discover(ports: &[Ports]) -> Result<Self> {
         let mut ids = Vec::new();
         for group in connect(ports.to_vec())? {
             for peer in group {
@@ -344,20 +345,20 @@ mod tests {
         let open = || crate::Store::open_existing(&dir.0, 1024, 8, 16).unwrap();
         drop(crate::Store::open(&dir.0, 1024, 8, 16).unwrap());
         let initial = initial_members();
-        assert!(initial.require_receipt(&BASE, &open()).is_err());
+        assert!(initial.require_receipt(&BASE, &mut open()).is_err());
         assert_eq!(open().placement_receipt().unwrap(), None);
 
         initial.accept(&BASE, &mut open()).unwrap();
         let mut changed = initial_members();
         changed.ids.swap(0, 1);
-        assert!(changed.require_receipt(&BASE, &open()).is_err());
+        assert!(changed.require_receipt(&BASE, &mut open()).is_err());
         let grown = grown_members();
-        assert!(grown.require_receipt(&BASE, &open()).is_err());
-        initial.require_receipt(&BASE, &open()).unwrap();
+        assert!(grown.require_receipt(&BASE, &mut open()).is_err());
+        initial.require_receipt(&BASE, &mut open()).unwrap();
 
         grown.accept(&BASE, &mut open()).unwrap();
-        assert!(initial.require_receipt(&BASE, &open()).is_err());
-        grown.require_receipt(&BASE, &open()).unwrap();
+        assert!(initial.require_receipt(&BASE, &mut open()).is_err());
+        grown.require_receipt(&BASE, &mut open()).unwrap();
     }
 
     #[test]

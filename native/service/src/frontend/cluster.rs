@@ -7,6 +7,8 @@ mod edge_repair;
 mod estimate;
 mod growth;
 mod health;
+mod live;
+pub(crate) use live::grow_live;
 mod members;
 mod metrics;
 mod placement;
@@ -55,6 +57,7 @@ type Ports = [u16; 3];
 
 #[derive(Clone)]
 struct Cluster {
+    staging: Option<Arc<Cluster>>,
     shards: Arc<Vec<[Frontend; 3]>>,
     actions: Authority,
     debt: Option<Arc<edge_repair::Endpoint>>,
@@ -314,7 +317,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         Role::Authority(_) => {
             let mut store = crate::open_local_store_mode(dir, require_existing)?;
             if require_existing {
-                membership.require_receipt(&ports, &store)?;
+                membership.require_receipt(&ports, &mut store)?;
             } else {
                 membership.accept(&ports, &mut store)?;
             }
@@ -352,6 +355,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         }
     };
     let router = Cluster {
+        staging: None,
         debt,
         tolerate_one,
         early_fallback,
@@ -366,8 +370,25 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         actions,
         placement: Arc::new(placement),
     };
+    let routes = live::Router::new(live::Route {
+        cluster: router.clone(),
+        generation: membership.generation,
+        fingerprint: repair_status::fingerprint(&membership, &ports)?,
+        action_pin: pin,
+    });
+    let mut growth = None;
     if matches!(role, Role::Authority(_)) {
-        if let Err(error) = repair_status::start(root, &ports, &membership, &router, pin) {
+        if !recover {
+            growth = Some(live::Coordinator::bind(
+                root,
+                &ports,
+                address.port(),
+                metrics_port,
+                &routes,
+                &admission,
+            )?);
+        }
+        if let Err(error) = repair_status::start(root, &routes) {
             eprintln!("repair status listener unavailable ({error})");
         }
         // The database lock now excludes offline operations. Edges have
@@ -377,10 +398,16 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     if shutdown.requested().await {
         return Ok(());
     }
-    if let (Some(inventory), Some(metrics)) = (inventory, router.metrics.clone()) {
+    if let Some(inventory) = inventory {
+        let metrics_router = routes.clone();
         println!("{address} inventory={}", inventory.local_addr()?);
         tokio::spawn(super::metrics_http::serve(inventory, move |out| {
-            metrics
+            metrics_router
+                .snapshot()
+                .cluster
+                .metrics
+                .as_ref()
+                .expect("configured inventory")
                 .render(out)
                 .map_err(|_| hyper::StatusCode::INTERNAL_SERVER_ERROR)
         }));
@@ -393,7 +420,8 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
             Err("edge repair listener stopped".into())
         }
         _=router.recover(), if recover => Err("repair worker stopped".into()),
-        result = crate::serve(shutdown, listener, router.clone(), admission,None) => result,
+        result = live::serve(growth) => result,
+        result = crate::serve(shutdown, listener, routes, admission,None) => result,
         Ok(()) = failed => Err("uncertain action commit, restart required".into()),
     }
 }
