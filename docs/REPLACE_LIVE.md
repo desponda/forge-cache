@@ -110,7 +110,16 @@ In a separate session, submit the same attempt to the running authority.
 forge-service replace-live "$ACTION_DIR" resume "$GENERATION" "$ATTEMPT" "$OWNER_PORT" "$CANDIDATE_HEX"
 ```
 
-Keep `resume` connected through the walk. The bridge sends affected CAS
+Keep `resume` connected through the walk. The copy worker scans at most
+eight inventory rows and charges at most 32 MiB of assigned payload in
+one 30-second page. It paces seven logical transfers per byte at 32 MiB/s
+including copies that already exist. These charges are a scheduling bound.
+Measure actual network and disk I/O separately. A backlog or a large group
+can take hours. A successful inventory page, checked debt item, action or
+newly verified dependency renews a 120-second progress deadline. A stalled
+walk fails without publishing. Earlier RPC and page limits still apply.
+
+The bridge sends affected CAS
 writes to the candidate first, then requires both survivor acknowledgements
 and durable repair debt before replying. This covers keys inserted behind
 the inventory cursor. Public reads continue through the masked route
