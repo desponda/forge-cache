@@ -1,5 +1,7 @@
 //! Fresh whole-object authentication followed by bounded range delivery.
-use super::{CHUNKS, Key, OBJECTS, Store, USAGE, corrupt, trim_range};
+use super::{
+    CHUNKS, Key, LARGE_OBJECT_LIMIT, OBJECT_LIMIT, OBJECTS, Store, USAGE, corrupt, trim_range,
+};
 use forge_storage::{
     segment::{Location, SegmentReader},
     split,
@@ -10,11 +12,11 @@ use std::{
     ops::Range,
 };
 
-const MIN_SIZE: u64 = (16 << 20) + 1;
-const MAX_SIZE: u64 = 128 << 20;
+const MIN_SIZE: u64 = OBJECT_LIMIT as u64 + 1;
+const MAX_SIZE: u64 = LARGE_OBJECT_LIMIT as u64;
 const MIN_CHUNK: usize = 16 << 10;
 const MAX_CHUNK: usize = 256 << 10;
-const MAX_PARTS: usize = 8192;
+const MAX_PARTS: usize = LARGE_OBJECT_LIMIT / MIN_CHUNK;
 
 /// A verified slice of an append-only object. The segment lease excludes
 /// extent reuse and retains the writer lock through the last read.
@@ -44,12 +46,7 @@ impl Store {
                 "invalid large blob size or range",
             ));
         }
-        if self.owners.is_some() {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "large reads require an append-only store",
-            ));
-        }
+        self.require_large_append_only()?;
         let Some(locations) = self.large_locations(key, size as usize)? else {
             return Ok(None);
         };
@@ -240,7 +237,7 @@ mod tests {
         }
 
         fn open(path: &Path) -> Store {
-            Store::open(path, DISK_LIMIT, 8, MAX_PARTS as u64).unwrap()
+            Store::open_large(path, DISK_LIMIT, 8, MAX_PARTS as u64, false).unwrap()
         }
 
         // Install raw index rows because the ordinary admission limit still
@@ -326,6 +323,21 @@ mod tests {
     #[test]
     fn catches_damage_outside_range_and_rechecks_touched_bytes() {
         let fixture = Fixture::new();
+        assert!(fixture.store.verify(fixture.key, SIZE as u64).unwrap());
+        assert!(
+            fixture
+                .store
+                .get(fixture.key, SIZE as u64)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            fixture
+                .store
+                .get_range(fixture.key, SIZE as u64, 0..1)
+                .unwrap()
+                .is_none()
+        );
         let mut read = fixture.range(EARLY + 50..EARLY + 65).unwrap().unwrap();
         fixture.overwrite(1, 0);
         for _ in 0..2 {
@@ -338,6 +350,14 @@ mod tests {
         fixture.overwrite(3, 0);
         fixture.reject(0..16);
         fixture.reject(SIZE..SIZE);
+        assert_eq!(
+            fixture
+                .store
+                .verify(fixture.key, SIZE as u64)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
     }
 
     #[test]
@@ -396,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn distinguishes_absence_size_and_range_errors_and_tracked_stores() {
+    fn distinguishes_absence_size_range_and_format_errors() {
         let fixture = Fixture::new();
         assert!(
             fixture
@@ -425,9 +445,8 @@ mod tests {
             assert_eq!(error.kind(), ErrorKind::InvalidInput);
         }
         let dir = Dir::new();
-        let mut tracked = Fixture::open(&dir.0);
-        tracked.enable_ownership().unwrap();
-        let error = tracked
+        let standard = Store::open(&dir.0, DISK_LIMIT, 8, MAX_PARTS as u64).unwrap();
+        let error = standard
             .large_read(fixture.key, SIZE as u64, 0..1)
             .err()
             .unwrap();
