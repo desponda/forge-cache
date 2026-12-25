@@ -460,10 +460,10 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     let mut debt = None;
     let (actions, recover, admission) = match role {
         Role::Authority(_) => {
-            // Only explicit large authorities have verified their dedicated
-            // membership and typed pins above. Their action index stays
-            // standard. An ordinary or strict opener must reject large debt.
-            let mut store = if large_repair {
+            // Read large debt with its own size policy even during strict
+            // rollback. The check below rejects a nonempty backlog before
+            // serving and distinguishes valid debt from a corrupt row.
+            let mut store = if spool.is_some() {
                 forge_service::store::Store::open_large_authority(
                     root,
                     crate::limit("FORGE_MAX_BYTES", 1 << 30)?,

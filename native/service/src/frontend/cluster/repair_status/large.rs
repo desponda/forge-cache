@@ -1,10 +1,10 @@
 use super::*;
 use crate::cas_dir::Dir;
-use sha2::{Digest as _, Sha256};
+use sha2::Sha256;
 
 const BASE: [Ports; 1] = [[41001, 41002, 41003]];
 const EXTRA: Ports = [41004, 41005, 41006];
-const GEN: u64 = 7;
+const GEN: u64 = 2;
 const BIG: u64 = 128 << 20;
 const SMALL: u64 = (16 << 20) + 37;
 
@@ -32,7 +32,7 @@ fn publish(dir: &Path, large: bool) {
 fn report() -> Value {
     json!({
         "version": 1,
-        "generation": "7",
+        "generation": "2",
         "entries": 2,
         "capacity": 65_536,
         "logical_bytes": BIG + SMALL,
@@ -64,7 +64,7 @@ async fn large_status_checks_live_revision_and_returns_unchanged_public_json() {
     );
     let public = report();
     let mut wrong_generation = public.clone();
-    wrong_generation["generation"] = json!("07");
+    wrong_generation["generation"] = json!("02");
     let mut wrong_total = public.clone();
     wrong_total["logical_bytes"] = json!(BIG);
     let replies = [

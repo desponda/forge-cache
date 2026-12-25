@@ -117,7 +117,7 @@ fn stop(mut child: Service) {
     assert!(exit.status.success(), "{exit:?}");
 }
 
-fn cli(root: &TestRoot, command: &mut Command) -> (Exit, Vec<u8>) {
+fn cli(root: &TestRoot, command: Command) -> (Exit, Vec<u8>) {
     let (out, writer) = io::pipe().unwrap();
     let exit = root
         .start_report(command, writer)
@@ -141,7 +141,7 @@ async fn debt(lab: &Lab, sizes: &[u64]) {
         loop {
             let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
             command.env_clear().arg("repair-status").arg(&lab.path);
-            let (status, output) = cli(&lab.root, &mut command);
+            let (status, output) = cli(&lab.root, command);
             if status.status.success() {
                 assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), expected);
                 return;
@@ -381,7 +381,7 @@ async fn growth_fence() {
         .arg("grow-live")
         .arg(&lab.path)
         .args(["1", "1", &format!("{a},{b},{c}")]);
-    let (exit, stdout) = cli(&lab.root, &mut command);
+    let (exit, stdout) = cli(&lab.root, command);
     assert_eq!(exit.status.code(), Some(1), "{exit:?}");
     assert!(stdout.is_empty(), "refused growth emitted a result");
     let reason = exit.stderr.to_ascii_lowercase();

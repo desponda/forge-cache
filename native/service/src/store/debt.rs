@@ -245,6 +245,37 @@ impl Store {
         Ok(self.repair_policy.checked(key, row.value())? == size)
     }
 
+    /// Select the keys without exact repair obligations from one consistent
+    /// read transaction. Input order is irrelevant to presence aggregation.
+    pub fn unrecorded_repairs(&self, mut items: Vec<(Key, u64)>) -> io::Result<Vec<(Key, u64)>> {
+        if items.len() > 4096 {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "too many repair queries",
+            ));
+        }
+        let tx = self.index()?.begin_read().map_err(Error::other)?;
+        let table = match tx.open_table(REPAIRS) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(items),
+            Err(e) => return Err(Error::other(e)),
+        };
+        let mut next = 0;
+        while let Some(&(key, size)) = items.get(next) {
+            let recorded = table
+                .get(&key)
+                .map_err(Error::other)?
+                .map(|row| self.repair_policy.checked(key, row.value()))
+                .transpose()?;
+            if recorded == Some(size) {
+                items.swap_remove(next);
+            } else {
+                next += 1;
+            }
+        }
+        Ok(items)
+    }
+
     /// Fetch at most 16 entries strictly after the last attempted digest.
     /// Wrap to None after an empty page to include earlier insertions.
     pub fn pending_repairs(&self, after: Option<Key>) -> io::Result<Vec<(Key, u64)>> {

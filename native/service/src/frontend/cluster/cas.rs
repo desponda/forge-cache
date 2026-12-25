@@ -75,11 +75,11 @@ fn verified_missing(
     Ok(missing)
 }
 
-async fn missing_with_repair(
+async fn missing_with_repair<Fut: Future<Output = Result<Vec<BlobKey>, Status>>>(
     requested: &HashSet<BlobKey>,
     replies: [Option<HashSet<BlobKey>>; 3],
     require_repair: bool,
-    pending: impl AsyncFn([u8; 32], u64) -> Result<bool, Status>,
+    unrecorded: impl FnOnce(Vec<BlobKey>) -> Fut,
 ) -> Result<HashSet<BlobKey>, Status> {
     let omitted = replies.iter().filter(|reply| reply.is_none()).count();
     let mut missing: HashSet<_> = replies.into_iter().flatten().flatten().collect();
@@ -91,17 +91,12 @@ async fn missing_with_repair(
     }
     // Two surviving copies alone can come from an unacknowledged write.
     // A missing report still wins, even when the ledger has a ticket.
-    let until = deadline();
-    for &(key, size) in requested {
-        if missing.contains(&(key, size)) {
-            continue;
-        }
-        let pending = timeout_at(until, pending(key, size))
+    let disputed = requested.difference(&missing).copied().collect::<Vec<_>>();
+    if !disputed.is_empty() {
+        let absent = timeout_at(deadline(), unrecorded(disputed))
             .await
             .map_err(|_| Status::deadline_exceeded("presence repair check timed out"))??;
-        if !pending {
-            missing.insert((key, size));
-        }
+        missing.extend(absent);
     }
     Ok(missing)
 }
@@ -308,22 +303,41 @@ impl Cluster {
                 .collect(),
             ..Default::default()
         };
-        let expected = &requested;
+        let requested = std::sync::Arc::new(requested);
+        let expected = requested.clone();
         let call = async move |channel: RequestChannel| {
             let mut client = channel.into_cas();
             let reply = forward_until(client.find_missing_blobs(query.clone()), deadline()).await?;
-            verified_missing(expected, reply.into_inner())
+            verified_missing(&expected, reply.into_inner())
         };
         let replies = match dispatch {
             LookupDispatch::Normal => self.mirror_wave(group, kind, call).await?,
             LookupDispatch::Reserved(slots) => self.parallel_group(group, slots, call).await?,
             LookupDispatch::Serial => self.serial_lookup(group, kind, call).await?,
         };
+        let require_ticket = self.spool.is_some() && self.tolerate_one;
+        let ledger = (require_ticket && replies.iter().any(Option::is_none))
+            .then(|| self.local_actions().cloned())
+            .transpose()?;
         missing_with_repair(
             &requested,
             replies,
-            self.spool.is_some() && self.tolerate_one,
-            async |key, size| self.repair_pending(key, size).await,
+            require_ticket,
+            move |items| async move {
+                // One admission and one bounded redb snapshot per group, even
+                // when a client asks about thousands of keys during an outage.
+                Ok(ledger
+                    .ok_or_else(|| Status::internal("missing large repair ledger"))?
+                    .run(move |store| {
+                        store
+                            .read()
+                            .map_err(|_| Status::internal("action store unavailable"))?
+                            .unrecorded_repairs(items)
+                            .map_err(crate::storage_error)
+                    })
+                    .await?
+                    .into_inner())
+            },
         )
         .await
     }

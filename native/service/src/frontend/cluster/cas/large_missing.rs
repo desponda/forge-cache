@@ -40,10 +40,11 @@ async fn requires_exact_debt_and_preserves_missing_duplicates() {
         replies[omitted] = None;
         replies[(omitted + 1) % 3] = Some(HashSet::from([absent]));
         let checked = RefCell::new(Vec::new());
-        let missing = missing_with_repair(&requested, replies, true, async |key, size| {
-            checked.borrow_mut().push((key, size));
-            // One owner reported the second ticket's object missing.
-            Ok([ticket, absent].contains(&(key, size)))
+        let missing = missing_with_repair(&requested, replies, true, |mut items| {
+            assert!(checked.borrow().is_empty());
+            checked.replace(items.clone());
+            items.retain(|key| ![ticket, absent].contains(key));
+            std::future::ready(Ok(items))
         })
         .await
         .unwrap();
@@ -67,7 +68,7 @@ async fn full_coverage_and_standard_profile_keep_the_existing_union() {
             &HashSet::from([a, b, c]),
             [Some(HashSet::from([a])), Some(HashSet::from([b])), last],
             require_repair,
-            async |_, _| panic!("ordinary presence must not read repair debt"),
+            |_| async { panic!("ordinary presence must not read repair debt") },
         )
         .await
         .unwrap();
@@ -82,7 +83,7 @@ async fn insufficient_replies_and_ledger_errors_fail_closed() {
         &requested,
         [Some(HashSet::new()), None, None],
         true,
-        async |_, _| panic!("a ticket cannot substitute for a second owner reply"),
+        |_| async { panic!("a ticket cannot substitute for a second owner reply") },
     )
     .await
     .unwrap_err();
@@ -92,7 +93,7 @@ async fn insufficient_replies_and_ledger_errors_fail_closed() {
         &requested,
         [Some(HashSet::new()), None, Some(HashSet::new())],
         true,
-        async |_, _| Err(Status::data_loss("damaged repair row")),
+        |_| async { Err(Status::data_loss("damaged repair row")) },
     )
     .await
     .unwrap_err();
