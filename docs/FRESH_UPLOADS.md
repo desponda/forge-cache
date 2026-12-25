@@ -70,6 +70,27 @@ elapsed changes of −4.3%, −48.5% and −46.0%, respectively.
 Median paired changes in owner user plus system ticks over that phase
 were −9.5%, −35.2% and −19.8%. These are whole-process counters.
 
+## Resource bounds
+
+On the default standard owner, four shared ByteStream transfer permits
+cap accepted queued upload inputs at four × 3 MiB, or 12 MiB. An
+eligible fresh group borrows two to four of those inputs, up to 3 MiB
+total. Fresh preflight adds at most 196 borrowed chunk records and
+uses no extra payload copy.
+Independent admission can use up to 3 MiB to verify one stored duplicate
+or up to 256 KiB to verify a reused chunk.
+
+One completed job of up to 3 MiB can briefly outlive its permit when
+its caller collects the reply before the writer drops the input.
+That handoff happens after the writer releases its verification scratch,
+so either can raise the logical queued-stream payload bound to 15 MiB.
+After handoff to a storage worker, disconnects can skip unstarted jobs
+but do not interrupt blocking storage work or release its permits early.
+The 12 MiB overlaps the four × 16 MiB budget for standard upload
+vectors. The queued-stream bound excludes other uploads, read and
+transport buffers, allocator capacity, index memory and page cache.
+Process RSS requires a separate measurement.
+
 ## Reproduce and audit
 
 Use release executables for ARM64 Linux. Build the service at each owner
