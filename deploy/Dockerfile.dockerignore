@@ -13,6 +13,7 @@
 !native/service/build.rs
 !native/service/src/*.rs
 !native/service/src/**/*.rs
+!native/service/src/frontend/cluster/dashboard/dashboard.css
 !native/service/protocol/*.proto
 !proto/**
 !native/service/ui/index.html
