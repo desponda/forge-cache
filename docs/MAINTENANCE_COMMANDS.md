@@ -33,7 +33,7 @@ service=native/service/target/release/forge-service
 
 ## Machine-checkable CLI inventory
 
-The checker discovers command names from the service usage text and uses this JSON inventory to validate argument counts and listed fixture evidence. A documented command whose inventory entry disappears fails the check. `minArgs` and `maxArgs` count tokens following `forge-service`; `null` means the command accepts a bounded or unbounded tail.
+The checker discovers command names from the service usage text and uses this JSON inventory to validate argument counts and listed fixture evidence. It independently recognizes the bare maintenance names covered by the previous checker, so their stale examples still fail after both the usage clause and inventory entry disappear. `minArgs` and `maxArgs` count tokens following `forge-service`; `null` means the command accepts a bounded or unbounded tail.
 
 ```json maintenance-cli-inventory
 {
@@ -75,4 +75,4 @@ Run the static checks from the repository root on macOS or Linux with the locked
 cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-features --example repo-checks
 ```
 
-It checks active operator guides, including the [live growth and restart examples](LIVE_GROWTH.md). Command names, aliases, and modes come from the inventory above. Historical verification transcripts and decision records are excluded. The checker includes offline fault cases for stale forms, missing or extra arguments, broken local paths, and accepted placeholders.
+It checks active operator guides, including the [live growth and restart examples](LIVE_GROWTH.md). The inventory defines valid command forms, aliases, and modes. Historical verification transcripts and decision records are excluded. The checker includes offline fault cases for stale forms, missing or extra arguments, broken local paths, and accepted placeholders.

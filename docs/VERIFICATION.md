@@ -834,7 +834,10 @@ Pass `-- --root CHECKOUT` to Cargo to check a separate checkout.
 
 On Linux, build the default service executable and run the real fixtures. They
 generate fixture data in the local temporary directory. Use IPv4 loopback, a
-writable local filesystem with spare space, and `/bin/kill`.
+writable local filesystem with spare space, and `/bin/kill`. The operator
+commands run their workers in private process groups. The verifier signals the
+owned group on SIGINT, SIGTERM, deadline expiry, or worker exit and reaps the
+direct worker. The group deadline is 180 seconds.
 
 ```sh
 cargo test --offline --locked --manifest-path native/service/Cargo.toml --example forge-verify --test process_lifecycle --test volume_pressure

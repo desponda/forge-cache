@@ -5,29 +5,24 @@ pub(super) mod rpc;
 mod shutdown;
 mod space;
 
-use super::support::{self, Service, TestRoot};
+use super::{
+    support::{self, Service, TestRoot},
+    watchdog::FIXTURE_TIMEOUT,
+};
 use std::{
-    ffi::{OsStr, OsString},
-    fs,
+    ffi::OsStr,
     path::PathBuf,
     process::Command,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-pub(super) fn run(subcommand: &str, args: impl Iterator<Item = OsString>) -> Result<()> {
-    let args: Vec<_> = args.take(2).collect();
-    let [binary] = args.as_slice() else {
-        return Err(format!("usage: forge-verify {subcommand} FORGE_SERVICE").into());
-    };
-    let binary = fs::canonicalize(binary)?;
-    if !binary.is_file() {
-        return Err("expected a regular service executable".into());
-    }
+pub(super) fn run(subcommand: &str, binary: PathBuf) -> Result<()> {
     let fixture = Fixture {
         binary,
         root: TestRoot::new()?,
+        deadline: Instant::now() + FIXTURE_TIMEOUT,
     };
     match subcommand {
         "native-config" => config::exercise(&fixture),
@@ -47,6 +42,7 @@ pub(super) fn run(subcommand: &str, args: impl Iterator<Item = OsString>) -> Res
 struct Fixture {
     binary: PathBuf,
     root: TestRoot,
+    deadline: Instant,
 }
 
 impl Fixture {
@@ -65,9 +61,10 @@ impl Fixture {
     }
 
     fn capture(&self, args: &[&OsStr], env: &[(&str, &str)], timeout: Duration) -> Result<Output> {
-        let result = super::process::output(
+        let result = super::process::output_child_until(
             self.command().args(args).envs(env.iter().copied()),
             timeout,
+            self.deadline,
             32 * 1024,
         )
         .map_err(|error| format!("{args:?}: {error}"))?;
