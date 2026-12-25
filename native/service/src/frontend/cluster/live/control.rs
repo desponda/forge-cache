@@ -1,12 +1,16 @@
-//! One fixed-size request on a local abstract socket. The CLI keeps the
-//! stream open. EOF before the publication barrier cancels copying.
+//! One framed operation on a same-UID local abstract socket. Growth and
+//! replacement resume keep the request write half open during copying.
 use super::{Coordinator, Ports, Result, layout, repair_status};
-use std::{io, path::Path, time::Duration};
+use std::{future::Future, io, path::Path, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
     time::timeout,
 };
+
+mod replacement;
+pub(crate) use replacement::replace_live;
+pub(super) use replacement::{Change, Operation};
 
 const HANDSHAKE: Duration = Duration::from_secs(3);
 const LIMIT: u64 = 1024;
@@ -59,6 +63,33 @@ pub(crate) async fn grow_live(dir: &str, generation: u64, weight: u16, triple: &
     }
     .encode();
     Request::decode(frame)?;
+    let message = exchange(dir, &frame, Kind::Growth, false, None).await?;
+    println!("{message}");
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Growth,
+    Replacement,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Growth => "live growth",
+            Self::Replacement => "live replacement",
+        }
+    }
+}
+
+async fn exchange(
+    dir: &str,
+    frame: &[u8],
+    kind: Kind,
+    finish_request: bool,
+    deadline: Option<Duration>,
+) -> Result<String> {
     let (addr, uid) = repair_status::local_endpoint(Path::new(dir), "grow")?;
     let mut socket = timeout(HANDSHAKE, UnixStream::connect_addr(&addr))
         .await?
@@ -66,42 +97,100 @@ pub(crate) async fn grow_live(dir: &str, generation: u64, weight: u16, triple: &
     if socket.peer_cred()?.uid() != uid {
         return Err("unexpected action authority UID".into());
     }
-    timeout(HANDSHAKE, socket.write_all(&frame)).await??;
+    // A short replacement command uses write EOF to mark the exact end of
+    // its frame. Copying commands leave the write half open for cancellation.
+    timeout(HANDSHAKE, async {
+        socket.write_all(frame).await?;
+        if finish_request {
+            socket.shutdown().await?;
+        }
+        Ok::<(), io::Error>(())
+    })
+    .await??;
     let mut reply = Vec::new();
-    socket.take(LIMIT + 1).read_to_end(&mut reply).await?;
+    let mut reader = socket.take(LIMIT + 1);
+    let read = reader.read_to_end(&mut reply);
+    if let Some(deadline) = deadline {
+        timeout(deadline, read)
+            .await
+            .map_err(|_| "live replacement reply timed out; retry with the same attempt")??;
+    } else {
+        read.await?;
+    }
+    reply_message(&reply, kind)
+}
+
+fn reply_message(reply: &[u8], kind: Kind) -> Result<String> {
     if reply.is_empty() || reply.len() as u64 > LIMIT {
-        return Err("incomplete live growth reply; check committed membership".into());
+        return Err(format!(
+            "incomplete {} reply; check committed membership",
+            kind.name()
+        )
+        .into());
     }
     let message = std::str::from_utf8(&reply[1..])?;
     match reply[0] {
-        0 if !message.is_empty() => {
-            println!("{message}");
-            Ok(())
-        }
+        0 if !message.is_empty() => Ok(message.to_owned()),
         1 => Err(message.to_owned().into()),
-        _ => Err("unknown live growth result; check committed membership".into()),
+        _ => Err(format!("unknown {} result; check committed membership", kind.name()).into()),
     }
 }
 
-async fn respond(stream: &mut UnixStream, result: Result<String>) {
+async fn respond(stream: &mut UnixStream, kind: Kind, result: Result<String>) {
+    let name = kind.name();
     let (status, message) = match result {
         Ok(message) => (0, message),
-        Err(error) => (1, format!("live growth refused: {error}")),
+        Err(error) => (1, format!("{name} refused: {error}")),
     };
     let mut frame = vec![status];
     if message.len() < LIMIT as usize {
         frame.extend_from_slice(message.as_bytes());
     } else {
         frame[0] = 1;
-        frame.extend_from_slice(b"live growth reply too large; check committed membership");
+        frame.extend_from_slice(
+            format!("{name} reply too large; check committed membership").as_bytes(),
+        );
     }
     let _ = timeout(HANDSHAKE, stream.write_all(&frame)).await;
 }
 
-async fn receive(stream: &mut UnixStream) -> Result<Request> {
-    let mut bytes = [0; 16];
-    timeout(HANDSHAKE, stream.read_exact(&mut bytes)).await??;
-    Request::decode(bytes)
+#[derive(Debug, PartialEq, Eq)]
+enum Incoming {
+    Grow(Request),
+    Replace(Change),
+}
+
+async fn receive(stream: &mut UnixStream, kind: &mut Kind) -> Result<Incoming> {
+    timeout(HANDSHAKE, async {
+        let mut prefix = [0; 16];
+        stream.read_exact(&mut prefix).await?;
+        if prefix[..8] != [0; 8] {
+            return Ok(Incoming::Grow(Request::decode(prefix)?));
+        }
+        *kind = Kind::Replacement;
+        if prefix != replacement::PREFIX {
+            return Err("nonzero replacement prefix reservation".into());
+        }
+        let mut frame = [0; replacement::FRAME];
+        stream.read_exact(&mut frame[prefix.len()..]).await?;
+        let change = Change::decode(&frame)?;
+        let mut extra = [0];
+        if change.operation == Operation::Resume {
+            // Resume needs a live writer so the coordinator can observe EOF
+            // during copying. Any bytes already queued beyond the frame are
+            // invalid. The coordinator handles subsequent EOF or extra input.
+            match stream.try_read(&mut extra) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                Err(error) => return Err(error.into()),
+                Ok(0) => return Err("replacement resume client disconnected".into()),
+                Ok(_) => return Err("extra bytes after replacement request".into()),
+            }
+        } else if stream.read(&mut extra).await? != 0 {
+            return Err("extra bytes after replacement request".into());
+        }
+        Ok(Incoming::Replace(change))
+    })
+    .await?
 }
 
 pub(super) struct Socket {
@@ -117,6 +206,10 @@ impl Socket {
             uid,
         })
     }
+
+    fn authorized(&self, stream: &UnixStream) -> bool {
+        stream.peer_cred().is_ok_and(|peer| peer.uid() == self.uid)
+    }
 }
 
 pub(in crate::frontend::cluster) async fn serve(coordinator: Option<Coordinator>) -> Result<()> {
@@ -129,55 +222,52 @@ pub(in crate::frontend::cluster) async fn serve(coordinator: Option<Coordinator>
     };
     loop {
         let (mut stream, _) = socket.listener.accept().await?;
-        if !stream.peer_cred().is_ok_and(|p| p.uid() == socket.uid) {
+        if !socket.authorized(&stream) {
             continue;
         }
-        let request = match receive(&mut stream).await {
+        let mut kind = Kind::Growth;
+        let request = match receive(&mut stream, &mut kind).await {
             Ok(request) => request,
             Err(error) => {
-                respond(&mut stream, Err(error)).await;
+                respond(&mut stream, kind, Err(error)).await;
                 continue;
             }
         };
-        let result = {
-            let growth = coordinator.execute(request, &mut stream);
-            tokio::pin!(growth);
-            loop {
-                tokio::select! {
-                    result=&mut growth=>break result?,
-                    Ok((mut extra,_))=socket.listener.accept()=>{
-                        respond(&mut extra,Err("a live growth operation is already running".into())).await;
-                    }
-                }
+        let result = while_busy(&socket, kind, async {
+            match request {
+                Incoming::Grow(request) => coordinator.execute(request, &mut stream).await,
+                Incoming::Replace(change) => coordinator.replace(change, &mut stream).await,
             }
+        })
+        .await?;
+        respond(&mut stream, kind, result).await;
+    }
+}
+
+async fn while_busy(
+    socket: &Socket,
+    kind: Kind,
+    operation: impl Future<Output = Result<Result<String>>>,
+) -> Result<Result<String>> {
+    tokio::pin!(operation);
+    loop {
+        let (mut extra, _) = tokio::select! {
+            biased;
+            result = &mut operation => return result,
+            next = socket.listener.accept() => next?,
         };
-        respond(&mut stream, result).await;
+        if socket.authorized(&extra) {
+            let busy = Err(format!("a {} operation is already running", kind.name()).into());
+            // Bound the refusal without parking the active operation behind
+            // another client's socket or accumulating response tasks.
+            tokio::select! {
+                biased;
+                result = &mut operation => return result,
+                () = respond(&mut extra, kind, busy) => (),
+            }
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn request_is_fixed_width_and_rejects_invalid_epoch_or_weight() {
-        let request = Request {
-            generation: 9876543210,
-            weight: 256,
-            ports: [1, 2, u16::MAX],
-        };
-        assert_eq!(Request::decode(request.encode()).unwrap(), request);
-        for (generation, weight) in [(0, 4), (1, 0), (1, 257)] {
-            assert!(
-                Request::decode(
-                    Request {
-                        generation,
-                        weight,
-                        ..request
-                    }
-                    .encode()
-                )
-                .is_err()
-            );
-        }
-    }
-}
+mod tests;
