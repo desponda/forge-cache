@@ -4,7 +4,7 @@ use super::{
 };
 use std::fs;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn single_page_reclaim_preserves_current_copies_and_fences_unsafe_sources() {
     let _trial = super::LIFECYCLE.lock().await;
     let active = Blob::new(b"left".to_vec());

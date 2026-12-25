@@ -229,15 +229,17 @@ async fn initial_batches(client: &mut WireClient, data: &Data) {
         unary(client, BATCH_UPDATE, oversized).await,
         Code::InvalidArgument,
     );
+    // Reads charge requested size even for absent blobs. Verify all
+    // three misses in two legal RPCs after the oversized update.
     batch_read(
         client,
         &[
             (&x.digest, Code::NotFound, &[]),
             (&y.digest, Code::NotFound, &[]),
-            (&extra.digest, Code::NotFound, &[]),
         ],
     )
     .await;
+    batch_read(client, &[(&extra.digest, Code::NotFound, &[])]).await;
     batch_write(client, &[x, y]).await;
 
     let empty = Digest::new(EMPTY, 0);

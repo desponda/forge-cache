@@ -9,7 +9,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batch_reclaim_bounds_pages_and_keeps_commits_when_late_verification_or_reporting_fails() {
     let _trial = super::LIFECYCLE.lock().await;
     let [early, stayed, late] = cohort([10, 118, 2]);

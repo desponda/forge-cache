@@ -41,6 +41,8 @@ pub(super) fn payload(path: &Path) -> Vec<u8> {
 }
 
 pub(super) fn stop(mut service: Service) {
+    // The supervisor waits synchronously. A second runtime worker must
+    // remain available to finish closing the test client’s HTTP/2 socket.
     let exit = service.terminate(START).unwrap();
     assert!(exit.status.success(), "{exit:?}");
 }

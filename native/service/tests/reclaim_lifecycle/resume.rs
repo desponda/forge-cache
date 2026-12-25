@@ -15,7 +15,7 @@ use tokio::{net::TcpStream, time::timeout};
 
 const LOGICAL: usize = SHARED + CHUNK;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn second_page_sigkill_recovers_with_legacy_and_batch_cursors() {
     let _trial = super::LIFECYCLE.lock().await;
     let [prefix, retained, late] = cohort([1, 128, 3]);
