@@ -52,7 +52,7 @@ cover the network tradeoff on one host.
 For large artifacts a [dedicated Linux owner](decisions/0017-large-owner.md)
 can stage uploads to a private scratch file, verify content before publication
 and stream reads with a bounded chunk window. Its distinct index supports
-direct service or enrollment in a [fixed large-object cluster](LARGE_CLUSTER.md).
+direct service or enrollment in a [loopback large-object cluster](LARGE_CLUSTER.md).
 Single-owner proxies and ordinary clusters use the standard 16 MiB limit.
 
 The [Rust service](decisions/0004-rust-reapi.md) runs on one Linux host for trusted local clients. Bazel uses gRPC on loopback, either directly or through a stateless frontend connected to one local storage owner. Both roles use the same binary. The frontend opens no store. [Separate upload limits](decisions/0006-frontend-storage.md#loopback-prototype) keep rejected HTTP/2 request bodies from retaining buffered blobs and read capacity. It sends presence checks to the owner and can [share overlapping singleton reads](decisions/0006-frontend-storage.md#sharing-singleton-batch-reads) before dispatch. The optional HTTP dashboard exposes metadata and aggregate counters, including [upload queue and storage timing](decisions/0004-rust-reapi.md#upload-queue-timing). With owner retention enabled, [replacement counters](decisions/0005-offline-eviction.md#measuring-replacement-under-load) report item outcomes and queue work without acquiring the storage lock. The retaining owner [limits upload grouping](decisions/0005-offline-eviction.md#concurrent-upload-pressure) from the first flush using segment length and committed action bytes. Keep each store in a private directory. See [production requirements](PRODUCTION.md) for the proposed shard layout, replication rules and release gates. The [role decision](decisions/0006-frontend-storage.md) describes how combined and split deployments will share one product.
@@ -126,13 +126,27 @@ keeps the transfer permit and revalidates each delivered chunk. A
 cancelled or expired body aborts a queued chunk read. Running positional
 I/O keeps its charge until it returns.
 
-The fixed large router fetches a complete copy into one bounded scratch
+The large router fetches a complete copy into one bounded scratch
 reservation and checks the digest, length and successful terminal owner
 status before opening its client response. A failed owner fetch can fall
 back to another pinned owner within the original read deadline. Local
 scratch errors stop the request. The downstream deadline releases the
 replay source even if send credit runs out. Once replay starts, a
 failed response requires a fresh client read.
+
+During a [large-cluster append](LARGE_CLUSTER.md#append-a-triple-while-serving),
+one local action authority pages the pinned inventories enabled by
+`FORGE_LARGE_INVENTORY=1`. Moving writes reach all three destination
+owners before reaching the original triple. Large foreground transfers
+and the copy share two reservations of up to 128 MiB each in the
+authority's private, absolute `FORGE_CLUSTER_SPOOL_DIR`.
+The authority checks destination bytes and action dependencies before
+publishing the next membership and action receipt. Membership and owner
+RPC pins bind the large profile. Strict reopen uses the full committed
+list in order. The 128 MiB limit applies to ByteStream. Batch requests
+retain the 3 MiB aggregate limit, and an action can reference up to 64 MiB
+of distinct output dependencies. Two-ack writes, edges and shared-catalog
+routing are unsupported for this profile.
 
 - **CAS.** Validate the instance, SHA-256 digest, size and request limits. Split each object into [Gear CDC chunks](decisions/0001-native-cdc.md) of 16 to 256 KiB, allowing a short final chunk. Preserve order and repeated references. Internal chunking leaves the whole-object identity unchanged.
 - **Publication.** Both roles require a clean end of the gRPC request before forwarding a write or admitting it locally. Cancellation after that point can leave the outcome unknown. Verify shared chunks and sync new payloads before publishing locations, ordered manifests and usage in one redb transaction. A failed admission can leave an unpublished suffix. It still consumes capacity.

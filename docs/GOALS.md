@@ -81,6 +81,14 @@ sustained disk pressure. Preserve all failed attempts in the comparison.
 
 [Live capacity expansion](LIVE_GROWTH.md) keeps a strict authority serving through two consecutive weighted appends on loopback. The [Linux tests](VERIFICATION.md#live-capacity-expansion) also cover interrupted copying, late writes and reopening the latest generation. Two-copy mode now covers rollback on destination loss, generation-fenced retirement and new-group repair across a router restart. [Live edges](EDGE.md#live-edges) follow appends without a stopped cutover. Measure read throughput and metadata contention while the authority handles writes and temporary fallback. Exercise concurrent cold edges, offline replacement, full-volume errors and independent host loss.
 
+The [large-object cluster](LARGE_CLUSTER.md#append-a-triple-while-serving)
+can append one weighted triple while a local three-ack authority serves
+ByteStream objects up to 128 MiB. The [manual Linux drills](VERIFICATION.md#large-cluster-live-append)
+check exact destination copies, a sealed foreground upload behind the
+inventory scan and strict reopen with the ordered committed list.
+Next quantify foreground tail latency and refusals when migration and
+clients contend for scratch on nearly full persistent volumes.
+
 A [seven-guest persistent-volume trial](GUEST_EXPANSION.md) added one triple during foreground reads and writes, reopened the committed layout and directly verified 2,832 copies across six owners. A fresh router read all 336 moved keys while the original three storage services stayed offline. All seven guests shared one physical host. Next qualify repeated appends and simultaneous failure during sustained foreground traffic on persistent volumes.
 
 The [wide expansion replay](GROWTH_TRIALS.md#wide-three-pair-replay) verified 2,624 objects per run after adding three owners. The paired median time to publish fell 15.1% while the foreground write phase took 3.7% longer. Reduce write contention without weakening acknowledgement or restart guarantees. Measure larger inventories and two-ack operation on independent hosts.

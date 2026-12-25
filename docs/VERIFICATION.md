@@ -339,8 +339,8 @@ Each 64 MiB store gets 16 warmup PUT/GET pairs, then 128 distinct 60 KiB PUTs ea
 
 ## Large-object authorities
 
-Use the [large-router setup and recovery guide](LARGE_ROUTER.md) for the
-fixed loopback profile. Run these focused Linux checks from the repository
+Use the [large-cluster setup and recovery guide](LARGE_CLUSTER.md) for the
+strict loopback profile. Run these focused Linux checks from the repository
 root with the locked dependencies cached.
 
 ```sh
@@ -402,6 +402,40 @@ CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/
 These checks cover a single physical failure domain. Follow the
 [production requirements](PRODUCTION.md) for independent hosts, disk
 failure, and sustained resource qualification.
+
+### Large-cluster live append
+
+Use a private `TMPDIR` on a disposable Linux filesystem that supports
+`O_TMPFILE`, with room for six or nine owner stores and their staging files
+plus the authority spool. Run the ignored drills individually from the
+repository root. See the [setup and capacity guide](LARGE_CLUSTER.md#capacity-and-failure-behavior).
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster growth::large_live_append_moves_exact_objects_and_reopens \
+  -- --ignored --exact --test-threads=1
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster overlap::large_append_bridges_late_key_while_copy_is_held \
+  -- --ignored --exact --test-threads=1
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster two_to_three::large_live_two_to_three_requires_committed_cli_order \
+  -- --ignored --exact --test-threads=1
+```
+
+- The one-to-two drill checks moved and stationary objects, action
+  dependencies, strict write refusal with one target owner offline, and
+  exact copies after strict reopen and retry.
+- The overlap drill holds a migration write while the original connection
+  serves a stationary read and dispatches a sealed moving write that
+  sorts behind the scan. It checks the exact acknowledgement and requires
+  `moved=1`. After stopping the original owners, it checks both moving
+  objects through the same connection and directly on all three destinations.
+- The two-to-three drill preserves the original base manifest, refuses a
+  reordered explicit startup list, and checks the published receipt,
+  exact bytes and action dependencies after strict reopen in committed order.
+
+The drills exercise a single action authority on loopback. Capacity and
+latency under sustained load require separate measurement.
 
 ## Rust REAPI service
 
