@@ -739,3 +739,6 @@ mod tests {
 
 #[cfg(test)]
 mod first_wave;
+
+#[cfg(test)]
+mod mixed_failure;
