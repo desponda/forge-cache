@@ -1,8 +1,6 @@
 //! Metadata from one redb revision. No segment reads or payload integrity claims.
 //! The service bounds concurrent snapshots and releases idle cursors on expiry.
-use super::{
-    ACTION_LIMIT, ACTIONS, CHUNKS, Key, OBJECT_LIMIT, OBJECTS, Store, USAGE, action_usage, corrupt,
-};
+use super::{ACTION_LIMIT, ACTIONS, CHUNKS, Key, OBJECTS, Store, USAGE, action_usage, corrupt};
 use redb::{ReadOnlyTable, ReadableTable, ReadableTableMetadata, TableError};
 use std::io::{self, Error, ErrorKind};
 use std::os::unix::fs::MetadataExt;
@@ -152,9 +150,9 @@ thread_local! {
     static INVENTORY_RANGES_OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn cas_entry(key: Key, value: (u32, &[u8])) -> io::Result<Entry> {
+fn cas_entry(key: Key, value: (u32, &[u8]), object_limit: usize) -> io::Result<Entry> {
     let (size, manifest) = value;
-    if !(1..=OBJECT_LIMIT).contains(&(size as usize))
+    if !(1..=object_limit).contains(&(size as usize))
         || manifest.is_empty()
         || !manifest.len().is_multiple_of(32)
         || manifest.len() / 32 > (size as usize).div_ceil(16 << 10)
@@ -194,6 +192,7 @@ impl Store {
     pub fn cas_page_after(&self, after: Option<[u8; 32]>) -> io::Result<Page> {
         use std::ops::Bound::{Excluded, Unbounded};
 
+        let object_limit = self.object_limit();
         let tx = self.index()?.begin_read().map_err(Error::other)?;
         let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
         let start = after.as_ref().map_or(Unbounded, Excluded);
@@ -203,7 +202,7 @@ impl Store {
         let mut entries = Vec::with_capacity(128);
         for row in rows.by_ref().take(128) {
             let (key, value) = row.map_err(Error::other)?;
-            entries.push(cas_entry(*key.value(), value.value())?);
+            entries.push(cas_entry(*key.value(), value.value(), object_limit)?);
         }
         // Probe only for existence. Leave the next manifest for its own page.
         let more = rows.next().transpose().map_err(Error::other)?.is_some();
@@ -350,15 +349,19 @@ impl Store {
 
     /// The two owned ranges pin the same revision without borrowing the writer.
     pub fn inventory(&self) -> io::Result<Snapshot> {
+        let object_limit = self.object_limit();
         let InventoryRevision {
             summary,
             objects,
             actions,
         } = self.inventory_revision()?;
-        let blobs = objects.range::<&Key>(..).map_err(Error::other)?.map(|row| {
-            let (key, value) = row.map_err(Error::other)?;
-            cas_entry(*key.value(), value.value())
-        });
+        let blobs = objects
+            .range::<&Key>(..)
+            .map_err(Error::other)?
+            .map(move |row| {
+                let (key, value) = row.map_err(Error::other)?;
+                cas_entry(*key.value(), value.value(), object_limit)
+            });
         let action_rows = actions
             .map(|t| t.range::<(&Key, u64)>(..))
             .transpose()
@@ -550,6 +553,74 @@ mod tests {
             db.cas_page_after(Some([127; 32])).unwrap_err().kind(),
             ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn cas_inventory_uses_the_store_limit_for_pages_and_pinned_rows() {
+        const LARGE: u64 = 128 << 20;
+        const PARTS: u64 = 8192;
+        let manifest = vec![3u8; PARTS as usize * 32];
+        let (exact, over) = ([1; 32], [2; 32]);
+        for large in [false, true] {
+            let dir = Dir::new();
+            let store = if large {
+                Store::open_large(&dir.0, LARGE, 8, 2 * PARTS, false).unwrap()
+            } else {
+                Store::open(&dir.0, LARGE, 8, 2 * PARTS).unwrap()
+            };
+            let tx = store.db.begin_write().unwrap();
+            tx.open_table(OBJECTS)
+                .unwrap()
+                .insert(&exact, (LARGE as u32, manifest.as_slice()))
+                .unwrap();
+            tx.open_table(USAGE).unwrap().insert(0, (PARTS, 0)).unwrap();
+            tx.commit().unwrap();
+            let mut pinned = store.inventory().unwrap();
+            let expected = Page {
+                entries: vec![Entry {
+                    kind: Kind::Cas,
+                    digest: exact,
+                    size: LARGE,
+                    bytes: LARGE,
+                    parts: PARTS,
+                }],
+                more: false,
+            };
+            if large {
+                assert_eq!(store.cas_page_after(None).unwrap(), expected);
+            } else {
+                assert_eq!(
+                    store.cas_page_after(None).unwrap_err().kind(),
+                    ErrorKind::InvalidData
+                );
+            }
+
+            // The new invalid row must affect the fresh sweep but not the pinned revision.
+            let tx = store.db.begin_write().unwrap();
+            tx.open_table(OBJECTS)
+                .unwrap()
+                .insert(&over, (LARGE as u32 + 1, manifest.as_slice()))
+                .unwrap();
+            tx.open_table(USAGE)
+                .unwrap()
+                .insert(0, (2 * PARTS, 0))
+                .unwrap();
+            tx.commit().unwrap();
+
+            assert_eq!(
+                store.cas_page_after(None).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            let mut fresh = store.inventory().unwrap();
+            if large {
+                assert_eq!(pinned.page(1).unwrap(), expected);
+                assert_eq!(fresh.page(1).unwrap().entries[0].digest, exact);
+            } else {
+                assert_eq!(pinned.page(1).unwrap_err().kind(), ErrorKind::InvalidData);
+            }
+            assert_eq!(fresh.page(1).unwrap_err().kind(), ErrorKind::InvalidData);
+            assert_eq!(fresh.page(1).unwrap_err().kind(), ErrorKind::InvalidInput);
+        }
     }
 
     #[test]
