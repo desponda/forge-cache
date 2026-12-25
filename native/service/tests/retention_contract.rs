@@ -84,9 +84,14 @@ fn frontend(owner: &Service, share_reads: bool) -> Command {
     command
 }
 
-fn stop(mut service: Service, client: Client) {
+async fn stop(mut service: Service, client: Client) {
     drop(client);
-    let exit = service.terminate(STOP).expect("stop retention fixture");
+    // The single-thread runtime must drive HTTP/2 shutdown while the
+    // synchronous child waiter observes the exit and drains its pipes.
+    let exit = tokio::task::spawn_blocking(move || service.terminate(STOP))
+        .await
+        .expect("join retention fixture waiter")
+        .expect("stop retention fixture");
     assert!(exit.status.success(), "{exit:?}");
 }
 

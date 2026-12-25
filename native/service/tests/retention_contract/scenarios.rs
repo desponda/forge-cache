@@ -52,12 +52,12 @@ async fn automatic_policy_selects_the_expected_victim_on_both_read_paths() {
         rpc::expect_code(stream_read(&mut wire, miss).await, Code::NotFound).unwrap();
         segment(&dir, &disk);
         drop(wire);
-        stop(owner, client);
+        stop(owner, client).await;
 
         let (owner, client) = start(&root, command(), false).await;
         client.verify(&hits, &[miss]).await.unwrap();
         segment(&dir, &disk);
-        stop(owner, client);
+        stop(owner, client).await;
     }
 }
 
@@ -136,13 +136,13 @@ async fn grouped_retry_protects_successful_keys_and_stops_after_one_replacement(
     client.verify(&[&a, &c, &d], &[&b, &e]).await.unwrap();
     segment(&dir, &[&a, &c, &d]);
     metrics(&owner, [4, 0, 1, 2, 1, 2, 1, 0]).await;
-    stop(owner, client);
+    stop(owner, client).await;
 
     let (owner, client) = start(&root, command(), true).await;
     client.verify(&[&a, &c, &d], &[&b, &e]).await.unwrap();
     segment(&dir, &[&a, &c, &d]);
     metrics(&owner, [0; 8]).await;
-    stop(owner, client);
+    stop(owner, client).await;
 }
 
 #[tokio::test]
@@ -179,14 +179,14 @@ async fn action_result_bytes_and_dependency_pins_survive_restart() {
     );
     assert_eq!(client.update(&key, &both).await.unwrap(), both);
     segment(&dir, &[&a, &c]);
-    stop(owner, client);
+    stop(owner, client).await;
 
     let (owner, client) = start(&root, command(), false).await;
     batch(&client, &[(&d, Code::ResourceExhausted)]).await;
     client.verify(&[&a, &c], &[&b, &d]).await.unwrap();
     assert_eq!(client.action(&key).await.unwrap(), both);
     segment(&dir, &[&a, &c]);
-    stop(owner, client);
+    stop(owner, client).await;
 }
 
 #[tokio::test]
@@ -218,9 +218,9 @@ async fn a_read_through_one_frontend_protects_the_blob_from_the_other(share_read
         client.verify(&[&a, &c], &[&b]).await.unwrap();
     }
     segment(&dir, &[&a, &c]);
-    stop(right, right_client);
-    stop(left, left_client);
-    stop(owner, direct);
+    stop(right, right_client).await;
+    stop(left, left_client).await;
+    stop(owner, direct).await;
 }
 
 fn fenced_status(status: &Status) -> bool {
@@ -292,5 +292,5 @@ async fn a_failed_victim_check_exits_without_replacing_the_damaged_extent() {
     let (owner, client) = start(&root, command(), false).await;
     client.verify(&[&a], &[&c]).await.unwrap();
     segment(&dir, &[&a]);
-    stop(owner, client);
+    stop(owner, client).await;
 }

@@ -158,8 +158,11 @@ async fn exercise(router: &Client, owners: &[Owner; 3]) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn connected_stall_uses_cooldown_refuses_second_failure_and_repairs() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt()).unwrap();
+    let mut terminate = signal(SignalKind::terminate()).unwrap();
     let fixture = Fixture::new();
-    timeout(RUN, async {
+    let scenario = async {
         let owners = [
             fixture.owner("owner0").await,
             fixture.owner("owner1").await,
@@ -169,7 +172,11 @@ async fn connected_stall_uses_cooldown_refuses_second_failure_and_repairs() {
             .router(owners.each_ref().map(|owner| owner.port))
             .await;
         exercise(&client, &owners).await;
-    })
-    .await
-    .expect("connected stall fixture deadline");
+    };
+    // Dropping the scenario resumes a paused owner before reaping children.
+    tokio::select! {
+        result = timeout(RUN, scenario) => result.expect("connected stall fixture deadline"),
+        _ = interrupt.recv() => panic!("stall fixture interrupted"),
+        _ = terminate.recv() => panic!("stall fixture terminated"),
+    }
 }
