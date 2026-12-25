@@ -1,4 +1,21 @@
 use super::*;
+use crate::bytestream::FRAME;
+use crate::frontend::cluster::connect_owner;
+use crate::wire::google::bytestream::{
+    QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse, WriteRequest,
+    WriteResponse,
+    byte_stream_server::{ByteStream, ByteStreamServer},
+};
+use prost::bytes::Bytes;
+use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use tokio::{net::TcpListener, task::JoinSet, time::Instant};
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::{Request, Response, Streaming, codegen::BoxStream, transport::Server};
+
+const SIZE: usize = 2 * FRAME;
+static DATA: [u8; SIZE] = [17; SIZE];
+const LIMIT: Duration = Duration::from_secs(2);
 
 #[test]
 fn target_must_replay_the_append_even_when_weights_match() {
@@ -58,4 +75,303 @@ async fn cancelling_a_saturated_wait_does_not_claim_the_spare_slot() {
     assert_eq!(slots.available_permits(), 0);
     drop(foreground);
     assert_eq!(slots.available_permits(), 1);
+}
+
+#[derive(Default)]
+struct Peer {
+    delay: Duration,
+    present: AtomicBool,
+    corrupt: AtomicBool,
+    reads: AtomicUsize,
+    writes: AtomicUsize,
+    first_read: Option<Semaphore>,
+    write: Option<Semaphore>,
+}
+
+#[tonic::async_trait]
+impl ByteStream for Arc<Peer> {
+    async fn read(
+        &self,
+        _: Request<ReadRequest>,
+    ) -> std::result::Result<Response<BoxStream<ReadResponse>>, Status> {
+        if self.reads.fetch_add(1, Relaxed) == 0
+            && let Some(gate) = &self.first_read
+        {
+            let _permit = gate.acquire().await.unwrap();
+        }
+        if !self.delay.is_zero() {
+            sleep(self.delay).await;
+        }
+        if !self.present.load(Relaxed) {
+            return Err(Status::not_found("fixture miss"));
+        }
+        let mut tail = Bytes::from_static(&DATA[FRAME..]);
+        if self.corrupt.load(Relaxed) {
+            let mut wrong = tail.to_vec();
+            wrong[0] ^= 1;
+            tail = wrong.into();
+        }
+        let frames = [
+            Ok(ReadResponse {
+                data: Bytes::from_static(&DATA[..FRAME]),
+            }),
+            Ok(ReadResponse { data: tail }),
+        ];
+        Ok(Response::new(Box::pin(tokio_stream::iter(frames))))
+    }
+
+    async fn write(
+        &self,
+        request: Request<Streaming<WriteRequest>>,
+    ) -> std::result::Result<Response<WriteResponse>, Status> {
+        self.writes.fetch_add(1, Relaxed);
+        if let Some(gate) = &self.write {
+            let _permit = gate.acquire().await.unwrap();
+        }
+        if !self.delay.is_zero() {
+            sleep(self.delay).await;
+        }
+        let mut body = request.into_inner();
+        for offset in [0, FRAME] {
+            let expected_finish = offset == FRAME;
+            let frame = body
+                .message()
+                .await?
+                .ok_or_else(|| Status::data_loss("short upload"))?;
+            if frame.write_offset != offset as i64
+                || frame.finish_write != expected_finish
+                || frame.data != DATA[offset..offset + FRAME]
+            {
+                return Err(Status::data_loss("wrong uploaded bytes or frame"));
+            }
+        }
+        if body.message().await?.is_some() {
+            return Err(Status::data_loss("extra upload frame"));
+        }
+        self.present.store(true, Relaxed);
+        Ok(Response::new(WriteResponse {
+            committed_size: SIZE as i64,
+        }))
+    }
+
+    async fn query_write_status(
+        &self,
+        _: Request<QueryWriteStatusRequest>,
+    ) -> std::result::Result<Response<QueryWriteStatusResponse>, Status> {
+        Err(Status::unimplemented("fixture"))
+    }
+}
+
+struct Fixture {
+    _servers: JoinSet<()>,
+    source: [Frontend; 3],
+    targets: [Frontend; 3],
+    peers: [Arc<Peer>; 3],
+}
+
+impl Fixture {
+    async fn new(peers: [Peer; 3]) -> Self {
+        async fn serve(servers: &mut JoinSet<()>, peer: Arc<Peer>) -> u16 {
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            servers.spawn(async move {
+                Server::builder()
+                    .add_service(ByteStreamServer::new(peer))
+                    .serve_with_incoming(TcpListenerStream::new(listener))
+                    .await
+                    .unwrap();
+            });
+            port
+        }
+
+        let mut servers = JoinSet::new();
+        let origin = Arc::new(Peer {
+            present: AtomicBool::new(true),
+            ..Peer::default()
+        });
+        let source = Frontend::new(
+            connect_owner(serve(&mut servers, origin).await).unwrap(),
+            false,
+        );
+        let peers = peers.map(Arc::new);
+        let mut targets = [source.clone(), source.clone(), source.clone()];
+        for (target, peer) in targets.iter_mut().zip(&peers) {
+            target.owner = connect_owner(serve(&mut servers, Arc::clone(peer)).await).unwrap();
+        }
+        Self {
+            _servers: servers,
+            source: [source.clone(), source.clone(), source],
+            targets,
+            peers,
+        }
+    }
+
+    async fn copy(&self, background: bool) -> std::result::Result<u64, Status> {
+        copy_object(
+            &self.source,
+            &self.targets,
+            Sha256::digest(DATA.as_slice()).into(),
+            SIZE as u64,
+            reserve(&self.source[0].transfers).await?,
+            false,
+            background,
+        )
+        .await
+    }
+
+    fn reads(&self) -> [usize; 3] {
+        self.peers.each_ref().map(|peer| peer.reads.load(Relaxed))
+    }
+
+    fn writes(&self) -> [usize; 3] {
+        self.peers.each_ref().map(|peer| peer.writes.load(Relaxed))
+    }
+}
+
+async fn until(observed: impl Fn() -> bool) {
+    timeout(LIMIT, async {
+        while !observed() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("peer did not get the expected call while its sibling was held");
+}
+
+#[tokio::test]
+async fn stalled_first_peer_does_not_serialize_checks_or_replication() {
+    let fixture = Fixture::new([
+        Peer {
+            first_read: Some(Semaphore::new(0)),
+            write: Some(Semaphore::new(0)),
+            ..Peer::default()
+        },
+        Peer::default(),
+        Peer::default(),
+    ])
+    .await;
+    let first = &fixture.peers[0];
+    let observe = async {
+        until(|| fixture.reads() == [1, 1, 1]).await;
+        assert_eq!(fixture.writes(), [0; 3]);
+        first.first_read.as_ref().unwrap().add_permits(1);
+        // Both siblings reach readback while peer zero's write is held.
+        until(|| fixture.reads() == [1, 2, 2] && fixture.writes() == [1; 3]).await;
+        first.write.as_ref().unwrap().add_permits(1);
+    };
+    let (result, ()) = tokio::join!(fixture.copy(true), observe);
+    assert_eq!(result.unwrap(), 3);
+    assert_eq!(fixture.reads(), [2; 3]);
+    assert_eq!(fixture.writes(), [1; 3]);
+}
+
+#[tokio::test]
+async fn corrupt_precheck_blocks_every_write() {
+    let fixture = Fixture::new([
+        Peer::default(),
+        Peer::default(),
+        Peer {
+            present: AtomicBool::new(true),
+            corrupt: AtomicBool::new(true),
+            ..Peer::default()
+        },
+    ])
+    .await;
+    assert_eq!(fixture.copy(true).await.unwrap_err().code(), Code::DataLoss);
+    assert_eq!(fixture.writes(), [0; 3]);
+}
+
+#[tokio::test]
+async fn corrupt_readback_fails_and_retry_counts_only_absent_replicas() {
+    let fixture = Fixture::new([
+        Peer {
+            corrupt: AtomicBool::new(true),
+            ..Peer::default()
+        },
+        Peer::default(),
+        Peer {
+            present: AtomicBool::new(true),
+            ..Peer::default()
+        },
+    ])
+    .await;
+    assert_eq!(fixture.copy(true).await.unwrap_err().code(), Code::DataLoss);
+    assert_eq!(fixture.writes(), [1, 1, 0]);
+    fixture.peers[0].corrupt.store(false, Relaxed);
+    assert_eq!(fixture.copy(true).await.unwrap(), 0);
+    assert_eq!(fixture.writes(), [1, 1, 0]);
+}
+
+#[tokio::test]
+async fn scarce_upload_slots_select_serial_dispatch_before_any_write() {
+    let fixture = Fixture::new([
+        Peer {
+            write: Some(Semaphore::new(0)),
+            ..Peer::default()
+        },
+        Peer::default(),
+        Peer::default(),
+    ])
+    .await;
+    let pool = &fixture.source[0].upload_bodies;
+    let _foreground = pool.clone().try_acquire_many_owned(2).unwrap();
+    let observe = async {
+        until(|| fixture.writes()[0] == 1).await;
+        assert_eq!(fixture.writes(), [1, 0, 0]);
+        fixture.peers[0].write.as_ref().unwrap().add_permits(1);
+    };
+    let (result, ()) = tokio::join!(fixture.copy(true), observe);
+    assert_eq!(result.unwrap(), 3);
+    assert_eq!(fixture.writes(), [1; 3]);
+}
+
+#[tokio::test]
+async fn cancelled_wave_returns_the_one_shared_payload_permit() {
+    let fixture = Fixture::new(std::array::from_fn(|_| Peer {
+        write: Some(Semaphore::new(0)),
+        ..Peer::default()
+    }))
+    .await;
+    let slots = &fixture.source[0].transfers;
+    let capacity = slots.available_permits();
+    {
+        let mut copy = std::pin::pin!(fixture.copy(true));
+        tokio::select! {
+            result = &mut copy => panic!("copy completed with every write held: {result:?}"),
+            _ = until(|| fixture.writes() == [1; 3]) => {}
+        }
+        assert_eq!(slots.available_permits(), capacity - 1);
+        let foreground = fixture.source[0].upload_bodies.clone().try_acquire_owned();
+        assert!(foreground.is_ok());
+    }
+    assert_eq!(slots.available_permits(), capacity);
+}
+
+#[tokio::test]
+#[ignore = "manual loopback timing"]
+async fn paired_fixed_peer_latency() {
+    let mut serial_micros = [0; 5];
+    let mut fanout_micros = [0; 5];
+    for pair in 0..5 {
+        for background in [pair % 2 != 0, pair % 2 == 0] {
+            let fixture = Fixture::new(std::array::from_fn(|_| Peer {
+                delay: Duration::from_millis(12),
+                ..Peer::default()
+            }))
+            .await;
+            let started = Instant::now();
+            assert_eq!(fixture.copy(background).await.unwrap(), 3);
+            let micros = started.elapsed().as_micros();
+            assert_eq!(fixture.writes(), [1; 3]);
+            assert_eq!(fixture.reads(), [2; 3]);
+            if background {
+                fanout_micros[pair] = micros;
+            } else {
+                serial_micros[pair] = micros;
+            }
+        }
+    }
+    eprintln!("elapsed microseconds serial={serial_micros:?} fanout={fanout_micros:?}");
 }

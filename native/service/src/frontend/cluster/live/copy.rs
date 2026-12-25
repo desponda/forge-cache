@@ -50,9 +50,16 @@ pub(super) async fn migrate(source: &Cluster, target: &Cluster) -> Result<Report
                 }
                 reconcile::pace(size).await;
                 let permit = reserve(&source.transport().transfers).await?;
-                let writes =
-                    copy_object(peers, destinations, key, size, permit, target.local_verify)
-                        .await?;
+                let writes = copy_object(
+                    peers,
+                    destinations,
+                    key,
+                    size,
+                    permit,
+                    target.local_verify,
+                    true,
+                )
+                .await?;
                 add(&mut report.moved, 1)?;
                 add(&mut report.bytes, size)?;
                 add(&mut report.writes, writes)?;
@@ -199,6 +206,7 @@ pub(in crate::frontend::cluster) async fn stage_output(
         size,
         permit,
         target.local_verify,
+        false,
     )
     .await?;
     Ok(())
@@ -211,6 +219,7 @@ async fn copy_object(
     size: u64,
     permit: OwnedSemaphorePermit,
     local_verify: bool,
+    background: bool,
 ) -> std::result::Result<u64, Status> {
     // The inventory decoder bounds size. Keep one whole payload at a time.
     let mut bytes = Vec::with_capacity(size as usize);
@@ -231,33 +240,72 @@ async fn copy_object(
         ));
     }
 
+    // Only the single inventory walker can fan out. Action staging stays
+    // serial. Every RPC still acquires its normal shared transport permit.
+    let checks = if local_verify {
+        &destinations[0].unary
+    } else {
+        &destinations[0].read_bodies
+    };
+    let uploads = &destinations[0].upload_bodies;
     // Finish all three checks before dispatching any write.
-    let mut missing = [false; 3];
-    for (peer, absent) in destinations.iter().zip(&mut missing) {
-        match stream::check_peer(peer, key, size, local_verify).await {
-            Ok(()) => {}
-            Err(error) if error.code() == Code::NotFound => *absent = true,
-            Err(error) => return Err(error),
+    let missing = each_destination(background && has_room(checks, 3), |member| async move {
+        match stream::check_peer(&destinations[member], key, size, local_verify).await {
+            Ok(()) => Ok(false),
+            Err(error) if error.code() == Code::NotFound => Ok(true),
+            Err(error) => Err(error),
         }
+    })
+    .await?;
+    let count = missing.iter().filter(|&&absent| absent).count();
+    if count == 0 {
+        return Ok(0);
     }
     let payload = Arc::new(Upload {
         bytes,
         _transfer: permit,
     });
-    let mut writes = 0;
-    for (peer, absent) in destinations.iter().zip(missing) {
-        if absent {
-            stream::write_peer(
-                peer,
-                format!("uploads/growth/{}", stream::blob_name(key, size)),
-                &payload,
-            )
-            .await?;
-            stream::check_peer(peer, key, size, local_verify).await?;
-            writes += 1;
+    let parallel = background && count > 1 && has_room(uploads, count) && has_room(checks, count);
+    each_destination(parallel, |member| {
+        let payload = &payload;
+        async move {
+            if missing[member] {
+                let peer = &destinations[member];
+                stream::write_peer(
+                    peer,
+                    format!("uploads/growth/{}", stream::blob_name(key, size)),
+                    payload,
+                )
+                .await?;
+                stream::check_peer(peer, key, size, local_verify).await?;
+            }
+            Ok(())
         }
+    })
+    .await?;
+    Ok(count as u64)
+}
+
+fn has_room(pool: &Semaphore, calls: usize) -> bool {
+    // This snapshot selects the schedule. Dispatch enforces the permits if
+    // foreground traffic arrives concurrently.
+    pool.available_permits() > calls
+}
+
+async fn each_destination<T, F>(
+    parallel: bool,
+    call: impl Fn(usize) -> F,
+) -> std::result::Result<[T; 3], Status>
+where
+    F: Future<Output = std::result::Result<T, Status>>,
+{
+    if parallel {
+        // Keep the wave scoped to this key and resolve errors in owner order.
+        let (first, second, third) = tokio::join!(call(0), call(1), call(2));
+        Ok([first?, second?, third?])
+    } else {
+        Ok([call(0).await?, call(1).await?, call(2).await?])
     }
-    Ok(writes)
 }
 
 #[cfg(test)]
