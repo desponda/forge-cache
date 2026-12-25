@@ -1,6 +1,6 @@
 //! Final closure check while the live write bridge still protects new actions.
 
-use super::super::{Cluster, reconcile, repair, stream};
+use super::super::{Cluster, reconcile, stream};
 use crate::{Backend, actions::stored_dependencies, storage_error};
 use forge_service::store::{OBJECT_LIMIT, Store};
 use std::{error::Error, sync::RwLock};
@@ -18,6 +18,11 @@ pub(super) async fn verify(target: &Cluster) -> Result<u64> {
     let actions = target.local_actions()?;
     let mut after = None;
     let mut checked = 0u64;
+    // Dedicated pinned owners do not evict during the walk. Remember only
+    // successful full-triple checks, local to this one target and attempt.
+    // A collision replaces the slot and can only cause a repeat check.
+    let mut verified = vec![None; 4096];
+
     loop {
         let page = actions
             .run(move |backend| {
@@ -44,7 +49,12 @@ pub(super) async fn verify(target: &Cluster) -> Result<u64> {
                 .await?
                 .into_inner();
             for (digest, size) in dependencies {
-                verify_dependency(target, digest, size).await?;
+                let index =
+                    usize::from(u16::from_le_bytes([digest[0], digest[1]])) % verified.len();
+                if verified[index] != Some((digest, size)) {
+                    verify_dependency(target, digest, size).await?;
+                    verified[index] = Some((digest, size));
+                }
             }
             after = Some(key);
             checked = checked
@@ -83,8 +93,7 @@ async fn verify_dependency(target: &Cluster, digest: [u8; 32], size: u64) -> Res
     // Budget all three checks. Verify only, with no retained payload and no
     // degraded-write allowance, repair or cache of previously checked bytes.
     reconcile::pace(size * peers.len() as u64).await;
-    let _permit = repair::background_permit(&target.transport().transfers)
-        .ok_or_else(|| Status::resource_exhausted("live action audit transfer budget saturated"))?;
+    let _permit = super::copy::reserve(&target.transport().transfers).await?;
     for peer in peers {
         stream::check_peer(peer, digest, size, target.local_verify).await?;
     }

@@ -3,6 +3,12 @@
 
 //! Real loopback owners and a strict router serving through weighted growth.
 
+// The bounded frontend child and TestRoot each own their fixture directories.
+#[allow(clippy::duplicate_mod)]
+#[path = "../../tests/support/cas_dir.rs"]
+mod cas_dir;
+#[path = "live_growth/frontend.rs"]
+mod frontend;
 #[path = "live_growth/gate.rs"]
 mod gate;
 #[allow(dead_code)]

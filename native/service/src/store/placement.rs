@@ -92,14 +92,14 @@ impl Store {
     }
 
     /// Check at startup or under the offline placement lock. Reopening the
-    /// same generation must cost no metadata write.
+    /// same generation without a pending change costs no metadata write.
     pub fn accept_placement(&mut self, generation: u64, fingerprint: Key) -> io::Result<()> {
         if generation == 0 {
             return Err(corrupt());
         }
         if let Some((old, stored)) = self.placement_receipt()? {
             if old == generation && stored == fingerprint {
-                return Ok(());
+                return self.resume_placement(generation, fingerprint);
             }
             if generation <= old {
                 return Err(Error::new(
@@ -155,7 +155,15 @@ impl Store {
         let requested = (generation, fingerprint);
         let (current, pending) = self.placement_transition()?;
         if requested == current {
-            return Ok(());
+            // If publication never became visible, the old route is about
+            // to serve new writes without a bridge. Its prepared successor
+            // ceases to cover all acknowledged objects. Retire it durably
+            // before allowing the first old-only request after a restart.
+            return if pending.is_some() {
+                self.commit_placement(current)
+            } else {
+                Ok(())
+            };
         }
         if pending.is_none_or(|transition| transition.next != requested) {
             return Err(Error::new(
@@ -253,11 +261,16 @@ mod tests {
         let mut db = reopen(&dir);
         let probe = inject(&mut db, &dir.0);
         let before = probe.io_counts();
-        // Old membership can restart without discarding a durable prepare.
-        resume(&mut db, OLD).unwrap();
-        db.accept_placement(OLD.0, OLD.1).unwrap();
         db.prepare_placement(OLD, NEXT).unwrap();
         assert_eq!(probe.io_counts(), before);
+        resume(&mut db, OLD).unwrap();
+        assert_eq!(db.placement_transition().unwrap(), (OLD, None));
+        let resumed = probe.io_counts();
+        assert_ne!(resumed, before);
+        db.accept_placement(OLD.0, OLD.1).unwrap();
+        resume(&mut db, OLD).unwrap();
+        assert_eq!(probe.io_counts(), resumed);
+        db.prepare_placement(OLD, NEXT).unwrap();
         assert!(resume(&mut db, ALTERNATE).is_err());
 
         db.prepare_placement(OLD, ALTERNATE).unwrap();
@@ -275,6 +288,31 @@ mod tests {
         assert!(db.prepare_placement(OLD, NEXT).is_err());
         assert_eq!(db.placement_transition().unwrap(), (ALTERNATE, None));
         assert_eq!(probe.io_counts(), before);
+    }
+
+    #[test]
+    fn resuming_the_old_route_must_retire_a_prepared_successor_before_writes() {
+        for strict in [false, true] {
+            let dir = cas_dir::Dir::new();
+            let mut db = seeded(&dir);
+            db.prepare_placement(OLD, NEXT).unwrap();
+            drop(db);
+            let mut db = reopen(&dir);
+            if strict {
+                resume(&mut db, OLD).unwrap();
+            } else {
+                db.accept_placement(OLD.0, OLD.1).unwrap();
+            }
+            // An old-only write after this startup would never have reached
+            // NEXT. Restoring that file alone must now fail strict startup.
+            drop(db);
+            let mut db = reopen(&dir);
+            assert!(
+                resume(&mut db, NEXT).is_err(),
+                "stale prepare accepted after strict={strict}"
+            );
+            assert_eq!(db.placement_transition().unwrap(), (OLD, None));
+        }
     }
 
     #[test]
@@ -351,6 +389,25 @@ mod tests {
             db.prepare_placement(OLD, NEXT).unwrap();
             resume(&mut db, NEXT).unwrap();
             assert_eq!(db.placement_transition().unwrap(), (NEXT, None));
+        }
+    }
+
+    #[test]
+    fn interrupted_retirement_never_releases_the_old_route_for_writes() {
+        for timing in [Timing::Before, Timing::After] {
+            let dir = cas_dir::Dir::new();
+            let mut db = seeded(&dir);
+            db.prepare_placement(OLD, NEXT).unwrap();
+            let fault = inject(&mut db, &dir.0);
+            fault.arm(1, timing);
+            assert!(resume(&mut db, OLD).is_err());
+            assert!(fault.fired());
+            assert!(db.placement_receipt().is_err());
+            drop(db);
+            let mut db = reopen(&dir);
+            resume(&mut db, OLD).unwrap();
+            assert_eq!(db.placement_transition().unwrap(), (OLD, None));
+            assert!(resume(&mut db, NEXT).is_err());
         }
     }
 

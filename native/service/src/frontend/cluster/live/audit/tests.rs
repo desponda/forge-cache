@@ -256,3 +256,18 @@ async fn busy_storage_saturated_transfers_and_invalid_actions_abort() {
     );
     assert!(fixture.visits.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn repeated_outputs_use_one_triple_check_per_attempt() {
+    let fixture = Fixture::new(Fault::None).await;
+    let outputs = action().encode_to_vec();
+    for size in [1, 2] {
+        fixture.put(size, &outputs);
+    }
+    for _ in 0..2 {
+        assert_eq!(fixture.verify().await.unwrap(), 2);
+        let mut visits = fixture.visits.lock().unwrap();
+        assert_eq!(visits.len(), 6);
+        visits.clear();
+    }
+}
