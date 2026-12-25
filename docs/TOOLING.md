@@ -65,6 +65,15 @@ removals, direct replica reads, repair queue accounting and recovery across shar
 groups. The [interrupted reclaim test](RECLAIM_RESUME.md) checks the final
 drained stdout after reaping and records both retry paths as JSON.
 
+Linux service tests also cover [scrub](SCRUB.md), [reconciliation](RECONCILE.md), the [outage matrix](MATRIX.md), [write pressure](CLUSTER_PRESSURE.md), [retention](VERIFICATION.md#owner-retention) and a [stalled owner](VERIFICATION.md#stalled-owner). Cargo builds the service under test and prints the successful test output in CI, including the per-policy and pressure summaries.
+
+The Linux `cluster_contract` test covers enrollment, strict and two-ack
+mirrors, repair and replacement, stopped growth, prefill and closed
+maintenance reports. The weighted-growth fixture preserves the fixed
+partition vectors and expected owner copies.
+[Run the static cluster tests](VERIFICATION.md#sharded-mirrors).
+[Compare assertions with the earlier fixture](../native/service/tests/cluster_contract/README.md).
+
 ## Migration inventory
 
 | Area | Current entrypoints and callers | Migration and acceptance |
@@ -74,7 +83,7 @@ drained stdout after reaping and records both retry paths as JSON.
 | Helm and owner preflight | `scripts/check-chart.py`, `deploy/helm/check-owner-resources.py`, `deploy/helm/check-owner-storage.py` and `deploy/helm/test_check_owner_resources.py`. PyYAML is used by the Helm checks and preflight. Callers include Linux CI, the chart README, sizing, operations and verification. | Preserve YAML interpretation and validation of rendered objects, quantity boundaries, maintenance transitions and rollback. Keep Helm as the renderer. Resolve parser and operator installation costs before switching the entrypoints. |
 | Bazel replay | `test/bazel/check.py`, `test/bazel/rebuild.py`, `test/bazel/test_growth.py` and `test/bazel/test_rebuild.py`. Linux CI runs the replays and Python unit discovery. The Bazel growth, rebuild and verification guides document manual variants. | Preserve independent output and execution-log expectations, topology and failure cases, fresh output bases and the pinned Bazel version. Compare offline fixtures and live cold, warm, edited, outage and recovery runs before switching. |
 | Bazel smoke | `native/examples/bazel-http`, `scripts/linux-smoke.sh` and `scripts/bazel-smoke.ps1`. The verification workflow runs Linux HTTP, Linux REAPI gRPC and Windows HTTP. | Rust owns both 5 MiB payload vectors and the test HTTP cache. Keep cold, warm and edited evidence, including digest-checked outputs and the Windows AC upload and read. |
-| Linux file-size fault | `scripts/native-cluster-pressure.mjs` embeds Python to set `RLIMIT_FSIZE`, ignore `SIGXFSZ` and exec a disposable process. Linux CI and the pressure guide use the fixture. | Use a native fixture for the limit and signal disposition. Verify the exact partial-write refusal and recovery before removing the helper. Preserve the configured-quota case. |
+| Linux file-size fault | The [Rust pressure test](CLUSTER_PRESSURE.md) sets `RLIMIT_FSIZE` and ignores `SIGXFSZ` only in the disposable child process. | Both configured quota and file-size pressure must preserve the verified partial copies, refusal status and recovery. |
 | Durable admission and frontend benchmarks | `scripts/admit.py`, `tools/admit.mjs` and `tools/frontend-bursts.mjs` target native services. The verification guide records their commands and workload versions. | Preserve seeds, trial order, timings, checks, environment metadata and output schemas. The old Node HTTP pair remains historical. |
 | Native service protocol and lifecycle clients | `scripts/native-*.mjs`, `scripts/lib/` and shared gRPC dependencies in `package.json`. See `verify.yml` for CI selectors and the verification guide for experiments. | Port one fixture family at a time. Keep exact per-object ledgers, negative paths, outage/reopen evidence, deadlines and resource accounting. Remove each client only after its replacement passes on Linux. |
 | Operator startup and health | `forge-verify native-config FORGE_SERVICE` and `forge-verify native-health FORGE_SERVICE` run in Linux CI. See the [operator checks](VERIFICATION.md#operator-checks). | Keep the runtime diagnostics, no-write startup rejections, exact group and owner reports, bounded stalls, and damaged-membership checks. |
@@ -85,8 +94,6 @@ drained stdout after reaping and records both retry paths as JSON.
 | Owner reserve | `forge-verify native-space FORGE_SERVICE` checks owner reserve behavior in Linux CI. See [filesystem reserve](SPACE.md#verification). | Keep both retention modes, exact wire statuses, refusal without writes, and recovery after a failed filesystem query. |
 | Repository contracts | `repo-checks` validates Markdown links, active guide commands, fixture paths, and native configuration on macOS and Linux. `forge-verify native-cli FORGE_SERVICE` exercises the local executable. | Keep negative parser fixtures, bounded process lifetimes and byte-for-byte store checks during integration. |
 | Capacity planning | [Rust capacity example](../native/examples/capacity.rs), checked in Linux and Windows CI without default features. | The retired Node vectors are preserved alongside checked arithmetic at the integer boundary. Use the [production sizing example](PRODUCTION.md#capacity-planning). |
-
-The Python vector attribution in `scripts/native-cluster.mjs` and upstream language references in the protocol schemas describe provenance. They require no runtime migration.
 
 Refresh the inventory with:
 

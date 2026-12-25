@@ -111,20 +111,26 @@ impl TestRoot {
         Ok((service, watch))
     }
 
-    fn start_process(
+    // A report-only CLI must be able to block on an unread pipe. The
+    // ordinary supervisor still owns the root, drains stderr and reaps.
+    #[allow(dead_code)]
+    pub fn start_report(&self, mut command: Command, writer: io::PipeWriter) -> io::Result<Report> {
+        command.stdout(writer);
+        self.launch(command, None, None).map(Report)
+    }
+
+    fn launch(
         &self,
         mut command: Command,
-        timeout: Duration,
         deadline: Option<Instant>,
         watch: Option<LineWatch>,
-    ) -> Result<Service, StartError> {
+    ) -> io::Result<Process> {
         if fixture_time_left(deadline).is_zero() {
-            return Err(fixture_deadline_error().into());
+            return Err(fixture_deadline_error());
         }
         command
             .current_dir(&self.0.0)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let (control, signals) = mpsc::channel();
         let (events, reports) = mpsc::channel();
@@ -141,15 +147,25 @@ impl TestRoot {
                     supervise(command, signals, &events, watch)
                 };
                 let _ = events.send(Event::Exited(result));
-            })
-            .map_err(StartError::from)?;
-        let mut process = Process {
+            })?;
+        Ok(Process {
             control,
             reports,
             finished: false,
             kill_requested: false,
             deadline,
-        };
+        })
+    }
+
+    fn start_process(
+        &self,
+        mut command: Command,
+        timeout: Duration,
+        deadline: Option<Instant>,
+        watch: Option<LineWatch>,
+    ) -> Result<Service, StartError> {
+        command.stdout(Stdio::piped());
+        let mut process = self.launch(command, deadline, watch)?;
         let error = match process
             .reports
             .recv_timeout(timeout.min(fixture_time_left(deadline)))
@@ -330,6 +346,24 @@ enum Signal {
     Kill,
 }
 
+#[allow(dead_code)]
+pub struct Report(Process);
+
+#[allow(dead_code)]
+impl Report {
+    pub fn wait(mut self, timeout: Duration) -> io::Result<Exit> {
+        self.0.wait(timeout)
+    }
+
+    pub fn try_wait(&mut self) -> io::Result<Option<Exit>> {
+        match self.0.wait(Duration::ZERO) {
+            Ok(exit) => Ok(Some(exit)),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 struct Process {
     control: Sender<Signal>,
     reports: Receiver<Event>,
@@ -452,9 +486,11 @@ fn supervise(
 ) -> io::Result<Exit> {
     let mut guard = ChildGuard(Some(command.spawn()?));
     let child = guard.0.as_mut().unwrap();
-    let mut stdout = child.stdout.take().unwrap();
+    let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take().unwrap();
-    nonblocking(&stdout)?;
+    if let Some(out) = &stdout {
+        nonblocking(out)?;
+    }
     nonblocking(&stderr)?;
     let mut announcement = Some(Vec::new());
     let mut out_tail = VecDeque::new();
@@ -466,26 +502,28 @@ fn supervise(
     };
     let status = loop {
         let mut ready = None;
-        drain(&mut stdout, &mut out_tail, DRAIN_READS, |bytes| {
-            if let Some(line) = &mut announcement {
-                let newline = bytes.iter().position(|&byte| byte == b'\n');
-                let end = newline.unwrap_or(bytes.len());
-                if line.len() + end > READY_BYTES {
-                    ready = Some(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "readiness line too long",
-                    )));
-                } else {
-                    line.extend_from_slice(&bytes[..end]);
-                    if newline.is_some() {
-                        ready = Some(Readiness::parse(line));
+        if let Some(out) = &mut stdout {
+            drain(out, &mut out_tail, DRAIN_READS, |bytes| {
+                if let Some(line) = &mut announcement {
+                    let newline = bytes.iter().position(|&byte| byte == b'\n');
+                    let end = newline.unwrap_or(bytes.len());
+                    if line.len() + end > READY_BYTES {
+                        ready = Some(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "readiness line too long",
+                        )));
+                    } else {
+                        line.extend_from_slice(&bytes[..end]);
+                        if newline.is_some() {
+                            ready = Some(Readiness::parse(line));
+                        }
+                    }
+                    if ready.is_some() {
+                        announcement = None;
                     }
                 }
-                if ready.is_some() {
-                    announcement = None;
-                }
-            }
-        })?;
+            })?;
+        }
         drain(&mut stderr, &mut err_tail, DRAIN_READS, &mut observe_stderr)?;
         if let Some(status) = child.try_wait()? {
             break status;
@@ -523,7 +561,9 @@ fn supervise(
     };
     guard.0 = None;
     // Read pending output without waiting for pipe EOF from any inheritor.
-    drain(&mut stdout, &mut out_tail, EXIT_DRAIN_READS, |_| {})?;
+    if let Some(out) = &mut stdout {
+        drain(out, &mut out_tail, EXIT_DRAIN_READS, |_| {})?;
+    }
     drain(&mut stderr, &mut err_tail, EXIT_DRAIN_READS, observe_stderr)?;
     Ok(Exit {
         status,
