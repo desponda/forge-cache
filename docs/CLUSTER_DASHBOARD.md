@@ -101,10 +101,18 @@ RAM residency independently of current owner availability.
   [Health diagnostics](HEALTH.md)
 
 The inventory listener shares four HTTP connections with metrics and limits
-connection lifetime to five seconds. A CAS page makes at most one request to
-each of three pinned owners, sharing the router's unary capacity, with a
-common two-second observation deadline and at most 128 metadata rows per
-owner. Page one group at a time and back off under load. RAM capacity is per
+connection lifetime to five seconds. The router admits one CAS observation
+at a time. It reserves three separate diagnostic RPC slots across all groups
+and asks each pinned owner once, with a common two-second deadline and at
+most 128 metadata rows per owner. The transport and owner admission limits
+are shared with foreground requests. A busy owner can be unavailable on
+the page. An extra message, conflicting statuses or a failure after a
+returned page invalidates the observation.
+
+An action scan has its own slot. It tries to acquire the store read lock
+without waiting. Once acquired, the worker holds the lock and its slot
+until the disk read finishes, even if the HTTP client disconnects or times
+out. Page one group at a time and back off under load. RAM capacity is per
 router across all groups and generations. Budget separately for allocator,
 index, response and in-flight memory. [Router RAM limits](ROUTER_RAM.md)
 

@@ -1,8 +1,8 @@
 //! A bounded union of three independently observed CAS inventory pages.
 use super::Frontend;
-use crate::wire::forge::migration::v1::{
-    ListRequest, ListResponse, migration_client::MigrationClient,
-};
+#[cfg(test)]
+use crate::wire::forge::migration::v1::migration_client::MigrationClient;
+use crate::wire::forge::migration::v1::{ListRequest, ListResponse};
 use std::{error::Error, time::Duration};
 use tokio::time::Instant;
 use tonic::Status;
@@ -96,11 +96,15 @@ async fn fetch_once(
     peer: &Frontend,
     request: ListRequest,
 ) -> std::result::Result<ListResponse, Status> {
-    MigrationClient::new(peer.unary_channel()?)
-        .max_decoding_message_size(8192)
-        .list_cas(request)
-        .await
-        .map(tonic::Response::into_inner)
+    crate::frontend::completion::unary(
+        peer.unary_channel()?,
+        request,
+        "/forge.migration.v1.Migration/ListCas",
+        tonic_prost::ProstCodec::default(),
+        8192,
+        |_| Status::data_loss("invalid inventory completion after a page"),
+    )
+    .await
 }
 
 async fn fetch(peer: &Frontend, after: Option<Key>, live: bool) -> Result<ListResponse> {
@@ -291,3 +295,6 @@ mod tests {
         assert!(error.to_string().contains("conflicting inventory sizes"));
     }
 }
+
+#[cfg(test)]
+mod completion_tests;
