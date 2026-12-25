@@ -38,18 +38,19 @@ const RPC: Duration = Duration::from_secs(35);
 const WRITE_FRAME: usize = 32 << 10;
 const READ_FRAME: usize = 64 << 10;
 const BOUNDARY: usize = 16 << 20;
-const SIZE: usize = BOUNDARY + 37;
+const DEFAULT_SIZE: usize = BOUNDARY + 37;
+const MAX_SIZE: usize = 128 << 20;
 const RANGE_START: usize = BOUNDARY - (70 << 10) - 13;
 const RANGE_LEN: usize = (70 << 10) + 29;
 const PIN_HEADER: &str = "x-forge-static-replica-v1";
 type Pin = MetadataValue<Ascii>;
 type Streams = ByteStreamClient<Channel>;
 
-fn owner(root: &TestRoot, dir: &Path, port: u16, reopen: bool) -> Service {
+fn owner(root: &TestRoot, dir: &Path, port: u16, max_bytes: usize, reopen: bool) -> Service {
     let mut command = root.owner(dir, port);
     command
         .env("FORGE_LARGE_BLOBS", "1")
-        .env("FORGE_MAX_BYTES", (64 << 20).to_string())
+        .env("FORGE_MAX_BYTES", max_bytes.to_string())
         .env("FORGE_MAX_PARTS", "8192")
         .env(
             "FORGE_REQUIRE_EXISTING_STORE",
@@ -136,44 +137,64 @@ async fn owner_pin(channel: Channel, expected: Option<&Pin>) -> Pin {
     pin.clone()
 }
 
+async fn check_router_limit(channel: Channel) {
+    let reply = api::capabilities_client::CapabilitiesClient::new(channel)
+        .get_capabilities(request(api::GetCapabilitiesRequest::default(), None))
+        .await
+        .expect("get cluster capabilities")
+        .into_inner();
+    let cas = reply.cache_capabilities.expect("cluster CAS capabilities");
+    assert_eq!(cas.max_cas_blob_size_bytes, MAX_SIZE as i64);
+}
+
+// Index the SplitMix64 sequence directly so chunks do not repeat a small tile.
+fn payload_word(index: usize) -> [u8; 8] {
+    let word = (index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let word = (word ^ (word >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let word = (word ^ (word >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (word ^ (word >> 31)).to_le_bytes()
+}
+
 // Generate any slice independently of write frames and storage chunks.
 fn fill(mut offset: usize, mut output: &mut [u8]) {
-    while !output.is_empty() {
-        let mut word = (offset as u64 / 8)
-            .wrapping_add(0x9e37_79b9_7f4a_7c15)
-            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        word = (word ^ (word >> 30)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        let word = (word ^ (word >> 31)).to_le_bytes();
-        let start = offset % word.len();
-        let take = output.len().min(word.len() - start);
-        output[..take].copy_from_slice(&word[start..start + take]);
+    let start = offset % 8;
+    if start != 0 {
+        let take = output.len().min(8 - start);
+        output[..take].copy_from_slice(&payload_word(offset / 8)[start..start + take]);
         output = &mut output[take..];
         offset += take;
     }
+    let (words, tail) = output.as_chunks_mut::<8>();
+    for (index, word) in words.iter_mut().enumerate() {
+        *word = payload_word(offset / 8 + index);
+    }
+    if !tail.is_empty() {
+        tail.copy_from_slice(&payload_word(offset / 8 + words.len())[..tail.len()]);
+    }
 }
 
-fn large_digest() -> api::Digest {
+fn large_digest(size: usize) -> api::Digest {
     let mut hash = Sha256::new();
     let mut frame = [0; WRITE_FRAME];
-    for offset in (0..SIZE).step_by(WRITE_FRAME) {
-        let bytes = &mut frame[..WRITE_FRAME.min(SIZE - offset)];
+    for offset in (0..size).step_by(WRITE_FRAME) {
+        let bytes = &mut frame[..WRITE_FRAME.min(size - offset)];
         fill(offset, bytes);
         hash.update(bytes);
     }
     api::Digest {
         hash: format!("{:x}", hash.finalize()),
-        size_bytes: SIZE as i64,
+        size_bytes: size as i64,
     }
 }
 
-fn upload_frames(mut name: String) -> impl tokio_stream::Stream<Item = WriteRequest> {
-    tokio_stream::iter((0..SIZE).step_by(WRITE_FRAME).map(move |offset| {
-        let mut data = vec![0; WRITE_FRAME.min(SIZE - offset)];
+fn upload_frames(mut name: String, size: usize) -> impl tokio_stream::Stream<Item = WriteRequest> {
+    tokio_stream::iter((0..size).step_by(WRITE_FRAME).map(move |offset| {
+        let mut data = vec![0; WRITE_FRAME.min(size - offset)];
         fill(offset, &mut data);
         WriteRequest {
             resource_name: std::mem::take(&mut name),
             write_offset: offset as i64,
-            finish_write: offset + data.len() == SIZE,
+            finish_write: offset + data.len() == size,
             data,
         }
     }))
@@ -181,7 +202,12 @@ fn upload_frames(mut name: String) -> impl tokio_stream::Stream<Item = WriteRequ
 
 async fn check_presence(channel: Channel, pin: Option<&Pin>, digest: &api::Digest, present: bool) {
     let wrong_size = api::Digest {
-        size_bytes: digest.size_bytes + 1,
+        // Keep both probes within the negotiated maximum.
+        size_bytes: if digest.size_bytes == MAX_SIZE as i64 {
+            digest.size_bytes - 1
+        } else {
+            digest.size_bytes + 1
+        },
         ..digest.clone()
     };
     let reply =
@@ -205,7 +231,7 @@ async fn check_presence(channel: Channel, pin: Option<&Pin>, digest: &api::Diges
     assert_eq!(reply.missing_blob_digests, expected);
 }
 
-async fn check_status(client: &mut Streams, pin: Option<&Pin>, upload: &str, present: bool) {
+async fn check_status(client: &mut Streams, pin: Option<&Pin>, upload: &str, size: Option<i64>) {
     let reply = client
         .query_write_status(request(
             QueryWriteStatusRequest {
@@ -214,12 +240,9 @@ async fn check_status(client: &mut Streams, pin: Option<&Pin>, upload: &str, pre
             pin,
         ))
         .await;
-    if present {
+    if let Some(size) = size {
         let status = reply.expect("query acknowledged upload").into_inner();
-        assert_eq!(
-            (status.complete, status.committed_size),
-            (true, SIZE as i64)
-        );
+        assert_eq!((status.complete, status.committed_size), (true, size));
     } else {
         let error = reply.expect_err("unwritten upload reported status");
         assert_eq!(error.code(), Code::NotFound);
@@ -232,8 +255,9 @@ async fn read_exact(
     blob: &str,
     start: usize,
     limit: usize,
+    size: usize,
 ) {
-    let end = if limit == 0 { SIZE } else { start + limit };
+    let end = if limit == 0 { size } else { start + limit };
     timeout(RPC, async {
         let mut stream = client
             .read(request(
@@ -277,20 +301,33 @@ async fn check_copy(
 ) {
     check_presence(channel.clone(), pin, digest, true).await;
     let mut client = Streams::new(channel).max_decoding_message_size(READ_FRAME + 16);
-    check_status(&mut client, pin, upload, true).await;
-    // Ask for a cold range crossing the old object limit before the full read.
-    read_exact(&mut client, pin, blob, RANGE_START, RANGE_LEN).await;
-    read_exact(&mut client, pin, blob, 0, 0).await;
+    check_status(&mut client, pin, upload, Some(digest.size_bytes)).await;
+    let size = usize::try_from(digest.size_bytes).unwrap();
+    // Cross the old object limit in the small fixture and check a deep tail
+    // in the maximum-size fixture before either full read.
+    let start = if size == MAX_SIZE {
+        size - RANGE_LEN
+    } else {
+        RANGE_START
+    };
+    read_exact(&mut client, pin, blob, start, RANGE_LEN, size).await;
+    read_exact(&mut client, pin, blob, 0, 0, size).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn large_cluster_strict_restart_keeps_all_three_copies() {
+async fn exercise(size: usize) {
     let root = TestRoot::new().unwrap();
     let authority = root.store("authority").unwrap();
     let spool = root.store("scratch").unwrap().canonicalize().unwrap();
     let dirs = std::array::from_fn::<_, 3, _>(|i| root.store(&format!("owner-{i}")).unwrap());
     assert_empty_spool(&spool);
-    let owners = dirs.each_ref().map(|dir| owner(&root, dir, 0, false));
+    let max_bytes = if size == MAX_SIZE {
+        256 << 20
+    } else {
+        64 << 20
+    };
+    let owners = dirs
+        .each_ref()
+        .map(|dir| owner(&root, dir, 0, max_bytes, false));
     let addresses = owners.each_ref().map(|owner| owner.ready.address);
     let peers = addresses.map(|address| address.port());
     let cluster = router(&root, &authority, &spool, 0, peers, false);
@@ -304,22 +341,25 @@ async fn large_cluster_strict_restart_keeps_all_three_copies() {
         pins.push(pin);
     }
 
-    let digest = large_digest();
+    let digest = large_digest(size);
     let blob = format!("blobs/{}/{}", digest.hash, digest.size_bytes);
     let upload = format!("uploads/large-cluster/{blob}");
     let channel = connect(address).await;
+    if size == MAX_SIZE {
+        check_router_limit(channel.clone()).await;
+    }
     check_presence(channel.clone(), None, &digest, false).await;
     let mut client = Streams::new(channel.clone());
-    check_status(&mut client, None, &upload, false).await;
+    check_status(&mut client, None, &upload, None).await;
     let reply = timeout(
         RPC,
-        client.write(request(upload_frames(upload.clone()), None)),
+        client.write(request(upload_frames(upload.clone(), size), None)),
     )
     .await
     .expect("routed large upload deadline")
     .expect("strict large upload acknowledgment")
     .into_inner();
-    assert_eq!(reply.committed_size, SIZE as i64);
+    assert_eq!(reply.committed_size, digest.size_bytes);
     drop(client);
     assert_empty_spool(&spool);
     check_copy(channel, None, &digest, &blob, &upload).await;
@@ -329,7 +369,8 @@ async fn large_cluster_strict_restart_keeps_all_three_copies() {
     owners.into_iter().for_each(stop);
     assert_empty_spool(&spool);
 
-    let owners = std::array::from_fn::<_, 3, _>(|i| owner(&root, &dirs[i], peers[i], true));
+    let owners =
+        std::array::from_fn::<_, 3, _>(|i| owner(&root, &dirs[i], peers[i], max_bytes, true));
     let cluster = router(&root, &authority, &spool, address.port(), peers, true);
     assert_eq!(cluster.ready.address, address);
     assert_eq!(fs::read(&membership_file).unwrap(), membership);
@@ -339,9 +380,24 @@ async fn large_cluster_strict_restart_keeps_all_three_copies() {
         owner_pin(channel.clone(), Some(pin)).await;
         check_copy(channel, Some(pin), &digest, &blob, &upload).await;
     }
-    check_copy(connect(address).await, None, &digest, &blob, &upload).await;
+    let channel = connect(address).await;
+    if size == MAX_SIZE {
+        check_router_limit(channel.clone()).await;
+    }
+    check_copy(channel, None, &digest, &blob, &upload).await;
     assert_empty_spool(&spool);
     stop(cluster);
     owners.into_iter().for_each(stop);
     assert_empty_spool(&spool);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_cluster_strict_restart_keeps_all_three_copies() {
+    exercise(DEFAULT_SIZE).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an isolated ext4 test volume for three 128 MiB copies and scratch"]
+async fn large_cluster_accepts_exactly_128_mib() {
+    exercise(MAX_SIZE).await;
 }
