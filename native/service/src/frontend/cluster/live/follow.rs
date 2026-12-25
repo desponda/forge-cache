@@ -25,10 +25,18 @@ pub(in crate::frontend::cluster) fn follower_pin(
     root: &Path,
     port: u16,
     tolerate_one: bool,
+    members: &Members,
 ) -> Result<String> {
     let dir = fs::metadata(root)?;
     let layout = root.join("placement.v1").symlink_metadata()?;
+    // A rebuild advances the generation without appending a group. A
+    // delegate that outlives the old owner must not follow the new epoch.
+    let epoch = members
+        .generation
+        .checked_sub(members.added.len() as u64)
+        .ok_or("invalid placement epoch")?;
     let hash = Sha256::new()
+        .chain_update(epoch.to_le_bytes())
         .chain_update(dir.dev().to_le_bytes())
         .chain_update(dir.ino().to_le_bytes())
         .chain_update(layout.dev().to_le_bytes())
@@ -217,19 +225,24 @@ impl Router {
                     let next = refresh
                         .reload(&old)
                         .map_err(|e| io::Error::other(e.to_string()))?;
-                    Ok::<_, io::Error>((next, file, exclusive))
+                    let confirmed = next.follower_pin.as_deref().is_some_and(|pin| {
+                        super::confirmation::matches(refresh.index.root(), &next.action_pin, pin)
+                    });
+                    Ok::<_, io::Error>((next, file, exclusive, confirmed))
                 })
                 .await
                 .map_err(|_| Status::unavailable("edge reload failed"))?
                 .map_err(|_| Status::unavailable("edge membership changed unexpectedly"))?;
-                let (next, file, _refresh) = next;
-                repair_status::confirm_route(
-                    follower.index.root(),
-                    &next.action_pin,
-                    next.follower_pin.as_deref(),
-                )
-                .await
-                .map_err(|_| Status::unavailable("authority has not confirmed membership"))?;
+                let (next, file, _refresh, confirmed) = next;
+                if !confirmed {
+                    repair_status::confirm_route(
+                        follower.index.root(),
+                        &next.action_pin,
+                        next.follower_pin.as_deref(),
+                    )
+                    .await
+                    .map_err(|_| Status::unavailable("authority has not confirmed membership"))?;
+                }
                 let next = Arc::new(next);
                 self.swap(next.clone());
                 if direct_read {

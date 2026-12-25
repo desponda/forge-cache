@@ -349,7 +349,12 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     let peers = membership.connect(&ports)?;
     let pin = action_pin(root, &ports, &membership, authority_port)?;
     let follower_pin = if !edge_repair && !matches!(role, Role::Edge(_)) {
-        Some(live::follower_pin(root, authority_port, tolerate_one)?)
+        Some(live::follower_pin(
+            root,
+            authority_port,
+            tolerate_one,
+            &membership,
+        )?)
     } else {
         None
     };

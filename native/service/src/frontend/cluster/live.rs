@@ -4,6 +4,7 @@
 mod audit;
 mod bridge;
 pub(super) use bridge::Bridge;
+mod confirmation;
 mod control;
 mod copy;
 mod follow;
@@ -232,6 +233,7 @@ impl State {
         let successor = (generation, next.fingerprint(&base)?);
         // Move the fence into the blocking job as well. A shutdown cannot
         // release it in the middle of a durable publication.
+        let announced = route.clone();
         let _guard = tokio::task::spawn_blocking(move || -> io::Result<File> {
             let mut backend = store
                 .write()
@@ -243,6 +245,12 @@ impl State {
             next.publish(&root, &base)
                 .map_err(|e| io::Error::other(e.to_string()))?;
             db.resume_placement(successor.0, successor.1)?;
+            drop(backend);
+            if let Some(follower) = &announced.follower_pin
+                && let Err(e) = confirmation::publish(&root, &announced.action_pin, follower)
+            {
+                eprintln!("idle edges will need a live placement confirmation ({e})");
+            }
             Ok(guard)
         })
         .await??;
