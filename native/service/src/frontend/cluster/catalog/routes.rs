@@ -1,0 +1,202 @@
+//! Canonical CONFIG value for an active placement and a prepared append.
+//!
+//! Generation one without a prepare uses the unchanged base config bytes.
+//! Other records contain the magic, SHA-256 of the canonical base config,
+//! two little-endian u16 lengths, the current and optional prepared member
+//! records, and SHA-256 of that complete body. A zero next length means absent.
+
+use super::super::{Ports, members::Members, placement::MAX_GROUPS};
+use super::config::Config;
+use sha2::{Digest, Sha256};
+use std::{collections::HashSet, io};
+
+const MAGIC: &[u8] = b"forge-catalog-routes-v1\0";
+const DIGEST_BYTES: usize = 32;
+// Match the size limit of the nested membership codec.
+const MAX_MEMBERS_BYTES: usize = 1024;
+const HEADER_BYTES: usize = MAGIC.len() + DIGEST_BYTES + 4;
+const MAX_BYTES: usize = HEADER_BYTES + 2 * MAX_MEMBERS_BYTES + DIGEST_BYTES;
+
+pub(super) struct Routes {
+    pub(super) current: Members,
+    pub(super) next: Option<Members>,
+}
+
+impl Routes {
+    pub(super) fn decode(base: &Config, bytes: &[u8], listener: u16) -> io::Result<Self> {
+        if bytes.len() > MAX_BYTES {
+            return Err(invalid("catalog route record exceeds its byte limit"));
+        }
+        base.validate(listener)?;
+        let original = base.encode()?;
+        if bytes == original.as_slice() {
+            return Ok(Self {
+                current: base.members.clone(),
+                next: None,
+            });
+        }
+
+        let body_len = bytes
+            .len()
+            .checked_sub(DIGEST_BYTES)
+            .filter(|&len| len >= HEADER_BYTES)
+            .ok_or_else(|| invalid("invalid catalog route record length"))?;
+        let (body, checksum) = bytes.split_at(body_len);
+        let content = body
+            .strip_prefix(MAGIC)
+            .ok_or_else(|| invalid("unknown catalog route record format"))?;
+        if &Sha256::digest(body)[..] != checksum {
+            return Err(invalid("invalid catalog route checksum"));
+        }
+        let (fingerprint, payloads) = content.split_at(DIGEST_BYTES);
+        if fingerprint != &Sha256::digest(&original)[..] {
+            return Err(invalid(
+                "catalog routes belong to a different base configuration",
+            ));
+        }
+        let (lengths, members) = payloads.split_at(4);
+        let current_len = usize::from(u16::from_le_bytes([lengths[0], lengths[1]]));
+        let next_len = usize::from(u16::from_le_bytes([lengths[2], lengths[3]]));
+        if !(1..=MAX_MEMBERS_BYTES).contains(&current_len)
+            || next_len > MAX_MEMBERS_BYTES
+            || members.len() != current_len + next_len
+        {
+            return Err(invalid("invalid catalog member record lengths"));
+        }
+        let (current, next) = members.split_at(current_len);
+        let decode = |bytes| Members::decode(bytes, &base.groups).map_err(invalid);
+        let current = decode(current)?;
+        let next = (next_len != 0).then(|| decode(next)).transpose()?;
+        if current.generation == 1 && next.is_none() {
+            return Err(invalid("initial catalog routes must use the base encoding"));
+        }
+        let routes = Self { current, next };
+        routes.validate_members(base, listener)?;
+        Ok(routes)
+    }
+
+    pub(super) fn encode(&self, base: &Config) -> io::Result<Vec<u8>> {
+        let original = base.encode()?;
+        self.validate_members(base, 0)?;
+        if self.current.generation == 1 && self.next.is_none() {
+            return Ok(original);
+        }
+
+        let encode = |members: &Members| members.encode(&base.groups).map_err(invalid);
+        let current = encode(&self.current)?;
+        let next = self
+            .next
+            .as_ref()
+            .map(encode)
+            .transpose()?
+            .unwrap_or_default();
+        if current.len() > MAX_MEMBERS_BYTES || next.len() > MAX_MEMBERS_BYTES {
+            return Err(invalid("catalog member record exceeds its byte limit"));
+        }
+        let mut bytes =
+            Vec::with_capacity(HEADER_BYTES + current.len() + next.len() + DIGEST_BYTES);
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend(Sha256::digest(&original));
+        bytes.extend((current.len() as u16).to_le_bytes());
+        bytes.extend((next.len() as u16).to_le_bytes());
+        bytes.extend(current);
+        bytes.extend(next);
+        let checksum = Sha256::digest(&bytes);
+        bytes.extend(checksum);
+        Ok(bytes)
+    }
+
+    pub(super) fn begin(
+        &self,
+        base: &Config,
+        ports: Ports,
+        ids: [[u8; 32]; 3],
+        weight: u16,
+    ) -> io::Result<Self> {
+        if self.next.is_some() {
+            return Err(invalid("catalog append is already prepared"));
+        }
+        base.validate(0)?;
+        self.validate_members(base, 0)?;
+        let mut next = self.current.clone();
+        next.generation += 1;
+        next.added.push((ports, weight));
+        next.ids.extend(ids);
+        let routes = Self {
+            current: self.current.clone(),
+            next: Some(next),
+        };
+        routes.validate_members(base, 0)?;
+        Ok(routes)
+    }
+
+    /// Build the committed form of a validated prepare. The caller still
+    /// has to compare and publish the corresponding durable CONFIG value.
+    pub(super) fn finish(&self) -> io::Result<Self> {
+        let next = self
+            .next
+            .as_ref()
+            .ok_or_else(|| invalid("no prepared catalog append"))?;
+        require_successor(&self.current, next)?;
+        Ok(Self {
+            current: next.clone(),
+            next: None,
+        })
+    }
+
+    fn validate_members(&self, base: &Config, listener: u16) -> io::Result<()> {
+        let validate = |members: &Members| -> io::Result<()> {
+            let ports = members.ports(&base.groups).map_err(invalid)?;
+            let mut pins = HashSet::with_capacity(ports.len() * 3);
+            if members.generation != 1 + members.added.len() as u64
+                || !members.ids.starts_with(&base.members.ids)
+                || members.ids.len() != ports.len() * 3
+                || members
+                    .ids
+                    .iter()
+                    .any(|&pin| pin == [0; 32] || !pins.insert(pin))
+                || ports
+                    .iter()
+                    .flatten()
+                    .any(|port| *port == listener || base.endpoints.contains(port))
+            {
+                return Err(invalid("invalid catalog route generation, pins or ports"));
+            }
+            Ok(())
+        };
+        validate(&self.current)?;
+        if let Some(next) = &self.next {
+            validate(next)?;
+            require_successor(&self.current, next)?;
+        }
+        Ok(())
+    }
+}
+
+fn require_successor(current: &Members, next: &Members) -> io::Result<()> {
+    if current.generation.checked_sub(1) != Some(current.added.len() as u64)
+        || next.generation.checked_sub(1) != Some(current.generation)
+        || next.added.len() >= MAX_GROUPS
+        || next.ids.len() > MAX_GROUPS * 3
+        || !next
+            .added
+            .strip_prefix(current.added.as_slice())
+            .is_some_and(|tail| tail.len() == 1)
+        || !next
+            .ids
+            .strip_prefix(current.ids.as_slice())
+            .is_some_and(|tail| tail.len() == 3)
+    {
+        return Err(invalid(
+            "prepared catalog routes must preserve the current route and append one group",
+        ));
+    }
+    Ok(())
+}
+
+fn invalid(message: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.to_string())
+}
+
+#[cfg(test)]
+mod tests;
