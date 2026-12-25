@@ -193,6 +193,55 @@ mod tests {
         Replay::new(spool, Arc::new(transfer))
     }
 
+    #[test]
+    fn replay_upload_cancels_queued_read_with_body_retained() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = Dir::new();
+            let data = b"queued";
+            let lease = SpoolLease::open(&dir.0, 1, data.len() as u64).unwrap();
+            let spool = lease
+                .create(data.len() as u64)
+                .unwrap()
+                .append(0, data)
+                .unwrap()
+                .seal(Sha256::digest(data).into())
+                .unwrap();
+            let slots = Arc::new(Semaphore::new(1));
+            let transfer = Arc::clone(&slots).try_acquire_owned().unwrap();
+            let source = Replay::new(spool, Arc::new(transfer));
+            let mut frames = Frames::new(&source, NAME);
+
+            let (started, entered) = tokio::sync::oneshot::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            let blocker = spawn_blocking(move || {
+                started.send(()).unwrap();
+                gate.recv_timeout(WAIT).unwrap();
+            });
+            timeout(WAIT, entered).await.unwrap().unwrap();
+
+            let mut context = Context::from_waker(std::task::Waker::noop());
+            assert!(Pin::new(&mut frames).poll_next(&mut context).is_pending());
+            drop(source);
+            // Leave the body idle after the RPC has gone away. A late read
+            // must not start even when the blocking worker becomes available.
+            release.send(()).unwrap();
+            timeout(WAIT, blocker).await.unwrap().unwrap();
+            let error = timeout(WAIT, frames.read.as_mut().unwrap())
+                .await
+                .unwrap()
+                .expect_err("a queued read ran after its RPC was dropped");
+            assert!(error.is_cancelled());
+            assert_eq!(slots.available_permits(), 1);
+            assert!(lease.reserve(data.len() as u64).is_ok());
+            assert!(frames.next().await.is_none());
+        });
+    }
+
     #[tokio::test]
     async fn replay_upload_frames_require_exact_completion() {
         let bytes = [vec![7; FRAME], vec![19; FRAME], vec![31; 37]].concat();
