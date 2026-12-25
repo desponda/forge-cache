@@ -29,6 +29,8 @@
 //! or flush data makes the aggregate for that scope null. Zero remains zero.
 //! Add the complete `guest-usage BEFORE AFTER` delta under `usage` with
 //! its captured device guest `boot_id` to retain process counts separately.
+//! A regressing VmHWM leaves both endpoints in the report and requires
+//! `hwm_growth_kib: null`; that interval supplies no reliable peak.
 //! To produce a scale comparison input, include one `scaleEvidence` bundle
 //! on the matching single-load hits phase, with usage for every guest.
 //! The output retains each associated device boot ID beside its usage delta.
