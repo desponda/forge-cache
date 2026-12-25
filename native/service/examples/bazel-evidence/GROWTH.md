@@ -1,4 +1,4 @@
-# Weighted-growth evidence for the Rust Bazel fixture
+# Offline and live growth evidence for the Rust Bazel fixture
 
 ## Run the fixture
 
@@ -17,8 +17,8 @@ service=native/service/target/release/forge-service
 ```
 
 Omitting `--jobs` selects three Bazel jobs. The one-job control also limits
-Bazel to one remote connection. Select one growth mode per run. The runner
-creates its own private scratch root and supervises the services. The
+Bazel to one remote connection per build. Select one growth mode per
+run. The runner creates its own private scratch root and supervises the services. The
 [runner guide](README.md) describes phase logs, diagnostics and cleanup.
 
 ## Expected sequence
@@ -32,23 +32,29 @@ creates its own private scratch root and supervises the services. The
    With `--live-growth`, the router uses two acknowledgements from startup
    and all nine owners enable the migration inventory RPC. The original
    router and six owners stay running while the runner adds three empty
-   owners and calls `grow-live actions 1 2 P1,P2,P3`. No Bazel build runs
-   during the append. Both modes check the committed order, weights and
+   owners and calls `grow-live actions 1 2 P1,P2,P3` between Bazel builds.
+   A separate ByteStream canary reads the cold `admin.bundle` before the
+   append and immediately after activation on the same router connection.
+   Both modes check the committed order, weights and
    bucket counts with `inspect-cluster`. Live growth also checks its copy
    and action audit counts. Each maintenance command has a
    30-second deadline.
 3. Stop owner 6, the first member of the incoming triple. Owners 7 and 8
-   expose dashboards. The first degraded build must hit all six actions,
-   with aggregate read evidence on those owners. An admin edit must
+   expose dashboards. In live mode the same canary reads the moved bundle
+   again before the Bazel counter samples. The first degraded build
+   must hit all six actions, with aggregate read evidence on those owners. An admin edit must
    execute exactly two actions, then a fresh build must hit all six.
 4. Reopen owner 6 at its previous gRPC endpoint and poll its dashboard.
    Before another Bazel build, the same inventory snapshot must contain
-   both edited CAS digests at their exact sizes. The next build must hit
-   all six actions with the router still running.
+   both edited CAS digests at their exact sizes. The runner then reads
+   both payloads directly with the member ID captured before the owner
+   stopped. The next build must hit all six actions with the router still
+   running.
 5. In live mode only, stop the entire fleet and strictly reopen the
    existing stores and router. Use the original owner and router ports,
    the three committed triples, two-ack policy and the same dashboard
-   ports on owners 6 through 8. The final build must report six hits.
+   ports on owners 6 through 8. Repeat the two pinned owner reads and
+   require six hits in the final build.
 
 | Bazel phase | Remote hits | Local executions |
 | --- | ---: | ---: |
@@ -60,12 +66,14 @@ creates its own private scratch root and supervises the services. The
 | `growth-restarted-warm` | 6 | 0 |
 | `growth-reopened-warm` (live only) | 6 | 0 |
 
-Each phase verifies all six output files against the fixture inputs. The
-returning owner's inventory supplies committed metadata for two repaired
-objects. Backlog clearance and exact payload reads from that owner require
-separate checks. The last live phase exercises process reopen on the same
-filesystem. Power loss, independent host failure and foreground traffic
-overlapping copy and cutover require separate trials.
+Each phase verifies all six output files against the fixture inputs.
+The live canary's connector supplies a single socket. Each checkpoint
+must read the expected payload length and SHA-256 without reconnecting.
+The canary spans activation, and its reads occur between the maintenance
+command and Bazel phases. The last live phase exercises process reopen
+on the same filesystem. Repair backlog clearance, power loss,
+independent host failure and foreground traffic overlapping copying and
+cutover require separate trials.
 
 ## Evidence checks
 
@@ -78,10 +86,12 @@ no sockets and starts no child processes.
 | `Phase::verify` after each successful Bazel build | Exact hits and local executions in the phase table. The degraded edit executes only the admin bundle and index. Use fresh output bases and logs. |
 | `Layout::verify_growth` with successful command output | `grow` reports at least two moved objects. `inspect-cluster` reports generation 2 and the three ordered triples with weights 1, 1, 2 and 16,384, 16,384, 32,768 buckets. |
 | `Layout::verify_live_growth` with successful command output | Same placement evidence. The live report names generation 2 and six audited actions, includes at least two moved objects and four stationary objects in the inventory, and reports exactly three writes per moved object. It checks the logical byte total against the two known moved bundles and the size bounds on additional objects. |
+| `Canary::check` on the original router channel | Exact size and SHA-256 of the moved admin bundle before growth, after activation and during the new-owner outage. These reads exercise one client connection across phases. |
 | `Layout::verify_running` with a freshly observed registry | The initial six owners and router, no services while stopped for growth, all nine owners and router after growth or restart, and only owner 6 absent during degraded replay. Each live service announces its assigned loopback port. |
 | `verify_replay_reads` with two pairs of metrics captures | Captures surround the first degraded warm phase on incoming owners 7 and 8. Require per-owner counter monotonicity, two ByteStream origins for validation, and enough additional origins or verified batch hits and bytes to cover both downloads. The counters describe aggregate activity. |
 | `edited_outputs` with the verified cold and degraded-edit reports | Both edited artifacts have distinct digests absent from all six seeded outputs. Use their verified sizes and digests as the repair expectation. |
-| `RepairInventory` started after owner 6 restarts | Poll the returning owner's own dashboard before the final warm build. Feed each requested path, HTTP status, bounded response body and monotonic reception time to the validator. A single completed inventory snapshot must contain both exact CAS rows. |
+| `RepairInventory` started after owner 6 restarts | Poll the returning owner's own dashboard before the restarted warm build. Feed each requested path, HTTP status, bounded response body and monotonic reception time to the validator. A single completed inventory snapshot must contain both exact CAS rows. |
+| `Owner::check` after the inventory witness | A fresh direct connection to owner 6 must advertise the captured member ID and return both edited CAS blobs with exact sizes, digests and clean completion. Live mode repeats this after strict fleet reopen. |
 
 `RepairInventory::request` supplies the URL-encoded path and a request budget
 of up to five seconds within the 15-second repair deadline. Follow
@@ -96,9 +106,11 @@ enforce the byte and time bounds while receiving the response.
 The runner still owns the port reservations, startup and exit checks,
 placement command exit status, deadlines and cleanup. It must refresh
 process observations rather than reuse old addresses, and identify scrapes
-by the owner that actually served them. Inventory establishes committed
-metadata for the edited artifacts. Checking their payloads on the returning
-owner requires direct reads.
+by the owner that actually served them. The inventory check establishes
+committed metadata and the subsequent pinned reads verify the two
+repaired payloads. The degraded warm metrics describe aggregate
+activity on the surviving new owners. Direct reads of each original
+moved digest at every destination would require additional evidence.
 
 ## Offline tests
 
@@ -109,5 +121,6 @@ cargo test --offline --locked --manifest-path native/service/Cargo.toml --exampl
 ```
 
 The tests use literal action evidence and synthetic metrics and inventory
-pages. The [stopped growth guide](../../../../docs/BAZEL_GROWTH.md) gives
-the fixture's expected placement and lower-level replica checks.
+pages. The [Bazel growth guide](../../../../docs/BAZEL_GROWTH.md) gives
+the fixture's expected placement and lower-level replica checks. See
+the [storage cost replay](COST.md) for the separate single-owner workload.
