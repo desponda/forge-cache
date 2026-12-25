@@ -1,0 +1,289 @@
+//! Deterministic routed REAPI evidence for a two-router growth trial.
+#![forbid(unsafe_code)]
+
+#[path = "quorum-growth-probe/corpus.rs"]
+mod corpus;
+#[path = "quorum-growth-probe/rpc.rs"]
+mod rpc;
+
+mod codec {
+    pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
+}
+
+#[allow(dead_code, clippy::doc_lazy_continuation)]
+mod wire {
+    tonic::include_proto!("api");
+}
+
+use corpus::{BYTES, Record};
+use rpc::Router;
+use serde_json::{Value, json};
+use std::{
+    env,
+    error::Error,
+    io::{self, Write},
+    process::ExitCode,
+    time::{Duration, Instant},
+};
+use wire::build::bazel::remote::execution::v2 as api;
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const SCHEMA: &str = "forge-quorum-growth-probe-v1";
+const MAX_COUNT: u64 = 4096;
+const PREFLIGHT_ITEMS: u64 = 32;
+const RUN_LIMIT: Duration = Duration::from_secs(600);
+const USAGE: &str = "usage: quorum-growth-probe seed|verify|traffic ROUTER_A_PORT ROUTER_B_PORT FIRST COUNT\n\
+    Use two distinct IPv4 loopback ports and 1..=4096 guest-load-v1 indices.\n\
+    Seed and traffic require a fresh routed blob range on both routers. Seed\n\
+    writes each blob and action through the router selected by ID parity and\n\
+    verifies both routers. Verify only reads both routers. Traffic verifies\n\
+    each write on the opposite router and flushes per-ID JSONL. Use disjoint\n\
+    ranges for seed and traffic.\n\
+    Deadlines are 4 seconds per connection, 10 seconds per RPC and 600 seconds\n\
+    for the workload. The collector must drain stdout. This probe checks routed\n\
+    visibility and bytes. Confirm catalog identity and physical owner copies\n\
+    separately.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Seed,
+    Verify,
+    Traffic,
+}
+
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Seed => "seed",
+            Self::Verify => "verify",
+            Self::Traffic => "traffic",
+        }
+    }
+}
+
+struct Options {
+    mode: Mode,
+    ports: [u16; 2],
+    first: u64,
+    count: u64,
+}
+
+impl Options {
+    fn parse(args: &[&str]) -> Result<Self> {
+        let &[mode, port_a, port_b, first, count] = args else {
+            return Err(failure(USAGE).into());
+        };
+        let mode = match mode {
+            "seed" => Mode::Seed,
+            "verify" => Mode::Verify,
+            "traffic" => Mode::Traffic,
+            _ => return Err(failure(USAGE).into()),
+        };
+        let decimal = |input: &str| -> Result<u64> {
+            if input.is_empty() || !input.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(failure(USAGE).into());
+            }
+            Ok(input.parse()?)
+        };
+        let ports = [
+            u16::try_from(decimal(port_a)?)?,
+            u16::try_from(decimal(port_b)?)?,
+        ];
+        let first = decimal(first)?;
+        let count = decimal(count)?;
+        if ports.contains(&0)
+            || ports[0] == ports[1]
+            || !(1..=MAX_COUNT).contains(&count)
+            || first.checked_add(count - 1).is_none()
+        {
+            return Err(failure(USAGE).into());
+        }
+        Ok(Self {
+            mode,
+            ports,
+            first,
+            count,
+        })
+    }
+
+    fn from_env() -> Result<Self> {
+        let mut input = env::args_os().skip(1);
+        let args = [
+            input.next(),
+            input.next(),
+            input.next(),
+            input.next(),
+            input.next(),
+        ];
+        if input.next().is_some() {
+            return Err(failure(USAGE).into());
+        }
+        let args = args
+            .each_ref()
+            .map(|arg| arg.as_ref().and_then(|arg| arg.to_str()));
+        let [Some(mode), Some(a), Some(b), Some(first), Some(count)] = args else {
+            return Err(failure(USAGE).into());
+        };
+        Self::parse(&[mode, a, b, first, count])
+    }
+}
+
+fn failure(message: impl Into<String>) -> io::Error {
+    io::Error::other(message.into())
+}
+
+fn micros(start: Instant) -> u64 {
+    start.elapsed().as_micros() as u64
+}
+
+fn emit(mut row: Value) -> Result<()> {
+    row["schema"] = json!(SCHEMA);
+    let mut output = io::stdout().lock();
+    writeln!(output, "{row}")?;
+    output.flush()?;
+    Ok(())
+}
+
+async fn require_fresh(options: &Options, routers: &mut [Router; 2]) -> Result<()> {
+    let [a, b] = routers;
+    let mut offset = 0;
+    while offset < options.count {
+        let end = (offset + PREFLIGHT_ITEMS).min(options.count);
+        let digests: Vec<_> = (offset..end)
+            .map(|index| Record::new(options.first + index).digest)
+            .collect();
+        tokio::try_join!(a.require_missing(&digests), b.require_missing(&digests))?;
+        offset = end;
+    }
+    Ok(())
+}
+
+async fn run(options: Options) -> Result<()> {
+    let started = Instant::now();
+    let [a, b] = options.ports;
+    let (a, b) = tokio::try_join!(Router::connect(a), Router::connect(b))?;
+    let mut routers = [a, b];
+    if options.mode != Mode::Verify {
+        require_fresh(&options, &mut routers).await?;
+    }
+
+    for offset in 0..options.count {
+        let id = options.first + offset;
+        let record = Record::new(id);
+        exercise(&options, &mut routers, &record, id, started)
+            .await
+            .map_err(|err| failure(format!("{} ID {id}: {err}", options.mode.name())))?;
+    }
+
+    let routes_per_item = if options.mode == Mode::Traffic { 1 } else { 2 };
+    emit(json!({
+        "event": "summary",
+        "mode": options.mode.name(),
+        "first": options.first,
+        "count": options.count,
+        "ports": options.ports,
+        "verified_items": options.count,
+        "verified_routes": routes_per_item * options.count,
+        "verified_bytes": routes_per_item * options.count * BYTES as u64,
+        "elapsed_us": micros(started),
+        "passed": true,
+    }))
+}
+
+async fn exercise(
+    options: &Options,
+    routers: &mut [Router; 2],
+    record: &Record,
+    id: u64,
+    started: Instant,
+) -> Result<()> {
+    let writer = (id % 2) as usize;
+    let other = 1 - writer;
+    let write_port = options.ports[writer];
+    let read_port = options.ports[other];
+    if options.mode == Mode::Traffic {
+        emit(json!({
+            "event": "traffic_begin",
+            "id": id,
+            "write_port": write_port,
+            "read_port": read_port,
+            "sha256": record.digest.hash,
+            "size_bytes": record.digest.size_bytes,
+            "begin_us": micros(started),
+        }))?;
+    }
+    let write_start_us = micros(started);
+    let mut cas_ack_us = 0;
+    let mut action_ack_us = 0;
+    if options.mode != Mode::Verify {
+        routers[writer].write_blob(record).await?;
+        cas_ack_us = micros(started);
+        routers[writer].write_action(record).await?;
+        action_ack_us = micros(started);
+    }
+
+    if options.mode == Mode::Traffic {
+        routers[other].verify(record).await?;
+        let verified_us = micros(started);
+        emit(json!({
+            "event": "traffic_verified",
+            "id": id,
+            "write_port": write_port,
+            "read_port": read_port,
+            "sha256": record.digest.hash,
+            "action_sha256": record.action.hash,
+            "size_bytes": record.digest.size_bytes,
+            "write_start_us": write_start_us,
+            "cas_ack_us": cas_ack_us,
+            "action_ack_us": action_ack_us,
+            "verified_us": verified_us,
+            "cas_us": cas_ack_us - write_start_us,
+            "action_us": action_ack_us - cas_ack_us,
+            "lookup_us": verified_us - action_ack_us,
+        }))?;
+    } else {
+        let [a, b] = routers;
+        tokio::try_join!(a.verify(record), b.verify(record))?;
+    }
+    Ok(())
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let result = match Options::from_env() {
+        Ok(options) => match tokio::time::timeout(RUN_LIMIT, run(options)).await {
+            Ok(result) => result,
+            Err(_) => Err(failure("quorum growth probe exceeded its workload deadline").into()),
+        },
+        Err(err) => Err(err),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_overflows_duplicate_ports_and_out_of_range_counts() {
+        for args in [
+            ["traffic", "19000", "19000", "0", "1"],
+            ["verify", "0", "19001", "0", "1"],
+            ["verify", "19000", "65536", "0", "1"],
+            ["seed", "19000", "19001", "0", "0"],
+            ["seed", "19000", "19001", "0", "4097"],
+            ["seed", "19000", "19001", "18446744073709551615", "2"],
+        ] {
+            assert!(Options::parse(&args).is_err(), "{args:?}");
+        }
+        let options =
+            Options::parse(&["verify", "19000", "19001", "18446744073709551615", "1"]).unwrap();
+        assert_eq!(options.first, u64::MAX);
+    }
+}
