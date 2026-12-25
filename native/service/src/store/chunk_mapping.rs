@@ -66,23 +66,31 @@ impl Store {
             let mut seen = HashSet::new();
             let mut remaining = size;
             let mut whole = Sha256::new();
-            for (index, hash) in keys.iter().enumerate() {
+            // An adjacent run of one key resolves to the same durable
+            // extent in this snapshot. Verify it once and hash its bytes
+            // at every logical position. No buffer survives the request.
+            for run in keys.chunk_by(|left, right| left == right) {
+                let hash = &run[0];
                 let (offset, len) = chunks
                     .get(hash)
                     .map_err(Error::other)?
                     .ok_or_else(corrupt)?
                     .value();
                 let len64 = u64::from(len);
-                remaining = remaining.checked_sub(len64).ok_or_else(corrupt)?;
+                remaining = remaining
+                    .checked_sub(len64 * run.len() as u64)
+                    .ok_or_else(corrupt)?;
+                #[cfg(test)]
+                tests::record_extent_read(len as usize);
                 let mut bytes = committed.read(&Location {
                     offset,
                     len,
                     digest: *hash,
                 })?;
-                whole.update(&bytes);
                 // One extra byte distinguishes an actual CDC cut from a
-                // short chunk accepted solely because the slice ended.
-                if index + 1 < keys.len() {
+                // short chunk accepted solely because the slice ended. A
+                // run ending the object still needs a cut if it repeats.
+                if mapping.len() + 1 < keys.len() {
                     bytes.reserve_exact(1);
                     bytes.push(0);
                 }
@@ -100,7 +108,10 @@ impl Store {
                         missing.push((*hash, len));
                     }
                 }
-                mapping.push((*hash, len64));
+                for _ in run {
+                    whole.update(&bytes[..len as usize]);
+                    mapping.push((*hash, len64));
+                }
             }
             if remaining != 0 || Key::from(whole.finalize()) != key {
                 return Err(corrupt());
@@ -155,7 +166,134 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{cas_dir::Dir, failed_sync::inject};
+    use crate::store::{
+        cas_dir::Dir,
+        failed_sync::{Trigger, inject},
+    };
+    use std::{
+        cell::Cell,
+        sync::{Barrier, Mutex, TryLockError},
+        thread,
+    };
+
+    thread_local! {
+        static EXTENT_READS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(super) fn record_extent_read(len: usize) {
+        let (calls, bytes) = EXTENT_READS.get();
+        EXTENT_READS.set((calls + 1, bytes + len));
+    }
+
+    fn contended_mappings(
+        store: &mut Store,
+        trace: &Trigger,
+        key: Key,
+        size: u64,
+        expected: &[(Key, u64)],
+        extent_bytes: usize,
+    ) -> usize {
+        const CLIENTS: usize = 4;
+        let shared = Mutex::new(store);
+        let held = shared.lock().unwrap();
+        let start = Barrier::new(CLIENTS + 1);
+        thread::scope(|scope| {
+            let mut callers = Vec::with_capacity(CLIENTS);
+            for _ in 0..CLIENTS {
+                callers.push(scope.spawn(|| {
+                    let contended = matches!(shared.try_lock(), Err(TryLockError::WouldBlock));
+                    start.wait();
+                    assert!(contended);
+                    EXTENT_READS.set((0, 0));
+                    let mut store = shared.lock().unwrap();
+                    let before = trace.io_counts();
+                    let mapping = store.chunk_mapping(key, size).unwrap();
+                    assert_eq!(mapping.as_deref(), Some(expected));
+                    assert_eq!(EXTENT_READS.get(), (2, extent_bytes));
+                    usize::from(trace.io_counts() != before)
+                }));
+            }
+            start.wait();
+            drop(held);
+            callers
+                .into_iter()
+                .map(|caller| caller.join().unwrap())
+                .sum()
+        })
+    }
+
+    #[test]
+    fn mapping_same_max_blob_concurrently_commits_once_and_reopens_at_full_quota() {
+        const CHUNK: usize = 256 << 10;
+        const REPEATS: usize = OBJECT_LIMIT / CHUNK - 1;
+        let dir = Dir::new();
+        let repeated = vec![31; CHUNK];
+        let tail = vec![32; CHUNK];
+        let expected = [
+            vec![(digest(&repeated), CHUNK as u64); REPEATS],
+            vec![(digest(&tail), CHUNK as u64)],
+        ]
+        .concat();
+        let mut parent = vec![31; OBJECT_LIMIT];
+        parent[REPEATS * CHUNK..].copy_from_slice(&tail);
+        let key = digest(&parent);
+        let size = OBJECT_LIMIT as u64;
+        let physical = [&repeated[..], &tail].concat();
+        let limit = physical.len() as u64;
+        let parts = (expected.len() + 2) as u64;
+        let mut store = Store::open(&dir.0, limit, 3, parts).unwrap();
+        store.put(key, &parent).unwrap();
+        drop(parent);
+
+        let trace = inject(&mut store, &dir.0);
+        let (_, syncs) = trace.io_counts();
+        assert_eq!(
+            contended_mappings(&mut store, &trace, key, size, &expected, physical.len()),
+            1
+        );
+        let published = trace.io_counts();
+        assert_eq!(published.1, syncs + 1);
+        let full = store.inventory_summary().unwrap();
+        assert_eq!(
+            (
+                full.bytes_quota.remaining,
+                full.objects_quota.remaining,
+                full.parts_quota.remaining
+            ),
+            (0, 0, 0)
+        );
+
+        assert_eq!(
+            contended_mappings(&mut store, &trace, key, size, &expected, physical.len()),
+            0
+        );
+        assert_eq!(trace.io_counts(), published);
+        drop(store);
+
+        let mut store = Store::open_existing(&dir.0, limit, 3, parts).unwrap();
+        let trace = inject(&mut store, &dir.0);
+        let before = trace.io_counts();
+        assert_eq!(
+            contended_mappings(&mut store, &trace, key, size, &expected, physical.len()),
+            0
+        );
+        assert_eq!(trace.io_counts(), before);
+        assert_eq!(
+            store.get(expected[0].0, CHUNK as u64).unwrap().as_deref(),
+            Some(repeated.as_slice())
+        );
+        assert_eq!(
+            store
+                .get(expected[REPEATS].0, CHUNK as u64)
+                .unwrap()
+                .as_deref(),
+            Some(tail.as_slice())
+        );
+        assert_eq!(
+            std::fs::read(dir.0.join("payload.v1.seg")).unwrap(),
+            physical
+        );
+    }
 
     #[test]
     fn empty_and_single_chunk_mappings_do_not_write() {
