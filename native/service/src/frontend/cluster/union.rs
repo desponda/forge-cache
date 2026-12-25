@@ -13,7 +13,7 @@ mod observed;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Key = [u8; 32];
-type Page = (Vec<(Key, u64)>, bool);
+pub(super) type Page = (Vec<(Key, u64)>, bool);
 pub(super) const ROWS: usize = 128;
 type ObservedRow = (Key, u64, [Option<bool>; 3]);
 
@@ -65,8 +65,8 @@ pub(super) async fn page(peers: &[Frontend], after: Option<Key>, limit: usize) -
     collect(peers, after, limit, false).await
 }
 
-/// Moving writes are already staged before reaching the source. A live
-/// walk can re-read just the contended owner at the same exclusive cursor.
+/// Scrub and live migration can re-read a contended owner at the same
+/// exclusive cursor. No already-observed page or payload is replayed.
 pub(super) async fn live_page(
     peers: &[Frontend],
     after: Option<Key>,

@@ -10,6 +10,14 @@ The arguments after the action directory are the generation, group, row limit (1
 
 ## Results and retry
 
+A repair writer can briefly block an inventory read, even on a full
+volume. On the exact `Unavailable` response `store busy`, scrub retries
+only that pinned owner's inventory at the same exclusive cursor, up to
+15 times within the original five seconds. The delays are 25 ms, 50 ms
+and then 100 ms per retry. Completed pages stay in memory. A different
+error, a stale identity or exhausted retries still fail the page. There
+is no retry for payload reads or for the mutating reconciliation walk.
+
 A copy outside the current placement is historical only if this group previously owned that digest. An unexpected placement aborts the page without a cursor. Check volume identities and the write path before retrying. Scrub never deletes an unexpected copy.
 
 A complete page exits successfully and prints one version-1 JSON object, including when it finds damaged or missing copies. Check `findings` to determine whether intervention is needed.
@@ -37,6 +45,8 @@ Run from the repository root on Linux. The fault fixture forwards an explicitly 
 
 ```sh
 cargo test --locked --manifest-path native/service/Cargo.toml --bin=forge-service replica_walk_byte_limit
+cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service scrub_inventory_tolerates
+cargo test --locked --manifest-path native/service/Cargo.toml --test outage_scrub
 FORGE_SCRUB_PARALLEL=0 cargo test --locked --manifest-path native/service/Cargo.toml --test scrub_contract
 FORGE_SCRUB_PARALLEL=1 cargo test --locked --manifest-path native/service/Cargo.toml --test scrub_contract
 cargo test --locked --manifest-path native/service/Cargo.toml --test reconcile_contract

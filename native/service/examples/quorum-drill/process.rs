@@ -254,20 +254,43 @@ impl Fleet {
         command: Command,
         timeout: Duration,
     ) -> Result<Completed> {
+        self.command_poll(name, command, timeout, |_| Ok(()))
+    }
+
+    /// Poll a controller while the direct command child is still running.
+    /// Keep each step bounded. The callback runs on the supervising thread
+    /// and cannot be preempted by either deadline.
+    pub fn command_poll(
+        &mut self,
+        name: &str,
+        command: Command,
+        timeout: Duration,
+        mut poll: impl FnMut(&mut Self) -> Result<()>,
+    ) -> Result<Completed> {
         self.check()?;
+        let until = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or(self.deadline)
+            .min(self.deadline);
         let mut job = Process::spawn(name, command, false)?;
-        let until = Instant::now() + timeout;
         loop {
             self.check().map_err(|error| job.error(error))?;
-            job.drain(4)?;
-            if let Some(status) = job.child.try_wait()? {
-                job.drain(16)?;
-                return Ok(Completed { job, status });
-            }
             if Instant::now() >= until {
                 return Err(job.error("command deadline"));
             }
-            thread::sleep(POLL);
+            job.drain(4)?;
+            if let Some(status) = job.child.try_wait()? {
+                job.drain(16)?;
+                if Instant::now() >= until {
+                    return Err(job.error("command deadline"));
+                }
+                return Ok(Completed { job, status });
+            }
+            poll(self).map_err(|error| job.error(error))?;
+            let left = until
+                .min(self.deadline)
+                .saturating_duration_since(Instant::now());
+            thread::sleep(POLL.min(left));
         }
     }
 }
@@ -294,8 +317,12 @@ impl Completed {
         self.job.error(self.status)
     }
 
-    pub fn success_stdout(mut self) -> Result<Vec<u8>> {
-        if !self.success() {
+    pub fn success_stdout(self) -> Result<Vec<u8>> {
+        self.stdout_for_exit(0)
+    }
+
+    pub fn stdout_for_exit(mut self, code: i32) -> Result<Vec<u8>> {
+        if self.status.code() != Some(code) {
             return Err(self.failure());
         }
         if self.job.stdout.truncated {
@@ -347,7 +374,52 @@ pub fn listener_inode(table: &str, port: u16) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use rustix::{
+        io::Errno,
+        process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid},
+    };
+    use std::{io::Write, path::Path};
+
+    const LIMIT: Duration = Duration::from_secs(15);
+
+    fn held_command(root: &super::super::Root) -> Command {
+        let mut child = root.command(Path::new("/bin/sh"));
+        // Builtins only: the controller can stop and reap this exact child.
+        child.args([
+            "-c",
+            "printf '%s\n' \"$$\" > command.pid; kill -STOP \"$$\"; printf 'completed\n'",
+        ]);
+        child
+    }
+
+    fn stopped_child(root: &super::super::Root) -> Result<Option<Pid>> {
+        let record = match fs::read_to_string(root.0.join("command.pid")) {
+            Ok(record) => record,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(record) = record.strip_suffix('\n') else {
+            return Ok(None);
+        };
+        let pid = record
+            .parse()
+            .ok()
+            .and_then(Pid::from_raw)
+            .ok_or_else(|| invalid("invalid fixture child PID"))?;
+        Ok(waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::STOPPED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+        )?
+        .map(|_| pid))
+    }
+
+    fn assert_reaped(pid: Pid) {
+        let status = waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+        );
+        assert!(matches!(status, Err(Errno::CHILD)), "{pid:?}: {status:?}");
+    }
 
     fn capture(ready: bool) -> (Capture, UnixStream) {
         let (input, output) = UnixStream::pair().unwrap();
@@ -396,5 +468,91 @@ mod tests {
             Fleet::new(Duration::ZERO).check().unwrap_err().kind(),
             io::ErrorKind::TimedOut
         );
+    }
+
+    #[test]
+    fn command_controller_stops_a_fleet_child_while_the_command_is_held() {
+        let root = super::super::Root::new().unwrap();
+        let mut fleet = Fleet::new(LIMIT);
+        let mut router = root.command(Path::new("/bin/sh"));
+        router.args(["-c", "kill -STOP \"$$\""]);
+        fleet.start(0, "fixture router", router, false).unwrap();
+        let router_pid = fleet.pid(0).unwrap();
+        let mut command_pid = None;
+        let completed = fleet
+            .command_poll("fixture command", held_command(&root), LIMIT, |fleet| {
+                if command_pid.is_none()
+                    && let Some(pid) = stopped_child(&root)?
+                {
+                    assert_eq!(fleet.pid(0)?, router_pid);
+                    fleet.stop(0)?;
+                    command_pid = Some(pid);
+                    kill_process(pid, Signal::CONT)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(completed.success_stdout().unwrap(), b"completed\n");
+        assert_reaped(command_pid.unwrap());
+        fleet.require_empty().unwrap();
+    }
+
+    #[test]
+    fn rejected_controller_step_reaps_the_waiting_command() {
+        let root = super::super::Root::new().unwrap();
+        let mut fleet = Fleet::new(LIMIT);
+        let mut command_pid = None;
+        let result = fleet.command_poll("fixture command", held_command(&root), LIMIT, |_| {
+            if let Some(pid) = stopped_child(&root)? {
+                command_pid = Some(pid);
+                return Err(invalid("controller refused the next step"));
+            }
+            Ok(())
+        });
+        let error = result
+            .err()
+            .expect("controller rejection must fail the command");
+        assert!(
+            error
+                .to_string()
+                .contains("fixture command: controller refused"),
+            "{error}"
+        );
+        assert_reaped(command_pid.unwrap());
+    }
+
+    #[test]
+    fn poll_does_not_extend_the_command_or_fleet_deadline() {
+        let root = super::super::Root::new().unwrap();
+        let mut fleet = Fleet::new(LIMIT);
+        let result = fleet.command_poll("zero budget", held_command(&root), Duration::ZERO, |_| {
+            panic!("controller called after the command deadline")
+        });
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("command deadline")
+        );
+
+        let root = super::super::Root::new().unwrap();
+        let mut command_pid = None;
+        let result = fleet.command_poll("fleet budget", held_command(&root), LIMIT, |fleet| {
+            assert!(command_pid.is_none(), "polled after the fleet deadline");
+            if let Some(pid) = stopped_child(&root)? {
+                command_pid = Some(pid);
+                fleet.deadline = Instant::now();
+            }
+            Ok(())
+        });
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("drill exceeded its run budget")
+        );
+        assert_reaped(command_pid.unwrap());
     }
 }

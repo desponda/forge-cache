@@ -1,5 +1,9 @@
 # Local quorum drill
 
+See the [endpoint checks](ENDPOINT.md) for `--endpoint-failover` and
+`--endpoint-mid-read`. Each option includes cold recovery, healthy and
+degraded owner probes and a stable client address across a router change.
+
 Build the example from a checkout containing the quorum CLI. Supply local
 executables for etcd and etcdctl 3.7.5, the Forge service, and the independent
 quorum probe. Run in an isolated disposable Linux environment with loopback

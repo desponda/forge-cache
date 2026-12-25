@@ -137,6 +137,12 @@ acknowledgements. A stationary write needs all three current
 acknowledgements. Cutover or abort restores the bootstrapped policy on the
 active placement.
 
+[`quorum-health CONFIG`](QUORUM_HEALTH.md) checks the pinned identities
+of all active and pending owners. Use the enrolled acknowledgement policy.
+The command reports probe results only if the catalog placement revision
+stays fixed. A partial fleet produces a report and a nonzero exit. Use
+an external deadline for blocked filesystems or stalled report consumers.
+
 `quorum-status CONFIG` prints one JSON object. `state` is `active` or
 `copying`. It reports the current `generation`, ordered `groups`, catalog
 `revision`, `aborts`, and the catalog counts `objects` and `actions`.
@@ -322,7 +328,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
 
 ```json native-config-inventory
 {
-  "usageCommands": ["local-cluster", "quorum-init", "quorum-router", "quorum-status", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster-edge", "cluster-live-edge", "cluster-current", "grow-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
+  "usageCommands": ["local-cluster", "quorum-init", "quorum-router", "quorum-status", "quorum-health", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster-edge", "cluster-live-edge", "cluster-current", "grow-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
   "variables": [
     { "name": "FORGE_MAX_BYTES", "role": "owner and cluster router local stores", "default": "1073741824 bytes", "accepted": "unsigned byte count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_OBJECTS", "role": "owner and cluster router local stores", "default": "65536", "accepted": "unsigned count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
