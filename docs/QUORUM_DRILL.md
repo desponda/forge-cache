@@ -11,6 +11,14 @@ The controller keeps the bootstrap placement throughout this drill.
 Use the separate [online quorum growth procedure](QUORUM_GROWTH.md)
 to exercise preparation, interruption, takeover, abort and cutover.
 
+For client-visible failover, repeat the drill with either
+[`--endpoint-failover` or `--endpoint-mid-read`](../native/service/examples/quorum-drill/ENDPOINT.md).
+The first switches routers between completed calls. The second cuts a
+bounded response after the client verifies its first 64 KiB and requires
+an independent whole read on the same channel. Both run the owner outage,
+minority and cold-recovery checks as well as
+[quorum health probes](QUORUM_HEALTH.md).
+
 ## Prepare and run
 
 Use matching Linux etcd and etcdctl 3.7.5 executables and build Forge and

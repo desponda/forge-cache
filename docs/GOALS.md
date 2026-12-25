@@ -35,6 +35,12 @@ host. Next isolate the range slowdown and measure writer hold time, foreground
 p99, and writeback on nearly full persistent volumes with concurrent readers.
 Power-loss recovery remains open.
 
+The [owner health command](QUORUM_HEALTH.md) covers active and pending
+placements. Use the [endpoint failover drill](QUORUM_DRILL.md) to distinguish
+success between requests from retry after an interrupted download. Next
+measure service continuity and refusal rates through real load balancing
+on independent physical hosts.
+
 The [shared catalog](QUORUM.md) supports independent routers during
 [online expansion](QUORUM_GROWTH.md). The seven-guest run recovered 24
 records after reboot and agreed on eight conflicting updates. A separate

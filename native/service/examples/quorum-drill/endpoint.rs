@@ -2,7 +2,7 @@
 //! Only fresh TCP connections can use the standby. The test relay never
 //! buffers, interprets or retries application operations.
 use super::{
-    COMMAND, Drill, ROUTER_A, ROUTER_B, bind, endpoint_check, health_check,
+    COMMAND, Drill, ROUTER_A, ROUTER_B, bind, endpoint_check, health_check, mid_check,
     process::{Result, invalid, owns_listener},
     relay::Relay,
 };
@@ -12,18 +12,31 @@ use std::{
 };
 
 impl Drill<'_> {
-    pub(super) fn switch_endpoint(&mut self, primary: u16, standby: u16) -> Result<()> {
+    pub(super) fn switch_endpoint(
+        &mut self,
+        primary: u16,
+        standby: u16,
+        mid_read: bool,
+    ) -> Result<()> {
         for (slot, port) in [(ROUTER_A, primary), (ROUTER_B, standby)] {
             if !owns_listener(self.fleet.pid(slot)?, port)? {
                 return Err(invalid("endpoint router does not own its announced port"));
             }
         }
-        let mut relay = Relay::start(primary, standby)?;
+        let mut relay = if mid_read {
+            Relay::start_mid_read(primary, standby)?
+        } else {
+            Relay::start(primary, standby)?
+        };
         let control = bind(0)?;
         control.set_nonblocking(true)?;
         let mut command = self.root.command(&self.tools.probe);
         command
-            .arg("endpoint")
+            .arg(if mid_read {
+                "endpoint-mid-read"
+            } else {
+                "endpoint"
+            })
             .arg(relay.port().to_string())
             .arg(control.local_addr()?.port().to_string());
         let mut switched = None;
@@ -46,21 +59,36 @@ impl Drill<'_> {
                     let bound = Some(Duration::from_secs(1));
                     client.set_read_timeout(bound)?;
                     client.set_write_timeout(bound)?;
-                    let mut ready = [0; 6];
-                    client.read_exact(&mut ready)?;
-                    if &ready != b"ready\n" {
-                        return Err(invalid("expected completed pre-switch verification"));
+                    let expected: &[u8] = if mid_read {
+                        b"prefix 65536\n"
+                    } else {
+                        b"ready\n"
+                    };
+                    let mut ready = [0; 13];
+                    client.read_exact(&mut ready[..expected.len()])?;
+                    if &ready[..expected.len()] != expected {
+                        return Err(invalid("missing pre-switch verification"));
                     }
                     let before = relay.totals();
+                    if mid_read && !matches!(before, [(1, 1.., 65536..=98304), (0, 0, 0)]) {
+                        return Err(invalid(
+                            "unexpected relay state at the verified read prefix",
+                        ));
+                    }
                     let start = Instant::now();
                     relay.switch()?;
                     // The same live probe now loses its only connection. It cannot
                     // report recovery through a reconnected primary or a fresh client.
                     fleet.stop(ROUTER_A)?;
+                    if mid_read {
+                        // Discard any unsent tail. Do not let a buffered complete
+                        // response reach the client after primary process loss.
+                        relay.cut_primary()?;
+                    }
                     if !owns_listener(fleet.pid(ROUTER_B)?, standby)? {
                         return Err(invalid("lost the standby router during switch"));
                     }
-                    client.write_all(b"go\n")?;
+                    client.write_all(if mid_read { b"switched\n" } else { b"go\n" })?;
                     switched = Some((before, start.elapsed().as_micros()));
                     Ok(())
                 },
@@ -68,7 +96,11 @@ impl Drill<'_> {
             .success_stdout()?;
         let (before, switch_us) = switched.ok_or_else(|| invalid("missing failover barrier"))?;
         let after = relay.totals();
-        let receipt = endpoint_check::verify(&result, relay.port(), before, after)?;
+        let receipt = if mid_read {
+            mid_check::verify(&result, relay.port(), before, after)?
+        } else {
+            endpoint_check::verify(&result, relay.port(), before, after)?
+        };
         println!(
             "quorum-endpoint {}",
             serde_json::json!({

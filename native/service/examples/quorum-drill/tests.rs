@@ -20,6 +20,7 @@ fn exact_positional_contract() {
     for (flag, mode) in [
         ("--cold-recovery", Mode::Cold),
         ("--endpoint-failover", Mode::Endpoint),
+        ("--endpoint-mid-read", Mode::MidRead),
     ] {
         let mut input = args(&base);
         input.push(flag.into());

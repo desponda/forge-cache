@@ -6,6 +6,8 @@ mod endpoint_check;
 mod evidence_json;
 #[path = "health_check.rs"]
 mod health_check;
+#[path = "mid_check.rs"]
+mod mid_check;
 #[path = "probe.rs"]
 mod probe;
 #[path = "process.rs"]
@@ -29,7 +31,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const USAGE: &str = "quorum-drill ETCD ETCDCTL FORGE PROBE [--cold-recovery|--endpoint-failover]";
+const USAGE: &str = "quorum-drill ETCD ETCDCTL FORGE PROBE [--cold-recovery|--endpoint-failover|--endpoint-mid-read]";
 const RUN: Duration = Duration::from_secs(180);
 const COLD_RUN: Duration = Duration::from_secs(270);
 const READY: Duration = Duration::from_secs(15);
@@ -55,6 +57,7 @@ enum Mode {
     Basic,
     Cold,
     Endpoint,
+    MidRead,
 }
 
 fn invocation(args: impl IntoIterator<Item = OsString>) -> Result<([PathBuf; 4], Mode)> {
@@ -73,6 +76,7 @@ fn invocation(args: impl IntoIterator<Item = OsString>) -> Result<([PathBuf; 4],
         (None, None) => Mode::Basic,
         (Some(flag), None) if flag == "--cold-recovery" => Mode::Cold,
         (Some(flag), None) if flag == "--endpoint-failover" => Mode::Endpoint,
+        (Some(flag), None) if flag == "--endpoint-mid-read" => Mode::MidRead,
         _ => return Err(invalid(USAGE)),
     };
     Ok((paths, mode))
@@ -447,13 +451,22 @@ impl Drill<'_> {
 
         let a = self.router(ROUTER_A, "router-a")?;
         let b = self.router(ROUTER_B, "router-b")?;
-        let a = if mode == Mode::Endpoint {
+        let a = if matches!(mode, Mode::MidRead | Mode::Endpoint) {
             self.check_owners(owners, None)?;
             self.probe(Probe::Seed, ROUTER_A, a, 0, 1)?;
-            self.switch_endpoint(a, b)?;
+            let mid_read = mode == Mode::MidRead;
+            self.switch_endpoint(a, b, mid_read)?;
             let replacement = self.router(ROUTER_A, "router-a-returned")?;
-            self.probe(Probe::Verify, ROUTER_A, replacement, 0, 2)?;
-            self.probe(Probe::Seed, ROUTER_A, replacement, 2, SEED_BATCH - 2)?;
+            // Only the between-request case also publishes ID 1 through B.
+            let written = if mid_read { 1 } else { 2 };
+            self.probe(Probe::Verify, ROUTER_A, replacement, 0, written)?;
+            self.probe(
+                Probe::Seed,
+                ROUTER_A,
+                replacement,
+                written.into(),
+                SEED_BATCH - written,
+            )?;
             replacement
         } else {
             self.probe(Probe::Seed, ROUTER_A, a, 0, SEED_BATCH)?;
@@ -487,7 +500,7 @@ impl Drill<'_> {
         self.probe(Probe::Verify, ROUTER_B, b, 0, ACKNOWLEDGED)?;
         self.fleet.stop(3)?;
         println!("fault owner=1 stopped");
-        if mode == Mode::Endpoint {
+        if matches!(mode, Mode::MidRead | Mode::Endpoint) {
             self.check_owners(owners, Some(0))?;
         }
         self.probe(Probe::ReadOnly, ROUTER_A, a, 0, ACKNOWLEDGED)?;
@@ -565,12 +578,11 @@ impl Drill<'_> {
 
 pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<()> {
     let (paths, mode) = invocation(args)?;
-    let cold = mode != Mode::Basic;
     let tools = Tools::resolve(paths)?;
     let root = Root::new()?;
     let (members, reservation) = bootstrap_members()?;
     let mut drill = Drill {
-        fleet: Fleet::new(if cold { COLD_RUN } else { RUN }),
+        fleet: Fleet::new(if mode != Mode::Basic { COLD_RUN } else { RUN }),
         root: &root,
         tools,
         members,
@@ -589,14 +601,11 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<()> {
     drill.exercise(reservation, mode)?;
     drop(drill);
     fs::remove_dir_all(&root.0)?;
-    let cold_result = if cold {
-        if mode == Mode::Endpoint {
-            " cold_verified_per_router=24 endpoint_failover=verified"
-        } else {
-            " cold_verified_per_router=24"
-        }
-    } else {
-        ""
+    let cold_result = match mode {
+        Mode::Basic => "",
+        Mode::Cold => " cold_verified_per_router=24",
+        Mode::Endpoint => " cold_verified_per_router=24 endpoint_failover=verified",
+        Mode::MidRead => " cold_verified_per_router=24 endpoint_mid_read=verified",
     };
     println!(
         "PASS quorum-drill acknowledged=24 minority_rejected=4 read_only_verified=24{cold_result}"

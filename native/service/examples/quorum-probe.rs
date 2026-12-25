@@ -1,7 +1,7 @@
 //! Black-box REAPI oracle for a loopback quorum lab.
 //!
 //! quorum-probe seed|verify|unavailable|missing|read-only|owner-outage PORT FIRST COUNT
-//! quorum-probe endpoint PORT CONTROL_PORT
+//! quorum-probe endpoint|endpoint-mid-read PORT CONTROL_PORT
 //! quorum-probe race ROUTER_PORT SECOND_PORT COUNT
 //! quorum-probe owner-audit OWNER_PORT FIRST COUNT
 //!
@@ -18,6 +18,8 @@ mod client;
 mod corpus;
 #[path = "quorum-probe/failover.rs"]
 mod failover;
+#[path = "quorum-probe/mid_read.rs"]
+mod mid_read;
 #[path = "quorum-probe/race.rs"]
 mod race;
 
@@ -46,7 +48,7 @@ use wire::build::bazel::remote::execution::v2 as api;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "usage: quorum-probe seed|verify|unavailable|missing|read-only|owner-outage PORT FIRST COUNT\n       quorum-probe endpoint PORT CONTROL_PORT\n       quorum-probe race ROUTER_PORT SECOND_PORT COUNT\n       quorum-probe owner-audit OWNER_PORT FIRST COUNT";
+const USAGE: &str = "usage: quorum-probe seed|verify|unavailable|missing|read-only|owner-outage PORT FIRST COUNT\n       quorum-probe endpoint|endpoint-mid-read PORT CONTROL_PORT\n       quorum-probe race ROUTER_PORT SECOND_PORT COUNT\n       quorum-probe owner-audit OWNER_PORT FIRST COUNT";
 const PHASE: Duration = Duration::from_secs(240);
 
 fn failure(message: impl Into<String>) -> io::Error {
@@ -125,7 +127,11 @@ impl Options {
 enum Command {
     Range(Options),
     Race(race::Options),
-    Endpoint { port: u16, control: u16 },
+    Endpoint {
+        port: u16,
+        control: u16,
+        mid_read: bool,
+    },
 }
 
 impl Command {
@@ -149,7 +155,8 @@ impl Command {
             return Err(USAGE.into());
         };
         match (mode, count.as_deref()) {
-            ("endpoint", None) => Ok(Self::Endpoint {
+            ("endpoint" | "endpoint-mid-read", None) => Ok(Self::Endpoint {
+                mid_read: mode == "endpoint-mid-read",
                 port: port_number(port)?,
                 control: port_number(first)?,
             }),
@@ -391,7 +398,16 @@ async fn execute() -> Result<()> {
         match command {
             Command::Range(options) => run(options).await,
             Command::Race(options) => race::run(options).await,
-            Command::Endpoint { port, control } => failover::run(port, control).await,
+            Command::Endpoint {
+                port,
+                control,
+                mid_read: false,
+            } => failover::run(port, control).await,
+            Command::Endpoint {
+                port,
+                control,
+                mid_read: true,
+            } => mid_read::mid_read(port, control).await,
         }
     })
     .await

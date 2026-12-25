@@ -2,6 +2,18 @@
 
 ## Shared metadata
 
+Run the [owner identity and placement checks](QUORUM_HEALTH.md) and the
+[two endpoint drills](../native/service/examples/quorum-drill/ENDPOINT.md).
+Check both the process result and the evidence for the interrupted and
+reissued read. The controller must reject an unexpected response,
+connection count or unverified prefix. These drills run on loopback.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test catalog_presence --test quorum_contract \
+  --example quorum-drill --example quorum-probe
+```
+
 Use the [catalog checks and recovery commands](QUORUM.md#reproduce) for
 the fixed three-voter profile. CI runs the in-process transaction fixtures,
 real router and owner tests, guest configuration refusals, evidence readers

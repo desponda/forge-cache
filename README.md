@@ -60,6 +60,10 @@ Point Bazel at `grpc://127.0.0.1:9092` with `--remote_cache`. Each digest maps t
 
 For multiple writing routers on Linux, the [shared catalog](docs/QUORUM.md) uses three etcd voters. The default requires three owner acknowledgements. To continue accepting writes through one owner outage, enroll a new catalog with `FORGE_MIRROR_ACKS=2` and use the same setting on every participant. A degraded write publishes its receipt and repair ticket together. Routers resume outstanding work after restart. [Adding a group while serving](docs/QUORUM_GROWTH.md) requires an empty repair queue and full replication while the change is pending. See the [combined outage drill](test/guest/quorum-growth/vm/OUTAGE.md) for the conditions tested and the remaining limits.
 
+Use [owner health](docs/QUORUM_HEALTH.md) to check active and incoming
+shards. The [local router failover drill](docs/QUORUM_DRILL.md) tests a
+client reconnect between requests and after an interrupted read.
+
 For separate read endpoints during expansion, use [live cluster edges](docs/EDGE.md#live-edges). Existing edges can read verified blobs while the authority restarts. Writes and action results still require that authority.
 
 ## Kubernetes
