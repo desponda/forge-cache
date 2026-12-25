@@ -190,7 +190,11 @@ fn restoring_predecessor_reopens_safely_after_either_sync_fails() {
         store
             .abandon_replacement(intent, intent.plan.current)
             .unwrap();
-        assert!(lease.restore_predecessor(&BASE, &mut store, intent).is_err());
+        assert!(
+            lease
+                .restore_predecessor(&BASE, &mut store, intent)
+                .is_err()
+        );
         let restoring = store
             .resolve_abandoned_replacement(intent, intent.plan.current)
             .unwrap();
@@ -198,7 +202,9 @@ fn restoring_predecessor_reopens_safely_after_either_sync_fails() {
         let result = lease.restore_with(&BASE, &mut store, intent, |file| {
             calls.set(calls.get() + 1);
             if calls.get() == cut {
-                Err(io::Error::other("injected predecessor restore sync failure"))
+                Err(io::Error::other(
+                    "injected predecessor restore sync failure",
+                ))
             } else {
                 file.sync_all()
             }
@@ -215,9 +221,15 @@ fn restoring_predecessor_reopens_safely_after_either_sync_fails() {
         let masked = reopen_authority(&mut store, &snapshot, &BASE, true, true).unwrap();
         if cut == 1 {
             assert_eq!(masked, Some(restoring));
-            lease.restore_predecessor(&BASE, &mut store, intent).unwrap();
+            lease
+                .restore_predecessor(&BASE, &mut store, intent)
+                .unwrap();
             let canonical = lease.load(&BASE).unwrap();
-            assert!(reopen_authority(&mut store, &canonical, &BASE, true, true).unwrap().is_none());
+            assert!(
+                reopen_authority(&mut store, &canonical, &BASE, true, true)
+                    .unwrap()
+                    .is_none()
+            );
         } else {
             assert!(masked.is_none());
         }
@@ -225,6 +237,9 @@ fn restoring_predecessor_reopens_safely_after_either_sync_fails() {
             store.replacement_state().unwrap().last.unwrap().phase,
             ReplacementPhase::Aborted
         );
-        assert_eq!(fs::read(dir.0.join("members.v1")).unwrap(), old.encode(&BASE).unwrap());
+        assert_eq!(
+            fs::read(dir.0.join("members.v1")).unwrap(),
+            old.encode(&BASE).unwrap()
+        );
     }
 }

@@ -354,9 +354,9 @@ impl Store {
                 ReplacementPhase::Copying | ReplacementPhase::Prepared => {
                     store.commit_replacement(intent, ReplacementPhase::Abandoned)
                 }
-                ReplacementPhase::Abandoned | ReplacementPhase::Restoring | ReplacementPhase::Aborted => {
-                    Ok(record)
-                }
+                ReplacementPhase::Abandoned
+                | ReplacementPhase::Restoring
+                | ReplacementPhase::Aborted => Ok(record),
                 ReplacementPhase::Committed => Err(refused("replacement already committed")),
             }
         })

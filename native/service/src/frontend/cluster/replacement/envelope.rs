@@ -122,7 +122,10 @@ impl PlacementLease {
     /// Publish the canonical predecessor after the durable restore handoff.
     /// The caller keeps both the lease and its exclusive Store borrow through
     /// strict reload and finalization. Retrying a lost sync is safe.
-    #[allow(dead_code, reason = "the live abort coordinator calls this after draining")]
+    #[allow(
+        dead_code,
+        reason = "the live abort coordinator calls this after draining"
+    )]
     pub(in crate::frontend::cluster) fn restore_predecessor(
         &self,
         base: &[Ports],
@@ -141,9 +144,9 @@ impl PlacementLease {
     ) -> Result<()> {
         self.check_layout(base)?;
         let active = store.replacement_state()?.active;
-        if !active.is_some_and(|row| {
-            row.intent == intent && row.phase == ReplacementPhase::Restoring
-        }) {
+        if !active
+            .is_some_and(|row| row.intent == intent && row.phase == ReplacementPhase::Restoring)
+        {
             return Err("predecessor restore requires the exact durable handoff".into());
         }
         let (current, file) = AuthorityMembership::read(&self.root, base)?;

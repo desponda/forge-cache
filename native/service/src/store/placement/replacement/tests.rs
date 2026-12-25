@@ -103,7 +103,10 @@ fn replacement_transition_fences_growth_and_preserves_debt_across_abandon_and_re
     assert!(store.finish_restoring_replacement(first, NEXT).is_err());
     let resolved = store.finish_restoring_replacement(first, OLD).unwrap();
     assert_eq!(resolved.phase, ReplacementPhase::Aborted);
-    assert_eq!(store.finish_restoring_replacement(first, OLD).unwrap(), resolved);
+    assert_eq!(
+        store.finish_restoring_replacement(first, OLD).unwrap(),
+        resolved
+    );
     assert_eq!(store.begin_replacement(first).unwrap(), resolved);
     drop(store);
 
@@ -385,7 +388,9 @@ fn replacement_candidate_budget_refuses_without_starting_or_forgetting_history()
             candidate[..8].copy_from_slice(&id.to_le_bytes());
             ledger.insert(&candidate, id).unwrap();
         }
-        ledger.insert(&last.intent.plan.candidate, MAX_ATTEMPTS).unwrap();
+        ledger
+            .insert(&last.intent.plan.candidate, MAX_ATTEMPTS)
+            .unwrap();
         tx.open_table(REPLACEMENTS)
             .unwrap()
             .insert(LAST, encode(last).as_slice())
@@ -395,7 +400,10 @@ fn replacement_candidate_budget_refuses_without_starting_or_forgetting_history()
     drop(store);
 
     let mut store = reopen(&dir);
-    assert_eq!(store.check_replacement_start(last.intent).unwrap(), Some(last));
+    assert_eq!(
+        store.check_replacement_start(last.intent).unwrap(),
+        Some(last)
+    );
     let overflow = ReplacementIntent {
         id: MAX_ATTEMPTS + 1,
         plan: ReplacementPlan {
