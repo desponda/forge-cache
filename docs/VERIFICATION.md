@@ -938,9 +938,29 @@ image separately to verify Docker behavior.
 
 The previous Node health and capacity fixtures passed in an ARM64 Linux VM alongside 198 Rust tests. Run the [Rust owner capacity and growth estimate tests](OWNER_CAPACITY_TESTS.md) for current coverage. See [probe interpretation](HEALTH.md) and [accounting](CAPACITY.md).
 
+## Reclaim and repair contracts
+
+Run the Linux service integration targets from the repository root with locked
+Rust dependencies cached.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test reclaim_lifecycle --test repair_contracts
+```
+
+Use the debug profile for the durable reclaim checkpoint. The
+[one-page](RECLAIM.md#verify-the-fixture) and [batch](RECLAIM_BATCH.md#verify-the-fixture)
+fixtures check cursor scope, replica verification, capacity and lock refusals,
+and exact copies after partial commits and report failures. The
+[interrupted retry guide](RECLAIM_RESUME.md) retains the separate Node check for
+empty stdout after the killed process exits. The [repair status fixture](REPAIR_STATUS.md#verification)
+covers command and restart behavior, [strict resumption](REPAIR_RESUMPTION.md) checks the durable
+queue and all replica bytes, and [repair fairness](REPAIR_FAIRNESS.md) preserves the blocked and
+control profiles with per-owner read accounting.
+
 ## After expansion
 
-Run `node scripts/native-reclaim.mjs native/service/target/debug/forge-service` on Linux for [historical replica recovery](RECLAIM.md). Use the debug executable for the commit checkpoint.
+Run the [reclaim lifecycle checks](#reclaim-and-repair-contracts) for historical replica recovery.
 
 Run `node scripts/native-growth-load.mjs native/service/target/release/forge-service` for one fresh expansion followed by one with prefill. Three ARM64 Linux tmpfs trials on the prefill implementation at `ddad381` moved 556 of 1,088 objects (15,978,496 of 31,158,272 logical bytes). Prefill copied 524 objects before reconciliation caught 32. Fresh growth took 348, 331 and 332 ms. Prefill took 821, 823 and 845 ms followed by stopped commands of 171, 170 and 172 ms. Fixed trial order and memory-backed storage limit interpretation. These command timings exclude shutdown, restart, readiness and reclamation.
 

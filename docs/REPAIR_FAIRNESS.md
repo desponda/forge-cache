@@ -2,15 +2,21 @@
 
 The offline-peer comparison below used individual completion transactions. The current worker normally retires verified work at page end. When a connected repair stalls, a ready second group on the same page can make and commit progress independently. See the [connected-stall workload](STALL_COST.md) for the separate timing evidence.
 
-Run from a clean checkout on Linux with Node 24 and the locked dependencies.
+Run from a clean checkout on Linux with the locked Rust dependencies cached.
+Extract the measurement record after the Cargo test succeeds.
 
 ```sh
-npm ci --ignore-scripts
-cargo build --locked --release --manifest-path native/service/Cargo.toml
-node scripts/native-repair-fairness.mjs native/service/target/release/forge-service > repair-fairness.json
+cargo test --offline --locked --release --manifest-path native/service/Cargo.toml \
+  --test repair_contracts fairness:: --show-output > repair-fairness.log &&
+sed -n '/^{.*"workload":"forge-repair-fairness-v1"/p' repair-fairness.log > repair-fairness.json
 ```
 
-The fixture runs a control and blocked profile in separate private directories. For repeated pairs, alternate the default order with `--blocked-first`. Compare on the same binary, CPU and filesystem. Each profile has a 60-second budget and allows up to 25 seconds from the strict router restart for the recoverable groups to finish.
+The fixture runs a control and blocked profile in separate private directories.
+For repeated pairs, alternate the default order with `FORGE_TEST_REPAIR_BLOCKED_FIRST=1`
+before the Cargo command. Use the same release build, driver, CPU and filesystem
+for a comparison. Each profile has a 60-second budget and allows up to
+25 seconds from the strict router restart for the recoverable groups to finish.
+The Rust record identifies its driver and reports whole milliseconds.
 
 ## Workload and assertions
 
@@ -30,6 +36,9 @@ After a transient peer failure, the worker keeps the 100 ms backoff and defers t
 
 This single-host workload uses stopped processes and quiesced clients. The connected-stall comparison also uses a fixed backlog on one host. Continuously replenished debt, persistent device contention and independent host failures remain open.
 
-## Linux comparison
+## Historical Linux comparison
+
+These measurements used the Node driver available in Git at
+`cb86176:scripts/native-repair-fairness.mjs`.
 
 Two alternating release runs per version used Linux ARM64 7.3.9 with four virtual CPUs, 4 GB RAM, tmpfs and Node 24.24.0. With 48 blocked entries, the worker at `b03b0e3` completed the other groups after 6,135 and 6,182 ms. Deferring repeated attempts reduced this to 761 and 764 ms. Failed attempts observed at completion dropped from 48 to three. All 48 obligations remained durable. Controls without the blocked prefix took 256 and 516 ms before and 259 and 517 ms after. The 250 ms poll interval limits precision.
