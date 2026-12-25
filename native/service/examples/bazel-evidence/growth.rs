@@ -17,6 +17,9 @@ const OUTPUTS: [&str; 6] = [
 ];
 const EDITED: [&str; 2] = ["admin.bundle", "admin.sources"];
 const MOVED: [&str; 2] = ["admin.bundle", "isolated.bundle"];
+const MOVED_BYTES: u64 = 43 + 24;
+const OWNER_OBJECT_CAP: u64 = 65_536;
+const OWNER_BLOB_LIMIT: u64 = 16 << 20;
 const BODY_LIMIT: usize = 64 * 1024;
 const INVENTORY_PAGES: usize = 8;
 const REPAIR_TIMEOUT: Duration = Duration::from_secs(15);
@@ -87,7 +90,6 @@ impl Layout {
 
     pub(crate) fn verify_growth(&self, grow_stdout: &str, inspect_stdout: &str) -> Result<()> {
         bound(grow_stdout.len(), "growth summary")?;
-        bound(inspect_stdout.len(), "cluster inspection")?;
         let mut moved = grow_stdout
             .split_whitespace()
             .filter_map(|field| field.strip_prefix("moved_objects="));
@@ -99,6 +101,46 @@ impl Layout {
         {
             return Err("grow must report at least two moved objects exactly once".into());
         }
+        self.verify_placement(inspect_stdout)
+    }
+
+    pub(crate) fn verify_live_growth(&self, grow_stdout: &str, inspect_stdout: &str) -> Result<()> {
+        let LiveSummary {
+            generation,
+            scanned,
+            moved,
+            bytes,
+            writes,
+            actions,
+        } = live_summary(grow_stdout)?;
+        if generation != 2 || actions != OUTPUTS.len() as u64 {
+            return Err("live growth must publish generation 2 and audit six actions".into());
+        }
+        // The six fixture outputs include two moved bundles and four
+        // stationary outputs. Additional CAS rows need not be Bazel outputs.
+        let known_moved = MOVED.len() as u64;
+        let stationary = OUTPUTS.len() as u64 - known_moved;
+        // Each source union has at most three times the per-owner default
+        // quota, even if the owners have different entries after a failure.
+        if !(known_moved..=OWNER_OBJECT_CAP).contains(&moved)
+            || !(moved + stationary..=6 * OWNER_OBJECT_CAP).contains(&scanned)
+        {
+            return Err("invalid live growth scanned or moved count".into());
+        }
+        // The destinations start empty and this fixture performs no writes
+        // during growth. Every moved digest requires three owner copies.
+        if writes != 3 * moved {
+            return Err("live growth must write exactly three copies of every moved object".into());
+        }
+        let extra = moved - known_moved;
+        if !(MOVED_BYTES + extra..=MOVED_BYTES + extra * OWNER_BLOB_LIMIT).contains(&bytes) {
+            return Err("invalid live growth logical byte total".into());
+        }
+        self.verify_placement(inspect_stdout)
+    }
+
+    fn verify_placement(&self, inspect_stdout: &str) -> Result<()> {
+        bound(inspect_stdout.len(), "cluster inspection")?;
         let mut expected = vec!["generation=2".to_owned()];
         for (i, [a, b, c]) in self.owners.as_chunks::<3>().0.iter().enumerate() {
             let weight = if i == 2 { 2 } else { 1 };
@@ -146,6 +188,67 @@ impl Layout {
             }
         }
         Ok(())
+    }
+}
+
+struct LiveSummary {
+    generation: u64,
+    scanned: u64,
+    moved: u64,
+    bytes: u64,
+    writes: u64,
+    actions: u64,
+}
+
+fn live_summary(stdout: &str) -> Result<LiveSummary> {
+    const FIELDS: [&str; 6] = [
+        "generation",
+        "scanned",
+        "moved",
+        "bytes",
+        "writes",
+        "actions",
+    ];
+    bound(stdout.len(), "live growth summary")?;
+    let line = stdout.trim();
+    if line.lines().count() != 1 {
+        return Err("expected one live growth summary line".into());
+    }
+    let mut counts = [None; FIELDS.len()];
+    for field in line.split_ascii_whitespace() {
+        let (key, value) = field
+            .split_once('=')
+            .ok_or("malformed live growth summary field")?;
+        let slot = FIELDS
+            .iter()
+            .position(|&name| name == key)
+            .ok_or_else(|| format!("unknown live growth field {key}"))?;
+        let value = value
+            .parse::<u64>()
+            .ok()
+            .filter(|_| value.bytes().all(|byte| byte.is_ascii_digit()))
+            .ok_or_else(|| format!("invalid live growth count {key}"))?;
+        if counts[slot].replace(value).is_some() {
+            return Err(format!("duplicate live growth field {key}"));
+        }
+    }
+    match counts {
+        [
+            Some(generation),
+            Some(scanned),
+            Some(moved),
+            Some(bytes),
+            Some(writes),
+            Some(actions),
+        ] => Ok(LiveSummary {
+            generation,
+            scanned,
+            moved,
+            bytes,
+            writes,
+            actions,
+        }),
+        _ => Err("missing live growth summary field".into()),
     }
 }
 
