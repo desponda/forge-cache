@@ -3,7 +3,6 @@ use crate::frontend::{
     Frontend,
     cluster::{action_pin, connect_owner, repair_status},
 };
-use std::fs;
 use tokio::net::TcpSocket;
 
 fn reserve() -> TcpSocket {
@@ -18,8 +17,15 @@ struct Fixture {
     root: Dir,
 }
 
+#[derive(Clone, Copy)]
+enum Staged {
+    IntentOnly,
+    EnvelopeOnly,
+    Both,
+}
+
 impl Fixture {
-    fn stage(fence_membership: bool) -> Self {
+    fn stage(staged: Staged) -> Self {
         let root = Dir::new();
         let owners = [reserve(), reserve(), reserve()];
         let base = [owners
@@ -75,40 +81,41 @@ impl Fixture {
         });
         drop(ready);
 
-        let guard = live::exclusive(&root.0).expect("an idle edge holds no lease");
+        let guard = PlacementLease::acquire(&root.0).expect("an idle edge holds no lease");
         assert!(live::Follower::open(&root.0).unwrap().1.is_none());
         let intent = ReplacementIntent {
             id: 1,
             plan: members.replacement_plan(&base, 0, 0, CANDIDATE).unwrap(),
         };
-        if fence_membership {
-            // A test-only stand-in for an authority-only membership format.
-            // The covered edge must refuse it even before attempting a pin
-            // handshake. This is not an encoding for authority recovery.
-            let path = root.0.join("members.v1");
-            let stage = root.0.join("test-envelope");
-            let mut framed = b"forge-test-authority-only\0".to_vec();
-            framed.extend_from_slice(&fs::read(&path).unwrap());
-            fs::write(&stage, framed).unwrap();
-            fs::rename(stage, path).unwrap();
+        let enveloped = !matches!(staged, Staged::IntentOnly);
+        if enveloped {
+            guard.publish(&base, intent).unwrap();
+            assert!(Members::snapshot(&root.0, &base).is_err());
         }
-        store.begin_replacement(intent).unwrap();
+        let persisted = !matches!(staged, Staged::EnvelopeOnly);
+        if persisted {
+            store.begin_replacement(intent).unwrap();
+        }
         let [retired, _, _] = owners;
         let candidate = retired.listen(1).unwrap();
-        // Model authority process loss after intent persistence. Reopen only
-        // the database to prove the record survived, without reopening RPCs.
+        // Model a lost authority before or after the index commit.
+        // Inspect durable state without restarting its RPC listener.
         drop((store, guard));
         let recovered = Store::open_existing(&root.0, 4096, 32, 32).unwrap();
+        let guard = PlacementLease::acquire(&root.0).unwrap();
+        assert_eq!(
+            guard.load(&base).unwrap().intent(),
+            enveloped.then_some(intent)
+        );
         assert_eq!(
             recovered
                 .replacement_state()
                 .unwrap()
                 .active
-                .unwrap()
-                .intent,
-            intent
+                .map(|record| record.intent),
+            persisted.then_some(intent)
         );
-        drop(recovered);
+        drop((recovered, guard));
         Self {
             edge,
             candidate,
@@ -131,7 +138,7 @@ async fn persisted_intent_and_released_flock_leave_the_idle_edge_routable() {
         edge,
         candidate,
         root,
-    } = Fixture::stage(false);
+    } = Fixture::stage(Staged::IntentOnly);
     let result = timeout(Duration::from_secs(3), async {
         tokio::select! {
             reply = edge.read(request()) => {
@@ -148,23 +155,25 @@ async fn persisted_intent_and_released_flock_leave_the_idle_edge_routable() {
 
 #[tokio::test]
 async fn authority_only_membership_blocks_the_same_cached_edge_before_dispatch() {
-    let Fixture {
-        edge,
-        candidate,
-        root,
-    } = Fixture::stage(true);
-    let error = timeout(Duration::from_secs(3), async {
-        tokio::select! {
-            reply = edge.read(request()) => reply.err().expect("staged membership must reject the read"),
-            _ = candidate.accept() => panic!("stale edge reached the candidate port"),
-        }
-    }).await.expect("the cached edge must reject without waiting for an owner");
-    assert_eq!(error.code(), Code::Unavailable);
-    assert_eq!(error.message(), "edge membership changed unexpectedly");
-    std::future::poll_fn(|cx| {
-        assert!(candidate.poll_accept(cx).is_pending());
-        Poll::Ready(())
-    })
-    .await;
-    drop((edge, candidate, root));
+    for staged in [Staged::EnvelopeOnly, Staged::Both] {
+        let Fixture {
+            edge,
+            candidate,
+            root,
+        } = Fixture::stage(staged);
+        let error = timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                reply = edge.read(request()) => reply.err().expect("staged membership must reject the read"),
+                _ = candidate.accept() => panic!("stale edge reached the candidate port"),
+            }
+        }).await.expect("the cached edge must reject without waiting for an owner");
+        assert_eq!(error.code(), Code::Unavailable);
+        assert_eq!(error.message(), "edge membership changed unexpectedly");
+        std::future::poll_fn(|cx| {
+            assert!(candidate.poll_accept(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop((edge, candidate, root));
+    }
 }

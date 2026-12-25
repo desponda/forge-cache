@@ -1156,14 +1156,18 @@ second missing-port probe.
 Run the replacement intent and restart fixtures separately from the online
 preflight. The storage tests inject failures before and after index sync and
 require a whole receipt revision with repair tickets preserved. The authority
-tests check publication from the exact prepared membership, reject a partial
-file, and refuse to serve a predecessor without a masked route.
+tests check publication from the exact prepared membership, reconstruct an
+intent after the envelope and before the index commit, and refuse missing,
+torn or mismatched predecessor envelopes. Envelope tests cut file and
+directory sync and prove that an exact retry repeats both barriers. The idle
+edge fixture compares an intent-only control with the real envelope before
+and after the index commit using a reserved loopback owner port.
 
 ```sh
 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
   --lib store::placement::replacement
 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
-  --bin forge-service replacement::authority
+  --bin forge-service frontend::cluster::replacement
 ```
 
 For a fresh cluster, start all owners before the router. To upgrade a known port-only cluster, stop the router and upgrade all owners together. Inspect each store and confirm the original port assignments. With every owner running, execute the following once from the repository root.

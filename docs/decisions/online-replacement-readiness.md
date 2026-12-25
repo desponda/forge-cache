@@ -66,8 +66,9 @@ that a volume is permanently fenced or identify a byte-for-byte clone.
    and disables its automatic restart. The authority checks the expected
    generation, the absent listener and both pinned survivors. Reserve one
    placement attempt through the existing coordinator and placement fence.
-   Persist the plan in the action store, then install a route that skips the
-   retired slot on every path. Keep this omission specific to that slot. Drain earlier
+   Publish and sync the authority-only predecessor envelope, persist its
+   exact plan in the action store, then install a route that skips the retired
+   slot on every path. Keep this omission specific to that slot. Drain earlier
    readers, foreground writers and repair workers that could still contact it
    before allowing the candidate to bind. Drain guards follow admitted work
    through cancellation and blocking commits. Keep the original volume intact.
@@ -167,8 +168,9 @@ authority and offline tools before they can mutate a staged store.
 
 | Durable state | Recovery and allowed admission |
 | --- | --- |
-| Active `g`, no intent | Ordinary pinned routing. A missing original owner uses the configured two-ack path with durable debt. |
-| Masked `g`, exact candidate intent, no prepared successor | Restore the mask before serving. The candidate can resume only with its recorded identity and the bridge reinstalled before a fresh walk from `start`. Abort can leave the masked two-ack route serving while the candidate process or volume is removed by the operator. |
+| Active `g`, canonical membership, no intent | Ordinary pinned routing. A missing original owner uses the configured two-ack path with durable debt. |
+| Predecessor envelope for `g`, no intent | Strict reopen may record the exact envelope intent after checking the current receipt, operation ID and growth exclusion. Then restore the mask. |
+| Masked `g`, matching envelope and candidate intent, no prepared successor | Restore the mask before serving. The candidate can resume only with its recorded identity and the bridge reinstalled before a fresh walk from `start`. Abort can leave the masked two-ack route serving while the candidate process or volume is removed by the operator. |
 | Masked `g`, abandoned attempt | Persist invalidation before resuming old-only admissions. A staged volume remains associated with its failed attempt. Clear the mask only after fencing that candidate endpoint and confirming the original pinned owner, or begin a newly fenced attempt. |
 | Prepared `g → g + 1`, membership still `g` | Retire the stale prepare before admitting old-only writes. Retain the mask and restart the scan if resuming copying. A resumed attempt cannot use the old audit or cursor as certification. |
 | Prepared `g → g + 1`, membership exactly `g + 1` | Strict reopen can finalize only that successor. Atomically clear its intent and record resolution with the new receipt. Retain debt for verification under the new pins. A temporarily absent successor follows the ordinary two-ack outage rules. |
@@ -267,9 +269,10 @@ narrow that fence to the affected group after it carries the group proof into
 the retirement transaction.
 
 Strict two-ack reopen can finalize the exact prepared successor after
-validating its pins and placement. On the predecessor it can serve a masked
-route with RAM and edge repair disabled. Startup drains shared placement
-leases for up to one second, rechecks the layout and membership under the
+validating its pins and placement. An exact authority-only predecessor
+envelope can resume the masked route with RAM and edge repair disabled.
+Startup drains shared placement leases for up to one second, rechecks the
+layout and membership under the
 exclusive lock and holds that lock through process shutdown. The retired slot
 has no outbound channel. Successful presence and upload status checks require
 both survivors. New writes require both acknowledgements and durable repair
@@ -278,10 +281,10 @@ QueryWriteStatus retains the local two-ack rule that a two-copy observation
 without a repair ticket requires upload retry. Growth and the repair worker
 are suspended while the mask is active. Existing debt remains durable.
 
-Only the forwarding profile is supported. The placement lock prevents direct
-edges from taking new read leases while the masked authority runs. Keep direct
-edges stopped throughout the operation, including any authority outage when
-the process releases the lock. The online coordinator still needs to drain
+The first profile uses ordinary forwarding frontends. The placement lock
+blocks new direct read leases while the authority runs and the envelope
+fences direct readers after that lock is released. The online coordinator
+still needs to drain
 existing authority route snapshots and their transports before admitting a
 candidate, install the verified successor write bridge, copy and audit the
 complete closure and publish the exact successor. There is no operator
@@ -306,24 +309,27 @@ redb intent therefore cannot establish the required transport fence.
 [Lease selection](../../native/service/src/frontend/cluster/live/follow.rs) ·
 [Loopback witness](../../native/service/src/frontend/cluster/replacement/mask_tests/stale_edge.rs)
 
-Before exposing a start command, establish a fence visible to both cached
-and newly starting direct readers. One candidate is a versioned,
-authority-only envelope in `members.v1` that retains the exact canonical
-predecessor bytes and binds the operation ID and replacement pins. Publish it
-by sync and rename under the existing placement lock, then sync the directory
-before committing the intent. Existing edge readers see a changed file and
-reject the unsupported format before trying the cached serving confirmation.
-Keep `placement.v1` and its lock inode unchanged. Preserve the exact predecessor
-receipt and compare it to the embedded bytes on recovery.
+The versioned authority-only envelope in `members.v1` retains the canonical
+predecessor bytes and binds the operation ID, predecessor receipt,
+replacement slot, candidate pin and successor fingerprint. The publisher
+syncs the file before rename and syncs the directory afterward under the
+exclusive placement lease. It must finish both before committing the index
+intent. An exact retry repeats both syncs. The lease leaves `placement.v1`
+and its lock inode in place. Cached edges see a changed member file and
+reject the unsupported format before consulting their serving confirmation.
+New edges also reject it.
 
-Strict reopen must handle interruption after the envelope is durable but
-before the intent commits. Resume only the exact request when the predecessor
-receipt still matches and the growth prepare is absent. An unreadable or
-mismatched envelope stops admission. Once both records exist, reopen the
-masked route and retain repair debt. Use the same exclusive placement lock
-and coordinator exclusion for both operations. The index already rejects a
-replacement while a growth prepare exists and rejects a growth prepare while
-a replacement intent is active.
+Strict reopen syncs and revalidates the envelope under the exclusive lease
+before consulting its operation record. With an envelope and no active
+intent, the index can begin the exact recorded operation if its current
+receipt and next operation ID match and no growth preparation is pending.
+A matching active record restores the mask and retains all repair debt.
+A prepared record with the envelope still in place becomes abandoned before
+masked service resumes. A canonical predecessor with active intent, a stale
+or conflicting envelope and an envelope for a resolved operation all refuse
+startup. The exact prepared successor in canonical format can still finalize
+after publication. An unreadable committed file refuses startup even when
+the staging file is intact.
 
 The running authority also needs a retirement gate shared by old route
 snapshots and their owner transports. Stop new connections for that owner
@@ -335,8 +341,9 @@ durability boundary, a cached edge during the entire outage, and a held old
 connection before enabling candidate startup.
 
 The Linux witnesses use the `stale_edge` test filter on the command above.
-One exercises the current files and requires the obsolete connection to
-reach a reserved loopback port. The other substitutes a test-only
-authority envelope and requires refusal before that port receives a
-connection. They cover the edge admission boundary. Durable format recovery
-and running authority drain still need implementation and fault tests.
+The intent-only control allows the obsolete connection to reach a reserved
+loopback port. The real envelope requires refusal both before and after the
+index intent commits. The envelope unit fixtures inject sync errors on both
+sides of rename and check recovery and refusal. These are file-state and
+process-loss checks. Host power interruption and the running authority
+transport drain still need separate fault trials.

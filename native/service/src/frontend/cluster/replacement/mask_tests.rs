@@ -1,5 +1,5 @@
 use super::super::{Authority, Cluster, Placement, Ports, bind_layout, live, rotation};
-use super::{Members, reopen_authority};
+use super::{Members, PlacementLease, reopen_authority};
 use crate::{
     Cache, ContentAddressableStorage, ContentAddressableStorageServer, Store, api,
     cas_dir::Dir,
@@ -11,7 +11,6 @@ use crate::{
     },
 };
 use forge_service::store::ReplacementIntent;
-use prost::bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::{net::Ipv4Addr, sync::Arc, task::Poll, time::Duration};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinSet, time::timeout};
@@ -67,7 +66,7 @@ impl Blob {
                 digest_function: 1,
                 requests: vec![api::batch_update_blobs_request::Request {
                     digest: Some(self.digest()),
-                    data: Bytes::from_static(self.data),
+                    data: self.data.to_vec(),
                     compressor: 0,
                 }],
                 ..Default::default()
@@ -164,10 +163,13 @@ async fn exercise(masked: usize, parallel: bool) {
             .replacement_plan(&base, 0, masked as u8, CANDIDATE)
             .unwrap(),
     };
+    let lease = PlacementLease::acquire(&dir.0).unwrap();
+    lease.publish(&base, intent).unwrap();
     store.begin_replacement(intent).unwrap();
-    drop(store);
+    drop((store, lease));
+    let lease = PlacementLease::acquire(&dir.0).unwrap();
     let mut store = Store::open_existing(&dir.0, 4096, 32, 32).unwrap();
-    let record = reopen_authority(&mut store, &members, &base, true, true)
+    let record = reopen_authority(&mut store, &lease.load(&base).unwrap(), &base, true, true)
         .unwrap()
         .unwrap();
     assert_eq!(record.intent, intent);
@@ -254,7 +256,7 @@ async fn exercise(masked: usize, parallel: bool) {
             resource_name: format!("uploads/test/{}", streamed.resource()),
             write_offset: 0,
             finish_write: true,
-            data: Bytes::from_static(streamed.data),
+            data: streamed.data.to_vec(),
         }]))
         .await
         .unwrap()

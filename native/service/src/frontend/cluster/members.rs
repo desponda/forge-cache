@@ -4,6 +4,7 @@ use super::{
     Frontend, Ports, connect, connect_masked, layout, manifest, placement::Placement, read_layout,
 };
 use crate::{api, frontend::CapabilitiesClient, incoming};
+use rustix::fs::{Mode, OFlags, open};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
@@ -18,7 +19,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const FILE: &str = "members.v1";
 const MAGIC: &[u8] = b"forge-members-v1\0";
 const GROWN: &[u8] = b"forge-members-v2\0";
-const MAX_BYTES: usize = 1024;
+pub(super) const MAX_BYTES: usize = 1024;
 
 pub(super) fn lock(dir: &Path, shared: bool) -> Result<File> {
     let path = dir.join("placement.v1");
@@ -34,7 +35,7 @@ pub(super) fn lock(dir: &Path, shared: bool) -> Result<File> {
     Ok(f)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Members {
     pub(super) ids: Vec<[u8; 32]>,
     pub(super) generation: u64,
@@ -217,15 +218,7 @@ impl Members {
     }
 
     fn read(dir: &Path, base: &[Ports]) -> Result<(Self, File)> {
-        let path = dir.join(FILE);
-        if !path.symlink_metadata()?.is_file() {
-            return Err("invalid members file".into());
-        }
-        let file = File::open(path)?;
-        let mut bytes = Vec::new();
-        (&file)
-            .take((MAX_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)?;
+        let (bytes, file) = read_bytes(dir, MAX_BYTES)?;
         let members = Self::decode(&bytes, base)?;
         Ok((members, file))
     }
@@ -243,17 +236,7 @@ impl Members {
         sync: impl Fn(&File) -> std::io::Result<()>,
     ) -> Result<()> {
         let bytes = self.encode(ports)?;
-        let staging = dir.join("members.pending");
-        match fs::remove_file(&staging) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
-        let mut file = File::create_new(&staging)?;
-        file.write_all(&bytes)?;
-        sync(&file)?;
-        fs::rename(staging, dir.join(FILE))?;
-        sync(&File::open(dir)?)?;
-        Ok(())
+        Ok(publish_bytes(dir, &bytes, sync)?)
     }
 
     pub(super) fn connect(&self, base: &[Ports]) -> Result<Vec<[Frontend; 3]>> {
@@ -271,6 +254,41 @@ impl Members {
         }
         Ok(peers)
     }
+}
+
+pub(super) fn read_bytes(dir: &Path, limit: usize) -> Result<(Vec<u8>, File)> {
+    let file = File::from(open(
+        dir.join(FILE),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    if !file.metadata()?.is_file() {
+        return Err("invalid members file".into());
+    }
+    let mut bytes = Vec::new();
+    (&file).take((limit + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err("invalid membership length".into());
+    }
+    Ok((bytes, file))
+}
+
+/// Caller holds the exclusive placement lease and has validated the bytes.
+pub(super) fn publish_bytes(
+    dir: &Path,
+    bytes: &[u8],
+    sync: impl Fn(&File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let staging = dir.join("members.pending");
+    match fs::remove_file(&staging) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut file = File::create_new(&staging)?;
+    file.write_all(bytes)?;
+    sync(&file)?;
+    fs::rename(staging, dir.join(FILE))?;
+    sync(&File::open(dir)?)
 }
 
 // Existing authorities only read the placement. Their exclusive database

@@ -342,7 +342,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     let check_ports =
         |groups: &[Ports], authority| check_ports(groups, authority, address.port(), metrics_port);
     let mut lease = None;
-    let (ports, membership, mut guard, authority_port) = match role {
+    let (ports, snapshot, mut guard, authority_port) = match role {
         Role::Authority(Layout::Exact(groups)) if !require_existing => {
             let requested = layout(groups, address.port())?;
             check_ports(&requested, address.port())?;
@@ -359,14 +359,14 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
             if membership.ports(&ports)? != requested {
                 return Err("cluster groups differ from committed membership".into());
             }
-            (ports, membership, Some(guard), address.port())
+            (ports, membership.into(), Some(guard), address.port())
         }
         Role::Authority(groups) => {
             let guard = members::lock(root, true)?;
             let ports = read_layout(dir)?;
             guard.sync_all()?;
-            let membership = members::Members::load(root, &ports)?;
-            let committed = membership.ports(&ports)?;
+            let snapshot = replacement::AuthorityMembership::load(root, &ports)?;
+            let committed = snapshot.members().ports(&ports)?;
             check_ports(&committed, address.port())?;
             #[cfg(feature = "guest-lab")]
             crate::guest::validate(&committed)?;
@@ -383,7 +383,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
                 }
                 _ => {}
             }
-            (ports, membership, Some(guard), address.port())
+            (ports, snapshot, Some(guard), address.port())
         }
         Role::Edge(authority) | Role::Following(authority) => {
             if following && edge_repair {
@@ -407,49 +407,53 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
             let ports = read_layout(dir)?;
             let membership = members::Members::snapshot(root, &ports)?;
             check_ports(&membership.ports(&ports)?, authority)?;
-            (ports, membership, guard, authority)
+            (ports, membership.into(), guard, authority)
         }
     };
+    let membership = snapshot.members();
     let placement = membership
         .placements(&ports)?
         .pop()
         .ok_or("missing placement")?;
-    let pin = action_pin(root, &ports, &membership, authority_port)?;
+    let pin = action_pin(root, &ports, membership, authority_port)?;
     let follower_pin = if !edge_repair && !matches!(role, Role::Edge(_)) {
         Some(live::follower_pin(
             root,
             authority_port,
             tolerate_one,
-            &membership,
+            membership,
         )?)
     } else {
         None
     };
     let replacement_profile = tolerate_one && !edge_repair && ram.is_none();
-    let (store, masked) = if matches!(role, Role::Authority(_)) {
+    let (store, masked, _replacement_lease) = if matches!(role, Role::Authority(_)) {
         let mut store = crate::open_local_store_mode(dir, require_existing)?;
-        if require_existing && replacement_profile && store.replacement_state()?.active.is_some() {
+        let lease = if require_existing
+            && replacement_profile
+            && (snapshot.intent().is_some() || store.replacement_state()?.active.is_some())
+        {
             // The database lock excludes another authority. Drain direct edge
             // placement leases and validate again across the lock change.
             drop(guard.take());
-            guard = Some(live::exclusive(root)?);
-            if read_layout(dir)? != ports
-                || members::Members::snapshot(root, &ports)?.fingerprint(&ports)?
-                    != membership.fingerprint(&ports)?
-            {
+            let lease = replacement::PlacementLease::acquire(root)?;
+            if lease.load(&ports)? != snapshot {
                 return Err("replacement membership changed during placement drain".into());
             }
-        }
+            Some(lease)
+        } else {
+            None
+        };
         let masked = replacement::reopen_authority(
             &mut store,
-            &membership,
+            &snapshot,
             &ports,
             require_existing,
             replacement_profile,
         )?;
-        (Some(store), masked)
+        (Some(store), masked, lease.filter(|_| masked.is_some()))
     } else {
-        (None, None)
+        (None, None, None)
     };
     let slot = masked.map(|record| {
         let plan = record.intent.plan;
@@ -531,7 +535,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     let routes = live::Router::new(live::Route {
         cluster: router.clone(),
         generation: membership.generation,
-        fingerprint: repair_status::fingerprint(&membership, &ports)?,
+        fingerprint: repair_status::fingerprint(membership, &ports)?,
         action_pin: pin,
         follower_pin,
         follower: lease.map(|index| {

@@ -1,6 +1,9 @@
 use super::*;
-use crate::cas_dir::Dir;
-use forge_service::store::{ReplacementIntent, ReplacementPhase};
+use crate::{
+    cas_dir::Dir,
+    frontend::cluster::{bind_layout, replacement::PlacementLease},
+};
+use forge_service::store::ReplacementIntent;
 use std::fs;
 
 const BASE: [Ports; 1] = [[9101, 9102, 9103]];
@@ -16,7 +19,9 @@ fn members() -> Members {
     }
 }
 
-fn staged(dir: &Dir, old: &Members) -> (Store, ReplacementIntent) {
+fn enrolled(dir: &Dir, old: &Members) -> (Store, ReplacementIntent, PlacementLease) {
+    bind_layout(&dir.0, &BASE).unwrap();
+    let lease = PlacementLease::acquire(&dir.0).unwrap();
     old.publish(&dir.0, &BASE).unwrap();
     let mut store = Store::open(&dir.0, 4096, 16, 16).unwrap();
     old.accept(&BASE, &mut store).unwrap();
@@ -24,9 +29,15 @@ fn staged(dir: &Dir, old: &Members) -> (Store, ReplacementIntent) {
         id: 1,
         plan: old.replacement_plan(&BASE, 1, 1, CANDIDATE).unwrap(),
     };
-    store.begin_replacement(intent).unwrap();
     store.queue_repairs(&[TICKET]).unwrap();
-    (store, intent)
+    (store, intent, lease)
+}
+
+fn staged(dir: &Dir, old: &Members) -> (Store, ReplacementIntent, PlacementLease) {
+    let (mut store, intent, lease) = enrolled(dir, old);
+    lease.publish(&BASE, intent).unwrap();
+    store.begin_replacement(intent).unwrap();
+    (store, intent, lease)
 }
 
 #[test]
@@ -69,7 +80,7 @@ fn authority_replacement_plan_binds_the_same_slot_and_every_other_identity() {
 fn authority_replacement_refuses_partial_membership_then_finalizes_the_exact_successor() {
     let dir = Dir::new();
     let old = members();
-    let (mut store, intent) = staged(&dir, &old);
+    let (mut store, intent, lease) = staged(&dir, &old);
     let prepared = store.prepare_replacement(intent).unwrap();
     drop(store);
 
@@ -79,6 +90,7 @@ fn authority_replacement_refuses_partial_membership_then_finalizes_the_exact_suc
     let bytes = next.encode(&BASE).unwrap();
     fs::write(dir.0.join("members.v1"), &bytes[..bytes.len() - 1]).unwrap();
     assert!(Members::snapshot(&dir.0, &BASE).is_err());
+    assert!(lease.load(&BASE).is_err());
     let mut store = Store::open_existing(&dir.0, 4096, 16, 16).unwrap();
     assert_eq!(store.replacement_state().unwrap().active, Some(prepared));
     assert_eq!(
@@ -87,14 +99,14 @@ fn authority_replacement_refuses_partial_membership_then_finalizes_the_exact_suc
     );
 
     next.publish(&dir.0, &BASE).unwrap();
-    let next = Members::snapshot(&dir.0, &BASE).unwrap();
+    let next = lease.load(&BASE).unwrap();
     assert!(reopen_authority(&mut store, &next, &BASE, false, true).is_err());
     assert!(reopen_authority(&mut store, &next, &BASE, true, false).is_err());
     assert_eq!(store.replacement_state().unwrap().active, Some(prepared));
     reopen_authority(&mut store, &next, &BASE, true, true).unwrap();
     assert_eq!(store.placement_receipt().unwrap(), Some(intent.plan.next));
     assert_eq!(store.pending_repairs(None).unwrap(), [TICKET]);
-    assert!(reopen_authority(&mut store, &old, &BASE, true, true).is_err());
+    assert!(reopen_authority(&mut store, &old.into(), &BASE, true, true).is_err());
     drop(store);
 
     let mut store = Store::open_existing(&dir.0, 4096, 16, 16).unwrap();
@@ -109,13 +121,16 @@ fn authority_replacement_refuses_partial_membership_then_finalizes_the_exact_suc
 fn authority_replacement_reopens_neither_uncertified_successor_nor_unmasked_predecessor() {
     let dir = Dir::new();
     let old = members();
-    let (mut store, intent) = staged(&dir, &old);
+    let (mut store, intent, lease) = staged(&dir, &old);
     let mut next = old.clone();
     next.generation += 1;
     next.ids[4] = CANDIDATE;
+    let next = next.into();
     assert!(reopen_authority(&mut store, &next, &BASE, true, true).is_err());
-    store.prepare_replacement(intent).unwrap();
-    let published = Members::snapshot(&dir.0, &BASE).unwrap();
+    let prepared = store.prepare_replacement(intent).unwrap();
+    assert!(reopen_authority(&mut store, &old.into(), &BASE, true, true).is_err());
+    assert_eq!(store.replacement_state().unwrap().active, Some(prepared));
+    let published = lease.load(&BASE).unwrap();
     let masked = reopen_authority(&mut store, &published, &BASE, true, true)
         .unwrap()
         .unwrap();
@@ -134,7 +149,7 @@ fn authority_replacement_reopens_neither_uncertified_successor_nor_unmasked_pred
 fn replacement_mask_excludes_prepared_growth_in_both_orders() {
     let old = members();
     let dir = Dir::new();
-    let (mut store, intent) = staged(&dir, &old);
+    let (mut store, intent, _lease) = staged(&dir, &old);
     let current = intent.plan.current;
     let growth = (current.0 + 1, [99; 32]);
     assert!(store.prepare_placement(current, growth).is_err());
@@ -152,8 +167,8 @@ fn replacement_mask_excludes_prepared_growth_in_both_orders() {
 async fn replacement_mask_preserves_all_committed_pins_and_other_groups() {
     let dir = Dir::new();
     let old = members();
-    let (mut store, intent) = staged(&dir, &old);
-    let record = reopen_authority(&mut store, &old, &BASE, true, true)
+    let (mut store, intent, lease) = staged(&dir, &old);
+    let record = reopen_authority(&mut store, &lease.load(&BASE).unwrap(), &BASE, true, true)
         .unwrap()
         .unwrap();
     assert_eq!(record.intent, intent);
@@ -173,4 +188,87 @@ async fn replacement_mask_preserves_all_committed_pins_and_other_groups() {
         Ok(_) => panic!("masked transport provided an outbound channel"),
     };
     assert_eq!(error.code(), tonic::Code::Unavailable);
+}
+
+#[test]
+fn replacement_reopens_an_envelope_without_an_intent_only_in_the_exact_profile() {
+    let dir = Dir::new();
+    let (store, intent, lease) = enrolled(&dir, &members());
+    lease.publish(&BASE, intent).unwrap();
+    assert!(Members::snapshot(&dir.0, &BASE).is_err());
+    drop((store, lease));
+
+    let lease = PlacementLease::acquire(&dir.0).unwrap();
+    let snapshot = lease.load(&BASE).unwrap();
+    let mut store = Store::open_existing(&dir.0, 4096, 16, 16).unwrap();
+    assert!(reopen_authority(&mut store, &snapshot, &BASE, false, true).is_err());
+    assert!(reopen_authority(&mut store, &snapshot, &BASE, true, false).is_err());
+    assert!(store.replacement_state().unwrap().active.is_none());
+    let recovered = reopen_authority(&mut store, &snapshot, &BASE, true, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.intent, intent);
+    assert_eq!(recovered.phase, ReplacementPhase::Copying);
+    assert_eq!(
+        store.placement_receipt().unwrap(),
+        Some(intent.plan.current)
+    );
+    assert_eq!(store.pending_repairs(None).unwrap(), [TICKET]);
+    assert_eq!(
+        reopen_authority(&mut store, &snapshot, &BASE, true, true).unwrap(),
+        Some(recovered)
+    );
+}
+
+#[test]
+fn replacement_envelope_cannot_override_growth_or_an_existing_intent() {
+    let dir = Dir::new();
+    let old = members();
+    let (mut store, intent, lease) = enrolled(&dir, &old);
+    lease.publish(&BASE, intent).unwrap();
+    let snapshot = lease.load(&BASE).unwrap();
+    let growth = (intent.plan.next.0, [99; 32]);
+    store
+        .prepare_placement(intent.plan.current, growth)
+        .unwrap();
+    assert!(reopen_authority(&mut store, &snapshot, &BASE, true, true).is_err());
+    assert!(store.replacement_state().unwrap().active.is_none());
+    store
+        .resume_placement(intent.plan.current.0, intent.plan.current.1)
+        .unwrap();
+
+    let wrong = ReplacementIntent {
+        plan: old.replacement_plan(&BASE, 1, 1, [18; 32]).unwrap(),
+        ..intent
+    };
+    let record = store.begin_replacement(wrong).unwrap();
+    assert!(reopen_authority(&mut store, &snapshot, &BASE, true, true).is_err());
+    assert_eq!(store.replacement_state().unwrap().active, Some(record));
+    assert_eq!(store.pending_repairs(None).unwrap(), [TICKET]);
+}
+
+#[test]
+fn replacement_envelope_cannot_reopen_against_a_stale_or_resolved_receipt() {
+    let dir = Dir::new();
+    let (mut store, intent, lease) = enrolled(&dir, &members());
+    lease.publish(&BASE, intent).unwrap();
+    let snapshot = lease.load(&BASE).unwrap();
+    let record = store.begin_replacement(intent).unwrap();
+    store
+        .abandon_replacement(record.intent, intent.plan.current)
+        .unwrap();
+    let aborted = store
+        .resolve_abandoned_replacement(intent, intent.plan.current)
+        .unwrap();
+    assert!(reopen_authority(&mut store, &snapshot, &BASE, true, true).is_err());
+    assert_eq!(store.replacement_state().unwrap().last, Some(aborted));
+    assert!(store.replacement_state().unwrap().active.is_none());
+
+    let fresh = Dir::new();
+    let mut stale = Store::open(&fresh.0, 4096, 16, 16).unwrap();
+    stale
+        .accept_placement(intent.plan.current.0, [101; 32])
+        .unwrap();
+    assert!(reopen_authority(&mut stale, &snapshot, &BASE, true, true).is_err());
+    assert!(stale.replacement_state().unwrap().active.is_none());
 }

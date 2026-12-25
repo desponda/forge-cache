@@ -104,6 +104,12 @@ A [streaming router](ROUTER_MEMORY.md) hashes the full cold response while retai
 
 [Static cluster edges](EDGE.md#static-edges) share the placement lock through shutdown. A same-UID local status socket confirms an enrolled authority at startup. Action RPCs carry a pin binding directory device and inode, port, base placement, generation and ordered membership. Edges default to three CAS acknowledgements. [Opt-in degraded edges](decisions/0012-edge-repair.md) synchronously record missing copies at the existing authority. No edge keeps its own ledger. A stopped authority prevents action service, degraded confirmations and new edge starts.
 
+The [local replacement recovery format](decisions/online-replacement-readiness.md#gate-before-starting-replacement-on-a-running-authority)
+wraps the predecessor in an authority-only membership envelope. It keeps
+direct readers fenced across authority loss while strict two-ack reopen
+restores the exact operation and leaves the retired slot masked. Running
+replacement start and candidate admission still require a transport drain.
+
 The [live append protocol](decisions/0015-live-growth.md) switches per-RPC routing snapshots while retaining one action store and shared transport limits. While publication remains possible, a moving write must reach the entire new triple before the old group. In two-copy mode a transient destination failure can cancel publication and leave the existing group serving. [Background repair](decisions/0015-live-growth.md#degraded-writes-and-repair) follows generation changes and verifies its authority to retire debt under the publication lock. A bounded copy walk and action dependency audit run behind this write barrier. One durable pending receipt binds the prior layout to its exact successor. A strict restart can [follow the committed map](LIVE_GROWTH.md#restart-without-changing-the-command) without an operator changing the shard count during the rollout.
 
 The [background copy](LIVE_PACING.md) shares one rate budget across source groups. It yields while writers are active and can overlap two writes to distinct new owners using one verified payload. A saturated transfer or upload pool falls back to serial work with a bounded wait. Busy live inventory reads retry only the contended owner and keep the original cursor and deadline. Action dependencies retain the stricter transfer reserve. Neither pacing nor a partial write changes the publication barrier.

@@ -1,8 +1,10 @@
 //! Join the durable intent to the canonical membership read under the placement lock.
 
-use super::{Members, Result};
+use super::{AuthorityMembership, Members, Result};
 use crate::{Store, frontend::cluster::Ports};
-use forge_service::store::{ReplacementPlan, ReplacementRecord, ReplacementRecovery};
+use forge_service::store::{
+    ReplacementPhase, ReplacementPlan, ReplacementRecord, ReplacementRecovery,
+};
 
 impl Members {
     pub(in crate::frontend::cluster) fn replacement_plan(
@@ -69,31 +71,65 @@ impl Members {
     }
 }
 
+/// The caller loaded and synced this snapshot under the placement lease.
+/// An envelope or an active intent requires the exclusive lease.
 pub(in crate::frontend::cluster) fn reopen_authority(
     store: &mut Store,
-    membership: &Members,
+    snapshot: &AuthorityMembership,
     base: &[Ports],
     strict: bool,
     replacement_profile: bool,
 ) -> Result<Option<ReplacementRecord>> {
-    let Some(active) = store.replacement_state()?.active else {
+    let state = store.replacement_state()?;
+    let membership = snapshot.members();
+    let envelope = snapshot.intent();
+    if envelope.is_none() && state.active.is_none() {
         if strict {
             membership.require_receipt(base, store)?;
         } else {
             membership.accept(base, store)?;
         }
         return Ok(None);
-    };
+    }
     if !strict || !replacement_profile {
         return Err(
             "mirror replacement requires strict reopen of a two-ack local authority with RAM and edge repair disabled".into(),
         );
     }
+    if let Some(intent) = envelope {
+        match state.active {
+            Some(active) if active.intent == intent => (),
+            Some(_) => {
+                return Err("membership envelope differs from active replacement intent".into());
+            }
+            None => {
+                // The envelope became durable before the redb commit. The
+                // index checks the exact receipt, operation ID, and growth
+                // exclusion before creating a record. Never replay a
+                // terminal receipt into an active intent.
+                if state.last.is_some_and(|last| last.intent.id >= intent.id)
+                    || store.begin_replacement(intent)?.phase != ReplacementPhase::Copying
+                {
+                    return Err("membership envelope refers to a resolved replacement".into());
+                }
+            }
+        }
+        return match store.recover_replacement(intent.plan.current)? {
+            Some(ReplacementRecovery::Masked(record)) => Ok(Some(record)),
+            _ => Err("membership envelope did not recover a masked predecessor".into()),
+        };
+    }
+
+    let active = state.active.ok_or("missing replacement intent")?;
     let receipt = membership.replacement_receipt(base, active.intent.plan)?;
+    if receipt != active.intent.plan.next {
+        return Err(
+            "active replacement predecessor lacks the authority membership envelope".into(),
+        );
+    }
     match store.recover_replacement(receipt)? {
         Some(ReplacementRecovery::Published(_)) => Ok(None),
-        Some(ReplacementRecovery::Masked(record)) => Ok(Some(record)),
-        None => Err("mirror replacement disappeared during strict reopen".into()),
+        _ => Err("replacement successor did not finalize during strict reopen".into()),
     }
 }
 
