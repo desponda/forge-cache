@@ -1,7 +1,6 @@
 //! Match the client receipt to independent primary and standby relay samples.
 
-#[path = "../support/evidence_json.rs"]
-mod evidence_json;
+use super::evidence_json;
 
 use super::process::invalid;
 use serde_json::{Value, json};

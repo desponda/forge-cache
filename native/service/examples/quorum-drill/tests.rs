@@ -15,22 +15,18 @@ fn exact_positional_contract() {
         .0,
         ["./etcd", "bin/etcdctl", "path with spaces/forge", "./probe"].map(PathBuf::from)
     );
-    assert!(
-        !invocation(args(&["etcd", "etcdctl", "forge", "probe"]))
-            .unwrap()
-            .1
-    );
-    assert!(
-        invocation(args(&[
-            "etcd",
-            "etcdctl",
-            "forge",
-            "probe",
-            "--cold-recovery"
-        ]))
-        .unwrap()
-        .1
-    );
+    let base = ["etcd", "etcdctl", "forge", "probe"];
+    assert_eq!(invocation(args(&base)).unwrap().1, Mode::Basic);
+    for (flag, mode) in [
+        ("--cold-recovery", Mode::Cold),
+        ("--endpoint-failover", Mode::Endpoint),
+    ] {
+        let mut input = args(&base);
+        input.push(flag.into());
+        assert_eq!(invocation(input.clone()).unwrap().1, mode);
+        input.push("--endpoint-failover".into());
+        assert!(invocation(input).is_err());
+    }
     for bad in [
         vec![],
         vec!["etcd", "etcdctl", "forge"],

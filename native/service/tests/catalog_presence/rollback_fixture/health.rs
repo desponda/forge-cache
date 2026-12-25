@@ -1,5 +1,4 @@
 //! Run quorum-health against the rollback fixture's metadata ledger and owners.
-//! Register this module under catalog_presence/rollback_fixture.rs.
 
 use super::*;
 use serde_json::json;

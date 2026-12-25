@@ -317,8 +317,12 @@ impl Completed {
         self.job.error(self.status)
     }
 
-    pub fn success_stdout(mut self) -> Result<Vec<u8>> {
-        if !self.success() {
+    pub fn success_stdout(self) -> Result<Vec<u8>> {
+        self.stdout_for_exit(0)
+    }
+
+    pub fn stdout_for_exit(mut self, code: i32) -> Result<Vec<u8>> {
+        if self.status.code() != Some(code) {
             return Err(self.failure());
         }
         if self.job.stdout.truncated {

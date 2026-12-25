@@ -1,7 +1,17 @@
+#[path = "endpoint.rs"]
+mod endpoint;
+#[path = "endpoint_check.rs"]
+mod endpoint_check;
+#[path = "../support/evidence_json.rs"]
+mod evidence_json;
+#[path = "health_check.rs"]
+mod health_check;
 #[path = "probe.rs"]
 mod probe;
 #[path = "process.rs"]
 mod process;
+#[path = "relay.rs"]
+mod relay;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
@@ -19,7 +29,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const USAGE: &str = "quorum-drill ETCD ETCDCTL FORGE PROBE [--cold-recovery]";
+const USAGE: &str = "quorum-drill ETCD ETCDCTL FORGE PROBE [--cold-recovery|--endpoint-failover]";
 const RUN: Duration = Duration::from_secs(180);
 const COLD_RUN: Duration = Duration::from_secs(270);
 const READY: Duration = Duration::from_secs(15);
@@ -40,7 +50,14 @@ struct Tools {
     probe: PathBuf,
 }
 
-fn invocation(args: impl IntoIterator<Item = OsString>) -> Result<([PathBuf; 4], bool)> {
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Mode {
+    Basic,
+    Cold,
+    Endpoint,
+}
+
+fn invocation(args: impl IntoIterator<Item = OsString>) -> Result<([PathBuf; 4], Mode)> {
     let mut args = args.into_iter();
     let mut paths: [PathBuf; 4] = Default::default();
     for path in &mut paths {
@@ -52,12 +69,13 @@ fn invocation(args: impl IntoIterator<Item = OsString>) -> Result<([PathBuf; 4],
             return Err(invalid(USAGE));
         }
     }
-    let cold = match args.next() {
-        None => false,
-        Some(flag) if flag == "--cold-recovery" && args.next().is_none() => true,
-        Some(_) => return Err(invalid(USAGE)),
+    let mode = match (args.next(), args.next()) {
+        (None, None) => Mode::Basic,
+        (Some(flag), None) if flag == "--cold-recovery" => Mode::Cold,
+        (Some(flag), None) if flag == "--endpoint-failover" => Mode::Endpoint,
+        _ => return Err(invalid(USAGE)),
     };
-    Ok((paths, cold))
+    Ok((paths, mode))
 }
 
 impl Tools {
@@ -403,7 +421,7 @@ impl Drill<'_> {
         Ok(())
     }
 
-    fn exercise(&mut self, reservation: [[TcpListener; 2]; 3], cold: bool) -> Result<()> {
+    fn exercise(&mut self, reservation: [[TcpListener; 2]; 3], mode: Mode) -> Result<()> {
         for (index, pair) in reservation.into_iter().enumerate() {
             self.start_member(index, pair)?;
         }
@@ -423,11 +441,24 @@ impl Drill<'_> {
         self.fleet
             .command("forge quorum-init", init, COMMAND)?
             .require_success()?;
-        let original_config = cold.then(|| config_bytes(&self.config)).transpose()?;
+        let original_config = (mode != Mode::Basic)
+            .then(|| config_bytes(&self.config))
+            .transpose()?;
 
         let a = self.router(ROUTER_A, "router-a")?;
         let b = self.router(ROUTER_B, "router-b")?;
-        self.probe(Probe::Seed, ROUTER_A, a, 0, SEED_BATCH)?;
+        let a = if mode == Mode::Endpoint {
+            self.check_owners(owners, None)?;
+            self.probe(Probe::Seed, ROUTER_A, a, 0, 1)?;
+            self.switch_endpoint(a, b)?;
+            let replacement = self.router(ROUTER_A, "router-a-returned")?;
+            self.probe(Probe::Verify, ROUTER_A, replacement, 0, 2)?;
+            self.probe(Probe::Seed, ROUTER_A, replacement, 2, SEED_BATCH - 2)?;
+            replacement
+        } else {
+            self.probe(Probe::Seed, ROUTER_A, a, 0, SEED_BATCH)?;
+            a
+        };
         self.probe(Probe::Verify, ROUTER_B, b, 0, SEED_BATCH)?;
 
         self.fleet.stop(0)?;
@@ -456,6 +487,9 @@ impl Drill<'_> {
         self.probe(Probe::Verify, ROUTER_B, b, 0, ACKNOWLEDGED)?;
         self.fleet.stop(3)?;
         println!("fault owner=1 stopped");
+        if mode == Mode::Endpoint {
+            self.check_owners(owners, Some(0))?;
+        }
         self.probe(Probe::ReadOnly, ROUTER_A, a, 0, ACKNOWLEDGED)?;
         if let Some(config) = original_config {
             self.fleet.stop(4)?;
@@ -530,7 +564,8 @@ impl Drill<'_> {
 }
 
 pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<()> {
-    let (paths, cold) = invocation(args)?;
+    let (paths, mode) = invocation(args)?;
+    let cold = mode != Mode::Basic;
     let tools = Tools::resolve(paths)?;
     let root = Root::new()?;
     let (members, reservation) = bootstrap_members()?;
@@ -551,11 +586,15 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<()> {
         ],
         config: root.0.join("quorum.conf"),
     };
-    drill.exercise(reservation, cold)?;
+    drill.exercise(reservation, mode)?;
     drop(drill);
     fs::remove_dir_all(&root.0)?;
     let cold_result = if cold {
-        " cold_verified_per_router=24"
+        if mode == Mode::Endpoint {
+            " cold_verified_per_router=24 endpoint_failover=verified"
+        } else {
+            " cold_verified_per_router=24"
+        }
     } else {
         ""
     };

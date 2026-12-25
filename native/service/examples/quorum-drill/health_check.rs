@@ -1,7 +1,6 @@
 //! Check a single-group quorum health receipt against the drill's owner roster.
 
-#[path = "../support/evidence_json.rs"]
-mod evidence_json;
+use super::evidence_json;
 
 use super::{COMMAND, process::invalid};
 use serde_json::json;
