@@ -312,14 +312,48 @@ fn intersect(left: &Sample, right: &Sample) -> bool {
     left.start.max(right.start) < left.end.min(right.end)
 }
 
-fn overlap_count(samples: &[Sample], opposite: &[Sample]) -> usize {
+fn overlap_count(samples: &[Sample], opposite: &[Sample], successful_only: bool) -> usize {
     samples
         .iter()
-        .filter(|s| opposite.iter().any(|other| intersect(s, other)))
+        .filter(|s| {
+            (!successful_only || s.outcome.complete())
+                && opposite.iter().any(|other| {
+                    (!successful_only || other.outcome.complete()) && intersect(s, other)
+                })
+        })
         .count()
 }
 
-fn report(samples: &[Sample], overlaps: usize, corpus: &Corpus, seconds: f64) -> Value {
+fn traffic_passed(reads: &[Sample], writes: &[Sample]) -> bool {
+    overlap_count(reads, writes, true) > 0
+        && reads
+            .iter()
+            .chain(writes)
+            .all(|s| s.outcome.error.is_none())
+}
+
+fn success_metrics(
+    report: &mut Value,
+    samples: &[Sample],
+    corpus: &Corpus,
+    seconds: f64,
+    label: &str,
+) {
+    let calls = samples.iter().filter(|s| s.outcome.complete()).count();
+    let items: usize = samples
+        .iter()
+        .map(|s| s.outcome.acknowledged.count_ones() as usize)
+        .sum();
+    report[format!("{label}Calls")] = json!(calls);
+    report[format!("{label}Items")] = json!(items);
+    report[format!("{label}CallsPerSecond")] = json!(calls as f64 / seconds);
+    report[format!("{label}ItemsPerSecond")] = json!(items as f64 / seconds);
+    report[format!("{label}PayloadMiBPerSecond")] =
+        json!((items * corpus.bytes) as f64 / (1 << 20) as f64 / seconds);
+    report[format!("{label}LatencyMs")] = latency(samples.iter().filter(|s| s.outcome.complete()));
+}
+
+fn report(samples: &[Sample], opposite: &[Sample]) -> Value {
     let mut refusals = BTreeMap::new();
     let mut errors = BTreeMap::new();
     for sample in samples {
@@ -330,23 +364,33 @@ fn report(samples: &[Sample], overlaps: usize, corpus: &Corpus, seconds: f64) ->
             *errors.entry(reason).or_insert(0usize) += 1;
         }
     }
-    let verified_calls = samples.iter().filter(|s| s.outcome.complete()).count();
-    let verified_items: usize = samples
-        .iter()
-        .map(|s| s.outcome.acknowledged.count_ones() as usize)
-        .sum();
     json!({
-        "attemptedCalls": samples.len(), "verifiedCalls": verified_calls,
+        "attemptedCalls": samples.len(),
         "refusedCalls": samples.iter().filter(|s| !s.outcome.refusals.is_empty()).count(),
         "refusalReasons": refusals, "errorReasons": errors,
-        "callsOverlappingOtherTraffic": overlaps,
-        "verifiedItems": verified_items,
-        "verifiedCallsPerSecond": verified_calls as f64 / seconds,
-        "verifiedItemsPerSecond": verified_items as f64 / seconds,
-        "verifiedPayloadMiBPerSecond": (verified_items * corpus.bytes) as f64 / (1 << 20) as f64 / seconds,
+        "callsOverlappingOtherTraffic": overlap_count(samples, opposite, false),
+        "successfulCallsOverlappingOtherTraffic": overlap_count(samples, opposite, true),
         "attemptLatencyMs": latency(samples.iter()),
-        "verifiedLatencyMs": latency(samples.iter().filter(|s| s.outcome.complete())),
     })
+}
+
+fn write_report(
+    writes: &[Sample],
+    reads: &[Sample],
+    corpus: &Corpus,
+    seconds: f64,
+    readback: Result<usize>,
+) -> Value {
+    let mut report = report(writes, reads);
+    success_metrics(&mut report, writes, corpus, seconds, "acknowledged");
+    match readback {
+        Ok(items) => {
+            report["postWriteVerifiedItems"] = json!(items);
+            success_metrics(&mut report, writes, corpus, seconds, "verified");
+        }
+        Err(error) => report["postWriteError"] = json!(error.to_string()),
+    }
+    report
 }
 
 async fn readbacks(client: &mut Client, corpus: &Corpus, writes: &[Sample]) -> Result<usize> {
@@ -405,34 +449,21 @@ async fn phase(router: SocketAddrV4, quick: bool) -> Result<Value> {
     let seconds = clock.elapsed().as_secs_f64();
     let reads: Vec<_> = [r0, r1, r2, r3].into_iter().flatten().collect();
     let writes: Vec<_> = [w0, w1].into_iter().flatten().collect();
-    let read_overlap = overlap_count(&reads, &writes);
-    let write_overlap = overlap_count(&writes, &reads);
-    let passed = read_overlap > 0
-        && write_overlap > 0
-        && [&reads, &writes].into_iter().all(|samples| {
-            samples.iter().all(|s| s.outcome.error.is_none())
-                && samples.iter().any(|s| s.outcome.complete())
-        });
-    let mut result = json!({
+    let mut read_stats = report(&reads, &writes);
+    success_metrics(&mut read_stats, &reads, &corpus, seconds, "verified");
+    let readback = readbacks(&mut setup, &corpus, &writes).await;
+    let passed = readback.is_ok() && traffic_passed(&reads, &writes);
+    let write_stats = write_report(&writes, &reads, &corpus, seconds, readback);
+    Ok(json!({
         "workload": NAME, "traceSha256": corpus.fingerprint(), "quick": quick,
         "groups": GROUPS, "readClients": READERS, "writeClients": WRITERS,
         "callsPerClient": corpus.rounds, "blobBytes": corpus.bytes,
         "readItemsPerCall": READ_ITEMS, "writeItemsPerCall": WRITE_ITEMS,
-        "seconds": seconds,
-        "reads": report(&reads, read_overlap, &corpus, seconds),
-        "writes": report(&writes, write_overlap, &corpus, seconds),
-    });
-    match readbacks(&mut setup, &corpus, &writes).await {
-        Ok(items) => {
-            result["postWriteVerifiedItems"] = json!(items);
-            result["passed"] = json!(passed);
-        }
-        Err(error) => {
-            result["postWriteError"] = json!(error.to_string());
-            result["passed"] = json!(false);
-        }
-    }
-    Ok(result)
+        "seconds": seconds, "reads": read_stats, "writes": write_stats,
+        "postWriteVerifiedItems": write_stats["postWriteVerifiedItems"],
+        "postWriteError": write_stats["postWriteError"],
+        "passed": passed,
+    }))
 }
 
 pub(super) async fn run(router: SocketAddrV4, quick: bool) -> Result<Value> {
@@ -548,10 +579,81 @@ mod tests {
         let reads = [sample(0, 3), sample(3, 7), sample(7, 8)];
         let writes = [sample(1, 3), sample(5, 6)];
         assert!(!intersect(&reads[1], &writes[0]));
-        let corpus = Corpus::build(true).unwrap();
-        let result = report(&reads, overlap_count(&reads, &writes), &corpus, 0.008);
+        let result = report(&reads, &writes);
         assert_eq!(result["callsOverlappingOtherTraffic"], 2);
         assert_eq!(result["attemptLatencyMs"]["p50"], 3.0);
         assert_eq!(result["attemptLatencyMs"]["p99"], 4.0);
+    }
+    #[test]
+    fn overlapping_refusals_do_not_satisfy_the_mixed_gate() {
+        let sample = |start, end, refused| Sample {
+            lane: 0,
+            round: 0,
+            start: Duration::from_millis(start),
+            end: Duration::from_millis(end),
+            outcome: Outcome {
+                acknowledged: if refused { 0 } else { 0b1111 },
+                refusals: if refused {
+                    vec!["rpc ResourceExhausted".into()]
+                } else {
+                    vec![]
+                },
+                error: None,
+            },
+        };
+        let reads = [sample(0, 3, true), sample(3, 6, false)];
+        let mut writes = [sample(0, 3, false), sample(3, 6, true)];
+        assert_eq!(overlap_count(&reads, &writes, false), 2);
+        assert_eq!(overlap_count(&reads, &writes, true), 0);
+        assert!(!traffic_passed(&reads, &writes));
+
+        writes[1] = sample(4, 5, false);
+        assert_eq!(overlap_count(&reads, &writes, true), 1);
+        assert!(traffic_passed(&reads, &writes));
+    }
+
+    #[test]
+    fn failed_readback_preserves_acknowledgements_without_verified_write_metrics() {
+        let corpus = Corpus::build(true).unwrap();
+        let writes = [
+            Sample {
+                lane: 0,
+                round: 0,
+                start: Duration::ZERO,
+                end: Duration::from_millis(1),
+                outcome: Outcome {
+                    acknowledged: 0b1111,
+                    ..Default::default()
+                },
+            },
+            Sample {
+                lane: 1,
+                round: 0,
+                start: Duration::ZERO,
+                end: Duration::from_millis(2),
+                outcome: Outcome {
+                    acknowledged: 0b0111,
+                    refusals: vec!["item ResourceExhausted".into()],
+                    error: None,
+                },
+            },
+        ];
+        let failed = write_report(&writes, &[], &corpus, 2.0, Err("wrong payload".into()));
+        assert_eq!(failed["acknowledgedCalls"], 1);
+        assert_eq!(failed["acknowledgedItems"], 7);
+        assert_eq!(failed["acknowledgedItemsPerSecond"], 3.5);
+        assert_eq!(failed["postWriteError"], "wrong payload");
+        assert!(
+            failed
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|key| !key.starts_with("verified"))
+        );
+
+        let passed = write_report(&writes, &[], &corpus, 2.0, Ok(7));
+        assert_eq!(passed["postWriteVerifiedItems"], 7);
+        assert_eq!(passed["verifiedCalls"], 1);
+        assert_eq!(passed["verifiedItemsPerSecond"], 3.5);
     }
 }
