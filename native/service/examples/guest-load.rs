@@ -6,6 +6,7 @@
 //! 1 to check moved copies and `verify` on old owners to require full retention.
 //! With `guest-lab`, `verify-owner PORT FIRST COUNT` reads one owner on the
 //! first private triple from its corresponding router guest link.
+//! `singleton` measures separate warm read and duplicate write phases.
 #![forbid(unsafe_code)]
 
 #[path = "guest-load/audit_append.rs"]
@@ -14,6 +15,8 @@ mod audit_append;
 mod routing;
 #[path = "guest-load/scale.rs"]
 mod scale;
+#[path = "guest-load/singleton.rs"]
+mod singleton;
 
 mod codec {
     pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
@@ -88,7 +91,7 @@ impl OwnerLink {
     }
 }
 
-const USAGE: &str = "guest-load seed|verify PORT FIRST COUNT (PORT 1..=65535, COUNT 1..=1048576)\n       guest-load audit PORT FIRST COUNT GROUP GROUPS (zero-based GROUP, GROUPS 1, 2 or 4)\n       guest-load audit-append PORT FIRST COUNT GROUP WEIGHT (GROUP 0 or 1, WEIGHT 1..=256)\n       guest-load verify-moved PORT\n       guest-load scale seed|verify PORT FIRST COUNT CLIENTS (1..=4)\n       guest-load headroom --help\n       guest-load route --help";
+const USAGE: &str = "guest-load seed|verify PORT FIRST COUNT (PORT 1..=65535, COUNT 1..=1048576)\n       guest-load audit PORT FIRST COUNT GROUP GROUPS (zero-based GROUP, GROUPS 1, 2 or 4)\n       guest-load audit-append PORT FIRST COUNT GROUP WEIGHT (GROUP 0 or 1, WEIGHT 1..=256)\n       guest-load verify-moved PORT\n       guest-load scale seed|verify PORT FIRST COUNT CLIENTS (1..=4)\n       guest-load singleton PORT CALLS LANES (LANES 1 or 4)\n       guest-load headroom --help\n       guest-load route --help";
 const BLOB_BYTES: usize = 128 * 1024;
 const BATCH_ITEMS: usize = 16;
 const MAX_COUNT: u64 = 1 << 20;
@@ -188,6 +191,7 @@ fn verify_owner_options(args: &[&str]) -> Result<(Options, OwnerLink)> {
     Ok((options, link))
 }
 
+#[derive(Clone)]
 struct Blob {
     index: u64,
     digest_bytes: [u8; 32],
@@ -554,6 +558,8 @@ async fn main() -> std::process::ExitCode {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let result = if let ["scale", tail @ ..] = args.as_slice() {
         scale::run(tail).await
+    } else if let ["singleton", tail @ ..] = args.as_slice() {
+        singleton::run(tail).await
     } else if let ["headroom", tail @ ..] = args.as_slice() {
         scale::run_headroom(tail, source.next().is_some()).await
     } else if let ["verify-moved", tail @ ..] = args.as_slice() {

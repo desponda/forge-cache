@@ -53,6 +53,55 @@ two recorded aborts and a terminal
 local children have stopped. Require exit zero and retain the evidence
 directory. This mode reopens processes in one running kernel.
 
+## Pending destination loss on loopback
+
+Run `batch-first` or `stream-first` in a single disposable Linux guest
+with the [warm loopback setup](#warm-loopback-drill). Use a fresh guest and
+a separate, empty writable ext4 disk mounted at `/data` for each mode.
+Keep the previous disk and console when repeating a run. The runner refuses
+a populated `/data`.
+
+From the checkout, stage the matching guest-architecture Linux binaries
+and two scripts below in the private share that the launcher mounts
+read-only at `/host`. Set `FORGE` and `PROBE` to `forge-service` and
+`quorum-growth-probe` from the same checkout. Ordinary loopback builds
+suffice. Set `ETCD` and `ETCDCTL` to matching 3.7.5 executables, and
+`SHARE` to the existing staging directory.
+
+```sh
+growth=test/guest/quorum-growth
+install -m 0755 "$FORGE" "$SHARE/forge-service"
+install -m 0755 "$PROBE" "$SHARE/quorum-growth-probe"
+install -m 0755 "$ETCD" "$SHARE/etcd"
+install -m 0755 "$ETCDCTL" "$SHARE/etcdctl"
+install -m 0644 "$growth/run.sh" "$SHARE/growth.sh"
+install -m 0644 "$growth/pending-loss.sh" "$SHARE/pending-loss.sh"
+```
+
+Inside the guest, mount procfs, bring IPv4 loopback up, and mount the
+guest's fresh ext4 volume at `/data` if startup has not already done so.
+Use the same loopback port roster and deadline as the warm drill. Run
+one mode per guest. The first invocation uses a batch write to trigger
+the abort.
+
+```sh
+sh /host/growth.sh batch-first
+```
+
+On a separate fresh guest and disk, use the streaming trigger.
+
+```sh
+sh /host/growth.sh stream-first
+```
+
+If the initrd launches `sh /host/run.sh` without arguments, use a
+launcher wrapper at that path to run the selected command after guest
+setup. These modes source `/host/pending-loss.sh` and set
+`FORGE_MIRROR_ACKS=2` on their Forge catalog commands. The six owners,
+three voters and two routers all run inside the one guest. Require exit
+zero and preserve `/data/evidence`, the console, the source revision and
+binary hashes. [Expected receipts and recorded runs](../../../docs/QUORUM_DRILL.md#pending-destination-loss-and-retry)
+
 ## Ten-guest topology
 
 The host supplies ten independent ext4-formatted virtio disk images,
@@ -144,9 +193,10 @@ one 8 KiB limit including shutdown.
 
 ## Read the receipts
 
-In both modes the warm phase seeds IDs 0–159, starts the copier, and
-checks ID 44 on all three new owners while the same prepared CONFIG
-revision remains pending. It then kills the claimed worker and confirms
+The default warm loopback drill and the fresh ten-guest run each seed
+IDs 0–159, start the copier, and
+check ID 44 on all three new owners while the same prepared CONFIG
+revision remains pending. Each then kills the claimed worker and confirms
 its durable claim remains. The successor must claim a newer worker
 revision. Duplicate growth and stale takeover requests must fail.
 

@@ -3,7 +3,7 @@
 //! never a reason to publish an object.
 use super::{
     super::{Ports, live, members::Members, prefill::Pacer},
-    CONFIG, Catalog, Config, base_router, bootstrap, layout,
+    CONFIG, Catalog, Config, Role, base_router, bootstrap, layout,
     record::{self, Key},
     routes::Routes,
     routing::Epoch,
@@ -93,6 +93,44 @@ impl Coverage {
 }
 
 impl Catalog {
+    /// A foreground writer may abandon only the prepare that it routed
+    /// against. The installed epoch supplies immutable compare operands.
+    /// The catalog transaction and the subsequent read decide the outcome.
+    pub(in super::super) async fn abandon_pending(
+        &self,
+        revision: i64,
+    ) -> std::result::Result<Option<i64>, Status> {
+        if !self.base.two_copy || revision <= 0 {
+            return Ok(None);
+        }
+        let Some(before) = self.installed()? else {
+            return Ok(None);
+        };
+        if before.aborted_from == Some(revision) {
+            // Another request already observed this exact rollback. Confirm
+            // it is still authoritative without submitting a second change.
+            let latest = self.snapshot(&[]).await?.epoch;
+            return Ok(
+                (latest.revision == before.revision && latest.bytes == before.bytes)
+                    .then_some(latest.revision),
+            );
+        }
+        if before.revision != revision || before.routes.next.is_none() {
+            return Ok(None);
+        }
+        let after = before
+            .routes
+            .abort()
+            .map_err(|error| Status::failed_precondition(error.to_string()))?;
+        self.advance_if_confirmed(&before, &after, None)
+            .await
+            .map(|observed| observed.map(|epoch| epoch.revision))
+            .map_err(|error| match error.downcast::<Status>() {
+                Ok(status) => *status,
+                Err(error) => Status::failed_precondition(error.to_string()),
+            })
+    }
+
     /// Compare both the exact route bytes and the observed revision.
     /// A lost response allows observation of the requested state only.
     /// Never replay the mutation or interpret a different append as success.
@@ -102,6 +140,22 @@ impl Catalog {
         after: &Routes,
         worker: Option<Worker>,
     ) -> Result<Arc<Epoch>> {
+        self.advance_if_confirmed(before, after, worker)
+            .await?
+            .ok_or_else(|| {
+                "placement transition unconfirmed, inspect the current route and retry the same append"
+                    .into()
+            })
+    }
+
+    // None means the exact successor was not observed. A competing epoch
+    // can supersede even a committed mutation before the verification read.
+    async fn advance_if_confirmed(
+        &self,
+        before: &Epoch,
+        after: &Routes,
+        worker: Option<Worker>,
+    ) -> Result<Option<Arc<Epoch>>> {
         let bytes = after.encode(&self.base)?;
         let mut change = Txn {
             conditions: vec![
@@ -127,10 +181,7 @@ impl Catalog {
             return Err(e.clone().into());
         }
         let current = self.snapshot(&[]).await?.epoch;
-        if current.revision <= before.revision || current.bytes != bytes {
-            return Err("placement transition unconfirmed, inspect the current route and retry the same append".into());
-        }
-        Ok(current)
+        Ok((current.revision > before.revision && current.bytes == bytes).then_some(current))
     }
 }
 
@@ -191,8 +242,8 @@ async fn confirm_pins(base: &Config, members: &Members) -> Result<()> {
     Ok(())
 }
 
-async fn open(file: &str, copy_worker: bool) -> Result<Arc<Catalog>> {
-    let policy = super::policy(copy_worker)?;
+async fn open(file: &str, role: Role) -> Result<Arc<Catalog>> {
+    let policy = super::policy(role)?;
     let base = bootstrap(Path::new(file), &policy)?;
     #[cfg(feature = "guest-lab")]
     crate::guest::validate_catalog(base.endpoints, &base.groups)?;
@@ -203,7 +254,7 @@ async fn open(file: &str, copy_worker: bool) -> Result<Arc<Catalog>> {
 }
 
 pub(crate) async fn status(file: &str) -> Result<()> {
-    let catalog = open(file, false).await?;
+    let catalog = open(file, Role::Operator).await?;
     let (snapshot, pending_repairs) = catalog.repair_snapshot().await?;
     let epoch = &snapshot.epoch;
     let worker = catalog.worker_revision(epoch).await?;
@@ -251,8 +302,11 @@ pub(crate) async fn grow(
         weight,
         ports: layout(&[triple.to_string()], 0)?[0],
     };
-    let copy_worker = matches!(operation, Operation::Grow | Operation::Resume(_));
-    let catalog = open(file, copy_worker).await?;
+    let role = match operation {
+        Operation::Grow | Operation::Resume(_) => Role::CopyWorker,
+        Operation::Prepare | Operation::Abort(_) => Role::Operator,
+    };
+    let catalog = open(file, role).await?;
     // Cancellation does not require any destination to remain reachable.
     // Match the precise attempt even if a later one reuses the same ports.
     if let Operation::Abort(revision) = operation {
@@ -368,4 +422,85 @@ pub(crate) async fn grow(
         pending.generation, coverage.original, coverage.scanned
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod abandonment_tests {
+    use super::*;
+
+    fn catalog(two_copy: bool) -> Catalog {
+        Catalog::new(&Config {
+            cluster_id: 10,
+            member_ids: [1, 2, 3],
+            endpoints: [19201, 19202, 19203],
+            groups: vec![[19101, 19102, 19103]],
+            members: Members {
+                ids: vec![[1; 32], [2; 32], [3; 32]],
+                generation: 1,
+                added: vec![],
+            },
+            two_copy,
+        })
+        .unwrap()
+    }
+
+    fn install(catalog: &Catalog, routes: &Routes, revision: i64) {
+        catalog
+            .install(
+                Entry {
+                    key: CONFIG.to_vec(),
+                    value: routes.encode(&catalog.base).unwrap(),
+                    created: 1,
+                    revision,
+                    version: routes.version().unwrap(),
+                    lease: 0,
+                },
+                1,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn foreground_abort_refuses_ineligible_installed_epochs() {
+        for two_copy in [false, true] {
+            let catalog = catalog(two_copy);
+            assert_eq!(catalog.abandon_pending(1).await.unwrap(), None);
+            let active = Routes::decode(&catalog.base, &catalog.config, 0).unwrap();
+            install(&catalog, &active, 1);
+            assert_eq!(catalog.abandon_pending(1).await.unwrap(), None);
+
+            let pending = active
+                .begin(
+                    &catalog.base,
+                    [19104, 19105, 19106],
+                    [[4; 32], [5; 32], [6; 32]],
+                    1,
+                )
+                .unwrap();
+            install(&catalog, &pending, 5);
+            for other in [0, 1, 4, 6] {
+                assert_eq!(catalog.abandon_pending(other).await.unwrap(), None);
+            }
+            if !two_copy {
+                assert_eq!(catalog.abandon_pending(5).await.unwrap(), None);
+            }
+
+            let aborted = pending.abort().unwrap();
+            install(&catalog, &aborted, 8);
+            assert_eq!(catalog.abandon_pending(8).await.unwrap(), None);
+            let again = aborted
+                .begin(
+                    &catalog.base,
+                    [19104, 19105, 19106],
+                    [[4; 32], [5; 32], [6; 32]],
+                    1,
+                )
+                .unwrap();
+            install(&catalog, &again, 11);
+            assert_eq!(catalog.abandon_pending(5).await.unwrap(), None);
+            install(&catalog, &again.finish().unwrap(), 14);
+            assert_eq!(catalog.abandon_pending(11).await.unwrap(), None);
+            assert_eq!(catalog.abandon_pending(14).await.unwrap(), None);
+        }
+    }
 }

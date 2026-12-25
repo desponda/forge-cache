@@ -347,6 +347,7 @@ impl Fixture {
             early_fallback: false,
             local_verify: false,
             spool: None,
+            ram: None,
             proofs: Arc::default(),
             waves,
             rotation: Arc::new(rotation::Rotation::new(2)),

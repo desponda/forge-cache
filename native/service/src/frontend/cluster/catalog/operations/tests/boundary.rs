@@ -65,6 +65,7 @@ async fn router(dir: &std::path::Path, catalog: Catalog) -> (Cluster, JoinSet<()
         early_fallback: false,
         local_verify: false,
         spool: None,
+        ram: None,
         proofs: Arc::default(),
         waves: None,
         rotation: Arc::new(rotation::Rotation::new(1)),

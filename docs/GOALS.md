@@ -4,6 +4,20 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+Twelve [paired RAM comparisons](ROUTER_RAM.md#measurements) across three
+guest runs used two routing edges over six owners. At four clients,
+128 KiB reads rose from
+701 to 2,136 MiB/s. All 92,160 calls with warm RAM verified their bytes.
+At 16 clients the uncached edge refused 57,319 calls. Measure cold-path
+admission, mixed traffic, larger working sets and process RSS before
+changing defaults.
+
+In six [Linux ARM64 owner trials](ARM_OWNER.md), runtime CPU selection
+raised four-lane throughput from 5,475 to 9,431 warm reads/s and from
+2,021 to 5,672 duplicate uploads/s. Both builds verified each other's
+stored bytes and action results. The workload fits in page cache. Next
+measure a larger working set and isolate sync time on fresh uploads.
+
 The [shared catalog](QUORUM.md) supports independent routers during
 [online expansion](QUORUM_GROWTH.md). The seven-guest run recovered 24
 records after reboot and agreed on eight conflicting updates. A separate
@@ -15,12 +29,30 @@ were offline. All six tickets survived both router restarts. The owner
 returned first, all 27 copies verified with two voters, and a cold reboot
 preserved the nine objects and actions.
 
+In two [interrupted append trials](QUORUM_DRILL.md#pending-destination-loss-and-retry),
+a moving batch or stream upload restored the original route when a
+pending owner stopped. Each run verified 21 original copies after
+reopening the original stores and 21 destination copies after a live
+retry. Each used one guest on one host. Next interrupt a busy append
+across independent hosts, measuring refused writes, latency, orphan
+space, repair traffic and the time to restore full coverage.
+
 In three [paired growth trials](../test/guest/quorum-growth/vm/TRAFFIC.md#measured-transfer-cost)
 the copy worker used owner-local verification. Median control network traffic
 fell 42.6% with empty targets and 99.5% with existing copies. All 5,760
 postflight copies verified on one physical host. Next measure owner CPU,
-device reads and foreground tails under concurrent load, quantify duplicate
-repair reads across routers and test independent host loss during an append.
+device reads and foreground tails under concurrent load and test
+independent host loss during an append.
+
+A [two-router repair fixture](decisions/0021-repair-retry-order.md)
+tracked downloads across three sweeps per router of one 64 KiB ticket.
+Retrying the unavailable owner first capped healthy reads at two payloads
+for a middle-slot outage and four for a last-slot outage, down from six
+and twelve. The returning owner received one upload and had to pass
+readback before retirement. [Router metrics](QUORUM.md#loopback-router-metrics)
+report completed repairs, failures and deferrals. Next measure duplicate
+traffic and foreground latency across multiple pages while a backlog
+drains on persistent volumes.
 
 The final [Rust workload drivers](TOOLING.md#migration-inventory) cover
 allocation, restart, growth, rolling recovery, repair, reconciliation, scrub,
@@ -139,7 +171,7 @@ The [tail reuse tests](decisions/0005-offline-eviction.md#verification) cover pa
 | Retention | [Volatile library policy](VERIFICATION.md#volatile-retention-v5) reproduced v4 within a fixed scan budget. The [owner fixture](VERIFICATION.md#owner-retention) covers both policies with batch and ByteStream callers. | The [shared retention replay](VERIFICATION.md#shared-retention-v2) covers four shared prefixes and unequal action fanout. Measure read overhead, writer stalls and peak memory at the tracking limit. Compare on real build traces and measure the cost of ownership maintenance. Report useful hits, invalidations and stranded space with zero payload refresh or persistent recency writes on reads. |
 | Capacity | Partial quotas | Both roles [limit concurrent decodes and retained responses](VERIFICATION.md#rust-reapi-service). The frontend charges outstanding unary request bodies after early owner rejection. Both roles recover from eight stalled batch responses by closing the affected connection. Test mixed traffic on a shared connection during shutdown and owner stalls during outbound ByteStream reads. Measure sustained RSS across repeated cancellations. Include physical index, pinned revisions, abandoned tails, temporary bytes and memory. The server exits on an uncertain index commit. Extend [index](VERIFICATION.md#index-sync-failures) and [segment](VERIFICATION.md#segment-io-errors) fault tests to supervised recovery, power loss and real volume exhaustion. Measure restart time and reconcile admitted objects independently. |
 | [Frontend and storage](decisions/0006-frontend-storage.md) | Combined or two local frontends tested with one owner | The [transport tests](VERIFICATION.md#rust-reapi-service) cover stalled reads and cancellation before request completion. Test cancellation after dispatch, exhausted connection slots and action output retention during eviction. Early owner responses can leave four upload bodies, four unary requests and eight Read requests outstanding. A stalled owner channel retires after 45 seconds of retained request capacity. Measure repeated reconnects, mixed calls interrupted during retirement and sustained memory use. Stalled ByteStream bodies have a separate deadline. Exercise authorization, transport failure, stale routes and independent frontend caches before enabling cross-pod access. |
-| Frontend RAM | Overlapping ByteStream loads share verified bytes in one process. Optional frontend [singleton batch sharing](decisions/0006-frontend-storage.md#sharing-singleton-batch-reads) ends at dispatch | Investigate small-read tail latency and distinct-key CPU overhead. Measure sustained bursts and mixed traffic before enabling completed reads by default. Bound bytes, keys and waiters. Test leader cancellation, backend errors, pollution and independent frontends. Count origin requests, bytes, CPU and latency. Keep mutable action and presence checks authoritative. Recheck access after policy changes and define behavior on eviction. |
+| Frontend RAM | [Routers](ROUTER_RAM.md) share verified batch and stream payloads across owner groups. Overlapping ByteStream loads share verified bytes in one process. Optional frontend [singleton batch sharing](decisions/0006-frontend-storage.md#sharing-singleton-batch-reads) ends at dispatch | Investigate small-read tail latency and distinct-key CPU overhead. Measure sustained bursts and mixed traffic before enabling completed reads by default. Bound bytes, keys and waiters. Test leader cancellation, backend errors, pollution and independent frontends. Count origin requests, bytes, CPU and latency. Keep mutable action and presence checks authoritative. Recheck access after policy changes and define behavior on eviction. |
 
 ### Client compatibility
 

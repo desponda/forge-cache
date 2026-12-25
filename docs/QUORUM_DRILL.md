@@ -34,7 +34,7 @@ forge=native/service/target/debug/forge-service
 probe=native/service/target/debug/examples/quorum-probe
 ```
 
-Set `ETCD` and `ETCDCTL` to the supplied executable paths. For the
+Set `ETCD` and `ETCDCTL` to absolute paths for the supplied executables. For the
 router replacement, metadata majority and minority, and single-owner
 outage checks, use the default invocation.
 
@@ -103,7 +103,8 @@ check](../test/guest/quorum-growth/vm/reopen.sh) requires 256 items verified
 on both routes and 768 copies verified on their active owners, including
 128 items assigned to the new triple. Use its receipts together with the
 retained bootstrap and catalog revision. The fixed-placement drill's
-`PASS quorum-drill` line covers the failure scenarios above.
+`PASS quorum-drill` line covers only the fixed-placement scenarios.
+Check the append receipts separately.
 [Growth probe receipt contract](../native/service/examples/quorum-growth-probe/README.md)
 
 ### Owner-local destination checks
@@ -176,6 +177,38 @@ prepared pins. Require both routed verifications and a direct audit of
 and `complete seeds=160 verified=160 copies=480`. The retained ARM64
 run recorded failed claim 328 followed by takeover claim 329 and a
 clean guest exit. This drill changes processes within one guest boot.
+
+### Pending destination loss and retry
+
+Use the [pending-loss guest setup](../test/guest/quorum-growth/README.md#pending-destination-loss-on-loopback)
+to run `sh /host/growth.sh batch-first` and `sh /host/growth.sh stream-first`
+on separate fresh guests and empty ext4 disks. Both modes enroll two-copy
+catalogs. The runner owns the fault and recovery sequence. Keep
+`/data/evidence`, the console and the exit status for each mode.
+
+| Phase | Required observation |
+| --- | --- |
+| Prepare and fault | Seed ID 255 supplies one blob and one action. The weight-one prepare is at generation 1 with zero repairs and no worker claim. The runner kills pending owner 5 on port 19105 and confirms exit 137 before the trigger. Both routers still verify the seed. |
+| Trigger | The first new write is CAS batch ID 256 in `batch-first` or ByteStream ID 257 in `stream-first`. `loss-trigger.out` records exactly one acknowledgement. Before any other write, `loss-trigger-status.out` records generation 1 active on the original triple, two objects, one action, one abort, and zero repairs. The CONFIG revision advanced. The runner issues no operator abort and starts no copy worker in this phase. |
+| Continue | The remaining five blobs publish on the active placement. IDs 256–261 are split by protocol, even IDs through CAS batch and odd IDs through ByteStream. `loss-written.out` records seven objects, one action, one abort, and zero repairs. |
+| Process reopen | The runner kills both routers and all three original owners, then reopens the same original stores and ports with pending owner 5 still down. The bootstrap hash, active CONFIG bytes and revision, and catalog status match the pre-reopen evidence. `loss-audit.out` checks 21 exact original copies for IDs 255–261 against the enrolled pins, all seven ByteStream reads through router B, and correct complete status and size for the three ByteStream uploads. The probe also rechecks the seed through both routers. |
+| Retry and cutover | The runner reopens owner 5 on its original store and retries growth with both routers running. Generation 2 activates with the original prepared pins. `direct-all.jsonl` checks all seven items on their assigned destination triple, 21 exact destination copies. `verify-seed.jsonl` rechecks the seed blob and action through the routers. `loss-final.out` records both triples, `acks=2`, seven objects, one action, one abort, and zero repairs. `loss-final-probe.out` checks the full status against the committed CONFIG revision. Both routers must return the correct bytes and complete upload status for all seven objects, totaling 14 reads and 14 status checks. |
+
+Require exit zero and the terminal `pending_loss_complete` marker in the
+console and timeline. Its suffix is
+`objects=7 source=21 destination=21 generation=2`. Match `order` to the
+requested mode and retain the trigger, continue, audit and final status
+receipts. A missing terminal marker or an inconsistent revision or pin
+invalidates the run.
+
+The recorded `batch-first` and `stream-first` runs each used one fresh
+Linux ARM64 guest with its own ext4 disk, six owners, three etcd 3.7.5
+voters, and two routers. Each recorded seven blobs, one action, one
+abort, zero repairs, 21 verified original copies, and 21 verified
+destination copies, with the seed action rechecked after cutover. These
+runs exercise process loss and strict store reopen within each running
+guest. Outage latency, cold reboot, and multi-host recovery are outside
+this evidence.
 
 ## Combined owner and voter outage after an append
 
@@ -305,6 +338,33 @@ The 64,330-microsecond client CAS overlap and three drop-free switch
 networks per phase describe this single-host correctness run. Qualify
 physical-device costs, independent host failures and power-loss behavior
 separately.
+
+### Retry ordering and metrics fixtures
+
+The [Linux test filters](VERIFICATION.md#quorum-router-metrics-and-repair-retries)
+exercise two real routers with scripted loopback catalog and owner peers.
+The repair meter uses one 64 KiB object and releases three sweeps per
+router. It holds the next page request from each router while counting
+the completed attempts. The current fixture records reads, complete
+payloads, bytes and probes on both healthy owners after every sweep and
+requires no increase after the first. It also requires two scripted gRPC
+`Unavailable` replies per sweep over live connections, zero repair writes
+and no ticket retirement. A disconnect partway through streaming is a
+separate failure case.
+
+| `catalog_presence` test filter | Baseline `2d2c162` | Candidate `9de4a03` |
+| --- | --- | --- |
+| `repair_meter::unavailable_catalog_repair_bounds_duplicate_source_downloads` | 12 healthy payloads, 786,432 bytes | Passed the four-payload and byte limits |
+| `repair_meter::slots::unavailable_middle_preserves_the_ticket_without_wasted_reads` | 6 healthy payloads, 393,216 bytes | Passed the four-payload and byte limits |
+| `repair_meter::slots::unavailable_first_preserves_the_ticket_without_wasted_reads` | Passed | Passed |
+| `metrics::quorum_metrics_show_only_the_committed_group_prefix_without_catalog_rpc` | Router refused `FORGE_INVENTORY_PORT` at startup | Passed |
+
+The saved ARM64 Linux runs recorded 8 of 11 integration tests passing
+on the baseline and 11 of 11 on the candidate. The successful retry
+fixtures report a pass without printing exact payload counts. The
+results demonstrate bounded retry traffic for the single-ticket fixture.
+Sustained contention, recovery timing and physical network costs require
+separate trials.
 
 ## Limits and failure diagnosis
 

@@ -1,6 +1,7 @@
-//! Trusted loopback transport to one Forge owner, with optional volatile read reuse.
+//! Trusted loopback transport for single-upstream frontends and cluster routers.
 mod batch;
 pub(super) mod cluster;
+mod completion;
 mod metrics_http;
 mod owner;
 mod ram;
@@ -62,13 +63,7 @@ pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
         return Err("local verification requires an owner or cluster authority".into());
     }
     let metrics_port = ram_metrics::port()?;
-    let admission =
-        ram::Admission::parse(std::env::var_os("FORGE_FRONTEND_RAM_ADMISSION").as_deref())?;
-    let ram = ram::Cache::configured(
-        crate::limit("FORGE_FRONTEND_RAM_BYTES", 0)?,
-        admission,
-        metrics_port.is_some(),
-    )?;
+    let ram = ram::Cache::from_env(metrics_port.is_some())?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let address = listener.local_addr()?;
     if address.port() == owner {
@@ -225,6 +220,49 @@ impl Frontend {
     }
 }
 
+// Only a concrete socket refusal or reset on an owner RPC can justify
+// abandoning a prepared catalog placement. Never infer provenance from a
+// peer's status code, message, timeout or an admission error.
+#[derive(Debug)]
+struct OwnerDisconnected;
+
+impl std::fmt::Display for OwnerDisconnected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("owner connection lost")
+    }
+}
+
+impl Error for OwnerDisconnected {}
+
+fn disconnected(error: &Status) -> bool {
+    error.code() == Code::Unavailable
+        && error
+            .source()
+            .is_some_and(|cause| cause.is::<OwnerDisconnected>())
+}
+
+fn owner_unavailable(error: &Status) -> Status {
+    use std::io::{Error as IoError, ErrorKind};
+
+    let mut status = Status::unavailable("owner unavailable");
+    let mut cause = error.source();
+    while let Some(source) = cause {
+        if let Some(io) = source.downcast_ref::<IoError>()
+            && matches!(
+                io.kind(),
+                ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+            )
+        {
+            // Keep the classification in-process only, without forwarding
+            // the transport's details or relying on wire metadata.
+            status.set_source(Arc::new(OwnerDisconnected));
+            break;
+        }
+        cause = source.source();
+    }
+    status
+}
+
 async fn forward_until<T>(
     call: impl Future<Output = Result<Response<T>, Status>>,
     deadline: tokio::time::Instant,
@@ -238,7 +276,7 @@ async fn forward_until<T>(
                     Code::Unknown | Code::Cancelled | Code::Unavailable
                 ) =>
         {
-            Err(Status::unavailable("owner unavailable"))
+            Err(owner_unavailable(&e))
         }
         Ok(Err(e)) => Err(e),
         Ok(Ok(response)) => Ok(Response::new(response.into_inner())),

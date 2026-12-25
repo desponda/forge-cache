@@ -28,6 +28,7 @@ pub(super) struct Catalog {
     fingerprint: [u8; 32],
     base: Config,
     listener: u16,
+    observer: Option<(u16, Arc<super::metrics::Metrics>)>,
     // Process-local copy worker policy. Never encoded in the catalog.
     local_verify: bool,
     installed: std::sync::RwLock<Option<Arc<routing::Epoch>>>,
@@ -51,6 +52,7 @@ impl Catalog {
             fingerprint,
             base,
             listener: 0,
+            observer: None,
             local_verify: false,
             installed: Default::default(),
         })
@@ -86,24 +88,45 @@ impl Cluster {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Router,
+    CopyWorker,
+    Operator,
+}
+
 struct Policy {
     two_copy: bool,
     local_verify: bool,
 }
 
-fn policy(copy_worker: bool) -> Result<Policy, Box<dyn Error>> {
+fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
+    if role != Role::Router {
+        if std::env::var_os("FORGE_INVENTORY_PORT").is_some() {
+            return Err("FORGE_INVENTORY_PORT requires a serving quorum router".into());
+        }
+        for name in [
+            "FORGE_FRONTEND_RAM_BYTES",
+            "FORGE_FRONTEND_RAM_ADMISSION",
+            "FORGE_FRONTEND_RAM_COALESCE",
+        ] {
+            if std::env::var_os(name).is_some() {
+                return Err(format!("{name} requires a serving quorum router").into());
+            }
+        }
+    }
     let two_copy = match crate::limit("FORGE_MIRROR_ACKS", 3)? {
         2 => true,
         3 => false,
         _ => return Err("quorum routers require two or three mirror acknowledgements".into()),
     };
     for name in [
+        "FORGE_FRONTEND_METRICS_PORT",
         "FORGE_RETENTION",
         "FORGE_TRACK_OWNERS",
         "FORGE_SHARE_READS",
         "FORGE_PREFILL_SOURCE",
         "FORGE_MIN_FREE_BYTES",
-        "FORGE_INVENTORY_PORT",
         "FORGE_EDGE_REPAIR",
         "FORGE_REQUIRE_EXISTING_STORE",
         "FORGE_LARGE_BLOBS",
@@ -115,7 +138,7 @@ fn policy(copy_worker: bool) -> Result<Policy, Box<dyn Error>> {
         }
     }
     let local_verify = crate::local_verification()?;
-    if local_verify && !copy_worker {
+    if local_verify && role != Role::CopyWorker {
         return Err("quorum routers do not support local verification".into());
     }
     Ok(Policy {
@@ -137,7 +160,7 @@ pub(crate) async fn init(
     endpoints: &str,
     groups: &[String],
 ) -> Result<(), Box<dyn Error>> {
-    let two_copy = policy(false)?.two_copy;
+    let two_copy = policy(Role::Operator)?.two_copy;
     let path = Path::new(file);
     match path.symlink_metadata() {
         Ok(_) => return Err("catalog configuration already exists".into()),
@@ -168,7 +191,7 @@ pub(crate) async fn init(
 }
 
 pub(crate) async fn run(file: &str, port: u16) -> Result<(), Box<dyn Error>> {
-    let config = bootstrap(Path::new(file), &policy(false)?)?;
+    let config = bootstrap(Path::new(file), &policy(Role::Router)?)?;
     config.validate(port)?;
     #[cfg(feature = "guest-lab")]
     crate::guest::validate_catalog(config.endpoints, &config.groups)?;
@@ -178,11 +201,27 @@ pub(crate) async fn run(file: &str, port: u16) -> Result<(), Box<dyn Error>> {
     config.validate(addr.port())?;
     let mut catalog = Catalog::new(&config)?;
     catalog.listener = addr.port();
+    let inventory = super::metrics_listener().await?;
+    let ram = super::super::ram::Cache::from_env(inventory.is_some())?;
+    if let Some(listener) = &inventory {
+        let port = listener.local_addr()?.port();
+        config.validate(port)?;
+        catalog.observer = Some((port, Arc::new(super::metrics::Metrics::catalog_bank())));
+    }
     catalog.client.check_membership().await?;
     catalog.ready().await?;
-    let router = base_router(Arc::new(catalog))?;
+    let mut router = base_router(Arc::new(catalog))?;
+    router.ram = ram.clone();
     router.routed()?;
-    println!("{addr}");
+    if let Some(inventory) = inventory {
+        let metrics = router.metrics.clone().expect("configured quorum listener");
+        println!("{addr} inventory={}", inventory.local_addr()?);
+        tokio::spawn(super::super::metrics_http::serve(inventory, move |out| {
+            metrics.render_with_ram(ram.as_deref(), out)
+        }));
+    } else {
+        println!("{addr}");
+    }
     let serving = crate::serve(shutdown, listener, router.clone(), Default::default(), None);
     if !config.two_copy {
         return serving.await;
@@ -203,10 +242,11 @@ fn base_router(catalog: Arc<Catalog>) -> Result<Cluster, Box<dyn Error>> {
         early_fallback: false,
         local_verify: catalog.local_verify,
         spool: None,
+        ram: None,
         proofs: Arc::default(),
         waves: None,
         rotation: Arc::new(rotation::Rotation::new(peers.len())),
-        metrics: None,
+        metrics: catalog.observer.as_ref().map(|(_, bank)| bank.clone()),
         placement: Arc::new(Placement::initial(peers.len())?),
         shards: Arc::new(peers),
         actions: Authority::Quorum(catalog),

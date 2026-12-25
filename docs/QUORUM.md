@@ -143,6 +143,12 @@ together. A policy mismatch calls for correcting the process configuration.
   Account separately for etcd history, log files, snapshots, indexes and
   physical bytes left by incomplete writes. The catalog has no reclamation
   protocol. Stop adding data before either tier fills.
+* A CAS batch allows up to 4,096 items and a 3 MiB declared payload budget.
+  Check each returned item. A ByteStream upload covers one object up to
+  16 MiB in at most 16,384 messages. The router verifies the length, digest,
+  and clean stream termination before forwarding, and returns the
+  committed size only on success. For either API, check the published
+  receipt through a healthy router after an ambiguous response.
 
 ### Observe and recover the shared repair backlog
 
@@ -166,16 +172,17 @@ before choosing whether to write again.
    before interpreting the count.
 2. Restore the same pinned owner on its original volume and port with
    `FORGE_REQUIRE_EXISTING_STORE=1`. Keep a matching two-copy router
-   running or start one from the original bootstrap file. Each such
-   router can pick up outstanding work after restart. Router-local
-   progress is disposable. The tickets and counter persist in etcd.
+   running or start one from the original bootstrap file. Each router
+   can pick up outstanding work after restart in pages of up to 64
+   tickets. The tickets and counter persist in etcd.
 3. Watch the count and router logs while verifying acknowledged data.
    Repair streams a verified source, checks the existing copies, fills
-   definite misses and verifies the new copies. It leaves the obligation
-   pending on unavailable or corrupt peers, failed verification, or an
-   unconfirmed metadata update. Retirement compares the placement and
-   exact ticket revision and removes the ticket and decrements the count
-   together. Concurrent routers can duplicate the verification work.
+   definite misses and verifies the new copies. Unavailable or corrupt
+   peers prevent retirement. Retirement compares the placement and exact
+   ticket revision, then removes the ticket and decrements the count
+   together. If etcd commits but the response is lost, check
+   `quorum-status` to resolve the queue state. Concurrent routers can
+   duplicate the verification work.
 4. If debt stalls, reduce incoming work and check owner space, identity,
    health and voter connectivity. Background repair defers when it cannot
    reserve capacity while leaving a foreground transfer slot free. At
@@ -189,6 +196,54 @@ their active owners before relying on restored redundancy. Zero describes
 tracked obligations at the sampled revision. Continue checking payloads,
 action outputs and space separately. Never clear tickets or reset the
 counter to admit writes or force growth.
+
+After a transient owner failure, the worker remembers the failed slot for
+that placement group and tries it first on the next attempt. This avoids
+streaming healthy copies again while the slot stays unavailable. Only
+`Unavailable` and `DeadlineExceeded` can set the hint, with wrong-member
+replies excluded. A successful copy check restores the usual slot order.
+Every successful pass checks all three pinned members. The retry hints
+are bounded by the group limit and reset on router restart.
+
+### Loopback router metrics
+
+Set `FORGE_INVENTORY_PORT=0` on a serving `quorum-router` to enable
+Prometheus counters. Use the loopback address after `inventory=` on the
+startup line for `GET /metrics`. The default leaves the listener and
+counter bank disabled and prints just the gRPC address. The endpoint uses
+the same [HTTP limits and loopback request checks](MIRROR_METRICS.md) as
+the local mirror listener. Keep the variable scoped to the serving
+process. Commands such as `quorum-status` reject it even at zero. Plan a
+port disjoint from current and future owner and voter ports. A later route
+that overlaps the local listener will be rejected by that router.
+
+The listener allows four simultaneous connections,
+an 8 KiB HTTP buffer, a 16 KiB report and five seconds per connection.
+The router serves no inventory APIs on this listener.
+
+A scrape reads process-local counters and the last installed committed
+group set without contacting the catalog or owners. Prepared destinations
+have no series. A group becomes visible once that router observes the
+commit, so two routers can show different group sets during cutover.
+Existing counters survive route changes within a process and reset on
+restart. Scrapes can still work during voter loss. Use a successful
+`quorum-status` for the latest catalog-wide repair count and revision.
+Group and peer labels are zero-based positions in the committed layout.
+
+| Labels | `forge_mirror_` counter suffixes |
+| --- | --- |
+| `group`, `peer` | `read_attempts_total`, `read_selected_items_total`, `deadline_failures_total`, `skipped_calls_total` |
+| `group` | `degraded_write_items_total`, `repair_completions_total`, `repair_failures_total`, `repair_transfer_deferrals_total` |
+
+Degraded writes count published items carrying durable repair obligations,
+including renewed tickets. A disconnected client may miss the acknowledgement.
+Repair completions count only
+confirmed exact ticket deletions by that router. A stale or already removed
+ticket earns no credit. A retirement call with an error earns no credit,
+even if etcd applied a deletion. Failure and deferral counters describe
+attempts and transfer admission. They can rise more than once per ticket.
+See the [loopback retry fixture](QUORUM_DRILL.md#retry-ordering-and-metrics-fixtures)
+for the measured source read budget.
 
 ## Placement during online growth
 
@@ -205,7 +260,18 @@ configuration and the router's known history.
 | Original generation active | Reads and writes use the original placement and the enrolled acknowledgement policy. |
 | Append prepared (`copying`) | In a two-copy catalog, prepare requires zero repairs and pauses degraded publication. Reads use the current generation. Stationary writes require its entire triple. Moving writes require the pending triple first, then the current triple. A completion query for a receipt predating prepare verifies the current triple. A moving receipt created during prepare requires both triples. |
 | Successor active | The new generation serves the committed placement under the enrolled policy. Historical source bytes may remain on disk. |
-| Append aborted | The prior generation stays active under the enrolled policy and the CONFIG revision advances. The pending worker loses its publication fence. Destination bytes already written may remain on disk. |
+| Append aborted | The prior generation stays active under the enrolled policy. The CONFIG revision and the abort count advance. The worker's old claim can no longer authorize cutover. Destination bytes already written may remain on disk. |
+
+In a two-copy catalog, a typed socket connection refusal or reset from a
+pending destination can trigger an abort during a moving CAS or ByteStream
+write. The router can continue on the original placement after observing
+the exact aborted revision. Overlapping uploads on the same router can
+share that outcome only while a fresh catalog read still confirms the
+same rollback. A source-owner failure, gRPC refusal, timeout,
+integrity or identity error, or quota or admission refusal does not
+authorize this automatic abort. If activation or a newer prepare wins the
+race, confirm the current route before retrying unpublished objects.
+[Foreground write behavior and recovery](QUORUM_GROWTH.md#foreground-writes-during-owner-loss)
 
 When a definite route change invalidates a new receipt's proofs, the router
 re-establishes the required owner evidence and retries conditional publication
@@ -220,8 +286,11 @@ claim. It verifies destination copies and fills definite misses for moving
 keys. Later receipts have already been subject to the destination-first
 write rule. Cutover checks the worker claim and CONFIG revision again.
 After interruption, use `quorum-status` to distinguish a still-pending
-append from a committed successor. Takeover uses the worker revision.
-Abort uses the CONFIG revision and can proceed with the target unavailable.
+append, an abort on the original generation, and a committed successor.
+Takeover uses the worker revision of a still-pending append. Operator abort
+uses its CONFIG revision and can proceed with the target unavailable.
+A new prepare after abort requires a zero repair count, checked atomically
+against degraded publication on the active placement.
 [Growth and recovery procedure](QUORUM_GROWTH.md)
 
 Use matching growth-capable router, coordinator and owner binaries before

@@ -68,6 +68,50 @@ with the third voter still offline and identical catalog and replica
 identities after a full restart. The host checker assumes a trusted log
 collector. Preserve the source revision and disk map with the logs.
 
+### Interrupted expansion on a shared catalog
+
+On Linux run the transaction, transport and probe fixtures from the root.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --features guest-lab --bin forge-service --test catalog_presence \
+  --example quorum-growth-probe
+```
+
+Require the batch and ByteStream callers to finish the triggering upload
+on the original route after a pending owner disconnects. Verify both
+one-time rollback and the cases where activation or a newer prepare
+wins. A quota refusal, a generic unavailable response or a mismatched
+pin must leave the prepare intact. Check that a missing original copy
+requires an atomic receipt and repair ticket. The
+[guest procedure](QUORUM_DRILL.md#pending-destination-loss-and-retry)
+runs each protocol first, reopens the stores before retrying the append,
+and independently verifies physical replicas and catalog visibility.
+
+### Quorum router metrics and repair retries
+
+Run these focused Linux tests from the repository root with locked
+dependencies cached. They use synthetic loopback peers and the real
+router process.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test catalog_presence metrics::quorum_metrics_show_only_the_committed_group_prefix_without_catalog_rpc -- --exact
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test catalog_presence repair_meter::
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service frontend::cluster::catalog::operations::tests::repair::
+```
+
+The metrics fixture requires independent router listeners, excludes
+prepared and aborted groups, and reveals each new group only after the
+corresponding router installs the commit. It checks zero group counters before
+traffic and makes repeated scrapes with the catalog unavailable while
+asserting no new catalog calls. The retirement tests require exact
+revision matching and no completion credit after a lost response.
+The [retry fixture results](QUORUM_DRILL.md#retry-ordering-and-metrics-fixtures)
+record the bounded source-read cases.
+
 Run the [isolated guest protocol](GUEST_DISKS.md) for persistent disk, unavailable owner and independent replica checks. On Linux from the repository root, run the guest-lab CI command:
 
 ```sh
@@ -495,6 +539,14 @@ On the same ARM64 Linux VM configuration as v1, no trial timed out. The table in
 Without readers the continuous medians were 193.8 and 193.5 ms respectively. With four readers Tokio let each reader observe every interior generation while nearly doubling elapsed time for continuous writers. With paced writes both locks gave all readers full coverage. This experiment does not justify replacing the service lock. A candidate must preserve fail-closed behavior after writer panic and handle queued admission, cancellation and inventory snapshots. Measure both reader and writer latency on mixed real builds before choosing.
 
 ## Verified native reads
+
+Run the [Linux ARM64 owner comparison](ARM_OWNER.md) with one client for
+both builds. Check the persisted bytes and action in both directions before
+timing warmed singleton requests. In `native/service`, run
+`cargo test --locked --offline --example guest-load --test owner_read_transfer`.
+The latter test changes a warmed payload while keeping the process and
+connection alive. It requires a data-loss status for that payload and
+unchanged item outcomes for independent reads.
 
 Run `cargo run --locked --release --manifest-path native/service/Cargo.toml --example read_bench` on Linux. Workload v1 checks seed-42 fixtures against fixed digests, warms each size and compares every timed result byte for byte. Alternate the two release binaries six times on an otherwise idle host. For a base without the example, copy the same example into both checkouts. Report medians across trials. The procfs thread read count excludes the observation itself. It measures calls, not physical disk access.
 
@@ -1198,6 +1250,26 @@ The driver reports the prefill and stopped command durations from launch through
 Three historical ARM64 Linux tmpfs trials with the Node driver against the prefill implementation at `ddad381` moved 556 of 1,088 objects (15,978,496 of 31,158,272 logical bytes). Prefill copied 524 objects before reconciliation caught 32. Fresh growth took 348, 331 and 332 ms. Prefill took 821, 823 and 845 ms followed by stopped commands of 171, 170 and 172 ms. Fixed trial order and memory-backed storage limit interpretation.
 
 ## Frontend RAM verification
+
+For the [shared router cache](ROUTER_RAM.md) run the following on Linux.
+
+```sh
+cargo test --locked --manifest-path native/service/Cargo.toml \
+  --test router_ram --test router_ram_growth --test router_ram_validation \
+  --test router_ram_backpressure --test quorum_router_ram --test router_ram_integrity \
+  --test router_ram_join --test router_ram_settings --test wave_overlap \
+  --example router-hot
+```
+
+Verify that both public read APIs reuse the same bytes across shards, that
+live growth copies the actual replicas, and that missing receipts still gate
+reads. The stalled-client test closes every parked response and requires a
+replacement wave and graceful shutdown. The integrity fixture exercises
+corrupt copies, cancellation and fallback. The scripted owners also return
+conflicting completion statuses and an extra unary message. Neither can
+count as a verified fill or advance second-hit admission. For throughput, run the [paired
+trial](ROUTER_RAM.md#measurements) and report requests refused at capacity
+separately from verified calls.
 
 Run `cargo test --locked --manifest-path native/service/Cargo.toml --test ram_admission` on Linux. The Rust wire suite covers overlapping fills, missing trailers, zero-window response delivery after eviction and second-hit admission. The historical [RAM fixture](FRONTEND_RAM.md) observed 11 owner reads with caching off and 2 with 2 MiB enabled in an ARM64 VM. Unit tests also stall readers on four separate evicted allocations and verify that deadlines release memory and permits. [Wire test parity](RAM_ADMISSION_TESTS.md) records the assertion coverage.
 

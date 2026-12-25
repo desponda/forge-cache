@@ -14,7 +14,9 @@ pub(super) async fn repair(
 ) -> Result<usize, Status> {
     let first = &peers[0];
     let permit = transfer(&first.transfers, &first.transfer_waiters).await?;
-    copy_verified(peers, key, size, permit, false).await
+    copy_verified(peers, key, size, permit, false, 0)
+        .await
+        .map_err(|failure| failure.status)
 }
 
 /// Reserve one buffer only when at least one more slot is available.
@@ -25,15 +27,26 @@ pub(super) fn background_permit(slots: &Arc<Semaphore>) -> Option<OwnedSemaphore
     pair.split(1)
 }
 
+// A failed member is only an ordering hint for the next background attempt.
+// It is never a proof of absence, success or identity.
+pub(super) struct CopyFailure {
+    pub(super) member: usize,
+    pub(super) status: Status,
+}
+
 pub(super) async fn copy_verified(
     peers: &[Frontend; 3],
     key: [u8; 32],
     size: u64,
     permit: OwnedSemaphorePermit,
     local_verify: bool,
-) -> Result<usize, Status> {
+    first: usize,
+) -> Result<usize, CopyFailure> {
     if size > OBJECT_LIMIT as u64 {
-        return Err(Status::invalid_argument("blob exceeds owner limit"));
+        return Err(CopyFailure {
+            member: first,
+            status: Status::invalid_argument("blob exceeds owner limit"),
+        });
     }
     let mut source = None;
     let mut missing = Vec::new();
@@ -41,7 +54,9 @@ pub(super) async fn copy_verified(
 
     // Finish validation before dispatching any write. A transport failure
     // or corrupt copy must be investigated separately from absent data.
-    for peer in peers {
+    for offset in 0..peers.len() {
+        let member = (first + offset) % peers.len();
+        let peer = &peers[member];
         // A receipt can confirm a replica but can never supply bytes.
         // Stream through the first complete source even in local mode.
         let result = if source.is_some() {
@@ -52,18 +67,27 @@ pub(super) async fn copy_verified(
         match result {
             Ok(()) if source.is_none() => source = Some(std::mem::take(&mut bytes)),
             Ok(()) => {}
-            Err(error) if error.code() == Code::NotFound => missing.push(peer),
-            Err(error) => return Err(error),
+            Err(error) if error.code() == Code::NotFound => missing.push(member),
+            Err(status) => return Err(CopyFailure { member, status }),
         }
     }
     let payload = Arc::new(Upload {
-        bytes: source.ok_or_else(|| Status::not_found("no healthy replica"))?,
+        bytes: source.ok_or_else(|| CopyFailure {
+            member: first,
+            status: Status::not_found("no healthy replica"),
+        })?,
         _transfer: permit,
     });
     let name = format!("uploads/repair/{}", blob_name(key, size));
-    for peer in &missing {
-        write_peer(peer, name.clone(), &payload).await?;
-        check_peer(peer, key, size, local_verify).await?;
+    for &member in &missing {
+        let peer = &peers[member];
+        let failed = |status| CopyFailure { member, status };
+        write_peer(peer, name.clone(), &payload)
+            .await
+            .map_err(failed)?;
+        check_peer(peer, key, size, local_verify)
+            .await
+            .map_err(failed)?;
     }
     Ok(missing.len())
 }

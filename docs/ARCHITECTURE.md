@@ -18,6 +18,27 @@ Prepare and the insertion of the first outstanding ticket are mutually
 exclusive. The pending placement requires all three owners in each
 participating group until activation or abort.
 
+A [moving upload](decisions/0022-catalog-foreground-abort.md) in a
+two-copy catalog may abandon a prepare on a
+confirmed socket refusal or reset at the pending destination. The
+router compares the exact CONFIG bytes and revision, then verifies the
+canonical aborted route with a fresh catalog read. If another upload
+already observed this transition, one revision number on the installed
+route allows a second writer to confirm the same outcome without
+replaying the mutation. A different transition invalidates this evidence.
+Only the restored active route may then admit two acknowledgements
+with durable repair debt. [Failure boundaries](QUORUM_GROWTH.md#foreground-writes-during-owner-loss)
+describe the cases that still require a retry.
+
+The [repair worker](decisions/0021-repair-retry-order.md) remembers one
+transiently unavailable member per group and checks it first on retry.
+A hint changes the order of reads. Each successful pass still verifies
+all three pinned members and compares the exact ticket revision at
+retirement. [Loopback metrics](QUORUM.md#loopback-router-metrics) on
+serving routers expose a bounded counter bank for the locally observed
+committed groups. Scraping never calls owners or voters. Consult
+`quorum-status` for authoritative outstanding debt.
+
 The [copy worker](QUORUM_GROWTH.md#verify-copies-at-the-destination-owners)
 can request fresh digest verification on the pinned destination owners.
 This replaces three complete readbacks with compact replies while leaving
@@ -115,6 +136,11 @@ Stop the service before [offline maintenance](decisions/0005-offline-eviction.md
 
 ## Linux segment contract
 
+[Linux ARM64 builds](ARM_OWNER.md) enable runtime CPU selection in the
+existing digest library. The storage crate and service make the same choice
+even when built separately. The CPU path changes neither the segment format
+nor the obligation to verify the bytes on every full owner read.
+
 The Rust [segment](../native/src/segment.rs) has a byte cap and an exclusive advisory file lock. Protect the file and its parent from replacement. Creation and reopening recover the length under lock and sync the file and parent directory. A single append syncs immediately. `append_slices` validates up to 64 chunks and 4 MiB, writes them in order and returns the starting offset only after successful [data synchronization](https://man7.org/linux/man-pages/man2/fsync.2.html). The Rust service pairs those bytes with the digests verified during admission. Callers without digests can use `append_batch` to compute locations and hashes.
 
 A segment reader holds the lock and captures the end at creation. Its public read verifies ranges within that boundary. The SQLite fixture can also resolve later extents through committed manifests and a fresh file-length check. Reclamation refuses to run while readers exist.
@@ -137,7 +163,11 @@ The inventory captures admission charges and limits at the same revision. Treat 
 
 ## Verified frontend reads
 
-A [single-owner frontend](FRONTEND_RAM.md) can retain immutable full reads after size, SHA-256 and stream completion checks. Resident bytes and keys have separate ceilings. Four transfer permits bound concurrent fills and evicted payloads still pinned by readers. Visiting only occupied slots avoids walking thousands of empty entries under a small byte budget.
+A [single-upstream frontend](FRONTEND_RAM.md) can retain immutable full reads after size, SHA-256 and stream completion checks. Resident bytes and keys have separate ceilings. Four transfer permits bound concurrent fills and evicted payloads still pinned by readers. Visiting only occupied slots avoids walking thousands of empty entries under a small byte budget.
+
+A [router](ROUTER_RAM.md) shares one optional clock across all owner groups and routing snapshots in the process. The key is the digest and declared length in the one supported instance. Batch reads and complete ByteStream reads publish only verified objects. Range hits can use those bytes. Range misses stay on the existing proof path. A batch copies each admitted payload out of its RPC buffer so a small resident cannot pin an entire response. Each distinct key counts once per batch for admission. Ingress limits still cover the whole response, including repeated positions.
+
+The cache lives at the two public read handlers, after request validation, placement selection and any required quorum receipt checks. Internal reads, presence checks, dependency validation, repair and migration continue to use authoritative storage. A hit can outlive removal on storage. Operators must keep retention of verified bytes disabled when access must end at eviction.
 
 ## Live reconciliation
 

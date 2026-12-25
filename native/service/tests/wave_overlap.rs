@@ -1,6 +1,9 @@
 #![cfg(target_os = "linux")]
 //! Exercise opt-in write overlap and strict trailer handling over real gRPC.
 
+#[allow(dead_code)]
+#[path = "telemetry/http.rs"]
+mod http;
 #[allow(dead_code)] // Only the router lifecycle is used here.
 mod support;
 
@@ -14,12 +17,21 @@ mod codec {
 }
 
 use http_body_util::{BodyStream, StreamBody};
-use hyper::{Response as HttpResponse, body::Frame, header::HeaderValue};
-use prost::bytes::Bytes;
+use hyper::{
+    HeaderMap, Response as HttpResponse,
+    body::{Body as HttpBody, Frame},
+    header::HeaderValue,
+};
+use prost::{Message, bytes::Bytes};
 use sha2::{Digest, Sha256};
 use std::{
     net::Ipv4Addr,
-    sync::{Arc, Mutex},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll, ready},
     time::Duration,
 };
 use support::{Service, TestRoot};
@@ -33,17 +45,24 @@ use tokio_stream::{StreamExt, wrappers::TcpListenerStream};
 use tonic::{
     Code, Request, Response, Status, Streaming,
     body::Body,
+    codegen::BoxStream,
     metadata::{Ascii, MetadataValue},
     transport::{Channel, Endpoint, Server},
 };
 use tower::util::MapResponseLayer;
 use wire::{
     build::bazel::remote::execution::v2::{
+        BatchReadBlobsRequest, BatchReadBlobsResponse, Digest as BlobDigest,
         GetCapabilitiesRequest, ServerCapabilities,
+        batch_read_blobs_response::Response as ReadItem,
         capabilities_server::{Capabilities, CapabilitiesServer},
+        content_addressable_storage_client::ContentAddressableStorageClient,
+        content_addressable_storage_server::{
+            ContentAddressableStorage, ContentAddressableStorageServer,
+        },
     },
     google::bytestream::{
-        WriteRequest, WriteResponse,
+        ReadRequest, ReadResponse, WriteRequest, WriteResponse,
         byte_stream_client::ByteStreamClient,
         byte_stream_server::{ByteStream, ByteStreamServer},
     },
@@ -87,6 +106,42 @@ struct Gate {
 struct TrailerGate(Arc<Mutex<Option<Gate>>>);
 
 fn gate_trailer(mut reply: HttpResponse<Body>) -> HttpResponse<Body> {
+    if let Some(fault) = reply.extensions_mut().remove::<MalformedRead>() {
+        match fault.kind {
+            ReadFault::InitialSuccess => {
+                assert!(
+                    !reply.body().is_end_stream(),
+                    "initial status must precede a body"
+                );
+                assert!(
+                    reply
+                        .headers_mut()
+                        .insert("grpc-status", HeaderValue::from_static("0"))
+                        .is_none()
+                );
+                fault.control.emitted.fetch_add(1, Ordering::Relaxed);
+                return reply;
+            }
+            ReadFault::NoMessage => {
+                let mut trailers = HeaderMap::new();
+                trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                fault.control.emitted.fetch_add(1, Ordering::Relaxed);
+                return reply.map(|_| {
+                    Body::new(StreamBody::new(tokio_stream::once(Ok::<_, Status>(
+                        Frame::trailers(trailers),
+                    ))))
+                });
+            }
+            _ => {}
+        }
+        return reply.map(|upstream| {
+            Body::new(ReadBody {
+                upstream,
+                fault,
+                tail: None,
+            })
+        });
+    }
     let Some(gate) = reply.extensions_mut().remove::<TrailerGate>() else {
         return reply;
     };
@@ -129,6 +184,96 @@ fn gate_trailer(mut reply: HttpResponse<Body>) -> HttpResponse<Body> {
     })
 }
 
+#[derive(Clone, Copy)]
+enum ReadFault {
+    ConflictingStatus,
+    ExtraUnaryMessage,
+    InitialSuccess,
+    NoMessage,
+    LateNotFound,
+}
+
+struct ReadControl {
+    fault: Mutex<Option<ReadFault>>,
+    emitted: AtomicUsize,
+}
+
+#[derive(Clone)]
+struct MalformedRead {
+    control: Arc<ReadControl>,
+    kind: ReadFault,
+    extra: Option<Bytes>,
+}
+
+struct ReadBody {
+    upstream: Body,
+    fault: MalformedRead,
+    tail: Option<Frame<Bytes>>,
+}
+
+impl HttpBody for ReadBody {
+    type Data = Bytes;
+    type Error = Status;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Status>>> {
+        if let Some(tail) = self.tail.take() {
+            return Poll::Ready(Some(Ok(tail)));
+        }
+        let frame = match ready!(Pin::new(&mut self.upstream).poll_frame(cx)) {
+            Some(Ok(frame)) if frame.is_trailers() => frame,
+            other => return Poll::Ready(other),
+        };
+        let mut trailers = frame.into_trailers().unwrap();
+        assert_eq!(trailers.get("grpc-status").unwrap(), "0");
+        self.fault.control.emitted.fetch_add(1, Ordering::Relaxed);
+        let frame = match self.fault.kind {
+            ReadFault::ExtraUnaryMessage => {
+                self.tail = Some(Frame::trailers(trailers));
+                Frame::data(
+                    self.fault
+                        .extra
+                        .take()
+                        .expect("encoded extra unary message"),
+                )
+            }
+            ReadFault::ConflictingStatus => {
+                trailers.append("grpc-status", HeaderValue::from_static("15"));
+                assert!(
+                    trailers
+                        .get_all("grpc-status")
+                        .iter()
+                        .map(|v| v.as_bytes())
+                        .eq([&b"0"[..], &b"15"[..]])
+                );
+                Frame::trailers(trailers)
+            }
+            ReadFault::LateNotFound => {
+                trailers.insert("grpc-status", HeaderValue::from_static("5"));
+                Frame::trailers(trailers)
+            }
+            ReadFault::InitialSuccess | ReadFault::NoMessage => {
+                unreachable!("handled before body polling")
+            }
+        };
+        Poll::Ready(Some(Ok(frame)))
+    }
+}
+
+fn blob_resource(upload: &str) -> &str {
+    upload.strip_prefix("uploads/wave-wire/").unwrap()
+}
+
+fn blob_digest(upload: &str) -> BlobDigest {
+    let (path, size) = blob_resource(upload).rsplit_once('/').unwrap();
+    BlobDigest {
+        hash: path.strip_prefix("blobs/").unwrap().to_owned(),
+        size_bytes: size.parse().unwrap(),
+    }
+}
+
 #[derive(Clone)]
 struct Peer {
     replica: usize,
@@ -136,6 +281,7 @@ struct Peer {
     resource: Arc<str>,
     payload: Bytes,
     calls: mpsc::Sender<Call>,
+    read_control: Arc<ReadControl>,
 }
 
 #[tonic::async_trait]
@@ -151,7 +297,79 @@ impl Capabilities for Peer {
 }
 
 #[tonic::async_trait]
+impl ContentAddressableStorage for Peer {
+    async fn batch_read_blobs(
+        &self,
+        request: Request<BatchReadBlobsRequest>,
+    ) -> Result<Response<BatchReadBlobsResponse>, Status> {
+        assert_eq!(request.metadata().get(PIN), Some(&self.identity));
+        let request = request.into_inner();
+        let digest = blob_digest(&self.resource);
+        assert_eq!(request.digests, std::slice::from_ref(&digest));
+        assert_eq!(request.digest_function, 1);
+        assert!(request.instance_name.is_empty());
+        let mut reply = Response::new(BatchReadBlobsResponse {
+            responses: vec![ReadItem {
+                digest: Some(digest),
+                data: self.payload.clone(),
+                ..Default::default()
+            }],
+        });
+        if let Some(fault) = *self.read_control.fault.lock().unwrap() {
+            let extra = match fault {
+                ReadFault::ExtraUnaryMessage => {
+                    let message = reply.get_ref();
+                    let len = u32::try_from(message.encoded_len()).unwrap();
+                    let mut data = Vec::with_capacity(5 + len as usize);
+                    data.push(0);
+                    data.extend_from_slice(&len.to_be_bytes());
+                    message.encode(&mut data).unwrap();
+                    Some(Bytes::from(data))
+                }
+                _ => None,
+            };
+            reply.extensions_mut().insert(MalformedRead {
+                control: self.read_control.clone(),
+                kind: fault,
+                extra,
+            });
+        }
+        Ok(reply)
+    }
+}
+
+#[tonic::async_trait]
 impl ByteStream for Peer {
+    async fn read(
+        &self,
+        request: Request<ReadRequest>,
+    ) -> Result<Response<BoxStream<ReadResponse>>, Status> {
+        assert_eq!(request.metadata().get(PIN), Some(&self.identity));
+        let request = request.into_inner();
+        assert_eq!(request.resource_name, blob_resource(&self.resource));
+        assert_eq!((request.read_offset, request.read_limit), (0, 0));
+        let payload = self.payload.clone();
+        let frames = (0..payload.len()).step_by(32 << 10).map(move |offset| {
+            Ok(ReadResponse {
+                data: payload.slice(offset..(offset + (32 << 10)).min(payload.len())),
+            })
+        });
+        let mut reply =
+            Response::new(Box::pin(tokio_stream::iter(frames)) as BoxStream<ReadResponse>);
+        if let Some(kind) = *self.read_control.fault.lock().unwrap() {
+            assert!(matches!(
+                kind,
+                ReadFault::ConflictingStatus | ReadFault::InitialSuccess
+            ));
+            reply.extensions_mut().insert(MalformedRead {
+                control: self.read_control.clone(),
+                kind,
+                extra: None,
+            });
+        }
+        Ok(reply)
+    }
+
     async fn write(
         &self,
         request: Request<Streaming<WriteRequest>>,
@@ -220,13 +438,15 @@ struct Fixture {
     router: Service,
     servers: JoinSet<()>,
     client: ByteStreamClient<Channel>,
+    cas: ContentAddressableStorageClient<Channel>,
     calls: mpsc::Receiver<Call>,
     resource: Arc<str>,
     payload: Bytes,
+    read_control: Arc<ReadControl>,
 }
 
 impl Fixture {
-    async fn start() -> Self {
+    async fn start(read_fault: Option<ReadFault>) -> Self {
         let mut state = 42u32;
         let payload = Bytes::from(
             (0..SIZE)
@@ -243,6 +463,10 @@ impl Fixture {
         .into();
         let mut ports = [0; 3];
         let (events, calls) = mpsc::channel(3);
+        let read_control = Arc::new(ReadControl {
+            fault: Mutex::new(read_fault),
+            emitted: AtomicUsize::new(0),
+        });
         let mut servers = JoinSet::new();
         for (replica, port) in ports.iter_mut().enumerate() {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -255,11 +479,13 @@ impl Fixture {
                 resource: Arc::clone(&resource),
                 payload: payload.clone(),
                 calls: events.clone(),
+                read_control: read_control.clone(),
             };
             servers.spawn(async move {
                 Server::builder()
                     .layer(MapResponseLayer::new(gate_trailer))
                     .add_service(CapabilitiesServer::new(peer.clone()))
+                    .add_service(ContentAddressableStorageServer::new(peer.clone()))
                     .add_service(ByteStreamServer::new(peer))
                     .serve_with_incoming(TcpListenerStream::new(listener))
                     .await
@@ -275,6 +501,12 @@ impl Fixture {
             command
                 .env("FORGE_CLUSTER_PARALLEL", "1")
                 .env("FORGE_MIRROR_ACKS", "3");
+            if read_fault.is_some() {
+                command
+                    .env("FORGE_FRONTEND_RAM_BYTES", SIZE.to_string())
+                    .env("FORGE_FRONTEND_RAM_ADMISSION", "second-hit")
+                    .env("FORGE_INVENTORY_PORT", "0");
+            }
             root.start(command, Duration::from_secs(10))
                 .expect("start fixture router")
         })
@@ -289,10 +521,12 @@ impl Fixture {
         Self {
             router,
             servers,
+            cas: ContentAddressableStorageClient::new(channel.clone()),
             client: ByteStreamClient::new(channel),
             calls,
             resource,
             payload,
+            read_control,
         }
     }
 
@@ -373,8 +607,84 @@ impl Fixture {
         result.map(Response::into_inner)
     }
 
+    async fn read(&mut self, protocol: ReadProtocol) -> Result<(), Status> {
+        match protocol {
+            ReadProtocol::Batch => {
+                let digest = blob_digest(&self.resource);
+                let mut request = Request::new(BatchReadBlobsRequest {
+                    digest_function: 1,
+                    digests: vec![digest.clone()],
+                    ..Default::default()
+                });
+                request.set_timeout(CLIENT_LIMIT);
+                let reply = self.cas.batch_read_blobs(request).await?.into_inner();
+                let [item] = reply.responses.as_slice() else {
+                    panic!("expected one batch item")
+                };
+                assert_eq!(item.digest.as_ref(), Some(&digest));
+                assert_eq!(item.compressor, 0);
+                let code = item
+                    .status
+                    .as_ref()
+                    .map_or(Code::Ok, |s| Code::from_i32(s.code));
+                if code != Code::Ok {
+                    assert!(item.data.is_empty(), "failed batch item exposed bytes");
+                    return Err(Status::new(code, "batch item failed"));
+                }
+                assert_eq!(item.data, self.payload);
+            }
+            ReadProtocol::Stream => {
+                let mut request = Request::new(ReadRequest {
+                    resource_name: blob_resource(&self.resource).to_owned(),
+                    ..Default::default()
+                });
+                request.set_timeout(CLIENT_LIMIT);
+                let mut stream = self.client.read(request).await?.into_inner();
+                let mut remaining = self.payload.as_ref();
+                loop {
+                    match stream.message().await {
+                        Ok(Some(frame)) => {
+                            assert!(!frame.data.is_empty());
+                            remaining = remaining
+                                .strip_prefix(frame.data.as_ref())
+                                .expect("wrong stream bytes");
+                        }
+                        Ok(None) => {
+                            assert!(remaining.is_empty(), "short successful stream");
+                            break;
+                        }
+                        Err(error) => {
+                            assert_eq!(remaining.len(), SIZE, "failed stream exposed bytes");
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn assert_ram(&self, fills: u64, keys: u64) {
+        let report = http::scrape_while_busy(self.router.ready.inventory.unwrap()).await;
+        for (name, count) in [
+            ("verified_fills_total", fills),
+            ("resident_keys", keys),
+            ("resident_bytes", keys * SIZE as u64),
+        ] {
+            let prefix = format!("forge_cache_frontend_ram_{name} ");
+            let mut values = report.lines().filter_map(|line| line.strip_prefix(&prefix));
+            assert_eq!(
+                values.next().unwrap().parse::<u64>().unwrap(),
+                count,
+                "{name}"
+            );
+            assert!(values.next().is_none(), "duplicate metric {name}");
+        }
+    }
+
     async fn finish(mut self) {
         drop(self.client);
+        drop(self.cas);
         // Let the async runtime process HTTP/2 shutdown while the supervisor waits.
         let exit = tokio::task::spawn_blocking(move || self.router.terminate(CLEANUP_LIMIT))
             .await
@@ -385,6 +695,74 @@ impl Fixture {
             .await
             .expect("fixture peer shutdown");
     }
+}
+
+#[derive(Clone, Copy)]
+enum ReadProtocol {
+    Batch,
+    Stream,
+}
+
+async fn verify_read_completion(protocol: ReadProtocol, fault: ReadFault) {
+    let mut fixture = Fixture::start(Some(fault)).await;
+    for _ in 0..2 {
+        let before = fixture.read_control.emitted.load(Ordering::Relaxed);
+        let error = timeout(CLIENT_LIMIT, fixture.read(protocol))
+            .await
+            .expect("malformed RPC must finish")
+            .expect_err("malformed owner completion accepted");
+        assert_eq!(error.code(), Code::DataLoss, "{error}");
+        assert!(
+            fixture.read_control.emitted.load(Ordering::Relaxed) > before,
+            "fault never reached the router's outbound read"
+        );
+        fixture.assert_ram(0, 0).await;
+    }
+    *fixture.read_control.fault.lock().unwrap() = None;
+    // The first clean read must still be probationary. The second one publishes.
+    for (fills, keys) in [(1, 0), (2, 1)] {
+        timeout(CLIENT_LIMIT, fixture.read(protocol))
+            .await
+            .expect("clean RPC must finish")
+            .expect("clean control returns the exact payload");
+        fixture.assert_ram(fills, keys).await;
+    }
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn batch_ram_rejects_conflicting_status_trailers() {
+    verify_read_completion(ReadProtocol::Batch, ReadFault::ConflictingStatus).await;
+}
+
+#[tokio::test]
+async fn bytestream_ram_rejects_conflicting_status_trailers() {
+    verify_read_completion(ReadProtocol::Stream, ReadFault::ConflictingStatus).await;
+}
+
+#[tokio::test]
+async fn batch_ram_rejects_an_extra_unary_message() {
+    verify_read_completion(ReadProtocol::Batch, ReadFault::ExtraUnaryMessage).await;
+}
+
+#[tokio::test]
+async fn batch_ram_rejects_initial_success_before_owner_data() {
+    verify_read_completion(ReadProtocol::Batch, ReadFault::InitialSuccess).await;
+}
+
+#[tokio::test]
+async fn bytestream_ram_rejects_initial_success_before_owner_data() {
+    verify_read_completion(ReadProtocol::Stream, ReadFault::InitialSuccess).await;
+}
+
+#[tokio::test]
+async fn batch_ram_rejects_clean_eof_without_a_unary_message() {
+    verify_read_completion(ReadProtocol::Batch, ReadFault::NoMessage).await;
+}
+
+#[tokio::test]
+async fn batch_ram_treats_not_found_after_data_as_data_loss() {
+    verify_read_completion(ReadProtocol::Batch, ReadFault::LateNotFound).await;
 }
 
 async fn wait_for<const N: usize>(calls: [&mut mpsc::Receiver<Sent>; N], event: Sent) {
@@ -399,7 +777,7 @@ async fn wait_for<const N: usize>(calls: [&mut mpsc::Receiver<Sent>; N], event: 
 
 #[tokio::test]
 async fn parallel_strict_writes_overlap_and_require_all_three_trailers() {
-    let mut fixture = Fixture::start().await;
+    let mut fixture = Fixture::start(None).await;
     let reply = fixture
         .wave(2, Trailer::Ok)
         .await

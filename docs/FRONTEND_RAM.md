@@ -1,10 +1,10 @@
-# Single-owner frontend RAM cache
+# Single-upstream frontend RAM cache
 
-Enable this cache only for a trusted loopback frontend connected directly to one Forge storage owner. It is off by default. Set `FORGE_FRONTEND_RAM_BYTES` on the frontend process, using a decimal byte count from 1 to 268435456 (256 MiB).
+The `frontend` process has one trusted loopback upstream. It can be an owner or a local router. For shared RAM across multiple storage groups without an extra proxy, [configure the router directly](ROUTER_RAM.md). Use direct router caching when a quorum receipt must gate every read. An outer proxy cannot recheck that receipt on a resident hit. It is off by default. Set `FORGE_FRONTEND_RAM_BYTES` on the frontend process, using a decimal byte count from 1 to 268435456 (256 MiB).
 
     FORGE_FRONTEND_RAM_BYTES=67108864 forge-service frontend 9101 9092
 
-Restart the frontend with the variable unset or set to 0 to disable it and discard its contents. Every frontend starts cold and has its own budget. Cluster routing and storage owners do not use the setting.
+Restart the frontend with the variable unset or set to 0 to disable it and discard its contents. Every frontend starts cold and has its own budget. A router process has a separate budget. Storage owners ignore the setting.
 
 ## Read behavior
 

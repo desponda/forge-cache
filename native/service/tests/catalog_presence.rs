@@ -5,10 +5,16 @@
 #[allow(dead_code)]
 mod support;
 
+#[path = "catalog_presence/metrics.rs"]
+mod metrics;
 #[path = "catalog_presence/owner_status.rs"]
 mod owner_status;
+#[path = "catalog_presence/repair_meter.rs"]
+mod repair_meter;
 #[path = "catalog_presence/repeated.rs"]
 mod repeated;
+#[path = "catalog_presence/rollback_fixture.rs"]
+mod rollback_fixture;
 #[path = "catalog_presence/unpublished.rs"]
 mod unpublished;
 #[path = "catalog_presence/upload_lifetime.rs"]

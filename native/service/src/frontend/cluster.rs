@@ -71,6 +71,9 @@ struct Cluster {
     early_fallback: bool,
     local_verify: bool,
     spool: Option<super::spool_lease::SpoolLease>,
+    // Exactly one resident budget across owner channels and routing snapshots.
+    // Internal verification, repair and placement workers never consult it.
+    ram: Option<Arc<super::ram::Cache>>,
     proofs: Arc<ranges::Proofs>,
     waves: Option<Arc<wave::Waves>>,
     rotation: Arc<rotation::Rotation>,
@@ -246,11 +249,22 @@ fn check_ports(
     Ok(())
 }
 
+async fn metrics_listener() -> Result<Option<TcpListener>, Box<dyn Error>> {
+    match std::env::var("FORGE_INVENTORY_PORT") {
+        Ok(value) => Ok(Some(
+            TcpListener::bind((Ipv4Addr::LOCALHOST, value.parse::<u16>()?)).await?,
+        )),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Error>> {
     let require_existing =
         crate::require_existing_store()? || matches!(role, Role::Authority(None));
     let mut shutdown = crate::shutdown::Shutdown::install()?;
     for key in [
+        "FORGE_FRONTEND_METRICS_PORT",
         "FORGE_RETENTION",
         "FORGE_TRACK_OWNERS",
         "FORGE_SHARE_READS",
@@ -291,11 +305,8 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let address = listener.local_addr()?;
     let root = Path::new(dir);
-    let inventory = match std::env::var("FORGE_INVENTORY_PORT") {
-        Ok(value) => Some(TcpListener::bind((Ipv4Addr::LOCALHOST, value.parse::<u16>()?)).await?),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(error) => return Err(error.into()),
-    };
+    let inventory = metrics_listener().await?;
+    let ram = super::ram::Cache::from_env(inventory.is_some())?;
     let metrics_port = inventory
         .as_ref()
         .map(TcpListener::local_addr)
@@ -460,6 +471,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         early_fallback,
         local_verify,
         spool,
+        ram,
         proofs: Arc::default(),
         waves,
         rotation: Arc::new(rotation::Rotation::new(peers.len())),
@@ -515,14 +527,13 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         let metrics_router = routes.clone();
         println!("{address} inventory={}", inventory.local_addr()?);
         tokio::spawn(super::metrics_http::serve(inventory, move |out| {
-            metrics_router
-                .snapshot()
+            let route = metrics_router.snapshot();
+            route
                 .cluster
                 .metrics
                 .as_ref()
                 .expect("configured inventory")
-                .render(out)
-                .map_err(|_| hyper::StatusCode::INTERNAL_SERVER_ERROR)
+                .render_with_ram(route.cluster.ram.as_deref(), out)
         }));
     } else {
         println!("{address}");
