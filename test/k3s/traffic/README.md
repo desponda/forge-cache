@@ -98,7 +98,9 @@ requires the `guest-lab` build and runs on the control guest. It binds
 the source of each request to the paired address on the existing
 private link. Ports 19101, 19102 and 19103 select 192.0.2.2, 192.0.2.6
 and 192.0.2.10, respectively. The client regenerates every expected blob
-and validates the reply. Keep `direct.summary.json` alongside the
+and validates the reply. Each direct receipt records the source,
+destination and owner port. The range audit requires the exact ordered
+set of acknowledged indices, including any gaps. Keep `direct.summary.json` alongside the
 per-owner receipts and claim observations. A successful live owner read
 cannot establish power-loss durability. The guests share one physical
 failure domain.
@@ -107,11 +109,15 @@ failure domain.
 
 ```sh
 sh -n test/k3s/traffic/run.sh
-sh test/k3s/traffic/test-ledger.sh
+cargo build --locked --offline --manifest-path native/service/Cargo.toml --example guest-k3s
+PATH="$PWD/native/service/target/debug/examples:$PATH" sh test/k3s/traffic/test-ledger.sh
 sh test/k3s/traffic/test-status.sh
 sh test/k3s/traffic/test-direct.sh
 ```
 
+The Rust reader checks at most 1,200 complete JSON lines of up to 8,192
+bytes each. It rejects duplicate fields and regenerates the expected
+digest for each dispatched write independently of the traffic client.
 The tests check the raw attempt-to-receipt sequence, rejected or missing
 readbacks, conflicting outcomes, late acknowledgements, cold audit batches
 and transcript ordering. Local status fixtures check nonzero restarts,

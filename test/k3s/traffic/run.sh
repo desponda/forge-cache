@@ -185,8 +185,8 @@ start_traffic() {
 witness() (
     tries=0
     while kill -0 "$traffic_pid" 2>/dev/null && [ "$tries" -lt 40 ]; do
-        if awk -v mode=witness -v first="$first" -v fence="$1" \
-            -f "$fixture/ledger.awk" "$out/$phase.jsonl" >"$out/$2.witness" 2>"$out/$2.witness.stderr"; then
+        if guest-k3s traffic witness "$first" "$1" \
+            <"$out/$phase.jsonl" >"$out/$2.witness" 2>"$out/$2.witness.stderr"; then
             exit 0
         fi
         tries=$((tries + 1))
@@ -200,8 +200,8 @@ finish_traffic() {
     wait "$traffic_pid" || status=$?
     traffic_pid=
     [ "$status" = 0 ] || fail "Traffic client $phase failed ($status)"
-    awk -v mode=final -v first="$first" -v fence="$1" -f "$fixture/ledger.awk" \
-        "$out/$phase.jsonl" >"$out/$phase.ledger.csv"
+    guest-k3s traffic final "$first" "$1" \
+        <"$out/$phase.jsonl" >"$out/$phase.ledger.csv"
 }
 verify_ledger() {
     # coalesce contiguous acknowledgements without filling gaps left by unknown writes

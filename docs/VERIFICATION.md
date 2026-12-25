@@ -21,7 +21,9 @@ The [traffic drill](../test/k3s/traffic/README.md) has separate receipts.
 Check the offline fixtures in CI and run the [four-guest scenario](K3S_REOPEN.md#foreground-traffic-and-repair)
 in fresh guests. Preserve all foreground attempts and direct read results.
 
-    sh test/k3s/traffic/test-ledger.sh
+    cargo test --locked --offline --manifest-path native/service/Cargo.toml --example guest-load -- verify_owner_is_unavailable_without_guest_lab
+    cargo build --locked --offline --manifest-path native/service/Cargo.toml --example guest-k3s
+    PATH="$PWD/native/service/target/debug/examples:$PATH" sh test/k3s/traffic/test-ledger.sh
     sh test/k3s/traffic/test-status.sh
     sh test/k3s/traffic/test-direct.sh
 
