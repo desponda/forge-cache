@@ -9,3 +9,20 @@ The worker accumulates only successful digest and length pairs within the curren
 Foreground degraded acknowledgements still require their own durable records. If interrupted before completion commits, the worker can verify already repaired copies again. After an uncertain commit, reopen the database before further work. Recovery must see either the old set or the whole committed removal. A slow item can delay retiring other items in the same page, including freeing capacity near the backlog limit. Carrying a batch across pages would increase that delay.
 
 See [two-edge restart measurements](../REJOIN_LOAD.md#local-comparison). Neither logical index bytes nor sync requests measure physical device writes.
+
+## Schedule retries independently
+
+A transient failure used to pause the whole worker for 100 ms. Keep the
+same minimum spacing for that group and allow others to use the interval.
+Remember up to eight monotonic deadlines in memory. Save the page cursor
+before rotation, then stably order the rotated page by remaining wait.
+A group with zero wait is eligible first. Stability preserves rotation
+within every group. A transient failure still skips the rest of that
+group on the current page. If all groups are waiting, wait for the next
+one in order rather than scanning past the page. This avoids repeatedly
+skipping a healthy digest behind a failing one.
+
+A process restart forgets these delays. Only committed removals change the
+durable queue. One worker still holds one verified payload and processes
+one job at a time. Per-group parallel workers would increase the transfer
+and memory requirements. See the [paired measurements](../REJOIN_ISOLATION.md).

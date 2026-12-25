@@ -29,4 +29,24 @@ Set `baseline` and `candidate` to absolute executable paths. Run at least six pa
 
 The JSONL also includes the initial write outcomes, exact queue checkpoints and verified copy count. A missing final row or any refusal invalidates a latency comparison for that run. This fixture covers two local outages with a fixed backlog and no new writes during the drain interval. Persistent-device contention, cross-host failures and sustained repair under ongoing writes remain separate [production gates](PRODUCTION.md#evidence-required-before-release).
 
-Offline ARM64 Linux test compilation and Clippy passed on the assigned baseline. Paired Linux runtime measurements remain pending.
+## Six local pairs
+
+Baseline `aa0f885` and candidate `bca67db`, release builds with rustc
+1.101.0 targeting aarch64-unknown-linux-musl. Linux 7.3.9 ARM64 VM, four
+virtual CPUs, 4 GiB RAM, tmpfs. The order reversed every pair. Other
+builds ran on the host. All 12 runs used workload
+`1b56571dd9100d5d56d6dbd1b2b2bee33a9d2b4a1def4afd1013d3bb35aaeec9`.
+Each acknowledged 192 writes, preserved 96 obligations for the unavailable
+group after the other drained, and verified 576 copies after both returned.
+
+| Measurement | Global delay | Per-group delay |
+| --- | ---: | ---: |
+| Median observed drain, ms | 3,214 | 3,072 |
+| Range, ms | 3,151–3,270 | 2,983–3,167 |
+| Unavailable group failures in the window, every run | 11 | 12 |
+
+Paired savings were 186, 13, 75, 150, 270 and 203 ms, median 168 ms.
+One difference was smaller than the polling interval. The modest improvement
+cost one more unsuccessful attempt per run. The worker still waits for
+in-flight operations and must visit each page in order. This result does
+not establish an outage latency bound.
