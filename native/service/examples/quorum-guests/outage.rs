@@ -5,7 +5,7 @@ use super::{Phase, Result, evidence, outage_cold, outage_control, outage_role, r
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path};
 
-fn events<'a>(log: &'a str, kernel: &mut String) -> Result<Vec<&'a str>> {
+pub(super) fn events<'a>(log: &'a str, kernel: &mut String) -> Result<Vec<&'a str>> {
     let mut lines = log.lines();
     let version = lines.next().ok_or("missing guest header")?;
     require(
@@ -90,7 +90,7 @@ fn controller(fresh: &mut Vec<&str>, cold: &[&str]) -> Result<(String, String, V
     ))
 }
 
-fn networks(log: &str, phase: Phase, boot: &str) -> Result<[Value; 3]> {
+pub(super) fn networks(log: &str, phase: Phase, boot: &str) -> Result<[Value; 3]> {
     let mut lines = log.lines();
     let mut counters = [Value::Null, Value::Null, Value::Null];
     for (index, row) in counters.iter_mut().enumerate() {

@@ -28,6 +28,8 @@ pub(super) struct Catalog {
     fingerprint: [u8; 32],
     base: Config,
     listener: u16,
+    // Process-local copy worker policy. Never encoded in the catalog.
+    local_verify: bool,
     installed: std::sync::RwLock<Option<Arc<routing::Epoch>>>,
 }
 
@@ -49,6 +51,7 @@ impl Catalog {
             fingerprint,
             base,
             listener: 0,
+            local_verify: false,
             installed: Default::default(),
         })
     }
@@ -83,7 +86,12 @@ impl Cluster {
     }
 }
 
-fn policy() -> Result<bool, Box<dyn Error>> {
+struct Policy {
+    two_copy: bool,
+    local_verify: bool,
+}
+
+fn policy(copy_worker: bool) -> Result<Policy, Box<dyn Error>> {
     let two_copy = match crate::limit("FORGE_MIRROR_ACKS", 3)? {
         2 => true,
         3 => false,
@@ -106,16 +114,19 @@ fn policy() -> Result<bool, Box<dyn Error>> {
             return Err(format!("{name} is unsupported on quorum routers").into());
         }
     }
-    if crate::local_verification()? {
+    let local_verify = crate::local_verification()?;
+    if local_verify && !copy_worker {
         return Err("quorum routers do not support local verification".into());
     }
-    Ok(two_copy)
+    Ok(Policy {
+        two_copy,
+        local_verify,
+    })
 }
 
-fn bootstrap(path: &Path) -> Result<Config, Box<dyn Error>> {
-    let two_copy = policy()?;
+fn bootstrap(path: &Path, policy: &Policy) -> Result<Config, Box<dyn Error>> {
     let config = Config::load(path)?;
-    if config.two_copy != two_copy {
+    if config.two_copy != policy.two_copy {
         return Err("FORGE_MIRROR_ACKS must match the immutable catalog configuration".into());
     }
     Ok(config)
@@ -126,7 +137,7 @@ pub(crate) async fn init(
     endpoints: &str,
     groups: &[String],
 ) -> Result<(), Box<dyn Error>> {
-    let two_copy = policy()?;
+    let two_copy = policy(false)?.two_copy;
     let path = Path::new(file);
     match path.symlink_metadata() {
         Ok(_) => return Err("catalog configuration already exists".into()),
@@ -157,7 +168,7 @@ pub(crate) async fn init(
 }
 
 pub(crate) async fn run(file: &str, port: u16) -> Result<(), Box<dyn Error>> {
-    let config = bootstrap(Path::new(file))?;
+    let config = bootstrap(Path::new(file), &policy(false)?)?;
     config.validate(port)?;
     #[cfg(feature = "guest-lab")]
     crate::guest::validate_catalog(config.endpoints, &config.groups)?;
@@ -190,7 +201,7 @@ fn base_router(catalog: Arc<Catalog>) -> Result<Cluster, Box<dyn Error>> {
         debt: None,
         tolerate_one: config.two_copy,
         early_fallback: false,
-        local_verify: false,
+        local_verify: catalog.local_verify,
         proofs: Arc::default(),
         waves: None,
         rotation: Arc::new(rotation::Rotation::new(peers.len())),

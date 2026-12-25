@@ -89,10 +89,16 @@ fn guest_prefill_opt_in_reaches_link_validation_without_relaxing_other_options()
             "prefill requires a standard owner and a value of 0 or 1",
         ),
         (
-            "19101",
+            "19100",
             "1",
             Some(("FORGE_LOCAL_VERIFY", "1")),
-            "expected a standard guest owner",
+            "expected guest port 19101 through 19112",
+        ),
+        (
+            "19101",
+            "1",
+            Some(("FORGE_LOCAL_VERIFY", "2")),
+            "FORGE_LOCAL_VERIFY must be 0 or 1",
         ),
         (
             "19101",
