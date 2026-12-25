@@ -6,8 +6,12 @@ physical failure domains, concurrent foreground writes through loss and
 rejoin, bounded log and database growth, catalog backup and restore, pressure
 on the shared usage record, and agreement after a topology change. Include
 network, log, database and stranded owner bytes in amplification results.
-Test a client endpoint failover. Two running router processes alone do not
-establish client availability.
+The [loopback endpoint drills](QUORUM_DRILL.md) check a switch between
+requests and an interrupted read. Require an explicit failed first RPC,
+a verified whole read through the standby and a successful cold audit.
+Repeat against the deployment's actual load balancer with concurrent
+clients. Monitor [owner health](QUORUM_HEALTH.md), reachability of the
+catalog majority, client latency and failed requests independently.
 
 The [online catalog expansion](QUORUM_GROWTH.md) drill covers interrupted
 copying and cold restart in ten guests. Still require independent disks and

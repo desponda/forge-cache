@@ -11,6 +11,30 @@ The controller keeps the bootstrap placement throughout this drill.
 Use the separate [online quorum growth procedure](QUORUM_GROWTH.md)
 to exercise preparation, interruption, takeover, abort and cutover.
 
+For client-visible failover, repeat the drill with either
+[`--endpoint-failover` or `--endpoint-mid-read`](../native/service/examples/quorum-drill/ENDPOINT.md).
+The first switches routers between completed calls. The second cuts a
+bounded response after the client verifies its first 64 KiB and requires
+an independent whole read on the same channel. Both run the owner outage,
+minority and cold-recovery checks as well as
+[quorum health probes](QUORUM_HEALTH.md).
+
+### Observed endpoint recovery
+
+An ARM64 Linux guest with etcd 3.7.5 and ext4 ran both modes on loopback.
+In a completed-call switch the standby served the original record, accepted
+a fresh write and served the new record on the same client address. In
+two mid-read runs the original stream failed after 65,536 verified bytes.
+In each run one whole-read retry on the original channel verified all
+131,089 bytes and the seeded action, with no writes during the switch.
+
+Each of these three runs reported three responding owners, then two during
+the planned outage. Each refused four writes without a voter majority and
+verified all 24 acknowledged records through each router after a cold
+restart. The relay used a controlled switch. These runs do not establish
+automatic failure detection, recovery of ambiguous writes or availability
+across physical hosts.
+
 ## Prepare and run
 
 Use matching Linux etcd and etcdctl 3.7.5 executables and build Forge and

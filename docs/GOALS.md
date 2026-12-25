@@ -4,6 +4,10 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+[Live scrub](SCRUB.md) can retry a contended owner inventory during repair.
+Measure refusals and latency at higher writer pressure and keep transport
+failures distinct from missing copies.
+
 The [fresh ByteStream repeat](FRESH_UPLOADS.md#repeat-after-queue-corrections)
 verified 76,800 uploads after strict reopen. At four and eight clients,
 median paired throughput rose 91.2% and 88.1%, with 13.3% fewer guest
@@ -34,6 +38,12 @@ slowed in five pairs, by up to 13.53%. These serial trials used one physical
 host. Next isolate the range slowdown and measure writer hold time, foreground
 p99, and writeback on nearly full persistent volumes with concurrent readers.
 Power-loss recovery remains open.
+
+The [owner health command](QUORUM_HEALTH.md) covers active and pending
+placements. Use the [endpoint failover drill](QUORUM_DRILL.md) to distinguish
+success between requests from retry after an interrupted download. Next
+measure service continuity and refusal rates through real load balancing
+on independent physical hosts.
 
 The [shared catalog](QUORUM.md) supports independent routers during
 [online expansion](QUORUM_GROWTH.md). The seven-guest run recovered 24

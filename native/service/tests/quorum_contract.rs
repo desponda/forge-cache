@@ -204,6 +204,7 @@ fn router_rejects_missing_unknown_torn_and_role_overlapping_files() {
     let (_sockets, [a, b, c, d, e, f, occupied]) = offline_ports();
     let path = root.path().join("quorum.conf");
     refuse(&root, router(&path, 0), &["no such file", "not found"]);
+    refuse(&root, command("quorum-health", &path), &["no such file"]);
     assert_absent(&path);
 
     let pins = [[1; 32], [2; 32], [3; 32]];
@@ -227,6 +228,7 @@ fn router_rejects_missing_unknown_torn_and_role_overlapping_files() {
         fs::write(&path, &bytes).unwrap();
         let identity = file_identity(&path);
         refuse(&root, router(&path, 0), &[reason]);
+        refuse(&root, command("quorum-health", &path), &[reason]);
         // The same validation error must win over a failed bind.
         refuse(&root, router(&path, occupied), &[reason]);
         unchanged(&path, &bytes, identity);
@@ -522,7 +524,7 @@ mod membership {
     }
 }
 
-fn startup_commands(path: &Path, port: u16, target: &str) -> [Command; 6] {
+fn startup_commands(path: &Path, port: u16, target: &str) -> [Command; 7] {
     let growth = |verb| {
         let mut command = command(verb, path);
         command.args(["1", "1", target]);
@@ -534,6 +536,7 @@ fn startup_commands(path: &Path, port: u16, target: &str) -> [Command; 6] {
     [
         router(path, port),
         command("quorum-status", path),
+        command("quorum-health", path),
         growth("quorum-prepare"),
         growth("quorum-grow"),
         growth("quorum-abort"),
@@ -592,6 +595,22 @@ async fn quorum_startup_requires_the_immutable_ack_profile_before_peer_contact()
                 assert!(
                     ops.iter()
                         .all(|op| matches!(&op.kind, Some(membership::Kind::Read(_))))
+                );
+            }
+            #[cfg(feature = "guest-lab")]
+            {
+                // The same loopback catalog accepts standard discovery
+                // above. The guest alias must reject its layout locally.
+                refuse(
+                    &root,
+                    with_acks(command("guest-quorum-health", &path), acks),
+                    &["expected one guest owner triple and three fixed guest voters"],
+                );
+                unchanged(&path, &bytes, identity);
+                assert_eq!(
+                    observed.lock().unwrap().calls,
+                    0,
+                    "guest alias dialed loopback"
                 );
             }
         }
@@ -684,6 +703,11 @@ async fn bootstrap_refuses_an_unknown_owner_and_startup_needs_metadata() {
     fs::write(&path, &bytes).unwrap();
     let identity = file_identity(&path);
     refuse(&root, router(&path, 0), &["metadata quorum unavailable"]);
+    refuse(
+        &root,
+        command("quorum-health", &path),
+        &["metadata quorum unavailable"],
+    );
     unchanged(&path, &bytes, identity);
 
     let (voters, mut peers, observed) = membership::start().await;
