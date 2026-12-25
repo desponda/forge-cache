@@ -13,6 +13,7 @@ type Reply = Result<Vec<io::Result<()>>, Status>;
 enum Kind {
     Batch,
     Stream,
+    StreamFallback,
 }
 
 struct Job {
@@ -207,7 +208,9 @@ impl Queue {
             let queue = &mut pending.jobs;
             let first = queue.pop_front().ok_or_else(unavailable)?;
             let mut jobs = vec![first];
-            if let [input] = jobs[0].items.as_slice() {
+            if jobs[0].kind != Kind::StreamFallback
+                && let [input] = jobs[0].items.as_slice()
+            {
                 // A client batch remains indivisible. Only limit optional
                 // grouping of independent calls, never the first request.
                 let budget = match &*db {
@@ -267,13 +270,16 @@ impl Queue {
                 // A fallback has independent commit points. Return the
                 // unstarted suffix to the front before doing any I/O so
                 // each turn can release its caller at its own commit.
+                // Keep singleton mode even if cancellation or later
+                // arrivals would make the new prefix eligible to group.
                 let mut jobs = jobs.into_iter();
                 let job = jobs.next().expect("nonempty stream prefix");
                 if !jobs.as_slice().is_empty() {
                     let Ok(mut pending) = self.pending.lock() else {
                         return;
                     };
-                    for request in jobs.rev() {
+                    for mut request in jobs.rev() {
+                        request.kind = Kind::StreamFallback;
                         pending.jobs.push_front(request);
                     }
                 }
@@ -311,7 +317,7 @@ impl Queue {
         let Some(first) = jobs.first() else {
             return;
         };
-        if first.kind == Kind::Stream {
+        if first.kind != Kind::Batch {
             return self.streams(db, jobs);
         }
         let inputs = jobs.iter().flat_map(|job| &job.items);
