@@ -1,7 +1,9 @@
-//! Bounded Prometheus HTTP transport for trusted IPv4 loopback listeners.
+//! Bounded operator HTTP transport for trusted IPv4 loopback listeners.
+use super::cluster::dashboard::Dashboard;
 use http_body_util::Full;
 use hyper::{
-    Method, Request, Response, StatusCode, body::Bytes, server::conn::http1, service::service_fn,
+    Method, Request, Response, StatusCode, body::Bytes, http::uri::PathAndQuery,
+    server::conn::http1, service::service_fn,
 };
 use hyper_util::rt::TokioIo;
 use std::{convert::Infallible, fmt, io, net::SocketAddr, sync::Arc, time::Duration};
@@ -10,6 +12,7 @@ use tokio::{net::TcpListener, task::JoinSet, time};
 const CONNECTIONS: usize = 4;
 const HEADERS: usize = 8192;
 pub(super) const MAX_REPORT_BYTES: usize = 16 * 1024;
+const MAX_PAGE_BYTES: usize = 64 * 1024;
 const DEADLINE: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
@@ -43,7 +46,12 @@ fn loopback_host(address: SocketAddr) -> io::Result<String> {
     }
 }
 
-fn route<B>(request: &Request<B>, host: &str) -> Result<(), StatusCode> {
+enum Target {
+    Metrics,
+    Page(PathAndQuery),
+}
+
+fn route<B>(request: &Request<B>, host: &str, pages: bool) -> Result<Target, StatusCode> {
     let headers = request.headers();
     if ["host", "sec-fetch-site"]
         .iter()
@@ -59,36 +67,47 @@ fn route<B>(request: &Request<B>, host: &str) -> Result<(), StatusCode> {
     if request.method() != Method::GET {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
     }
-    if request.uri().authority().is_some()
-        || !request
-            .uri()
-            .path_and_query()
-            .is_some_and(|path| path.as_str() == "/metrics")
-    {
+    let uri = request.uri();
+    if uri.authority().is_some() || uri.scheme().is_some() {
         return Err(StatusCode::NOT_FOUND);
     }
-    Ok(())
+    let target = uri.path_and_query().ok_or(StatusCode::NOT_FOUND)?;
+    if target.as_str() == "/metrics" {
+        return Ok(Target::Metrics);
+    }
+    if pages
+        && matches!(
+            target.path(),
+            "/" | "/api/cluster" | "/hot" | "/api/hot" | "/actions" | "/api/actions"
+        )
+    {
+        return Ok(Target::Page(target.clone()));
+    }
+    Err(StatusCode::NOT_FOUND)
 }
 
-fn respond<B>(
-    request: &Request<B>,
-    host: &str,
-    render: impl FnOnce(&mut dyn fmt::Write) -> Result<(), StatusCode>,
-) -> Response<Full<Bytes>> {
-    let result = route(request, host).and_then(|()| {
-        let mut report = Report::default();
-        render(&mut report)?;
-        if report.overflowed {
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        }
-        Ok(report.text)
-    });
+type Rendered = Result<(&'static str, String), StatusCode>;
+
+fn metrics_report(render: impl FnOnce(&mut dyn fmt::Write) -> Result<(), StatusCode>) -> Rendered {
+    let mut report = Report::default();
+    render(&mut report)?;
+    if report.overflowed {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    Ok(("text/plain; version=0.0.4; charset=utf-8", report.text))
+}
+
+fn page_report(result: Rendered) -> Rendered {
+    let (mime, body) = result?;
+    if body.len() > MAX_PAGE_BYTES {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    Ok((mime, body))
+}
+
+fn response(result: Rendered) -> Response<Full<Bytes>> {
     let (code, mime, body) = match result {
-        Ok(report) => (
-            StatusCode::OK,
-            "text/plain; version=0.0.4; charset=utf-8",
-            Bytes::from(report),
-        ),
+        Ok((mime, body)) => (StatusCode::OK, mime, Bytes::from(body)),
         Err(code) => (code, "text/plain", Bytes::new()),
     };
     let mut response = Response::builder()
@@ -110,6 +129,14 @@ pub(super) async fn serve(
     listener: TcpListener,
     render: impl Fn(&mut dyn fmt::Write) -> Result<(), StatusCode> + Send + Sync + 'static,
 ) -> io::Result<()> {
+    serve_with_pages(listener, render, None).await
+}
+
+pub(super) async fn serve_with_pages(
+    listener: TcpListener,
+    render: impl Fn(&mut dyn fmt::Write) -> Result<(), StatusCode> + Send + Sync + 'static,
+    pages: Option<Dashboard>,
+) -> io::Result<()> {
     let host: Arc<str> = loopback_host(listener.local_addr()?)?.into();
     let render = Arc::new(render);
     let mut scrapes = JoinSet::new();
@@ -127,9 +154,28 @@ pub(super) async fn serve(
                 }
                 let host = host.clone();
                 let render = render.clone();
+                let pages = pages.clone();
                 scrapes.spawn(async move {
                     let service = service_fn(move |request| {
-                        std::future::ready(Ok::<_, Infallible>(respond(&request, &host, &*render)))
+                        let target = route(&request, &host, pages.is_some());
+                        let render = render.clone();
+                        let pages = match &target {
+                            Ok(Target::Page(_)) => pages.clone(),
+                            _ => None,
+                        };
+                        // The async renderer owns only a validated target.
+                        // Request headers and body are dropped by this callback.
+                        async move {
+                            let result = match target {
+                                Ok(Target::Metrics) => metrics_report(&*render),
+                                Ok(Target::Page(target)) => match pages {
+                                    Some(pages) => page_report(pages.render(target.as_str()).await),
+                                    None => Err(StatusCode::NOT_FOUND),
+                                },
+                                Err(code) => Err(code),
+                            };
+                            Ok::<_, Infallible>(response(result))
+                        }
                     });
                     let connection = http1::Builder::new()
                         .keep_alive(false)
@@ -153,6 +199,14 @@ mod tests {
         Request::get(target).header("host", HOST).body(()).unwrap()
     }
 
+    fn respond<B>(
+        request: &Request<B>,
+        host: &str,
+        render: impl FnOnce(&mut dyn fmt::Write) -> Result<(), StatusCode>,
+    ) -> Response<Full<Bytes>> {
+        response(route(request, host, false).and_then(|_| metrics_report(render)))
+    }
+
     #[test]
     fn metrics_http_requires_a_loopback_listener_and_strict_request_target() {
         assert_eq!(loopback_host(HOST.parse().unwrap()).unwrap(), HOST);
@@ -166,7 +220,10 @@ mod tests {
                 io::ErrorKind::PermissionDenied
             );
         }
-        assert!(route(&get("/metrics"), HOST).is_ok());
+        assert!(matches!(
+            route(&get("/metrics"), HOST, false),
+            Ok(Target::Metrics)
+        ));
         for target in ["/", "/metrics?query=x", "http://127.0.0.1:9093/metrics"] {
             let reply = respond(&get(target), HOST, |_| {
                 panic!("invalid target reached renderer")
@@ -221,6 +278,77 @@ mod tests {
             });
             assert_eq!(reply.status(), StatusCode::FORBIDDEN);
         }
+    }
+
+    #[test]
+    fn dashboard_targets_are_opt_in_and_pass_only_validated_paths() {
+        for path in [
+            "/",
+            "/api/cluster?group=0&after=abc",
+            "/hot",
+            "/api/hot",
+            "/actions",
+            "/api/actions",
+        ] {
+            assert!(matches!(
+                route(&get(path), HOST, false),
+                Err(StatusCode::NOT_FOUND)
+            ));
+            let Ok(Target::Page(target)) = route(&get(path), HOST, true) else {
+                panic!("expected dashboard route for {path}");
+            };
+            assert_eq!(target.as_str(), path);
+        }
+        for path in [
+            "/metrics?query=x",
+            "/api/cluster/",
+            "/api/%63luster",
+            "http://127.0.0.1:9093/api/cluster",
+        ] {
+            assert!(matches!(
+                route(&get(path), HOST, true),
+                Err(StatusCode::NOT_FOUND)
+            ));
+        }
+        let mut origin = get("/api/actions");
+        origin
+            .headers_mut()
+            .insert("origin", "null".parse().unwrap());
+        assert!(matches!(
+            route(&origin, HOST, true),
+            Err(StatusCode::FORBIDDEN)
+        ));
+        let post = Request::post("/actions")
+            .header("host", HOST)
+            .body(())
+            .unwrap();
+        assert!(matches!(
+            route(&post, HOST, true),
+            Err(StatusCode::METHOD_NOT_ALLOWED)
+        ));
+    }
+
+    #[tokio::test]
+    async fn dashboard_response_cap_counts_bytes_and_discards_overflow() {
+        let data = "é".repeat(MAX_PAGE_BYTES / 2);
+        let ok = response(page_report(Ok(("text/html; charset=utf-8", data.clone()))));
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.headers()["content-type"], "text/html; charset=utf-8");
+        assert_eq!(ok.headers()["cache-control"], "no-store");
+        assert_eq!(ok.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(ok.into_body().collect().await.unwrap().to_bytes(), data);
+
+        let overflow = response(page_report(Ok(("text/html; charset=utf-8", data + "!"))));
+        assert_eq!(overflow.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            overflow
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
