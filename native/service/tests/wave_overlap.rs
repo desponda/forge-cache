@@ -18,7 +18,7 @@ mod codec {
 
 use http_body_util::{BodyStream, StreamBody};
 use hyper::{
-    Response as HttpResponse,
+    HeaderMap, Response as HttpResponse,
     body::{Body as HttpBody, Frame},
     header::HeaderValue,
 };
@@ -107,6 +107,33 @@ struct TrailerGate(Arc<Mutex<Option<Gate>>>);
 
 fn gate_trailer(mut reply: HttpResponse<Body>) -> HttpResponse<Body> {
     if let Some(fault) = reply.extensions_mut().remove::<MalformedRead>() {
+        match fault.kind {
+            ReadFault::InitialSuccess => {
+                assert!(
+                    !reply.body().is_end_stream(),
+                    "initial status must precede a body"
+                );
+                assert!(
+                    reply
+                        .headers_mut()
+                        .insert("grpc-status", HeaderValue::from_static("0"))
+                        .is_none()
+                );
+                fault.control.emitted.fetch_add(1, Ordering::Relaxed);
+                return reply;
+            }
+            ReadFault::NoMessage => {
+                let mut trailers = HeaderMap::new();
+                trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                fault.control.emitted.fetch_add(1, Ordering::Relaxed);
+                return reply.map(|_| {
+                    Body::new(StreamBody::new(tokio_stream::once(Ok::<_, Status>(
+                        Frame::trailers(trailers),
+                    ))))
+                });
+            }
+            _ => {}
+        }
         return reply.map(|upstream| {
             Body::new(ReadBody {
                 upstream,
@@ -161,6 +188,9 @@ fn gate_trailer(mut reply: HttpResponse<Body>) -> HttpResponse<Body> {
 enum ReadFault {
     ConflictingStatus,
     ExtraUnaryMessage,
+    InitialSuccess,
+    NoMessage,
+    LateNotFound,
 }
 
 struct ReadControl {
@@ -171,6 +201,7 @@ struct ReadControl {
 #[derive(Clone)]
 struct MalformedRead {
     control: Arc<ReadControl>,
+    kind: ReadFault,
     extra: Option<Bytes>,
 }
 
@@ -198,19 +229,34 @@ impl HttpBody for ReadBody {
         let mut trailers = frame.into_trailers().unwrap();
         assert_eq!(trailers.get("grpc-status").unwrap(), "0");
         self.fault.control.emitted.fetch_add(1, Ordering::Relaxed);
-        let frame = if let Some(message) = self.fault.extra.take() {
-            self.tail = Some(Frame::trailers(trailers));
-            Frame::data(message)
-        } else {
-            trailers.append("grpc-status", HeaderValue::from_static("15"));
-            assert!(
-                trailers
-                    .get_all("grpc-status")
-                    .iter()
-                    .map(|v| v.as_bytes())
-                    .eq([&b"0"[..], &b"15"[..]])
-            );
-            Frame::trailers(trailers)
+        let frame = match self.fault.kind {
+            ReadFault::ExtraUnaryMessage => {
+                self.tail = Some(Frame::trailers(trailers));
+                Frame::data(
+                    self.fault
+                        .extra
+                        .take()
+                        .expect("encoded extra unary message"),
+                )
+            }
+            ReadFault::ConflictingStatus => {
+                trailers.append("grpc-status", HeaderValue::from_static("15"));
+                assert!(
+                    trailers
+                        .get_all("grpc-status")
+                        .iter()
+                        .map(|v| v.as_bytes())
+                        .eq([&b"0"[..], &b"15"[..]])
+                );
+                Frame::trailers(trailers)
+            }
+            ReadFault::LateNotFound => {
+                trailers.insert("grpc-status", HeaderValue::from_static("5"));
+                Frame::trailers(trailers)
+            }
+            ReadFault::InitialSuccess | ReadFault::NoMessage => {
+                unreachable!("handled before body polling")
+            }
         };
         Poll::Ready(Some(Ok(frame)))
     }
@@ -271,7 +317,6 @@ impl ContentAddressableStorage for Peer {
         });
         if let Some(fault) = *self.read_control.fault.lock().unwrap() {
             let extra = match fault {
-                ReadFault::ConflictingStatus => None,
                 ReadFault::ExtraUnaryMessage => {
                     let message = reply.get_ref();
                     let len = u32::try_from(message.encoded_len()).unwrap();
@@ -281,9 +326,11 @@ impl ContentAddressableStorage for Peer {
                     message.encode(&mut data).unwrap();
                     Some(Bytes::from(data))
                 }
+                _ => None,
             };
             reply.extensions_mut().insert(MalformedRead {
                 control: self.read_control.clone(),
+                kind: fault,
                 extra,
             });
         }
@@ -309,12 +356,14 @@ impl ByteStream for Peer {
         });
         let mut reply =
             Response::new(Box::pin(tokio_stream::iter(frames)) as BoxStream<ReadResponse>);
-        if matches!(
-            *self.read_control.fault.lock().unwrap(),
-            Some(ReadFault::ConflictingStatus)
-        ) {
+        if let Some(kind) = *self.read_control.fault.lock().unwrap() {
+            assert!(matches!(
+                kind,
+                ReadFault::ConflictingStatus | ReadFault::InitialSuccess
+            ));
             reply.extensions_mut().insert(MalformedRead {
                 control: self.read_control.clone(),
+                kind,
                 extra: None,
             });
         }
@@ -658,10 +707,11 @@ async fn verify_read_completion(protocol: ReadProtocol, fault: ReadFault) {
     let mut fixture = Fixture::start(Some(fault)).await;
     for _ in 0..2 {
         let before = fixture.read_control.emitted.load(Ordering::Relaxed);
-        timeout(CLIENT_LIMIT, fixture.read(protocol))
+        let error = timeout(CLIENT_LIMIT, fixture.read(protocol))
             .await
             .expect("malformed RPC must finish")
             .expect_err("malformed owner completion accepted");
+        assert_eq!(error.code(), Code::DataLoss, "{error}");
         assert!(
             fixture.read_control.emitted.load(Ordering::Relaxed) > before,
             "fault never reached the router's outbound read"
@@ -693,6 +743,26 @@ async fn bytestream_ram_rejects_conflicting_status_trailers() {
 #[tokio::test]
 async fn batch_ram_rejects_an_extra_unary_message() {
     verify_read_completion(ReadProtocol::Batch, ReadFault::ExtraUnaryMessage).await;
+}
+
+#[tokio::test]
+async fn batch_ram_rejects_initial_success_before_owner_data() {
+    verify_read_completion(ReadProtocol::Batch, ReadFault::InitialSuccess).await;
+}
+
+#[tokio::test]
+async fn bytestream_ram_rejects_initial_success_before_owner_data() {
+    verify_read_completion(ReadProtocol::Stream, ReadFault::InitialSuccess).await;
+}
+
+#[tokio::test]
+async fn batch_ram_rejects_clean_eof_without_a_unary_message() {
+    verify_read_completion(ReadProtocol::Batch, ReadFault::NoMessage).await;
+}
+
+#[tokio::test]
+async fn batch_ram_treats_not_found_after_data_as_data_loss() {
+    verify_read_completion(ReadProtocol::Batch, ReadFault::LateNotFound).await;
 }
 
 async fn wait_for<const N: usize>(calls: [&mut mpsc::Receiver<Sent>; N], event: Sent) {
