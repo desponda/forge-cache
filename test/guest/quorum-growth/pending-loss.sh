@@ -1,0 +1,116 @@
+#!/bin/sh
+# Sourced only by the mounted loopback guest. run.sh owns the child processes,
+# wait deadlines, policy, evidence directory and cleanup trap.
+
+loss_status() {
+    launch "$1" 4096 /host/forge-service quorum-status "$config"
+    complete "$1" 15 4096
+    [ "$(line_count "$out/$1.out")" = 1 ] || fail "wrong number of status rows at $1"
+}
+
+loss_probe() {
+    phase=$1
+    shift
+    launch "loss-$phase" 4096 /host/quorum-growth-probe pending-loss "$phase" "$loss_order" \
+        "$router_a" "$router_b" "$out/loss-before.out" "$@"
+    complete "loss-$phase" 105 4096
+    receipt=$out/loss-$phase.out
+    [ "$(line_count "$receipt")" = 1 ] &&
+        grep -F '"schema":"forge-quorum-growth-probe-v1"' "$receipt" |
+        grep -F '"mode":"pending-loss"' | grep -F "\"phase\":\"$phase\"" |
+        grep -F "\"first_protocol\":\"${loss_order%-first}\"" |
+        grep -E "\"pending_revision\":$pending_revision[,}]" |
+        grep -F '"passed":true' >/dev/null || fail "missing $phase receipt"
+    if [ "$phase" != trigger ]; then
+        grep -Eq "\"active_revision\":$active_revision[,}]" "$receipt" ||
+            fail "changed abort revision at $phase"
+    fi
+    mark "pending_loss order=$loss_order phase=$phase"
+}
+
+reopen_owner() {
+    port=$((19100 + $1))
+    launch "owner-$1-restored" 16384 env FORGE_PREFILL_SOURCE=1 FORGE_REQUIRE_EXISTING_STORE=1 \
+        FORGE_MAX_BYTES=67108864 FORGE_MAX_OBJECTS=1024 FORGE_MAX_PARTS=4096 \
+        /host/forge-service "/data/owner-$1" "$port"
+    listener "owner-$1-restored" "$port"
+}
+
+pending_loss() {
+    probe seed seed 255 1
+    launch prepare 4096 /host/forge-service quorum-prepare "$config" 1 1 "$target_triple"
+    complete prepare 30 4096
+    snapshot_config route-pending
+    route_pins route-pending pending
+    pending_revision=$(cat "$out/route-pending.revision")
+    [ "$(line_count "$out/prepare.out")" = 1 ] &&
+        grep -Fx "state=copying generation=1 weight=1 revision=$pending_revision" "$out/prepare.out" >/dev/null ||
+        fail 'prepare acknowledgement disagrees with CONFIG'
+    # No operator abort and no worker. The first upload must recover before
+    # any further writes can supply copies or change the failure evidence.
+    stop_server owner-5 KILL 137
+    loss_status loss-before
+    loss_probe trigger
+    loss_status loss-trigger-status
+    snapshot_config route-aborted
+    active_revision=$(cat "$out/route-aborted.revision")
+    [ "$active_revision" -gt "$pending_revision" ] || fail 'abort did not advance CONFIG'
+    loss_probe continue "$out/loss-trigger-status.out"
+    loss_status loss-written
+
+    # Drop both routers and all original owner processes. Keep the destination
+    # offline through the independent source and secondary-router checks.
+    stop_server router-a-initial KILL 137
+    stop_server router-b-initial KILL 137
+    for slot in 1 2 3; do stop_server "owner-$slot" KILL 137; done
+    for slot in 1 2 3; do reopen_owner "$slot"; done
+    start_router router-a-restored "$router_a"
+    start_router router-b-restored "$router_b"
+    loss_status loss-reopened
+    snapshot_config route-reopened
+    cmp -s "$out/route-reopened.bin" "$out/route-aborted.bin" &&
+        cmp -s "$out/route-reopened.revision" "$out/route-aborted.revision" ||
+        fail 'original route changed between trigger and audit'
+    [ "$(sha256sum "$config" | awk '{print $1}')" = "$base" ] || fail 'bootstrap changed'
+    cmp -s "$out/loss-written.out" "$out/loss-reopened.out" || fail 'reopen changed catalog status'
+    loss_probe audit "$out/loss-reopened.out"
+    original_ids=$(head -n 1 "$out/bootstrap.pins")
+    grep -F "\"source_owner_ids\":[$original_ids]" "$receipt" |
+        grep -E '"source_copies":21[,}]' >/dev/null ||
+        fail 'reopened source pins, coverage or revision changed'
+
+    # An aborted destination may already hold bytes. Restore the same owner
+    # and repeat the append on the running routers, then verify the new copies.
+    reopen_owner 5
+    launch loss-grow 16384 /host/forge-service quorum-grow "$config" 1 1 "$target_triple"
+    complete loss-grow 120 16384
+    abort_count=0100000000000000
+    snapshot_config route-committed
+    route_pins route-committed committed
+    [ "$(cat "$out/route-committed.revision")" -gt "$active_revision" ] ||
+        fail 'growth did not advance CONFIG after abort'
+    [ "$(sed -n '1,2p' "$out/route-pending.pins")" = "$(sed -n '1,2p' "$out/route-committed.pins")" ] ||
+        fail 'retry changed the owner pins'
+    direct_probe direct-all 255 7 7
+    probe verify-seed verify 255 1
+    loss_status loss-final
+    grep -F '"state":"active"' "$out/loss-final.out" |
+        grep -E '"generation":2[,}]' | grep -E '"acks":2[,}]' |
+        grep -E '"objects":7[,}]' | grep -E '"actions":1[,}]' |
+        grep -E '"aborts":1[,}]' | grep -E '"repairs":0[,}]' |
+        grep -E "\"revision\":$(cat "$out/route-committed.revision")[,}]" >/dev/null ||
+        fail 'wrong catalog state after retry'
+
+    stop_server router-a-restored TERM 0
+    stop_server router-b-restored TERM 0
+    for label in 1-restored 2-restored 3-restored 4 5-restored 6; do stop_server "owner-$label" TERM 0; done
+    for slot in 1 2 3; do
+        running "voter-$slot" || fail "voter $slot exited before shutdown"
+        kill -TERM "$running_pid"
+    done
+    for slot in 1 2 3; do
+        collect "voter-$slot" 18 16384
+        case "$collected" in 0|143) ;; *) fail "voter $slot exit $collected after TERM";; esac
+    done
+    mark "pending_loss_complete order=$loss_order objects=7 source=21 destination=21 generation=2"
+}
