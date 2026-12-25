@@ -1,4 +1,4 @@
-//! Owner and voter lifecycle evidence for the ten-guest outage profile.
+//! Owner and voter lifecycle evidence for the ten-guest drills.
 use crate::{Phase, Result, boot_id, require};
 
 type VoterIdentity = (u64, u64);
@@ -6,9 +6,22 @@ const ACTIVE_LIMIT: u64 = 8192;
 const VOTER_SHUTDOWN_LIMIT: u64 = 16384;
 
 pub(crate) fn check(
+    events: &[&str],
+    phase: Phase,
+    id: usize,
+) -> Result<(String, Option<VoterIdentity>)> {
+    lifecycle(events, phase, id, phase.fresh() && matches!(id, 7 | 10))
+}
+
+pub(crate) fn traffic(events: &[&str], id: usize) -> Result<(String, Option<VoterIdentity>)> {
+    lifecycle(events, Phase::Fresh, id, false)
+}
+
+fn lifecycle(
     mut events: &[&str],
     phase: Phase,
     id: usize,
+    interrupted: bool,
 ) -> Result<(String, Option<VoterIdentity>)> {
     let (label, slot, endpoint) = match id {
         2..=7 => {
@@ -48,7 +61,7 @@ pub(crate) fn check(
     )?;
 
     let pinned = format!("{context} boot={boot}");
-    if phase.fresh() && matches!(id, 7 | 10) {
+    if interrupted {
         let stopped = row(
             &mut events,
             &format!("{label}_OFFLINE {pinned} endpoint={endpoint} pid="),
@@ -226,6 +239,50 @@ mod tests {
             verify(&cold, Phase::Reopen, 8).unwrap(),
             (OTHER_BOOT.into(), Some((628, 43)))
         );
+    }
+
+    #[test]
+    fn traffic_requires_uninterrupted_fresh_owner_7_and_voter_10() {
+        let cases = [
+            (7, owner(), 1..3, (BOOT.into(), None)),
+            (10, voter(), 2..5, (BOOT.into(), Some((u64::MAX, 153)))),
+        ];
+        for (id, mut rows, interrupted, expected) in cases {
+            let events: Vec<_> = rows.iter().map(String::as_str).collect();
+            assert_eq!(check(&events, Phase::Fresh, id).unwrap(), expected);
+            assert!(
+                traffic(&events, id).is_err(),
+                "node {id}: accepted outage rows"
+            );
+
+            rows.drain(interrupted);
+            let events: Vec<_> = rows.iter().map(String::as_str).collect();
+            assert_eq!(traffic(&events, id).unwrap(), expected);
+            assert!(
+                check(&events, Phase::Fresh, id).is_err(),
+                "node {id}: outage check accepted uninterrupted rows"
+            );
+        }
+    }
+
+    #[test]
+    fn traffic_checks_the_same_pins_counts_and_terminal_statuses() {
+        let mut rows = voter();
+        rows.drain(2..5);
+        for (index, old, new) in [
+            (0, "cluster=18446744073709551615", "cluster=0"),
+            (1, VOTER, "http://198.51.100.3:19202"),
+            (1, "phase=fresh", "phase=reopen"),
+            (2, "active_bytes=8192", "active_bytes=8193"),
+            (2, "shutdown_bytes=16384", "shutdown_bytes=16385"),
+            (3, BOOT, OTHER_BOOT),
+            (3, "status=143", "status=137"),
+        ] {
+            let mut changed = rows.clone();
+            changed[index] = changed[index].replace(old, new);
+            let events: Vec<_> = changed.iter().map(String::as_str).collect();
+            assert!(traffic(&events, 10).is_err(), "accepted {old} -> {new}");
+        }
     }
 
     #[test]
