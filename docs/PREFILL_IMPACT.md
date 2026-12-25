@@ -4,7 +4,7 @@ This paired fixture measures single-host contention between CAS reads and [live 
 
 ```sh
 cargo build --locked --release --manifest-path native/service/Cargo.toml \
-  --bin forge-service --example prefill-replay
+  --bins --example prefill-replay
 bin=native/service/target/release
 timeout -k 5 240 "$bin/examples/prefill-replay" "$bin/forge-service"
 ```

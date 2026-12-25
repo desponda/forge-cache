@@ -6,7 +6,7 @@ Use `reclaim-batch` to retire historical copies from several consecutive invento
 
 Inspect the current membership, stop the router and every owner, and use their original directories and quota configuration. Keep other maintenance commands stopped. Supply the action directory, exact generation, source port, maximum victims, maximum pages, input cursor and every current owner directory in membership order.
 
-    service=native/service/target/release/forge-service
+    bin=native/service/target/release
     "$service" inspect-cluster "$ACTION_DIR"
     "$service" reclaim-batch preview "$ACTION_DIR" 2 9101 64 4 start \
       "$DIR_9101" "$DIR_9102" "$DIR_9103" "$DIR_9201" "$DIR_9202" "$DIR_9203"
@@ -45,10 +45,10 @@ The batch fixture grows a 130-object source into a weighted six-owner cluster. I
 Use the release executable on the intended filesystem. The default runs one small-object pair. The optional pair count accepts 1 through 4, and the profile can be `small` or `shared`.
 
     cargo build --locked --release --manifest-path native/service/Cargo.toml \
-      --bin forge-service --example reclaim-replay
-    service=native/service/target/release/forge-service
-    native/service/target/release/examples/reclaim-replay batch "$service" 4 small > reclaim-batch-small.jsonl
-    native/service/target/release/examples/reclaim-replay batch "$service" 4 shared > reclaim-batch-shared.jsonl
+      --bins --example reclaim-replay
+    bin=native/service/target/release
+    "$bin/examples/reclaim-replay" batch "$bin/forge-service" 4 small > reclaim-batch-small.jsonl
+    "$bin/examples/reclaim-replay" batch "$bin/forge-service" 4 shared > reclaim-batch-shared.jsonl
 
 Use one Rust driver build across measurements. Treat earlier JavaScript timings as historical because the client and process supervision changed.
 

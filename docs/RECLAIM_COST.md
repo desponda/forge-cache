@@ -7,7 +7,7 @@ This paired benchmark compares a victim budget of one with a budget of eight und
 Build the Rust driver and Linux release binary. Run from the repository root. Set `TMPDIR` to a disposable directory on the filesystem under test.
 
     cargo build --locked --release --manifest-path native/service/Cargo.toml \
-      --bin forge-service --example reclaim-replay
+      --bins --example reclaim-replay
     native/service/target/release/examples/reclaim-replay single native/service/target/release/forge-service 4 > reclaim-cost.jsonl
 
 Use the same driver build for both arms. Earlier JavaScript timings are historical because the process monitor and the client library changed.
