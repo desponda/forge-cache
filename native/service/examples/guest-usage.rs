@@ -443,13 +443,36 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn samples_the_current_linux_process_and_reconciles_it() {
-        let before = sample(std::process::id()).unwrap();
-        let after = sample(std::process::id()).unwrap();
-        assert_eq!(before.pid, std::process::id());
+    fn reconciles_two_samples_of_a_live_linux_process() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        // Sample a separate, stable process as in the guest workload. Threads
+        // exiting in the test runner can make its procfs VmHWM fall between
+        // samples. Reconciliation must still refuse those intervals.
+        let mut target = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = target.stdin.take().unwrap();
+        let mut output = target.stdout.take().unwrap();
+        let mut echo = || {
+            input.write_all(b"x").unwrap();
+            let mut byte = [0];
+            output.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, *b"x");
+        };
+        echo();
+        let before = sample(target.id()).unwrap();
+        echo();
+        let after = sample(target.id()).unwrap();
+        drop(input);
+        assert!(target.wait().unwrap().success());
+        assert_eq!(before.pid, target.id());
         assert_eq!(before.start_ticks, after.start_ticks);
         assert!(after.hwm_kib > 0);
-        assert!(reconcile(&before, &after).is_ok());
+        reconcile(&before, &after).unwrap();
         assert!(bounded(File::open("/proc/self/stat").unwrap(), 2).is_err());
     }
 }
