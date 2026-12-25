@@ -76,6 +76,12 @@ to 3, an empty queue observation, direct exact reads on all three
 owners, and metrics of three failures and one completion.
 [Retirement witness](../../native/service/tests/catalog_presence/repair_meter.rs)
 
+After the middle owner returned, a distinct ticket with the first owner
+unavailable triggered no further healthy downloads. The router recorded
+a fourth failure, left the new ticket pending and kept the completion
+count at one. This checks that a successful pass cleared the old retry
+hint before the next ticket.
+
 These checks cover application payloads for one object and one blocked
 member. Other routers can still duplicate work. A full transfer pool,
 repeated failures or sustained admission can delay queue drain. The

@@ -19,8 +19,18 @@ In three [paired growth trials](../test/guest/quorum-growth/vm/TRAFFIC.md#measur
 the copy worker used owner-local verification. Median control network traffic
 fell 42.6% with empty targets and 99.5% with existing copies. All 5,760
 postflight copies verified on one physical host. Next measure owner CPU,
-device reads and foreground tails under concurrent load, quantify duplicate
-repair reads across routers and test independent host loss during an append.
+device reads and foreground tails under concurrent load and test
+independent host loss during an append.
+
+A [two-router repair fixture](decisions/0021-repair-retry-order.md)
+tracked downloads across three sweeps per router of one 64 KiB ticket.
+Retrying the unavailable owner first capped healthy reads at two payloads
+for a middle-slot outage and four for a last-slot outage, down from six
+and twelve. The returning owner received one upload and had to pass
+readback before retirement. [Router metrics](QUORUM.md#loopback-router-metrics)
+report completed repairs, failures and deferrals. Next measure duplicate
+traffic and foreground latency across multiple pages while a backlog
+drains on persistent volumes.
 
 The final [Rust workload drivers](TOOLING.md#migration-inventory) cover
 allocation, restart, growth, rolling recovery, repair, reconciliation, scrub,

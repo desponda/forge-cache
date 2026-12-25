@@ -224,8 +224,9 @@ Group and peer labels are zero-based positions in the committed layout.
 | `group`, `peer` | `read_attempts_total`, `read_selected_items_total`, `deadline_failures_total`, `skipped_calls_total` |
 | `group` | `degraded_write_items_total`, `repair_completions_total`, `repair_failures_total`, `repair_transfer_deferrals_total` |
 
-Degraded writes count acknowledged items carrying durable repair
-obligations, including renewed tickets. Repair completions count only
+Degraded writes count published items carrying durable repair obligations,
+including renewed tickets. A disconnected client may miss the acknowledgement.
+Repair completions count only
 confirmed exact ticket deletions by that router. A stale or already removed
 ticket earns no credit. A retirement call with an error earns no credit,
 even if etcd applied a deletion. Failure and deferral counters describe
