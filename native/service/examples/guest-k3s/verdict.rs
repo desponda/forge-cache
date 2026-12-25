@@ -102,17 +102,34 @@ pub(super) fn workload_report(
     count: u64,
 ) -> Result<()> {
     check(
-        matches!(mode, "seed" | "verify")
+        matches!(mode, "seed" | "verify" | "verify-owner")
             && (1..=u16::MAX as u64).contains(&port)
             && (1..=1 << 20).contains(&count)
             && first.checked_add(count - 1).is_some(),
-        "expected seed or verify with a valid port and blob range",
+        "expected seed, verify or verify-owner with a valid port and blob range",
     )?;
+    let (workload, field_count) = if mode == "verify-owner" {
+        let (source, destination) = match port {
+            19101 => ("192.0.2.1", "192.0.2.2"),
+            19102 => ("192.0.2.5", "192.0.2.6"),
+            19103 => ("192.0.2.9", "192.0.2.10"),
+            _ => return Err("verify-owner requires port 19101, 19102 or 19103".into()),
+        };
+        check(
+            text(report, "/sourceIp")? == source && text(report, "/destinationIp")? == destination,
+            "verify-owner endpoints do not match the requested private owner link",
+        )?;
+        ("guest-load-verify-owner-v1", 13)
+    } else {
+        ("guest-load-v1", 11)
+    };
     check(
-        report.as_object().is_some_and(|fields| fields.len() == 11)
-            && text(report, "/workload")? == "guest-load-v1"
+        report
+            .as_object()
+            .is_some_and(|fields| fields.len() == field_count)
+            && text(report, "/workload")? == workload
             && text(report, "/mode")? == mode,
-        "expected a complete guest-load-v1 receipt for the requested mode",
+        format_args!("expected a complete {workload} receipt for {mode}"),
     )?;
     let batches = count.div_ceil(16);
     for (key, expected) in [
@@ -514,3 +531,82 @@ pub(super) fn run(mode: &str, input: impl Read, output: &mut impl Write) -> Resu
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod direct_owner_tests {
+    use super::workload_report;
+    use serde_json::{Value, json};
+
+    fn ordinary(mode: &str, port: u64) -> Value {
+        json!({
+            "workload": "guest-load-v1", "mode": mode, "port": port,
+            "first": 1024, "count": 17, "batchItems": 16, "blobBytes": 131072,
+            "rpcCalls": 2, "totalBytes": 2228224, "elapsedMs": 5.0,
+            "rpcMs": {"p50": 1.0, "p95": 2.0, "p99": 2.0},
+        })
+    }
+
+    fn direct(port: u64, source: &str, destination: &str) -> Value {
+        let mut report = ordinary("verify-owner", port);
+        report["workload"] = json!("guest-load-verify-owner-v1");
+        report["sourceIp"] = json!(source);
+        report["destinationIp"] = json!(destination);
+        report
+    }
+
+    #[test]
+    fn verify_owner_binds_the_exact_link_pair_to_the_requested_port() {
+        for (port, source, destination) in [
+            (19101, "192.0.2.1", "192.0.2.2"),
+            (19102, "192.0.2.5", "192.0.2.6"),
+            (19103, "192.0.2.9", "192.0.2.10"),
+        ] {
+            workload_report(
+                &direct(port, source, destination),
+                "verify-owner",
+                port,
+                1024,
+                17,
+            )
+            .unwrap();
+        }
+
+        let check = |report: &Value| workload_report(report, "verify-owner", 19102, 1024, 17);
+        for report in [
+            direct(19101, "192.0.2.5", "192.0.2.6"),
+            direct(19102, "192.0.2.1", "192.0.2.6"),
+            direct(19102, "192.0.2.5", "192.0.2.10"),
+            direct(19102, "192.0.2.1", "192.0.2.2"),
+            direct(19102, "192.0.2.6", "192.0.2.5"),
+        ] {
+            assert!(check(&report).is_err());
+        }
+        let valid = direct(19102, "192.0.2.5", "192.0.2.6");
+        for field in ["sourceIp", "destinationIp", "port"] {
+            let mut incomplete = valid.clone();
+            incomplete.as_object_mut().unwrap().remove(field);
+            assert!(check(&incomplete).is_err(), "accepted missing {field}");
+        }
+        assert!(workload_report(&valid, "verify-owner", 19104, 1024, 17).is_err());
+        assert!(workload_report(&valid, "verify-owner", 19102, 1024, 16).is_err());
+        let mut malformed = valid;
+        malformed["rpcMs"]["p99"] = json!(3.0);
+        assert!(check(&malformed).is_err());
+    }
+
+    #[test]
+    fn ordinary_and_direct_receipts_are_not_interchangeable() {
+        let direct = direct(19101, "192.0.2.1", "192.0.2.2");
+        for mode in ["seed", "verify"] {
+            let legacy = ordinary(mode, 19101);
+            workload_report(&legacy, mode, 19101, 1024, 17).unwrap();
+            assert!(workload_report(&legacy, "verify-owner", 19101, 1024, 17).is_err());
+            assert!(workload_report(&direct, mode, 19101, 1024, 17).is_err());
+
+            let mut relabeled = direct.clone();
+            relabeled["workload"] = json!("guest-load-v1");
+            relabeled["mode"] = json!(mode);
+            assert!(workload_report(&relabeled, mode, 19101, 1024, 17).is_err());
+        }
+    }
+}
