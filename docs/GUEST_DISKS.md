@@ -6,6 +6,10 @@ empty `/data/actions` on the router guest and `/data/store` on each owner.
 Keep each volume and its assigned link with the same guest across
 restarts. Use only these preconfigured, isolated links.
 
+For the larger one-, two- and four-group throughput sweep and its
+limitations, see [guest scale evidence](GUEST_SCALE.md). That sweep also
+documents the `guest-load scale` and `guest-summary` examples.
+
 | Link | Router address | Owner address | Owner port |
 | --- | --- | --- | ---: |
 | Owner 1 | 192.0.2.1/30 | 192.0.2.2/30 | 19101 |
@@ -21,8 +25,9 @@ Build for the Linux guest architecture from the locked dependencies.
 ```sh
 CARGO_BUILD_JOBS=1 cargo build --offline --locked --release \
   --manifest-path native/service/Cargo.toml --features guest-lab \
-  --bin forge-service --example guest-load --example disk-deltas \
-  --example disk-reopen --example disk-receipts
+  --bin forge-service --example guest-load --example guest-summary \
+  --example guest-usage --example disk-deltas --example disk-reopen \
+  --example disk-receipts
 ```
 
 Make the binaries available to the relevant guests. Commands below

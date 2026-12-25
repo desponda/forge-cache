@@ -1,5 +1,12 @@
 //! Compare completed guest-load scale verify records in ordered owner triplets.
 //! Each triplet is one trial with 3, 6 and 12 owner guests on one physical host.
+//!
+//! Pass one JSON report file per topology, in that order, then repeat the
+//! triplet for each paired trial. The reports must match in workload range,
+//! client count and placement distribution. Example tests check paired math
+//! and reject mismatched, incomplete, duplicate-field and oversized reports.
+//! Run them with `cargo test --example guest-summary`. See
+//! `docs/GUEST_SCALE.md` for the command and evidence limits.
 #![forbid(unsafe_code)]
 
 use serde_json::{Deserializer, Map, Value, json};

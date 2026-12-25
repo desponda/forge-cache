@@ -1,4 +1,10 @@
 //! Bounded concurrent replay of the deterministic guest workload.
+//!
+//! The CLI is `guest-load scale seed|verify PORT FIRST COUNT CLIENTS`.
+//! Each lane owns a disjoint sequence of at-most-16-item RPC batches; reports
+//! include verified object totals, initial group counts and RPC percentiles.
+//! `cargo test --example guest-load` covers lane partitioning, exact loopback
+//! writes and reads, and rejection of a corrupted read response.
 use super::{
     BATCH_ITEMS, BLOB_BYTES, Blob, CONNECT_TIMEOUT, Client, Deadline, Mode, Options, PHASE_TIMEOUT,
     Result, percentile_ms, run_batch,
