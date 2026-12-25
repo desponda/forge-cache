@@ -1,0 +1,91 @@
+# Foreground traffic during storage pod loss and router restart
+
+Run this opt-in drill in a fresh disposable four-guest K3s lab, inside
+`forge-node1` with boot markers `forgeid=1 nodes=4`. It uses the private
+links, preload-only images, retained local-path claims and two-ack router
+from the [four-guest smoke fixture](../../../docs/K3S_REOPEN.md#four-guest-recovery).
+Use the same [owner](../owners.yaml) and [router](../router.yaml)
+manifests and keep the original directory layout when staging the
+scripts. Use a fresh default namespace and exclusive control of the
+lab. The driver talks only to the guest's K3s API on
+`https://127.0.0.1:6443` and the host-network router on
+`127.0.0.1:19000`. It needs no forwarded port.
+
+Build `forge-service`, `guest-load` and `guest-k3s` as in the smoke
+guide. Build the [foreground client](../../../native/service/examples/pod-traffic/README.md)
+with the same locked toolchain. Put `guest-k3s`, `pod-traffic` and GNU
+`timeout` on the control guest's PATH. The preloaded image must contain
+`forge-service` and `/usr/local/bin/guest-load`. The controller uses
+shell utilities already needed by the smoke lab and `awk` for compact
+receipt processing.
+
+```sh
+# In the disposable control guest, from the staged project root.
+# EVIDENCE is an absolute new directory under an existing writable parent.
+timeout -k 5s 480s sh test/k3s/traffic/run.sh "$EVIDENCE"
+```
+
+Use the fixed fixture without running the 48-object smoke test first.
+The driver creates the StatefulSets and claims and leaves them for
+inspection. On failure, preserve the evidence and inspect the lab
+before scaling any stopped role. Start a repeat from a fresh lab.
+Keep raw logs private.
+
+## Required observations
+
+1. Require one healthy generation-1 group, zero repair debt, correct
+   placement and stable claim bindings. Seed indices 0–31. Run the
+   foreground client from index 1024 and wait for a verified read sweep,
+   write acknowledgement and exact write readback.
+2. Scale owner 3 to zero and confirm its pod is absent and its claim
+   still bound. Require Forge health to identify port 19103 as the
+   sole unavailable member. Fence the growing receipt log at its
+   current complete line count. Require both seed read batches, a new
+   write dispatch and acknowledgement, and its readback after that
+   fence. An acknowledgement for a write started before the fence
+   cannot satisfy the witness. Stop the client by marker while owner 3
+   stays absent and require its fresh-channel audit to pass.
+3. Read the durable repair count before restarting the router. It must
+   include at least the acknowledged writes with the fenced read-and-
+   write witness, and can include writes attempted around the loss or
+   with an unknown client result. It cannot exceed the number of unique
+   attempts. Stop the router with the foreground client already reaped.
+   Record this separately as the intentional router gap and do not
+   count it as a storage-tier outage. Start the replacement on the
+   same claim and require a new pod UID, the same generation, the
+   same debt, and owner 3 still absent.
+4. Before returning owner 3, verify the 32 seeds and **every** exact
+   acknowledged index from the first client against the cold router
+   using `guest-load verify`. Contiguous indices are combined into
+   ranges, with gaps left by unacknowledged attempts preserved. Recheck
+   that debt is unchanged and owner 3 is absent.
+5. Restore owner 3 on the original binding with a new pod UID. Require
+   all three owners healthy and debt zero. Verify the old ledger again
+   and run another foreground cycle from index 2048. Require an exact
+   read and write witness, a successful final audit, and full health
+   with zero debt afterward.
+
+`timeline` identifies the control-plane boundaries. Each client
+records JSONL and stderr. Its ledger CSV begins with the attempted,
+acknowledged, fenced acknowledged and unacknowledged counts, followed
+by acknowledged `index,sha256` records. Separate health, debt,
+placement, binding and readback receipts allow checks against the
+observed states. A failed or incomplete phase stops the trial.
+
+The traffic client stays active across the storage pod scale-down. It
+does not run through the deliberate router gap, so this drill measures
+readability after router replacement rather than request availability
+during that gap. Repair drain comes from the router's versioned debt report, and byte
+checks use its REAPI. An independent physical replica check requires
+a separate direct-owner audit. The guests share one physical failure domain.
+
+## Offline checks
+
+```sh
+sh -n test/k3s/traffic/run.sh
+sh test/k3s/traffic/test-ledger.sh
+```
+
+The synthetic receipts cover a complete witness with an unknown write,
+a pre-fence read or write, a missing readback, an incomplete audit, a
+duplicate acknowledgement, a substituted digest and a clock regression.
