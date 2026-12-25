@@ -1,10 +1,36 @@
 mod context;
+#[cfg(target_os = "linux")]
+mod native_cli;
+#[cfg(target_os = "linux")]
+mod operator;
 mod process;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "../../tests/support/mod.rs"]
+mod support;
+#[cfg(target_os = "linux")]
+mod watchdog;
+#[cfg(target_os = "linux")]
+#[allow(dead_code, clippy::doc_lazy_continuation)]
+mod wire {
+    tonic::include_proto!("api");
+}
+#[cfg(target_os = "linux")]
+mod codec {
+    pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
+}
 
 use std::{env, ffi::OsString, path::PathBuf, process::ExitCode, time::Duration};
 
 const USAGE: &str = "Usage: forge-verify context [--check-only] [--root CHECKOUT] [--ignore FILE] \
-                     [--cargo EXECUTABLE] [--target TRIPLE] [--timeout SECONDS]";
+                     [--cargo EXECUTABLE] [--target TRIPLE] [--timeout SECONDS]\n       \
+                     forge-verify native-cli FORGE_SERVICE\n       \
+                     forge-verify native-config FORGE_SERVICE\n       \
+                     forge-verify native-health FORGE_SERVICE\n       \
+                     forge-verify native-space FORGE_SERVICE\n       \
+                     forge-verify native-shutdown FORGE_SERVICE\n       \
+                     forge-verify native-maintenance-fences FORGE_SERVICE\n       \
+                     forge-verify native-inventory-pins FORGE_SERVICE";
 
 struct Options {
     root: PathBuf,
@@ -84,7 +110,42 @@ impl Options {
 }
 
 fn main() -> ExitCode {
-    let options = match Options::parse(env::args_os().skip(1)) {
+    let mut args = env::args_os().skip(1).peekable();
+    let result = match args.peek().and_then(|arg| arg.to_str()) {
+        #[cfg(target_os = "linux")]
+        Some("--operator-worker") => {
+            args.next();
+            Some(watchdog::run_worker(args.by_ref()))
+        }
+        Some(
+            command @ ("native-cli"
+            | "native-config"
+            | "native-health"
+            | "native-space"
+            | "native-shutdown"
+            | "native-maintenance-fences"
+            | "native-inventory-pins"),
+        ) => {
+            let command = command.to_owned();
+            args.next();
+            #[cfg(target_os = "linux")]
+            let result = watchdog::run(&command, args.by_ref());
+            #[cfg(not(target_os = "linux"))]
+            let result = Err(format!("{command} requires Linux"));
+            Some(result)
+        }
+        _ => None,
+    };
+    if let Some(result) = result {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let options = match Options::parse(args) {
         Ok(Some(options)) => options,
         Ok(None) => {
             println!("{USAGE}");

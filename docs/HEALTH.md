@@ -38,11 +38,11 @@ The Capabilities exchange checks endpoint response, role and pinned identity at 
 
 ## Verify on a disposable cluster
 
-From a clean checkout on Linux with Rust and Node 24, run:
+From the repository root on Linux with the locked Rust dependencies cached, run:
 
 ```sh
-cargo build --locked --manifest-path native/service/Cargo.toml
-node scripts/native-health.mjs native/service/target/debug/forge-service
+cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin=forge-service --example forge-verify
+native/service/target/debug/examples/forge-verify native-health native/service/target/debug/forge-service
 ```
 
-The fixture uses six owners in two groups. It checks a running router, exact group counts, missing owners, swapped ports, a retaining owner, stalled listeners, recovery, the offline inspection command and malformed committed membership. It uses only disposable directories and loopback sockets. The two simultaneous stalls check that the deadlines do not accumulate per owner.
+The fixture uses six owners in two groups. It checks a running router, exact group counts, missing owners, swapped ports, a retaining owner, stalled listeners, recovery, the offline inspection command and malformed committed membership. It creates its own disposable action and store directories and assigns ephemeral loopback ports. Set `TMPDIR` to a writable local filesystem if the default temporary directory is unsuitable. No existing cache data or fixture files are needed. The two simultaneous stalls check that the deadlines do not accumulate per owner.

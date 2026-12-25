@@ -33,7 +33,7 @@ service=native/service/target/release/forge-service
 
 ## Machine-checkable CLI inventory
 
-The checker reads this JSON inventory, confirms each usage clause still appears in the Rust CLI usage text, and checks listed fixture evidence in the repository. `minArgs` and `maxArgs` count tokens following `forge-service`; `null` means the command accepts a bounded or unbounded tail.
+The checker discovers command names from the service usage text and uses this JSON inventory to validate argument counts and listed fixture evidence. It independently recognizes the bare maintenance names covered by the previous checker, so their stale examples still fail after both the usage clause and inventory entry disappear. `minArgs` and `maxArgs` count tokens following `forge-service`; `null` means the command accepts a bounded or unbounded tail.
 
 ```json maintenance-cli-inventory
 {
@@ -41,8 +41,8 @@ The checker reads this JSON inventory, confirms each usage clause still appears 
   "forms": [
     { "id": "owner", "usage": "DIR PORT", "default": true, "prefix": [], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "scripts/native-reconcile.mjs", "text": "[dir, port]" }] },
     { "id": "frontend", "usage": "frontend OWNER_PORT PORT", "prefix": ["frontend"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "scripts/native-ram.mjs", "text": "['frontend', String(port), '0']" }] },
-    { "id": "cluster", "usage": "cluster ACTION_DIR PORT P1,P2,P3 ...", "prefix": ["cluster"], "minArgs": 4, "maxArgs": null, "evidence": [{ "file": "scripts/native-health.mjs", "text": "['cluster', actions, 0," }] },
-    { "id": "cluster-health", "usage": "cluster-health ACTION_DIR", "prefix": ["cluster-health"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "scripts/native-health.mjs", "text": "command('cluster-health', code)" }] },
+    { "id": "cluster", "usage": "cluster ACTION_DIR PORT P1,P2,P3 ...", "prefix": ["cluster"], "minArgs": 4, "maxArgs": null, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": ".arg(\"cluster\")" }] },
+    { "id": "cluster-health", "usage": "cluster-health ACTION_DIR", "prefix": ["cluster-health"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/examples/forge-verify/operator/health.rs", "text": "command(\"cluster-health\", code)" }] },
     { "id": "repair-status", "usage": "repair-status ACTION_DIR", "prefix": ["repair-status"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "scripts/native-repair-status.mjs", "text": "['repair-status', actions]" }] },
     { "id": "inspect-cluster", "usage": "inspect-cluster ACTION_DIR", "prefix": ["inspect-cluster"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "scripts/native-cluster.mjs", "text": "['inspect-cluster', join(root, name)]" }] },
     { "id": "plan-growth", "usage": "plan-growth ACTION_DIR WEIGHT", "prefix": ["plan-growth"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "scripts/native-cluster.mjs", "text": "['plan-growth', join(root, name), '2']" }] },
@@ -70,10 +70,10 @@ The checker reads this JSON inventory, confirms each usage clause still appears 
 
 ## Check the documented contract
 
-Run the repository-local checker without building the service or contacting a cluster:
+Run the static checks from the repository root on macOS or Linux with the locked dependencies cached:
 
 ```sh
-node scripts/check-maintenance-docs.mjs
+cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-features --example repo-checks
 ```
 
-It checks active operator guides (`README.md`, `HEALTH.md`, `OPERATIONS.md`, `RECLAIM.md`, `RECONCILE.md` and this file). Historical verification transcripts and decision records are excluded. The checker includes offline parser fault cases for stale forms, missing required arguments, broken local paths and accepted placeholders.
+It checks active operator guides, including the [live growth and restart examples](LIVE_GROWTH.md). The inventory defines valid command forms, aliases, and modes. Historical verification transcripts and decision records are excluded. The checker includes offline fault cases for stale forms, missing or extra arguments, broken local paths, and accepted placeholders.

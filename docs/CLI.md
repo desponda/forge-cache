@@ -26,11 +26,12 @@ After weighted growth, `reclaim preview|apply ACTION_DIR GENERATION SOURCE_PORT 
 
 ## Executable contract check
 
-On Linux with Node 24 and the locked npm dependencies, build the binary and run:
+On Linux, build the binary and run the Rust contract fixture:
 
 ```sh
 cargo build --locked --release --manifest-path native/service/Cargo.toml
-node scripts/check-native-cli.mjs native/service/target/release/forge-service
+cargo run --locked --manifest-path native/service/Cargo.toml --example forge-verify -- \
+  native-cli native/service/target/release/forge-service
 ```
 
-The fixture uses only temporary synthetic stores and loopback services. It checks the command usage, rejected arguments and budgets, membership generation and cursor behavior, repeated maintenance operations, and retained blob contents after eviction, compaction, trimming and reopen. It does not replace the REAPI wire, crash-recovery or production gates in [verification](VERIFICATION.md) and [production requirements](PRODUCTION.md).
+The fixture uses only temporary synthetic stores and loopback services. A parent watchdog enforces a 180-second deadline on the isolated worker and its service processes. Commands, readiness and exit waits retain shorter limits. Each gRPC call has five seconds for headers, body and trailers. It checks the command usage, rejected arguments and budgets, membership generation and cursor behavior, repeated maintenance operations, and retained blob contents after eviction, compaction, trimming and reopen. It does not replace the REAPI wire, crash-recovery or production gates in [verification](VERIFICATION.md) and [production requirements](PRODUCTION.md).

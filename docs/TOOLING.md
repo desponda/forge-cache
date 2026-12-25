@@ -2,6 +2,15 @@
 
 Use Rust for new native verification and for tooling that exercises storage behavior or platform-specific process controls. Keep developer entrypoints in Cargo examples or integration tests. Use separate modules for fixture setup, process control and assertions where those responsibilities differ. Examples stay outside the production binary and container. The SQLite reference server is retired. Preserve the JavaScript protocol clients that exercise the native service until their Rust replacements have matching evidence. Keep shell and PowerShell for platform launch and environment setup. Avoid adding Python or JavaScript ports as an intermediate migration step.
 
+## Repository and native acceptance checks
+
+Run the portable repository checker and the Linux binary-driven fixtures from
+[Operator checks](VERIFICATION.md#operator-checks). The storage crate declares
+`regex` and `serde_json` as development dependencies for the portable checker.
+The runtime fixtures use the service crate's existing protocol stack and the
+test-only process supervisor. Use the two locked Cargo caches before switching
+to offline mode.
+
 ## Docker build context
 
 Run from the repository root on Linux with Git and the locked Rust dependencies already cached. Cargo discovers the example without a manifest change. The service crate uses the Linux-only segment module, so these Cargo commands require a Linux host to execute the example.
@@ -49,7 +58,11 @@ rollback and file-checksum results stay with the historical server.
 | Linux file-size fault | `scripts/native-cluster-pressure.mjs` embeds Python to set `RLIMIT_FSIZE`, ignore `SIGXFSZ` and exec a disposable process. Linux CI and the pressure guide use the fixture. | Use a native fixture for the limit and signal disposition. Verify the exact partial-write refusal and recovery before removing the helper. Preserve the configured-quota case. |
 | Durable admission and frontend benchmarks | `scripts/admit.py`, `tools/admit.mjs` and `tools/frontend-bursts.mjs` target native services. The verification guide records their commands and workload versions. | Preserve seeds, trial order, timings, checks, environment metadata and output schemas. The old Node HTTP pair remains historical. |
 | Native service protocol and lifecycle clients | `scripts/native-*.mjs`, `scripts/lib/` and shared gRPC dependencies in `package.json`. See `verify.yml` for CI selectors and the verification guide for experiments. | Port one fixture family at a time. Keep exact per-object ledgers, negative paths, outage/reopen evidence, deadlines and resource accounting. Remove each client only after its replacement passes on Linux. |
-| Repository contracts | `scripts/check-doc-links.mjs`, `scripts/check-maintenance-docs.mjs`, `scripts/check-native-config.mjs` and `scripts/check-native-cli.mjs`. | Preserve schema and doc drift failures and existing CLI behavior. |
+| Operator startup and health | `forge-verify native-config FORGE_SERVICE` and `forge-verify native-health FORGE_SERVICE` run in Linux CI. See the [operator checks](VERIFICATION.md#operator-checks). | Keep the runtime diagnostics, no-write startup rejections, exact group and owner reports, bounded stalls, and damaged-membership checks. |
+| Graceful shutdown | `forge-verify native-shutdown FORGE_SERVICE` runs in Linux CI. See [native shutdown](VERIFICATION.md#native-shutdown). | Preserve admitted upload flow control, GOAWAY, repeated SIGTERM, exact acknowledgement and reopen, and idle frontend and router termination. |
+| Maintenance fences and inventory pins | `forge-verify native-maintenance-fences FORGE_SERVICE` runs in Linux CI. Run `forge-verify native-inventory-pins FORGE_SERVICE` for the real 30-second lease and action churn. See [operator checks](VERIFICATION.md#operator-checks). | Preserve action and replica readback after the single winning cutover, the fixed pin deadline, and independent file allocation and charge checks. |
+| Owner reserve | `forge-verify native-space FORGE_SERVICE` checks owner reserve behavior in Linux CI. See [filesystem reserve](SPACE.md#verification). | Keep both retention modes, exact wire statuses, refusal without writes, and recovery after a failed filesystem query. |
+| Repository contracts | `repo-checks` validates Markdown links, active guide commands, fixture paths, and native configuration on macOS and Linux. `forge-verify native-cli FORGE_SERVICE` exercises the local executable. | Keep negative parser fixtures, bounded process lifetimes and byte-for-byte store checks during integration. |
 | Capacity planning | [Rust capacity example](../native/examples/capacity.rs), checked in Linux and Windows CI without default features. | The retired Node vectors are preserved alongside checked arithmetic at the integer boundary. Use the [production sizing example](PRODUCTION.md#capacity-planning). |
 
 The Python vector attribution in `scripts/native-cluster.mjs` and upstream language references in the protocol schemas describe provenance. They require no runtime migration.

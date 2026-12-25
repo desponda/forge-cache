@@ -74,18 +74,19 @@ Use [live growth](LIVE_GROWTH.md) with pinned inventories on every owner. Both a
 
 ## Check the reference and CLI contract
 
-Run the dependency-free reference checker from the repository root:
+Run the static checks from the repository root on macOS or Linux with the locked dependencies cached:
 
 ```sh
-node scripts/check-native-config.mjs
+cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-features --example repo-checks
 ```
 
 It discovers production `FORGE_` names in Rust source, requires each supported setting in this reference, checks declared role rejection text and checks that the usage text retains its listed maintenance commands. Synthetic drift cases cover a new undocumented setting, test hooks, benchmark-only source paths, role error changes and a missing usage command.
 
-Run the binary-driven configuration fixture on Linux after building the native service:
+From the repository root on Linux with the locked Rust dependencies cached, run the binary-driven configuration fixture:
 
 ```sh
-node scripts/native-config.mjs target/release/forge-service
+cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin=forge-service --example forge-verify
+native/service/target/debug/examples/forge-verify native-config native/service/target/debug/forge-service
 ```
 
 It checks missing-argument usage, malformed owner configuration and storage-only setting rejection by frontend and router processes. It uses temporary directories and loopback-only inputs.
@@ -96,7 +97,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
 
 ```json native-config-inventory
 {
-  "usageCommands": ["cluster-edge", "cluster-live-edge", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
+  "usageCommands": ["cluster-edge", "cluster-live-edge", "cluster-current", "grow-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
   "variables": [
     { "name": "FORGE_MAX_BYTES", "role": "owner and cluster router local stores", "default": "1073741824 bytes", "accepted": "unsigned byte count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_OBJECTS", "role": "owner and cluster router local stores", "default": "65536", "accepted": "unsigned count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
