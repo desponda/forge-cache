@@ -1058,6 +1058,9 @@ mod refill_work;
 #[path = "tests/repeated_items.rs"]
 mod repeated_items;
 
+#[path = "tests/resident_transaction.rs"]
+mod resident_transaction;
+
 #[path = "tests/pressure.rs"]
 mod pressure;
 
