@@ -29,6 +29,13 @@ use std::{
     time::{Duration, Instant},
 };
 use support::{Service, TestRoot};
+
+impl AsRef<std::path::Path> for TestRoot {
+    fn as_ref(&self) -> &std::path::Path {
+        self.path()
+    }
+}
+
 use tokio::{
     signal::unix::{SignalKind, signal},
     time::timeout,
@@ -85,7 +92,7 @@ impl Blob {
 
 struct Lab<'a> {
     binary: &'a Path,
-    root: TestRoot,
+    root: std::sync::Arc<TestRoot>,
     action: PathBuf,
     limits: bool,
 }
@@ -108,7 +115,7 @@ impl Server {
 
 impl<'a> Lab<'a> {
     fn new(binary: &'a Path, limits: bool) -> Result<Self> {
-        let root = TestRoot::new()?;
+        let root = std::sync::Arc::new(TestRoot::new()?);
         let action = root.store("actions")?.canonicalize()?;
         Ok(Self {
             binary,
@@ -204,7 +211,7 @@ impl<'a> Lab<'a> {
     async fn report(&self, mut command: Command, limit: Duration) -> Result<(String, f64)> {
         // Time only the maintenance process from spawn through exit and capture.
         let began = Instant::now();
-        let mut child = process::Process::start(&mut command, self.root.path())?;
+        let mut child = process::Process::start_in(&mut command, &self.root)?;
         let text = timeout(limit, child.wait()).await??;
         let ms = began.elapsed().as_secs_f64() * 1e3;
         Ok((text.trim().to_owned(), ms))

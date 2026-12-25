@@ -321,7 +321,7 @@ pub(super) async fn run(binary: &Path, local_verify: bool) -> Result<()> {
     if offline.acknowledged().count() != BACKLOG {
         return Err("pressure requires all backlog writes to be acknowledged".into());
     }
-    let initial = queue(binary, &root.0, &actions).await?;
+    let initial = queue(binary, &root, &actions).await?;
     if initial.0 != [BACKLOG as u64, 0] || repair_counters(address).await?.completed != [0, 0] {
         return Err(format!("unexpected initial debt or repair completions {initial:?}").into());
     }
@@ -373,10 +373,8 @@ pub(super) async fn run(binary: &Path, local_verify: bool) -> Result<()> {
         }
         Ok::<_, Box<dyn std::error::Error>>(samples)
     };
-    let (samples, drained) = tokio::join!(
-        collect,
-        await_drain(binary, &root.0, &actions, REPAIR_LIMIT)
-    );
+    let (samples, drained) =
+        tokio::join!(collect, await_drain(binary, &root, &actions, REPAIR_LIMIT));
     let samples = samples?;
     let return_overlap = overlap(&samples, restart_began, end);
     if return_overlap < MIN_OVERLAP {

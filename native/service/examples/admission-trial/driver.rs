@@ -187,10 +187,16 @@ async fn shutdown(server: &mut Process) -> Result<()> {
     Ok(())
 }
 
-async fn replay(options: &Options, binary: usize, folder: &Path, sequence: &str) -> Result<Value> {
+async fn replay(
+    options: &Options,
+    binary: usize,
+    guard: &std::sync::Arc<TrialDir>,
+    sequence: &str,
+) -> Result<Value> {
+    let folder = &guard.0;
     let mut owner_command = command(&options.binaries[binary], folder);
     owner_command.arg(folder).arg("0");
-    let mut owner = Process::start(&mut owner_command, folder)?;
+    let mut owner = Process::start_in(&mut owner_command, guard)?;
     let port = timeout(START, owner.ready(0))
         .await
         .map_err(|_| "admission owner startup deadline")??;
@@ -203,7 +209,7 @@ async fn replay(options: &Options, binary: usize, folder: &Path, sequence: &str)
         &options.ticks.to_string(),
         sequence,
     ]);
-    let mut client = Process::start(&mut client_command, folder)?;
+    let mut client = Process::start_in(&mut client_command, guard)?;
     let output: Result<String> = timeout(CLIENT, client.wait())
         .await
         .map_err(|_| "rpc-replay command deadline".into())
@@ -233,11 +239,11 @@ async fn run_matrix(options: &Options) -> Result<()> {
     let files = options.hashes()?;
     let reopened_sequence = if options.concurrent { "lanes=0" } else { "0" };
     for trial in matrix(options.concurrent) {
-        let folder = TrialDir::new()?;
-        let mut row = replay(options, trial.binary, &folder.0, trial.sequence)
+        let folder = std::sync::Arc::new(TrialDir::new()?);
+        let mut row = replay(options, trial.binary, &folder, trial.sequence)
             .await
             .map_err(|error| trial.failure("load", error))?;
-        let reopened = replay(options, trial.binary, &folder.0, reopened_sequence)
+        let reopened = replay(options, trial.binary, &folder, reopened_sequence)
             .await
             .map_err(|error| trial.failure("reopen", error))?;
         if files != options.hashes()? {

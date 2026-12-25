@@ -2,12 +2,11 @@
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::process::{Pid, Signal, kill_process};
 use std::{
-    fs::{self, DirBuilder},
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddrV4},
-    os::unix::fs::DirBuilderExt,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -16,9 +15,11 @@ pub const POLL: Duration = Duration::from_millis(10);
 const DROP_REAP: Duration = Duration::from_millis(250);
 const OUTPUT_LIMIT: usize = 8192;
 
+type Fixture = Arc<dyn AsRef<Path> + Send + Sync>;
+
 pub struct Process {
     child: Option<Child>,
-    root: PathBuf,
+    root: Option<Fixture>,
     stdout: ChildStdout,
     stderr: ChildStderr,
     out: Vec<u8>,
@@ -30,12 +31,24 @@ impl Process {
         self.child.as_ref().expect("tracked child").id()
     }
 
-    pub fn start(command: &mut Command, root: &Path) -> io::Result<Self> {
-        // The caller owns this disposable directory and normally removes it
-        // after the child exits. A failed reap keeps the directory for review.
-        let root = std::path::absolute(root)?;
+    #[cfg(test)]
+    #[allow(dead_code)] // Only integration fixtures use borrowed action directories.
+    pub fn start(command: &mut Command, directory: &Path) -> io::Result<Self> {
+        Self::spawn(command, directory, None)
+    }
+
+    #[allow(dead_code)] // Shared by benchmarks and integration fixtures.
+    pub fn start_in(
+        command: &mut Command,
+        root: &Arc<impl AsRef<Path> + Send + Sync + 'static>,
+    ) -> io::Result<Self> {
+        Self::spawn(command, root.as_ref().as_ref(), Some(root.clone()))
+    }
+
+    fn spawn(command: &mut Command, directory: &Path, root: Option<Fixture>) -> io::Result<Self> {
+        // The directory guard is installed before any fallible pipe setup.
         let mut child = command
-            .current_dir(&root)
+            .current_dir(directory)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -146,11 +159,21 @@ impl Process {
         }) else {
             return Ok(());
         };
-        let handoff = retain_and_reap(&self.root, pid, || {
+        // Existing integration tests borrow an action directory without
+        // owning its guard. They must still reap synchronously before that
+        // directory leaves scope. All benchmark commands own a pin.
+        let Some(root) = &self.root else {
+            return child.wait().map(drop);
+        };
+        let handoff = retain_and_reap(root, |guard| {
             thread::Builder::new()
                 .name("forge-fixture-reaper".into())
                 .spawn(move || {
-                    let _ = child.wait();
+                    if child.wait().is_err() {
+                        // Lost the ability to prove exit. Leave the disposable
+                        // store in place even if the main task unwinds.
+                        std::mem::forget(guard);
+                    }
                 })
                 .map(drop)
         });
@@ -197,52 +220,19 @@ fn poll_exit(budget: Duration, mut exited: impl FnMut() -> io::Result<bool>) -> 
     }
 }
 
-fn retain_and_reap(root: &Path, pid: u32, reaper: impl FnOnce() -> io::Result<()>) -> String {
-    // Callers remove the original scratch path when they unwind. Move the
-    // directory before handing off the child, so it remains available even
-    // if launching the reaper fails or the benchmark process exits first.
-    let retained = match retain_root(root, pid) {
-        Ok(Some(path)) => format!("preserved fixture at {}", path.display()),
-        Ok(None) => format!("fixture path already absent: {}", root.display()),
-        Err(error) => format!("could not preserve fixture at {}: {error}", root.display()),
-    };
-    match reaper() {
-        Ok(()) => retained,
-        Err(error) => format!("{retained}; could not start child reaper: {error}"),
-    }
-}
-
-fn retain_root(root: &Path, pid: u32) -> io::Result<Option<PathBuf>> {
-    let parent = root
-        .parent()
-        .ok_or_else(|| io::Error::other("fixture root has no parent"))?;
-    let mut builder = DirBuilder::new();
-    builder.mode(0o700);
-    for suffix in 0..16 {
-        let recovery = parent.join(format!(
-            "forge-unreaped-{}-{pid}-{suffix}",
-            std::process::id()
-        ));
-        match builder.create(&recovery) {
-            Ok(()) => {
-                let destination = recovery.join("fixture");
-                if let Err(error) = fs::rename(root, &destination) {
-                    fs::remove_dir(&recovery)?;
-                    return if error.kind() == io::ErrorKind::NotFound && !root.try_exists()? {
-                        Ok(None)
-                    } else {
-                        Err(error)
-                    };
-                }
-                return Ok(Some(destination));
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
+fn retain_and_reap(root: &Fixture, start: impl FnOnce(Fixture) -> io::Result<()>) -> String {
+    // Pin the original directory, even on a full or stalled volume. Do
+    // not rename it or depend on a second filesystem operation to retain it.
+    let path = root.as_ref().as_ref().display();
+    match start(root.clone()) {
+        Ok(()) => format!("reaper holds fixture {path}"),
+        Err(error) => {
+            // The OS refused the reaper. Intentionally retain one guard until
+            // process exit rather than deleting files a child may still use.
+            std::mem::forget(root.clone());
+            format!("preserved {path}; could not start child reaper: {error}")
         }
     }
-    Err(io::Error::other(
-        "could not reserve a fixture recovery path",
-    ))
 }
 
 fn drain(pipe: &mut impl Read, out: &mut Vec<u8>) -> io::Result<()> {
@@ -276,29 +266,27 @@ mod tests {
     }
 
     #[test]
-    fn unreaped_fixture_survives_reaper_creation_failure() {
-        let pid = std::process::id();
-        let parent = std::env::temp_dir().join(format!("forge-process-test-{pid}"));
-        DirBuilder::new().mode(0o700).create(&parent).unwrap();
-        let root = parent.join("disposable");
-        fs::create_dir(&root).unwrap();
-        fs::write(root.join("payload"), b"fixture evidence").unwrap();
-        let existing = parent.join(format!("forge-unreaped-{pid}-1-0"));
-        fs::create_dir(&existing).unwrap();
-        fs::write(existing.join("marker"), b"prior fixture").unwrap();
-        let retained = parent.join(format!("forge-unreaped-{pid}-1-1/fixture"));
-        let result = retain_and_reap(&root, 1, || {
-            assert!(!root.exists());
-            assert_eq!(fs::read(retained.join("payload"))?, b"fixture evidence");
-            Err(io::Error::other("injected thread creation failure"))
+    fn reaper_owns_the_fixture_until_it_observes_exit() {
+        let root: Fixture = Arc::new(std::path::PathBuf::from("fixture"));
+        let weak = Arc::downgrade(&root);
+        let mut held = None;
+        retain_and_reap(&root, |guard| {
+            held = Some(guard);
+            Ok(())
         });
-        assert_eq!(
-            fs::read(retained.join("payload")).unwrap(),
-            b"fixture evidence"
-        );
-        assert_eq!(fs::read(existing.join("marker")).unwrap(), b"prior fixture");
-        assert!(result.contains("preserved fixture at"));
-        assert!(result.contains("injected thread creation failure"));
-        fs::remove_dir_all(parent).unwrap();
+        drop(root);
+        assert!(weak.upgrade().is_some());
+        drop(held);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn unreaped_fixture_survives_reaper_creation_failure() {
+        let root: Fixture = Arc::new(std::path::PathBuf::from("fixture"));
+        let weak = Arc::downgrade(&root);
+        let detail = retain_and_reap(&root, |_| Err(io::Error::other("injected failure")));
+        drop(root);
+        assert!(weak.upgrade().is_some());
+        assert!(detail.contains("injected failure"));
     }
 }
