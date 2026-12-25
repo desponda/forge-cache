@@ -66,11 +66,18 @@ jobs:
           PATH="$PWD/target/debug/examples:$PATH" sh ../../test/k3s/traffic/test-ledger.sh
           sh ../../test/k3s/traffic/test-status.sh
           sh ../../test/k3s/traffic/test-direct.sh
-          cargo test --locked --offline --features guest-lab --test quorum_cli_lab
+          cargo test --locked --offline --features guest-lab --test quorum_cli_lab \
+            --example quorum-growth-probe
           cargo test --locked --offline --example quorum-load --example quorum-probe \
-            --example quorum-audit --example quorum-guests --example quorum-drill
+            --example quorum-audit --example quorum-guests --example quorum-drill \
+            --example quorum-growth-probe
           sh ../../test/guest/quorum/test-restart.sh
           sh ../../test/guest/quorum/test-voter.sh
+          for fixture in ../../test/guest/quorum-growth/*.sh ../../test/guest/quorum-growth/vm/*.sh; do
+            sh -n "$fixture"
+          done
+          sh ../../test/guest/quorum-growth/test-outage-evidence.sh
+          sh ../../test/guest/quorum-growth/vm/outage-test.sh
           cargo test --locked --offline --example growth-trials
           sh ../../test/guest/growth-trials/test-run-pairs.sh
           cargo build --locked --offline --example disk-deltas --example guest-usage --example guest-cost --example guest-summary --example guest-cost-replay

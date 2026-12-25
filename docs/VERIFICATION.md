@@ -10,6 +10,37 @@ etcd and etcdctl binaries. The [guest trial](../test/guest/quorum/GUEST.md)
 requires a separate disposable environment and preserved volumes. Keep
 the operator, process and guest results separate.
 
+For [online catalog expansion](QUORUM_GROWTH.md), follow the
+[loopback and ten-guest procedures](../test/guest/quorum-growth/README.md).
+Verify a destination miss after a complete foreground acknowledgement,
+three matching copies before activation, rejection of stale worker claims,
+and exact route, action and replica agreement after a second boot. Also
+exercise cancellation when a prepared destination goes offline. Keep
+strict catalog results separate from the local two-copy profile.
+
+For the [opt-in shared two-copy policy](decisions/0020-catalog-repair.md)
+use both the [process exercise](QUORUM_DRILL.md#combined-owner-and-voter-outage-after-an-append)
+and the [ten-guest recovery procedure](../test/guest/quorum-growth/vm/OUTAGE.md).
+Retain both sets of serial logs. On a Linux build host run these checks
+from the repository root. Set `OUTAGE_ROOT` to the parent of the two
+phase directories `fresh` and `reopen`.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service --test quorum_contract --test catalog_presence --example quorum-guests
+sh test/guest/quorum-growth/test-outage-evidence.sh
+sh test/guest/quorum-growth/vm/outage-test.sh
+cargo run --locked --offline --manifest-path native/service/Cargo.toml \
+  --example quorum-guests -- outage "$OUTAGE_ROOT"
+```
+
+Require matching cold volume receipts on all nine owner and voter disks.
+The first paired run predated these receipts. A replay of those earlier
+logs must fail. The repeat verifies all 20 boots, the eight paired writes,
+six outstanding tickets on both sides of the router restart, a zero queue
+with the third voter still offline and identical catalog and replica
+identities after a full restart. The host checker assumes a trusted log
+collector. Preserve the source revision and disk map with the logs.
 
 Run the [isolated guest protocol](GUEST_DISKS.md) for persistent disk, unavailable owner and independent replica checks. On Linux from the repository root, run the guest-lab CI command:
 
@@ -976,7 +1007,7 @@ Run the following Linux tests against disposable local stores. The wire fixtures
     cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service frontend::cluster
     cargo test --locked --offline --manifest-path native/Cargo.toml --no-default-features --example cutover_oracle
 
-Use the [planning report](GROWTH_PLANNING.md) before starting a transfer. Check [source failures](GROWTH_OUTAGE.md), [per-invocation limits](PREFILL_POLICY.md), [repeated appends](REPEATED_GROWTH.md), [membership restoration](MEMBERSHIP_RECOVERY.md) and [interrupted repair](OUTAGE_SCRUB.md). Measure [foreground work](GROWTH_LOAD.md) separately from [local capacity](GROWTH_SPACE.md). The [cutover model](CUTOVER_INVARIANTS.md) describes a future transition protocol. Today the final switch requires stopped processes.
+Use the [planning report](GROWTH_PLANNING.md) before starting a transfer. Check [source failures](GROWTH_OUTAGE.md), [per-invocation limits](PREFILL_POLICY.md), [repeated appends](REPEATED_GROWTH.md), [membership restoration](MEMBERSHIP_RECOVERY.md) and [interrupted repair](OUTAGE_SCRUB.md). Measure [foreground work](GROWTH_LOAD.md) separately from [local capacity](GROWTH_SPACE.md). The [cutover model](CUTOVER_INVARIANTS.md) describes a future transition protocol. This offline workflow needs stopped processes for the final switch. The [live authority](LIVE_GROWTH.md) and [shared catalog](QUORUM_GROWTH.md) have separate online procedures.
 
 ### Rolling owner restarts
 

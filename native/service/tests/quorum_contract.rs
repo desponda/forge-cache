@@ -4,6 +4,9 @@
 #[allow(dead_code)]
 mod support;
 
+#[path = "quorum_contract/operator.rs"]
+mod operator;
+
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -17,6 +20,9 @@ use support::TestRoot;
 use tokio::net::TcpSocket;
 
 const START: Duration = Duration::from_secs(12);
+const ACKS: &str = "FORGE_MIRROR_ACKS";
+const ACK_RANGE: &str = "quorum routers require two or three mirror acknowledgements";
+const ACK_MISMATCH: &str = "forge_mirror_acks must match the immutable catalog configuration";
 
 fn command(mode: &str, path: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
@@ -37,6 +43,13 @@ fn init(path: &Path, voters: [u16; 3], owners: [u16; 3]) -> Command {
 fn router(path: &Path, port: u16) -> Command {
     let mut command = command("quorum-router", path);
     command.arg(port.to_string());
+    command
+}
+
+fn with_acks(mut command: Command, acks: Option<&str>) -> Command {
+    if let Some(acks) = acks {
+        command.env(ACKS, acks);
+    }
     command
 }
 
@@ -93,6 +106,20 @@ fn checksummed(mut body: Vec<u8>) -> Vec<u8> {
     let digest = Sha256::digest(&body);
     body.extend(digest);
     body
+}
+
+fn profile_bytes(
+    voters: [u16; 3],
+    owners: [u16; 3],
+    pins: [[u8; 32]; 3],
+    two_copy: bool,
+) -> Vec<u8> {
+    let mut body = v1_body(voters, owners, pins);
+    if two_copy {
+        let magic = b"forge-catalog-config-2a\0";
+        body[..magic.len()].copy_from_slice(magic);
+    }
+    checksummed(body)
 }
 
 #[test]
@@ -282,6 +309,7 @@ mod membership {
         convert::Infallible,
         future::Ready,
         net::Ipv4Addr,
+        sync::{Arc, Mutex},
         task::{Context, Poll},
     };
     use tokio::{net::TcpListener, task::JoinSet};
@@ -326,14 +354,59 @@ mod membership {
         voters: Vec<Voter>,
     }
 
-    #[derive(Clone)]
-    struct VoterService(u64);
-
-    impl NamedService for VoterService {
-        const NAME: &'static str = "etcdserverpb.Cluster";
+    #[derive(Clone, prost::Message)]
+    pub(super) struct Txn {
+        #[prost(message, repeated, tag = "2")]
+        pub(super) ops: Vec<Operation>,
     }
 
-    impl UnaryService<ListRequest> for VoterService {
+    #[derive(Clone, prost::Message)]
+    pub(super) struct Operation {
+        #[prost(oneof = "Kind", tags = "1,2,3")]
+        pub(super) kind: Option<Kind>,
+    }
+
+    #[derive(Clone, prost::Oneof)]
+    pub(super) enum Kind {
+        #[prost(message, tag = "1")]
+        Read(super::Empty),
+        #[prost(message, tag = "2")]
+        Put(Put),
+        #[prost(message, tag = "3")]
+        Delete(super::Empty),
+    }
+
+    #[derive(Clone, prost::Message)]
+    pub(super) struct Put {
+        #[prost(bytes = "vec", tag = "1")]
+        pub(super) key: Vec<u8>,
+        #[prost(bytes = "vec", tag = "2")]
+        pub(super) value: Vec<u8>,
+    }
+
+    #[derive(Default)]
+    pub(super) struct Traffic {
+        pub(super) calls: usize,
+        pub(super) txns: Vec<Txn>,
+    }
+
+    #[derive(Clone)]
+    struct VoterService<const KV: bool> {
+        id: u64,
+        observed: Arc<Mutex<Traffic>>,
+    }
+
+    // Tonic dispatches by service prefix before inspecting the method.
+    // Register both paths against the same per-voter observation log.
+    impl<const KV: bool> NamedService for VoterService<KV> {
+        const NAME: &'static str = if KV {
+            "etcdserverpb.KV"
+        } else {
+            "etcdserverpb.Cluster"
+        };
+    }
+
+    impl<const KV: bool> UnaryService<ListRequest> for VoterService<KV> {
         type Response = ListReply;
         type Future = Ready<Result<Response<ListReply>, Status>>;
 
@@ -346,7 +419,7 @@ mod membership {
             std::future::ready(Ok(Response::new(ListReply {
                 header: Some(Header {
                     cluster: 101,
-                    voter: self.0,
+                    voter: self.id,
                     revision: 1,
                     term: 2,
                 }),
@@ -355,7 +428,21 @@ mod membership {
         }
     }
 
-    impl Service<http::Request<Body>> for VoterService {
+    impl<const KV: bool> UnaryService<Txn> for VoterService<KV> {
+        type Response = super::Empty;
+        type Future = Ready<Result<Response<Self::Response>, Status>>;
+
+        fn call(&mut self, request: Request<Txn>) -> Self::Future {
+            let mut observed = self.observed.lock().unwrap();
+            assert!(observed.txns.len() < 8, "unexpected KV attempt loop");
+            observed.txns.push(request.into_inner());
+            // This endpoint observes attempts only. It never applies an
+            // operation, including a correctly formed enrollment.
+            std::future::ready(Err(Status::data_loss("fixture refuses all KV operations")))
+        }
+    }
+
+    impl<const KV: bool> Service<http::Request<Body>> for VoterService<KV> {
         type Response = http::Response<Body>;
         type Error = Infallible;
         type Future = BoxFuture<Self::Response, Self::Error>;
@@ -367,32 +454,51 @@ mod membership {
         fn call(&mut self, request: http::Request<Body>) -> Self::Future {
             let voter = self.clone();
             Box::pin(async move {
-                if request.uri().path() != "/etcdserverpb.Cluster/MemberList" {
-                    return Ok(Status::unimplemented("unexpected membership operation").into_http());
+                voter.observed.lock().unwrap().calls += 1;
+                match request.uri().path() {
+                    "/etcdserverpb.Cluster/MemberList" => {
+                        let mut grpc =
+                            Grpc::new(tonic_prost::ProstCodec::<ListReply, ListRequest>::default())
+                                .max_decoding_message_size(64);
+                        Ok(grpc.unary(voter, request).await)
+                    }
+                    "/etcdserverpb.KV/Txn" => {
+                        let mut grpc =
+                            Grpc::new(tonic_prost::ProstCodec::<super::Empty, Txn>::default())
+                                .max_decoding_message_size(16 << 10);
+                        Ok(grpc.unary(voter, request).await)
+                    }
+                    _ => Ok(Status::unimplemented("unexpected membership operation").into_http()),
                 }
-                let mut grpc =
-                    Grpc::new(tonic_prost::ProstCodec::<ListReply, ListRequest>::default())
-                        .max_decoding_message_size(64);
-                Ok(grpc.unary(voter, request).await)
             })
         }
     }
 
-    pub(super) async fn start() -> ([u16; 3], JoinSet<()>) {
+    pub(super) async fn start() -> ([u16; 3], JoinSet<()>, Arc<Mutex<Traffic>>) {
         let mut tasks = JoinSet::new();
         let mut ports = [0; 3];
+        let observed = Arc::new(Mutex::new(Traffic::default()));
         for (port, id) in ports.iter_mut().zip([11, 12, 13]) {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             *port = listener.local_addr().unwrap().port();
+            let voter = VoterService::<false> {
+                id,
+                observed: observed.clone(),
+            };
+            let kv = VoterService::<true> {
+                id,
+                observed: observed.clone(),
+            };
             tasks.spawn(async move {
                 Server::builder()
-                    .add_service(VoterService(id))
+                    .add_service(voter)
+                    .add_service(kv)
                     .serve_with_incoming(TcpListenerStream::new(listener))
                     .await
                     .unwrap();
             });
         }
-        (ports, tasks)
+        (ports, tasks, observed)
     }
 
     // Verify our synthetic peer fixture through the actual wire rather than
@@ -414,6 +520,95 @@ mod membership {
             );
         }
     }
+}
+
+fn startup_commands(path: &Path, port: u16, target: &str) -> [Command; 6] {
+    let growth = |verb| {
+        let mut command = command(verb, path);
+        command.args(["1", "1", target]);
+        if matches!(verb, "quorum-abort" | "quorum-resume") {
+            command.arg("42");
+        }
+        command
+    };
+    [
+        router(path, port),
+        command("quorum-status", path),
+        growth("quorum-prepare"),
+        growth("quorum-grow"),
+        growth("quorum-abort"),
+        growth("quorum-resume"),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quorum_startup_requires_the_immutable_ack_profile_before_peer_contact() {
+    let root = TestRoot::new().unwrap();
+    let path = root.path().join("quorum.conf");
+    let (_held, [o1, o2, o3, d1, d2, d3, occupied]) = offline_ports();
+    let target = triple([d1, d2, d3]);
+    let (voters, mut peers, observed) = membership::start().await;
+    membership::check(voters).await;
+    let _ = std::mem::take(&mut *observed.lock().unwrap());
+
+    for two_copy in [false, true] {
+        let bytes = profile_bytes(voters, [o1, o2, o3], [[1; 32], [2; 32], [3; 32]], two_copy);
+        fs::write(&path, &bytes).unwrap();
+        let identity = file_identity(&path);
+        let mismatches: &[_] = if two_copy {
+            &[None, Some("3")]
+        } else {
+            &[Some("2")]
+        };
+        for (acks, reason) in mismatches
+            .iter()
+            .copied()
+            .map(|acks| (acks, ACK_MISMATCH))
+            .chain([(Some("1"), ACK_RANGE), (Some("4"), ACK_RANGE)])
+        {
+            for child in startup_commands(&path, occupied, &target) {
+                refuse(&root, with_acks(child, acks), &[reason]);
+                unchanged(&path, &bytes, identity);
+                assert_eq!(observed.lock().unwrap().calls, 0, "contacted metadata");
+            }
+        }
+        let matching: &[_] = if two_copy {
+            &[Some("2")]
+        } else {
+            &[None, Some("3")]
+        };
+        for &acks in matching {
+            for child in startup_commands(&path, 0, &target) {
+                refuse(
+                    &root,
+                    with_acks(child, acks),
+                    &["invalid metadata quorum response"],
+                );
+                unchanged(&path, &bytes, identity);
+                let traffic = std::mem::take(&mut *observed.lock().unwrap());
+                assert_eq!(traffic.txns.len(), 1, "expected one catalog preflight");
+                let ops = &traffic.txns[0].ops;
+                assert!(!ops.is_empty());
+                assert!(
+                    ops.iter()
+                        .all(|op| matches!(&op.kind, Some(membership::Kind::Read(_))))
+                );
+            }
+        }
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    let fresh = root.path().join("invalid-enrollment.conf");
+    for acks in ["1", "4"] {
+        refuse(
+            &root,
+            with_acks(init(&fresh, voters, [o1, o2, o3]), Some(acks)),
+            &[ACK_RANGE],
+        );
+        assert_absent(&fresh);
+        assert_eq!(observed.lock().unwrap().calls, 0);
+    }
+    peers.shutdown().await;
 }
 
 async fn unary<I, O>(port: u16, rpc: &'static str, message: I) -> tonic::Response<O>
@@ -491,7 +686,7 @@ async fn bootstrap_refuses_an_unknown_owner_and_startup_needs_metadata() {
     refuse(&root, router(&path, 0), &["metadata quorum unavailable"]);
     unchanged(&path, &bytes, identity);
 
-    let (voters, mut peers) = membership::start().await;
+    let (voters, mut peers, observed) = membership::start().await;
     membership::check(voters).await;
     let unknown = root.path().join("unknown-owner.conf");
     let mut frontend = Command::new(env!("CARGO_BIN_EXE_forge-service"));
@@ -508,15 +703,40 @@ async fn bootstrap_refuses_an_unknown_owner_and_startup_needs_metadata() {
     );
     assert_absent(&unknown);
 
+    // Inspect the exact proposed bootstrap bytes from the live owner pins.
+    // The fake rejects the transaction before any catalog or file exists.
+    let fresh = root.path().join("observed-bootstrap.conf");
+    for (acks, two_copy) in [(None, false), (Some("3"), false), (Some("2"), true)] {
+        let _ = std::mem::take(&mut *observed.lock().unwrap());
+        refuse(
+            &root,
+            with_acks(init(&fresh, voters, ports), acks),
+            &["invalid metadata quorum response"],
+        );
+        assert_absent(&fresh);
+        let traffic = std::mem::take(&mut *observed.lock().unwrap());
+        assert_eq!(traffic.txns.len(), 1);
+        let config_puts: Vec<_> = traffic.txns[0]
+            .ops
+            .iter()
+            .filter_map(|op| match &op.kind {
+                Some(membership::Kind::Put(put)) if put.key == b"/forge/v1/config" => {
+                    Some(put.value.as_slice())
+                }
+                _ => None,
+            })
+            .collect();
+        let expected = profile_bytes(voters, ports, pins, two_copy);
+        assert_eq!(config_puts, [expected.as_slice()]);
+    }
+
     let bytes = checksummed(v1_body(voters, ports, pins));
     fs::write(&path, &bytes).unwrap();
     let identity = file_identity(&path);
-    let mut unsafe_policy = router(&path, 0);
-    unsafe_policy.env("FORGE_MIRROR_ACKS", "2");
     refuse(
         &root,
-        unsafe_policy,
-        &["forge_mirror_acks", "three mirror acknowledgements"],
+        with_acks(router(&path, 0), Some("2")),
+        &[ACK_MISMATCH],
     );
     unchanged(&path, &bytes, identity);
 

@@ -7,16 +7,28 @@ pub(super) type Key = [u8; 32];
 pub(super) const USAGE_KEY: &[u8] = b"/forge/v1/usage";
 pub(super) const MAX_PAYLOAD: usize = 1 << 20;
 
-const MAX_BLOBS: u64 = 65_536;
+pub(super) const MAX_BLOBS: u64 = 65_536;
 const MAX_ACTIONS: u64 = 16_384;
 const MAX_ACTION_BYTES: u64 = 64 << 20;
+
+pub(super) const DEBT_COUNT: &[u8] = b"/forge/v1/debt";
+pub(super) const DEBT_PREFIX: &[u8] = b"/forge/v1/d/";
+pub(super) const MAX_DEBT: u64 = 4096;
+pub(super) fn count_bytes(n: u64) -> Vec<u8> {
+    seal(DEBT_COUNT, &n.to_be_bytes())
+}
+pub(super) fn ticket(key: Key, size: u64) -> Vec<u8> {
+    digest_key(DEBT_PREFIX, key, size)
+}
 
 const VERSION: u8 = 1;
 const HEADER_LEN: usize = 1 + 32;
 const ACCOUNTING_LEN: usize = 3 * size_of::<u64>();
 
+pub(super) const OBJECT_PREFIX: &[u8] = b"/forge/v1/b/";
+
 pub(super) fn object_key(key: Key, size: u64) -> Vec<u8> {
-    digest_key(b"/forge/v1/b/", key, size)
+    digest_key(OBJECT_PREFIX, key, size)
 }
 
 pub(super) fn action_key(key: Key, size: u64) -> Vec<u8> {

@@ -1,6 +1,7 @@
-//! Fixed three-voter etcd client. An exact, linearizable read may try
+//! Fixed three-voter etcd client. A linearizable read may try
 //! another voter. A sent mutation is never reissued on transport failure.
 use super::wire::*;
+use forge_service::store::OBJECT_LIMIT;
 use prost::Message;
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
@@ -10,11 +11,14 @@ use tokio::{sync::Semaphore, time::timeout};
 use tonic::{Code, Status, client::Grpc, codegen::http::uri::PathAndQuery, transport::Channel};
 use tonic_prost::ProstCodec;
 
+mod page;
+
 const TXN: &str = "/etcdserverpb.KV/Txn";
 const MEMBERS: &str = "/etcdserverpb.Cluster/MemberList";
 const ATTEMPT: Duration = Duration::from_millis(1800);
 const MAX_WIRE: usize = (1 << 20) + (32 << 10);
 pub(super) const LIMIT: usize = 64;
+use super::record::DEBT_PREFIX;
 
 pub(super) struct Client {
     channels: [Channel; 3],
@@ -178,13 +182,22 @@ impl Client {
     }
 
     pub async fn transact(&self, request: Txn) -> Result<Option<Vec<Option<Entry>>>, Status> {
-        let _slot = self
-            .slots
-            .try_acquire()
-            .map_err(|_| Status::resource_exhausted("metadata RPC limit"))?;
         if request.ops.is_empty()
             || request.ops.len() > LIMIT + 2
             || request.conditions.len() > LIMIT + 3
+            || request.ops.iter().any(|op| match &op.op {
+                Some(RequestOp::Get(get)) => {
+                    !get.end.is_empty() || get.limit != 0 || get.order != 0
+                }
+                Some(RequestOp::Delete(delete)) => {
+                    !valid_debt_key(&delete.key)
+                        || !request
+                            .conditions
+                            .iter()
+                            .any(|condition| condition.checks_revision(&delete.key))
+                }
+                _ => false,
+            })
         {
             return Err(Status::internal("invalid metadata transaction shape"));
         }
@@ -192,6 +205,57 @@ impl Client {
             .ops
             .iter()
             .all(|op| matches!(op.op, Some(RequestOp::Get(_))));
+        self.send(&request, read, |voter, reply| {
+            validate(self.cluster, voter, &request, reply)
+        })
+        .await
+    }
+
+    /// Read one receipt page under the current CONFIG modification revision.
+    pub(super) async fn receipt_page(
+        &self,
+        revision: i64,
+        worker: Compare,
+        cursor: Option<&[u8]>,
+    ) -> Result<(Vec<Entry>, bool), Status> {
+        let mut request = page::request(revision, cursor, page::Collection::Receipts)?;
+        request.conditions.push(worker);
+        self.send(&request, true, |voter, reply| {
+            page::validate(
+                self.cluster,
+                voter,
+                revision,
+                cursor,
+                reply,
+                page::Collection::Receipts,
+            )
+        })
+        .await
+    }
+
+    pub(super) async fn repair_page(
+        &self,
+        revision: i64,
+        cursor: Option<&[u8]>,
+    ) -> Result<(Vec<Entry>, bool), Status> {
+        let collection = page::Collection::Repairs;
+        let request = page::request(revision, cursor, collection)?;
+        self.send(&request, true, |voter, reply| {
+            page::validate(self.cluster, voter, revision, cursor, reply, collection)
+        })
+        .await
+    }
+
+    async fn send<T>(
+        &self,
+        request: &Txn,
+        read: bool,
+        validate: impl Fn(u64, TxnReply) -> Result<T, Status>,
+    ) -> Result<T, Status> {
+        let _slot = self
+            .slots
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("metadata RPC limit"))?;
         let start = self.active.load(Ordering::Relaxed);
         for offset in 0..if read { 3 } else { 1 } {
             let i = (start + offset) % 3;
@@ -203,12 +267,37 @@ impl Client {
             {
                 continue;
             }
-            let result = validate(self.cluster, self.voters[i], &request, result?)?;
+            let result = validate(self.voters[i], result?)?;
             self.active.store(i, Ordering::Relaxed);
             return Ok(result);
         }
         Err(unavailable())
     }
+}
+
+fn valid_debt_key(key: &[u8]) -> bool {
+    key.strip_prefix(DEBT_PREFIX)
+        .and_then(|suffix| suffix.get(32..))
+        .and_then(|size| <[u8; 8]>::try_from(size).ok())
+        .is_some_and(|size| (1..=OBJECT_LIMIT as u64).contains(&u64::from_be_bytes(size)))
+}
+
+fn checked_header(cluster: u64, member: u64, header: Option<Header>) -> Result<Header, Status> {
+    let h = header.ok_or_else(invalid)?;
+    if h.cluster != cluster || h.member != member || h.revision <= 0 || h.term == 0 {
+        return Err(Status::failed_precondition(
+            "unexpected metadata identity or revision",
+        ));
+    }
+    Ok(h)
+}
+
+fn valid_entry(entry: &Entry, revision: i64) -> bool {
+    entry.version > 0
+        && entry.created > 0
+        && entry.revision >= entry.created
+        && entry.revision <= revision
+        && entry.lease == 0
 }
 
 fn validate(
@@ -217,12 +306,7 @@ fn validate(
     request: &Txn,
     reply: TxnReply,
 ) -> Result<Option<Vec<Option<Entry>>>, Status> {
-    let h = reply.header.ok_or_else(invalid)?;
-    if h.cluster != cluster || h.member != member || h.revision <= 0 || h.term == 0 {
-        return Err(Status::failed_precondition(
-            "unexpected metadata identity or revision",
-        ));
-    }
+    let h = checked_header(cluster, member, reply.header)?;
     if !reply.applied {
         return if reply.responses.is_empty() {
             Ok(None)
@@ -242,18 +326,16 @@ fn validate(
                 }
                 let row = r.rows.pop();
                 if let Some(v) = &row
-                    && (v.key != get.key
-                        || v.version <= 0
-                        || v.created <= 0
-                        || v.revision < v.created
-                        || v.revision > h.revision
-                        || v.lease != 0)
+                    && (v.key != get.key || !valid_entry(v, h.revision))
                 {
                     return Err(invalid());
                 }
                 rows.push(row);
             }
             (Some(RequestOp::Put(_)), Some(ResponseOp::Written(_))) => rows.push(None),
+            (Some(RequestOp::Delete(_)), Some(ResponseOp::Deleted(Deleted { deleted: 1 }))) => {
+                rows.push(None)
+            }
             _ => return Err(invalid()),
         }
     }

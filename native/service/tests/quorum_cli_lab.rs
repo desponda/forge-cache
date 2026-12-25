@@ -11,11 +11,22 @@ use std::{
     fs, net::Ipv4Addr, os::unix::fs::MetadataExt, path::Path, process::Command, time::Duration,
 };
 use support::TestRoot;
+use tokio::net::TcpSocket;
 
 const START: Duration = Duration::from_secs(5);
 const VOTERS: [u16; 3] = [19201, 19202, 19203];
 const OWNERS: [u16; 3] = [19101, 19102, 19103];
 const SECOND_GROUP: [u16; 3] = [19104, 19105, 19106];
+const ACKS: &str = "FORGE_MIRROR_ACKS";
+const ACK_RANGE: &str = "quorum routers require two or three mirror acknowledgements";
+const ACK_MISMATCH: &str = "FORGE_MIRROR_ACKS must match the immutable catalog configuration";
+const OPERATORS: [(&str, usize); 5] = [
+    ("status", 0),
+    ("prepare", 3),
+    ("grow", 3),
+    ("abort", 4),
+    ("resume", 4),
+];
 
 fn service(mode: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
@@ -32,6 +43,13 @@ fn init(path: &Path) -> Command {
 fn router(path: &Path, port: &str) -> Command {
     let mut command = service("guest-quorum-router");
     command.arg(path).arg(port);
+    command
+}
+
+fn with_acks(mut command: Command, acks: Option<&str>) -> Command {
+    if let Some(acks) = acks {
+        command.env(ACKS, acks);
+    }
     command
 }
 
@@ -79,6 +97,23 @@ fn sealed(mut bytes: Vec<u8>) -> Vec<u8> {
     let checksum = Sha256::digest(&bytes);
     bytes.extend(checksum);
     bytes
+}
+
+fn profile(voters: [u16; 3], two_copy: bool) -> Vec<u8> {
+    let mut bytes = body(voters, &[OWNERS]);
+    if two_copy {
+        let magic = b"forge-catalog-config-2a\0";
+        bytes[..magic.len()].copy_from_slice(magic);
+    }
+    sealed(bytes)
+}
+
+fn operator_command(path: &Path, operator: &str, tail: usize) -> Command {
+    let mut command = service(&format!("guest-quorum-{operator}"));
+    command
+        .arg(path)
+        .args(&["1", "1", "19104,19105,19106", "42"][..tail]);
+    command
 }
 
 fn absent(path: &Path) {
@@ -129,6 +164,68 @@ fn explicitly_guest_scoped_commands_reject_bad_arity_and_listener_ports() {
     ] {
         reject(&root, router(&path, port), reason);
         absent(&path);
+    }
+}
+
+#[test]
+fn guest_operator_aliases_reserve_their_arity_without_creating_a_store() {
+    let root = TestRoot::new().unwrap();
+    let args = ["catalog.conf", "1", "1", "19101,19102,19103", "42"];
+    for (index, (operator, tail)) in OPERATORS.into_iter().enumerate() {
+        let mode = format!("guest-quorum-{operator}");
+        let fallback = root.store(&mode).unwrap();
+        let diagnostic = format!("missing or invalid quorum-{operator} arguments");
+        let refuse = |args: &[&str], reason: &str| {
+            let mut child = service(&mode);
+            child.args(args);
+            reject(&root, child, reason);
+            assert_eq!(fs::read_dir(&fallback).unwrap().count(), 0);
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), index + 1);
+        };
+
+        refuse(&[], &diagnostic);
+        if tail > 0 {
+            refuse(&args[..tail], &diagnostic);
+            refuse(&["0"], &diagnostic);
+        } else {
+            // The status form takes a file path, including one named "0".
+            refuse(&["0"], "No such file or directory");
+        }
+        let correct = &args[..=tail];
+        let extra = [correct, &["extra"]].concat();
+        refuse(&extra, &diagnostic);
+        refuse(correct, "No such file or directory");
+    }
+}
+
+#[test]
+fn guest_operator_aliases_reject_a_sealed_non_guest_topology() {
+    let root = TestRoot::new().unwrap();
+    let path = root.path().join("catalog.conf");
+    // Reserve all ports without listening. If an alias erroneously uses
+    // ordinary loopback routing, no other local listener can answer it.
+    let sockets: [_; 12] = std::array::from_fn(|_| {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        socket
+    });
+    let [v1, v2, v3, a, b, c, d, e, f, x, y, z] =
+        std::array::from_fn(|i| sockets[i].local_addr().unwrap().port());
+    let mut voters = [v1, v2, v3];
+    voters.sort_unstable_by(|left, right| right.cmp(left));
+    let fixture = sealed(body(voters, &[[a, b, c], [d, e, f]]));
+    let target = format!("{x},{y},{z}");
+    for (operator, tail) in OPERATORS {
+        let mut child = service(&format!("guest-quorum-{operator}"));
+        child.arg(&path).args(&["1", "1", &target, "42"][..tail]);
+        reject_with_file(
+            &root,
+            &path,
+            &fixture,
+            child,
+            "expected one guest owner triple and three fixed guest voters",
+        );
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
 }
 
@@ -213,16 +310,8 @@ fn inherited_policy_is_validated_by_both_guest_quorum_commands() {
     let root = TestRoot::new().unwrap();
     let path = root.path().join("catalog.conf");
     for (name, value, reason) in [
-        (
-            "FORGE_MIRROR_ACKS",
-            "2",
-            "quorum routers require three mirror acknowledgements",
-        ),
-        (
-            "FORGE_MIRROR_ACKS",
-            "4",
-            "quorum routers require three mirror acknowledgements",
-        ),
+        ("FORGE_MIRROR_ACKS", "1", ACK_RANGE),
+        ("FORGE_MIRROR_ACKS", "4", ACK_RANGE),
         ("FORGE_MIRROR_ACKS", "bad", "InvalidDigit"),
         (
             "FORGE_CLUSTER_PARALLEL",
@@ -282,6 +371,69 @@ fn inherited_policy_is_validated_by_both_guest_quorum_commands() {
 }
 
 #[test]
+fn guest_router_and_operators_enforce_the_stored_ack_profile() {
+    let root = TestRoot::new().unwrap();
+    let path = root.path().join("catalog.conf");
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let port = socket.local_addr().unwrap().port().to_string();
+    for two_copy in [false, true] {
+        let bytes = profile(VOTERS, two_copy);
+        let mismatches: &[_] = if two_copy {
+            &[None, Some("3")]
+        } else {
+            &[Some("2")]
+        };
+        for (acks, reason) in mismatches
+            .iter()
+            .copied()
+            .map(|acks| (acks, ACK_MISMATCH))
+            .chain([(Some("1"), ACK_RANGE), (Some("4"), ACK_RANGE)])
+        {
+            let operators =
+                OPERATORS.map(|(operator, tail)| operator_command(&path, operator, tail));
+            for child in [router(&path, &port)].into_iter().chain(operators) {
+                reject_with_file(&root, &path, &bytes, with_acks(child, acks), reason);
+                assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+            }
+        }
+        let matching: &[_] = if two_copy {
+            &[Some("2")]
+        } else {
+            &[None, Some("3")]
+        };
+        for &acks in matching {
+            // The bound socket stops the router after local admission.
+            // Operators use a non-guest voter order to stop before discovery.
+            reject_with_file(
+                &root,
+                &path,
+                &bytes,
+                with_acks(router(&path, &port), acks),
+                "AddrInUse",
+            );
+            reject_with_file(
+                &root,
+                &path,
+                &bytes,
+                with_acks(init(&path), acks),
+                "catalog configuration already exists",
+            );
+            let wrong_topology = profile([VOTERS[1], VOTERS[0], VOTERS[2]], two_copy);
+            for (operator, tail) in OPERATORS {
+                reject_with_file(
+                    &root,
+                    &path,
+                    &wrong_topology,
+                    with_acks(operator_command(&path, operator, tail), acks),
+                    "expected one guest owner triple and three fixed guest voters",
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn standard_owner_in_guest_build_still_binds_ipv4_loopback() {
     let root = TestRoot::new().unwrap();
     let dir = root.store("ordinary-owner").unwrap();
@@ -289,6 +441,7 @@ fn standard_owner_in_guest_build_still_binds_ipv4_loopback() {
     // loopback port and announces readiness without dialing any peers.
     let mut owner = root.start(root.owner(&dir, 0), START).unwrap();
     assert_eq!(*owner.ready.address.ip(), Ipv4Addr::LOCALHOST);
+    assert!(owner.ready.inventory.is_none());
     let exit = owner.terminate(START).unwrap();
     assert!(exit.status.success(), "{exit:?}");
 }

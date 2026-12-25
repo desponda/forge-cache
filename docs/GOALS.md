@@ -4,6 +4,19 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+The [shared catalog](QUORUM.md) supports independent routers during
+[online expansion](QUORUM_GROWTH.md). The seven-guest run recovered 24
+records after reboot and agreed on eight conflicting updates. A separate
+ten-guest run replaced a stopped copy worker while serving writes, then
+checked all 256 objects and actions after a cold boot. Both used one
+physical machine. A [combined outage trial](../test/guest/quorum-growth/vm/OUTAGE.md)
+after an append recorded six missing copies while one owner and one voter
+were offline. All six tickets survived both router restarts. The owner
+returned first, all 27 copies verified with two voters, and a cold reboot
+preserved the nine objects and actions. Next measure redundant repair
+traffic when several routers see the same page, verify foreground tail
+latency during catch-up and repeat across physical failure domains.
+
 The final [Rust workload drivers](TOOLING.md#migration-inventory) cover
 allocation, restart, growth, rolling recovery, repair, reconciliation, scrub,
 frontend bursts and admission. The integrated Linux run completed all 12
@@ -11,12 +24,6 @@ commands. A [response ownership fix](TRANSPORT_PRESSURE.md#terminal-response-own
 also passed three complete eight-lane matrices after two earlier trials ended
 with a refusal. Next test the same operating point under slow readers and
 sustained disk pressure. Preserve all failed attempts in the comparison.
-
-The [shared catalog](QUORUM.md) now exercises independent action writers
-and metadata recovery on a fixed placement. The seven-guest run recovered
-24 records after reboot and agreed on eight conflicting updates. Keep the
-live expansion and two-ack profiles separate. Next measure catalog cost and
-failure behavior under concurrent load before joining these capabilities.
 
 [Live capacity expansion](LIVE_GROWTH.md) keeps a strict authority serving through two consecutive weighted appends on loopback. The [Linux tests](VERIFICATION.md#live-capacity-expansion) also cover interrupted copying, late writes and reopening the latest generation. Two-copy mode now covers rollback on destination loss, generation-fenced retirement and new-group repair across a router restart. [Live edges](EDGE.md#live-edges) follow appends without a stopped cutover. Measure read throughput and metadata contention while the authority handles writes and temporary fallback. Exercise concurrent cold edges, offline replacement, full-volume errors and independent host loss.
 
@@ -66,7 +73,7 @@ The [guest scale sweep](GUEST_SCALE.md#read-results-and-bridge-drops) recorded 2
 
 [Local edges](EDGE.md) separate CAS routing from the action process. [Two-group load](EDGE_LOAD.md) improved with two edges and flattened with four. Measure independent host scaling and action-authority availability before generalizing.
 
-[Stopped expansion](GROWTH_ACTIONS.md) reuses the full verification of each destination while the same target handles remain immutable. Measure real device traffic, client drain and restart. Publishing a larger placement still requires downtime.
+[Stopped expansion](GROWTH_ACTIONS.md) reuses the full verification of each destination while the same target handles remain immutable. Measure real device traffic, client drain and restart. Only this offline workflow requires downtime to publish the larger placement.
 
 [Parallel replica calls](WAVE_LOAD.md) improve single-client throughput on loopback. Keep them opt-in until concurrent tail latency, transport memory during stalls and recovery across multiple groups are measured. Shortening the stopped growth phase remains a priority.
 

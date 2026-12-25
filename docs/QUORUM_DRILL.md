@@ -7,6 +7,10 @@ the surviving or restarted routers. Use synthetic data and an isolated
 IPv4 loopback network with procfs mounted. The controller must be able
 to read its children's `/proc/<pid>/fd` and `/proc/<pid>/net/tcp`.
 
+The controller keeps the bootstrap placement throughout this drill.
+Use the separate [online quorum growth procedure](QUORUM_GROWTH.md)
+to exercise preparation, interruption, takeover, abort and cutover.
+
 ## Prepare and run
 
 Use matching Linux etcd and etcdctl 3.7.5 executables and build Forge and
@@ -80,6 +84,153 @@ Absence through a router establishes the publication result. To check
 what was written to an individual surviving owner during a refused
 write, use a separate fixture that keeps the stores and makes the
 direct checks. [Direct owner ledger](../native/service/examples/quorum-probe/README.md#direct-owner-ledger)
+
+## Evidence for an append
+
+The [quorum growth runner](../test/guest/quorum-growth/run.sh) uses two
+owner triples and the same immutable bootstrap file across router
+restarts. It saves the original, pending and committed placement evidence
+and matches owner pins to the catalog. A router restarted during prepare
+must still read from the old placement. The runner interrupts the copy
+worker, checks that its claim persists and proves that an exact takeover
+fences the prior claim. A successful traffic receipt followed by a
+linearizable read of the same pending CONFIG revision establishes progress
+before cutover.
+
+After cutover, require an active generation 2, the expected ordered pins
+and exact reads through both routers. The separate [guest cold reopen
+check](../test/guest/quorum-growth/vm/reopen.sh) requires 256 items verified
+on both routes and 768 copies verified on their active owners, including
+128 items assigned to the new triple. Use its receipts together with the
+retained bootstrap and catalog revision. The fixed-placement drill's
+`PASS quorum-drill` line covers the failure scenarios above.
+[Growth probe receipt contract](../native/service/examples/quorum-growth-probe/README.md)
+
+## Combined owner and voter outage after an append
+
+Run the `repair` mode of the [growth runner](../test/guest/quorum-growth/run.sh)
+in a single disposable Linux BusyBox guest. Use the [warm loopback guest
+setup](../test/guest/quorum-growth/README.md#warm-loopback-drill) with
+loopback enabled, procfs mounted, a fresh writable ext4 volume at `/data`,
+and an outer guest deadline of at most 900 seconds. The runner has a
+780-second internal budget. It starts all six owners, three voters, and two
+routers on guest loopback. Allow room for six owner segments capped at
+64 MiB each, their indexes, and three 16 MiB etcd backends plus WALs,
+snapshots and evidence.
+
+Build the service and growth probe for the guest architecture from the
+same checkout. For a matching Linux build host with dependencies cached,
+run the following from the repository root.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo build --offline --locked --release \
+  --manifest-path native/service/Cargo.toml --bin forge-service \
+  --example quorum-growth-probe
+sh test/guest/quorum-growth/test-outage-evidence.sh
+```
+
+Stage `forge-service`, `quorum-growth-probe` and the matching Linux
+etcd and etcdctl 3.7.5 executables under `/host`. Stage `run.sh`,
+`faults.sh`, `debt.sh`, `repair.sh` and `outage-evidence.sh` from
+`test/guest/quorum-growth/` in the same share. Run inside the guest.
+
+```sh
+sh /host/run.sh repair
+```
+
+The runner sets `FORGE_MIRROR_ACKS=2` on the catalog commands and
+routers, starting at bootstrap. To inspect an active repair-mode
+catalog from the guest while its voters are serving, use the same profile.
+
+```sh
+FORGE_MIRROR_ACKS=2 /host/forge-service quorum-status /data/catalog.conf
+```
+
+The two-copy profile is fixed in the bootstrap. The fixed-placement
+`quorum-drill` above retains its original strict policy.
+
+| Stage | Required observations |
+| --- | --- |
+| Seed and append | Both routers verify ID 255. The weight-one append from generation 1 produces an active generation 2. Direct readback matches the committed pins and all three copies of the seed on the appended triple. |
+| Disconnect owner and voter | The runner checks a linearizable CONFIG read on each of three original voters, kills and reaps owner 6 on port 19106 and voter 3 on client port 19203, then checks the surviving two voter identities and linearizable CONFIG reads. Both routers still verify ID 255. |
+| Concurrent publication | Two lanes on routers 19000 and 19001 write IDs 256–263 and verify each completed write through the opposite router. The 33-row receipt must show eight CAS acknowledgements, eight ActionCache acknowledgements, eight exact peer-route verifications, and positive overlap between the first CAS writes. IDs 256–261 are assigned to the affected triple and create six repair obligations. IDs 262–263 go to the healthy original triple. |
+| Cold router processes | Kill and reap both routers with the owner and voter still down. Reopen the routers on their original ports using the retained bootstrap. Require all nine blobs and actions through both routes, six unchanged exact obligations, and the same active generation and CONFIG revision. |
+| Owner recovery with two voters | Strictly reopen owner 6 on port 19106 with its original index and segment. The runner polls for the debt count to fall from six to zero without new uploads. Require the six immutable blob receipts and independently read 27 copies across the current pinned owners for IDs 255–263. Seven items belong to the appended triple. |
+| Voter recovery | Reopen voter 3 on its original backend, WAL, and client and peer ports. Require linearizable reads from all three original voter identities, zero debt, unchanged CONFIG bytes and modification revision, and a final exact read of all nine records through both routers. |
+
+The disconnect uses SIGKILL with exit 137. The final shutdown requires
+routers and owners to exit zero on SIGTERM, and voters to exit 0 or 143
+after SIGTERM. Voter fences allow at most 12 attempts within 15 seconds.
+The repair loop allows a 45-second retry window and up to 90 status
+attempts, with up to 12 seconds per status command.
+
+Keep the console, exit status, binary hashes and `/data/evidence`.
+The timeline records the stop and reopen order. `outage.out` contains the
+per-ID chain and summary. The `debt-outage-*` artifacts compare the exact
+sealed counter and queue rows and check the six immutable blob receipts
+at the queue snapshot revision. The direct read receipt also checks the
+ordered owner pins against the committed roster. To replay the offline
+outage receipt check on a retained file, run the following.
+
+```sh
+sh test/guest/quorum-growth/outage-evidence.sh /path/to/evidence/outage.out
+```
+
+Require exit zero and the terminal guest marker below. A retained ARM64
+Linux guest console recorded this marker, six outstanding obligations
+through both router restarts, zero debt before voter 3 rejoined, and
+57,414 microseconds of first-write overlap. The debt snapshots were at
+catalog revision 29 before repair and 30 afterward. CONFIG stayed at
+modification revision 7. These time and revision values are specific to
+that run.
+
+```text
+QUORUM_GROWTH … outage_complete objects=9 actions=9 routes=18 copies=27 repaired=6 owed=0
+```
+
+This mode exercises process loss on one guest after placement is active.
+The router processes restart in the running kernel. Host loss, power
+loss, failures during an active copy, loss of a second voter or a
+second owner in the same triple, and sustained repair capacity require
+separate evidence. The receipt's overlap measurement establishes concurrent first
+writes in this cohort. [Probe contract](../native/service/examples/quorum-growth-probe/README.md) · [Production verification gates](PRODUCTION.md#evidence-required-before-release)
+
+### Ten-guest outage and cold replay
+
+Use the [ten-guest outage procedure](../test/guest/quorum-growth/vm/OUTAGE.md)
+to place the six owners, three voters and control on separate guest
+volumes. The fresh phase uses the same repair cohort. The host coordinates
+the owner and voter markers with guest receipts. After ordered recovery
+and clean shutdown, boot those volumes again in the original slots.
+
+From the repository root, supply the saved log directory as `ROOT`.
+It must contain `fresh/` and `reopen/`, each with `node1.log` through
+`node10.log` and `host.log`.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo run --release --locked --offline \
+  --manifest-path native/service/Cargo.toml --example quorum-guests -- outage "$ROOT"
+```
+
+Require exit zero and `forge-quorum-outage-guests-v1`. The offline replay
+requires both clean guest boots per slot, exact outage publication and
+verification receipts, and unchanged catalog status and ordered owner
+pins across reboot. It binds the nine owner and voter volume receipts
+to their fresh boot IDs. Switch rows must match the phase, control boot
+and network slot. Keep the launcher logs as evidence of cross-guest timing
+and disk assignments. Earlier captures missing the fresh catalog and
+copy summaries or the cold volume receipts fail replay. The separate
+seven-guest profile still uses `quorum-guests ROOT`.
+[Verifier input and output](../native/service/examples/quorum-guests/README.md#ten-guest-owner-and-voter-outage)
+
+The complete capture passed with 20 unique boots, nine matched role
+volumes, six repairs before and after router replacement, and zero repairs
+before voter rejoin. CONFIG stayed at revision 7. The verifier accepted
+18 routed checks and 27 active copies across nine objects and actions.
+The 64,330-microsecond client CAS overlap and three drop-free switch
+networks per phase describe this single-host correctness run. Qualify
+physical-device costs, independent host failures and power-loss behavior
+separately.
 
 ## Limits and failure diagnosis
 

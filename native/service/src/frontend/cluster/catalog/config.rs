@@ -1,8 +1,10 @@
 //! Canonical immutable routing configuration shared by the file and catalog.
-//! Integers are little endian. The v1 body is the magic, cluster ID,
+//! Integers are little endian. The body is the policy magic, cluster ID,
 //! generation, three (catalog member ID, client port) pairs, and the group
 //! count followed by (owner port, 32-byte pin) triples in placement order.
-//! SHA-256 of the complete body follows it. The digest detects torn data.
+//! Strict mode retains its v1 magic. Opt-in two-copy mode changes only the
+//! magic and the ensuing SHA-256 checksum, so both modes have their own
+//! configuration fingerprint and share the same record layout.
 
 use super::super::{Ports, layout, members::Members};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, open, openat, statat};
@@ -16,16 +18,19 @@ use std::{
     path::Path,
 };
 
-const MAGIC: &[u8] = b"forge-catalog-config-v1\0";
+const MAGIC: &[u8; 24] = b"forge-catalog-config-v1\0";
+const TWO_COPY_MAGIC: &[u8; MAGIC.len()] = b"forge-catalog-config-2a\0";
 const DIGEST_BYTES: usize = 32;
 const RECORD_BYTES: usize = 2 + 32;
 const MAX_BYTES: usize = 4096;
 
+#[derive(Clone)]
 pub(super) struct Config {
     pub(super) cluster_id: u64,
     pub(super) member_ids: [u64; 3],
     pub(super) endpoints: [u16; 3],
     pub(super) groups: Vec<Ports>,
+    pub(super) two_copy: bool,
     pub(super) members: Members,
 }
 
@@ -77,7 +82,8 @@ impl Config {
 
     pub(super) fn encode(&self) -> io::Result<Vec<u8>> {
         self.validate(0)?;
-        let mut bytes = MAGIC.to_vec();
+        let magic = if self.two_copy { TWO_COPY_MAGIC } else { MAGIC };
+        let mut bytes = magic.to_vec();
         bytes.extend(self.cluster_id.to_le_bytes());
         bytes.extend(self.members.generation.to_le_bytes());
         for (&id, &port) in self.member_ids.iter().zip(&self.endpoints) {
@@ -104,9 +110,13 @@ impl Config {
         if &Sha256::digest(body)[..] != digest {
             return Err(invalid("invalid catalog configuration checksum"));
         }
-        let mut input = body
-            .strip_prefix(MAGIC)
-            .ok_or_else(|| invalid("unsupported catalog configuration format"))?;
+        let (two_copy, mut input) = if let Some(input) = body.strip_prefix(MAGIC) {
+            (false, input)
+        } else if let Some(input) = body.strip_prefix(TWO_COPY_MAGIC) {
+            (true, input)
+        } else {
+            return Err(invalid("unsupported catalog configuration format"));
+        };
         let cluster_id = u64::from_le_bytes(take(&mut input)?);
         let generation = u64::from_le_bytes(take(&mut input)?);
         let mut member_ids = [0; 3];
@@ -135,6 +145,7 @@ impl Config {
             member_ids,
             endpoints,
             groups,
+            two_copy,
             members: Members {
                 ids,
                 generation,

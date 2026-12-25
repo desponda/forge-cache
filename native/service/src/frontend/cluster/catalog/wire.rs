@@ -1,8 +1,9 @@
 //! Minimal client-side representation of the etcd v3 KV transaction and
 //! linearizable membership APIs. Field numbers follow etcd v3.7.5
 //! https://github.com/etcd-io/etcd/tree/v3.7.5/api/{etcdserverpb,mvccpb}.
-//! The client only sends exact-key operations and equality comparisons.
-//! No leases, serializable reads, ranges, deletes or recursive messages.
+//! Exact-key operations use the default range fields. Receipt paging adds a
+//! bounded key range. Deletes encode only the key. No leases, serializable
+//! reads, historical reads or recursive messages.
 use prost::{Message, Oneof};
 
 #[derive(Clone, Message)]
@@ -59,6 +60,12 @@ pub(super) struct Entry {
 pub(super) struct Range {
     #[prost(bytes = "vec", tag = "1")]
     pub key: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub end: Vec<u8>,
+    #[prost(int64, tag = "3")]
+    pub limit: i64,
+    #[prost(int32, tag = "5")]
+    pub order: i32,
 }
 
 #[derive(Clone, Message)]
@@ -70,8 +77,14 @@ pub(super) struct Put {
 }
 
 #[derive(Clone, Message)]
+pub(super) struct Delete {
+    #[prost(bytes = "vec", tag = "1")]
+    pub key: Vec<u8>,
+}
+
+#[derive(Clone, Message)]
 pub(super) struct Op {
-    #[prost(oneof = "RequestOp", tags = "1,2")]
+    #[prost(oneof = "RequestOp", tags = "1,2,3")]
     pub op: Option<RequestOp>,
 }
 
@@ -81,12 +94,17 @@ pub(super) enum RequestOp {
     Get(Range),
     #[prost(message, tag = "2")]
     Put(Put),
+    #[prost(message, tag = "3")]
+    Delete(Delete),
 }
 
 impl Op {
     pub fn get(key: &[u8]) -> Self {
         Self {
-            op: Some(RequestOp::Get(Range { key: key.to_vec() })),
+            op: Some(RequestOp::Get(Range {
+                key: key.to_vec(),
+                ..Default::default()
+            })),
         }
     }
     pub fn put(key: Vec<u8>, value: Vec<u8>) -> Self {
@@ -94,12 +112,17 @@ impl Op {
             op: Some(RequestOp::Put(Put { key, value })),
         }
     }
+    pub fn delete(key: Vec<u8>) -> Self {
+        Self {
+            op: Some(RequestOp::Delete(Delete { key })),
+        }
+    }
 }
 
 #[derive(Clone, Message)]
 pub(super) struct Compare {
-    // The omitted result is EQUAL. The chosen target must agree with
-    // the populated member of the target union, including zero values.
+    #[prost(int32, tag = "1")]
+    result: i32,
     #[prost(int32, tag = "2")]
     target: i32,
     #[prost(bytes = "vec", tag = "3")]
@@ -119,8 +142,16 @@ enum Target {
 }
 
 impl Compare {
+    /// EtcD GREATER tests the version against zero, even for missing rows.
+    pub fn exists(key: &[u8]) -> Self {
+        Self {
+            result: 1,
+            ..Self::missing(key)
+        }
+    }
     pub fn missing(key: &[u8]) -> Self {
         Self {
+            result: 0,
             target: 0,
             key: key.to_vec(),
             operand: Some(Target::Version(0)),
@@ -128,13 +159,21 @@ impl Compare {
     }
     pub fn revision(key: &[u8], rev: i64) -> Self {
         Self {
+            result: 0,
             target: 2,
             key: key.to_vec(),
             operand: Some(Target::Modified(rev)),
         }
     }
+    pub fn checks_revision(&self, key: &[u8]) -> bool {
+        self.result == 0
+            && self.target == 2
+            && self.key == key
+            && matches!(self.operand, Some(Target::Modified(revision)) if revision > 0)
+    }
     pub fn value(key: &[u8], bytes: &[u8]) -> Self {
         Self {
+            result: 0,
             target: 3,
             key: key.to_vec(),
             operand: Some(Target::Value(bytes.to_vec())),
@@ -162,7 +201,7 @@ pub(super) struct TxnReply {
 
 #[derive(Clone, Message)]
 pub(super) struct Reply {
-    #[prost(oneof = "ResponseOp", tags = "1,2")]
+    #[prost(oneof = "ResponseOp", tags = "1,2,3")]
     pub op: Option<ResponseOp>,
 }
 
@@ -172,6 +211,8 @@ pub(super) enum ResponseOp {
     Read(Read),
     #[prost(message, tag = "2")]
     Written(Written),
+    #[prost(message, tag = "3")]
+    Deleted(Deleted),
 }
 
 #[derive(Clone, Message)]
@@ -186,6 +227,12 @@ pub(super) struct Read {
 
 #[derive(Clone, Message)]
 pub(super) struct Written {}
+
+#[derive(Clone, Message)]
+pub(super) struct Deleted {
+    #[prost(int64, tag = "2")]
+    pub deleted: i64,
+}
 
 #[cfg(test)]
 mod tests {
@@ -202,5 +249,25 @@ mod tests {
             Compare::value(b"k", b"v").encode_to_vec(),
             b"\x10\x03\x1a\x01k\x3a\x01v"
         );
+    }
+
+    #[test]
+    fn delete_uses_only_the_exact_key_and_decodes_the_etcd_count() {
+        let key = b"/forge/v1/d/0123456789abcdefghijklmnopqrstuv\0\0\0\0\0\0\x01\x02";
+        assert_eq!(key.len(), 52);
+        let mut expected = b"\x1a\x36\x0a\x34".to_vec();
+        expected.extend_from_slice(key);
+        assert_eq!(Op::delete(key.to_vec()).encode_to_vec(), expected);
+
+        let reply = Reply::decode(b"\x1a\x02\x10\x01".as_slice()).unwrap();
+        assert!(matches!(
+            reply.op,
+            Some(ResponseOp::Deleted(Deleted { deleted: 1 }))
+        ));
+        let reply = Reply::decode(b"\x1a\x00".as_slice()).unwrap();
+        assert!(matches!(
+            reply.op,
+            Some(ResponseOp::Deleted(Deleted { deleted: 0 }))
+        ));
     }
 }

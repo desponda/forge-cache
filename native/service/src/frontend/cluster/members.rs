@@ -163,7 +163,7 @@ impl Members {
         Ok(buf)
     }
 
-    fn decode(bytes: &[u8], base: &[Ports]) -> Result<Self> {
+    pub(super) fn decode(bytes: &[u8], base: &[Ports]) -> Result<Self> {
         if bytes.len() > MAX_BYTES || bytes.len() < MAGIC.len() + 8 + 32 {
             return Err("invalid membership length".into());
         }

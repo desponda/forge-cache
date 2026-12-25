@@ -52,6 +52,75 @@ fn written() -> Reply {
     }
 }
 
+fn debt_key(size: u64) -> Vec<u8> {
+    let mut key = b"/forge/v1/d/0123456789abcdefghijklmnopqrstuv".to_vec();
+    key.extend_from_slice(&size.to_be_bytes());
+    key
+}
+
+fn retire(key: Vec<u8>) -> Txn {
+    Txn {
+        conditions: vec![Compare::revision(&key, 29)],
+        ops: vec![Op::delete(key)],
+    }
+}
+
+fn deleted(count: i64) -> Reply {
+    Reply {
+        op: Some(ResponseOp::Deleted(Deleted { deleted: count })),
+    }
+}
+
+#[test]
+fn delete_requires_one_applied_row_and_preserves_the_result_slot() {
+    let mut request = retire(debt_key(258));
+    request.ops.insert(0, Op::get(b"first"));
+    request.ops.push(Op::put(b"count".to_vec(), vec![1]));
+    let reply = TxnReply {
+        header: Some(header(VOTERS[0])),
+        applied: true,
+        responses: vec![read(Some(entry(b"first", b"value"))), deleted(1), written()],
+    };
+    let rows = validate(CLUSTER, VOTERS[0], &request, reply.clone())
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].as_ref().unwrap().key, b"first");
+    assert!(rows[1..].iter().all(Option::is_none));
+
+    for malformed in [deleted(0), deleted(2), deleted(-1), written(), read(None)] {
+        let mut bad = reply.clone();
+        bad.responses[1] = malformed;
+        assert_eq!(
+            validate(CLUSTER, VOTERS[0], &request, bad)
+                .unwrap_err()
+                .code(),
+            Code::DataLoss
+        );
+    }
+
+    let rejected = TxnReply {
+        applied: false,
+        responses: Vec::new(),
+        ..reply.clone()
+    };
+    assert!(
+        validate(CLUSTER, VOTERS[0], &request, rejected)
+            .unwrap()
+            .is_none()
+    );
+    let falsely_applied = TxnReply {
+        applied: false,
+        ..reply
+    };
+    assert_eq!(
+        validate(CLUSTER, VOTERS[0], &request, falsely_applied)
+            .unwrap_err()
+            .code(),
+        Code::DataLoss
+    );
+}
+
 fn success() -> TxnReply {
     TxnReply {
         header: Some(header(VOTERS[0])),
@@ -423,18 +492,34 @@ mod transport {
             if let Answer::Refusal(code) = self.answer {
                 return ready(Err(Status::new(code, "scripted response after receipt")));
             }
+            let range = request
+                .ops
+                .iter()
+                .any(|op| matches!(&op.op, Some(RequestOp::Get(get)) if !get.end.is_empty()));
+            let applied = !range
+                || request.conditions.len() == 2
+                    && request.conditions[1].encode_to_vec() == worker_guard().encode_to_vec()
+                    && request.conditions[0].encode_to_vec()
+                        == Compare::revision(super::super::super::CONFIG, REVISION).encode_to_vec();
             let responses = request
                 .ops
                 .iter()
+                .filter(|_| applied)
                 .map(|op| match &op.op {
+                    Some(RequestOp::Get(get)) if !get.end.is_empty() => {
+                        let key = super::super::super::record::object_key([7; 32], 1);
+                        let sealed = super::super::super::record::seal(&key, &[3; 32]);
+                        read((key >= get.key).then(|| entry(&key, &sealed)))
+                    }
                     Some(RequestOp::Get(get)) => read(Some(entry(&get.key, b"verified response"))),
                     Some(RequestOp::Put(_)) => written(),
+                    Some(RequestOp::Delete(_)) => deleted(1),
                     None => panic!("malformed fixture request"),
                 })
                 .collect();
             let reply = TxnReply {
                 header: Some(header(self.member)),
-                applied: true,
+                applied,
                 responses,
             };
             let messages = match self.answer {
@@ -651,6 +736,70 @@ mod transport {
     }
 
     #[tokio::test]
+    async fn delete_refuses_non_debt_keys_and_missing_revision_fences_before_dispatch() {
+        let fixture = Fixture::new([None; 3]);
+        let key = debt_key(258);
+        let mut wrong_prefix = key.clone();
+        wrong_prefix[10] = b'b';
+        let mut too_long = key.clone();
+        too_long.push(0);
+        for invalid in [
+            Vec::new(),
+            b"/forge/v1/d/".to_vec(),
+            b"/forge/v1/debt".to_vec(),
+            wrong_prefix,
+            key[..key.len() - 1].to_vec(),
+            too_long,
+            debt_key(0),
+            debt_key(OBJECT_LIMIT as u64 + 1),
+        ] {
+            let result = fixture.client.transact(retire(invalid)).await;
+            assert_eq!(result.unwrap_err().code(), Code::Internal);
+        }
+
+        for conditions in [
+            vec![],
+            vec![Compare::revision(b"/forge/v1/debt", 29)],
+            vec![Compare::exists(&key)],
+            vec![Compare::value(&key, b"value")],
+            vec![Compare::revision(&key, 0)],
+            vec![Compare::revision(&key, -1)],
+        ] {
+            let mut request = retire(key.clone());
+            request.conditions = conditions;
+            assert_eq!(
+                fixture.client.transact(request).await.unwrap_err().code(),
+                Code::Internal
+            );
+        }
+        assert_eq!(fixture.counts(), [0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn exact_delete_sends_once_even_when_its_result_is_ambiguous() {
+        for (size, status) in [
+            (1, None),
+            (OBJECT_LIMIT as u64, None),
+            (258, Some(Code::Unavailable)),
+            (258, Some(Code::DeadlineExceeded)),
+        ] {
+            let fixture = Fixture::new([status, None, None]);
+            let request = retire(debt_key(size));
+            let sent = request.encode_to_vec();
+            let result = fixture.client.transact(request).await;
+            if status.is_none() {
+                let rows = result.unwrap().unwrap();
+                assert_eq!(rows.len(), 1);
+                assert!(rows[0].is_none());
+            } else {
+                assert_eq!(result.unwrap_err().code(), Code::Unavailable);
+            }
+            assert_eq!(fixture.counts(), [1, 0, 0]);
+            assert_eq!(fixture.observed[0].first_bytes(), sent);
+        }
+    }
+
+    #[tokio::test]
     async fn read_retries_only_unavailable_and_selects_the_successful_voter() {
         let request = Txn {
             conditions: vec![],
@@ -687,5 +836,86 @@ mod transport {
             );
             assert_eq!(fixture.counts(), [1, 0, 0]);
         }
+    }
+
+    fn worker_guard() -> Compare {
+        Compare::revision(b"/forge/v1/worker", REVISION + 1)
+    }
+
+    #[tokio::test]
+    async fn page_uses_the_read_permit_and_retries_the_same_guard_on_another_voter() {
+        let fixture = Fixture::new([Some(Code::Unavailable), None, None]);
+        let permits = fixture.client.slots.try_acquire_many(4).unwrap();
+        assert_eq!(
+            fixture
+                .client
+                .receipt_page(REVISION, worker_guard(), None)
+                .await
+                .unwrap_err()
+                .code(),
+            Code::ResourceExhausted
+        );
+        assert_eq!(fixture.counts(), [0, 0, 0]);
+        drop(permits);
+
+        assert_eq!(
+            fixture
+                .client
+                .receipt_page(REVISION, worker_guard(), Some(b"invalid"))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(fixture.counts(), [0, 0, 0]);
+
+        let mut page_request = page::request(REVISION, None, page::Collection::Receipts).unwrap();
+        page_request.conditions.push(worker_guard());
+        assert_eq!(
+            fixture
+                .client
+                .transact(page_request.clone())
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Internal
+        );
+        assert_eq!(fixture.counts(), [0, 0, 0]);
+
+        let (rows, more) = fixture
+            .client
+            .receipt_page(REVISION, worker_guard(), None)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!more);
+        assert_eq!(fixture.counts(), [1, 1, 0]);
+        assert_eq!(
+            fixture.observed[0].first_bytes(),
+            fixture.observed[1].first_bytes()
+        );
+        assert_eq!(
+            fixture.observed[1].first_bytes(),
+            page_request.encode_to_vec()
+        );
+
+        let (terminal, more) = fixture
+            .client
+            .receipt_page(REVISION, worker_guard(), Some(&rows[0].key))
+            .await
+            .unwrap();
+        assert!(terminal.is_empty() && !more);
+        assert_eq!(fixture.counts(), [1, 2, 0]);
+
+        assert_eq!(
+            fixture
+                .client
+                .receipt_page(REVISION - 1, worker_guard(), None)
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Aborted
+        );
+        assert_eq!(fixture.counts(), [1, 3, 0]);
     }
 }

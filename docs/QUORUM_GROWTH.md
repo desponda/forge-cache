@@ -1,0 +1,266 @@
+# Online growth with a shared catalog
+
+The Linux quorum profile can append one weighted owner triple while routers
+continue serving a shared catalog. Use this workflow in an isolated,
+disposable loopback lab. Run matching router, coordinator, and owner binaries.
+Keep the same three pinned etcd voters and one dedicated catalog namespace
+throughout the operation.
+
+The local bootstrap file from `quorum-init` is immutable. It identifies the
+catalog cluster, voters, initial owner pins and acknowledgement policy.
+The catalog's `/forge/v1/config` row is authoritative for the current
+placement, its revision, and any prepared destination. Routers and coordinators keep using
+the original file after growth and restart. Preserve it together with the
+catalog. A router restart does not clear a prepared append or its worker claim.
+
+## Two-copy admission before an append
+
+The examples below use the default three-copy catalog. To exercise growth
+with a separately [enrolled two-copy catalog](QUORUM.md#enroll-a-two-copy-catalog),
+set `FORGE_MIRROR_ACKS=2` on every Forge quorum command shown, including
+each router start and every status or recovery invocation. Keep this
+setting throughout prepare, copying, activation and restart. The catalog
+enforces strict writes during copying even with this setting.
+
+```sh
+FORGE_MIRROR_ACKS=2 "$FORGE" quorum-status "$CONFIG"
+```
+
+Require `acks: 2`, `state: active` and `repairs: 0` before attempting a
+new prepare. If debt remains, restore the original pinned owners and
+allow a matching router to [drain and verify repairs](QUORUM.md#observe-and-recover-the-shared-repair-backlog).
+Prepare checks the zero counter atomically with the CONFIG mutation. A
+degraded publication that wins the race leaves debt and blocks prepare.
+If prepare wins, a stale degraded writer cannot publish under the old
+route. After an unconfirmed transition, read status before retrying.
+
+Plan capacity and maintenance windows for full-replica writes throughout
+the prepared interval. If an owner goes away, writes needing that owner
+can fail while reads still use current verified copies. Restore the same
+owner to continue, or use the fenced abort below if the append must stop.
+Capacity added by the destination becomes active only after cutover.
+Keep space for the copies and for a retry that reuses partially staged
+data. Never clear the queue or edit CONFIG as a workaround.
+
+## Prepare and grow
+
+1. Use a fresh lab with three local etcd voters on client ports 2379, 2381,
+   and 2383, with separate peer ports and data directories. Follow the
+   [quorum bootstrap procedure](QUORUM.md#start-a-disposable-cluster) to
+   start standard owners on 19101–19103 and set `FORGE` and `CONFIG`.
+   Set `PROBE` to the matching `quorum-growth-probe` binary. Build from the
+   locked dependency cache if the binaries are missing.
+
+   ```sh
+   cargo build --locked --offline --release \
+     --manifest-path native/service/Cargo.toml \
+     --bin forge-service --example quorum-growth-probe
+   ```
+
+   Initialize once against the empty catalog. Start the two routers as
+   separate supervised processes. Both must use the same bootstrap file.
+
+   ```sh
+   "$FORGE" quorum-init "$CONFIG" 2379,2381,2383 19101,19102,19103
+   "$FORGE" quorum-router "$CONFIG" 19000
+   "$FORGE" quorum-router "$CONFIG" 19001
+   ```
+
+2. Start a fresh standard owner in each of three private directories on
+   ports 19104–19106. Set `LAB` to the private lab directory. Run each
+   command in its own supervised process and keep the current owners serving.
+
+   ```sh
+   "$FORGE" "$LAB/owner-4" 19104
+   "$FORGE" "$LAB/owner-5" 19105
+   "$FORGE" "$LAB/owner-6" 19106
+   ```
+
+   Reopen a previously enrolled owner with `FORGE_REQUIRE_EXISTING_STORE=1`
+   and its original directory and port. Use one owner per directory. Keep owner-only
+   environment settings out of the router and coordinator processes.
+
+   Use the probe to seed 160 items and verify their bytes, write status,
+   and action results through both routers. Confirm `quorum-status` shows
+   generation 1, state `active`, and the expected current triple.
+
+   ```sh
+   "$PROBE" seed 19000 19001 0 160
+   "$PROBE" verify 19000 19001 0 160
+   "$FORGE" quorum-status "$CONFIG"
+   ```
+
+3. Prepare the exact append. The arguments are the **current** generation,
+   the new group's weight, and the ordered destination ports. Preparation
+   validates the pinned owners and durably records the destination. It
+   leaves the current placement authoritative and enables destination-first
+   writes for moving keys. Wait for a successful status read showing
+   `copying`, generation 1, the expected weight and destination, and save
+   its `revision`. A separate prepare lets you inspect this state or
+   exercise router restart before starting the copy. An initial
+   `quorum-grow` can also prepare and claim the append in one invocation.
+
+   ```sh
+   "$FORGE" quorum-prepare "$CONFIG" 1 1 19104,19105,19106
+   "$FORGE" quorum-status "$CONFIG"
+   ```
+
+4. Run one supervised copy worker with the same arguments. In another
+   terminal, run the traffic probe with a disjoint fixture range. A
+   successful traffic run verifies each acknowledgement on the opposite
+   router. These manual commands exercise both paths. Use the
+   [guest runner](../test/guest/quorum-growth/run.sh) and saved receipts
+   when you need evidence that a write completed during copying.
+
+   ```sh
+   FORGE_PREFILL_MIB_PER_SECOND=4 \
+     "$FORGE" quorum-grow "$CONFIG" 1 1 19104,19105,19106
+   ```
+
+   ```sh
+   "$PROBE" traffic 19000 19001 160 96
+   ```
+
+   While copying, reads use the current placement. A moving write must
+   get all three destination acknowledgements first, then all three current
+   acknowledgements. Stationary writes require all three current owners. A
+   destination failure can refuse a moving write while preparation is
+   pending. There is no automatic abort or source-only acknowledgement in
+   the quorum profile. `QueryWriteStatus` checks the current triple for
+   receipts predating prepare. For a moving object published during prepare
+   it also checks the destination triple.
+
+5. Confirm completion on the catalog, then audit both routes and the
+   physical active copies. A successful cutover advances the generation
+   to 2 and clears the prepared destination. Activation requires the
+   worker to finish its fenced copy scan, verify the moving destinations
+   and confirm the owner identities for the pending placement. The router
+   then uses the enrolled acknowledgement policy on the new placement.
+   Keep the original bootstrap file. The direct probe records all six
+   owner pins and checks each record's three active copies. Compare the
+   pins with the committed catalog placement. Restart both routers under
+   supervision using the original file and repeat the routed verification.
+
+   ```sh
+   "$FORGE" quorum-status "$CONFIG"
+   "$PROBE" verify 19000 19001 0 256
+   "$PROBE" direct 19101,19102,19103 19104,19105,19106 1 0 256
+   ```
+
+## Recover an interrupted append
+
+1. Read `quorum-status` from the intended catalog after any timeout, lost
+   response, process exit, or owner loss. It reports `state`, `generation`,
+   current `groups`, `destination`, `weight`, the CONFIG modification
+   `revision`, `worker_revision`, `acks`, and `repairs`. Use the owners
+   and routed probes to check actual data separately from the status. A
+   failed status read leaves the outcome unconfirmed. Restore a reachable
+   voter majority and try the status read again.
+
+2. If the requested successor is already active, verify its ordered groups
+   and pinned copies before treating the append as complete. An exact
+   `quorum-grow` retry with the original generation, weight, and ordered
+   triple can report `already_committed=true` after rechecking pins. A
+   competing append or changed identities requires investigation.
+
+3. If the exact append remains `copying` and `worker_revision` is null, rerun
+   the identical `quorum-grow` after checking the current and destination
+   owners. If it has a worker revision, first confirm the previous
+   coordinator has stopped and disable any supervisor that could restart
+   it. Read status again, then pass its exact **worker revision** to the
+   takeover command. The new claim fences the old worker. Copying starts
+   another bounded receipt scan and can reverify or redo prior copy work.
+
+   ```sh
+   FORGE_PREFILL_MIB_PER_SECOND=4 \
+     "$FORGE" quorum-resume "$CONFIG" 1 1 19104,19105,19106 "$WORKER_REVISION"
+   ```
+
+4. If a failed destination prevents progress, abort only the exact prepared
+   append. Pass the **CONFIG revision** from the latest status for that
+   exact prepare. Abort needs the catalog majority and
+   can complete with the destination unreachable. It clears the prepare,
+   fences the worker, and keeps the current generation active. If cutover
+   wins the race, inspect the new active placement. An abort does not undo
+   a committed cutover.
+
+   ```sh
+   "$FORGE" quorum-abort "$CONFIG" 1 1 19104,19105,19106 "$CONFIG_REVISION"
+   "$FORGE" quorum-status "$CONFIG"
+   ```
+
+   Preserve all stores while investigating an interrupted or aborted
+   transfer. Copied bytes can remain on the target and consume capacity.
+   Once a cutover commits, historical copies can remain on the old owners.
+   This workflow leaves reclamation to a future procedure. A coordinator's
+   progress or direct owner bytes alone cannot establish receipt publication.
+
+For an ambiguous CAS write response, check visibility and completion through a
+healthy router, then retry the same immutable bytes where needed. An ambiguous
+ActionCache update requires reading the authoritative result before choosing
+whether to write again. Blind replay can overwrite a newer action result.
+Treat an ambiguous growth mutation as an observation problem first. Confirm
+the exact route and worker claim before choosing a retry, takeover, or abort.
+
+## Operational bounds
+
+One append at a time adds one ordered triple with weight 1–256. The profile
+supports at most eight groups. The copy worker scans at most 64 receipt rows
+per page under both the prepared CONFIG and worker revision fences. It checks
+coverage of the receipts present at its scan barrier. Later publications
+already require the appropriate destination copies. The copy rate is
+`FORGE_PREFILL_MIB_PER_SECOND`, 1–4,096 MiB/s with a default of 64. It
+charges logical bytes to the copy worker. Foreground I/O and physical device
+costs need separate measurement.
+
+The worker rechecks its claim after pacing when 250 ms have elapsed or
+adding the next object would exceed 8 MiB since the last check. A single
+larger object can occupy a window by itself, up to 16 MiB. These checks
+bound additional logical work. They are neither a wall-clock cancellation
+deadline nor a bound on physical I/O across the replicas. A transfer already
+admitted can still issue writes after abort or takeover. Stop and reap the
+old coordinator before starting a replacement to enforce an aggregate rate
+limit. The catalog fences prevent a stale worker from publishing the route.
+
+The [catalog limits](QUORUM.md#publication-and-limits) and per-owner quotas
+still apply. Budget space for destination copies, retained source data,
+unfinished writes, and both tiers' indexes and logs. A voter outage that
+leaves a majority can still interrupt one request. Loss of the majority
+prevents safe route changes and publication. Owner and router ports are
+fixed for their pinned identities in this loopback profile.
+
+## Observed recovery
+
+The three-copy [ten-guest exercise](../test/guest/quorum-growth/README.md) used six
+owners, three etcd 3.7.5 voters and one control guest with two routers.
+All guests ran on one physical machine. A first run stopped at a launcher
+error. A later trial failed the original combined log budget during voter
+shutdown. The harness now measures serving and shutdown output separately.
+After a complete warm and cold pass, we strengthened the foreground
+progress assertion and repeated both phases.
+
+On the repeat, the first worker placed ID 44 on all three targets. After
+its forced stop, the successor took over at worker revision 325 from 324.
+The observed foreground operation for ID 160 finished through both routers
+while CONFIG was pending. At least one target then reported ID 105 missing.
+All three targets subsequently returned its exact bytes before cutover.
+The worker covered 160 barrier receipts and scanned 170 including ten
+later publications. Of the 160 seeds, 84 moved (11,010,048 logical bytes).
+
+Generation 2 survived a cold boot of every guest with the same bootstrap,
+CONFIG revision 418, 256 objects and 256 actions. Both fresh routers
+verified every item (512 routes). Direct verification checked 768 active
+copies including 128 items placed on the incoming group. The loopback
+drill separately verified cancellation with an unavailable destination
+and stale abort rejection.
+
+The ten-guest run is historical evidence. A clean checkout provides the
+guest programs, assertions and topology. Repeating that run requires an
+external launcher and guest images. The original host bridge counted
+1,262,004 sends across both phases with no retries or drops. That count
+cannot be reproduced independently from this checkout and is excluded
+from the verification criteria. It measures neither device I/O nor
+network loss across physical hosts.
+
+Sustained growth under contention, independent host loss, storage costs,
+and recovery at scale remain open [production gates](PRODUCTION.md).

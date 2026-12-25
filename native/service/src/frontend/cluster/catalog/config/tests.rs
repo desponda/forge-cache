@@ -11,6 +11,7 @@ fn fixture(groups: usize) -> Config {
         groups: (0..groups as u16)
             .map(|group| [41003, 41001, 41002].map(|port| port + group * 3))
             .collect(),
+        two_copy: false,
         members: Members {
             ids: (1..=(groups * 3) as u8).map(|id| [id; 32]).collect(),
             generation: 1,
@@ -23,26 +24,55 @@ fn fixture(groups: usize) -> Config {
 fn canonical_round_trip_preserves_endpoint_pairs_and_owner_pin_order() {
     let dir = Dir::new();
     for groups in [1, 2, 4, 8] {
-        let path = dir.0.join(format!("catalog-{groups}"));
-        let config = fixture(groups);
-        let bytes = config.encode().unwrap();
-        assert!(bytes.len() <= 4096);
-        config.save(&path).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), bytes);
-        let loaded = Config::load(&path).unwrap();
-        assert_eq!(loaded.cluster_id, config.cluster_id);
-        assert_eq!(loaded.member_ids, config.member_ids);
-        assert_eq!(loaded.endpoints, config.endpoints);
-        assert_eq!(loaded.groups, config.groups);
-        assert_eq!(loaded.members.ids, config.members.ids);
-        assert_eq!(loaded.members.generation, 1);
-        assert!(loaded.members.added.is_empty());
-        assert_eq!(loaded.encode().unwrap(), bytes);
-        assert!(loaded.validate(0).is_ok());
-        assert!(loaded.validate(31000).is_ok());
-        assert!(loaded.validate(23790).is_err());
-        assert!(loaded.validate(41001).is_err());
+        for two_copy in [false, true] {
+            let path = dir.0.join(format!("catalog-{groups}-{two_copy}"));
+            let mut config = fixture(groups);
+            config.two_copy = two_copy;
+            let bytes = config.encode().unwrap();
+            assert!(bytes.len() <= 4096);
+            config.save(&path).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            let loaded = Config::load(&path).unwrap();
+            assert_eq!(loaded.cluster_id, config.cluster_id);
+            assert_eq!(loaded.member_ids, config.member_ids);
+            assert_eq!(loaded.endpoints, config.endpoints);
+            assert_eq!(loaded.groups, config.groups);
+            assert_eq!(loaded.two_copy, two_copy);
+            assert_eq!(loaded.members.ids, config.members.ids);
+            assert_eq!(loaded.members.generation, 1);
+            assert!(loaded.members.added.is_empty());
+            assert_eq!(loaded.encode().unwrap(), bytes);
+            assert!(loaded.validate(0).is_ok());
+            assert!(loaded.validate(31000).is_ok());
+            assert!(loaded.validate(23790).is_err());
+            assert!(loaded.validate(41001).is_err());
+        }
     }
+}
+
+#[test]
+fn two_copy_mode_changes_only_the_magic_and_checksum_and_pins_a_distinct_fingerprint() {
+    let mut config = fixture(1);
+    let strict = config.encode().unwrap();
+    config.two_copy = true;
+    let two_copy = config.encode().unwrap();
+    let tag = b"forge-catalog-config-2a\0";
+    let end = strict.len() - 32;
+    assert_eq!(two_copy.len(), strict.len());
+    assert_eq!(&two_copy[..tag.len()], tag);
+    assert_eq!(&two_copy[tag.len()..end], &strict[tag.len()..end]);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&two_copy)),
+        "ab396d5438dcf127299df64e08420806aea865a860831213f39fcc8b013ed31c"
+    );
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&strict)),
+        "98e859bc86992429d85054c1506b77a898d623d774595879f09bd0daad40152d"
+    );
+
+    let mut flipped = strict;
+    flipped[..tag.len()].copy_from_slice(tag);
+    assert!(Config::decode(&flipped).is_err());
 }
 
 #[test]
@@ -134,25 +164,34 @@ fn seal(mut body: Vec<u8>) -> Vec<u8> {
 
 #[test]
 fn rejects_torn_frames_bad_digests_and_checksum_valid_invalid_records() {
-    let bytes = fixture(2).encode().unwrap();
+    for two_copy in [false, true] {
+        let mut config = fixture(2);
+        config.two_copy = two_copy;
+        check_malformed_frames(&config.encode().unwrap());
+    }
+}
+
+fn check_malformed_frames(bytes: &[u8]) {
     for length in 0..bytes.len() {
         assert!(
             Config::decode(&bytes[..length]).is_err(),
             "prefix of {length} bytes"
         );
     }
-    let mut damaged = bytes.clone();
+    let mut damaged = bytes.to_vec();
     damaged[32] ^= 1;
     assert!(Config::decode(&damaged).is_err());
     assert!(Config::decode(&[0; 4097]).is_err());
     let body = &bytes[..bytes.len() - 32];
     let count = MAGIC.len() + 16 + 30;
     for (offset, value) in [
-        (0, b'F'),            // Unknown magic.
-        (MAGIC.len() + 8, 2), // Unsupported generation.
-        (count, 3),           // Unsupported shard count.
-        (count, 1),           // Plausible count with extra records.
-        (count, 8),           // Plausible count missing records.
+        (0, b'F'),               // Unknown magic.
+        (MAGIC.len() - 2, b'2'), // Mislabelled policy tag.
+        (MAGIC.len() - 1, b'1'), // Missing magic terminator.
+        (MAGIC.len() + 8, 2),    // Unsupported generation.
+        (count, 3),              // Unsupported shard count.
+        (count, 1),              // Plausible count with extra records.
+        (count, 8),              // Plausible count missing records.
     ] {
         let mut malformed = body.to_vec();
         malformed[offset] = value;
@@ -176,6 +215,12 @@ fn never_clobbers_a_valid_file_or_repairs_a_torn_creation() {
     let config = fixture(1);
     config.save(&path).unwrap();
     let original = fs::read(&path).unwrap();
+    let mut other_mode = config.clone();
+    other_mode.two_copy = true;
+    assert_eq!(
+        other_mode.save(&path).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
     assert_eq!(
         fixture(2).save(&path).unwrap_err().kind(),
         io::ErrorKind::AlreadyExists

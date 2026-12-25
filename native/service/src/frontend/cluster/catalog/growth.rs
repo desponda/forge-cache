@@ -1,0 +1,368 @@
+//! Online, append-only movement for the replicated catalog. The prepared
+//! route is durable before the scan. A physical copy without a receipt is
+//! never a reason to publish an object.
+use super::{
+    super::{Ports, live, members::Members, prefill::Pacer},
+    CONFIG, Catalog, Config, base_router, bootstrap, layout,
+    record::{self, Key},
+    routes::Routes,
+    routing::Epoch,
+    wire::{Compare, Entry, Op, Txn},
+};
+use forge_service::store::OBJECT_LIMIT;
+use std::{error::Error, path::Path, sync::Arc};
+use tokio::time::{Instant, sleep_until};
+use tonic::{Code, Status};
+
+mod worker;
+#[cfg(test)]
+pub(super) use worker::CopyWindow;
+use worker::Worker;
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+fn damaged() -> Status {
+    Status::data_loss("invalid catalog migration coverage")
+}
+
+/// Count immutable rows as of one usage revision. The range reads can
+/// follow the live head without holding back etcd compaction. Later writes
+/// may sort on either side of the cursor and cannot replace a missing row.
+pub(super) struct Coverage {
+    origin: i64,
+    barrier: i64,
+    expected: u64,
+    fingerprint: Key,
+    last: Option<Vec<u8>>,
+    scanned: u64,
+    original: u64,
+}
+
+impl Coverage {
+    pub(super) fn new(origin: i64, barrier: i64, expected: u64, fingerprint: Key) -> Self {
+        Self {
+            origin,
+            barrier,
+            expected,
+            fingerprint,
+            last: None,
+            scanned: 0,
+            original: 0,
+        }
+    }
+    pub(super) fn observe(
+        &mut self,
+        row: &Entry,
+    ) -> std::result::Result<Option<(Key, u64)>, Status> {
+        if row.created <= self.origin
+            || row.created != row.revision
+            || row.version != 1
+            || row.lease != 0
+            || self.scanned >= record::MAX_BLOBS
+            || self.last.as_ref().is_some_and(|prior| *prior >= row.key)
+            || record::open(&row.key, &row.value)? != self.fingerprint
+        {
+            return Err(damaged());
+        }
+        let key = row
+            .key
+            .strip_prefix(record::OBJECT_PREFIX)
+            .ok_or_else(damaged)?;
+        let (hash, suffix) = key.split_first_chunk::<32>().ok_or_else(damaged)?;
+        let size = u64::from_be_bytes(suffix.try_into().map_err(|_| damaged())?);
+        if size == 0 || size > OBJECT_LIMIT as u64 {
+            return Err(damaged());
+        }
+        self.scanned += 1;
+        self.last = Some(row.key.clone());
+        if row.created > self.barrier {
+            return Ok(None);
+        }
+        self.original += 1;
+        if self.original > self.expected {
+            return Err(damaged());
+        }
+        Ok(Some((*hash, size)))
+    }
+    pub(super) fn finish(&self) -> std::result::Result<(), Status> {
+        if self.original != self.expected {
+            return Err(damaged());
+        }
+        Ok(())
+    }
+}
+
+impl Catalog {
+    /// Compare both the exact route bytes and the observed revision.
+    /// A lost response allows observation of the requested state only.
+    /// Never replay the mutation or interpret a different append as success.
+    pub(super) async fn advance(
+        &self,
+        before: &Epoch,
+        after: &Routes,
+        worker: Option<Worker>,
+    ) -> Result<Arc<Epoch>> {
+        let bytes = after.encode(&self.base)?;
+        let mut change = Txn {
+            conditions: vec![
+                Compare::revision(CONFIG, before.revision),
+                Compare::value(CONFIG, &before.bytes),
+            ],
+            ops: vec![Op::put(CONFIG.to_vec(), bytes.clone())],
+        };
+        if self.base.two_copy && before.routes.next.is_none() && after.next.is_some() {
+            // This compare is the serialization point against degraded
+            // writes. A separate empty-queue read would have a race.
+            change
+                .conditions
+                .push(Compare::value(record::DEBT_COUNT, &record::count_bytes(0)));
+        }
+        if let Some(worker) = worker {
+            change.conditions.push(worker.guard());
+        }
+        let reply = self.client.transact(change).await;
+        if let Err(e) = &reply
+            && !matches!(e.code(), Code::Unavailable | Code::DeadlineExceeded)
+        {
+            return Err(e.clone().into());
+        }
+        let current = self.snapshot(&[]).await?.epoch;
+        if current.revision <= before.revision || current.bytes != bytes {
+            return Err("placement transition unconfirmed, inspect the current route and retry the same append".into());
+        }
+        Ok(current)
+    }
+}
+
+struct Append {
+    generation: u64,
+    weight: u16,
+    ports: Ports,
+}
+
+impl Append {
+    fn matches(&self, members: &Members) -> bool {
+        self.generation.checked_add(1) == Some(members.generation)
+            && members.added.last() == Some(&(self.ports, self.weight))
+    }
+
+    async fn prepare(&self, catalog: &Catalog) -> Result<Option<Arc<Epoch>>> {
+        let epoch = catalog.snapshot(&[]).await?.epoch;
+        let routes = &epoch.routes;
+        if routes.next.is_none() && self.matches(&routes.current) {
+            confirm_pins(&catalog.base, &routes.current).await?;
+            return Ok(None);
+        }
+        if routes.current.generation != self.generation {
+            return Err("expected generation differs from the published placement".into());
+        }
+        if let Some(next) = &routes.next {
+            if !self.matches(next) {
+                return Err("different catalog append in progress".into());
+            }
+            confirm_pins(&catalog.base, next).await?;
+            Ok(Some(epoch))
+        } else {
+            let mut ports = routes.current.ports(&catalog.base.groups)?;
+            if ports.len() == super::super::placement::MAX_GROUPS
+                || self.ports.iter().any(|p| {
+                    catalog.base.endpoints.contains(p) || ports.iter().flatten().any(|old| old == p)
+                })
+            {
+                return Err("invalid new owner triple or group limit reached".into());
+            }
+            ports.push(self.ports);
+            #[cfg(feature = "guest-lab")]
+            crate::guest::validate(&ports)?;
+            let discovered = Members::discover(&ports).await?;
+            let Some(ids) = discovered.ids.strip_prefix(routes.current.ids.as_slice()) else {
+                return Err("current storage member identity changed".into());
+            };
+            let next = routes.begin(&catalog.base, self.ports, ids.try_into()?, self.weight)?;
+            Ok(Some(catalog.advance(&epoch, &next, None).await?))
+        }
+    }
+}
+
+async fn confirm_pins(base: &Config, members: &Members) -> Result<()> {
+    if Members::discover(&members.ports(&base.groups)?).await?.ids != members.ids {
+        return Err("storage member identity changed during growth".into());
+    }
+    Ok(())
+}
+
+async fn open(file: &str) -> Result<Arc<Catalog>> {
+    let base = bootstrap(Path::new(file))?;
+    #[cfg(feature = "guest-lab")]
+    crate::guest::validate_catalog(base.endpoints, &base.groups)?;
+    let catalog = Arc::new(Catalog::new(&base)?);
+    catalog.client.check_membership().await?;
+    Ok(catalog)
+}
+
+pub(crate) async fn status(file: &str) -> Result<()> {
+    let catalog = open(file).await?;
+    let (snapshot, pending_repairs) = catalog.repair_snapshot().await?;
+    let epoch = &snapshot.epoch;
+    let worker = catalog.worker_revision(epoch).await?;
+    let routes = &epoch.routes;
+    let state = if routes.next.is_some() {
+        "copying"
+    } else {
+        "active"
+    };
+    let target = routes.next.as_ref().and_then(|m| m.added.last());
+    println!(
+        "{}",
+        serde_json::json!({
+            "state":state,"revision":epoch.revision,"generation":routes.current.generation,
+            "groups":routes.current.ports(&catalog.base.groups)?,"aborts":routes.aborts,
+            "destination":target.map(|t|t.0),"weight":target.map(|t|t.1),
+            "worker_revision":worker,"repairs":pending_repairs,"acks":if catalog.base.two_copy {2} else {3},"objects":snapshot.usage.blobs,"actions":snapshot.usage.actions
+        })
+    );
+    Ok(())
+}
+
+pub(crate) enum Operation {
+    Prepare,
+    Grow,
+    Abort(i64),
+    Resume(i64),
+}
+
+/// No cutover pause. The first snapshot after prepare includes every
+/// pre-prepare receipt. All other publications were fenced by the new
+/// CONFIG and have already completed destination-first replication.
+pub(crate) async fn grow(
+    file: &str,
+    generation: u64,
+    weight: u16,
+    triple: &str,
+    operation: Operation,
+) -> Result<()> {
+    if !(1..=256).contains(&weight) || generation == 0 {
+        return Err("expected positive generation and weight 1..256".into());
+    }
+    let request = Append {
+        generation,
+        weight,
+        ports: layout(&[triple.to_string()], 0)?[0],
+    };
+    let catalog = open(file).await?;
+    // Cancellation does not require any destination to remain reachable.
+    // Match the precise attempt even if a later one reuses the same ports.
+    if let Operation::Abort(revision) = operation {
+        let before = catalog.snapshot(&[]).await?.epoch;
+        if before.revision != revision
+            || !before
+                .routes
+                .next
+                .as_ref()
+                .is_some_and(|m| request.matches(m))
+        {
+            return Err("abort does not match the prepared placement revision".into());
+        }
+        let active = catalog
+            .advance(&before, &before.routes.abort()?, None)
+            .await?;
+        println!(
+            "state=active generation={generation} revision={} aborted={revision}",
+            active.revision
+        );
+        return Ok(());
+    }
+    let mut pace = Pacer::configured()?;
+    let (admitted, takeover) = if let Operation::Resume(worker) = operation {
+        if worker <= 0 {
+            return Err("expected a positive worker revision".into());
+        }
+        let epoch = catalog.snapshot(&[]).await?.epoch;
+        let pending = epoch
+            .routes
+            .next
+            .as_ref()
+            .filter(|m| request.matches(m))
+            .ok_or("resume does not match a prepared append")?;
+        confirm_pins(&catalog.base, pending).await?;
+        (epoch, Some(worker))
+    } else {
+        let Some(active) = request.prepare(&catalog).await? else {
+            println!(
+                "state=active generation={} already_committed=true",
+                generation + 1
+            );
+            return Ok(());
+        };
+        (active, None)
+    };
+    if matches!(operation, Operation::Prepare) {
+        println!(
+            "state=copying generation={generation} weight={weight} revision={}",
+            admitted.revision
+        );
+        return Ok(());
+    }
+    let base = &catalog.base;
+    let barrier = catalog.snapshot(&[]).await?;
+    let epoch = &barrier.epoch;
+    if epoch.revision != admitted.revision {
+        return Err("prepared placement changed during admission".into());
+    }
+    let pending = epoch
+        .routes
+        .next
+        .as_ref()
+        .filter(|m| request.matches(m))
+        .ok_or("prepared placement changed")?;
+    let worker = catalog.claim(epoch, takeover).await?;
+    let router = base_router(catalog.clone())?;
+    let (current, revision) = router.routed()?;
+    let target = current
+        .destination()
+        .ok_or("missing prepared destination")?;
+    if revision != epoch.revision {
+        return Err("placement changed before migration".into());
+    }
+    let mut coverage = Coverage::new(
+        epoch.origin,
+        barrier.revision,
+        barrier.usage.blobs,
+        catalog.fingerprint,
+    );
+    let mut moving = 0u64;
+    let mut bytes = 0u64;
+    loop {
+        let mut window = worker::CopyWindow::new(Instant::now());
+        let (page, more) = catalog
+            .client
+            .receipt_page(revision, worker.guard(), coverage.last.as_deref())
+            .await?;
+        for row in page {
+            let Some((key, size)) = coverage.observe(&row)? else {
+                continue;
+            };
+            if current.shard(&key) == target.shard(&key) {
+                continue;
+            }
+            sleep_until(pace.schedule(Instant::now(), size)).await;
+            window.admit(&catalog, epoch, worker, size).await?;
+            live::stage_output(&current, target, key, size).await?;
+            moving += 1;
+            bytes += size;
+        }
+        if !more {
+            break;
+        }
+    }
+    coverage.finish()?;
+    confirm_pins(base, pending).await?;
+    catalog
+        .advance(epoch, &epoch.routes.finish()?, Some(worker))
+        .await?;
+    println!(
+        "state=active generation={} covered={} scanned={} moving={moving} logical_bytes={bytes}",
+        pending.generation, coverage.original, coverage.scanned
+    );
+    Ok(())
+}

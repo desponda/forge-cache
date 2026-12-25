@@ -429,11 +429,18 @@ impl ContentAddressableStorage for Cluster {
             .iter()
             .map(parse)
             .collect::<Result<Vec<_>, _>>()?;
-        let mut groups = self.groups();
-        let target = self.destination();
+        let unpublished = if let Some(catalog) = self.catalog() {
+            Some(catalog.missing(&keys).await?)
+        } else {
+            None
+        };
+        let (view, _) = self.routed()?;
+        let route = view.as_ref();
+        let mut groups = route.groups();
+        let target = route.destination().filter(|_| unpublished.is_none());
         let mut moving = None;
         for (i, (key, _)) in keys.iter().enumerate() {
-            let source = self.shard(key);
+            let source = route.shard(key);
             groups[source].push(i);
             if let Some(target) = target {
                 let destination = target.shard(key);
@@ -444,22 +451,21 @@ impl ContentAddressableStorage for Cluster {
         }
         // A partial write must remain visible as missing, so that a client
         // can safely resubmit the immutable bytes to the complete set.
-        let kind = self.unary_kind();
-        let missing = if let Some(catalog) = self.catalog() {
+        let kind = route.unary_kind();
+        let missing = if let Some(mut missing) = unpublished {
             // A receipt proves publication, not present-day owner availability.
             // Even an absent readiness digest must reach two pinned owners.
             // This read-only view leaves the three-ack write policy unchanged.
-            let mut missing = catalog.missing(&keys).await?;
             let presence = Self {
                 tolerate_one: true,
-                ..self.clone()
+                ..route.clone()
             };
             missing.extend(presence.missing_groups(groups, &r, &keys, kind).await?);
             missing
         } else if let Some((target, moving)) = target.zip(moving) {
             let until = deadline();
             live_lookup(until, async {
-                let mut missing = self.missing_groups(groups, &r, &keys, kind).await?;
+                let mut missing = route.missing_groups(groups, &r, &keys, kind).await?;
                 for (group, mut positions) in moving.into_iter().enumerate() {
                     positions.retain(|&i| !missing.contains(&keys[i]));
                     if positions.is_empty() {
@@ -470,7 +476,7 @@ impl ContentAddressableStorage for Cluster {
                     let result = target
                         .missing_group(group, positions, &r, &keys, LookupDispatch::Serial, kind)
                         .await;
-                    if let Some(absent) = self.resolve_destination(result)? {
+                    if let Some(absent) = route.resolve_destination(result)? {
                         missing.extend(absent);
                     }
                 }
@@ -478,7 +484,7 @@ impl ContentAddressableStorage for Cluster {
             })
             .await?
         } else {
-            self.missing_groups(groups, &r, &keys, kind).await?
+            route.missing_groups(groups, &r, &keys, kind).await?
         };
         let missing_blob_digests = r
             .blob_digests
@@ -498,8 +504,7 @@ impl ContentAddressableStorage for Cluster {
         let r = request.into_inner();
         scope(&r.instance_name, r.digest_function, r.requests.len())?;
         batch(r.requests.iter().filter_map(|item| item.digest.as_ref()))?;
-        let mut groups = self.groups();
-        let mut staging = self.destination().map(|target| (target, target.groups()));
+        let mut valid = Vec::with_capacity(r.requests.len());
         let mut responses = Vec::with_capacity(r.requests.len());
         for (i, item) in r.requests.iter().enumerate() {
             let digest = item.digest.clone().unwrap_or_default();
@@ -509,14 +514,7 @@ impl ContentAddressableStorage for Cluster {
                         && item.compressor == 0
                         && <[u8; 32]>::from(Sha256::digest(&item.data)) == key =>
                 {
-                    let source = self.shard(&key);
-                    groups[source].push(i);
-                    if let Some((target, moving)) = &mut staging {
-                        let destination = target.shard(&key);
-                        if source != destination {
-                            moving[destination].push(i);
-                        }
-                    }
+                    valid.push((i, key));
                     None
                 }
                 _ => failure(Code::InvalidArgument),
@@ -532,17 +530,32 @@ impl ContentAddressableStorage for Cluster {
         } else {
             None
         };
-        let kind = self.unary_kind();
+        let (view, revision) = self.routed()?;
+        let route = view.as_ref();
+        let mut groups = route.groups();
+        let mut staging = route.destination().map(|target| (target, target.groups()));
+        for (i, key) in valid {
+            let source = route.shard(&key);
+            groups[source].push(i);
+            if let Some((target, moving)) = &mut staging {
+                let destination = target.shard(&key);
+                if source != destination {
+                    moving[destination].push(i);
+                }
+            }
+        }
+        let kind = route.unary_kind();
         if let Some((target, moving)) = staging
             && moving.iter().any(|group| !group.is_empty())
         {
             let until = deadline();
             live_write(until, async {
-                self.stage_write(
-                    until,
-                    target.update_groups(&r, moving, &mut responses, kind, Some(until)),
-                )
-                .await?;
+                route
+                    .stage_write(
+                        until,
+                        target.update_groups(&r, moving, &mut responses, kind, Some(until)),
+                    )
+                    .await?;
                 // Only valid requests appear in groups. A transient item
                 // rejection may use the old placement once publication is
                 // fenced. Never clear a malformed or integrity response.
@@ -552,19 +565,21 @@ impl ContentAddressableStorage for Cluster {
                         if matches!(
                             code(status.as_ref()),
                             Code::Unavailable | Code::DeadlineExceeded | Code::ResourceExhausted
-                        ) && self.cancel_expansion()
+                        ) && route.cancel_expansion()
                         {
                             *status = None;
                         }
                         status.is_none()
                     });
                 }
-                self.update_groups(&r, groups, &mut responses, kind, Some(until))
+                route
+                    .update_groups(&r, groups, &mut responses, kind, Some(until))
                     .await
             })
             .await?;
         } else {
-            self.update_groups(&r, groups, &mut responses, kind, None)
+            route
+                .update_groups(&r, groups, &mut responses, kind, None)
                 .await?;
         }
         if let Some((catalog, pending)) = publication
@@ -572,7 +587,10 @@ impl ContentAddressableStorage for Cluster {
         {
             let mut accepted = successful_items(&responses)?;
             accepted.retain(|key| pending.contains(key));
-            if let Err(error) = catalog.publish(&accepted).await {
+            if let Err(error) = self
+                .publish_routed(catalog, route, revision, &accepted)
+                .await
+            {
                 if !matches!(error.code(), Code::ResourceExhausted | Code::Aborted) {
                     return Err(error);
                 }
@@ -610,7 +628,9 @@ impl ContentAddressableStorage for Cluster {
         } else {
             None
         };
-        let mut groups: Vec<Vec<ReadJob>> = (0..self.shards.len()).map(|_| Vec::new()).collect();
+        let (view, _) = self.routed()?;
+        let route = view.as_ref();
+        let mut groups: Vec<Vec<ReadJob>> = (0..route.shards.len()).map(|_| Vec::new()).collect();
         let mut outcomes = vec![Err(Code::NotFound); r.digests.len()];
         let mut aliases = Vec::new();
         let mut leaders = HashMap::new();
@@ -624,8 +644,8 @@ impl ContentAddressableStorage for Cluster {
                     continue;
                 }
                 Ok(key) => {
-                    let group = &mut groups[self.shard(&key.0)];
-                    if self.waves.is_some() {
+                    let group = &mut groups[route.shard(&key.0)];
+                    if route.waves.is_some() {
                         let leader = *leaders.entry(key).or_insert(group.len());
                         if leader < group.len() {
                             group[leader].copies += 1;
@@ -643,7 +663,7 @@ impl ContentAddressableStorage for Cluster {
             }
         }
         drop(leaders);
-        let kind = self.unary_kind();
+        let kind = route.unary_kind();
         let mut active = groups
             .iter_mut()
             .enumerate()
@@ -653,17 +673,17 @@ impl ContentAddressableStorage for Cluster {
             .peekable();
         while let Some((group, jobs)) = active.next() {
             if active.peek().is_some()
-                && let Some(_gate) = self.waves.as_ref().and_then(|w| w.read_pair())
+                && let Some(_gate) = route.waves.as_ref().and_then(|w| w.read_pair())
             {
                 let (other, more) = active.next().expect("nonempty group observed");
                 let (first, second) = tokio::join!(
-                    self.read_group(group, jobs, &r.digests, kind),
-                    self.read_group(other, more, &r.digests, kind)
+                    route.read_group(group, jobs, &r.digests, kind),
+                    route.read_group(other, more, &r.digests, kind)
                 );
                 first?;
                 second?;
             } else {
-                self.read_group(group, jobs, &r.digests, kind).await?;
+                route.read_group(group, jobs, &r.digests, kind).await?;
             }
         }
         for job in groups.into_iter().flatten() {
