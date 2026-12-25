@@ -541,7 +541,11 @@ The grouped upload benefit was larger than the singleton change. Singleton uploa
 
 Run the v1 comparison above against `aac72a5` to measure the cost of hashing new chunks again after sync. Compare server CPU per MiB of uploaded data and report wall time separately. The extra pass touches only new chunks, so repeated uploads exercise a different path. Disk sync can dominate small uploads.
 
-The service tests cover the 64-chunk group boundary with a rejected item and the 4 MiB boundary with repeated and shared chunks. They check the physical payload sequence, inject corruption into a later group and verify that a failed admission leaves no newly visible blob or appended prefix. The short-write test below covers failure after writing starts.
+The service tests cover the 64-chunk group boundary with a rejected item and
+the 4 MiB boundary with repeated and shared chunks. They check physical
+payload order and reject corrupt reused chunks before appending. See
+[grouped payload appends](#grouped-payload-appends) for faults during writes
+and publication.
 
 ## Concurrent singleton uploads
 
@@ -592,6 +596,38 @@ cargo run --locked --manifest-path native/service/Cargo.toml --example segment_f
 Each child receives one EIO on the payload file. A failed append sync (`fdatasync`) leaves three unpublished bytes. A failed `ftruncate` after eviction leaves four unindexed bytes. A failed `fsync` after truncation leaves no suffix visible on process exit. Both eviction cases must retain the committed deletion. The test checks the trace, rejects further writes and maintenance, verifies retained data and its dependent action, then reopens, audits, trims and retries. These outcomes describe process exit with an injected syscall failure. Power loss and actual device writeback errors remain untested.
 
 Three more children exercise [direct gap reuse](#direct-gap-reuse). Fail the first positional write, the second write or the subsequent sync. The replacement bytes visible in the file must span zero, 256 KiB or all 260 KiB respectively. In every case the replacement must remain absent from the index. Check the surrounding blobs and retained action, reject further writes, reopen and retry, then verify every object after another reopen.
+
+### Grouped payload appends
+
+Run on Linux with the locked dependencies cached.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/Cargo.toml \
+  --no-default-features --lib segment::transaction_tests
+CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test append_windows
+CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test durable_append_faults second_append_group_short_write_preserves_the_committed_prefix
+CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --lib lost_index_sync_reply_preserves_the_entire_multigroup_append
+```
+
+The segment fixture injects failures in a later write group and immediately
+before and after the final payload sync. It checks fencing through a swallowed
+error or unwind, prior-prefix reads and the actual length at reopen. The
+buffered-owner fixture verifies exact segment order, partial sharing and the
+byte and reference quotas across strict reopen. The child-limit fixture forces
+a short write in the second group and requires the pending blob and its
+partial bytes to stay unpublished until audited trim and retry. The redb
+fixture loses the acknowledgement after index sync and requires the full
+object to survive with zero bytes reclaimed by trim.
+
+The [staged group-sync pairs](STREAMED_OWNER_COST.md#staged-transaction-group-sync)
+compare the old per-group sync with one final payload sync. Guest block
+counters sample the RPC window at the virtual device. Keep those counters
+separate from application sync calls and use the
+[dedicated owner checks](LARGE_OBJECTS.md#verification) for large-profile
+recovery. Power-loss recovery requires separate storage qualification.
 
 ## Direct gap reuse
 
