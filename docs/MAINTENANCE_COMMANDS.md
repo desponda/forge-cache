@@ -34,9 +34,47 @@ service=native/service/target/release/forge-service
 
 `maintenance preview` is read-only with respect to cache entries. `evict` removes one manifest and invalidates dependent action results; repeating it is safe. `trim` reclaims only an audited unpublished suffix. `compact` moves verified live chunks into bounded interior gaps. Keep the owner stopped for all four maintenance operations and reopen it to verify retained content after an error.
 
+## Quorum growth and recovery
+
+Use the immutable `CONFIG` from `quorum-init` and read status before choosing
+an operation. Set `GENERATION` from the current placement and `NEW1`,
+`NEW2`, and `NEW3` to the ordered destination ports. Use the same triple and
+weight for every operation on that append.
+
+```bash
+service=native/service/target/release/forge-service
+"$service" quorum-status "$CONFIG"
+"$service" quorum-prepare "$CONFIG" "$GENERATION" 2 "$NEW1,$NEW2,$NEW3"
+"$service" quorum-grow "$CONFIG" "$GENERATION" 2 "$NEW1,$NEW2,$NEW3"
+```
+
+Prepare reports `state=copying` without starting a worker. `quorum-grow`
+can prepare the append itself and claims it before copying. A completed
+cutover reports `state=active` and advances the generation. With no later
+append pending or committed, an exact retry can report `already_committed=true`.
+
+After an interruption, read status again. If a worker claim remains, stop
+the previous worker and disable its restart supervision before using
+`WORKER_REVISION` from `worker_revision`. To cancel a pending append, use
+`CONFIG_REVISION` from `revision`. These are separate recovery choices. The
+catalog rejects a stale revision or an append whose generation, weight or
+ordered triple differs. Abort can proceed without reaching the destination
+and leaves the active generation in place. An aborted or interrupted
+transfer can leave data on the destination.
+
+```bash
+service=native/service/target/release/forge-service
+"$service" quorum-resume "$CONFIG" "$GENERATION" 2 "$NEW1,$NEW2,$NEW3" "$WORKER_REVISION"
+"$service" quorum-abort "$CONFIG" "$GENERATION" 2 "$NEW1,$NEW2,$NEW3" "$CONFIG_REVISION"
+```
+
+See [quorum growth](QUORUM_GROWTH.md) for the full workflow and
+[quorum configuration](NATIVE_CONFIG.md#quorum-lab) for limits and format
+compatibility. Keep the local action-directory tools on their own layout.
+
 ## Machine-checkable CLI inventory
 
-The checker discovers command names from the service usage text and uses this JSON inventory to validate argument counts and listed fixture evidence. It independently recognizes the bare maintenance names covered by the previous checker, so their stale examples still fail after both the usage clause and inventory entry disappear. `minArgs` and `maxArgs` count tokens following `forge-service`; `null` means the command accepts a bounded or unbounded tail.
+The checker discovers command names from the service usage text and uses this JSON inventory to validate argument counts and listed fixture evidence. It independently recognizes the listed bare maintenance and quorum verbs, so their stale examples still fail after both the usage clause and inventory entry disappear. `minArgs` and `maxArgs` count tokens following `forge-service`. A `null` maximum means the command accepts a variable-length tail.
 
 ```json maintenance-cli-inventory
 {
@@ -54,6 +92,11 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "cluster-live-edge", "usage": "cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT", "prefix": ["cluster-live-edge"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/service/tests/live_growth/follow.rs", "text": "cluster-live-edge" }] },
     { "id": "quorum-init", "usage": "quorum-init CONFIG E1,E2,E3 P1,P2,P3 ...", "prefix": ["quorum-init"], "minArgs": 4, "maxArgs": null, "evidence": [{ "file": "native/service/examples/quorum-drill/drill.rs", "text": "init_args(config: &Path, clients: [u16; 3], owners: [u16; 3])" }] },
     { "id": "quorum-router", "usage": "quorum-router CONFIG PORT", "prefix": ["quorum-router"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/examples/quorum-drill/drill.rs", "text": "router_args(config: &Path, port: u16)" }] },
+    { "id": "quorum-status", "usage": "quorum-status CONFIG", "prefix": ["quorum-status"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "test/guest/quorum-growth/abort.sh", "text": "quorum-status \"$config\"" }] },
+    { "id": "quorum-prepare", "usage": "quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3", "prefix": ["quorum-prepare"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "test/guest/quorum-growth/abort.sh", "text": "quorum-prepare \"$config\" 1 1 \"$target_triple\"" }] },
+    { "id": "quorum-grow", "usage": "quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3", "prefix": ["quorum-grow"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "test/guest/quorum-growth/run.sh", "text": "quorum-grow \"$config\" 1 1 \"$target_triple\"" }] },
+    { "id": "quorum-abort", "usage": "quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION", "prefix": ["quorum-abort"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "test/guest/quorum-growth/abort.sh", "text": "quorum-abort \"$config\" 1 1 \"$target_triple\"" }] },
+    { "id": "quorum-resume", "usage": "quorum-resume CONFIG GENERATION WEIGHT P1,P2,P3 WORKER_REVISION", "prefix": ["quorum-resume"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "test/guest/quorum-growth/run.sh", "text": "quorum-resume \"$config\" 1 1 \"$target_triple\" \"$first_worker\"" }] },
     { "id": "cluster-current", "usage": "cluster-current ACTION_DIR PORT", "prefix": ["cluster-current"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/strict_reopen.rs", "text": "cluster-current" }] },
     { "id": "grow-live", "usage": "grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3", "prefix": ["grow-live"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/live_growth.rs", "text": "grow-live" }] },
     { "id": "growth", "usage": "grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3", "prefix": ["grow"], "aliases": ["finish-growth"], "minArgs": 10, "maxArgs": null, "evidence": [{ "file": "native/service/tests/cluster_contract/growth.rs", "text": "let operation = if prefilled { \"finish-growth\" } else { \"grow\" };" }] },
