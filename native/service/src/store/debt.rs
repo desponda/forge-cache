@@ -4,6 +4,7 @@ use super::*;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::time::Instant;
 
+const PAGE_SIZE: usize = 16;
 const LIMIT: u64 = 65_536;
 // Read one additional row to reject an inconsistent length at the cap.
 const FULL_SCAN: usize = LIMIT as usize + 1;
@@ -210,32 +211,53 @@ impl Store {
     /// Wrap to None after an empty page to include earlier insertions.
     pub fn pending_repairs(&self, after: Option<Key>) -> io::Result<Vec<(Key, u64)>> {
         let tx = self.index()?.begin_read().map_err(Error::other)?;
-        let mut page = Vec::with_capacity(16);
-        scan(&tx, after, 16, None, |key, size| page.push((key, size)))?;
+        let mut page = Vec::with_capacity(PAGE_SIZE);
+        scan(&tx, after, PAGE_SIZE, None, |key, size| {
+            page.push((key, size))
+        })?;
         Ok(page)
     }
 
     /// Call after verifying all replicas. A previously completed entry is
     /// harmless. Never consume a different length or a damaged record.
     pub fn complete_repair(&mut self, key: Key, size: u64) -> io::Result<()> {
-        if !valid(key, size) {
-            return Err(Error::new(ErrorKind::InvalidInput, "invalid repair digest"));
+        self.complete_repairs(&[(key, size)])
+    }
+
+    /// Retire at most one verified page in one immediate transaction.
+    /// Validate duplicate lengths first, even for already retired keys.
+    pub fn complete_repairs(&mut self, items: &[(Key, u64)]) -> io::Result<()> {
+        if items.len() > PAGE_SIZE {
+            return Err(Error::new(ErrorKind::InvalidInput, "oversized repair page"));
         }
-        let mut tx = self.index()?.begin_write().map_err(Error::other)?;
-        tx.set_durability(Durability::Immediate);
-        {
-            let mut table = tx.open_table(REPAIRS).map_err(Error::other)?;
-            let Some(row) = table.remove(&key).map_err(Error::other)? else {
-                return Ok(());
-            };
-            if checked(key, row.value())? != size {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    "conflicting repair size",
-                ));
+        for (i, &(key, size)) in items.iter().enumerate() {
+            if !valid(key, size) || items[..i].iter().any(|&(k, n)| k == key && n != size) {
+                return Err(Error::new(ErrorKind::InvalidInput, "invalid repair digest"));
             }
         }
-        self.commit(tx)
+        let index = self.index()?;
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut tx = index.begin_write().map_err(Error::other)?;
+        tx.set_durability(Durability::Immediate);
+        let mut changed = false;
+        {
+            let mut table = tx.open_table(REPAIRS).map_err(Error::other)?;
+            for &(key, size) in items {
+                let Some(row) = table.remove(&key).map_err(Error::other)? else {
+                    continue;
+                };
+                if checked(key, row.value())? != size {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "conflicting repair size",
+                    ));
+                }
+                changed = true;
+            }
+        }
+        if changed { self.commit(tx) } else { Ok(()) }
     }
 }
 

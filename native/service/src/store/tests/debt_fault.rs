@@ -235,3 +235,116 @@ fn failed_repair_insert_with_pinned_snapshot() {
         assert_eq!(db.get_action(action, 6).unwrap().unwrap(), b"later result");
     }
 }
+
+#[test]
+fn completion_batches_are_exact_idempotent_and_durable() {
+    let dir = Dir::new();
+    let open = || Store::open(&dir.0, 1024, 4, 8).unwrap();
+    let mut db = open();
+    let a = entry(31);
+    let b = entry(32);
+    db.queue_repairs(&[a, b]).unwrap();
+
+    db.complete_repairs(&[]).unwrap();
+    db.complete_repairs(&[entry(33)]).unwrap();
+    db.complete_repairs(&[a, a]).unwrap();
+    assert!(!db.repair_pending(a.0, a.1).unwrap());
+    assert!(db.repair_pending(b.0, b.1).unwrap());
+
+    db.complete_repairs(&[b]).unwrap();
+    db.complete_repairs(&[b]).unwrap();
+    drop(db);
+    let db = open();
+    assert!(db.pending_repairs(None).unwrap().is_empty());
+}
+
+#[test]
+fn completion_batch_conflicts_fail_without_removing_any_obligation() {
+    let dir = Dir::new();
+    let mut db = Store::open(&dir.0, 1024, 4, 8).unwrap();
+    let a = entry(41);
+    let b = entry(42);
+    db.queue_repairs(&[a, b]).unwrap();
+
+    assert!(db.complete_repairs(&[(a.0, a.1), (a.0, a.1 + 1)]).is_err());
+    assert_eq!(db.pending_repairs(None).unwrap(), [a, b]);
+
+    assert!(db.complete_repairs(&[a, (b.0, b.1 + 1)]).is_err());
+    assert_eq!(db.pending_repairs(None).unwrap(), [a, b]);
+
+    db.complete_repairs(&[a, b]).unwrap();
+    assert!(db.pending_repairs(None).unwrap().is_empty());
+}
+
+#[test]
+fn completion_batch_limit_is_sixteen_and_oversize_is_atomic() {
+    let dir = Dir::new();
+    let mut db = Store::open(&dir.0, 1024, 4, 8).unwrap();
+    let sixteen: Vec<_> = (50..66).map(entry).collect();
+    db.queue_repairs(&sixteen).unwrap();
+    db.complete_repairs(&sixteen).unwrap();
+    assert!(db.pending_repairs(None).unwrap().is_empty());
+
+    let seventeen: Vec<_> = (70..87).map(entry).collect();
+    db.queue_repairs(&seventeen).unwrap();
+    assert!(db.complete_repairs(&seventeen).is_err());
+    assert_eq!(db.pending_repairs(None).unwrap(), seventeen[..16].to_vec());
+    assert_eq!(
+        db.pending_repairs(Some(seventeen[15].0)).unwrap(),
+        [seventeen[16]]
+    );
+}
+
+#[test]
+fn interrupted_completion_batch_recovers_as_one_revision() {
+    let removed = [entry(91), entry(92)];
+    let retained = entry(93);
+    for timing in [Timing::Before, Timing::After] {
+        let dir = Dir::new();
+        let open = || Store::open(&dir.0, 1024, 4, 8).unwrap();
+        let mut db = open();
+        db.queue_repairs(&[removed[0], removed[1], retained])
+            .unwrap();
+        let fault = inject(&mut db, &dir.0);
+        fault.arm(1, timing);
+        assert!(db.complete_repairs(&removed).is_err());
+        assert!(fault.fired(), "{timing:?}");
+        assert!(db.pending_repairs(None).is_err());
+        assert!(db.complete_repairs(&[retained]).is_err());
+        drop(db);
+
+        let mut db = open();
+        let recovered = db.pending_repairs(None).unwrap();
+        assert!(recovered == [removed[0], removed[1], retained] || recovered == [retained]);
+        db.complete_repairs(&removed).unwrap();
+        db.complete_repairs(&[retained]).unwrap();
+        assert!(db.pending_repairs(None).unwrap().is_empty());
+        drop(db);
+        assert!(open().pending_repairs(None).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn verified_page_reduces_index_writes_and_sync_requests() {
+    fn measured(per_commit: usize) -> (u64, u64) {
+        let dir = Dir::new();
+        let open = || Store::open(&dir.0, 1024, 4, 8).unwrap();
+        let mut db = open();
+        let rows: Vec<_> = (1..=256).map(entry).collect();
+        db.queue_repairs(&rows).unwrap();
+        let io = inject(&mut db, &dir.0);
+        let (bytes, syncs) = io.io_counts();
+        for chunk in rows.chunks(per_commit) {
+            db.complete_repairs(chunk).unwrap();
+        }
+        let (end_bytes, end_syncs) = io.io_counts();
+        drop(db);
+        assert!(open().pending_repairs(None).unwrap().is_empty());
+        (end_bytes - bytes, end_syncs - syncs)
+    }
+    let single = measured(1);
+    let page = measured(16);
+    eprintln!("repair completion (redb bytes, sync calls): single={single:?} page={page:?}");
+    assert!(page.0 > 0 && page.0 < single.0);
+    assert!(page.1 > 0 && page.1 < single.1);
+}

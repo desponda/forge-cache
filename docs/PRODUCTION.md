@@ -6,6 +6,8 @@ The [static cluster experiment](decisions/0007-sharded-mirrors.md) checks proces
 
 ## Data contract
 
+For [repair completion](decisions/0013-repair-completion.md), test interrupted commits, queue saturation, stalled members and actual disk writes. Count completed obligations only after the index commit. Measure delay to recover usable backlog capacity under sustained churn.
+
 [Edge repair](decisions/0012-edge-repair.md) demonstrates local crash recovery. Two local owner acknowledgements plus a durable local obligation cannot meet the three-host release contract. Require recovery from loss of the metadata host and measured repair throughput under contention.
 
 Treat [owner verification](decisions/0011-owner-verification.md) as a trusted loopback optimization. Require authenticated, fenced membership and independent failure domains for remote deployment. Account for hashing and read load at each owner and measure cancellation, backpressure and outage recovery under sustained traffic.

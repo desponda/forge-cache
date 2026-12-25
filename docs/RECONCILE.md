@@ -16,7 +16,7 @@ All three owners must respond. For each selected key the command reads and verif
 
 ## Limits
 
-Each invocation visits 1–128 rows at the operator's chosen limit, or fewer at the end or the 64 MiB logical byte ceiling. It processes one digest at a time with two object buffers of at most 16 MiB each plus transport overhead. It waits one millisecond per current digest plus its size at 32 MiB/s before dispatch. Verification reads, writes and rereads can transfer several times the logical byte count. These limits apply per process. Run one sweep at a time and watch foreground latency and capacity. An interrupted sweep does not roll back writes. A long page can delay placement changes.
+Each invocation visits 1–128 rows at the operator's chosen limit, or fewer at the end or the 64 MiB logical byte ceiling. It processes one digest at a time with one source buffer of at most 16 MiB, streaming verification of all subsequent copies, plus transport overhead. It waits one millisecond per current digest plus its size at 32 MiB/s before dispatch. Verification reads, writes and rereads can transfer several times the logical byte count. These limits apply per process. Run one sweep at a time and watch foreground latency and capacity. An interrupted sweep does not roll back writes. A long page can delay placement changes.
 
 Run `node scripts/native-reconcile.mjs native/service/target/debug/forge-service` after building the service on Linux. The fixture uses disposable stores on a single host.
 

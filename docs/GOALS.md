@@ -4,6 +4,8 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+[Two-edge recovery](REJOIN_LOAD.md) exercised short owner restarts. The worker batches up to 16 verified completions. Next measure backlog growth under persistent write load, foreground latency and physical writes during sustained recovery.
+
 [Paired presence](GROUP_LOAD.md) reduced refusals with eight clients but raised successful p99. Keep it opt-in. Measure mixed reads and writes with slow groups before changing admission defaults.
 
 [Degraded local edges](EDGE.md#degraded-writes-during-owner-restarts) share the authoritative repair queue. Measure competing edges, queue saturation and recovery time during sustained writes. Removing the single action and repair authority still requires replicated metadata.

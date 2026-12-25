@@ -8,7 +8,10 @@ use std::{
     fs::OpenOptions,
     io,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -18,17 +21,28 @@ pub(super) enum Timing {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Trigger(Mutex<Option<(usize, Timing)>>);
+pub(super) struct Trigger {
+    fault: Mutex<Option<(usize, Timing)>>,
+    written: AtomicU64,
+    syncs: AtomicU64,
+}
 
 impl Trigger {
+    pub(super) fn io_counts(&self) -> (u64, u64) {
+        (
+            self.written.load(Ordering::Relaxed),
+            self.syncs.load(Ordering::Relaxed),
+        )
+    }
+
     /// Count syncs starting at one, after setup has finished.
     pub(super) fn arm(&self, nth: usize, timing: Timing) {
         assert!(nth > 0);
-        *self.0.lock().unwrap() = Some((nth, timing));
+        *self.fault.lock().unwrap() = Some((nth, timing));
     }
 
     pub(super) fn fired(&self) -> bool {
-        matches!(*self.0.lock().unwrap(), Some((0, _)))
+        matches!(*self.fault.lock().unwrap(), Some((0, _)))
     }
 }
 
@@ -74,11 +88,16 @@ impl StorageBackend for Backend {
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-        self.file.write(offset, data)
+        self.file.write(offset, data)?;
+        self.trigger
+            .written
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        Ok(())
     }
 
     fn sync_data(&self, eventual: bool) -> io::Result<()> {
-        let mut state = self.trigger.0.lock().unwrap();
+        self.trigger.syncs.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.trigger.fault.lock().unwrap();
         if let Some((remaining, timing)) = state.as_mut() {
             if *remaining == 1 {
                 if matches!(timing, Timing::After) {
