@@ -79,10 +79,10 @@ owner has an unknown result. Use [scrub](docs/SCRUB.md) to check bytes.
 - **Reuse hot blobs** across all shards with bounded
   [router RAM caching](docs/ROUTER_RAM.md). Keep it off when evicting an
   owner copy must immediately revoke cached access.
-
-The [Bazel growth replay](docs/BAZEL_GROWTH.md) checks that a six-owner
-cluster can add three owners, serve warm builds with one new owner down
-and repair the edited outputs before a full restart.
+- **Investigate misses.** Compare the [Bazel execution log](docs/CACHE_DIAGNOSIS.md)
+  with placement, owner health and payload checks.
+- **Maintain a cluster.** Practice [owner recovery and live expansion](docs/OWNER_LIFECYCLE.md)
+  and [measure write amplification](docs/MEASURING_WRITES.md) on an isolated device.
 
 For multiple writing routers on Linux, the [shared catalog](docs/QUORUM.md) uses three etcd voters. The default requires three owner acknowledgements. To continue accepting writes through one owner outage, enroll a new catalog with `FORGE_MIRROR_ACKS=2` and use the same setting on every participant. A degraded write publishes its receipt and repair ticket together. Routers resume outstanding work after restart. [Adding a group while serving](docs/QUORUM_GROWTH.md) requires an empty repair queue and full replication while the change is pending. See the [combined outage drill](test/guest/quorum-growth/vm/OUTAGE.md) for the conditions tested and the remaining limits.
 

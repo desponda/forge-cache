@@ -74,8 +74,10 @@ FORGE_MIRROR_ACKS="$ack" "$service" cluster "$LAB/actions" 19092 19101,19102,191
 In the operator terminal, require a full group at generation 1 and an
 empty repair queue. Seed eight deterministic 128 KiB blobs and verify
 their exact bytes. Run `repair-status` as the router’s effective user in
-its network namespace. Health samples show endpoint identity. Byte checks provide the data
-evidence.
+its network namespace. Wait at least one second between status samples,
+including when moving to the next command block. If the router reports
+`repair status busy`, wait and retry the sample. Health checks establish
+owner identity. Use the byte checks below to verify content.
 
 ```sh
 "$service" inspect-cluster "$LAB/actions" &&
@@ -97,6 +99,7 @@ storage without moving any files.
 "$service" cluster-health "$LAB/actions"
 "$load" verify 19092 0 8
 "$load" seed 19092 8 8
+sleep 1
 "$service" repair-status "$LAB/actions"
 ```
 
@@ -104,11 +107,12 @@ Health should exit 1 with a report showing `one_unavailable` for group 0.
 The first eight blobs should still verify. The new seed should refuse in
 strict mode. With two acknowledgements and both healthy survivors, require
 the whole seed to succeed and a sample of eight pending entries in this
-otherwise idle fixture. Verify those new bytes through the router while
-owner 3 is still down. A failed upload can leave bytes on some owners.
+otherwise idle fixture. A failed upload can leave bytes on some owners.
 Count a seed range as acknowledged only after its successful write check.
 
-Verify the original owner’s mount and reopen it on the recorded port:
+For two acknowledgements, also run `"$load" verify 19092 8 8` before
+bringing back the owner. Verify its original mount and reopen it on the
+recorded port.
 
 ```sh
 FORGE_PREFILL_SOURCE=1 FORGE_REQUIRE_EXISTING_STORE=1 \
@@ -116,7 +120,7 @@ FORGE_PREFILL_SOURCE=1 FORGE_REQUIRE_EXISTING_STORE=1 \
 ```
 
 In the two-ack run, wait for the repair count to reach zero without
-resending the seed. Back off between samples. If progress stalls, check
+resending the seed. If progress stalls, check
 space, owner identity and foreground pressure before proceeding. In the
 strict run, wait for health to return `full`, then retry the immutable
 seed with the same IDs. In either case, require unchanged generation and
