@@ -6,7 +6,17 @@ The router drops the pending attempt before opening the next one and reuses the 
 
 ## Reproduce
 
-    cargo build --release --locked --manifest-path native/service/Cargo.toml
-    node scripts/native-degraded-read.mjs native/service/target/release/forge-service 2
+From the repository root on Linux with the locked dependencies cached, build the release driver and service. Choose a disposable filesystem with `TMPDIR`.
 
-Two alternating pairs in the [Linux workload environment](RAM_LOAD.md#linux-shared-fill-measurements) stopped the selected owner. With default settings, the first verified bytes arrived after 5,011 and 5,005 ms. With fallback enabled they arrived after 206 and 206 ms. Both cases verified the bytes and replica counters. The fixture also checks cancellation and preservation of the sole healthy copy. These four stalled calls do not estimate a production percentile. Busy peers can cause extra attempts on healthy storage.
+```sh
+cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+  --bin forge-service --example replica-reads
+native/service/target/release/examples/replica-reads fallback \
+  native/service/target/release/forge-service 2
+```
+
+The optional pair count accepts 1–6 and defaults to four. The Rust client alternates the order of the baseline and fallback arms, uses fresh routers, and confirms owner suspension through Linux process state. It verifies the same range bytes and replica counters and checks that one stalled primary is retried after both alternatives miss. It also checks transfer-slot refusal, cancellation and recovery. Record the client driver with the `forge-degraded-read-v1` row. [Workload contract](../native/service/examples/replica-reads/README.md)
+
+## Historical Linux measurements
+
+Two alternating pairs with the Node driver suspended the selected owner. With default settings, the first verified bytes arrived after 5,011 and 5,005 ms. With fallback enabled they arrived after 206 and 206 ms. Both cases verified the bytes and replica counters. The same fixture checked cancellation and preservation of the sole healthy copy. These four stalled calls are descriptive samples. Busy peers can cause extra attempts on healthy storage. [Linux workload environment](RAM_LOAD.md#linux-shared-fill-measurements)

@@ -1,18 +1,24 @@
 # Frontend RAM load v1
 
-Compare disabled and enabled [frontend RAM](FRONTEND_RAM.md) with the same binary, deterministic workload and four ByteStream clients that may share a gRPC transport. The fixture starts a fresh loopback owner and frontend for each trial. It uses synthetic data and disposable local directories. Choose the filesystem with `TMPDIR`.
+Compare disabled and enabled frontend RAM with the same release binary, deterministic workload and four ByteStream clients. The fixture starts a fresh loopback owner and frontend for each trial. It uses synthetic data and disposable local directories. Choose the filesystem with `TMPDIR`. [Frontend RAM behavior](FRONTEND_RAM.md)
 
-Run from a clean Linux checkout with Node 24, the pinned npm dependencies installed and a locked release build.
+Run from the repository root on Linux with the locked Cargo dependencies cached. Build `replica-reads` for v1 and `ram-load` for v2 and v3.
 
-    npm ci --ignore-scripts
-    cargo build --locked --release --manifest-path native/service/Cargo.toml
-    node scripts/native-ram-load.mjs native/service/target/release/forge-service
+```sh
+cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+  --bin forge-service --example replica-reads --example ram-load
+native/service/target/release/examples/replica-reads ram \
+  native/service/target/release/forge-service
+```
 
-The default runs one pair. Pass a pair count from 1 to 8 as the last argument. For a comparison, run at least six pairs and retain all rows.
+The default runs one pair. Pass a pair count from 1 to 8 after the service path. For a comparison, run at least six pairs and retain all rows.
 
-    node scripts/native-ram-load.mjs native/service/target/release/forge-service 6 > ram-load.jsonl
+```sh
+native/service/target/release/examples/replica-reads ram \
+  native/service/target/release/forge-service 6 > ram-load.jsonl
+```
 
-The order alternates between disabled then enabled and enabled then disabled. Only one owner and frontend run at any point. Record the tested Git SHA, build profile, host, filesystem and any resource sharing alongside the output. Each row includes the workload and binary SHA-256, seed, platform, runtime and sample interval.
+The order alternates between disabled then enabled and enabled then disabled. Only one owner and frontend run at any point. Record the tested Git SHA, client driver, build profile, host, filesystem and any resource sharing alongside the output. Each `native-ram-load-v1` row includes the workload and binary SHA-256, seed, platform, client identity and sample interval. The Rust driver checks the fixed v1 workload fingerprint before starting a service. [V1 contract](../native/service/examples/replica-reads/ram/README.md)
 
 ## Workload and expected owner calls
 
@@ -33,16 +39,20 @@ The hot phases isolate resident reuse with repeated and distinct concurrent clie
 
 Each phase reports attempted, verified and failed calls, counts by failure reason, verified reads/s and verified MiB/s. Throughput uses phase wall time and includes byte checks, burst scheduling and any sampling work during that interval. Nearest-rank p50, p95 and p99 include all attempted calls and end when the client finishes validating the reply or observes a failure. Seeding, warmup, owner metric scrapes and phase endpoint RSS reads fall outside these timings.
 
-RSS is sampled for the frontend, owner and client before and after each phase and during it at a target 25 ms interval on Linux. The report includes the number of samples and each process's before, observed maximum and after values in KiB. Linux server values come from procfs `VmRSS`. The fixture also runs on macOS for development, using `ps` at a target 100 ms interval. RSS includes allocator and transport state and can miss peaks between samples. The client also retains the corpus and handles all four channels on one event loop.
+The Linux Rust driver reads procfs `VmRSS` for the frontend, owner and client before and after each phase and targets a 25 ms interval during it. The report includes the sample count and each process's before, observed maximum and after values in KiB. The earlier Node client used `ps` at a target 100 ms interval on macOS. RSS includes allocator and transport state and can miss peaks between samples. The Rust client retains the corpus and opens a separate Tonic channel per lane. Node clients could share a transport. Compare timing and RSS within the same driver.
 
 Compare per-trial percentiles and observed RSS peaks in matching phases, with medians and ranges across pairs. The 128 samples per main phase give limited p99 resolution. The four post-pollution reads are a correctness probe. The fixture does not measure device I/O, a sustained memory plateau, client headroom, or latency under independently arriving traffic. Use a longer replay at realistic RAM budgets and mixed hot-key skew to assess those limits.
 
 ## Mixed admission workload v2
 
-Use `--mixed-v2` to compare the default first-hit policy with opt-in [second-hit admission](RAM_ADMISSION.md). Both frontends have the same 1 MiB budget. Each trial starts a fresh owner and frontend and uses the same four hot keys and 128 one-time cold keys from v1. The v1 command, workload and output schema remain available.
+The default mode of the Rust `ram-load` example runs mixed admission v2. It compares the default first-hit policy with opt-in second-hit admission. Both frontends have the same 1 MiB budget. Each trial starts a fresh owner and frontend and uses the same four hot keys and 128 one-time cold keys from v1. [Second-hit admission](RAM_ADMISSION.md)
 
-    node scripts/native-ram-load.mjs native/service/target/release/forge-service --mixed-v2
-    node scripts/native-ram-load.mjs native/service/target/release/forge-service 6 --mixed-v2 > ram-mixed-v2.jsonl
+```sh
+native/service/target/release/examples/ram-load \
+  native/service/target/release/forge-service
+native/service/target/release/examples/ram-load \
+  native/service/target/release/forge-service 6 > ram-mixed-v2.jsonl
+```
 
 The default runs one pair. Longer runs alternate first-hit then second-hit and second-hit then first-hit. The owner and frontend share the same loopback host. As in v1, each lane waits at a burst barrier, and request completion order within a burst can vary.
 
@@ -61,14 +71,18 @@ Successful pairs include `secondHitMinusFirstHit` with signed deltas for owner c
 
 ### Linux observations
 
-The release build at `3a52af2` ran on Linux ARM64 7.3.9 with four virtual CPUs, 4 GB RAM, tmpfs and Node 24.24.0. Two alternating pairs with `2 --mixed-v2` each cost four additional owner reads during hot warmup under second-hit admission. They saved 40 reads during the mixed scan and three in the final hot phase. Mixed-scan p99 fell by 0.93 and 0.45 ms. Cold-prelude p99 moved in opposite directions, down 1.45 ms and up 1.94 ms. Two pairs cannot establish a general latency improvement.
+The historical Node 24.24.0 runs used the release build at `3a52af2` on Linux ARM64 7.3.9 with four virtual CPUs, 4 GB RAM and tmpfs. Two alternating mixed-v2 pairs each cost four additional owner reads during hot warmup under second-hit admission. They saved 40 reads during the mixed scan and three in the final hot phase. Mixed-scan p99 fell by 0.93 and 0.45 ms. Cold-prelude p99 moved in opposite directions, down 1.45 ms and up 1.94 ms. Two pairs cannot establish a general latency improvement. [Rust mixed-v2 counter comparison](RAM_LOAD_RUST.md#linux-workload-comparison)
 
 ## Overlapping cold fills v3
 
-Use `--shared-v3` to compare [frontend coalescing](RAM_COALESCING.md) off and on. Both trials use second-hit admission, a 1 MiB RAM budget and the same 33 MiB corpus. The default is one pair. Longer runs alternate the order, with a fresh owner and frontend for every trial.
+Pass `--shared-v3` after the service path and optional pair count to the Rust `ram-load` example. This mode compares frontend coalescing off and on under second-hit admission with a 1 MiB RAM budget and the same 33 MiB corpus. The default is one pair. Longer runs alternate the order, with a fresh owner and frontend for every trial. [Frontend coalescing](RAM_COALESCING.md)
 
-    node scripts/native-ram-load.mjs native/service/target/release/forge-service --shared-v3
-    node scripts/native-ram-load.mjs native/service/target/release/forge-service 6 --shared-v3 > ram-shared-v3.jsonl
+```sh
+native/service/target/release/examples/ram-load \
+  native/service/target/release/forge-service --shared-v3
+native/service/target/release/examples/ram-load \
+  native/service/target/release/forge-service 6 --shared-v3 > ram-shared-v3.jsonl
+```
 
 | Phase | Requests | Owner calls with coalescing off | Owner calls with coalescing on |
 | --- | ---: | ---: | ---: |
@@ -78,10 +92,10 @@ Use `--shared-v3` to compare [frontend coalescing](RAM_COALESCING.md) off and on
 
 The three phases use disjoint key sets. For a duplicate wave, second-hit admission without sharing needs at least two owner reads and can dispatch all four before publication. With sharing, calls arriving during the first verification can join it. Later calls can trigger a second verification and admit the key. Client and owner scheduling determine the observed counts within these bounds. The shared trial must record at least one join. The baseline and distinct-key phases require zero joins and zero resident hits.
 
-The harness checks every returned byte, counts owner calls from direct `origin` plus `joined` samples, and reconciles fills, failures and joins against the frontend counters. A caller can record an initial miss and find a resident on the registration recheck. Consequently, verified fills plus joins can be less than total misses. The workload reports per-phase throughput, p50, p95, p99 and sampled process RSS. On Linux it also records lifetime `VmHWM` for the owner, frontend and client at each phase boundary. These high-water values include startup and prior phases. The client process spans all pairs. On macOS the high-water field is null and sampled RSS remains available.
+The harness checks every returned byte, counts owner calls from direct `origin` plus `joined` samples, and reconciles fills, failures and joins against the frontend counters. A caller can record an initial miss and find a resident on the registration recheck. Consequently, verified fills plus joins can be less than total misses. The workload reports per-phase throughput, p50, p95, p99 and sampled process RSS. On Linux it also records lifetime `VmHWM` for the owner, frontend and client at each phase boundary. These high-water values include startup and prior phases. The client process spans all pairs. The Rust driver uses Linux procfs for both measurements.
 
 The [scripted coalescing fixture](RAM_COALESCING.md#local-verification) measures the exact owner-call reduction with owner EOF held behind a gate. It checks cancellation independently of the real-owner timing replay. Repeated waves are bounded and exercise cold traffic, but this run does not establish a sustained RSS plateau or predict overlap under open-loop build traffic.
 
 ### Linux shared-fill measurements
 
-Two alternating pairs with `2 --shared-v3` verified all 1,296 responses on an ARM64 Linux 7.3.9 VM with four virtual CPUs, 4 GB RAM, tmpfs, Node 24.24.0 and a release service. Duplicate waves used 256 owner RPCs per trial without frontend sharing and 64 with sharing. The owner already combined overlapping calls. Origin reads fell from 68 and 81 to 64 in each run. The 32 serial reads and 36 distinct concurrent reads each made one call per request in both modes. Demand overlap and second-hit timing determine the savings on build traces.
+Two historical shared-v3 pairs with the Node 24.24.0 driver verified all 1,296 responses on an ARM64 Linux 7.3.9 VM with four virtual CPUs, 4 GB RAM, tmpfs and a release service. Duplicate waves used 256 owner RPCs per trial without frontend sharing and 64 with sharing. The owner already combined overlapping calls. Origin reads fell from 68 and 81 to 64 in each run. The 32 serial reads and 36 distinct concurrent reads each made one call per request in both modes. Demand overlap and second-hit timing determine the savings on build traces.

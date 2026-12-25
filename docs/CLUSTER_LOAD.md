@@ -1,13 +1,15 @@
 # Local cluster load experiments
 
-Use a Linux host with Node 24 and the locked dependencies. Run on an isolated loopback interface with disposable stores. The commands start local processes. They need no cluster credentials. Record the filesystem and build mode with every run.
+Use a Linux host with the locked Cargo dependencies cached. The Rust drivers start local processes on loopback with disposable stores. Record the service revision, client driver, filesystem and build mode with every run.
 
 ## Hot mirror read comparison
 
 Check whether the deadline hint for a stopped member adds overhead to ordinary read rotation. Build each revision in a separate checkout and target directory, then point `prior` and `candidate` at the release executables. From the newer checkout run the following.
 
 ```sh
-npm ci --ignore-scripts
+cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+  --example replica-reads
+driver=native/service/target/release/examples/replica-reads
 for pair in 1 2 3 4 5 6 7 8 9 10; do
   if [ "$((pair % 2))" = 1 ]; then
     set -- "$prior" "$candidate"
@@ -15,15 +17,15 @@ for pair in 1 2 3 4 5 6 7 8 9 10; do
     set -- "$candidate" "$prior"
   fi
   for service in "$@"; do
-    echo "$pair $service"
-    node scripts/native-mirror-load.mjs "$service"
+    printf 'pair %s %s\n' "$pair" "$service" >&2
+    "$driver" mirror "$service" || exit 1
   done
-done
+done > mirror-pairs.jsonl
 ```
 
-Each process measures one hot 64 KiB object with one or four clients, first with three owners and then with one stopped. Each case has 24 warmup reads and 384 measured reads. Use the median of the ten per-run p95 values in milliseconds and the median of the ten successful read rates. Keep failures in the report.
+Each invocation of `mirror` measures one hot 64 KiB object with one or four request lanes, first with three owners and then with one stopped. Each case has 24 warmup reads and 384 measured reads. The Rust lanes use a shared Tonic channel. Use the median of the ten per-run p95 values in milliseconds and the median of the ten successful read rates. The driver writes one JSON row per invocation with four cases. Check measured errors, warmup errors and owner hit deltas within each case. Keep failures in the report and compare each pair with the same driver.
 
-The comparison below used `2e2dd3d` and `3a680b7` release builds on ARM64 Linux with four virtual CPUs, 4 GiB RAM and memory-backed storage. Three pairs ran in the first VM boot and seven in the second. Pair order alternated throughout. All 30,720 measured reads succeeded.
+The historical comparison used the Node driver and `2e2dd3d` and `3a680b7` release builds on ARM64 Linux with four virtual CPUs, 4 GiB RAM and memory-backed storage. Three pairs ran in the first VM boot and seven in the second. Pair order alternated throughout. All 30,720 measured reads succeeded.
 
 | Responding owners | Clients | Prior p95 ms | Candidate p95 ms | Prior reads/s | Candidate reads/s |
 | --- | --- | --- | --- | --- | --- |
@@ -43,7 +45,7 @@ The remaining experiments used the same ARM64 Linux VM configuration with a rele
 
 ## Single-owner frontend memory
 
-The [RAM workload](RAM_LOAD.md) ran six alternating pairs with a 1 MiB resident budget. Each phase below measures 128 reads. Rates and p95 values are medians of six runs per configuration.
+The historical Node RAM driver ran six alternating pairs of the v1 workload with a 1 MiB resident budget in the enabled arm. Each phase below measures 128 reads. Rates and p95 values are medians of six runs per configuration. [RAM workload and active commands](RAM_LOAD.md)
 
 | Phase | Owner calls off / on | Reads/s off / on | p95 ms off / on |
 | --- | --- | --- | --- |
