@@ -24,10 +24,11 @@ mod codec {
 }
 
 use fixture::{Inspect, Operation, authority, hash, open, owner, reserve, stop};
-use forge_service::store::{ReplacementIntent, ReplacementPlan};
-use std::{fs, time::Duration};
+use forge_service::store::{RepairSnapshot, ReplacementIntent, ReplacementPlan};
+use serde_json::{Value, json};
+use std::{fs, path::Path, process::Command, time::Duration};
 use support::{Service, TestRoot};
-use tokio::time::timeout;
+use tokio::time::{MissedTickBehavior, interval, timeout};
 use tonic::Code;
 use wire_client::{Blob, Client, action_result, digest};
 
@@ -36,7 +37,75 @@ const ATTEMPT: u64 = 1;
 const RPC: Duration = Duration::from_secs(8);
 const START: Duration = Duration::from_secs(10);
 const HELD: Duration = Duration::from_secs(4);
+const REPAIR: Duration = Duration::from_secs(20);
+const STATUS: Duration = Duration::from_secs(4);
 const FIXTURE: Duration = Duration::from_secs(100);
+
+async fn repair_report(actions: &Path) -> Option<Value> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
+    command.env_clear().arg("repair-status").arg(actions);
+    let outcome = tokio::task::spawn_blocking(move || process::output(&mut command, STATUS, 4096))
+        .await
+        .unwrap()
+        .expect("bounded repair-status");
+    if outcome.status.success() {
+        assert!(outcome.stderr.is_empty(), "{outcome:?}");
+        return Some(serde_json::from_slice(&outcome.stdout).expect("repair-status JSON"));
+    }
+    assert_eq!(outcome.status.code(), Some(1), "{outcome:?}");
+    assert!(outcome.stdout.is_empty(), "{outcome:?}");
+    let error = String::from_utf8(outcome.stderr).unwrap();
+    assert!(
+        error.contains("repair status busy") || error.contains("action store busy"),
+        "{error}"
+    );
+    None
+}
+
+async fn wait_for_retirement(actions: &Path, generation: u64, late: [&Blob; 2]) {
+    // The two exact tickets were individually observed while masked. On the
+    // successor the only legal snapshots are subsets of those same tickets.
+    let sizes = late.map(|blob| blob.data.len());
+    assert_ne!(sizes[0], sizes[1]);
+    let generation = generation.to_string();
+    let reports = std::array::from_fn::<_, 4, _>(|mask| {
+        let entries = mask.count_ones();
+        let bytes = [0, sizes[0], sizes[1], sizes[0] + sizes[1]][mask];
+        json!({
+            "version": 1, "generation": generation, "capacity": RepairSnapshot::CAPACITY,
+            "entries": entries, "logical_bytes": bytes,
+            "groups": [{"group": 0, "entries": entries, "logical_bytes": bytes}]
+        })
+    });
+    let mut pending = 0b11;
+    let mut polls = interval(Duration::from_millis(1100));
+    polls.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    timeout(REPAIR, async {
+        loop {
+            polls.tick().await;
+            let Some(report) = repair_report(actions).await else {
+                continue;
+            };
+            let observed = reports
+                .iter()
+                .position(|expected| expected == &report)
+                .unwrap_or_else(|| panic!("unexpected repair obligations: {report}"));
+            assert_eq!(
+                observed & !pending,
+                0,
+                "a retired ticket returned: {report}"
+            );
+            pending = observed;
+            if pending == 0 {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("successor repair did not retire the remaining tickets: {pending:b}")
+    });
+}
 
 async fn exercise() {
     let root = TestRoot::new().unwrap();
@@ -121,6 +190,12 @@ async fn exercise() {
     timeout(HELD, async {
         direct.read(&seeds, &[Code::Ok, Code::NotFound]).await;
         direct.read(&late, &[Code::NotFound; 2]).await;
+        // The two survivors have this seed, but an omitted masked slot
+        // without a ticket cannot produce a complete upload status.
+        assert_eq!(
+            client.query(held_copy).await.unwrap_err().code(),
+            Code::NotFound
+        );
         assert!(
             !resume.is_finished(),
             "replacement returned before foreground mutations"
@@ -129,6 +204,10 @@ async fn exercise() {
         let batch = [late_batch];
         let ((), uploaded) = tokio::join!(client.put(&batch), client.upload(late_stream));
         assert_eq!(uploaded.unwrap(), late_stream.data.len() as i64);
+        // While the retired slot is masked, each successful status requires
+        // its own exact digest-and-size ticket. Check before the action can
+        // record its dependencies again.
+        tokio::join!(client.complete(late_batch), client.complete(late_stream));
         assert_eq!(
             client.update(&action_key, &new_action).await.unwrap(),
             new_action
@@ -159,8 +238,28 @@ async fn exercise() {
         .expect("replacement publication deadline")
         .unwrap();
     assert!(outcome.status.success(), "replacement failed: {outcome:?}");
+    let proof = String::from_utf8(outcome.stdout).unwrap();
+    let field = |name: &str| {
+        let mut matches = proof
+            .split_ascii_whitespace()
+            .filter_map(|field| field.split_once('='))
+            .filter_map(|(key, value)| (key == name).then_some(value));
+        let value = matches
+            .next()
+            .unwrap_or_else(|| panic!("missing {name}: {proof}"));
+        assert!(matches.next().is_none(), "duplicate {name}: {proof}");
+        value
+    };
+    assert_eq!(field("operation").parse::<u64>().unwrap(), ATTEMPT);
+    assert_eq!(field("state"), "committed");
+    assert_eq!(field("debt").parse::<usize>().unwrap(), late.len());
+    assert_eq!(field("debt_copies"), "0");
     let published = Inspect::load(&actions);
     published.assert_successor(&predecessor, candidate_id);
+    assert_eq!(
+        field("generation").parse::<u64>().unwrap(),
+        published.generation
+    );
     let intent = ReplacementIntent {
         id: ATTEMPT,
         plan: ReplacementPlan {
@@ -174,6 +273,9 @@ async fn exercise() {
         },
     };
 
+    // Publication verifies the copies and switches generations. Retirement
+    // belongs to the successor worker and may still be in flight at return.
+    wait_for_retirement(&actions, published.generation, late).await;
     drop((client, direct));
     stop(router);
     gate.close().await;
@@ -195,6 +297,7 @@ async fn exercise() {
     stop(reopened);
     owners.into_iter().for_each(stop);
     fixture::assert_committed(&actions, &published, intent);
+    assert!(open(&actions).pending_repairs(None).unwrap().is_empty());
     assert_eq!(
         fs::read(paths[RETIRED].join("payload.v1.seg")).unwrap(),
         retired_payload
