@@ -2,7 +2,7 @@
 //! both other members acknowledge and local repair work is durable.
 use super::{Cluster, repair};
 use crate::{Backend, storage_error};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tonic::{Code, Status};
 
 type Item = ([u8; 32], u64);
@@ -10,6 +10,13 @@ type Item = ([u8; 32], u64);
 pub(super) fn transient(error: &Status) -> bool {
     matches!(error.code(), Code::Unavailable | Code::DeadlineExceeded)
         && error.message() != "wrong storage member"
+}
+
+// A failed connect can consume seconds and still surface as Unavailable.
+// Allow fast refusals to recover on the next call. Never turn a member
+// mismatch or an application error into an excuse to omit a future write.
+fn slow_unavailable(error: &Status, elapsed: Duration) -> bool {
+    elapsed >= Duration::from_secs(1) && error.code() == Code::Unavailable && transient(error)
 }
 
 // A transient failure skips its group for this page. A separate group timer
@@ -47,10 +54,9 @@ impl Cluster {
             *skipped = true;
             return Ok(None);
         }
-        match call.await {
+        match self.observe_mirror(group, member, call).await {
             Ok(reply) => Ok(Some(reply)),
             Err(error) => {
-                self.observe_failure(group, member, &error);
                 if self.tolerate_one && !*skipped && transient(&error) {
                     *skipped = true;
                     Ok(None)
@@ -61,10 +67,28 @@ impl Cluster {
         }
     }
 
+    pub(super) async fn observe_mirror<T>(
+        &self,
+        group: usize,
+        member: usize,
+        call: impl Future<Output = Result<T, Status>>,
+    ) -> Result<T, Status> {
+        let started = self.tolerate_one.then(Instant::now);
+        let result = call.await;
+        if let Err(error) = &result {
+            if started.is_some_and(|t| slow_unavailable(error, t.elapsed())) {
+                self.rotation.cool_down(group, member);
+            } else {
+                self.observe_failure(group, member, error);
+            }
+        }
+        result
+    }
+
     pub(super) fn observe_failure(&self, group: usize, member: usize, error: &Status) {
         match error.code() {
             Code::DeadlineExceeded => {
-                self.rotation.timed_out(group, member);
+                self.rotation.cool_down(group, member);
                 if let Some(metrics) = self.mirror_metrics(group) {
                     metrics.peers[member].deadline_failures.add(1);
                 }
@@ -276,6 +300,25 @@ impl Cluster {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_slow_transient_unavailability_extends_the_omission_window() {
+        let down = Status::unavailable("owner not reached");
+        let threshold = Duration::from_secs(1);
+        assert!(!slow_unavailable(
+            &down,
+            threshold - Duration::from_nanos(1)
+        ));
+        assert!(slow_unavailable(&down, threshold));
+        for status in [
+            Status::unavailable("wrong storage member"),
+            Status::resource_exhausted("owner busy"),
+            Status::data_loss("corrupt reply"),
+            Status::deadline_exceeded("counted separately"),
+        ] {
+            assert!(!slow_unavailable(&status, threshold));
+        }
+    }
 
     #[test]
     fn ready_groups_go_first_without_skipping_cooling_groups_or_changing_the_cursor() {

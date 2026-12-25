@@ -187,14 +187,8 @@ impl Cluster {
                 }
                 return None;
             }
-            let result = match peers[member].dispatch(slot) {
-                Ok(channel) => call(channel).await,
-                Err(error) => Err(error),
-            };
-            if let Err(error) = &result {
-                self.observe_failure(group, member, error);
-            }
-            Some(result)
+            let attempt = async { call(peers[member].dispatch(slot)?).await };
+            Some(self.observe_mirror(group, member, attempt).await)
         };
         // No detached tasks, no splicing partial results, no retries.
         let (a, b, c) = tokio::join!(send(0, first), send(1, second), send(2, third));

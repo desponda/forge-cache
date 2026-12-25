@@ -33,8 +33,8 @@ impl Rotation {
         self.groups[group].unavailable(member, self.now_ms());
     }
 
-    pub(super) fn timed_out(&self, group: usize, member: usize) {
-        self.groups[group].timed_out(member, self.now_ms());
+    pub(super) fn cool_down(&self, group: usize, member: usize) {
+        self.groups[group].cool_down(member, self.now_ms());
     }
 
     pub(super) fn cooling(&self, group: usize, member: usize) -> bool {
@@ -56,7 +56,7 @@ impl Group {
         self.unavailable_until[member].fetch_max(now_ms.saturating_add(UNAVAILABLE_MS), Relaxed);
     }
 
-    fn timed_out(&self, member: usize, now_ms: u64) {
+    fn cool_down(&self, member: usize, now_ms: u64) {
         self.cooldown_until[member].fetch_max(now_ms.saturating_add(COOLDOWN_MS), Relaxed);
     }
 
@@ -65,7 +65,7 @@ impl Group {
     }
 
     fn order(&self, now_ms: u64) -> [usize; MEMBERS] {
-        // Healthy peers lead, followed by ordinary failures and then timeouts.
+        // Healthy peers lead, followed by ordinary failures and then cooling peers.
         let priority: [usize; MEMBERS] = std::array::from_fn(|member| {
             if self.cooling(member, now_ms) {
                 2
@@ -149,8 +149,8 @@ mod tests {
         let rotation = Rotation::new(2);
         let group = &rotation.groups[0];
         std::thread::scope(|scope| {
-            scope.spawn(|| group.timed_out(1, 50)).join().unwrap();
-            group.timed_out(1, 20);
+            scope.spawn(|| group.cool_down(1, 50)).join().unwrap();
+            group.cool_down(1, 20);
         });
         assert!(group.cooling(1, 49 + COOLDOWN_MS));
         assert!(!group.cooling(1, 50 + COOLDOWN_MS));
@@ -162,7 +162,7 @@ mod tests {
     fn timeout_ranks_below_ordinary_failure_until_exact_expiry() {
         let rotation = Rotation::new(1);
         let group = &rotation.groups[0];
-        group.timed_out(0, 0);
+        group.cool_down(0, 0);
         group.unavailable(2, COOLDOWN_MS - 1);
         assert!(!group.cooling(2, COOLDOWN_MS - 1));
         assert_eq!(group.order(COOLDOWN_MS - 1), [1, 2, 0]);
@@ -173,11 +173,11 @@ mod tests {
     fn retains_and_rotates_all_cooled_fallbacks() {
         let rotation = Rotation::new(1);
         let group = &rotation.groups[0];
-        group.timed_out(0, 0);
-        group.timed_out(2, 0);
+        group.cool_down(0, 0);
+        group.cool_down(2, 0);
         assert_eq!(group.order(0), [1, 0, 2]);
         assert_eq!(group.order(0), [1, 2, 0]);
-        group.timed_out(1, 0);
+        group.cool_down(1, 0);
         assert_eq!(group.order(0), [2, 0, 1]);
         assert_eq!(group.order(0), [0, 1, 2]);
         assert_eq!(group.order(0), [1, 2, 0]);
