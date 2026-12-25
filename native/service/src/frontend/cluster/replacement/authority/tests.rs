@@ -116,15 +116,61 @@ fn authority_replacement_reopens_neither_uncertified_successor_nor_unmasked_pred
     assert!(reopen_authority(&mut store, &next, &BASE, true, true).is_err());
     store.prepare_replacement(intent).unwrap();
     let published = Members::snapshot(&dir.0, &BASE).unwrap();
-    assert!(reopen_authority(&mut store, &published, &BASE, true, true).is_err());
-    assert_eq!(
-        store.replacement_state().unwrap().active.unwrap().phase,
-        ReplacementPhase::Abandoned
-    );
+    let masked = reopen_authority(&mut store, &published, &BASE, true, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(masked.intent, intent);
+    assert_eq!(masked.phase, ReplacementPhase::Abandoned);
+    assert_eq!(store.replacement_state().unwrap().active, Some(masked));
     assert_eq!(
         store.placement_receipt().unwrap(),
         Some(intent.plan.current)
     );
     assert_eq!(store.pending_repairs(None).unwrap(), [TICKET]);
     assert!(reopen_authority(&mut store, &next, &BASE, true, true).is_err());
+}
+
+#[test]
+fn replacement_mask_excludes_prepared_growth_in_both_orders() {
+    let old = members();
+    let dir = Dir::new();
+    let (mut store, intent) = staged(&dir, &old);
+    let current = intent.plan.current;
+    let growth = (current.0 + 1, [99; 32]);
+    assert!(store.prepare_placement(current, growth).is_err());
+    assert_eq!(store.placement_receipt().unwrap(), Some(current));
+
+    let other = Dir::new();
+    let mut store = Store::open(&other.0, 4096, 16, 16).unwrap();
+    old.accept(&BASE, &mut store).unwrap();
+    store.prepare_placement(current, growth).unwrap();
+    assert!(store.begin_replacement(intent).is_err());
+    assert!(store.replacement_state().unwrap().active.is_none());
+}
+
+#[tokio::test]
+async fn replacement_mask_preserves_all_committed_pins_and_other_groups() {
+    let dir = Dir::new();
+    let old = members();
+    let (mut store, intent) = staged(&dir, &old);
+    let record = reopen_authority(&mut store, &old, &BASE, true, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.intent, intent);
+    let plan = record.intent.plan;
+    let peers = old
+        .connect_masked(
+            &BASE,
+            Some((usize::from(plan.group), usize::from(plan.slot))),
+        )
+        .unwrap();
+    for (index, (peer, id)) in peers.iter().flatten().zip(&old.ids).enumerate() {
+        assert_eq!(peer.replica, Some(crate::incoming::member_header(id)));
+        assert_eq!(peer.owner.is_masked(), index == 4);
+    }
+    let error = match peers[1][1].unary_channel() {
+        Err(error) => error,
+        Ok(_) => panic!("masked transport provided an outbound channel"),
+    };
+    assert_eq!(error.code(), tonic::Code::Unavailable);
 }

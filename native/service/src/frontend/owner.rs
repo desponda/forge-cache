@@ -18,6 +18,7 @@ use tonic::transport::{Channel, Endpoint};
 pub(super) struct Owner {
     endpoint: Endpoint,
     port: u16,
+    masked: bool,
     current: Arc<Mutex<Option<Generation>>>,
 }
 
@@ -90,11 +91,19 @@ impl Drop for Owner {
 
 impl Owner {
     pub(super) fn new(endpoint: Endpoint, port: u16) -> Arc<Self> {
+        Self::with_mask(endpoint, port, false)
+    }
+
+    pub(super) fn with_mask(endpoint: Endpoint, port: u16, masked: bool) -> Arc<Self> {
         let owner = Arc::new(Self {
             endpoint,
             port,
+            masked,
             current: Arc::default(),
         });
+        if masked {
+            return owner;
+        }
         let current = owner.current.clone();
         tokio::spawn(async move {
             loop {
@@ -108,10 +117,19 @@ impl Owner {
         owner
     }
 
+    pub(super) fn is_masked(&self) -> bool {
+        self.masked
+    }
+
     pub(super) fn channel(
         &self,
         permit: &Arc<OwnedSemaphorePermit>,
     ) -> Result<Channel, tonic::Status> {
+        if self.is_masked() {
+            return Err(tonic::Status::unavailable(
+                "owner slot masked for replacement",
+            ));
+        }
         let mut current = self.current.lock().unwrap();
         let generation = current.get_or_insert_with(|| self.connect());
         if generation.sockets.lock().unwrap().retired {

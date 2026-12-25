@@ -2,7 +2,7 @@
 
 use super::{Members, Result};
 use crate::{Store, frontend::cluster::Ports};
-use forge_service::store::{ReplacementPlan, ReplacementRecovery};
+use forge_service::store::{ReplacementPlan, ReplacementRecord, ReplacementRecovery};
 
 impl Members {
     pub(in crate::frontend::cluster) fn replacement_plan(
@@ -75,25 +75,24 @@ pub(in crate::frontend::cluster) fn reopen_authority(
     base: &[Ports],
     strict: bool,
     replacement_profile: bool,
-) -> Result<()> {
+) -> Result<Option<ReplacementRecord>> {
     let Some(active) = store.replacement_state()?.active else {
-        return if strict {
-            membership.require_receipt(base, store)
+        if strict {
+            membership.require_receipt(base, store)?;
         } else {
-            membership.accept(base, store)
-        };
+            membership.accept(base, store)?;
+        }
+        return Ok(None);
     };
     if !strict || !replacement_profile {
         return Err(
-            "mirror replacement requires strict reopen of a two-ack local authority".into(),
+            "mirror replacement requires strict reopen of a two-ack local authority with RAM and edge repair disabled".into(),
         );
     }
     let receipt = membership.replacement_receipt(base, active.intent.plan)?;
     match store.recover_replacement(receipt)? {
-        Some(ReplacementRecovery::Published(_)) => Ok(()),
-        Some(ReplacementRecovery::Masked(_)) => {
-            Err("unresolved mirror replacement requires a fenced predecessor route".into())
-        }
+        Some(ReplacementRecovery::Published(_)) => Ok(None),
+        Some(ReplacementRecovery::Masked(record)) => Ok(Some(record)),
         None => Err("mirror replacement disappeared during strict reopen".into()),
     }
 }

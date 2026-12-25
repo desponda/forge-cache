@@ -267,8 +267,29 @@ narrow that fence to the affected group after it carries the group proof into
 the retirement transaction.
 
 Strict two-ack reopen can finalize the exact prepared successor after
-validating its pins and placement. An unresolved predecessor remains fenced
-and refuses service pending the masked route implementation. The online copy,
-bridge, candidate admission and operator mutation command are follow-on work.
+validating its pins and placement. On the predecessor it can serve a masked
+route with RAM and edge repair disabled. Startup drains shared placement
+leases for up to one second, rechecks the layout and membership under the
+exclusive lock and holds that lock through process shutdown. The retired slot
+has no outbound channel. Successful presence and upload status checks require
+both survivors. New writes require both acknowledgements and durable repair
+debt. Verified payload reads can use one survivor.
+QueryWriteStatus retains the local two-ack rule that a two-copy observation
+without a repair ticket requires upload retry. Growth and the repair worker
+are suspended while the mask is active. Existing debt remains durable.
+
+Only the forwarding profile is supported. The placement lock prevents direct
+edges from taking new read leases while the masked authority runs. Keep direct
+edges stopped throughout the operation, including any authority outage when
+the process releases the lock. The online coordinator still needs to drain
+existing authority route snapshots and their transports before admitting a
+candidate, install the verified successor write bridge, copy and audit the
+complete closure and publish the exact successor. There is no operator
+mutation command for this stage.
 [Storage state and transactions](../../native/service/src/store/placement/replacement.rs) ·
 [Authority restart guard](../../native/service/src/frontend/cluster/replacement/authority.rs)
+
+Run the focused Linux tests with
+`cargo test --offline --locked --manifest-path native/service/Cargo.toml --bin forge-service frontend::cluster::replacement`.
+They cover all three masked slots, serial and parallel mirror waves, a second
+outage, the retained repair ledger, stale placement leases and growth exclusion.

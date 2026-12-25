@@ -342,7 +342,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     let check_ports =
         |groups: &[Ports], authority| check_ports(groups, authority, address.port(), metrics_port);
     let mut lease = None;
-    let (ports, membership, guard, authority_port) = match role {
+    let (ports, membership, mut guard, authority_port) = match role {
         Role::Authority(Layout::Exact(groups)) if !require_existing => {
             let requested = layout(groups, address.port())?;
             check_ports(&requested, address.port())?;
@@ -414,7 +414,6 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         .placements(&ports)?
         .pop()
         .ok_or("missing placement")?;
-    let peers = membership.connect(&ports)?;
     let pin = action_pin(root, &ports, &membership, authority_port)?;
     let follower_pin = if !edge_repair && !matches!(role, Role::Edge(_)) {
         Some(live::follower_pin(
@@ -426,19 +425,44 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     } else {
         None
     };
+    let replacement_profile = tolerate_one && !edge_repair && ram.is_none();
+    let (store, masked) = if matches!(role, Role::Authority(_)) {
+        let mut store = crate::open_local_store_mode(dir, require_existing)?;
+        if require_existing && replacement_profile && store.replacement_state()?.active.is_some() {
+            // The database lock excludes another authority. Drain direct edge
+            // placement leases and validate again across the lock change.
+            drop(guard.take());
+            guard = Some(live::exclusive(root)?);
+            if read_layout(dir)? != ports
+                || members::Members::snapshot(root, &ports)?.fingerprint(&ports)?
+                    != membership.fingerprint(&ports)?
+            {
+                return Err("replacement membership changed during placement drain".into());
+            }
+        }
+        let masked = replacement::reopen_authority(
+            &mut store,
+            &membership,
+            &ports,
+            require_existing,
+            replacement_profile,
+        )?;
+        (Some(store), masked)
+    } else {
+        (None, None)
+    };
+    let slot = masked.map(|record| {
+        let plan = record.intent.plan;
+        (usize::from(plan.group), usize::from(plan.slot))
+    });
+    let peers = membership.connect_masked(&ports, slot)?;
+    let follower_pin = follower_pin.filter(|_| slot.is_none());
     let (notify, failed) = tokio::sync::oneshot::channel();
     let mut server = None;
     let mut debt = None;
     let (actions, recover, admission) = match role {
         Role::Authority(_) => {
-            let mut store = crate::open_local_store_mode(dir, require_existing)?;
-            replacement::reopen_authority(
-                &mut store,
-                &membership,
-                &ports,
-                require_existing,
-                tolerate_one && !edge_repair,
-            )?;
+            let mut store = store.expect("local authority store opened");
             store.on_commit_failure(move || {
                 let _ = notify.send(());
             });
@@ -447,7 +471,10 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
                 let socket = endpoint.bind()?;
                 server = Some((endpoint, socket));
             }
-            let recover = tolerate_one || !store.pending_repairs(None)?.is_empty();
+            // Retirement is fenced for the entire local store during an
+            // intent. Leave all tickets queued without issuing repair I/O.
+            let recover =
+                slot.is_none() && (tolerate_one || !store.pending_repairs(None)?.is_empty());
             let admission = crate::incoming::AdmissionLayer::default()
                 .with_action_pin(Some(pin.parse()?))
                 .with_follower_pin(follower_pin.as_deref().map(str::parse).transpose()?);
@@ -520,7 +547,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     });
     let mut growth = None;
     if matches!(role, Role::Authority(_)) {
-        if !edge_repair {
+        if !edge_repair && slot.is_none() {
             growth = Some(live::Coordinator::bind(
                 root,
                 &ports,
@@ -534,10 +561,10 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
             eprintln!("repair status listener unavailable ({error})");
         }
     }
-    // Static edges retain their shared lock through drain. The authority
-    // owns the database lock. A live edge leases placement per direct read.
-    if !matches!(role, Role::Edge(_)) {
-        drop(guard);
+    // Masked authority keeps the exclusive lock through service and drain.
+    // Static edges keep their shared lock. Live edges lease per direct read.
+    if slot.is_none() && !matches!(role, Role::Edge(_)) {
+        drop(guard.take());
     }
     if shutdown.requested().await {
         return Ok(());
@@ -575,19 +602,38 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
 }
 
 fn connect_owner(port: u16) -> Result<Arc<owner::Owner>, Box<dyn Error>> {
+    connect_owner_masked(port, false)
+}
+
+fn connect_owner_masked(port: u16, masked: bool) -> Result<Arc<owner::Owner>, Box<dyn Error>> {
     let endpoint = Channel::from_shared(format!("http://127.0.0.1:{port}"))?
         .buffer_size(8)
         .connect_timeout(Duration::from_secs(2));
-    Ok(owner::Owner::new(endpoint, port))
+    Ok(if masked {
+        owner::Owner::with_mask(endpoint, port, true)
+    } else {
+        owner::Owner::new(endpoint, port)
+    })
 }
 
 fn connect(ports: Vec<Ports>) -> Result<Vec<[Frontend; 3]>, Box<dyn Error>> {
+    connect_masked(ports, None)
+}
+
+fn connect_masked(
+    ports: Vec<Ports>,
+    masked: Option<(usize, usize)>,
+) -> Result<Vec<[Frontend; 3]>, Box<dyn Error>> {
+    if masked.is_some_and(|(group, member)| group >= ports.len() || member >= 3) {
+        return Err("masked owner is outside membership".into());
+    }
     let mut peers = Vec::new();
     let mut pools: Option<Frontend> = None;
-    for group in ports {
+    for (group, ports) in ports.into_iter().enumerate() {
         let mut triple = Vec::new();
-        for port in group {
-            let owner = connect_owner(port)?; // Every destination shares the same body and transfer budgets.
+        for (member, port) in ports.into_iter().enumerate() {
+            // Every destination shares the same body and transfer budgets.
+            let owner = connect_owner_masked(port, masked == Some((group, member)))?;
             let peer = match &pools {
                 None => Frontend::new(owner, false),
                 Some(first) => Frontend {

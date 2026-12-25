@@ -1,6 +1,8 @@
 //! Placement stays fixed across member replacement. A separate durable
 //! snapshot lets live single-object repair share the same member fence.
-use super::{Frontend, Ports, connect, layout, manifest, placement::Placement, read_layout};
+use super::{
+    Frontend, Ports, connect, connect_masked, layout, manifest, placement::Placement, read_layout,
+};
 use crate::{api, frontend::CapabilitiesClient, incoming};
 use sha2::{Digest, Sha256};
 use std::{
@@ -255,7 +257,15 @@ impl Members {
     }
 
     pub(super) fn connect(&self, base: &[Ports]) -> Result<Vec<[Frontend; 3]>> {
-        let mut peers = connect(self.validated_ports(base)?)?;
+        self.connect_masked(base, None)
+    }
+
+    pub(super) fn connect_masked(
+        &self,
+        base: &[Ports],
+        masked: Option<(usize, usize)>,
+    ) -> Result<Vec<[Frontend; 3]>> {
+        let mut peers = connect_masked(self.validated_ports(base)?, masked)?;
         for (peer, id) in peers.iter_mut().flatten().zip(&self.ids) {
             peer.replica = Some(incoming::member_header(id));
         }

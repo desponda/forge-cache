@@ -192,7 +192,8 @@ impl Cluster {
     ) -> Result<[Option<T>; 3], Status> {
         let peers = &self.shards[group];
         let omit = if self.tolerate_one {
-            (0..3).find(|&member| self.rotation.cooling(group, member))
+            self.masked_member(group)
+                .or_else(|| (0..3).find(|&member| self.rotation.cooling(group, member)))
         } else {
             None
         };

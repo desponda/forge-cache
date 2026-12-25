@@ -179,9 +179,13 @@ impl Cluster {
         kind: WaveKind,
     ) -> Result<(), Status> {
         let mut pending = jobs.len();
+        let masked = self.masked_member(group);
         for member in self.rotation.order(group) {
             if pending == 0 {
                 break;
+            }
+            if masked == Some(member) {
+                continue;
             }
             let peer = &self.shards[group][member];
             let query = api::BatchReadBlobsRequest {
@@ -371,10 +375,17 @@ impl Cluster {
         let mut debt = Vec::new();
         let mut degraded = [0; 8];
         for (group, (peers, mut positions)) in self.shards.iter().zip(groups).enumerate() {
+            let masked = self.masked_member(group);
             let mut skipped = false;
             for (member, peer) in peers.iter().enumerate() {
                 if positions.is_empty() {
                     break;
+                }
+                if masked == Some(member) {
+                    // Consume the fixed omission before reserving a permit
+                    // or constructing the outbound request.
+                    self.omit_masked(group, member, &mut skipped)?;
+                    continue;
                 }
                 // Wait before cloning the request body. Local capacity
                 // and deadline failures must not consume an owner omission.

@@ -239,3 +239,6 @@ pub(crate) async fn run(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, not(feature = "guest-lab")))]
+mod mask_tests;

@@ -384,10 +384,15 @@ impl Cluster {
         let mut bytes = Vec::new();
         let mut skipped = false;
         let group = self.shard(&key);
+        let masked = self.masked_member(group);
         for member in 0..self.shards[group].len() {
             let read = self.read_candidate(group, member, &plan, &mut bytes, None);
             if let Err(error) = self.mirror(group, member, &mut skipped, read).await {
-                if self.tolerate_one && !skipped && error.code() == Code::NotFound {
+                if self.tolerate_one
+                    && masked.is_none()
+                    && !skipped
+                    && error.code() == Code::NotFound
+                {
                     skipped = true;
                 } else {
                     return Err(error);
@@ -410,10 +415,20 @@ impl Cluster {
         let mut bytes = Vec::with_capacity(plan.retain.len());
         let mut failure = Status::not_found("missing blob");
         let group = self.shard(&plan.key);
-        let [primary, second, third] = self.rotation.order(group);
+        let masked = self.masked_member(group);
+        let mut eligible = self
+            .rotation
+            .order(group)
+            .into_iter()
+            .filter(|&member| masked != Some(member));
+        let primary = eligible.next().expect("a replacement leaves two survivors");
         let mut deferred = false;
-        for (index, member) in [primary, second, third, primary].into_iter().enumerate() {
-            if index == 3 && !deferred {
+        for (index, member) in std::iter::once(primary)
+            .chain(eligible)
+            .chain(std::iter::once(primary))
+            .enumerate()
+        {
+            if index != 0 && member == primary && !deferred {
                 break;
             }
             let budget = if index == 0 { first_budget } else { None };

@@ -40,6 +40,28 @@ fn order_page(
 }
 
 impl Cluster {
+    pub(super) fn masked_member(&self, group: usize) -> Option<usize> {
+        self.shards[group]
+            .iter()
+            .position(|peer| peer.owner.is_masked())
+    }
+
+    pub(super) fn omit_masked(
+        &self,
+        group: usize,
+        member: usize,
+        skipped: &mut bool,
+    ) -> Result<(), Status> {
+        if !self.tolerate_one || *skipped {
+            return Err(Status::unavailable("owner slot masked for replacement"));
+        }
+        if let Some(metrics) = self.mirror_metrics(group) {
+            metrics.peers[member].skipped_calls.add(1);
+        }
+        *skipped = true;
+        Ok(())
+    }
+
     // An omitted call consumes the same allowance as a failed call.
     // Always contact the other two, even if their hints are also set.
     pub(super) async fn mirror<T>(
@@ -49,7 +71,13 @@ impl Cluster {
         skipped: &mut bool,
         call: impl Future<Output = Result<T, Status>>,
     ) -> Result<Option<T>, Status> {
-        if self.tolerate_one && !*skipped && self.rotation.cooling(group, member) {
+        let masked = self.masked_member(group);
+        let can_omit = self.tolerate_one && !*skipped;
+        if masked == Some(member) {
+            self.omit_masked(group, member, skipped)?;
+            return Ok(None);
+        }
+        if can_omit && masked.is_none() && self.rotation.cooling(group, member) {
             if let Some(metrics) = self.mirror_metrics(group) {
                 metrics.peers[member].skipped_calls.add(1);
             }
@@ -59,7 +87,7 @@ impl Cluster {
         match self.observe_mirror(group, member, call).await {
             Ok(reply) => Ok(Some(reply)),
             Err(error) => {
-                if self.tolerate_one && !*skipped && transient(&error) {
+                if can_omit && masked.is_none() && transient(&error) {
                     *skipped = true;
                     Ok(None)
                 } else {
