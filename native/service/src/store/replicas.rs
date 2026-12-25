@@ -184,10 +184,36 @@ impl Store {
     // Caller retains the exclusive Store borrow through admission. Keep no
     // read transaction during writes, and reuse these exact chunk boundaries.
     fn fresh_inputs<'a>(&self, items: &[&'a BatchInput]) -> io::Result<Option<Vec<Prepared<'a>>>> {
+        use redb::ReadableTableMetadata;
+
         self.payload.ensure_writable()?;
         let view = self.index()?.begin_read().map_err(Error::other)?;
         let objects = view.open_table(super::OBJECTS).map_err(Error::other)?;
         let chunks = view.open_table(super::CHUNKS).map_err(Error::other)?;
+        // A caller already over quota must receive its own capacity error,
+        // even if a later upload fails at commit. Only group requests that
+        // fit without relying on any inter-request deduplication.
+        let usage = view.open_table(super::USAGE).map_err(Error::other)?;
+        let (actions, action_bytes) = super::action_usage(&usage)?;
+        let (parts, _) = usage
+            .get(0)
+            .map_err(Error::other)?
+            .ok_or_else(super::corrupt)?
+            .value();
+        let slots = self
+            .max_objects
+            .saturating_sub(actions)
+            .saturating_sub(objects.len().map_err(Error::other)?);
+        let available = self
+            .max_bytes
+            .saturating_sub(action_bytes)
+            .saturating_sub(self.payload.len());
+        if items.len() as u64 > slots
+            || items.iter().map(|item| item.data.len() as u64).sum::<u64>() > available
+        {
+            return Ok(None);
+        }
+        let mut remaining_parts = self.max_parts.saturating_sub(actions).saturating_sub(parts);
         let mut uploads = Vec::with_capacity(items.len());
         for &item in items {
             let (key, data) = item.as_pair();
@@ -196,9 +222,10 @@ impl Store {
             }
             let mut fresh = Vec::new();
             for (hash, part) in input_chunks(key, data) {
-                if chunks.get(&hash).map_err(Error::other)?.is_some() {
+                if remaining_parts == 0 || chunks.get(&hash).map_err(Error::other)?.is_some() {
                     return Ok(None);
                 }
+                remaining_parts -= 1;
                 fresh.push((hash, part));
             }
             uploads.push(Prepared {

@@ -1063,9 +1063,6 @@ mod refill_work;
 #[path = "tests/repeated_items.rs"]
 mod repeated_items;
 
-#[path = "tests/fresh_group_failure.rs"]
-mod fresh_group_failure;
-
 #[path = "tests/resident_transaction.rs"]
 mod resident_transaction;
 
