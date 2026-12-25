@@ -32,6 +32,8 @@ const BARE_COMMANDS: &[&str] = &[
     "estimate-growth",
     "prefill",
     "grow-live",
+    "quorum-init",
+    "quorum-router",
     "cluster-current",
     "grow",
     "finish-growth",

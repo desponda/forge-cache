@@ -39,6 +39,27 @@ pub fn accepts(local: SocketAddr, peer: SocketAddr) -> bool {
 }
 
 static ROUTER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+const VOTERS: [u16; 3] = [19201, 19202, 19203];
+
+pub fn validate_catalog(endpoints: [u16; 3], groups: &[[u16; 3]]) -> Result<(), &'static str> {
+    if ROUTER.get().is_some() && (endpoints != VOTERS || groups != &PORTS[..1]) {
+        return Err("expected one guest owner triple and three fixed guest voters");
+    }
+    Ok(())
+}
+
+pub fn metadata(port: u16) -> Ipv4Addr {
+    if ROUTER.get().is_none() {
+        return Ipv4Addr::LOCALHOST;
+    }
+    // Both guest catalog commands check the complete ordered voter set
+    // before constructing any channels. This LAN is separate from owners.
+    let index = VOTERS
+        .iter()
+        .position(|&expected| expected == port)
+        .expect("validated guest voter");
+    Ipv4Addr::new(198, 51, 100, index as u8 + 2)
+}
 pub fn router() {
     ROUTER.set(()).expect("one command per process");
 }

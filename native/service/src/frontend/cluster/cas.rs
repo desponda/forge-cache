@@ -83,6 +83,14 @@ fn code(result: Option<&crate::rpc::Status>) -> Code {
     result.map_or(Code::Ok, |s| Code::from_i32(s.code))
 }
 
+fn successful_items(responses: &[WriteItem]) -> Result<Vec<BlobKey>, Status> {
+    responses
+        .iter()
+        .filter(|item| code(item.status.as_ref()) == Code::Ok)
+        .map(|item| parse(item.digest.as_ref().ok_or_else(malformed)?))
+        .collect()
+}
+
 fn apply_write_replies(
     positions: &[usize],
     responses: &mut [WriteItem],
@@ -437,7 +445,18 @@ impl ContentAddressableStorage for Cluster {
         // A partial write must remain visible as missing, so that a client
         // can safely resubmit the immutable bytes to the complete set.
         let kind = self.unary_kind();
-        let missing = if let Some((target, moving)) = target.zip(moving) {
+        let missing = if let Some(catalog) = self.catalog() {
+            // A receipt proves publication, not present-day owner availability.
+            // Even an absent readiness digest must reach two pinned owners.
+            // This read-only view leaves the three-ack write policy unchanged.
+            let mut missing = catalog.missing(&keys).await?;
+            let presence = Self {
+                tolerate_one: true,
+                ..self.clone()
+            };
+            missing.extend(presence.missing_groups(groups, &r, &keys, kind).await?);
+            missing
+        } else if let Some((target, moving)) = target.zip(moving) {
             let until = deadline();
             live_lookup(until, async {
                 let mut missing = self.missing_groups(groups, &r, &keys, kind).await?;
@@ -507,6 +526,12 @@ impl ContentAddressableStorage for Cluster {
                 status: outcome,
             });
         }
+        let publication = if let Some(catalog) = self.catalog() {
+            let pending = catalog.preflight(&successful_items(&responses)?).await?;
+            Some((catalog, pending))
+        } else {
+            None
+        };
         let kind = self.unary_kind();
         if let Some((target, moving)) = staging
             && moving.iter().any(|group| !group.is_empty())
@@ -542,6 +567,29 @@ impl ContentAddressableStorage for Cluster {
             self.update_groups(&r, groups, &mut responses, kind, None)
                 .await?;
         }
+        if let Some((catalog, pending)) = publication
+            && !pending.is_empty()
+        {
+            let mut accepted = successful_items(&responses)?;
+            accepted.retain(|key| pending.contains(key));
+            if let Err(error) = catalog.publish(&accepted).await {
+                if !matches!(error.code(), Code::ResourceExhausted | Code::Aborted) {
+                    return Err(error);
+                }
+                // A later page can lose the last free slots to another
+                // router. Report exactly the receipts that are visible,
+                // including any already-committed prefix. Never replay a
+                // mutation to resolve an ambiguous response.
+                let absent = catalog.missing(&accepted).await?;
+                for item in &mut responses {
+                    if code(item.status.as_ref()) == Code::Ok
+                        && absent.contains(&parse(item.digest.as_ref().ok_or_else(malformed)?)?)
+                    {
+                        item.status = failure(error.code());
+                    }
+                }
+            }
+        }
         Ok(Response::new(api::BatchUpdateBlobsResponse { responses }))
     }
 
@@ -552,12 +600,29 @@ impl ContentAddressableStorage for Cluster {
         let r = request.into_inner();
         scope(&r.instance_name, r.digest_function, r.digests.len())?;
         batch(r.digests.iter())?;
+        let unpublished = if let Some(catalog) = self.catalog() {
+            let requested = r
+                .digests
+                .iter()
+                .filter_map(|d| parse(d).ok())
+                .collect::<Vec<_>>();
+            Some(catalog.missing(&requested).await?)
+        } else {
+            None
+        };
         let mut groups: Vec<Vec<ReadJob>> = (0..self.shards.len()).map(|_| Vec::new()).collect();
         let mut outcomes = vec![Err(Code::NotFound); r.digests.len()];
         let mut aliases = Vec::new();
         let mut leaders = HashMap::new();
         for (i, d) in r.digests.iter().enumerate() {
             match parse(d) {
+                Ok(key)
+                    if unpublished
+                        .as_ref()
+                        .is_some_and(|absent| absent.contains(&key)) =>
+                {
+                    continue;
+                }
                 Ok(key) => {
                     let group = &mut groups[self.shard(&key.0)];
                     if self.waves.is_some() {

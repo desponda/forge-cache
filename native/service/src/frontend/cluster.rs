@@ -1,7 +1,9 @@
-//! Static, trusted loopback deployment. Only immutable CAS is mirrored.
-//! Mutable action keys have one fenced local authority per configuration.
+//! Trusted loopback deployments mirror immutable CAS. Action keys use
+//! either a fenced local authority or an explicit quorum configuration.
 mod actions;
 mod cas;
+mod catalog;
+pub(crate) use catalog::{init as quorum_init, run as quorum_router};
 mod debt_wire;
 mod edge_repair;
 mod estimate;
@@ -149,13 +151,16 @@ fn bind_layout_with(
 enum Authority {
     Local(Cache),
     Remote(Arc<Frontend>),
+    Quorum(Arc<catalog::Catalog>),
 }
 
 impl Cluster {
     fn local_actions(&self) -> Result<&Cache, Status> {
         match &self.actions {
             Authority::Local(cache) => Ok(cache),
-            Authority::Remote(_) => Err(Status::failed_precondition("local authority required")),
+            Authority::Remote(_) | Authority::Quorum(_) => {
+                Err(Status::failed_precondition("local authority required"))
+            }
         }
     }
 }

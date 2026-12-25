@@ -15,7 +15,7 @@ mod json;
 mod traffic;
 mod verdict;
 
-const MAX_JSON: usize = 1 << 20;
+use json::MAX_JSON;
 const BLOB_BYTES: u64 = 128 << 10;
 const REPAIR_CAPACITY: u64 = 65_536;
 const PORTS: [u64; 3] = [19101, 19102, 19103];
