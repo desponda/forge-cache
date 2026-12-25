@@ -516,6 +516,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(value) if value == "1" => true,
         _ => return Err("FORGE_DIRECTORY_OUTPUTS must be 0 or 1".into()),
     };
+    if directory_outputs
+        && std::env::var_os("FORGE_CHUNK_MAPPING").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        return Err(
+            "FORGE_CHUNK_MAPPING and FORGE_DIRECTORY_OUTPUTS require separate owners".into(),
+        );
+    }
     actions::configure_directory_outputs(directory_outputs);
     #[cfg(target_os = "linux")]
     match args.as_slice() {

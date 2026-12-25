@@ -1,10 +1,10 @@
 //! Keep directory action publication and standalone chunk mapping in their
 //! own volume profiles until the combined format has recovery coverage.
 #![cfg(target_os = "linux")]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 #[path = "../examples/forge-verify/process.rs"]
-#[allow(dead_code)]
+#[allow(dead_code, unsafe_code)]
 mod process;
 #[path = "../examples/forge-verify/operator/rpc.rs"]
 #[allow(dead_code)]

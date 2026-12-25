@@ -125,7 +125,7 @@ impl Assembly {
             assert!(!store.contains(key, size).unwrap());
         }
         assert!(!store.contains(self.wrong, size).unwrap());
-        for extent in self.extents.chunks_exact(SHORT_CHUNK) {
+        for extent in self.extents.as_chunks::<SHORT_CHUNK>().0 {
             let (key, size) = object(extent);
             assert!(
                 !store.contains(key, size).unwrap(),

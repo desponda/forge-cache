@@ -6,6 +6,9 @@ directory. The default is off. The mapping profile uses `payload.v1.seg`,
 Keep the flag and original quotas when reopening that directory, and set
 `FORGE_REQUIRE_EXISTING_STORE=1` to require the existing files and identity.
 Ordinary, large-blob and mapping formats reject each other's volumes.
+Leave `FORGE_DIRECTORY_OUTPUTS` off. A combined Tree and mapping owner
+would need both format markers and recovery checks on the same index.
+Startup rejects the combination before opening or creating any files.
 
 The mapping owner cannot enroll in a cluster. Forwarding frontends clear both
 capability bits and offer ordinary CAS and ByteStream operations. The mapping

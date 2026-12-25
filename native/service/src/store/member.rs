@@ -142,7 +142,9 @@ impl Store {
     /// Assign once under exclusive store ownership. A failed commit fences
     /// the store until reopen, even if the new identity reached disk.
     pub fn ensure_member_id(&mut self) -> io::Result<[u8; 32]> {
-        if self.format == StoreFormat::Mapping { return self.member_id()?.ok_or_else(corrupt); }
+        if self.format == StoreFormat::Mapping {
+            return self.member_id()?.ok_or_else(corrupt);
+        }
         let old = state(&self.index()?.begin_read().map_err(Error::other)?)?;
         if let Some(id) = old.id {
             return Ok(id);
