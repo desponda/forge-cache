@@ -147,6 +147,13 @@ fn trial([mut workload, backlog, pressure, recovered]: [Value; 4]) -> Result<Tri
         .as_object()
         .ok_or("missing foreground outcomes")?
     {
+        require(
+            matches!(
+                code.as_str(),
+                "Ok" | "ResourceExhausted" | "Unavailable" | "DeadlineExceeded"
+            ),
+            &format!("unexpected foreground outcome {code}"),
+        )?;
         let n = n
             .as_u64()
             .filter(|n| (1..=28).contains(n))
@@ -159,6 +166,8 @@ fn trial([mut workload, backlog, pressure, recovered]: [Value; 4]) -> Result<Tri
     )?;
     let p99 = number(fg, "allP99Ms", 0.0, 48000.0)?;
     let ack_p99 = number(fg, "acknowledgedP99Ms", 0.0, 48000.0)?;
+    // At most 28 samples means nearest-rank p99 is the maximum.
+    require(p99 >= ack_p99, "allP99Ms is below acknowledgedP99Ms")?;
     require(
         refused != 0 || p99 == ack_p99,
         "p99 differs for identical populations",
@@ -204,6 +213,13 @@ fn parse(log: &str) -> Result<Vec<Trial>> {
     let mut trials = Vec::new();
     for (i, line) in log.lines().enumerate() {
         let line = line.trim();
+        if let Some(status) = line.strip_prefix("FORGE_VM_EXIT=") {
+            require(
+                status == "0",
+                &format!("failed FORGE_VM_EXIT on line {}", i + 1),
+            )?;
+            continue;
+        }
         if !line.starts_with('{') {
             continue;
         }
@@ -251,7 +267,7 @@ fn report(trials: Vec<Trial>) -> Result<Value> {
     )?;
     let mut groups = [Vec::new(), Vec::new()];
     let mut deltas = Vec::new();
-    for (i, pair) in trials.chunks_exact(2).enumerate() {
+    for (i, pair) in trials.as_chunks::<2>().0.iter().enumerate() {
         let [a, b] = [&pair[i % 2], &pair[1 - i % 2]];
         require(
             identity(a) == variants[0] && identity(b) == variants[1],
@@ -441,6 +457,32 @@ mod tests {
     }
 
     #[test]
+    fn checks_driver_outcomes_and_maximum_latency_order() {
+        for code in ["ResourceExhausted", "Unavailable", "DeadlineExceeded"] {
+            let mut values = rows('a', 96);
+            values[2]["foreground"]["outcomes"] = json!({"Ok":13, (code):1});
+            assert!(trial(values).is_ok());
+        }
+        let mut values = rows('a', 96);
+        values[2]["foreground"]["outcomes"] = json!({"Ok":13, "Internal":1});
+        assert!(
+            trial(values)
+                .err()
+                .unwrap()
+                .contains("unexpected foreground outcome Internal")
+        );
+
+        let mut values = rows('a', 96);
+        values[2]["foreground"]["allP99Ms"] = json!(995);
+        assert!(
+            trial(values)
+                .err()
+                .unwrap()
+                .contains("below acknowledgedP99Ms")
+        );
+    }
+
+    #[test]
     fn requires_complete_and_ordered_records() {
         let jsonl = rows('a', 0).map(|row| row.to_string()).join("\n");
         let log = format!("Linux harness\r\n{jsonl}\r\nFORGE_VM_EXIT=0\n");
@@ -449,5 +491,22 @@ mod tests {
         assert!(parse(&log.repeat(7)).is_err());
         assert!(parse(&format!("{log}{{broken\n")).is_err());
         assert!(parse(&format!("{{\"type\":\"pressure\"}}\n{log}")).is_err());
+    }
+
+    #[test]
+    fn rejects_failed_vm_exit_even_with_complete_trials() {
+        let jsonl = rows('a', 0).map(|row| row.to_string()).join("\n");
+        let log = format!("{jsonl}\n").repeat(6);
+        assert!(parse(&log).is_ok());
+        assert!(parse(&format!("{log}FORGE_VM_EXIT=0\r\n")).is_ok());
+        for status in ["1", "137", "unknown"] {
+            let input = format!("{log}FORGE_VM_EXIT={status}\r\nFORGE_VM_EXIT=0\n");
+            assert!(
+                parse(&input)
+                    .err()
+                    .unwrap()
+                    .contains("failed FORGE_VM_EXIT")
+            );
+        }
     }
 }

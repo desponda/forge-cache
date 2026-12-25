@@ -91,7 +91,10 @@ The companion driver writes the flag in both modes.
   complete during the window. Outcomes are totals across six trials per
   variant. The per-trial p99 uses full RPC latency, including frame pacing.
   `allP99Ms` includes refusals, and `acknowledgedP99Ms` covers successful
-  calls. Each reported median and range summarizes six per-trial p99s.
+  calls. With at most 28 samples in a trial, each nearest-rank p99 is its
+  population's maximum. The all-attempt p99 must therefore be at least
+  as large as the acknowledged p99. Each reported median and range
+  summarizes six per-trial p99s.
 - Both overlap fields measure concurrent client RPC lifetimes. One covers
   the sampled window and the other runs from the start of the owner
   restart through the closing sample. Final copy counts cover every
@@ -105,7 +108,9 @@ The summary exits unsuccessfully on malformed JSON records, missing or
 reordered trial records, mismatched workload fingerprints or host metadata,
 invalid admission counts, timing, overlap or debt arithmetic, or a final
 record without an empty queue and three verified copies per acknowledged
-object. It ignores non-JSON harness lines, so keep the driver exit status
-when collecting logs. If a driver invocation fails, preserve the failed
-logs and start a fresh comparison directory to retain the original pair
-order and all attempts.
+object. Foreground outcome names must be `Ok`, `ResourceExhausted`,
+`Unavailable`, or `DeadlineExceeded`. An explicit `FORGE_VM_EXIT=`
+marker must show status zero. Other non-JSON harness lines are ignored,
+so keep the driver exit status when collecting logs. If a driver
+invocation fails, preserve the failed logs and start a fresh comparison
+directory to retain the original pair order and all attempts.
