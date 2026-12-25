@@ -32,6 +32,9 @@ There is no second write to an unchanged group.
    three destination acknowledgements before dispatch to the source.
    Batch updates retain request positions, including item-level failures.
    ByteStream shares one upload buffer and permit across both phases.
+   A canceled RPC can still finish on old owners behind the inventory
+   cursor. For moving keys, require both layouts in QueryWriteStatus and
+   FindMissingBlobs so the old copy alone cannot confirm publication.
    Require old-only handlers to finish before reading the first page.
    A later attempt must also account for any remaining handlers from
    the previous transition.

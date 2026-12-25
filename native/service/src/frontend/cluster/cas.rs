@@ -6,7 +6,7 @@ use crate::{
         batch_update_blobs_response::Response as WriteItem,
     },
     batch,
-    frontend::forward_until,
+    frontend::{RequestChannel, forward_until},
     parse, scope, status,
 };
 use prost::bytes::Bytes;
@@ -43,6 +43,15 @@ pub(super) async fn live_write<T>(
     timeout_at(until, write)
         .await
         .map_err(|_| live_write_expired())?
+}
+
+pub(super) async fn live_lookup<T>(
+    until: Instant,
+    lookup: impl Future<Output = Result<T, Status>>,
+) -> Result<T, Status> {
+    timeout_at(until, lookup)
+        .await
+        .map_err(|_| Status::deadline_exceeded("live growth CAS lookup timed out"))?
 }
 
 fn malformed() -> Status {
@@ -126,6 +135,12 @@ struct ReadJob {
     position: usize,
     copies: u64,
     outcome: Result<Bytes, Code>,
+}
+
+enum LookupDispatch {
+    Normal,
+    Reserved(super::wave::Slots),
+    Serial,
 }
 
 impl Cluster {
@@ -215,7 +230,7 @@ impl Cluster {
         positions: Vec<usize>,
         request: &api::FindMissingBlobsRequest,
         keys: &[BlobKey],
-        slots: Option<super::wave::Slots>,
+        dispatch: LookupDispatch,
         kind: WaveKind,
     ) -> Result<HashSet<BlobKey>, Status> {
         let requested: HashSet<_> = positions.iter().map(|&i| keys[i]).collect();
@@ -227,16 +242,93 @@ impl Cluster {
                 .collect(),
             ..Default::default()
         };
-        let call = async move |channel: crate::frontend::RequestChannel| {
+        let call = async move |channel: RequestChannel| {
             let mut client = channel.into_cas();
             let reply = forward_until(client.find_missing_blobs(query.clone()), deadline()).await?;
             verified_missing(&requested, reply.into_inner())
         };
-        let replies = match slots {
-            Some(reserved) => self.parallel_group(group, reserved, call).await?,
-            None => self.mirror_wave(group, kind, call).await?,
+        let replies = match dispatch {
+            LookupDispatch::Normal => self.mirror_wave(group, kind, call).await?,
+            LookupDispatch::Reserved(slots) => self.parallel_group(group, slots, call).await?,
+            LookupDispatch::Serial => self.serial_lookup(group, kind, call).await?,
         };
         Ok(replies.into_iter().flatten().flatten().collect())
+    }
+
+    // The staging proof uses only the existing common unary pool, visiting
+    // one owner at a time without reserving an additional parallel wave.
+    pub(super) async fn serial_lookup<T>(
+        &self,
+        group: usize,
+        kind: WaveKind,
+        call: impl AsyncFn(RequestChannel) -> Result<T, Status>,
+    ) -> Result<[Option<T>; 3], Status> {
+        let mut replies = [None, None, None];
+        let mut skipped = false;
+        for (member, peer) in self.shards[group].iter().enumerate() {
+            let send = async {
+                let permit = kind.reserve(&peer.unary, "owner unary queue full").await?;
+                call(peer.dispatch(permit)?).await
+            };
+            replies[member] = self.mirror(group, member, &mut skipped, send).await?;
+        }
+        Ok(replies)
+    }
+
+    async fn missing_groups(
+        &self,
+        groups: Vec<Vec<usize>>,
+        request: &api::FindMissingBlobsRequest,
+        keys: &[BlobKey],
+        kind: WaveKind,
+    ) -> Result<HashSet<BlobKey>, Status> {
+        let mut missing = HashSet::new();
+        let mut active = groups
+            .into_iter()
+            .enumerate()
+            .filter(|(_, items)| !items.is_empty())
+            .peekable();
+        while let Some((group, positions)) = active.next() {
+            if active.peek().is_some()
+                && let Some(pair) = self.lookup_pair(group)
+            {
+                let (other, more) = active.next().expect("nonempty group observed");
+                let (first, second) = tokio::join!(
+                    self.missing_group(
+                        group,
+                        positions,
+                        request,
+                        keys,
+                        LookupDispatch::Reserved(pair.first),
+                        kind
+                    ),
+                    self.missing_group(
+                        other,
+                        more,
+                        request,
+                        keys,
+                        LookupDispatch::Reserved(pair.second),
+                        kind
+                    )
+                );
+                // Resolve in placement order, even if the second group was faster.
+                missing.extend(first?);
+                missing.extend(second?);
+            } else {
+                missing.extend(
+                    self.missing_group(
+                        group,
+                        positions,
+                        request,
+                        keys,
+                        LookupDispatch::Normal,
+                        kind,
+                    )
+                    .await?,
+                );
+            }
+        }
+        Ok(missing)
     }
 
     fn groups(&self) -> Vec<Vec<usize>> {
@@ -329,37 +421,47 @@ impl ContentAddressableStorage for Cluster {
             .map(parse)
             .collect::<Result<Vec<_>, _>>()?;
         let mut groups = self.groups();
+        let target = self.staging.as_deref();
+        let mut moving = None;
         for (i, (key, _)) in keys.iter().enumerate() {
-            groups[self.shard(key)].push(i);
+            let source = self.shard(key);
+            groups[source].push(i);
+            if let Some(target) = target {
+                let destination = target.shard(key);
+                if source != destination {
+                    moving.get_or_insert_with(|| target.groups())[destination].push(i);
+                }
+            }
         }
         // A partial write must remain visible as missing, so that a client
         // can safely resubmit the immutable bytes to the complete set.
-        let mut missing = HashSet::new();
         let kind = self.unary_kind();
-        let mut active = groups
-            .into_iter()
-            .enumerate()
-            .filter(|(_, items)| !items.is_empty())
-            .peekable();
-        while let Some((group, positions)) = active.next() {
-            if active.peek().is_some()
-                && let Some(pair) = self.lookup_pair(group)
-            {
-                let (other, more) = active.next().expect("nonempty group observed");
-                let (first, second) = tokio::join!(
-                    self.missing_group(group, positions, &r, &keys, Some(pair.first), kind),
-                    self.missing_group(other, more, &r, &keys, Some(pair.second), kind)
-                );
-                // Resolve in placement order, even if the second group was faster.
-                missing.extend(first?);
-                missing.extend(second?);
-            } else {
-                missing.extend(
-                    self.missing_group(group, positions, &r, &keys, None, kind)
-                        .await?,
-                );
-            }
-        }
+        let missing = if let Some((target, moving)) = target.zip(moving) {
+            live_lookup(deadline(), async {
+                let mut missing = self.missing_groups(groups, &r, &keys, kind).await?;
+                for (group, mut positions) in moving.into_iter().enumerate() {
+                    positions.retain(|&i| !missing.contains(&keys[i]));
+                    if !positions.is_empty() {
+                        missing.extend(
+                            target
+                                .missing_group(
+                                    group,
+                                    positions,
+                                    &r,
+                                    &keys,
+                                    LookupDispatch::Serial,
+                                    kind,
+                                )
+                                .await?,
+                        );
+                    }
+                }
+                Ok(missing)
+            })
+            .await?
+        } else {
+            self.missing_groups(groups, &r, &keys, kind).await?
+        };
         let missing_blob_digests = r
             .blob_digests
             .into_iter()
