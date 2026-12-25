@@ -55,10 +55,21 @@ pub(super) async fn read(
     permit: OwnedSemaphorePermit,
 ) -> Result<Response<BoxStream<ReadResponse>>, Status> {
     cache.flights.record_origin();
+    #[cfg(test)]
+    let probe = tests::VERIFY_PROBE.with(|probe| probe.borrow_mut().take());
     let mut worker = AbortQueued(cache.start_work(move |db| {
+        #[cfg(test)]
+        let verifying = probe.map(|(started, verifying)| {
+            let _ = started.send(());
+            verifying
+        });
         let db = db
             .read()
             .map_err(|_| Status::internal("store unavailable"))?;
+        #[cfg(test)]
+        if let Some(verifying) = verifying {
+            let _ = verifying.send(());
+        }
         let reader = db
             .large_read(key, size, range)
             .map_err(storage_error)?

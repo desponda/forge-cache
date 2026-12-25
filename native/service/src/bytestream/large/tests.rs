@@ -11,6 +11,7 @@ use hyper::body::Frame;
 use prost::{Message, bytes::BufMut};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     fs::OpenOptions,
     future::poll_fn,
     sync::{
@@ -26,6 +27,12 @@ use tower::ServiceExt;
 const SIZE: usize = OBJECT_LIMIT + 1;
 const DEADLINE: Duration = Duration::from_secs(15);
 
+thread_local! {
+    // One observation, scoped to the test's current-thread runtime.
+    pub(super) static VERIFY_PROBE: RefCell<Option<(oneshot::Sender<()>, oneshot::Sender<()>)>> =
+        const { RefCell::new(None) };
+}
+
 fn zero_digest() -> sha2::digest::Output<Sha256> {
     let mut digest = Sha256::new();
     let frame = [0; FRAME];
@@ -37,6 +44,69 @@ fn zero_digest() -> sha2::digest::Output<Sha256> {
 
 fn store(dir: &Dir) -> Store {
     Store::open_large(&dir.0, 64 << 20, 8, 256, false).unwrap()
+}
+
+fn seeded_store(dir: &Dir) -> (Store, [u8; 32]) {
+    let key = zero_digest().into();
+    let mut store = store(dir);
+    let seed = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(dir.0.join("fixture.sparse"))
+        .unwrap();
+    seed.set_len(SIZE as u64).unwrap();
+    store.put_large(key, SIZE as u64, seed).unwrap();
+    (store, key)
+}
+
+#[test]
+#[ignore = "known gap: a verification worker waiting on the store lock ignores RPC cancellation"]
+fn cancelled_verification_waiting_on_store_lock_skips_payload_scan() {
+    let dir = Dir::new();
+    let (store, key) = seeded_store(&dir);
+    let cache = Cache::new(store);
+    let runtime = runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let transfers = cache.transfers.available_permits() as u32;
+    let storage = cache.slots.available_permits() as u32;
+    let store_lock = cache.store.write().unwrap();
+    let verifying = runtime.block_on(async {
+        let (started, ready) = oneshot::channel();
+        let (verify, verifying) = oneshot::channel();
+        assert!(VERIFY_PROBE.with(|probe| probe.replace(Some((started, verify))).is_none()));
+        let permit = cache.transfers.clone().try_acquire_owned().unwrap();
+        let mut call = Box::pin(read(&cache, key, SIZE as u64, 0..1, permit));
+        poll_fn(|cx| {
+            assert!(call.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        // The worker entered the closure, but the writer still excludes
+        // verification. Dropping the call models the router's read abort.
+        timeout(DEADLINE, ready).await.unwrap().unwrap();
+        assert_eq!(cache.transfers.available_permits() as u32, transfers - 1);
+        assert_eq!(cache.slots.available_permits() as u32, storage - 1);
+        drop(call);
+        verifying
+    });
+    drop(store_lock);
+    runtime.block_on(async {
+        let began_scan = timeout(DEADLINE, verifying).await.unwrap().is_ok();
+        timeout(DEADLINE, async {
+            let _transfers = cache.transfers.acquire_many(transfers).await.unwrap();
+            let _storage = cache.slots.acquire_many(storage).await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(
+            !began_scan,
+            "verification began after its reader was cancelled"
+        );
+    });
 }
 
 #[test]
@@ -158,17 +228,7 @@ fn expired_chunk_skips_queued_work_and_dropped_running_chunk_stays_charged() {
 #[test]
 fn cancelled_read_body_holds_transfer_permit_while_a_chunk_job_is_pending() {
     let dir = Dir::new();
-    let key = zero_digest().into();
-    let mut store = store(&dir);
-    let scratch = dir.0.join("fixture.sparse");
-    let seed = OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .open(scratch)
-        .unwrap();
-    seed.set_len(SIZE as u64).unwrap();
-    store.put_large(key, SIZE as u64, seed).unwrap();
+    let (store, key) = seeded_store(&dir);
     let cache = Cache::new(store);
 
     runtime::Builder::new_current_thread()
