@@ -177,6 +177,9 @@ pub(super) fn lock(dir: &Path, shared: bool) -> Result<File> {
 
 #[derive(Clone)]
 pub(super) struct Members {
+    // The base ports alone cannot distinguish the two CAS profiles. Bind
+    // the selected profile to every checksum, action receipt and route pin.
+    pub(super) large: bool,
     pub(super) ids: Vec<[u8; 32]>,
     pub(super) generation: u64,
     pub(super) added: Vec<(Ports, u16)>,
@@ -230,6 +233,7 @@ impl Members {
             }
         }
         Ok(Self {
+            large,
             ids,
             generation: 1,
             added: vec![],
@@ -269,7 +273,10 @@ impl Members {
     fn validated_ports(&self, base: &[Ports]) -> Result<Vec<Ports>> {
         let ports = self.ports(base)?;
         let mut unique = HashSet::new();
+        // Large authorities have no member-replacement operation. Each
+        // generation after enrollment must correspond to exactly one append.
         if self.generation <= self.added.len() as u64
+            || (self.large && self.generation != 1 + self.added.len() as u64)
             || self.ids.len() != ports.len() * 3
             || self
                 .ids
@@ -299,9 +306,12 @@ impl Members {
         for id in &self.ids {
             buf.extend(id);
         }
-        let mut checksum = Sha256::new()
-            .chain_update(manifest(base)?)
-            .chain_update(&buf);
+        let placement = if self.large {
+            super::large::manifest(base)?
+        } else {
+            manifest(base)?
+        };
+        let mut checksum = Sha256::new().chain_update(placement).chain_update(&buf);
         if grown {
             // Bind every intermediate map used to validate historical copies.
             // A change in rounding, partition ordering or ranking fails closed.
@@ -317,6 +327,10 @@ impl Members {
     }
 
     pub(super) fn decode(bytes: &[u8], base: &[Ports]) -> Result<Self> {
+        Self::decode_profile(bytes, base, false)
+    }
+
+    fn decode_profile(bytes: &[u8], base: &[Ports], large: bool) -> Result<Self> {
         if bytes.len() > MAX_BYTES || bytes.len() < MAGIC.len() + 8 + 32 {
             return Err("invalid membership length".into());
         }
@@ -346,6 +360,7 @@ impl Members {
             return Err("invalid membership length".into());
         }
         let members = Self {
+            large,
             ids: ids.to_vec(),
             generation,
             added,
@@ -357,17 +372,21 @@ impl Members {
     }
 
     pub(super) fn load(dir: &Path, base: &[Ports]) -> Result<Self> {
-        let (members, file) = Self::read(dir, base)?;
+        Self::load_profile(dir, base, false)
+    }
+
+    pub(super) fn load_profile(dir: &Path, base: &[Ports], large: bool) -> Result<Self> {
+        let (members, file) = Self::read(dir, base, large)?;
         file.sync_all()?;
         File::open(dir)?.sync_all()?;
         Ok(members)
     }
 
     pub(super) fn snapshot(dir: &Path, base: &[Ports]) -> Result<Self> {
-        Ok(Self::read(dir, base)?.0)
+        Ok(Self::read(dir, base, false)?.0)
     }
 
-    fn read(dir: &Path, base: &[Ports]) -> Result<(Self, File)> {
+    fn read(dir: &Path, base: &[Ports], large: bool) -> Result<(Self, File)> {
         let path = dir.join(FILE);
         if !path.symlink_metadata()?.is_file() {
             return Err("invalid members file".into());
@@ -377,7 +396,7 @@ impl Members {
         (&file)
             .take((MAX_BYTES + 1) as u64)
             .read_to_end(&mut bytes)?;
-        let members = Self::decode(&bytes, base)?;
+        let members = Self::decode_profile(&bytes, base, large)?;
         Ok((members, file))
     }
 
@@ -426,7 +445,7 @@ pub(super) async fn open_authority(
 ) -> Result<(Members, File)> {
     if dir.join(FILE).try_exists()? {
         let guard = lock(dir, true)?;
-        return Ok((Members::load(dir, base)?, guard));
+        return Ok((Members::load_profile(dir, base, large)?, guard));
     }
     let guard = lock(dir, false)?;
     Ok((bootstrap(dir, base, requested, large).await?, guard))
@@ -453,7 +472,7 @@ async fn bootstrap(
             .await?
             .publish(dir, ports)?;
     }
-    Members::load(dir, ports)
+    Members::load_profile(dir, ports, large)
 }
 
 pub(crate) async fn enroll(dir: &str) -> Result<()> {
@@ -573,6 +592,7 @@ mod tests {
 
     fn initial_members() -> Members {
         Members {
+            large: false,
             ids: vec![[1; 32], [2; 32], [3; 32]],
             generation: 1,
             added: vec![],
@@ -581,6 +601,7 @@ mod tests {
 
     fn grown_members() -> Members {
         Members {
+            large: false,
             ids: (1..=6).map(|n| [n; 32]).collect(),
             generation: 2,
             added: vec![(EXPANDED[1], 1)],
@@ -594,7 +615,9 @@ mod tests {
         let dir = Dir::new();
         let expected = profile_manifest(&BASE, "forge-large-static-v1").unwrap();
         bind_manifest(&dir.0, expected.clone(), File::sync_all).unwrap();
-        grown_members().publish(&dir.0, &BASE).unwrap();
+        let mut large_members = grown_members();
+        large_members.large = true;
+        large_members.publish(&dir.0, &BASE).unwrap();
         let membership = fs::read(dir.0.join(FILE)).unwrap();
         for strict in [true, false] {
             assert!(large::enroll(&dir.0, &BASE, strict).await.is_err());
@@ -609,6 +632,24 @@ mod tests {
         );
         assert_eq!(fs::read(dir.0.join(FILE)).unwrap(), membership);
         assert!(read_layout(dir.0.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_profile_change_invalidates_membership_and_the_action_receipt() {
+        for mut members in [initial_members(), grown_members()] {
+            let ordinary = members.encode(&BASE).unwrap();
+            let fingerprint = members.fingerprint(&BASE).unwrap();
+            assert!(Members::decode_profile(&ordinary, &BASE, true).is_err());
+            members.large = true;
+            let large = members.encode(&BASE).unwrap();
+            assert_ne!(fingerprint, members.fingerprint(&BASE).unwrap());
+            assert!(Members::decode(&large, &BASE).is_err());
+            assert!(Members::decode_profile(&large, &BASE, true).is_ok());
+            members.generation += 1;
+            assert!(members.encode(&BASE).is_err());
+            members.large = false;
+            assert!(members.encode(&BASE).is_ok());
+        }
     }
 
     #[test]
@@ -816,6 +857,7 @@ mod tests {
     fn membership_format_and_map_checksums_are_stable() {
         let base = [[1, 2, 3]];
         let mut members = Members {
+            large: false,
             ids: vec![[1; 32], [2; 32], [3; 32]],
             generation: 1,
             added: vec![],
@@ -845,6 +887,7 @@ mod tests {
         let dir = crate::cas_dir::Dir::new();
         let base = [[1, 2, 3], [4, 5, 6]];
         let mut members = Members {
+            large: false,
             ids: (1..=12).map(|i| [i; 32]).collect(),
             generation: 3,
             added: vec![([7, 8, 9], 256), ([10, 11, 12], 3)],
@@ -886,6 +929,7 @@ mod tests {
         let dir = crate::cas_dir::Dir::new();
         let ports = [[1, 2, 3]];
         let mut members = Members {
+            large: false,
             ids: vec![[1; 32], [2; 32], [3; 32]],
             generation: 1,
             added: vec![],

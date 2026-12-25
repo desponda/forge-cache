@@ -125,7 +125,7 @@ impl State {
                 if super::read_base(&root, encode)? != base {
                     return Err("base layout changed".into());
                 }
-                Ok((guard, Members::load(&root, &base)?))
+                Ok((guard, Members::load_profile(&root, &base, large)?))
             };
             load().map_err(|e| io::Error::other(e.to_string()))
         })

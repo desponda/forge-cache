@@ -4,7 +4,7 @@ use super::*;
 use sha2::Digest as _;
 use std::process::Command;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn standard_current_refuses_large_authority_with_restored_standard_manifest() {
     let root = TestRoot::new().unwrap();
     let authority = root.store("authority").unwrap();

@@ -16,10 +16,16 @@ mod growth_fault;
 mod http;
 #[path = "large_cluster/outage.rs"]
 mod outage;
+#[path = "large_cluster/overlap.rs"]
+mod overlap;
 #[path = "large_cluster/profile_growth.rs"]
 mod profile_growth;
+#[path = "large_cluster/restore_profile.rs"]
+mod restore_profile;
 #[allow(dead_code)]
 mod support;
+#[path = "large_cluster/two_to_three.rs"]
+mod two_to_three;
 
 mod codec {
     pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;

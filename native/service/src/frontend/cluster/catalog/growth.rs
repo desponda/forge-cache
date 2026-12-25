@@ -435,6 +435,7 @@ mod abandonment_tests {
             endpoints: [19201, 19202, 19203],
             groups: vec![[19101, 19102, 19103]],
             members: Members {
+                large: false,
                 ids: vec![[1; 32], [2; 32], [3; 32]],
                 generation: 1,
                 added: vec![],

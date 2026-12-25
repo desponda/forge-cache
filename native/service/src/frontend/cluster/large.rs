@@ -45,7 +45,7 @@ pub(super) async fn enroll(
         let guard = members::lock(root, true)?;
         let base = read_base(root, manifest)?;
         guard.sync_all()?;
-        let membership = members::Members::load(root, &base)?;
+        let membership = members::Members::load_profile(root, &base, true)?;
         (base, membership, guard)
     } else {
         let base = if root.join("placement.v1").try_exists()? {

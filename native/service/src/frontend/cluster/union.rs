@@ -184,9 +184,10 @@ async fn fetch(
             let result = fetch_once(peer, request.clone(), profile).await;
             match result {
                 Err(error) if live && error.code() == tonic::Code::Unimplemented => {
-                    return Err(Status::unimplemented(
-                        "live growth requires inventory on every owner (FORGE_PREFILL_SOURCE=1)",
-                    ));
+                    return Err(Status::unimplemented(match profile {
+                        Profile::Standard => "live growth requires inventory on every owner (FORGE_PREFILL_SOURCE=1)",
+                        Profile::Large => "live growth requires inventory on every owner (FORGE_LARGE_INVENTORY=1)",
+                    }));
                 }
                 Err(error)
                     if live

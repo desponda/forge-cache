@@ -133,7 +133,7 @@ async fn large_live_growth_refuses_a_reachable_source_without_inventory() {
             && exit
                 .stderr
                 .contains("live growth requires inventory on every owner")
-            && exit.stderr.contains("FORGE_PREFILL_SOURCE=1"),
+            && exit.stderr.contains("FORGE_LARGE_INVENTORY=1"),
         "growth must reach the live authority and surface the absent source inventory: {exit:?}",
     );
     assert_eq!(

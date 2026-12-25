@@ -125,6 +125,7 @@ impl Fixture {
             })
             .collect();
         let members = Members {
+            large: false,
             ids,
             generation: 1,
             added: Vec::new(),

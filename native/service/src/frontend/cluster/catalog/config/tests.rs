@@ -13,6 +13,7 @@ fn fixture(groups: usize) -> Config {
             .collect(),
         two_copy: false,
         members: Members {
+            large: false,
             ids: (1..=(groups * 3) as u8).map(|id| [id; 32]).collect(),
             generation: 1,
             added: Vec::new(),
