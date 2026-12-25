@@ -29,9 +29,12 @@ FORGE_MIRROR_ACKS=2 "$FORGE" guest-quorum-health "$CONFIG"
 
 The command reads CONFIG, probes every active and prepared owner with its
 exact enrolled identity, then reads CONFIG and the repair count again.
-All owner probes share one two-second deadline. The full observation,
-including catalog access and the final revision check, has a 20-second
-budget. Each invocation runs one probe round.
+Each invocation runs one probe round. All owner probes share one two-second
+deadline. The 20-second timeout covers asynchronous catalog access, probing
+and the final revision check. It cannot interrupt synchronous reads or syncs
+of the bootstrap file and directory. Writing the report is outside that
+timeout. Set a separate process deadline in the monitor for stalled local
+storage or blocked output.
 
 | Process result | Standard output | Meaning |
 | --- | --- | --- |
