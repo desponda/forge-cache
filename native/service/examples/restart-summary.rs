@@ -130,7 +130,7 @@ fn parse(input: impl BufRead) -> Result<Vec<Trial>> {
         if !line.starts_with('{') {
             continue;
         }
-        let value: Value = serde_json::from_str(&line)
+        let value: Value = serde_json::from_str(line)
             .map_err(|e| format!("invalid JSON on line {}: {e}", line_no))?;
         let Some((_, [schedule, mixed, storage, restart])) = active.as_mut() else {
             continue;
