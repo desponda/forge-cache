@@ -342,4 +342,57 @@ mod tests {
         assert!(report.contains("forge_mirror_read_attempts_total{group=\"6\",peer=\"2\"} 0\n"));
         assert!(report.contains("forge_mirror_repair_completions_total{group=\"6\"} 0\n"));
     }
+
+    #[test]
+    fn maximally_wide_catalog_counters_fit_the_report_at_each_committed_prefix() {
+        // Eight HELP/TYPE pairs total 1,146 bytes. Each committed group
+        // adds 12 peer and four group samples with 20-digit counter values.
+        const HEADERS: usize = 1_146;
+        const BYTES_PER_GROUP: usize = 1_204;
+        const MAX_VALUE: &str = "18446744073709551615";
+
+        assert_eq!(MAX_GROUPS, 8);
+        let bank = Metrics::catalog_bank();
+        let mut report = String::new();
+        for committed in 0..=8 {
+            if committed > 0 {
+                bank.show_committed(committed).unwrap();
+                let group = bank.group(committed - 1).unwrap();
+                for counter in [
+                    &group.degraded_write_items,
+                    &group.repair_completions,
+                    &group.repair_failures,
+                    &group.repair_transfer_deferrals,
+                ] {
+                    counter.add(u64::MAX);
+                }
+                for peer in &group.peers {
+                    for counter in [
+                        &peer.read_attempts,
+                        &peer.read_selected_items,
+                        &peer.deadline_failures,
+                        &peer.skipped_calls,
+                    ] {
+                        counter.add(u64::MAX);
+                    }
+                }
+            }
+            assert!(bank.group(committed).is_none());
+            report.clear();
+            bank.render(&mut report).unwrap();
+            assert_eq!(report.len(), HEADERS + BYTES_PER_GROUP * committed);
+            let mut samples = [0; 8];
+            for sample in report.lines().filter(|line| !line.starts_with('#')) {
+                let (labels, value) = sample.rsplit_once(' ').unwrap();
+                assert_eq!(value, MAX_VALUE);
+                let (_, labels) = labels.split_once("{group=\"").unwrap();
+                let (group, _) = labels.split_once('"').unwrap();
+                samples[group.parse::<usize>().unwrap()] += 1;
+            }
+            assert_eq!(samples[..committed], [16; 8][..committed]);
+            assert_eq!(samples[committed..], [0; 8][committed..]);
+        }
+        assert_eq!(report.len(), 10_778);
+        assert!(report.len() <= crate::frontend::metrics_http::MAX_REPORT_BYTES);
+    }
 }
