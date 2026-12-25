@@ -1,4 +1,9 @@
 use crate::evidence::Result;
+#[cfg(target_os = "linux")]
+use rustix::{
+    io::Errno,
+    process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid},
+};
 use std::{
     fs::File,
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
@@ -17,8 +22,10 @@ const REAP_TIMEOUT: Duration = Duration::from_secs(5);
 const OUTPUT_LIMIT: usize = 1024 * 1024;
 const DRAIN_PER_POLL: usize = 64 * 1024;
 const DIAGNOSTIC_BYTES: u64 = 4096;
+#[cfg(not(target_os = "linux"))]
 const SIGKILL: i32 = 9;
 
+#[cfg(not(target_os = "linux"))]
 unsafe extern "C" {
     fn killpg(group: i32, signal: i32) -> i32;
 }
@@ -147,13 +154,36 @@ impl Process {
                 .map_err(|e| format!("{}: {}: {e}", self.name, capture.path.display()))?;
         }
 
-        // Keep the group ID reserved until inherited output descriptors close.
-        // If a descendant outlives its leader and still holds either stream,
-        // the caller's deadline can still terminate the whole group.
-        if self.captures.iter().all(|capture| capture.eof) {
-            self.reap()
-        } else {
-            Ok(None)
+        // Keep the group ID reserved while a descendant still holds either
+        // output stream, so the caller's deadline can terminate the group.
+        if self.captures.iter().any(|capture| !capture.eof) {
+            return Ok(None);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // A descendant can close both streams and continue running.
+            // Kill the group while the exited leader still pins its ID.
+            if self.leader_exited()? {
+                self.stop()?;
+            }
+            Ok(self.status)
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.reap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn leader_exited(&self) -> Result<bool> {
+        let pid = Pid::from_child(&self.child);
+        loop {
+            match waitid(
+                WaitId::Pid(pid),
+                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+            ) {
+                Ok(status) => return Ok(status.is_some()),
+                Err(Errno::INTR) => continue,
+                Err(error) => return Err(format!("{}: observe process exit: {error}", self.name)),
+            }
         }
     }
 
@@ -208,18 +238,7 @@ impl Process {
         }
 
         self.stopping = true;
-        let group =
-            i32::try_from(self.child.id()).map_err(|e| format!("{}: PID: {e}", self.name))?;
-        // SAFETY: process_group(0) created this positive group ID. We have
-        // not reaped its leader, so the kernel cannot reassign that PID.
-        // Child::kill only signals the leader.
-        if unsafe { killpg(group, SIGKILL) } != 0 {
-            let error = io::Error::last_os_error();
-            if self.reap()?.is_some() {
-                return Ok(());
-            }
-            return Err(format!("{}: kill process group: {error}", self.name));
-        }
+        self.signal_group()?;
 
         let deadline = Instant::now() + REAP_TIMEOUT;
         loop {
@@ -234,6 +253,31 @@ impl Process {
             }
             pause(deadline);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn signal_group(&self) -> Result<()> {
+        // Confirm the leader still belongs to us without consuming its status.
+        self.leader_exited()?;
+        match kill_process_group(Pid::from_child(&self.child), Signal::KILL) {
+            Ok(()) | Err(Errno::SRCH) => Ok(()),
+            Err(error) => Err(format!("{}: kill process group: {error}", self.name)),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn signal_group(&mut self) -> Result<()> {
+        let group =
+            i32::try_from(self.child.id()).map_err(|e| format!("{}: PID: {e}", self.name))?;
+        // SAFETY: process_group(0) created this positive group ID. The
+        // leader has not been reaped, so the kernel cannot reassign that PID.
+        if unsafe { killpg(group, SIGKILL) } != 0 {
+            let error = io::Error::last_os_error();
+            if self.reap()?.is_none() {
+                return Err(format!("{}: kill process group: {error}", self.name));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -270,5 +314,77 @@ pub(crate) fn with_log(error: String, log: &Path) -> String {
             )
         }
         _ => error,
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::runner::Scratch;
+    use std::{env, fs};
+
+    #[test]
+    fn successful_leader_cannot_leave_a_redirected_descendant() {
+        let root = Scratch::new(&env::temp_dir()).unwrap();
+        let stdout = root.path().join("stdout");
+        let stderr = root.path().join("stderr");
+        let mut command = Command::new("/bin/sh");
+        command.current_dir(root.path()).arg("-c").arg(
+            r#"
+            (
+                : > ready
+                n=0
+                while [ "$n" -lt 300 ]; do
+                    if [ -e release ]; then
+                        : > survived
+                        exit 0
+                    fi
+                    n=$((n + 1))
+                    sleep 0.02
+                done
+            ) </dev/null >/dev/null 2>&1 &
+            n=0
+            while [ ! -e ready ]; do
+                [ "$n" -lt 100 ] || exit 21
+                n=$((n + 1))
+                sleep 0.02
+            done
+            printf 'leader stdout\n'
+            printf 'leader stderr\n' >&2
+            exit 0
+        "#,
+        );
+        let mut process =
+            Process::start(command, "redirected child", &stdout, Some(&stderr)).unwrap();
+        process.finish(Duration::from_secs(3), || Ok(())).unwrap();
+        assert_eq!(process.poll().unwrap().unwrap().code(), Some(0));
+        assert_eq!(fs::read_to_string(stdout).unwrap(), "leader stdout\n");
+        assert_eq!(fs::read_to_string(stderr).unwrap(), "leader stderr\n");
+
+        // The gated descendant can write this marker only after finish returns.
+        File::create(root.path().join("release")).unwrap();
+        let survived = root.path().join("survived");
+        let deadline = Instant::now() + Duration::from_millis(750);
+        while Instant::now() < deadline && !survived.exists() {
+            pause(deadline);
+        }
+        assert!(
+            !survived.exists(),
+            "redirected descendant outlived the successful leader"
+        );
+    }
+
+    #[test]
+    fn finished_process_preserves_the_leaders_nonzero_exit_code() {
+        let root = Scratch::new(&env::temp_dir()).unwrap();
+        let stdout = root.path().join("stdout");
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 23"]);
+        let mut process = Process::start(command, "failing child", &stdout, None).unwrap();
+        let error = process
+            .finish(Duration::from_secs(3), || Ok(()))
+            .unwrap_err();
+        assert!(error.contains("exit status: 23"), "{error}");
+        assert_eq!(process.poll().unwrap().unwrap().code(), Some(23));
     }
 }

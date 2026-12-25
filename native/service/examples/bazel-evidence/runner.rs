@@ -1,5 +1,5 @@
 use crate::{
-    evidence::{self, Result},
+    evidence::{self, Report, Result},
     process::{self, Process},
 };
 use std::{
@@ -28,15 +28,27 @@ const SHARED: &[&str] = &[
     "shop.sources",
 ];
 
-pub(crate) fn run(owner: &Path, bazel: &Path, jobs: u8) -> Result<()> {
-    let owner = executable(owner)?;
-    let bazel = standalone_bazel(bazel)?;
-    run_in(&env::temp_dir(), &owner, &bazel, jobs)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Mode {
+    Standalone,
+    Cluster,
+    RollingRestart,
+    WeightedGrowth,
+    Rebuild,
 }
 
-fn run_in(parent: &Path, owner: &Path, bazel: &Path, jobs: u8) -> Result<()> {
+pub(crate) fn run(owner: &Path, bazel: &Path, jobs: u8, mode: Mode) -> Result<()> {
+    if !cfg!(target_os = "linux") && mode != Mode::Standalone {
+        return Err("cluster, restart, growth and rebuild replays require Linux".into());
+    }
+    let owner = executable(owner)?;
+    let bazel = standalone_bazel(bazel)?;
+    run_in(&env::temp_dir(), &owner, &bazel, jobs, mode)
+}
+
+fn run_in(parent: &Path, owner: &Path, bazel: &Path, jobs: u8, mode: Mode) -> Result<()> {
     let scratch = Scratch::new(parent)?;
-    let result = run_scenario(scratch.path(), owner, bazel, jobs);
+    let result = run_scenario(scratch.path(), owner, bazel, jobs, mode);
     let cleanup = scratch.remove();
     match (result, cleanup) {
         (Ok(()), result) | (result, Ok(())) => result,
@@ -178,7 +190,7 @@ fn make_directories_removable(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn command(program: &Path, root: &Path) -> Command {
+pub(crate) fn command(program: &Path, root: &Path) -> Command {
     let mut command = Command::new(program);
     command
         .env_clear()
@@ -190,11 +202,11 @@ fn command(program: &Path, root: &Path) -> Command {
     command
 }
 
-fn run_scenario(root: &Path, owner: &Path, bazel: &Path, jobs: u8) -> Result<()> {
+fn run_scenario(root: &Path, owner: &Path, bazel: &Path, jobs: u8, mode: Mode) -> Result<()> {
     let root = &root
         .canonicalize()
         .map_err(|e| format!("{}: {e}", root.display()))?;
-    for name in ["home", "tmp", "store"] {
+    for name in ["home", "tmp"] {
         fs::create_dir(root.join(name)).map_err(|e| format!("create {name}: {e}"))?;
     }
     evidence::create_fixture(root)?;
@@ -221,24 +233,40 @@ fn run_scenario(root: &Path, owner: &Path, bazel: &Path, jobs: u8) -> Result<()>
         ));
     }
 
+    match mode {
+        Mode::Standalone => standalone(root, owner, bazel, jobs),
+        #[cfg(target_os = "linux")]
+        Mode::Cluster | Mode::RollingRestart => {
+            crate::rolling::run(root, owner, bazel, jobs, mode == Mode::RollingRestart)
+        }
+        #[cfg(target_os = "linux")]
+        Mode::WeightedGrowth => crate::expansion::run(root, owner, bazel, jobs),
+        #[cfg(target_os = "linux")]
+        Mode::Rebuild => crate::replacement::run(root, owner, bazel, jobs),
+        #[cfg(not(target_os = "linux"))]
+        _ => Err("cluster, restart, growth and rebuild replays require Linux".into()),
+    }
+}
+
+fn standalone(root: &Path, owner: &Path, bazel: &Path, jobs: u8) -> Result<()> {
+    let store = root.join("store");
+    DirBuilder::new()
+        .mode(0o700)
+        .create(&store)
+        .map_err(|error| format!("{}: {error}", store.display()))?;
     let owner_stdout = root.join("owner-address.log");
     let owner_log = root.join("owner.log");
     let mut owner_command = command(owner, root);
-    owner_command.arg(root.join("store")).arg("0");
+    owner_command.arg(store).arg("0");
     let mut owner = Process::start(
         owner_command,
         "forge-service",
         &owner_stdout,
         Some(&owner_log),
     )?;
-    let result = (|| {
+    let result: Result<()> = (|| {
         let address = wait_for_address(&mut owner, &owner_stdout, STARTUP_TIMEOUT)?;
-        let replay = Replay {
-            root,
-            bazel,
-            address,
-            jobs,
-        };
+        let replay = Replay::new(root, bazel, address, jobs);
         let mut check_owner = || owner.require_running();
         replay.build("cold", false, BUNDLES, &mut check_owner)?;
         replay.build("warm", false, &[], &mut check_owner)?;
@@ -248,7 +276,8 @@ fn run_scenario(root: &Path, owner: &Path, bazel: &Path, jobs: u8) -> Result<()>
         replay.build("leaf", true, LEAF, &mut check_owner)?;
         replay.edit("shared", "// shared changed\n")?;
         replay.build("shared", true, SHARED, &mut check_owner)?;
-        replay.build("warm-latest", true, &[], &mut check_owner)
+        replay.build("warm-latest", true, &[], &mut check_owner)?;
+        Ok(())
     })();
     let result = result.map_err(|error| process::with_log(error, &owner_log));
     let cleanup = owner.stop();
@@ -297,21 +326,30 @@ fn parse_address(bytes: &[u8]) -> Result<SocketAddrV4> {
     ))
 }
 
-struct Replay<'a> {
+pub(crate) struct Replay<'a> {
     root: &'a Path,
     bazel: &'a Path,
     address: SocketAddrV4,
     jobs: u8,
 }
 
-impl Replay<'_> {
-    fn build(
+impl<'a> Replay<'a> {
+    pub(crate) fn new(root: &'a Path, bazel: &'a Path, address: SocketAddrV4, jobs: u8) -> Self {
+        Self {
+            root,
+            bazel,
+            address,
+            jobs,
+        }
+    }
+
+    pub(crate) fn build(
         &self,
         phase: &str,
         index: bool,
         misses: &[&str],
-        check_owner: impl FnMut() -> Result<()>,
-    ) -> Result<()> {
+        mut check_owner: impl FnMut() -> Result<()>,
+    ) -> Result<Report> {
         let base = self.root.join(phase);
         let log = self.root.join(format!("{phase}.json"));
         require_absent(&base)?;
@@ -349,15 +387,16 @@ impl Replay<'_> {
         command.arg("//:all");
 
         let name = format!("{phase} Bazel build");
-        Process::start(command, &name, &output, None)?.finish(BUILD_TIMEOUT, check_owner)?;
+        Process::start(command, &name, &output, None)?.finish(BUILD_TIMEOUT, &mut check_owner)?;
         let misses: Vec<_> = misses.iter().map(|miss| (*miss).to_owned()).collect();
         let report = evidence::verify(self.root, phase, index, &misses)
             .map_err(|e| process::with_log(format!("{phase}: {e}"), &output))?;
-        crate::print_report(phase, report);
-        Ok(())
+        check_owner().map_err(|error| process::with_log(format!("{phase}: {error}"), &output))?;
+        crate::print_report(phase, &report);
+        Ok(report)
     }
 
-    fn edit(&self, name: &str, bytes: &str) -> Result<()> {
+    pub(crate) fn edit(&self, name: &str, bytes: &str) -> Result<()> {
         let path = self.root.join("fixture").join(format!("{name}.js"));
         fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))
     }

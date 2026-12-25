@@ -5,6 +5,8 @@
 .env*
 node_modules/
 bazel-*/
+!/native/examples/bazel-http/
+!/native/service/examples/bazel-evidence/
 *.log
 *.tar.gz*
 
