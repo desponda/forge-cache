@@ -286,6 +286,7 @@ impl BeginPlan {
 
         // New requests use the same survivor channels, budgets and action
         // pin. Every older route shares the retired transport gate.
+        state.admission.replace_follower_pin(None);
         let old = state.router.swap(masked);
         retired.begin_retirement();
         if !Arc::ptr_eq(&old, &previous) {

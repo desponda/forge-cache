@@ -114,6 +114,10 @@ impl Fixture {
             admission: AdmissionLayer::default().with_action_pin(Some(action_pin.parse().unwrap())),
             copy_budget: super::super::copy::CopyBudget::new(),
             retired: Weak::new(),
+            replacement_lease: None,
+            pending_start: None,
+            candidate: None,
+            retired_bridge: None,
         };
         let intent = ReplacementIntent {
             id: 1,

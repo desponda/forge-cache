@@ -30,7 +30,8 @@ pub(in crate::frontend::cluster) struct CopyPage {
 /// survivors in slot order, and share the authority's transport pools with
 /// the candidate. Any error leaves the caller's cursor unchanged. Earlier
 /// writes may be durable and can be verified again on retry.
-pub(in crate::frontend::cluster) async fn copy_page(
+#[cfg(all(test, not(feature = "guest-lab")))]
+async fn copy_page(
     plan: &ReplacementPlan,
     placement: &Placement,
     survivors: [&Frontend; 2],

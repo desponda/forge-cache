@@ -146,7 +146,6 @@ impl Bridge {
         })
     }
 
-    #[allow(dead_code, reason = "online replacement coordinator integration")]
     pub(in crate::frontend::cluster) fn replacement(
         source: &Cluster,
         mut target: Cluster,
@@ -208,12 +207,10 @@ impl Bridge {
         self.decision.publish()
     }
 
-    #[allow(dead_code, reason = "online replacement coordinator integration")]
     pub(in crate::frontend::cluster) fn abandon_replacement(&self) -> bool {
         self.replacement.is_some() && self.decision.cancel()
     }
 
-    #[allow(dead_code, reason = "online replacement coordinator integration")]
     pub(in crate::frontend::cluster) async fn drain_mutations(
         &self,
         deadline: Instant,

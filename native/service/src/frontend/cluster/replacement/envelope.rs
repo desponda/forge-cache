@@ -84,10 +84,6 @@ impl PlacementLease {
     /// The coordinator must hold the action-store transition exclusion and
     /// validate the predecessor and absence of a growth prepare first. Begin
     /// the exact redb intent only after this call returns successfully.
-    #[allow(
-        dead_code,
-        reason = "running replacement start will call this after transport drain gates land"
-    )]
     pub(in crate::frontend::cluster) fn publish(
         &self,
         base: &[Ports],
@@ -122,10 +118,6 @@ impl PlacementLease {
     /// Publish the canonical predecessor after the durable restore handoff.
     /// The caller keeps both the lease and its exclusive Store borrow through
     /// strict reload and finalization. Retrying a lost sync is safe.
-    #[allow(
-        dead_code,
-        reason = "the live abort coordinator calls this after draining"
-    )]
     pub(in crate::frontend::cluster) fn restore_predecessor(
         &self,
         base: &[Ports],

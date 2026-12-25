@@ -1,6 +1,6 @@
 //! Manual evidence for same-port online mirror replacement on local storage.
 #![cfg(target_os = "linux")]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 #[allow(dead_code)]
 mod support;
@@ -13,7 +13,7 @@ mod codec {
 }
 #[path = "replace_live/fixture.rs"]
 mod fixture;
-#[allow(dead_code)]
+#[allow(dead_code, unsafe_code)]
 #[path = "../examples/forge-verify/process.rs"]
 mod process;
 #[allow(dead_code)]
@@ -40,7 +40,7 @@ fn data(tag: u8) -> Blob {
     Blob::new(&data)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "manual Linux loopback replacement and cold-reopen drill"]
 async fn replace_live_preserves_acknowledged_cas_and_actions() {
     let root = TestRoot::new().unwrap();

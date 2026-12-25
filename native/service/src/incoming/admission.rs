@@ -20,7 +20,7 @@ const UPDATE_ACTION: &str = "/build.bazel.remote.execution.v2.ActionCache/Update
 #[derive(Clone)]
 pub(crate) struct AdmissionLayer {
     replica: Option<HeaderValue>,
-    follower_pin: Option<HeaderValue>,
+    follower_pin: Option<tokio::sync::watch::Sender<Option<HeaderValue>>>,
     action_pin: Option<tokio::sync::watch::Sender<HeaderValue>>,
     unary: Arc<Semaphore>,
     reads: Arc<Semaphore>,
@@ -44,8 +44,16 @@ impl AdmissionLayer {
     }
 
     pub(crate) fn with_follower_pin(mut self, pin: Option<HeaderValue>) -> Self {
-        self.follower_pin = pin;
+        self.follower_pin = Some(tokio::sync::watch::channel(pin).0);
         self
+    }
+
+    /// Appends retain this epoch. Same-slot replacements explicitly
+    /// suspend it while masked and bind a fresh one after publication.
+    pub(crate) fn replace_follower_pin(&self, pin: Option<HeaderValue>) {
+        if let Some(sender) = &self.follower_pin {
+            sender.send_replace(pin);
+        }
     }
 
     pub(crate) fn replace_action_pin(&self, pin: HeaderValue) {
@@ -110,7 +118,12 @@ where
                 }
                 _ => replica,
             };
-            if (Some(id) != expected && Some(id) != self.limits.follower_pin.as_ref())
+            if (Some(id) != expected
+                && !self
+                    .limits
+                    .follower_pin
+                    .as_ref()
+                    .is_some_and(|sender| sender.borrow().as_ref() == Some(id)))
                 || requested.next().is_some()
             {
                 return Box::pin(async {
@@ -310,6 +323,24 @@ mod tests {
         check(&layer, GET_ACTION, &["follower"], None, None).await;
         check(&layer, GET_ACTION, &[ACTION_PIN], Some("14"), None).await;
         check(&layer, CAS, &["next"], Some("14"), None).await;
+    }
+
+    #[tokio::test]
+    async fn replacement_blocks_the_old_epoch_on_existing_channels() {
+        let layer = AdmissionLayer::default()
+            .with_action_pin(Some(HeaderValue::from_static(ACTION_PIN)))
+            .with_follower_pin(Some(HeaderValue::from_static("old")));
+        let channel = layer.clone();
+        check(&channel, CAS, &["old"], None, None).await;
+        layer.replace_follower_pin(None);
+        check(&channel, CAS, &["old"], Some("14"), None).await;
+        layer.replace_action_pin(HeaderValue::from_static("next"));
+        layer.replace_follower_pin(Some(HeaderValue::from_static("new")));
+        for path in [CAS, UPDATE_ACTION, GET_ACTION] {
+            check(&channel, path, &["old"], Some("14"), None).await;
+            check(&channel, path, &["new"], None, None).await;
+        }
+        check(&channel, GET_ACTION, &[ACTION_PIN], Some("14"), None).await;
     }
 
     #[tokio::test]

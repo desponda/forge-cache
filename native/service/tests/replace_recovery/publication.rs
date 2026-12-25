@@ -1,6 +1,6 @@
 use super::*;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "manual Linux loopback pre-rename publication fault drill"]
 async fn replacement_recovery_discards_prepared_successor_if_rename_never_happened() {
     let seed = Blob::new(b"acknowledged before the first replacement attempt");

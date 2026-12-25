@@ -4,6 +4,8 @@
 pub(super) mod audit;
 mod bridge;
 pub(super) use bridge::{Bridge, ReplacementWrite};
+mod candidate;
+mod change;
 mod confirmation;
 mod control;
 mod copy;
@@ -11,9 +13,10 @@ mod follow;
 mod lease;
 pub(super) use follow::{Follower, exclusive, follower_pin};
 mod replacement;
+mod restore;
 mod route;
-pub(crate) use control::grow_live;
 pub(super) use control::serve;
+pub(crate) use control::{grow_live, replace_live};
 pub(super) use copy::stage_output;
 pub(super) use route::{Route, Router};
 
@@ -59,6 +62,13 @@ struct State {
     // A still-running dual writer from a previous attempt must not escape
     // the drain of a subsequent attempt with a different destination.
     retired: Weak<Route>,
+    // A masked recovery retains its placement lease until strict restoration
+    // or a fully verified successor. An incomplete initial drain owns the
+    // lease itself until the last predecessor channel has closed.
+    replacement_lease: Option<Arc<super::replacement::PlacementLease>>,
+    pending_start: Option<replacement::Started>,
+    candidate: Option<candidate::Candidate>,
+    retired_bridge: Option<(Arc<Bridge>, Weak<Route>)>,
 }
 
 impl Coordinator {
@@ -69,6 +79,7 @@ impl Coordinator {
         metrics_port: Option<u16>,
         router: &Router,
         admission: &AdmissionLayer,
+        lease: Option<super::replacement::PlacementLease>,
     ) -> Result<Self> {
         Ok(Self {
             socket: control::Socket::bind(root)?,
@@ -81,6 +92,10 @@ impl Coordinator {
                 admission: admission.clone(),
                 copy_budget: copy::CopyBudget::new(),
                 retired: Weak::new(),
+                replacement_lease: lease.map(Arc::new),
+                pending_start: None,
+                candidate: None,
+                retired_bridge: None,
             },
         })
     }
@@ -97,6 +112,9 @@ struct Plan {
 
 impl State {
     async fn plan(&self, request: control::Request) -> Result<Plan> {
+        if self.replacement_lease.is_some() || self.pending_start.is_some() {
+            return Err("finish mirror replacement before growing the placement".into());
+        }
         let current = self.router.snapshot();
         if current.generation != request.generation {
             return Err("expected generation differs from serving generation".into());

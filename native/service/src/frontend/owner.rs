@@ -133,13 +133,11 @@ impl Owner {
 
     // Cluster replacement closes the original shared Owner, before permitting
     // a fresh Owner with the successor pin to use the same port.
-    #[allow(dead_code, reason = "online replacement coordinator integration")]
     pub(super) fn begin_retirement(&self) {
         self.retirement.close();
         self.current.lock().unwrap().take();
     }
 
-    #[allow(dead_code, reason = "online replacement coordinator integration")]
     pub(super) async fn drain_retirement(
         &self,
         deadline: tokio::time::Instant,

@@ -68,6 +68,9 @@ pub(super) fn reserve(port: u16) -> TcpSocket {
     socket
 }
 
+// These process waits are synchronous. Keep another runtime worker
+// available to drive live client connections through HTTP/2 shutdown.
+#[track_caller]
 pub(super) fn stop(mut node: Service) {
     let exit = node.terminate(STOP).expect("reap fixture child");
     assert!(exit.status.success(), "{exit:?}");

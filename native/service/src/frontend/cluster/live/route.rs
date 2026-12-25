@@ -59,6 +59,17 @@ impl Router {
                 let route = revision.borrow_and_update();
                 (route.cluster.clone(), route.generation)
             };
+            if cluster
+                .shards
+                .iter()
+                .flatten()
+                .any(|peer| peer.owner.is_masked())
+            {
+                if revision.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            }
             tokio::select! {
                 _ = cluster.recover(generation) => return,
                 changed = revision.changed() => if changed.is_err() { return; }

@@ -123,7 +123,11 @@ impl State {
             .replacement_lease
             .clone()
             .ok_or("missing replacement placement lease")?;
+        let members = lease.load(&self.base)?;
+        let restored_pin = super::follower_pin(&self.root, self.port, true, members.members())?;
+        let follower_header = restored_pin.parse()?;
         let mut fresh = current.as_ref().clone();
+        fresh.follower_pin = Some(restored_pin);
         let mut shards = fresh.cluster.shards.as_ref().clone();
         shards[group][slot].owner = match connect_owner(intent.plan.port) {
             Ok(owner) => owner,
@@ -157,6 +161,7 @@ impl State {
             return Ok(Err(error));
         }
         self.retired = Arc::downgrade(&self.router.swap(Arc::new(fresh)));
+        self.admission.replace_follower_pin(Some(follower_header));
         self.replacement_lease = None;
         Ok(Ok(report(intent, "restored")))
     }
@@ -204,7 +209,7 @@ async fn inspect(
     Ok((cache.store.clone(), phase))
 }
 
-fn validate_mask(route: &Route, intent: ReplacementIntent) -> Result<(usize, usize)> {
+pub(super) fn validate_mask(route: &Route, intent: ReplacementIntent) -> Result<(usize, usize)> {
     let group = usize::from(intent.plan.group);
     let slot = usize::from(intent.plan.slot);
     let peers = route
@@ -296,7 +301,7 @@ async fn persist(
     }
 }
 
-async fn drain(previous: &Weak<Route>, until: Instant) -> Result<()> {
+pub(super) async fn drain(previous: &Weak<Route>, until: Instant) -> Result<()> {
     timeout_at(until, async {
         while previous.strong_count() != 0 {
             sleep(Duration::from_millis(5)).await;

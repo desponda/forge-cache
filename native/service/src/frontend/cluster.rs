@@ -15,7 +15,7 @@ mod estimate;
 mod growth;
 mod health;
 mod live;
-pub(crate) use live::grow_live;
+pub(crate) use live::{grow_live, replace_live};
 mod members;
 mod metrics;
 mod placement;
@@ -427,7 +427,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         None
     };
     let replacement_profile = tolerate_one && !edge_repair && ram.is_none();
-    let (store, masked, _replacement_lease) = if matches!(role, Role::Authority(_)) {
+    let (store, masked, replacement_lease) = if matches!(role, Role::Authority(_)) {
         let mut store = crate::open_local_store_mode(dir, require_existing)?;
         let lease = if require_existing
             && replacement_profile
@@ -477,8 +477,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
             }
             // Retirement is fenced for the entire local store during an
             // intent. Leave all tickets queued without issuing repair I/O.
-            let recover =
-                slot.is_none() && (tolerate_one || !store.pending_repairs(None)?.is_empty());
+            let recover = tolerate_one || !store.pending_repairs(None)?.is_empty();
             let admission = crate::incoming::AdmissionLayer::default()
                 .with_action_pin(Some(pin.parse()?))
                 .with_follower_pin(follower_pin.as_deref().map(str::parse).transpose()?);
@@ -551,7 +550,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     });
     let mut growth = None;
     if matches!(role, Role::Authority(_)) {
-        if !edge_repair && slot.is_none() {
+        if !edge_repair {
             growth = Some(live::Coordinator::bind(
                 root,
                 &ports,
@@ -559,6 +558,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
                 metrics_port,
                 &routes,
                 &admission,
+                replacement_lease,
             )?);
         }
         if let Err(error) = repair_status::start(root, &routes) {

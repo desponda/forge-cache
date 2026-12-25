@@ -1,6 +1,6 @@
 //! Optional Linux process-loss witnesses for online replacement.
 #![cfg(target_os = "linux")]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 #[allow(dead_code)]
 mod support;
@@ -16,7 +16,7 @@ mod codec {
 mod fixture;
 #[path = "replace_recovery/gate.rs"]
 mod gate;
-#[allow(dead_code)]
+#[allow(dead_code, unsafe_code)]
 #[path = "../examples/forge-verify/process.rs"]
 mod process;
 #[path = "replace_recovery/publication.rs"]
@@ -171,7 +171,7 @@ async fn assert_survivors(lab: &Lab, items: &[&Blob]) {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "manual Linux loopback process-loss drill"]
 async fn replacement_recovery_keeps_the_mask_then_the_published_successor() {
     let seed = Blob::new(b"present on the three original owners before replacement");
@@ -303,7 +303,7 @@ fn assert_partial(lab: &Lab, first: &Blob, second: &Blob, pin: ReplacementIntent
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "manual Linux loopback process-loss and candidate quota drill"]
 async fn replacement_recovery_partial_copy_and_quota_refusal_keep_predecessor() {
     let mut payloads = [Blob::new(&[1; 4096]), Blob::new(&[2; 4096])];
