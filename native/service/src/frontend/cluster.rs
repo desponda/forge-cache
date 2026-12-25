@@ -161,12 +161,18 @@ impl Cluster {
 }
 
 enum Role<'a> {
-    Authority(&'a [String]),
+    Authority(Option<&'a [String]>),
     Edge(u16),
 }
 
 pub(crate) async fn run(dir: &str, port: u16, groups: &[String]) -> Result<(), Box<dyn Error>> {
-    launch(dir, port, Role::Authority(groups)).await
+    launch(dir, port, Role::Authority(Some(groups))).await
+}
+
+// Supervisors can use a stable command across live appends. The current
+// mode never discovers, initializes or adopts an unprepared generation.
+pub(crate) async fn current(dir: &str, port: u16) -> Result<(), Box<dyn Error>> {
+    launch(dir, port, Role::Authority(None)).await
 }
 
 pub(crate) async fn edge(dir: &str, port: u16, authority: u16) -> Result<(), Box<dyn Error>> {
@@ -194,7 +200,8 @@ fn action_pin(
 }
 
 async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Error>> {
-    let require_existing = crate::require_existing_store()?;
+    let require_existing =
+        crate::require_existing_store()? || matches!(role, Role::Authority(None));
     let mut shutdown = crate::shutdown::Shutdown::install()?;
     for key in [
         "FORGE_RETENTION",
@@ -261,17 +268,10 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         Ok(())
     };
     let (ports, membership, guard, authority_port) = match role {
-        Role::Authority(groups) => {
+        Role::Authority(Some(groups)) if !require_existing => {
             let requested = layout(groups, address.port())?;
             check_ports(&requested, address.port())?;
-            // Strict startup takes the lock on an existing layout before
-            // reading placement and never enters a publication path.
-            let existing_guard = if require_existing {
-                Some(members::lock(root, true)?)
-            } else {
-                None
-            };
-            let ports = if existing_guard.is_some() || root.join("placement.v1").try_exists()? {
+            let ports = if root.join("placement.v1").try_exists()? {
                 read_layout(dir)?
             } else {
                 Placement::initial(requested.len())?;
@@ -279,14 +279,25 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
             };
             #[cfg(feature = "guest-lab")]
             crate::guest::validate(&ports)?;
-            let (membership, guard) = if let Some(guard) = existing_guard {
-                guard.sync_all()?;
-                (members::Members::load(root, &ports)?, guard)
-            } else {
-                bind_layout(root, &ports)?;
-                members::open_authority(root, &ports, &requested).await?
-            };
+            bind_layout(root, &ports)?;
+            let (membership, guard) = members::open_authority(root, &ports, &requested).await?;
             if membership.ports(&ports)? != requested {
+                return Err("cluster groups differ from committed membership".into());
+            }
+            (ports, membership, guard, address.port())
+        }
+        Role::Authority(groups) => {
+            let guard = members::lock(root, true)?;
+            let ports = read_layout(dir)?;
+            guard.sync_all()?;
+            let membership = members::Members::load(root, &ports)?;
+            let committed = membership.ports(&ports)?;
+            check_ports(&committed, address.port())?;
+            #[cfg(feature = "guest-lab")]
+            crate::guest::validate(&committed)?;
+            if let Some(requested) = groups
+                && layout(requested, address.port())? != committed
+            {
                 return Err("cluster groups differ from committed membership".into());
             }
             (ports, membership, guard, address.port())

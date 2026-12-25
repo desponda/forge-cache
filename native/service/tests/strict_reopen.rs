@@ -149,7 +149,13 @@ fn strict_authority_requires_the_exact_receipt_and_committed_placement() {
         command.env(STRICT, setting);
         command
     };
+    let current = |dir: &Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge-service"));
+        cmd.env_clear().arg("cluster-current").arg(dir).arg("0");
+        cmd
+    };
     let blank = root.store("invalid-authority").unwrap();
+    refuse(&root, current(&blank), &blank, "current cannot initialize");
     assert!(refuse(&root, router(&blank, "invalid"), &blank, "invalid flag").contains(STRICT));
 
     // Construct the original on-disk v1 encoding independently of startup.
@@ -192,6 +198,10 @@ fn strict_authority_requires_the_exact_receipt_and_committed_placement() {
                 root.start(router(&dir, "1"), START)
                     .expect("reopen exact authority"),
             );
+            stop(
+                root.start(current(&dir), START)
+                    .expect("reopen without static arguments"),
+            );
             drop(reader);
             fs::write(&path, b"invalid layout").unwrap();
             refuse(&root, router(&dir, "1"), &dir, "malformed placement");
@@ -205,6 +215,7 @@ fn strict_authority_requires_the_exact_receipt_and_committed_placement() {
             fs::rename(detached, path).unwrap();
         } else {
             assert!(refuse(&root, router(&dir, "1"), &dir, name).contains("membership receipt"));
+            assert!(refuse(&root, current(&dir), &dir, name).contains("membership receipt"));
         }
         assert_eq!(open(&dir).placement_receipt().unwrap(), receipt);
         assert_eq!(fs::read(dir.join("members.v1")).unwrap(), members);

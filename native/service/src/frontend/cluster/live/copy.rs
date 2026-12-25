@@ -150,7 +150,9 @@ async fn check_identity(peer: &Frontend) -> Result<()> {
     Ok(())
 }
 
-async fn reserve(slots: &Arc<Semaphore>) -> std::result::Result<OwnedSemaphorePermit, Status> {
+pub(super) async fn reserve(
+    slots: &Arc<Semaphore>,
+) -> std::result::Result<OwnedSemaphorePermit, Status> {
     timeout(PERMIT_WAIT, async {
         loop {
             if let Some(permit) = repair::background_permit(slots) {
