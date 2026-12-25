@@ -2,14 +2,15 @@
 
 This opt-in profile uses one explicit `cluster` authority with dedicated
 large owners on trusted Linux loopback. Three acknowledgements remain the
-default. The [planned live append](#append-a-triple-while-serving) needs
-a build that implements growth in this profile. Owner replacement,
-edges and quorum routing are outside this procedure.
+default. The implementation at `75c01dcf` supports a [live append](#append-a-triple-while-serving)
+with stricter acknowledgements during the transition. Use a build with
+that support for the append procedure. Owner replacement, edges and
+quorum routing are outside this profile.
 
 ## Start and record the layout
 
-Use a build that includes large two-ack support on the authority and its
-`repair-status` CLI. For a fresh lab, follow the [large-cluster setup](LARGE_CLUSTER.md#start-a-new-placement)
+Use the same build of `forge-service` for the authority, owners and
+operator commands. For a fresh lab, follow the [large-cluster setup](LARGE_CLUSTER.md#start-a-new-placement)
 through owner startup. Use distinct private owner and action directories,
 and a separate existing absolute `SCRATCH` directory with exclusive use.
 The scratch filesystem must support `O_TMPFILE` and read-only reopen via
@@ -37,31 +38,46 @@ on the intended mounts.
 
 ## During an owner outage
 
-- For an exact CAS write, success requires either three pinned durable
-  acknowledgements or two plus a committed repair row for the exact
-  digest and length. Only a socket refusal or reset classified locally by
-  the authority can justify omitting a peer. For a sealed large upload,
-  the disconnect must occur before local replay starts for that peer.
-  Cooldown, wire `Unavailable`, a timeout and local capacity pressure
-  cannot justify an omission. A second failed peer, a wrong pin, a
-  malformed reply or an ambiguous sealed replay requires refusal.
-- A failed or interrupted write can leave copies on some owners. During
-  an omission, `QueryWriteStatus` requires two exact completed replies
-  and matching durable debt to report completion. `FindMissingBlobs`
-  can report a blob missing when two owners have it but there is no
-  matching obligation. For an ambiguous write, verify status when
-  possible and retry the same immutable upload from offset zero as needed.
-- ByteStream can still serve a fully verified copy from a surviving
-  owner. Use SHA-256, identity encoding and the default instance for
-  blobs through 128 MiB. Batch calls keep the 3 MiB aggregate limit.
-  `UpdateActionResult` requires all three copies of each verified output
-  dependency, including file and log blobs and supported directory
-  closure. A degraded CAS acknowledgement can therefore precede action
-  publication. The 64 MiB cap on distinct output dependency bytes still
-  applies. Check previously published actions through `GetActionResult`.
+Use SHA-256, identity encoding and the default instance. In steady
+two-ack mode a write needs three exact pinned durable acknowledgements
+or two plus a committed repair row for the exact digest and length.
+The only eligible omission is a socket refusal or reset classified
+locally by the authority. The following checks apply with one eligible
+disconnect in the assigned triple.
+
+| Request | Evidence required with one owner disconnected |
+| --- | --- |
+| Buffered ByteStream `Write`, through 16 MiB | Two complete write acknowledgements with the exact committed size and a durable matching repair row. |
+| Sealed ByteStream `Write`, above 16 MiB through 128 MiB | The same evidence, and the authority must observe the disconnect before it submits any scratch replay read for that peer. A reset during replay can leave an ambiguous write and requires refusal. |
+| `BatchUpdateBlobs`, up to 3 MiB aggregate | Two complete owner replies with a successful outcome for the requested digest and size, plus matching debt for each acknowledged item. Check each item even if the RPC succeeds. An item-level quota refusal leaves that item failed and creates no ticket for it. |
+| `QueryWriteStatus` | Two clean `complete=true` replies with the exact committed size and a matching existing repair row. A missing row yields `NOT_FOUND`, including for a previously strict or repaired upload when an owner later disconnects. This query never queues repair. |
+| `FindMissingBlobs` | A digest counts as present only if both owners omit it from their missing lists and a matching repair row exists. Either explicit miss or an absent ticket puts it in the result's missing list. |
+
+A cooldown hint, a wire `UNAVAILABLE`, any deadline expiration or local
+admission pressure cannot substitute for a classified disconnect. A
+second disconnected peer, a wrong pin or a contradictory terminal reply
+fails the affected proof. A reachable owner reporting an incomplete
+upload yields `NOT_FOUND` on `QueryWriteStatus` even with debt. With
+all three owners reporting completion at the exact size, that query
+needs no repair row.
+
+A failed or interrupted write can leave physical copies. Query the same
+upload resource, and retry the same immutable bytes from offset zero
+when completion cannot be confirmed. A verified `Read` can still serve
+from a surviving owner when a status or presence check cannot confirm
+the write. Status and presence check metadata. Use a full read to
+validate the bytes.
+
+`UpdateActionResult` requires all three verified copies of each output
+dependency, including file and log blobs and supported directory closure.
+A degraded CAS acknowledgement can therefore precede action publication.
+The 64 MiB cap on distinct output dependency bytes still applies. Check
+previously published actions through `GetActionResult`.
 
 From the authority's Linux host, network namespace and effective user,
-sample the running authority with the same build of the CLI.
+sample the running authority with the same build of the CLI. Keep
+`FORGE_CLUSTER_SPOOL_DIR` and dashboard enablement in the serving process
+environment only.
 
 ```sh
 forge-service repair-status "$ACTIONS"
@@ -69,11 +85,12 @@ forge-service repair-status "$ACTIONS"
 
 Confirm the generation and track `entries` and `logical_bytes` by group.
 The queue can hold 65,536 distinct digests with up to 8 TiB of logical
-obligations. A new obligation at capacity is refused. Logical bytes sum
-the object lengths once per digest. Check owner quota, free space and
-transport errors separately. A status error leaves the queue state
-unknown. Retry a busy sample at a slower interval and investigate
-persistent errors. See [status fields and deadlines](REPAIR_STATUS.md).
+obligations. A new obligation at capacity is refused. An exact retry can
+reuse an existing row. Logical bytes sum the object lengths once per
+digest. Check owner quota, free space and transport errors separately.
+A status error leaves the queue state unknown. Retry a busy sample at
+a slower interval and investigate persistent errors.
+[Status fields and deadlines](REPAIR_STATUS.md)
 
 ## Restore the original owner
 
@@ -95,8 +112,8 @@ persistent errors. See [status fields and deadlines](REPAIR_STATUS.md).
    volume and restart with the same scratch path, port and full committed
    triples in order. Set `FORGE_REQUIRE_EXISTING_STORE=1` and keep
    `FORGE_MIRROR_ACKS=2`. Strict authority startup can tolerate one
-   disconnected endpoint across the placement. It requires the existing
-   membership and action receipt.
+   locally classified disconnected endpoint across the entire placement.
+   It requires the existing membership and action receipt.
 4. Watch the affected group's obligations drain. The worker verifies the
    pinned copies, fills confirmed missing copies, checks the bytes again
    and durably retires the exact rows. Errors and incomplete verification
@@ -108,10 +125,10 @@ persistent errors. See [status fields and deadlines](REPAIR_STATUS.md).
 
 ## Append a triple while serving
 
-This is the planned large two-ack workflow. Use a build that explicitly
-supports it. Keep the existing authority, listener, action volume,
-scratch lease and two-ack configuration in service throughout the
-append.
+Keep the existing authority, listener, action volume, scratch lease
+and two-ack configuration in service throughout the append. The
+[local recovery exercise](LARGE_RECOVERY_EXERCISE.md) walks through
+refusal with debt, repair, retry on the same authority and strict reopen.
 
 1. Restore every committed owner. Require a successful
    `repair-status "$ACTIONS"` for the current generation with zero
@@ -131,24 +148,24 @@ append.
      forge-service grow-live "$ACTIONS" 1 2 19201,19202,19203
    ```
 
-3. Once the live write bridge is active, the authority freezes repair
-   debt and requires all three pinned acknowledgements on the current
-   triple for each write. A moving write must reach all three pinned
-   destination owners before writing to the current triple. Existing in-flight
-   admissions must drain and the authority must confirm zero debt
-   under its transition fence. The earlier status sample is an
-   operator preflight. Healthy ordinary traffic can keep using the same
-   endpoint during the copy. A request that cannot meet the bridge's
-   proof can fail. Action publication requires three verified copies
-   of each dependency throughout, including the destination copies
-   when the dependency moves.
+3. The authority checks for zero debt and freezes repair admission
+   before installing the live write bridge. Earlier requests drain
+   before the inventory walk. The bridge requires all three pinned
+   acknowledgements on the current triple. A moving write must first
+   reach all three pinned destination owners. Action publication requires
+   three verified copies of each dependency, including the destination
+   copies when the dependency moves. A moving key needs proof from both
+   triples to report complete upload status or presence. Healthy traffic
+   can keep using the same endpoint. A failed foreground request can
+   leave the append running. Check the control result to learn the outcome.
 4. On a confirmed abort before publication, verify the original
    generation is still active. Ordinary traffic continues on that
    placement under the steady two-ack rule. Resolve the failure and
    wait for healthy pins and zero debt again, then retry the same
    append without restarting the authority. Keep partial destination
    copies and reverify them on retry. If the control reply is lost,
-   establish the committed generation before retrying.
+   establish the settled generation before retrying. A sample showing
+   the predecessor can arrive while publication is still in progress.
 5. On success, record the new generation and the full ordered port
    list. Steady operation on the new map again requires three exact
    acknowledgements or two plus durable debt. Verify known CAS bytes
@@ -193,16 +210,17 @@ strict readiness and known blobs and actions.
 ## Verify in a disposable lab
 
 Record a verified baseline write and action with all three owners up and
-an empty queue. Stop one owner and acknowledge one known upload above
-16 MiB. Check its exact `QueryWriteStatus` and verify one queued entry
-of that length in the assigned group before and after a strict two-ack
-authority restart. Confirm action publication fails while the dependency
-has only two copies.
-Exercise a second owner failure and require the new write to fail.
+an empty queue. Stop one owner before dispatching a known upload above
+16 MiB. Require an exact acknowledgement once the authority can classify
+the closed port as a refusal before scratch replay for that peer. Check
+`QueryWriteStatus` and one queued entry of that exact length in the
+assigned group before and after a strict two-ack authority restart.
+Confirm action publication fails while the dependency has only two
+copies. Exercise a second owner failure with a new digest and require
+the write to fail without creating a ticket for that digest.
 Restore the original owners, verify drain and check exact data on all
 three copies. Repeat with a configured pressure limit and check refusals
 and recovery. Use the [strict Linux checks](VERIFICATION.md#large-object-authorities)
-as controls. For the planned append, also exercise a failed bridge while
-a healthy client remains connected, retry on the same authority, and
-strictly reopen on the successful ordered placement. Use private volumes
-and loopback processes for this drill.
+as controls. Run the [recovery and live append exercise](LARGE_RECOVERY_EXERCISE.md)
+on private volumes and loopback processes. Include an interrupted copy,
+same-authority retry and strict reopen of the published ordered placement.

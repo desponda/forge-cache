@@ -28,7 +28,7 @@ const DEADLINE: Duration = Duration::from_secs(5);
 struct Fixture {
     old: Cluster,
     cache: Cache,
-    dir: Dir,
+    _dir: Dir,
 }
 
 impl Fixture {
@@ -57,7 +57,7 @@ impl Fixture {
             placement: Arc::new(Placement::initial(1).unwrap()),
             metrics: None,
         };
-        Self { old, cache, dir }
+        Self { old, cache, _dir: dir }
     }
 
     fn with_store<T>(&self, f: impl FnOnce(&mut Store) -> T) -> T {
@@ -265,7 +265,7 @@ mod cancellation {
         };
         let receipt = (members.generation, members.fingerprint(&base).unwrap());
         let f = Fixture::new(receipt);
-        let root = &f.dir.0;
+        let root = &f._dir.0;
         fs::write(
             root.join("placement.v1"),
             crate::frontend::cluster::large::manifest(&base).unwrap(),

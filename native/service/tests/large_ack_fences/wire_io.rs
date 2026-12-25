@@ -186,7 +186,10 @@ impl Artifact {
             .unwrap()
             .unwrap()
             .into_inner();
-        assert_eq!(response.missing_blob_digests, [self.digest.clone()]);
+        assert_eq!(
+            response.missing_blob_digests,
+            std::slice::from_ref(&self.digest)
+        );
     }
 
     pub(super) async fn read_tail(&self, channel: Channel, pin: Option<&Pin>) {

@@ -99,9 +99,6 @@ mod debt;
 #[path = "store/tests/debt_fault.rs"]
 mod debt_fault;
 #[cfg(test)]
-#[path = "store/tests/repair_presence.rs"]
-mod repair_presence;
-#[cfg(test)]
 #[path = "store/tests/failed_sync.rs"]
 mod failed_sync;
 #[cfg(test)]
@@ -116,6 +113,9 @@ mod presence;
 #[cfg(test)]
 mod range_tests;
 mod register_mapping;
+#[cfg(test)]
+#[path = "store/tests/repair_presence.rs"]
+mod repair_presence;
 mod retention;
 mod retention_metrics;
 #[cfg(test)]

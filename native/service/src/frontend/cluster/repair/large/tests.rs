@@ -245,7 +245,7 @@ async fn large_repair_proves_a_missing_first_owner_and_checks_the_new_copy() {
 async fn large_repair_does_not_write_after_a_failed_probe_or_partial_read() {
     for fault in [Fault::Offline, Fault::BadTrailer] {
         let lab = Lab::start([(false, Fault::None), (true, Fault::None), (true, fault)]).await;
-        let failure = lab.copy(0).await.err().expect("repair must refuse");
+        let failure = lab.copy(0).await.expect_err("repair must refuse");
         assert_eq!(failure.member, 2);
         assert_eq!(lab.writes(), [0, 0, 0]);
         match fault {
@@ -268,7 +268,7 @@ async fn large_repair_does_not_write_after_a_failed_probe_or_partial_read() {
     ])
     .await;
     lab.peers[2].replica = Some(large_member_pin(&member_header(&[99; 32])));
-    let failure = lab.copy(0).await.err().expect("wrong pin must refuse");
+    let failure = lab.copy(0).await.expect_err("wrong pin must refuse");
     assert_eq!(failure.member, 2);
     assert_eq!(lab.writes(), [0, 0, 0]);
     assert!(
@@ -288,7 +288,7 @@ async fn large_repair_requires_post_write_proof_and_returns_headroom() {
     .await;
     let first = lab.lease.create(SIZE as u64).unwrap();
     let second = lab.lease.create(SIZE as u64).unwrap();
-    let failure = lab.copy(0).await.err().expect("full scratch must refuse");
+    let failure = lab.copy(0).await.expect_err("full scratch must refuse");
     assert_eq!(failure.status.code(), Code::ResourceExhausted);
     assert!(replay_fetch::is_local_failure(&failure.status));
     assert_eq!(lab.writes(), [0, 0, 0]);
@@ -299,7 +299,7 @@ async fn large_repair_requires_post_write_proof_and_returns_headroom() {
     );
     drop((first, second));
 
-    let failure = lab.copy(0).await.err().expect("bad readback must refuse");
+    let failure = lab.copy(0).await.expect_err("bad readback must refuse");
     assert_eq!(failure.member, 0);
     assert_eq!(failure.status.code(), Code::DataLoss);
     assert_eq!(lab.writes(), [1, 0, 0]);

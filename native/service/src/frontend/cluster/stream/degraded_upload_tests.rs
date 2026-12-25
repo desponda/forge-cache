@@ -104,7 +104,7 @@ async fn sealed_replay_never_extends_its_peer_or_publication_deadline() {
     let outer = now + Duration::from_secs(20);
     assert_eq!(sealed_replay_deadline(now, Some(outer)), outer);
     assert_eq!(sealed_replay_deadline(now, None), now + OWNER_TIMEOUT);
-    let wave = outer - SEALED_REPAIR_BUDGET;
+    let wave = outer - REPAIR_BUDGET;
     let size = LARGE_OBJECT_LIMIT as u64;
     assert_eq!(
         sealed_peer_deadline(now, wave, size),
