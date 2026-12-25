@@ -184,26 +184,33 @@ async fn exercise() {
         .verify(3, &[(&admitted_batch, false), (&admitted_stream, false)])
         .await;
     // Refresh the original edge to generation two before losing its authority.
+    eprintln!("first direct read after expansion");
     read(&client, &admitted).await;
 
     // The same held lease forces delegation before and after the authority
     // stops. Releasing it must restore direct reads without that authority.
     let busy = hold_placement(&actions);
+    eprintln!("forced delegation while the authority serves");
     read(&client, &admitted).await;
     crash(&mut authority);
     let error = try_read(&client, &admitted_batch)
         .await
         .expect_err("a busy edge served a local read with the authority stopped");
     assert_eq!(error.code(), Code::Unavailable, "{error}");
-    drop(busy);
+    // A concurrent child launch can retain the shared open file description
+    // until exec. Keep a duplicate alive across this one-shot direct read.
+    let inherited = busy.try_clone().unwrap();
+    busy.unlock().expect("release the placement lock");
+    eprintln!("first direct read after authority loss");
     read(&client, &admitted).await;
+    drop(inherited);
     check_durable_debt(&actions, &committed, &[&admitted_batch, &admitted_stream]);
 
     authority = start_authority(&root, &actions, address.port(), &groups);
     assert_eq!(authority.ready.address, address);
     let busy = hold_placement(&actions);
     read_after_reconnect(&client, &admitted_stream).await;
-    drop(busy);
+    busy.unlock().expect("release the placement lock");
 
     let second = targets.owners[1].ready.address;
     crash(&mut targets.owners[1]);
@@ -251,6 +258,7 @@ async fn exercise() {
         read(&channel(member.ready.address), &[(&denied, false)]).await;
     }
     read(&client, &[(&seed, true), (&stays, true)]).await;
+    eprintln!("final read after repair");
     read(&client, &admitted).await;
     crash(&mut authority);
     check_durable_debt(&actions, &committed, &[]);

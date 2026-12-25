@@ -361,7 +361,7 @@ async fn exercise() {
             .await
     })
     .await;
-    drop(busy);
+    busy.unlock().expect("release the placement lock");
     frames
         .try_send(WriteRequest {
             resource_name: String::new(),

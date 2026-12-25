@@ -261,7 +261,7 @@ async fn exercise() {
         .await
         .expect("read through the correct authority while busy");
     action_at(&client, &key, &original).await;
-    drop(busy);
+    busy.unlock().expect("release the placement lock");
     for source in &sources {
         read(
             &channel(source.ready.address),
@@ -307,7 +307,7 @@ async fn exercise() {
         )
         .await;
     }
-    drop(busy);
+    busy.unlock().expect("release the placement lock");
     drop(decoy_client);
     stop(replacement);
 
