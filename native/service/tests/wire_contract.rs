@@ -1,6 +1,8 @@
 #![cfg(target_os = "linux")]
 //! Cross-process REAPI and ByteStream checks using a handwritten wire client.
 // Other integration targets use the router and graceful-shutdown helpers.
+#[path = "wire_contract/reopen.rs"]
+mod reopen;
 #[allow(dead_code)]
 mod support;
 
@@ -120,8 +122,12 @@ async fn bounded<T>(call: impl Future<Output = Result<T, Status>>) -> Result<T, 
 }
 
 fn request<T>(body: T) -> Request<T> {
+    timed_request(body, RPC_TIMEOUT)
+}
+
+fn timed_request<T>(body: T, deadline: Duration) -> Request<T> {
     let mut request = Request::new(body);
-    request.set_timeout(RPC_TIMEOUT);
+    request.set_timeout(deadline);
     request
 }
 
@@ -148,18 +154,32 @@ impl WireClient {
     }
 
     async fn unary(&mut self, path: &'static str, body: Vec<u8>) -> Result<Vec<u8>, Status> {
-        bounded(async {
+        self.unary_with_deadline(path, body, RPC_TIMEOUT).await
+    }
+
+    async fn unary_with_deadline(
+        &mut self,
+        path: &'static str,
+        body: Vec<u8>,
+        limit: Duration,
+    ) -> Result<Vec<u8>, Status> {
+        timeout(limit, async {
             self.grpc
                 .ready()
                 .await
                 .expect("native service channel ready");
             let reply = self
                 .grpc
-                .unary(request(body), PathAndQuery::from_static(path), RawProtobuf)
+                .unary(
+                    timed_request(body, limit),
+                    PathAndQuery::from_static(path),
+                    RawProtobuf,
+                )
                 .await?;
             Ok(reply.into_inner())
         })
         .await
+        .expect("wire fixture RPC timed out")
     }
 
     async fn write(&mut self, frames: Vec<Vec<u8>>) -> Result<Vec<u8>, Status> {

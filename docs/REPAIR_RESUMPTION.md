@@ -1,12 +1,13 @@
 # Repair resumption after router process loss
 
-From the repository root on Linux with Node 24, install the locked dependencies, build the release service and run the fixture.
+From the repository root on Linux, run the release fixture with the locked
+Rust dependencies cached.
 
 ```sh
-npm ci --ignore-scripts
-cargo build --locked --release --manifest-path native/service/Cargo.toml
-node scripts/native-repair-resumption.mjs native/service/target/release/forge-service
+cargo test --offline --locked --release --manifest-path native/service/Cargo.toml --test repair_contracts resumption::
 ```
+
+The previous driver is available in Git at `cb86176:scripts/native-repair-resumption.mjs`.
 
 The fixture uses a private temporary action directory and three local owners. It seeds one fully replicated blob and kills one owner. The two-ack router then acknowledges 18 distinct blobs totaling 21,033 logical bytes, spanning more than one repair page. An action result references the first and last blobs. Both surviving owners must return the exact bytes before [repair status](REPAIR_STATUS.md) reports one group with 18 pending entries and 21,033 logical bytes.
 

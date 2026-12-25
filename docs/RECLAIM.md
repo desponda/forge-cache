@@ -33,11 +33,12 @@ The logical bytes in the summary may include shared chunks. Apply removes each h
 
 ## Verify the fixture
 
-Run from the repository root on Linux with Node 24 and Rust 1.89 or newer.
+Run from the repository root on Linux. Use the default debug profile for the
+durable-removal checkpoint.
 
-    npm ci --ignore-scripts
-    cargo test --locked --manifest-path native/service/Cargo.toml reclaim
-    cargo build --locked --manifest-path native/service/Cargo.toml
-    node scripts/native-reclaim.mjs native/service/target/debug/forge-service
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --bin=forge-service reclaim
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --test reclaim_lifecycle single::
+
+The previous driver is available in Git at `cb86176:scripts/native-reclaim.mjs`.
 
 The Linux debug fixture kills the command after its first durable removal and retries from the original cursor. It runs a weighted expansion and checks wrong identities, stale generation, held locks, a source action, excessive budget, configured capacity refusal and corruption on the third current replica. It induces a later victim's missing replica after an earlier removal, restarts the affected owners, and retries from the same input cursor. It verifies exact bytes, placement and membership files, the source segment, direct owner placement and action results. Rust tests cover an additional growth generation, shared chunks at payload capacity, and continuation across a scan-only page. These checks exercise private stores on one host. Independent replica failure domains, power-loss behavior and maintenance time on real volumes remain [production gates](PRODUCTION.md).

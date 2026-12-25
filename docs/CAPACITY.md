@@ -56,12 +56,10 @@ The `forge_cache_inventory_idle_pins` gauge in `/metrics` reports zero or one pa
 
 ## Verification
 
-On Linux, use the locked build and dependencies from a clean checkout with the Linux `stat` command available for the independent filesystem measurements.
+Run from the repository root on Linux with the locked dependencies cached.
 
-    cargo test --locked --manifest-path native/service/Cargo.toml store::inventory::tests
-    cargo build --locked --release --manifest-path native/service/Cargo.toml
-    npm ci --ignore-scripts
-    node scripts/native-capacity.mjs native/service/target/release/forge-service
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --lib store::inventory::tests
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --test owner_capacity capacity_ -- --test-threads=1 --show-output
     cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin=forge-service --example forge-verify
     native/service/target/debug/examples/forge-verify native-inventory-pins native/service/target/debug/forge-service
 

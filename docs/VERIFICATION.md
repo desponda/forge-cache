@@ -1,6 +1,26 @@
 # Verification and benchmark protocol
 
-Run the [isolated guest protocol](GUEST_DISKS.md) for persistent disk, unavailable owner and independent replica checks. On Linux include `cargo test --locked --offline --manifest-path native/service/Cargo.toml --features guest-lab --tests --example guest-load --example disk-deltas --example disk-reopen --example disk-receipts --example guest-summary --example guest-usage --example guest-cost` to cover guest dispatch and the evidence readers.
+Run the [isolated guest protocol](GUEST_DISKS.md) for persistent disk, unavailable owner and independent replica checks. On Linux from the repository root, run the guest-lab CI command:
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --features guest-lab \
+  --bin forge-service --test guest_cli --example guest-load --example guest-k3s \
+  --example disk-reopen --example disk-deltas --example disk-receipts --example pressure-reopen \
+  --example guest-usage --example guest-summary --example guest-cost \
+  --example guest-cost-replay --example guest-expansion-cost
+```
+
+The `guest-k3s` tests consume synthetic evidence offline. Run the
+[K3s lifecycle lab](K3S_REOPEN.md) separately in disposable guests and
+replay the private control console with `guest-k3s verdict chart` or
+`guest-k3s verdict distributed`. The [recorded candidate runs](K3S_REOPEN.md#recorded-candidate-runs)
+include both inline chart binding witnesses and the direct read on the
+returning owner. Use `distributed-routed` only for older routed-only logs.
+
+With Helm on PATH, run the offline mount and cleanup faults using
+`cargo run --locked --offline --manifest-path native/service/Cargo.toml --example guest-k3s-audit`.
+The fixture uses a local stand-in for kubectl. It renders the actual audit template
+and checks the container, writable root mount, claim identity and deletion rules.
 
 The [guest scale cost verifier](GUEST_SCALE.md#phase-cost-verifier) has
 a CLI replay using deterministic snapshots. Run it on Linux from the
@@ -177,38 +197,39 @@ On Linux with Rust 1.89 or newer, run from the repository root. Leave the invent
     cargo build --locked --release
     cargo tree --locked --edges normal
     cd ../..
-    npm ci --ignore-scripts
-    node scripts/native-grpc.mjs native/service/target/release/forge-service
-    node scripts/native-admission.mjs native/service/target/release/forge-service
 
-The admission fixture holds eight incomplete unary frames and eight incomplete ByteStream Read frames across connections in each role. The ninth call in each pool must return RESOURCE_EXHAUSTED without waiting for a message. Repeat with eight zero-window batch responses. Cancel and verify recovery and exact content. Linux reports process RSS and lifetime high water in KiB at each stage. These samples include allocator and store state.
+The [direct-owner and frontend wire contracts](WIRE_CONTRACT.md#native-protocol-fixture-parity) run under the default Linux service suite.
+The [Rust transport pressure fixture](TRANSPORT_PRESSURE.md) is part
+of the default Linux service suite. It holds eight incomplete unary
+requests and eight incomplete ByteStream Read requests across
+connections in each role. The ninth call in each pool must return RESOURCE_EXHAUSTED without waiting for a message. Repeat with eight zero-window batch responses. Cancel and verify recovery and exact content. Linux reports process RSS and lifetime high water in KiB at each stage. These samples include allocator and store state.
 
-On `11e3180`, one debug run on a four-vCPU ARM64 Linux VM with 4 GiB RAM, tmpfs and Node 24.24.0 recorded peak values of 67,020 KiB for storage and 68,720 KiB for the frontend. RSS after recovery was 9,384 and 6,828 KiB respectively. These observations cover the original cancellation cases only.
+The historical Node admission fixture was measured on `11e3180`. One debug run on a four-vCPU ARM64 Linux VM with 4 GiB RAM, tmpfs and Node 24.24.0 recorded peak values of 67,020 KiB for storage and 68,720 KiB for the frontend. RSS after recovery was 9,384 and 6,828 KiB respectively. These observations cover the original cancellation cases only.
 
-The fixture also runs the two roles concurrently against separate stores. Leave eight batch responses on a single socket without receive credit or client resets. Require closure after at least 45 seconds and within the 60-second test guard. The existing second socket must recover and the stored bytes must still match. Refill all eight slots on a new connection. Run `cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service admission_tests` for cancellation and DATA clone lifetime checks.
+For connection retirement, the Rust fixture runs the two roles concurrently against separate stores. Leave eight batch responses on a single socket without receive credit or client resets. Require closure after at least 45 seconds and within the 60-second test guard. The existing second socket must recover and the stored bytes must still match. Refill all eight slots on a new connection. Run `cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service admission_tests` for cancellation and DATA clone lifetime checks.
 
 Run `cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service publication_requires_clean_request_eof` to check the generated BatchUpdateBlobs and ByteStream Write routes. After a complete message, inject CANCELLED or UNAVAILABLE into the request body. Both must leave the blob absent. A clean end must publish the exact bytes.
 
 Run `cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service compressor` to check that one batch read can carry 4,096 digests and 4,096 compressor preferences together. Packed and unpacked preferences share a count limit. The next preference must fail before allocation. A truncated enum must fail within its own field.
 
-For the optional frontend, run the following from the repository root with Bazel 7.6.1 on PATH.
+Run the [frontend contract tests](FRONTEND_CONTRACT.md) from the repository root on Linux. The optional smoke command also needs Bazel 7.6.1 on PATH.
 
-    node scripts/native-frontend.mjs native/service/target/release/forge-service
+    cargo test --locked --manifest-path native/service/Cargo.toml --test frontend_contract
     bash scripts/linux-smoke.sh native/service/target/release/forge-service --frontend
 
 Compare two frontends with direct access for capabilities, mixed batch results, ranges (including the maximum signed limit at and just before EOF), committed and missing upload status, and action dependencies. Stop the owner and require UNAVAILABLE, then reopen the same store and verify both clients reconnect. The scripted owner also checks short reads, terminal errors, incorrect committed sizes and delayed acknowledgements. Hold four reads open after the first frame. A fifth must exhaust its queue timeout without reaching the owner. Cancel the four reads. Require the owner to observe all four cancellations within 1.5 seconds, then accept four simultaneous replacements within another 1.5 seconds. Verify each replacement payload.
 
 For the reverse direction, the scripted owner rejects four uploads before granting HTTP/2 stream credit. All four replacement reads must complete together while the rejected streams remain open. A fifth upload must fail locally without an owner request. After the owner resets the streams, another upload must reach it. Repeat with four sequential 3 MiB BatchUpdateBlobs calls while the owner withholds credit. Verify four open streams, local rejection of the fifth batch and renewed dispatch after resets. Also complete eight ByteStream reads without granting the frontend request credit. Require local rejection of the ninth and successful dispatch after resets. Require zero received upload, batch and post-warmup Read request bytes throughout. The Rust test `queued_body_cannot_pin_or_resume_an_abandoned_upload` covers cancellation before the first frame and after a prefix.
 
-Refill all four upload, four unary and eight Read slots on the same owner connection. Withhold credit and leave the connection idle. Before channel retirement was added, the test timed out after 52 seconds. Require connection closure at least 45 seconds after the first request and within 52 seconds of saturation. On the new connection verify the exact sequence and decoded payloads of Read, Write, BatchUpdateBlobs and Read. Any extra owner request fails the check. Unit tests cover the lifetime of the final upload DATA slice, mixed delivery history and late socket registration.
+Refill all four upload, four unary and eight Read slots on the same owner connection. Withhold credit and leave the connection idle. The historical Node test timed out after 52 seconds before channel retirement was added. Require connection closure at least 45 seconds after the first request and within 52 seconds of saturation. On the new connection verify the exact sequence and decoded payloads of Read, Write, BatchUpdateBlobs and Read. Any extra owner request fails the check. Unit tests cover the lifetime of the final upload DATA slice, mixed delivery history and late socket registration.
 
-The same script also runs two isolated stores in parallel. For each route a client advertises a zero HTTP/2 stream window and obtains four successful ByteStream response headers for a 2 MiB blob. A separate range read must fail with RESOURCE_EXHAUSTED, then return exact bytes after a 31-second wait with the original streams still open. These waits overlap the channel retirement check. Run `cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service bytestream::timed` for payload release, immediate cancellation, wakeup and terminal error checks. The Bazel replay requires a warm hit and correct output after editing the input.
+The frontend contract test also runs two isolated stores in parallel. For each route a client advertises a zero HTTP/2 stream window and obtains four successful ByteStream response headers for a 2 MiB blob. A separate range read must fail with RESOURCE_EXHAUSTED, then return exact bytes after a 31-second wait with the original streams still open. These waits overlap the channel retirement check. Run `cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service bytestream::timed` for payload release, immediate cancellation, wakeup and terminal error checks. The Bazel replay requires a warm hit and correct output after editing the input.
 
-The Node client checks gRPC before and after restart. Require separate 3 MiB batch and 16 MiB blob limits, no advertised wire chunk mapping and INVALID_ARGUMENT for a declared upload one byte over the blob limit. With inventory enabled after restart, uploading a unique byte must increase the next snapshot’s indexed bytes by one while a pinned page retains the previous totals. The Rust occupancy fixture checks shared chunks, an interior hole, an uncommitted suffix, quota rejection and reopening. The client also reconciles ByteStream counters across misses, sequential reads, four concurrent ranges and invalid offsets. Rust tests force overlapping loads and verify shared buffers, error propagation, retry and independent digest sizes. Only the Rust binary is needed to serve requests.
+The [direct-owner wire contract](WIRE_CONTRACT.md) checks gRPC before and after restart. Require separate 3 MiB batch and 16 MiB blob limits, no advertised wire chunk mapping and INVALID_ARGUMENT for a declared upload one byte over the blob limit. With inventory enabled after restart, uploading a unique byte must increase the next snapshot’s indexed bytes by one while a pinned page retains the previous totals. The Rust occupancy fixture checks shared chunks, an interior hole, an uncommitted suffix, quota rejection and reopening. The client also reconciles ByteStream counters across misses, sequential reads, four concurrent ranges and invalid offsets. Rust tests force overlapping loads and verify shared buffers, error propagation, retry and independent digest sizes. Only the Rust binary is needed to serve requests.
 
 The restarted fixture enables [ownership inspection](decisions/0005-offline-eviction.md#live-ownership-inspection). It checks a shared chunk, an invalid hash and a missing digest that becomes visible during pagination. It also replaces an action that refers to a file and a log with one that uses the same digest for both streams and the file. Check the dependency counts after a rejected update and restoration. The Rust ownership model compares raw constant blocks across surviving blobs, including repeats and a rejected batch item. It also checks the part ceiling and startup refusal after corruption.
 
-Complete the Linux wire checks with [process loss](#native-process-loss), [offline eviction](decisions/0005-offline-eviction.md#verification) and [short payload writes](#short-payload-write). Use the release binary built above in place of any debug binary in those examples.
+Complete the Linux wire checks with [process loss](#native-process-loss), [offline eviction](OWNER_CAPACITY_TESTS.md#offline-action-eviction) and [short payload writes](#short-payload-write). Use the release binary built above for any example that takes a path to the service binary.
 
 Run `cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service probe::` to check readiness. A plain HTTP listener, stalled socket or exhausted storage pool must fail. A serving owner must pass before and after storing the probe key. The chart invokes `forge-service check` on loopback port 9092. A successful check exercises gRPC and the metadata read path only.
 
@@ -228,7 +249,7 @@ The test checks execution logs and output bytes for three bundles. Two share an 
 
 ## Native process loss
 
-On Linux, run `node scripts/native-crash.mjs native/service/target/release/forge-service` with the same pinned client dependencies. Use a local filesystem with file notifications. Nine seeded trials kill a disposable server after a segment or index modification notification, or after the first response to competing singleton uploads. Each trial reopens the store, checks exact bytes and missing-blob responses, admits more objects, kills the server and verifies a second reopen.
+On Linux, run the [durable append fault target](DURABLE_FAULTS.md). Use a local filesystem with inotify. Nine seeded trials kill a disposable server after a segment or index modification notification, or after the first response to competing singleton uploads. Each trial reopens the store, checks exact bytes and missing-blob responses, admits more objects, kills the server and verifies a second reopen.
 
 Every acknowledged upload must survive. The eight valid items in a single interrupted batch must be either all visible or all absent. Unacknowledged singletons may commit independently. File notifications can arrive after a commit. These tests cover process loss and cannot distinguish individual sync boundaries or establish power-loss safety.
 
@@ -374,7 +395,7 @@ All 20,736 reopened objects matched. Single-lane throughput ranges overlap. The 
 
 ## Short payload write
 
-On Linux run `node scripts/native-fsize.mjs native/service/target/debug/forge-service`. The test uses Bash and util-linux prlimit on a disposable child process. The configured file size limit permits a 3 MiB acknowledged prefix plus 393,216 bytes of an interrupted four-item upload. Check that the prefix survives, no interrupted item is visible, and the abandoned suffix remains charged until [offline trim](decisions/0005-offline-eviction.md). A repeated trim must reclaim zero. All retries must survive reopening. This injects EFBIG after a short write. Even a new manifest reusing only acknowledged chunks must fail until reopen. The same command also checks server shutdown after index writeback fails. It uses `prlimit` on a disposable running child after an acknowledged action update. A zero file size limit blocks replacement of the inline action without writing the segment. Require a failed RPC, the restart diagnostic and exit code 1 within five seconds of the RPC error. Reopen without the limit, verify the original action and output, then retry. These cases do not simulate a full disk or a failed index sync.
+On Linux, run the [durable append fault target](DURABLE_FAULTS.md). The test applies a file size limit to a disposable child after checking its inherited signal disposition. The configured file size limit permits a 3 MiB acknowledged prefix plus 393,216 bytes of an interrupted four-item upload. Check that the prefix survives, no interrupted item is visible, and the abandoned suffix remains charged until [offline trim](decisions/0005-offline-eviction.md). A repeated trim must reclaim zero. All retries must survive reopening. This injects EFBIG after a short write. Even a new manifest reusing only acknowledged chunks must fail until reopen. The same command also checks server shutdown after index writeback fails. It lowers the limit on a disposable running child after an acknowledged action update. A zero file size limit blocks replacement of the inline action without writing the segment. Require a failed RPC, the restart diagnostic and exit code 1 within five seconds of the RPC error. Reopen without the limit, verify the original action and output, then retry. These cases do not simulate a full disk or a failed index sync.
 
 ## Segment I/O errors
 
@@ -426,7 +447,7 @@ Run the v1 loopback workload after the [Rust service build](#rust-reapi-service)
     FORGE_SHARE_READS=0 node tools/frontend-bursts.mjs native/service/target/release/forge-service
     FORGE_SHARE_READS=1 node tools/frontend-bursts.mjs native/service/target/release/forge-service
 
-Run `cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service frontend::batch` for deterministic overlap. The handler test polls both requests before dispatch and counts owner operations with and without leader cancellation. The frontend wire script also requires DATA_LOSS on malformed singleton replies with sharing enabled. A new read after dispatch must not inherit an older pending miss.
+Run `cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service frontend::batch` for deterministic overlap. The handler test polls both requests before dispatch and counts owner operations with and without leader cancellation. The [frontend contract tests](FRONTEND_CONTRACT.md) also require DATA_LOSS on malformed singleton replies with sharing enabled. A new read after dispatch must not inherit an older pending miss.
 
 Use the same script for each binary. Start at least six fresh pairs, alternating binary order. Collect one JSON line per process. The script starts one storage owner with metrics and one frontend. It uploads four deterministic blobs per size (seed 42) directly to the owner. A single gRPC client sends four simultaneous singleton BatchReadBlobs calls through the frontend, rotating the key between bursts. Compare four requests for one digest with four different digests. Each cell runs four warmup bursts and 32 measured bursts. Wait for all four responses and verify their bytes before the next burst.
 
@@ -915,17 +936,38 @@ for exact assertions. The inventory pin fixture waits for the real 30-second lea
 `python3 scripts/check-chart.py` with Helm 3 and PyYAML installed. Build the service
 image separately to verify Docker behavior.
 
-The previous Node health fixture and the capacity fixture passed in an ARM64 Linux VM alongside 198 Rust tests. See [probe interpretation](HEALTH.md) and [accounting](CAPACITY.md). The capacity fixture still runs with `node scripts/native-capacity.mjs native/service/target/debug/forge-service`.
+The previous Node health and capacity fixtures passed in an ARM64 Linux VM alongside 198 Rust tests. Run the [Rust owner capacity and growth estimate tests](OWNER_CAPACITY_TESTS.md) for current coverage. See [probe interpretation](HEALTH.md) and [accounting](CAPACITY.md).
+
+## Reclaim and repair contracts
+
+Run the Linux service integration targets from the repository root with locked
+Rust dependencies cached.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test reclaim_lifecycle --test repair_contracts
+```
+
+Use the debug profile for the durable reclaim checkpoint. The
+[one-page](RECLAIM.md#verify-the-fixture) and [batch](RECLAIM_BATCH.md#verify-the-fixture)
+fixtures check cursor scope, replica verification, capacity and lock refusals,
+and exact copies after partial commits and report failures. The
+[interrupted retry test](RECLAIM_RESUME.md) requires empty stdout after reaping
+the killed command and verifies that both cursor retry paths preserve the same
+inventory. The [repair status fixture](REPAIR_STATUS.md#verification)
+covers command and restart behavior, [strict resumption](REPAIR_RESUMPTION.md) checks the durable
+queue and all replica bytes, and [repair fairness](REPAIR_FAIRNESS.md) preserves the blocked and
+control profiles with per-owner read accounting.
 
 ## After expansion
 
-Run `node scripts/native-reclaim.mjs native/service/target/debug/forge-service` on Linux for [historical replica recovery](RECLAIM.md). Use the debug executable for the commit checkpoint.
+Run the [reclaim lifecycle checks](#reclaim-and-repair-contracts) for historical replica recovery.
 
 Run `node scripts/native-growth-load.mjs native/service/target/release/forge-service` for one fresh expansion followed by one with prefill. Three ARM64 Linux tmpfs trials on the prefill implementation at `ddad381` moved 556 of 1,088 objects (15,978,496 of 31,158,272 logical bytes). Prefill copied 524 objects before reconciliation caught 32. Fresh growth took 348, 331 and 332 ms. Prefill took 821, 823 and 845 ms followed by stopped commands of 171, 170 and 172 ms. Fixed trial order and memory-backed storage limit interpretation. These command timings exclude shutdown, restart, readiness and reclamation.
 
 ## Frontend RAM verification
 
-Run `node scripts/native-ram.mjs native/service/target/debug/forge-service` after a Linux debug build. The [RAM fixture](FRONTEND_RAM.md) observed 11 owner reads with caching off and 2 with 2 MiB enabled in an ARM64 VM. Concurrent duplicate fills and missing gRPC trailers are covered. A Rust test stalls four readers on separate evicted allocations and checks that their deadlines release memory and permits.
+Run `cargo test --locked --manifest-path native/service/Cargo.toml --test ram_admission` on Linux. The Rust wire suite covers overlapping fills, missing trailers, zero-window response delivery after eviction and second-hit admission. The historical [RAM fixture](FRONTEND_RAM.md) observed 11 owner reads with caching off and 2 with 2 MiB enabled in an ARM64 VM. Unit tests also stall readers on four separate evicted allocations and verify that deadlines release memory and permits. [Wire test parity](RAM_ADMISSION_TESTS.md) records the assertion coverage.
 
 ## Live replica recovery
 
@@ -954,7 +996,7 @@ Run `python3 scripts/check-service-image.py --self-test` for offline image harne
 
 ## Workload suite
 
-Reproduce the [cluster and frontend trials](CLUSTER_LOAD.md) with the release executable. Use `node scripts/native-ram-admission.mjs native/service/target/debug/forge-service` for the [admission fixture](RAM_ADMISSION.md). Run `python3 -m unittest discover -s test/bazel -p 'test_*.py'` for offline checks and follow [Bazel weighted growth](BAZEL_GROWTH.md) for the live replay.
+Reproduce the [cluster and frontend trials](CLUSTER_LOAD.md) with the release executable. The [RAM wire suite](RAM_ADMISSION_TESTS.md) checks the first-hit and second-hit owner-call counts. Run `python3 -m unittest discover -s test/bazel -p 'test_*.py'` for offline checks and follow [Bazel weighted growth](BAZEL_GROWTH.md) for the live replay.
 
 ## Operator regression suite
 
@@ -991,10 +1033,15 @@ Run from the repository root on Linux with the locked dependencies cached.
 
     cargo test --offline --locked --manifest-path native/service/Cargo.toml --test wire_contract --test process_lifecycle --test inventory_expiry --test slow_replica
     cargo test --offline --locked --manifest-path native/service/Cargo.toml --test inventory_expiry -- --ignored
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --test transport_pressure --test telemetry -- --test-threads=1
     cargo test --offline --locked --manifest-path native/service/Cargo.toml --example bazel-evidence --example ram-load --example forge-verify --example image-contract --example dependency-check
     cargo run --offline --locked --manifest-path native/service/Cargo.toml --example dependency-check -- native/service/Cargo.toml
 
 The [inventory](INVENTORY_EXPIRY.md) and [slow replica](RUST_SLOW_REPLICA.md) checks use real time. Follow the [wire contract](WIRE_CONTRACT.md), [child lifecycle](RUST_PROCESS_HARNESS.md), [RAM workload](RAM_LOAD_RUST.md), [build context](TOOLING.md) and [Bazel replay](../native/service/examples/bazel-evidence/README.md) guides for detailed results and external tool requirements.
+
+Linux CI includes the [transport pressure](TRANSPORT_PRESSURE.md) and
+[telemetry](TELEMETRY_TESTS.md) targets in the default service tests.
+The earlier Node clients remain available in Git history.
 
 Linux CI runs the [weighted-growth evidence tests](../native/service/examples/bazel-evidence/GROWTH.md), the [image contract mocks](../native/service/examples/image-contract/README.md), and the [dependency graph guard](../native/service/examples/dependency-check/README.md). The live Bazel growth replay and existing image checks continue to run. The Ubuntu job allows 25 minutes after the 10-minute limit cut off the Bazel replay. The Windows job retains 10 minutes.
 

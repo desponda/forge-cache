@@ -18,12 +18,14 @@ When the optional frontend metrics are present, classify each caller by its init
 
 ## Local verification
 
-From a clean Linux checkout with the pinned Node dependencies installed, run the focused Rust and wire checks.
+Run the Rust coalescing checks from a clean checkout on Linux with the
+locked Cargo dependencies cached.
 
-    cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service frontend::ram
-    cargo build --locked --manifest-path native/service/Cargo.toml
-    node scripts/native-ram-coalescing.mjs native/service/target/debug/forge-service
-    node scripts/native-ram.mjs native/service/target/debug/forge-service
-    node scripts/native-ram-admission.mjs native/service/target/debug/forge-service
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --bin forge-service frontend::ram
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --test telemetry -- --test-threads=1 ram::
+
+Run the companion frontend cache and second-hit admission regressions with
+
+    cargo test --locked --manifest-path native/service/Cargo.toml --test ram_admission
 
 The coalescing fixture holds the owner reply until overlapping reads occupy the transfer slots. It uses the same RAM budget and first-hit admission in both trials. Four concurrent cold reads make four direct owner RPCs with coalescing off and one with it on. Every response is compared with the exact input bytes. Additional stages test the fifth-reader refusal, transfer-slot recovery, cancellation of the driver, cancellation of the last participant, partial bypass, shared corrupt replies and second-hit publication. Eight additional waves each cancel both readers of one key while a separate key continues, then verify that the cancelled key requires two clean fills. The Rust tests force handoff and retry order independently and check the registry ceiling. The [cold-wave benchmark](RAM_LOAD.md#overlapping-cold-fills-v3) measures sustained overlap in bounded bursts and samples memory. This measures owner calls for a controlled cold burst. It does not measure sustained memory, tail latency or owner-load reduction for build traces.
