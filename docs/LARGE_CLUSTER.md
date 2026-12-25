@@ -71,8 +71,10 @@ transfer configuration at the limits described below.
   If scratch capacity is occupied, the router refuses with
   `RESOURCE_EXHAUSTED`. Even a short range requires a whole-object
   fetch and an exact length, SHA-256 and successful terminal status
-  before replay. The router can try another pinned owner after an
-  owner failure. Local scratch failure stops the request.
+  before replay. The router can try another pinned owner during the
+  fetch, within the original deadline. Local scratch failure stops the
+  request. If the response fails during replay, discard it and issue a
+  fresh read.
 - A large upload is staged and authenticated before forwarding to the
   selected triple. The router requires all three exact
   acknowledgements. Every authority scratch replay verifies the full
@@ -82,9 +84,13 @@ transfer configuration at the limits described below.
   failed or disconnected upload can leave copies on some owners. Once the triple
   is healthy, check `QueryWriteStatus` or retry the immutable upload
   from offset zero.
-- Scratch is disposable. A cancelled waiter can skip queued work, while
-  an in-progress filesystem operation keeps its scratch and transfer
-  charge through completion.
+- Cancellation can skip queued file work. Running I/O retains its
+  scratch reservation and transfer permit until it returns. An owner
+  verification worker already waiting for the store lock retains its
+  storage slot and transfer permit until it can check cancellation after
+  acquiring the lock. If verification has begun, it can stop between
+  manifest entries or digest inputs, including repeated extents. The
+  owner opens a successful response after full verification.
 
 ## Reopen and verify
 
@@ -118,6 +124,9 @@ CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/
   --bin forge-service scratch_cancel
 ```
 
+See the [large-authority verification commands](VERIFICATION.md#large-object-authorities)
+for the interrupted owner write and both owner read cancellation regressions.
+
 ## Run the serial ceiling tests
 
 Use a disposable Linux guest with 3 GiB of RAM, four vCPUs and a fresh
@@ -148,14 +157,13 @@ writers on the data mount.
 The router has eight seconds per owner fetch within a 25-second read
 deadline. Its three serial upload replays share one 25-second
 post-staging deadline. Record timeout failures separately from
-out-of-space failures. Run each command from its pinned checkout with a
-fresh test image.
+out-of-space failures. Use these exact test names from the candidate
+checkout with a fresh test image. The historical results below retain
+their original source revisions.
 
 ```sh
-# Healthy ceiling check at 06df6b88
 CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test large_cluster large_cluster_accepts_exactly_128_mib -- --ignored --exact --test-threads=1
-# Owner-loss ceiling check at 21e2527c
 CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test large_cluster outage::exact_128_mib_read_recovers_from_owner_loss -- --ignored --exact --test-threads=1
 ```

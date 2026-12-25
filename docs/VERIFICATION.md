@@ -352,6 +352,12 @@ CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/
   --bin forge-service frontend::cluster::stream::replay_
 CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --bin forge-service scratch_cancel_skips_queued_replay_before_its_deadline
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --lib store::large_read::tests::interrupts_verification_within_repeated_extents -- --exact
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service bytestream::large::tests::cancelled_verification_waiting_on_store_lock_skips_payload_scan -- --exact
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_router_interruption interrupted_final_large_replica_cannot_ack_and_retry_restores_all_copies -- --exact
 ```
 
 Require startup refusal for incompatible roles, profiles, scratch leases and
@@ -359,6 +365,15 @@ owner identities. Check exact 16 MiB plus 37 byte readback through the router
 and on all three owners after strict restart. Exercise scratch exhaustion
 before owner I/O, cancellation and response framing, and reject action
 publication when a required large replica fails verification.
+
+The scan regression cancels during hashing after manifest validation and
+requires `Interrupted` without a reader. With cancellation disabled, its
+range read must still detect damage outside the range. The worker
+regression cancels after the worker enters but before it takes the store
+lock. It requires the worker to skip payload verification after the lock
+is released and return both permits. The interrupted-write fixture also
+checks scratch reuse, a strict missing status, and exact copies after
+retrying the original upload from offset zero.
 
 With router RAM enabled, the large-cluster fixture warms a small object,
 then verifies exact bytes above the 4 MiB RAM ceiling and above the
@@ -373,12 +388,15 @@ survivor. With all owners down, the large read must fail before
 exposing a stream while the small RAM hit still succeeds. Reopening
 the original owner store must restore verified large reads.
 
-For the ignored exact-limit case, use a private `TMPDIR` on an isolated ext4
-test volume with space for three copies, indexes and scratch.
+For the two ignored exact-limit cases, use a private `TMPDIR` on an
+isolated ext4 test volume with space for three copies, indexes and scratch.
+Run one at a time using the [serial ceiling procedure](LARGE_CLUSTER.md#run-the-serial-ceiling-tests).
 
 ```sh
 CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
-  --test large_cluster large_cluster_accepts_exactly_128_mib -- --ignored --exact
+  --test large_cluster large_cluster_accepts_exactly_128_mib -- --ignored --exact --test-threads=1
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster outage::exact_128_mib_read_recovers_from_owner_loss -- --ignored --exact --test-threads=1
 ```
 
 These checks cover a single physical failure domain. Follow the
