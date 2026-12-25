@@ -85,7 +85,7 @@ jobs:
           node ../../scripts/native-ram-admission.mjs target/debug/forge-service
           target/debug/examples/forge-verify native-health target/debug/forge-service
           node ../../scripts/native-capacity.mjs target/debug/forge-service
-          node ../../scripts/native-space.mjs target/debug/forge-service
+          target/debug/examples/forge-verify native-space target/debug/forge-service
           node ../../scripts/native-repair-status.mjs target/debug/forge-service
           node ../../scripts/native-estimate.mjs target/debug/forge-service
           node ../../scripts/native-matrix.mjs target/debug/forge-service

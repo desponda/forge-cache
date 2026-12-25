@@ -1,8 +1,10 @@
 //! Binary-driven startup and cluster diagnostic checks on disposable stores.
 mod config;
 mod health;
+mod rpc;
+mod space;
 
-use super::support::{self, TestRoot};
+use super::support::{self, Service, TestRoot};
 use std::{
     ffi::{OsStr, OsString},
     fs,
@@ -29,6 +31,10 @@ pub(super) fn run(subcommand: &str, args: impl Iterator<Item = OsString>) -> Res
     match subcommand {
         "native-config" => config::exercise(&fixture),
         "native-health" => health::exercise(&fixture),
+        "native-space" => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(space::exercise(&fixture)),
         _ => Err(format!("unexpected operator fixture {subcommand}").into()),
     }
 }
@@ -43,6 +49,14 @@ impl Fixture {
         let mut command = Command::new(&self.binary);
         command.env_clear().current_dir(self.root.path());
         command
+    }
+
+    fn start(&self, command: Command) -> Result<Service> {
+        let service = self.root.start(command, Duration::from_secs(10))?;
+        if service.ready.inventory.is_some() {
+            return Err("unexpected inventory listener".into());
+        }
+        Ok(service)
     }
 
     fn capture(&self, args: &[&OsStr], env: &[(&str, &str)], timeout: Duration) -> Result<Output> {
@@ -74,4 +88,13 @@ impl Output {
         }
         Ok(())
     }
+}
+
+async fn stop(mut service: Service) -> Result<()> {
+    let exit =
+        tokio::task::spawn_blocking(move || service.terminate(Duration::from_secs(5))).await??;
+    if !exit.status.success() {
+        return Err(format!("service did not exit cleanly: {exit:?}").into());
+    }
+    Ok(())
 }

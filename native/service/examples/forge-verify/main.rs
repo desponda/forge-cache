@@ -9,6 +9,11 @@ mod process;
 #[path = "../../tests/support/mod.rs"]
 mod support;
 #[cfg(target_os = "linux")]
+#[allow(dead_code, clippy::doc_lazy_continuation)]
+mod wire {
+    tonic::include_proto!("api");
+}
+#[cfg(target_os = "linux")]
 mod codec {
     pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
 }
@@ -19,7 +24,8 @@ const USAGE: &str = "Usage: forge-verify context [--check-only] [--root CHECKOUT
                      [--cargo EXECUTABLE] [--target TRIPLE] [--timeout SECONDS]\n       \
                      forge-verify native-cli FORGE_SERVICE\n       \
                      forge-verify native-config FORGE_SERVICE\n       \
-                     forge-verify native-health FORGE_SERVICE";
+                     forge-verify native-health FORGE_SERVICE\n       \
+                     forge-verify native-space FORGE_SERVICE";
 
 struct Options {
     root: PathBuf,
@@ -109,7 +115,7 @@ fn main() -> ExitCode {
             let result = Err("native-cli requires Linux".into());
             Some(result)
         }
-        Some(command @ ("native-config" | "native-health")) => {
+        Some(command @ ("native-config" | "native-health" | "native-space")) => {
             let command = command.to_owned();
             args.next();
             #[cfg(target_os = "linux")]
