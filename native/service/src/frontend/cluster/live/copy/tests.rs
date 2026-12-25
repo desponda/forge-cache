@@ -14,6 +14,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Streaming, codegen::BoxStream, transport::Server};
 
 const SIZE: usize = 2 * FRAME;
+const LARGE_SIZE: usize = OBJECT_LIMIT + 37;
 static DATA: [u8; SIZE] = [17; SIZE];
 const LIMIT: Duration = Duration::from_secs(2);
 
@@ -139,6 +140,7 @@ async fn paced_copy_admission_yields_to_an_already_queued_foreground_transfer() 
 
 #[derive(Default)]
 struct Peer {
+    large_id: Option<u8>,
     delay: Duration,
     present: AtomicBool,
     corrupt: AtomicBool,
@@ -149,12 +151,40 @@ struct Peer {
     write: Option<Semaphore>,
 }
 
+impl Peer {
+    fn size(&self) -> usize {
+        if self.large_id.is_some() {
+            LARGE_SIZE
+        } else {
+            SIZE
+        }
+    }
+
+    fn pin(&self) -> Option<hyper::header::HeaderValue> {
+        self.large_id
+            .map(|id| crate::incoming::large_member_pin(&crate::incoming::member_header(&[id; 32])))
+    }
+
+    fn verify_pin(
+        &self,
+        metadata: &tonic::metadata::MetadataMap,
+    ) -> std::result::Result<(), Status> {
+        if let Some(pin) = self.pin()
+            && metadata.get(REPLICA).map(|id| id.as_encoded_bytes()) != Some(pin.as_bytes())
+        {
+            return Err(Status::unavailable(crate::incoming::WRONG_MEMBER));
+        }
+        Ok(())
+    }
+}
+
 #[tonic::async_trait]
 impl ByteStream for Arc<Peer> {
     async fn read(
         &self,
-        _: Request<ReadRequest>,
+        request: Request<ReadRequest>,
     ) -> std::result::Result<Response<BoxStream<ReadResponse>>, Status> {
+        self.verify_pin(request.metadata())?;
         if self.reads.fetch_add(1, Relaxed) == 0
             && let Some(gate) = &self.first_read
         {
@@ -166,18 +196,18 @@ impl ByteStream for Arc<Peer> {
         if !self.present.load(Relaxed) {
             return Err(Status::not_found("fixture miss"));
         }
-        let mut tail = Bytes::from_static(&DATA[FRAME..]);
-        if self.corrupt.load(Relaxed) {
-            let mut wrong = tail.to_vec();
-            wrong[0] ^= 1;
-            tail = wrong.into();
-        }
-        let frames = [
-            Ok(ReadResponse {
-                data: Bytes::from_static(&DATA[..FRAME]),
-            }),
-            Ok(ReadResponse { data: tail }),
-        ];
+        let size = self.size();
+        let corrupt = self.corrupt.load(Relaxed);
+        let frames = (0..size).step_by(FRAME).map(move |offset| {
+            let len = (size - offset).min(FRAME);
+            let mut data = Bytes::from_static(&DATA[..len]);
+            if offset + len == size && corrupt {
+                let mut wrong = data.to_vec();
+                wrong[0] ^= 1;
+                data = wrong.into();
+            }
+            Ok(ReadResponse { data })
+        });
         Ok(Response::new(Box::pin(tokio_stream::iter(frames))))
     }
 
@@ -185,6 +215,7 @@ impl ByteStream for Arc<Peer> {
         &self,
         request: Request<Streaming<WriteRequest>>,
     ) -> std::result::Result<Response<WriteResponse>, Status> {
+        self.verify_pin(request.metadata())?;
         if self.writes.fetch_add(1, Relaxed) == 0
             && let Some(gate) = &self.first_write
         {
@@ -200,15 +231,17 @@ impl ByteStream for Arc<Peer> {
             sleep(self.delay).await;
         }
         let mut body = request.into_inner();
-        for offset in [0, FRAME] {
-            let expected_finish = offset == FRAME;
+        let size = self.size();
+        for offset in (0..size).step_by(FRAME) {
+            let len = (size - offset).min(FRAME);
+            let expected_finish = offset + len == size;
             let frame = body
                 .message()
                 .await?
                 .ok_or_else(|| Status::data_loss("short upload"))?;
             if frame.write_offset != offset as i64
                 || frame.finish_write != expected_finish
-                || frame.data != DATA[offset..offset + FRAME]
+                || frame.data != DATA[..len]
             {
                 return Err(Status::data_loss("wrong uploaded bytes or frame"));
             }
@@ -218,7 +251,7 @@ impl ByteStream for Arc<Peer> {
         }
         self.present.store(true, Relaxed);
         Ok(Response::new(WriteResponse {
-            committed_size: SIZE as i64,
+            committed_size: size as i64,
         }))
     }
 
@@ -236,10 +269,15 @@ struct Fixture {
     source: [Frontend; 3],
     targets: [Frontend; 3],
     peers: [Arc<Peer>; 3],
+    origin: Arc<Peer>,
 }
 
 impl Fixture {
     async fn new(peers: [Peer; 3]) -> Self {
+        Self::setup(peers, false).await
+    }
+
+    async fn setup(mut peers: [Peer; 3], large: bool) -> Self {
         async fn serve(servers: &mut JoinSet<()>, peer: Arc<Peer>) -> u16 {
             let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
                 .await
@@ -257,17 +295,25 @@ impl Fixture {
 
         let mut servers = JoinSet::new();
         let origin = Arc::new(Peer {
+            large_id: large.then_some(1),
             present: AtomicBool::new(true),
             ..Peer::default()
         });
-        let source = Frontend::new(
-            connect_owner(serve(&mut servers, origin).await).unwrap(),
+        let mut source = Frontend::new(
+            connect_owner(serve(&mut servers, origin.clone()).await).unwrap(),
             false,
         );
+        source.replica = origin.pin();
+        if large {
+            for (id, peer) in (2..=4).zip(&mut peers) {
+                peer.large_id = Some(id);
+            }
+        }
         let peers = peers.map(Arc::new);
         let mut targets = [source.clone(), source.clone(), source.clone()];
         for (target, peer) in targets.iter_mut().zip(&peers) {
             target.owner = connect_owner(serve(&mut servers, Arc::clone(peer)).await).unwrap();
+            target.replica = peer.pin();
         }
         Self {
             _servers: servers,
@@ -275,6 +321,7 @@ impl Fixture {
             source: [source.clone(), source.clone(), source],
             targets,
             peers,
+            origin,
         }
     }
 
@@ -291,12 +338,86 @@ impl Fixture {
         .await
     }
 
+    async fn copy_spooled(&self, lease: &SpoolLease) -> std::result::Result<u64, Status> {
+        let mut hash = Sha256::new();
+        for offset in (0..LARGE_SIZE).step_by(FRAME) {
+            hash.update(&DATA[..(LARGE_SIZE - offset).min(FRAME)]);
+        }
+        copy_large(
+            &self.source,
+            &self.targets,
+            hash.finalize().into(),
+            LARGE_SIZE as u64,
+            reserve_audit(&self.source[0].transfers).await?,
+            lease,
+            Some(&self.budget),
+        )
+        .await
+    }
+
     fn reads(&self) -> [usize; 3] {
         self.peers.each_ref().map(|peer| peer.reads.load(Relaxed))
     }
 
     fn writes(&self) -> [usize; 3] {
         self.peers.each_ref().map(|peer| peer.writes.load(Relaxed))
+    }
+}
+
+#[tokio::test]
+async fn spooled_copy_replays_only_missing_copies_and_verifies_each_readback() {
+    let dir = crate::cas_dir::Dir::new();
+    let lease = SpoolLease::open(&dir.0, 1, LARGE_SIZE as u64).unwrap();
+    let fixture = Fixture::setup(
+        [
+            Peer {
+                present: AtomicBool::new(true),
+                ..Peer::default()
+            },
+            Peer {
+                corrupt: AtomicBool::new(true),
+                ..Peer::default()
+            },
+            Peer::default(),
+        ],
+        true,
+    )
+    .await;
+    assert_eq!(
+        fixture.copy_spooled(&lease).await.unwrap_err().code(),
+        Code::DataLoss
+    );
+    assert_eq!(fixture.origin.reads.load(Relaxed), 1);
+    assert_eq!(fixture.reads(), [1, 2, 1]);
+    assert_eq!(fixture.writes(), [0, 1, 0]);
+
+    fixture.peers[1].corrupt.store(false, Relaxed);
+    assert_eq!(fixture.copy_spooled(&lease).await.unwrap(), 1);
+    assert_eq!(fixture.writes(), [0, 1, 1]);
+    assert_eq!(fixture.reads(), [2, 3, 3]);
+
+    // A complete destination triple is enough even with scratch exhausted.
+    let _busy = lease.create(LARGE_SIZE as u64).unwrap();
+    assert_eq!(fixture.copy_spooled(&lease).await.unwrap(), 0);
+    assert_eq!(fixture.origin.reads.load(Relaxed), 2);
+    assert_eq!(fixture.reads(), [3, 4, 4]);
+    assert_eq!(fixture.writes(), [0, 1, 1]);
+}
+
+#[tokio::test]
+async fn spooled_copy_rejects_profile_or_identity_mismatch_before_fetch_or_write() {
+    let dir = crate::cas_dir::Dir::new();
+    let lease = SpoolLease::open(&dir.0, 1, LARGE_SIZE as u64).unwrap();
+    let mut fixture = Fixture::setup(std::array::from_fn(|_| Peer::default()), true).await;
+    let wrong = crate::incoming::member_header(&[9; 32]);
+    for (pin, code) in [
+        (wrong.clone(), Code::FailedPrecondition),
+        (crate::incoming::large_member_pin(&wrong), Code::Unavailable),
+    ] {
+        fixture.targets[2].replica = Some(pin);
+        assert_eq!(fixture.copy_spooled(&lease).await.unwrap_err().code(), code);
+        assert_eq!(fixture.origin.reads.load(Relaxed), 0);
+        assert_eq!(fixture.writes(), [0; 3]);
     }
 }
 

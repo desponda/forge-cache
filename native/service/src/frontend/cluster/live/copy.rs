@@ -1,16 +1,18 @@
 //! Copy the forward closure of the source CAS while the live write fence holds.
 mod pacing;
 
-use super::super::{Cluster, Frontend, Placement, repair, stream, union};
+use super::super::{Cluster, Frontend, Placement, members, repair, stream, union};
 use crate::{
     api,
-    frontend::{CapabilitiesClient, stream::Upload},
+    frontend::{CapabilitiesClient, RequestChannel, spool_lease::SpoolLease, stream::Upload},
     incoming::REPLICA,
+    migration::Profile,
 };
+use forge_service::store::OBJECT_LIMIT;
 use std::{error::Error, sync::Arc, time::Duration};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 use tonic::{Code, Status};
 
@@ -19,6 +21,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const PAGE_ROWS: usize = 128;
 const PERMIT_WAIT: Duration = Duration::from_secs(2);
 const PERMIT_POLL: Duration = Duration::from_millis(25);
+const SPOOL_PEER_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub(super) struct CopyBudget {
     sibling: Arc<Semaphore>,
@@ -47,6 +50,42 @@ impl CopyBudget {
             reserve_upload(pool)
         }
     }
+
+    async fn upload_channel(
+        &self,
+        peer: &Frontend,
+        reserved: Option<OwnedSemaphorePermit>,
+        allow_last: bool,
+    ) -> std::result::Result<RequestChannel, Status> {
+        let pool = &peer.upload_bodies;
+        let slot = match reserved {
+            Some(slot) => slot,
+            None => {
+                wait_for_slot(
+                    || {
+                        if allow_last {
+                            self.common(pool, true)
+                        } else {
+                            None
+                        }
+                    },
+                    || self.common(pool, false),
+                    "live migration owner upload budget saturated",
+                )
+                .await?
+            }
+        };
+        let shared = Arc::ptr_eq(slot.semaphore(), pool);
+        let channel = peer.dispatch(slot)?;
+        if shared {
+            *self
+                .last
+                .lock()
+                .map_err(|_| Status::internal("growth upload unavailable"))? =
+                Arc::downgrade(&channel.permit);
+        }
+        Ok(channel)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -67,10 +106,14 @@ pub(super) async fn migrate(
     writers: &super::bridge::Writers,
     copy_budget: &CopyBudget,
 ) -> Result<Report> {
-    let new_group = validate_expansion(source, target)?;
+    let profile = copy_profile(source, target)?;
+    let new_group = validate_expansion(source, target, profile)?;
     let destinations = &target.shards[new_group];
     for peer in destinations {
-        check_identity(peer).await?;
+        match profile {
+            Profile::Standard => check_identity(peer).await?,
+            Profile::Large => members::check_large_pin(peer).await?,
+        }
     }
 
     let mut report = Report::default();
@@ -79,7 +122,7 @@ pub(super) async fn migrate(
     for (group, peers) in source.shards.iter().enumerate() {
         let mut cursor = None;
         loop {
-            let (rows, more) = union::live_page(peers, cursor, PAGE_ROWS).await?;
+            let (rows, more) = union::live_profile_page(peers, cursor, PAGE_ROWS, profile).await?;
             let last = rows.last().map(|&(key, _)| key);
             for (key, size) in rows {
                 add(&mut report.scanned, 1)?;
@@ -92,19 +135,34 @@ pub(super) async fn migrate(
                     // No payload or transfer slot is held while yielding.
                     tokio::time::sleep_until(until).await;
                 }
-                let permit = pacer
-                    .admit(size, reserve(&source.transport().transfers))
-                    .await?;
-                let writes = copy_object(
-                    peers,
-                    destinations,
-                    key,
-                    size,
-                    permit,
-                    target.local_verify,
-                    Some(copy_budget),
-                )
-                .await?;
+                let slots = &source.transport().transfers;
+                let writes = if let Some(lease) = spool_for(source, profile, size)? {
+                    // Large transfers can occupy a slot over several RPCs.
+                    // Leave foreground capacity even at the end of the wait.
+                    let permit = pacer.admit(size, reserve_audit(slots)).await?;
+                    copy_large(
+                        peers,
+                        destinations,
+                        key,
+                        size,
+                        permit,
+                        lease,
+                        Some(copy_budget),
+                    )
+                    .await?
+                } else {
+                    let permit = pacer.admit(size, reserve(slots)).await?;
+                    copy_object(
+                        peers,
+                        destinations,
+                        key,
+                        size,
+                        permit,
+                        target.local_verify,
+                        Some(copy_budget),
+                    )
+                    .await?
+                };
                 add(&mut report.moved, 1)?;
                 add(&mut report.bytes, size)?;
                 add(&mut report.writes, writes)?;
@@ -130,6 +188,53 @@ fn moves(source: &Placement, target: &Placement, group: usize, key: &Key) -> boo
     source.route(key) == group && target.route(key) == source.weights().len()
 }
 
+fn copy_profile(source: &Cluster, target: &Cluster) -> std::result::Result<Profile, Status> {
+    match (&source.spool, &target.spool) {
+        (None, None) => Ok(Profile::Standard),
+        (Some(_), Some(_))
+            if [source, target].iter().all(|route| {
+                !route.tolerate_one && !route.local_verify && !route.early_fallback
+            }) =>
+        {
+            source.local_actions()?;
+            target.local_actions()?;
+            Ok(Profile::Large)
+        }
+        _ => Err(Status::failed_precondition(
+            "large migration requires a matching strict streaming profile",
+        )),
+    }
+}
+
+fn spool_for(
+    source: &Cluster,
+    profile: Profile,
+    size: u64,
+) -> std::result::Result<Option<&SpoolLease>, Status> {
+    if size > profile.object_limit() {
+        return Err(Status::data_loss(
+            "live migration object exceeds owner limit",
+        ));
+    }
+    Ok(source.spool.as_ref().filter(|_| size > OBJECT_LIMIT as u64))
+}
+
+fn owner_id(peer: &Frontend, profile: Profile) -> std::result::Result<Key, Status> {
+    let invalid =
+        || Status::failed_precondition("live migration requires a profile-bound owner pin");
+    let pin = peer.replica.as_ref().ok_or_else(invalid)?;
+    let pin = pin.to_str().map_err(|_| invalid())?;
+    let raw = match profile {
+        Profile::Standard => pin,
+        Profile::Large => pin.strip_prefix("large-v1.").ok_or_else(invalid)?,
+    };
+    let id = crate::parse_hash(raw).map_err(|_| invalid())?;
+    if id == [0; 32] {
+        return Err(invalid());
+    }
+    Ok(id)
+}
+
 fn validate_placement(source: &Placement, target: &Placement) -> Result<()> {
     let (weight, prefix) = target
         .weights()
@@ -141,7 +246,7 @@ fn validate_placement(source: &Placement, target: &Placement) -> Result<()> {
     Ok(())
 }
 
-fn validate_expansion(source: &Cluster, target: &Cluster) -> Result<usize> {
+fn validate_expansion(source: &Cluster, target: &Cluster, profile: Profile) -> Result<usize> {
     validate_placement(&source.placement, &target.placement)?;
     let new_group = source.shards.len();
     if new_group != source.placement.weights().len()
@@ -164,8 +269,8 @@ fn validate_expansion(source: &Cluster, target: &Cluster) -> Result<usize> {
                     return Err("live migration changed an existing owner or its budgets".into());
                 }
             }
-            let id = crate::parse_hash(pin.to_str()?)?;
-            if id == [0; 32] || ids.contains(&id) || !shared_pools(pools, peer) {
+            let id = owner_id(peer, profile)?;
+            if ids.contains(&id) || !shared_pools(pools, peer) {
                 return Err("live migration requires distinct owners and shared budgets".into());
             }
             ids.push(id);
@@ -258,6 +363,22 @@ pub(in crate::frontend::cluster) async fn stage_output(
     if origin == dest {
         return Ok(());
     }
+    let profile = copy_profile(source, target)?;
+    if matches!(profile, Profile::Large)
+        && let Some(lease) = spool_for(source, profile, size)?
+    {
+        return copy_large(
+            &source.shards[origin],
+            &target.shards[dest],
+            key,
+            size,
+            source.stream_permit().await?,
+            lease,
+            None,
+        )
+        .await
+        .map(|_| ());
+    }
     // Most new outputs were just written to both placements. Avoid
     // materializing them again unless a target reports a real miss.
     match target.verify_dependency(key, size, true).await {
@@ -282,6 +403,73 @@ pub(in crate::frontend::cluster) async fn stage_output(
     )
     .await?;
     Ok(())
+}
+
+async fn copy_large(
+    sources: &[Frontend; 3],
+    destinations: &[Frontend; 3],
+    key: Key,
+    size: u64,
+    permit: OwnedSemaphorePermit,
+    lease: &SpoolLease,
+    copy_budget: Option<&CopyBudget>,
+) -> std::result::Result<u64, Status> {
+    // Large owners compare this typed pin before dispatch, including on a
+    // miss. A standard pin cannot authorize any part of a large-object copy.
+    for peer in sources.iter().chain(destinations) {
+        owner_id(peer, Profile::Large)?;
+    }
+    let missing = destination_misses(destinations, key, size, false, false).await?;
+    if !missing.contains(&true) {
+        return Ok(0);
+    }
+
+    let transfer = Arc::new(permit);
+    let mut sealed = None;
+    for peer in sources {
+        match stream::replay_fetch::fetch(
+            peer,
+            key,
+            size,
+            lease,
+            transfer.clone(),
+            Instant::now() + SPOOL_PEER_TIMEOUT,
+        )
+        .await
+        {
+            Ok(file) => {
+                sealed = Some(file);
+                break;
+            }
+            Err(error) if error.code() == Code::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let spool =
+        sealed.ok_or_else(|| Status::data_loss("large migration object missing at source"))?;
+    let name = format!("uploads/growth/{}", stream::blob_name(key, size));
+    let mut writes = 0;
+    for (peer, absent) in destinations.iter().zip(missing) {
+        if !absent {
+            continue;
+        }
+        let channel = if let Some(budget) = copy_budget {
+            budget.upload_channel(peer, None, false).await?
+        } else {
+            peer.request_channel(&peer.upload_bodies, "owner upload queue full")?
+        };
+        stream::replay_upload::send(
+            channel,
+            &name,
+            spool.clone(),
+            transfer.clone(),
+            Instant::now() + SPOOL_PEER_TIMEOUT,
+        )
+        .await?;
+        stream::check_peer(peer, key, size, false).await?;
+        writes += 1;
+    }
+    Ok(writes)
 }
 
 async fn copy_object(
@@ -322,13 +510,13 @@ async fn copy_object(
     let uploads = &destinations[0].upload_bodies;
     let background = copy_budget.is_some();
     // Finish all three checks before dispatching any write.
-    let missing = each_destination(background && has_room(checks, 3), |member| async move {
-        match stream::check_peer(&destinations[member], key, size, local_verify).await {
-            Ok(()) => Ok(false),
-            Err(error) if error.code() == Code::NotFound => Ok(true),
-            Err(error) => Err(error),
-        }
-    })
+    let missing = destination_misses(
+        destinations,
+        key,
+        size,
+        local_verify,
+        background && has_room(checks, 3),
+    )
     .await?;
     let count = missing.iter().filter(|&&absent| absent).count();
     if count == 0 {
@@ -342,31 +530,12 @@ async fn copy_object(
         let peer = &destinations[member];
         let name = format!("uploads/growth/{}", stream::blob_name(key, size));
         if let Some(budget) = copy_budget {
-            let slot = match reserved {
-                Some(slot) => slot,
-                None => {
-                    wait_for_slot(
-                        || budget.common(uploads, true),
-                        || budget.common(uploads, false),
-                        "live migration owner upload budget saturated",
-                    )
-                    .await?
-                }
-            };
-            let shared = Arc::ptr_eq(slot.semaphore(), uploads);
-            let channel = peer.dispatch(slot)?;
-            if shared {
-                *budget
-                    .last
-                    .lock()
-                    .map_err(|_| Status::internal("growth upload unavailable"))? =
-                    Arc::downgrade(&channel.permit);
-            }
+            let channel = budget.upload_channel(peer, reserved, true).await?;
             stream::write_channel(
                 channel,
                 name,
                 &payload,
-                tokio::time::Instant::now() + stream::PEER_TIMEOUT,
+                Instant::now() + stream::PEER_TIMEOUT,
             )
             .await?;
         } else {
@@ -395,6 +564,23 @@ async fn copy_object(
         replicate(member, None).await?;
     }
     Ok(count as u64)
+}
+
+async fn destination_misses(
+    destinations: &[Frontend; 3],
+    key: Key,
+    size: u64,
+    local_verify: bool,
+    parallel: bool,
+) -> std::result::Result<[bool; 3], Status> {
+    each_destination(parallel, |member| async move {
+        match stream::check_peer(&destinations[member], key, size, local_verify).await {
+            Ok(()) => Ok(false),
+            Err(error) if error.code() == Code::NotFound => Ok(true),
+            Err(error) => Err(error),
+        }
+    })
+    .await
 }
 
 fn reserve_upload(pool: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
