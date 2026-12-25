@@ -167,18 +167,7 @@ wait_health() (
         sleep 1
     done
 )
-debt() (
-    label=$1
-    router_exec 8 forge-service repair-status /data >"$out/$label.debt.json" || exit 1
-    # The versioned verifier checks both the top-level and group totals.
-    entries=$(awk -F '"entries"[[:space:]]*:[[:space:]]*' 'NF > 1 {
-        value=$2; sub(/[^0-9].*$/, "", value)
-        if (value ~ /^(0|[1-9][0-9]*)$/ && length(value) <= 3) print value
-        exit
-    }' "$out/$label.debt.json")
-    [ -n "$entries" ] && validate debt 1 "$entries" <"$out/$label.debt.json" || exit 1
-    printf '%s\n' "$entries"
-)
+. "$fixture/status.sh"
 load() {
     operation=$1 start=$2 count=$3 label=$4
     router_exec 8 /usr/local/bin/guest-load "$operation" 19000 "$start" "$count" >"$out/$label.load.json"
@@ -241,7 +230,7 @@ peer2=$(identity forge-owner2-0 initial)
 event "initial-router $old_router"
 event "initial-owner $old_owner"
 wait_health initial full
-[ "$(debt initial)" = 0 ] || fail 'Unexpected initial debt'
+expect_debt initial 0
 load seed 0 32 initial-seed
 
 start_traffic overlap 1024 90
@@ -280,12 +269,12 @@ scale_up "$router"
 new_router=$(identity "$router-0" restarted)
 replaced "$old_router" "$new_router" "$router-0" restarted
 wait_health restarted one_unavailable
-[ "$(debt restarted)" = "$owed" ] || fail 'Repair debt changed across cold router restart'
+expect_debt restarted "$owed"
 event "intentional-router-gap-end $new_router"
 load verify 0 32 restarted-seeds
 verify_ledger restarted
 absent "$owner" || fail 'Owner returned before the cold ledger verification'
-[ "$(debt cold-verified)" = "$owed" ] || fail 'Debt changed during cold verification'
+expect_debt cold-verified "$owed"
 same_containers cold-verified restarted "$router-0"
 same_containers cold-verified initial forge-owner1-0 forge-owner2-0
 event "verified-while-owner-absent count=$acked debt=$owed"
@@ -306,7 +295,7 @@ start_traffic resumed 2048 30
 witness 0 resumed
 finish_traffic 0
 health final full
-[ "$(debt final)" = 0 ]
+expect_debt final 0
 [ "$(identity "$router-0" final)" = "$new_router" ]
 [ "$(identity "$owner-0" final)" = "$new_owner" ]
 [ "$(identity forge-owner1-0 final)" = "$peer1" ]
