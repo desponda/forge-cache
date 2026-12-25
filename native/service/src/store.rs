@@ -574,10 +574,11 @@ impl Store {
             });
             let mut admitted = HashSet::new();
             let mut verified = HashSet::new();
+            let mut checked_existing = None::<HashSet<(Key, u64)>>;
             let mut missing = Vec::new();
             let mut seen = HashSet::new();
             let mut manifest = Vec::new();
-            'items: for item in items {
+            'items: for (index, item) in items.iter().enumerate() {
                 let (key, data) = item.object();
                 #[cfg(test)]
                 let valid = item.valid_measured(&self.input_work);
@@ -590,12 +591,28 @@ impl Store {
                     )));
                     continue;
                 }
-                if data.is_empty() || admitted.contains(&key) {
+                let object = (key, data.len() as u64);
+                if data.is_empty()
+                    || admitted.contains(&key)
+                    || checked_existing
+                        .as_ref()
+                        .is_some_and(|checked| checked.contains(&object))
+                {
                     results.push(Ok(()));
                     continue;
                 }
                 if objects.get(&key).map_err(Error::other)?.is_some() {
-                    self.get(key, data.len() as u64)?.ok_or_else(corrupt)?;
+                    #[cfg(test)]
+                    self.record_existing_read();
+                    self.get(object.0, object.1)?.ok_or_else(corrupt)?;
+                    // This transaction has exclusive Store access and only
+                    // appends payload after the loop. Record a proof after a
+                    // successful read, and only if more inputs can reuse it.
+                    if index + 1 < items.len() {
+                        checked_existing
+                            .get_or_insert_with(HashSet::new)
+                            .insert(object);
+                    }
                     results.push(Ok(()));
                     continue;
                 }

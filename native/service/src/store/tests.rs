@@ -1055,6 +1055,9 @@ mod post_payload_index;
 #[path = "tests/refill_work.rs"]
 mod refill_work;
 
+#[path = "tests/repeated_items.rs"]
+mod repeated_items;
+
 #[path = "tests/pressure.rs"]
 mod pressure;
 
