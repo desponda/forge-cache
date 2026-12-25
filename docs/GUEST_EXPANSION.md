@@ -12,8 +12,8 @@ and launcher version for a repeat, since the saved logs omit those versions.
 ## Prepare the isolated lab
 
 Reuse the [guest disk lab](GUEST_DISKS.md) with seven guests and already
-mounted, disposable volumes at `/data`. Keep link, port, guest and volume
-assignments fixed across phases. Use the first six owner links from the
+mounted, disposable volumes at `/data`. Record the link, port, guest and
+volume assignments and keep them fixed across phases. Use the first six owner links from the
 [guest scale lab](GUEST_SCALE.md). The router client listener is
 `127.0.0.1:19000`. The original group uses ports 19101–19103 and the
 incoming group 19104–19106. Router and owner addresses are
@@ -85,15 +85,20 @@ there is no per-RPC proof of overlap with an individual copy operation.
 
 ## Reopen and audit each replica
 
-Reboot all seven guests with their preserved volumes. Use
-`FORGE_REQUIRE_EXISTING_STORE=1` on the six owners and on
-`forge-service guest-router /data/actions 2`. Keep the same ports, owner prefill setting and router parallel setting. Require generation 2 and full guest health, then run
-`guest-load verify 19000 0 640` without seeding or repairing anything.
+Reboot all seven guests with their preserved volumes. Before opening each
+store, check its mounted volume against the recorded guest-to-volume
+assignment. Use `FORGE_REQUIRE_EXISTING_STORE=1` on the six owners and on
+`forge-service guest-router /data/actions 2` to refuse missing store
+state. A different initialized volume can satisfy the startup check.
+Keep the same ports, owner prefill setting and router parallel setting.
+Require generation 2 and full guest health, then run
+`guest-load verify 19000 0 640`. Issue no seed or repair commands.
 Check that the captured boot IDs changed and that all guests exited
 successfully.
 
 For the direct audit, use another fresh boot of the same volume set after
-the services have stopped cleanly. Leave the router service stopped.
+the services have stopped cleanly. Check the mounted volume assignments
+again and leave the router service stopped.
 Start only `FORGE_REQUIRE_EXISTING_STORE=1 forge-service /data/store 19090`
 on each owner to read its own volume through guest loopback. Run these
 checks on every member of the indicated group:
@@ -112,20 +117,23 @@ copies moved to the incoming group. This audit bypasses router fallback.
 ## Recorded evidence
 
 Each blob is 128 KiB and a full 16-item batch carries 2 MiB. The initial
-seed acknowledged 512 blobs in
-3,063.91 ms and verified them in 580.83 ms. The router's monotonic
-markers put first observed destination growth 0.20 s after the growth
-launch marker, exact foreground readback complete at 1.07 s, and
-publication observed at 15.18 s. The first complete post-publication
+seed (`guest-load-scale-v1`) acknowledged 512 blobs in 3,063.91 ms.
+The serial readback (`guest-load-v1`) verified them in 580.83 ms. The
+router's monotonic markers put first observed destination growth 0.20 s
+after the growth launch marker, exact foreground readback complete at
+1.07 s, and publication observed at 15.18 s. The first complete post-publication
 routed verification finished at 16.43 s from the launch mark. The marks
 have 0.01 s resolution and include the runner work between checkpoints.
-Foreground elapsed and RPC latency are from the client reports.
+The client reports time each command separately. Scale elapsed time
+includes lane connections. Serial elapsed time begins after the
+connection is established. Both include batch preparation and response
+validation. RPC latency covers the individual client call.
 
-| Foreground work | Blobs | RPCs | Elapsed | Observed RPC p99 |
-| --- | ---: | ---: | ---: | ---: |
-| Two-client verified reads | 128 | 8 | 109.66 ms | 25.25 ms |
-| Acknowledged writes | 64 | 4 | 785.95 ms | 198.36 ms |
-| Exact write readback | 64 | 4 | 77.23 ms | 15.34 ms |
+| Foreground work | Workload | Blobs | RPCs | Client elapsed | Observed RPC p99 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Two-client verified reads | `guest-load-scale-v1` | 128 | 8 | 109.66 ms | 25.25 ms |
+| Acknowledged writes | `guest-load-scale-v1` | 64 | 4 | 785.95 ms | 198.36 ms |
+| Exact write readback | `guest-load-v1` | 64 | 4 | 77.23 ms | 15.34 ms |
 
 Each p99 above is the highest observed RPC latency in its small sample.
 The grow command reported 562 scanned rows, 295 moving rows,
@@ -142,17 +150,18 @@ same range in 810.04 ms.
 | Original group | 576 | 32 | 32 |
 | Incoming group | 304 | 32 | 304 |
 
-The final routed distribution was 304/336. The six direct checks
-verified 2,832 copies totaling 371,195,904 bytes, including 912
+The final routed distribution was 304/336. The direct audits on six
+owners verified 2,832 copies totaling 371,195,904 bytes, including 912
 historical copies on the original group. They also verified 1,008
 expected absences. Use the partial-group report's `verifiedBytes`
 field for successful payload. Its `totalBytes` includes requested misses.
 
 The expansion phase recorded 437,551,104 guest-block write bytes and
 3,054 flushes across the six owners. Their process write counters
-totaled 413,982,720 bytes. The cold direct audit recorded 371,216,384
-guest-block read bytes across the owners and no guest-block writes
-during that sampled interval. These virtual-device counters bracket
+totaled 413,982,720 bytes. The direct audit on the separate
+reboot recorded 371,216,384 guest-block read bytes across the owners and
+no guest-block writes during that sampled interval. The saved evidence
+does not establish cache state. These virtual-device counters bracket
 guest workload phases after the initial process start and end before
 service shutdown. Process counters are separately attributed by Linux.
 The expansion owner samples include seed, growth and later writes.

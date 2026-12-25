@@ -75,8 +75,13 @@ object with all of these fields.
 A fresh guest trial needs a new router boot for each topology. All
 passes of one topology within a trial use the same boot. Capture health
 before the four passes and retain the complete log, supervision results
-and host bridge counters. The checker validates the bundle's internal
-consistency and depends on the runner to capture provenance accurately.
+and host bridge counters. Store startup, the initial seed and its
+readback, and the health check are outside the timed read passes. Each
+`guest-load-scale-v1` pass measures wall time from before the lanes open
+their connections through batch preparation, exact verification and lane
+completion. The RPC percentiles measure the individual client calls and
+exclude fixture generation and response validation. The checker validates
+the bundle's internal consistency and relies on the runner for provenance.
 Cost-linked passes also require the same ordered owner boot IDs within
 each trial and topology. Standalone evidence, including legacy logs
 without linked costs, verifies router boot continuity only.
@@ -90,14 +95,15 @@ Supply additional evidence for more matched pairs in any order. Run
 pass 1 in a separate summary from passes 2 through 4. The
 `guest-summary-v2` result lists matched trial and pass numbers, build
 fingerprints, paired throughput ratios and observed RPC p99. Bare
-`guest-load-scale-v1` reports lack trial and topology evidence. To include matching cost
-evidence, pass three `guest-cost` outputs as described below. Summarize
-cost-linked outputs separately from standalone scale records.
+`guest-load-scale-v1` reports lack trial and topology evidence. To
+summarize scale records carried in cost documents, pass three
+`guest-cost` outputs as described below. Summarize those outputs
+separately from standalone scale records.
 
 ## Guest protocol
 
-Use one router and 3, 6 or 12 isolated owner guests. Keep each ext4 volume
-and link assigned to the same guest across boots. Use consecutive owner
+Use one router and 3, 6 or 12 isolated owner guests. Record each guest
+assignment and keep its ext4 volume and link fixed across boots. Use consecutive owner
 ports from 19101, with link index `n = PORT - 19101`. The owner address is
 `192.0.2.(2+4n)/30` and the router address on that link is
 `192.0.2.(1+4n)/30`. Use a supervised process and a bounded readiness
@@ -125,7 +131,11 @@ wait for every owner and for the router.
    separately. Retain exit statuses, bridge counters and timing failures.
 
 The recorded runner did not use the strict reopen flag for this fixed
-scale sweep. The current procedure enables it to catch wrong mounts.
+scale sweep. The current procedure enables it to refuse missing store
+state. Before each reopen, compare the mounted volume against the
+recorded guest-to-volume assignment. A different initialized volume can
+satisfy the startup check. Use the router's membership checks and the
+separate exact-byte audit to verify the serving layout and corpus.
 
 For the original VM runner, set `LAB_ROOT` to a fresh copy of the host
 lab bundle and run its `compare.sh` from that directory. The script uses fixed output
@@ -306,10 +316,16 @@ in the measured seed intervals.
 ## Phase cost verifier
 
 Use `guest-cost` for new phase-resolved measurements. Establish phase
-boundaries in the runner and synchronize them across guests. Keep the
-per-guest raw snapshots and boot IDs. For each device, run
-`disk-deltas BEFORE AFTER 0` on same-device, same-boot block-stat
-snapshots and put its entire JSON result under `disk`. The zero divisor
+boundaries in the runner and coordinate them across guests. For a hit
+pass, finish readiness and health checks before capturing the start
+snapshots, then capture the end snapshots after the verify workload
+completes. Record the trial, topology, pass, and the runner's start and
+end markers with the raw block, network and process snapshots and each
+guest's boot ID. Include any sync or collection overhead in the recorded
+interval and keep that interval separate from the client's elapsed time.
+For each device, run `disk-deltas BEFORE AFTER 0` on same-device,
+same-boot block-stat snapshots and put its entire JSON result under
+`disk`. The zero divisor
 leaves logical input accounting to the verifier. Capture process
 snapshots with `guest-usage PID` before and after, then run
 `guest-usage BEFORE AFTER` to compute the process delta. Reconciliation
@@ -353,11 +369,13 @@ The summary rechecks the load range and each guest's usage against the
 boot ID retained in the cost output. Regenerate older linked outputs
 that omit those IDs. Both readers reject RPC percentiles that require
 more time than the declared client lanes could have supplied.
-The summary compares throughput and RPC latency from the linked pass.
-Use the cost report itself for per-phase block, network and process
-accounting. A structurally valid report cannot establish provenance on
-its own if the capture runner substitutes both a counter record and its
-declared identity.
+`costLinked: true` records that the scale evidence came from a cost
+document and passed these consistency checks. The summary compares
+throughput and RPC latency from the embedded client report. Counters
+from another pass on the same boot can satisfy the same checks, and
+block and network deltas carry no interval identity. Use the cost report
+for per-phase accounting only when the runner's retained snapshots and
+markers identify the measured interval for that pass.
 
 The verifier rejects overlapping seed ranges and verifies that reads
 cover previously acknowledged ranges. In a mixed phase include a
