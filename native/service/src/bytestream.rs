@@ -6,7 +6,6 @@ use crate::wire::google::bytestream::{
 use crate::{Cache, api, parse, storage_error};
 use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
 use prost::bytes::Bytes;
-use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Request, Response, Status, Streaming, codegen::BoxStream};
@@ -15,8 +14,7 @@ mod large;
 mod staging;
 mod timed;
 
-#[cfg(test)]
-mod replay;
+pub(crate) mod replay;
 pub(crate) use staging::Budget;
 pub(crate) use timed::timed;
 
@@ -118,11 +116,6 @@ pub(crate) async fn router_upload(
     else {
         return Err(Status::internal("unexpected owner upload"));
     };
-    if let RouterUpload::Buffered(key, _, bytes) = &upload
-        && <[u8; 32]>::from(Sha256::digest(bytes)) != *key
-    {
-        return Err(Status::invalid_argument("upload digest mismatch"));
-    }
     Ok(upload)
 }
 

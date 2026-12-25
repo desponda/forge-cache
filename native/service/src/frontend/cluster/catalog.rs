@@ -202,6 +202,7 @@ fn base_router(catalog: Arc<Catalog>) -> Result<Cluster, Box<dyn Error>> {
         tolerate_one: config.two_copy,
         early_fallback: false,
         local_verify: catalog.local_verify,
+        spool: None,
         proofs: Arc::default(),
         waves: None,
         rotation: Arc::new(rotation::Rotation::new(peers.len())),

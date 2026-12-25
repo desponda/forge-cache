@@ -20,6 +20,7 @@ const UPDATE_ACTION: &str = "/build.bazel.remote.execution.v2.ActionCache/Update
 #[derive(Clone)]
 pub(crate) struct AdmissionLayer {
     replica: Option<HeaderValue>,
+    advertise: &'static str,
     follower_pin: Option<HeaderValue>,
     action_pin: Option<tokio::sync::watch::Sender<HeaderValue>>,
     unary: Arc<Semaphore>,
@@ -36,11 +37,17 @@ impl AdmissionLayer {
     pub(crate) fn new(replica: Option<HeaderValue>) -> Self {
         Self {
             replica,
+            advertise: super::REPLICA,
             action_pin: None,
             follower_pin: None,
             unary: Arc::new(Semaphore::new(8)),
             reads: Arc::new(Semaphore::new(8)),
         }
+    }
+
+    pub(crate) fn for_large_owner(mut self) -> Self {
+        self.advertise = super::LARGE_REPLICA;
+        self
     }
 
     pub(crate) fn with_follower_pin(mut self, pin: Option<HeaderValue>) -> Self {
@@ -136,15 +143,18 @@ where
         let identity = if request.uri().path()
             == "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities"
         {
-            self.limits.replica.clone()
+            self.limits
+                .replica
+                .clone()
+                .map(|pin| (self.limits.advertise, pin))
         } else {
             None
         };
         let call = self.inner.call(request);
         Box::pin(async move {
             let mut response = call.await?;
-            if let Some(id) = identity {
-                response.headers_mut().insert(super::REPLICA, id);
+            if let Some((header, id)) = identity {
+                response.headers_mut().insert(header, id);
             }
             let permit = Arc::new(permit);
             if let Some(peer) = peer {

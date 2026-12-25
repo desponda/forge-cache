@@ -404,6 +404,11 @@ fn existing_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
+    if std::env::var_os("FORGE_CLUSTER_SPOOL_DIR").is_some()
+        && args.get(1).is_none_or(|command| command != "cluster")
+    {
+        return Err("FORGE_CLUSTER_SPOOL_DIR requires the explicit cluster command".into());
+    }
     #[cfg(feature = "guest-lab")]
     let args = {
         let mut args = args;
@@ -810,9 +815,12 @@ async fn serve_owner(
         Backend::Retaining(db, _) => Some(db.monitor()),
     };
     let mut cache = Cache::new(store);
-    // Retain the persisted identity for strict volume reopen but do not
-    // allow a 16 MiB cluster to enroll this owner as a storage replica.
-    let replica = replica.filter(|_| staging.is_none());
+    let admission = incoming::AdmissionLayer::new(replica.clone());
+    let admission = if staging.is_some() {
+        admission.for_large_owner()
+    } else {
+        admission
+    };
     cache.staging = staging;
     let address = listener.local_addr()?;
     if let Some(value) = inventory_port {
@@ -849,13 +857,7 @@ async fn serve_owner(
             .filter(|_| local_verify)
             .map(|id| local_verify::Verifier::new(cache.clone(), id.clone())),
     };
-    let server = serve(
-        shutdown,
-        listener,
-        cache,
-        incoming::AdmissionLayer::new(replica),
-        Some(services),
-    );
+    let server = serve(shutdown, listener, cache, admission, Some(services));
     // A listening socket would keep passing TCP readiness on an unusable index.
     tokio::select! {
         result = server => result,

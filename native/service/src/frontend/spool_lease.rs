@@ -41,6 +41,8 @@ pub(crate) struct SpoolWriter {
     len: u64,
     written: u64,
     hash: Sha256,
+    block: Sha256,
+    proofs: Vec<[u8; 32]>,
 }
 
 /// Immutable read-only spool. Keep this in an Arc for independent replayers.
@@ -49,6 +51,7 @@ pub(crate) struct SpoolFile {
     file: File,
     _reservation: Reservation,
     len: u64,
+    proofs: Vec<[u8; 32]>,
 }
 
 struct Reservation {
@@ -130,6 +133,8 @@ impl SpoolLease {
             len,
             written: 0,
             hash: Sha256::new(),
+            block: Sha256::new(),
+            proofs: Vec::with_capacity(len.div_ceil(READ_WINDOW as u64) as usize),
         })
     }
 }
@@ -147,7 +152,20 @@ impl SpoolWriter {
             .ok_or_else(|| invalid("spool exceeds declared length"))?;
         self.file.write_all(bytes)?;
         self.hash.update(bytes);
-        self.written = end;
+        // Input frame boundaries are arbitrary. Authenticate file-aligned
+        // windows against the incoming stream, never against a disk reread.
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let remaining = READ_WINDOW - (self.written % READ_WINDOW as u64) as usize;
+            let (part, tail) = rest.split_at(rest.len().min(remaining));
+            self.block.update(part);
+            self.written += part.len() as u64;
+            if part.len() == remaining || self.written == self.len {
+                self.proofs.push(self.block.finalize_reset().into());
+            }
+            rest = tail;
+        }
+        debug_assert_eq!(self.written, end);
         Ok(self)
     }
 
@@ -179,6 +197,7 @@ impl SpoolWriter {
             file: reader,
             _reservation: reservation,
             len,
+            proofs: self.proofs,
         }))
     }
 }
@@ -196,24 +215,42 @@ impl SpoolFile {
         if buffer.is_empty() || offset == self.len {
             return Ok(0);
         }
-        let available = self.len - offset;
-        let wanted = buffer
-            .len()
-            .min(usize::try_from(available).unwrap_or(usize::MAX))
-            .min(READ_WINDOW);
-        loop {
-            match self.file.read_at(&mut buffer[..wanted], offset) {
-                Ok(0) => {
-                    return Err(io::Error::new(
+        let index = offset / READ_WINDOW as u64;
+        let start = index * READ_WINDOW as u64;
+        let size = (self.len - start).min(READ_WINDOW as u64) as usize;
+        let skip = (offset - start) as usize;
+        let count = buffer.len().min(size - skip);
+        let expected = self
+            .proofs
+            .get(index as usize)
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "missing spool proof"))?;
+        let check = |bytes: &mut [u8]| -> io::Result<()> {
+            self.file.read_exact_at(bytes, start).map_err(|error| {
+                if error.kind() == ErrorKind::UnexpectedEof {
+                    io::Error::new(
                         ErrorKind::UnexpectedEof,
                         "spool truncated before sealed length",
-                    ));
+                    )
+                } else {
+                    error
                 }
-                Ok(read) => return Ok(read),
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
+            })?;
+            if <[u8; 32]>::from(Sha256::digest(bytes)) != *expected {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "changed spool block",
+                ));
             }
+            Ok(())
+        };
+        if count == size {
+            check(&mut buffer[..size])?;
+        } else {
+            let mut block = vec![0; size];
+            check(&mut block)?;
+            buffer[..count].copy_from_slice(&block[skip..skip + count]);
         }
+        Ok(count)
     }
 }
 
@@ -436,6 +473,40 @@ mod tests {
             .seal(digest(b"12345678"))
             .unwrap();
         assert_eq!(full.len(), 8);
+    }
+
+    #[test]
+    fn same_length_damage_is_detected_before_replaying_even_a_short_range() {
+        let dir = Dir::new();
+        let data: Vec<_> = (0..READ_WINDOW * 2 + 5).map(|n| (n % 251) as u8).collect();
+        let len = data.len() as u64;
+        let lease = SpoolLease::open(&dir.0, 1, len).unwrap();
+        let mut writer = lease.create(len).unwrap();
+        let mut offset = 0;
+        for bytes in data.chunks(37_001) {
+            writer = writer.append(offset, bytes).unwrap();
+            offset += bytes.len() as u64;
+        }
+        let sealed = writer.seal(digest(&data)).unwrap();
+        let disk = std::fs::OpenOptions::new()
+            .write(true)
+            .open(format!("/proc/self/fd/{}", sealed.file.as_raw_fd()))
+            .unwrap();
+        let mut sample = [0; 3];
+        for at in [1, READ_WINDOW + 3, READ_WINDOW * 2] {
+            assert_eq!(sealed.read_at(&mut sample, at as u64).unwrap(), 3);
+            assert_eq!(sample.as_slice(), &data[at..at + 3]);
+            // Change an unrequested byte of the same block. A partial
+            // range must have the same integrity checks as full replay.
+            let bad = at + 4;
+            disk.write_all_at(&[data[bad] ^ 1], bad as u64).unwrap();
+            assert_eq!(
+                sealed.read_at(&mut sample, at as u64).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            disk.write_all_at(&[data[bad]], bad as u64).unwrap();
+        }
+        assert_eq!(disk.metadata().unwrap().len(), len);
     }
 
     #[test]

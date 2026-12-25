@@ -156,6 +156,7 @@ impl Fixture {
                 tolerate_one: true,
                 early_fallback: false,
                 local_verify: false,
+                spool: None,
                 proofs: Arc::default(),
                 waves: None,
                 rotation: Arc::new(rotation::Rotation::new(2)),

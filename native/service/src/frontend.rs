@@ -7,7 +7,6 @@ mod ram;
 mod ram_metrics;
 mod stream;
 
-#[cfg(test)]
 pub(crate) mod spool_lease;
 
 use crate::api::{

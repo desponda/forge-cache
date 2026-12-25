@@ -1,7 +1,7 @@
 //! Deliver authenticated spool bytes with one demand-driven read at a time.
 
 use crate::{
-    bytestream::{FRAME, timed},
+    bytestream::{FRAME, replay::frame as read_frame, timed},
     frontend::spool_lease::SpoolFile,
     wire::google::bytestream::ReadResponse,
 };
@@ -64,14 +64,13 @@ impl Frames {
     fn start_read(
         &self,
         len: usize,
-        read: impl FnOnce(&SpoolFile, u64, usize) -> io::Result<Vec<u8>> + Send + 'static,
+        read: impl FnOnce(Arc<SpoolFile>, u64, usize) -> io::Result<Vec<u8>> + Send + 'static,
     ) -> JoinHandle<io::Result<FrameBytes>> {
         let spool = Arc::clone(&self.spool);
         let transfer = Arc::clone(&self.transfer);
         let offset = self.range.start;
         spawn_blocking(move || {
-            let data = read(&spool, offset, len);
-            drop(spool);
+            let data = read(spool, offset, len);
             data.map(|data| FrameBytes {
                 data,
                 _transfer: transfer,
@@ -90,19 +89,6 @@ impl Drop for Frames {
     }
 }
 
-fn read_frame(spool: &SpoolFile, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-    let mut data = vec![0; len];
-    let mut filled = 0;
-    while filled < len {
-        let count = spool.read_at(&mut data[filled..], offset + filled as u64)?;
-        if count == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        filled += count;
-    }
-    Ok(data)
-}
-
 impl Stream for Frames {
     type Item = Result<ReadResponse, Status>;
 
@@ -111,7 +97,10 @@ impl Stream for Frames {
             return Poll::Ready(None);
         }
         if self.read.is_none() {
-            let len = (self.range.end - self.range.start).min(FRAME as u64) as usize;
+            // Align later frames to the checked windows, even after a
+            // partial first response. Interior windows need no extra copy.
+            let next = FRAME as u64 - self.range.start % FRAME as u64;
+            let len = (self.range.end - self.range.start).min(next) as usize;
             self.read = Some(self.start_read(len, read_frame));
         }
         let read = self.read.as_mut().expect("spool read started");
@@ -179,13 +168,16 @@ mod tests {
                 permit(&slots),
                 Instant::now() + WAIT,
             );
-            for expected in data[range].chunks(FRAME) {
+            let mut pos = range.start;
+            while pos < range.end {
+                let end = range.end.min((pos / FRAME + 1) * FRAME);
                 let frame = timeout(WAIT, result.next())
                     .await
                     .unwrap()
                     .unwrap()
                     .unwrap();
-                assert_eq!(frame.data.as_ref(), expected);
+                assert_eq!(frame.data.as_ref(), &data[pos..end]);
+                pos = end;
             }
             assert!(result.next().await.is_none());
             assert!(result.next().await.is_none());

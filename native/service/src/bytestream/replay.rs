@@ -6,7 +6,25 @@ use std::{
     sync::Arc,
 };
 
-pub(crate) struct ReplayReader {
+pub(crate) fn frame(spool: Arc<SpoolFile>, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+    if len > super::FRAME
+        || offset
+            .checked_add(len as u64)
+            .is_none_or(|end| end > spool.len())
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "invalid spool frame range",
+        ));
+    }
+    let mut reader = ReplayReader::new(spool);
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut data = vec![0; len];
+    reader.read_exact(&mut data)?;
+    Ok(data)
+}
+
+struct ReplayReader {
     spool: Arc<SpoolFile>,
     position: u64,
 }
@@ -185,12 +203,12 @@ mod tests {
         broken.truncate_for_test(3).unwrap();
         let mut replay = ReplayReader::new(broken);
         replay.seek(SeekFrom::Start(0)).unwrap();
-        assert_eq!(replay.read(&mut bytes).unwrap(), 3);
-        assert_eq!(&bytes[..3], b"abc");
+        // No prefix of a truncated verification block can be returned.
         assert_eq!(
             replay.read(&mut bytes).unwrap_err().kind(),
             ErrorKind::UnexpectedEof
         );
+        assert_eq!(replay.stream_position().unwrap(), 0);
     }
 
     #[test]
@@ -230,7 +248,7 @@ mod tests {
         let mut offset = 0;
         for expected in [WINDOW, WINDOW, 7] {
             let end = offset + expected;
-            assert_eq!(replay.read(&mut output[offset..end]).unwrap(), expected);
+            assert_eq!(replay.read(&mut output[offset..]).unwrap(), expected);
             offset = end;
         }
         let mismatch = output

@@ -262,6 +262,9 @@ mod admission_tests;
 
 // Trusted loopback role check, never an authorization credential.
 pub(crate) const REPLICA: &str = "x-forge-static-replica-v1";
+// Capability responses from dedicated large stores must never let legacy
+// routers enroll them into a placement with a smaller object limit.
+pub(crate) const LARGE_REPLICA: &str = "x-forge-large-replica-v1";
 
 pub(crate) fn member_header(id: &[u8; 32]) -> hyper::header::HeaderValue {
     const HEX: &[u8] = b"0123456789abcdef";

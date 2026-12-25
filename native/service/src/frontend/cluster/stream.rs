@@ -12,7 +12,7 @@ use crate::wire::google::bytestream::{
     QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse, WriteRequest,
     WriteResponse, byte_stream_client::ByteStreamClient, byte_stream_server::ByteStream,
 };
-use forge_service::store::OBJECT_LIMIT;
+use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
 use prost::bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::{future::Future, sync::Arc, time::Duration};
@@ -23,6 +23,10 @@ use tonic::{Code, Request, Response, Status, Streaming, codegen::BoxStream};
 // Leave time for fallback and downstream delivery even if a peer stalls.
 pub(super) const PEER_TIMEOUT: Duration = Duration::from_secs(5);
 const FIRST_FRAME_BUDGET: Duration = Duration::from_millis(200);
+
+mod replay_fetch;
+mod replay_response;
+mod replay_upload;
 
 enum ReadAttempt {
     Verified,
@@ -360,6 +364,64 @@ impl Cluster {
         transfer(&pool.transfers, &pool.transfer_waiters).await
     }
 
+    async fn replay_read(
+        &self,
+        range: crate::bytestream::ReadRange,
+        permit: OwnedSemaphorePermit,
+        until: Instant,
+    ) -> Result<Response<BoxStream<ReadResponse>>, Status> {
+        let lease = self
+            .spool
+            .as_ref()
+            .filter(|_| range.size <= LARGE_OBJECT_LIMIT as u64)
+            .ok_or_else(|| Status::not_found("blob exceeds owner limit"))?;
+        let transfer = Arc::new(permit);
+        let group = self.shard(&range.key);
+        let mut failure = Status::not_found("missing blob");
+        for member in self.rotation.order(group) {
+            let peer = &self.shards[group][member];
+            if let Some(metrics) = self.mirror_metrics(group) {
+                metrics.peers[member].read_attempts.add(1);
+            }
+            let deadline = until.min(Instant::now() + Duration::from_secs(8));
+            match replay_fetch::fetch(
+                peer,
+                range.key,
+                range.size,
+                lease,
+                transfer.clone(),
+                deadline,
+            )
+            .await
+            {
+                Ok(spool) => {
+                    if let Some(metrics) = self.mirror_metrics(group) {
+                        metrics.peers[member].read_selected_items.add(1);
+                    }
+                    let output =
+                        replay_response::stream(spool, range.start..range.end, transfer, until);
+                    return Ok(Response::new(output));
+                }
+                Err(error) if replay_fetch::is_local_failure(&error) => return Err(error),
+                Err(error) => {
+                    self.observe_failure(group, member, &error);
+                    if error.code() != Code::NotFound && failure.code() != Code::DataLoss {
+                        failure = error;
+                    }
+                }
+            }
+        }
+        Err(failure)
+    }
+
+    fn verification_limit(&self) -> usize {
+        if self.spool.is_some() {
+            LARGE_OBJECT_LIMIT
+        } else {
+            OBJECT_LIMIT
+        }
+    }
+
     pub(super) async fn verify_dependency(
         &self,
         key: [u8; 32],
@@ -367,7 +429,7 @@ impl Cluster {
         publish: bool,
     ) -> Result<bool, Status> {
         let _permit = self.stream_permit().await?;
-        if size > OBJECT_LIMIT as u64 {
+        if size > self.verification_limit() as u64 {
             return Err(Status::not_found("blob exceeds owner limit"));
         }
         let plan = Plan::verify_only(key, size, self.local_verify);
@@ -398,7 +460,9 @@ impl Cluster {
         plan: &Plan,
         first_budget: Option<Duration>,
     ) -> Result<Vec<u8>, Status> {
-        if plan.size > OBJECT_LIMIT {
+        // Only an action dependency that retains no payload may traverse
+        // the ordinary verification path above the in-memory limit.
+        if plan.size > self.verification_limit() || plan.retain.len() > OBJECT_LIMIT {
             return Err(Status::not_found("blob exceeds owner limit"));
         }
         let mut bytes = Vec::with_capacity(plan.retain.len());
@@ -463,7 +527,7 @@ impl ByteStream for Cluster {
         let deadline = Instant::now() + OWNER_TIMEOUT;
         let budget = route.early_fallback.then_some(FIRST_FRAME_BUDGET);
         if range.size > OBJECT_LIMIT as u64 {
-            return Err(Status::not_found("blob exceeds owner limit"));
+            return route.replay_read(range, permit, deadline).await;
         }
         let plan = route.proofs.streaming(&range);
         let bytes = route.fetch_verified(&plan, budget).await?;
@@ -486,7 +550,30 @@ impl ByteStream for Cluster {
         request: Request<Streaming<WriteRequest>>,
     ) -> Result<Response<WriteResponse>, Status> {
         let permit = self.stream_permit().await?;
-        let (key, name, bytes) = upload(request.into_inner()).await?;
+        let ((key, name, bytes), permit) = if let Some(lease) = &self.spool {
+            use crate::bytestream::{RouterUpload, router_upload};
+            let mut permit = Some(permit);
+            let input = router_upload(request.into_inner(), lease, &mut permit).await?;
+            let permit = permit.ok_or_else(|| Status::internal("missing upload slot"))?;
+            match input {
+                RouterUpload::Buffered(key, name, bytes) => ((key, name, bytes), permit),
+                RouterUpload::Sealed(key, name, spool) => {
+                    // Only fixed strict placements have spool support.
+                    // Replicas share one verified file and one deadline.
+                    let transfer = Arc::new(permit);
+                    let committed_size = spool.len() as i64;
+                    let until = Instant::now() + OWNER_TIMEOUT;
+                    self.mirror_wave(self.shard(&key), WaveKind::Upload, async move |channel| {
+                        replay_upload::send(channel, &name, spool.clone(), transfer.clone(), until)
+                            .await
+                    })
+                    .await?;
+                    return Ok(Response::new(WriteResponse { committed_size }));
+                }
+            }
+        } else {
+            (upload(request.into_inner()).await?, permit)
+        };
         // Keep a large digest check cancellable without detaching the buffer
         // from its permit or queuing work on the blocking pool.
         let mut hash = Sha256::new();

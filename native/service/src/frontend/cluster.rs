@@ -12,6 +12,7 @@ mod edge_repair;
 mod estimate;
 mod growth;
 mod health;
+mod large;
 mod live;
 pub(crate) use live::grow_live;
 mod members;
@@ -69,6 +70,7 @@ struct Cluster {
     tolerate_one: bool,
     early_fallback: bool,
     local_verify: bool,
+    spool: Option<super::spool_lease::SpoolLease>,
     proofs: Arc<ranges::Proofs>,
     waves: Option<Arc<wave::Waves>>,
     rotation: Arc<rotation::Rotation>,
@@ -105,8 +107,12 @@ fn layout(args: &[String], listener: u16) -> Result<Vec<Ports>, Box<dyn Error>> 
 }
 
 fn manifest(shards: &[Ports]) -> io::Result<String> {
+    profile_manifest(shards, "forge-static-v1")
+}
+
+fn profile_manifest(shards: &[Ports], profile: &str) -> io::Result<String> {
     use sha2::{Digest, Sha256};
-    let body = format!("forge-static-v1\n{}\n", serde_json::to_string(shards)?);
+    let body = format!("{profile}\n{}\n", serde_json::to_string(shards)?);
     Ok(format!("{body}{:x}\n", Sha256::digest(body.as_bytes())))
 }
 
@@ -121,8 +127,15 @@ fn bind_layout_with(
     shards: &[Ports],
     sync: impl Fn(&File) -> io::Result<()>,
 ) -> io::Result<()> {
+    bind_manifest(dir, manifest(shards)?, sync)
+}
+
+fn bind_manifest(
+    dir: &Path,
+    expected: String,
+    sync: impl Fn(&File) -> io::Result<()>,
+) -> io::Result<()> {
     let path = dir.join("placement.v1");
-    let expected = manifest(shards)?;
     let file = if path.try_exists()? {
         if !path.symlink_metadata()?.is_file() {
             return Err(io::Error::other("invalid cluster placement file"));
@@ -290,8 +303,18 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         .map(|a| a.port());
     let check_ports =
         |groups: &[Ports], authority| check_ports(groups, authority, address.port(), metrics_port);
+    let spool = large::configure(root, tolerate_one, local_verify)?;
     let mut lease = None;
     let (ports, membership, guard, authority_port) = match role {
+        Role::Authority(Some(groups)) if spool.is_some() => {
+            let ports = layout(groups, address.port())?;
+            check_ports(&ports, address.port())?;
+            Placement::initial(ports.len())?;
+            #[cfg(feature = "guest-lab")]
+            crate::guest::validate(&ports)?;
+            let (membership, guard) = large::enroll(root, &ports, require_existing).await?;
+            (ports, membership, Some(guard), address.port())
+        }
         Role::Authority(Some(groups)) if !require_existing => {
             let requested = layout(groups, address.port())?;
             check_ports(&requested, address.port())?;
@@ -304,7 +327,8 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
             #[cfg(feature = "guest-lab")]
             crate::guest::validate(&ports)?;
             bind_layout(root, &ports)?;
-            let (membership, guard) = members::open_authority(root, &ports, &requested).await?;
+            let (membership, guard) =
+                members::open_authority(root, &ports, &requested, false).await?;
             if membership.ports(&ports)? != requested {
                 return Err("cluster groups differ from committed membership".into());
             }
@@ -356,8 +380,11 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         .pop()
         .ok_or("missing placement")?;
     let peers = membership.connect(&ports)?;
+    if spool.is_some() {
+        members::require_large_members(&peers).await?;
+    }
     let pin = action_pin(root, &ports, &membership, authority_port)?;
-    let follower_pin = if !edge_repair && !matches!(role, Role::Edge(_)) {
+    let follower_pin = if spool.is_none() && !edge_repair && !matches!(role, Role::Edge(_)) {
         Some(live::follower_pin(
             root,
             authority_port,
@@ -387,6 +414,9 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
                 server = Some((endpoint, socket));
             }
             let recover = tolerate_one || !store.pending_repairs(None)?.is_empty();
+            if spool.is_some() && recover {
+                return Err("large cluster cannot admit pending repairs".into());
+            }
             let admission = crate::incoming::AdmissionLayer::default()
                 .with_action_pin(Some(pin.parse()?))
                 .with_follower_pin(follower_pin.as_deref().map(str::parse).transpose()?);
@@ -429,6 +459,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         tolerate_one,
         early_fallback,
         local_verify,
+        spool,
         proofs: Arc::default(),
         waves,
         rotation: Arc::new(rotation::Rotation::new(peers.len())),
@@ -457,7 +488,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         }),
     });
     let mut growth = None;
-    if matches!(role, Role::Authority(_)) {
+    if matches!(role, Role::Authority(_)) && router.spool.is_none() {
         if !edge_repair {
             growth = Some(live::Coordinator::bind(
                 root,
@@ -595,7 +626,13 @@ impl Capabilities for Cluster {
         request: Request<api::GetCapabilitiesRequest>,
     ) -> Result<Response<api::ServerCapabilities>, Status> {
         scope(&request.get_ref().instance_name, 0, 0)?;
-        Ok(Response::new(crate::capabilities()))
+        let mut reply = crate::capabilities();
+        if self.spool.is_some()
+            && let Some(cas) = &mut reply.cache_capabilities
+        {
+            cas.max_cas_blob_size_bytes = forge_service::store::LARGE_OBJECT_LIMIT as i64;
+        }
+        Ok(Response::new(reply))
     }
 }
 

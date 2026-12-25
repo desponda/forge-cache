@@ -116,7 +116,11 @@ async fn owner_pin(channel: Channel, expected: Option<&Pin>) -> Pin {
         .get_capabilities(request(api::GetCapabilitiesRequest::default(), expected))
         .await
         .expect("get dedicated owner capabilities");
-    let values = reply.metadata().get_all(PIN_HEADER);
+    assert!(
+        reply.metadata().get(PIN_HEADER).is_none(),
+        "standard routers must not enroll large owners"
+    );
+    let values = reply.metadata().get_all("x-forge-large-replica-v1");
     let mut pins = values.iter();
     let pin = pins.next().expect("dedicated owner advertises its pin");
     assert!(pins.next().is_none(), "ambiguous owner pin");

@@ -33,7 +33,10 @@ fn verify_large_member(
     pin: &HeaderValue,
     response: &tonic::Response<api::ServerCapabilities>,
 ) -> Result<()> {
-    let identities = response.metadata().get_all(incoming::REPLICA);
+    if response.metadata().contains_key(incoming::REPLICA) {
+        return Err("large owner advertises a conflicting standard identity".into());
+    }
+    let identities = response.metadata().get_all(incoming::LARGE_REPLICA);
     let mut identities = identities.iter();
     if identities.next().map(|id| id.as_encoded_bytes()) != Some(pin.as_bytes())
         || identities.next().is_some()
@@ -111,15 +114,30 @@ impl Members {
     }
 
     pub(super) async fn discover(ports: &[Ports]) -> Result<Self> {
+        Self::discover_profile(ports, false).await
+    }
+
+    async fn discover_profile(ports: &[Ports], large: bool) -> Result<Self> {
         let mut ids = Vec::new();
         for group in connect(ports.to_vec())? {
             for peer in group {
                 let response = capabilities(&peer).await?;
-                let id = response
-                    .metadata()
-                    .get(incoming::REPLICA)
-                    .ok_or("expected a standard storage member")?;
-                ids.push(crate::parse_hash(id.to_str()?)?);
+                let id = if large {
+                    response
+                        .metadata()
+                        .get(incoming::LARGE_REPLICA)
+                        .ok_or("expected a dedicated large storage member")?
+                } else {
+                    response
+                        .metadata()
+                        .get(incoming::REPLICA)
+                        .ok_or("expected a standard storage member")?
+                };
+                let id = crate::parse_hash(id.to_str()?)?;
+                if large {
+                    verify_large_member(&incoming::member_header(&id), &response)?;
+                }
+                ids.push(id);
             }
         }
         Ok(Self {
@@ -315,16 +333,22 @@ pub(super) async fn open_authority(
     dir: &Path,
     base: &[Ports],
     requested: &[Ports],
+    large: bool,
 ) -> Result<(Members, File)> {
     if dir.join(FILE).try_exists()? {
         let guard = lock(dir, true)?;
         return Ok((Members::load(dir, base)?, guard));
     }
     let guard = lock(dir, false)?;
-    Ok((bootstrap(dir, base, requested).await?, guard))
+    Ok((bootstrap(dir, base, requested, large).await?, guard))
 }
 
-pub(super) async fn bootstrap(dir: &Path, ports: &[Ports], requested: &[Ports]) -> Result<Members> {
+async fn bootstrap(
+    dir: &Path,
+    ports: &[Ports],
+    requested: &[Ports],
+    large: bool,
+) -> Result<Members> {
     if !dir.join(FILE).try_exists()? {
         // A failed first discovery may have persisted just the base map.
         // Reject stale arguments before binding any owner identities.
@@ -336,7 +360,9 @@ pub(super) async fn bootstrap(dir: &Path, ports: &[Ports], requested: &[Ports]) 
                 "missing membership on an existing cluster, inspect before enrollment".into(),
             );
         }
-        Members::discover(ports).await?.publish(dir, ports)?;
+        Members::discover_profile(ports, large)
+            .await?
+            .publish(dir, ports)?;
     }
     Members::load(dir, ports)
 }
@@ -377,7 +403,7 @@ mod tests {
 
         let wrong = incoming::member_header(&[2; 32]);
         response.metadata_mut().insert(
-            incoming::REPLICA,
+            incoming::LARGE_REPLICA,
             tonic::metadata::MetadataValue::try_from(wrong.as_bytes()).unwrap(),
         );
         assert!(verify_large_member(&pin, &response).is_err());
@@ -385,9 +411,11 @@ mod tests {
         let identity = tonic::metadata::MetadataValue::try_from(pin.as_bytes()).unwrap();
         response
             .metadata_mut()
-            .insert(incoming::REPLICA, identity.clone());
+            .insert(incoming::LARGE_REPLICA, identity.clone());
         assert!(verify_large_member(&pin, &response).is_ok());
-        response.metadata_mut().append(incoming::REPLICA, identity);
+        response
+            .metadata_mut()
+            .append(incoming::LARGE_REPLICA, identity);
         assert!(verify_large_member(&pin, &response).is_err());
     }
 
@@ -406,7 +434,7 @@ mod tests {
         ] {
             let mut response = large_capabilities(max);
             response.metadata_mut().insert(
-                incoming::REPLICA,
+                incoming::LARGE_REPLICA,
                 tonic::metadata::MetadataValue::try_from(pin.as_bytes()).unwrap(),
             );
             assert!(verify_large_member(&pin, &response).is_err(), "{max:?}");
@@ -534,7 +562,7 @@ mod tests {
                 assert_eq!(&fs::read(&committed).unwrap(), expected_bytes);
                 let _guard = lock(&dir.0, false).unwrap();
                 let base = read_layout(dir.0.to_str().unwrap()).unwrap();
-                let reopened = bootstrap(&dir.0, &base, requested).await.unwrap();
+                let reopened = bootstrap(&dir.0, &base, requested, false).await.unwrap();
                 assert_eq!(reopened.generation, expected.generation);
                 assert_eq!(reopened.ids, expected.ids);
                 assert_eq!(reopened.ports(&base).unwrap(), requested);
@@ -570,7 +598,7 @@ mod tests {
             members.publish(&dir.0, &BASE).unwrap();
         }
         let _guard = lock(&dir.0, false).unwrap();
-        let reopened = bootstrap(&dir.0, &BASE, &EXPANDED).await.unwrap();
+        let reopened = bootstrap(&dir.0, &BASE, &EXPANDED, false).await.unwrap();
         assert_eq!(reopened.generation, 3);
         assert_eq!(reopened.ids, members.ids);
         assert_eq!(reopened.ports(&BASE).unwrap(), EXPANDED);
@@ -618,7 +646,7 @@ mod tests {
             old.publish(&dir.0, &BASE).unwrap();
             backup = fs::read(&committed).unwrap();
             grown.publish(&dir.0, &BASE).unwrap();
-            let active = bootstrap(&dir.0, &BASE, &EXPANDED).await.unwrap();
+            let active = bootstrap(&dir.0, &BASE, &EXPANDED, false).await.unwrap();
             let history = active.placements(&BASE).unwrap();
             assert_eq!(active.generation, 2);
             assert_eq!(active.ports(&BASE).unwrap(), EXPANDED);
@@ -635,7 +663,7 @@ mod tests {
             fs::write(&committed, backup).unwrap();
         }
         let _guard = lock(&dir.0, false).unwrap();
-        let reopened = bootstrap(&dir.0, &BASE, &BASE).await.unwrap();
+        let reopened = bootstrap(&dir.0, &BASE, &BASE, false).await.unwrap();
         assert_eq!(reopened.generation, 1);
         assert_eq!(reopened.ids, old.ids);
         assert_eq!(reopened.ports(&BASE).unwrap(), BASE);

@@ -90,15 +90,6 @@ impl Drop for Frames {
     }
 }
 
-fn read_frame(spool: &SpoolFile, start: u64, len: usize) -> io::Result<Vec<u8>> {
-    let mut data = vec![0; len];
-    let mut filled = 0;
-    while filled < len {
-        filled += spool.read_at(&mut data[filled..], start + filled as u64)?;
-    }
-    Ok(data)
-}
-
 impl Stream for Frames {
     type Item = WriteRequest;
 
@@ -116,7 +107,7 @@ impl Stream for Frames {
                 let transfer = replay.transfer.clone();
                 spawn_blocking(move || {
                     let _transfer = transfer;
-                    read_frame(&spool, offset, wanted)
+                    crate::bytestream::replay::frame(spool, offset, wanted)
                 })
             });
             let result = ready!(Pin::new(read).poll(cx))
