@@ -8,6 +8,12 @@ export PATH=/bin:/sbin:/usr/bin:/usr/sbin:/host
 fail() { printf 'QUORUM_GUEST_FAIL id=%s %s\n' "${id:-?}" "$*" >&2; exit 1; }
 bounded() { timeout -k 2 "$@"; }
 
+check_launcher_signals() {
+    for flag in go down1 stopped1 down2 stopped2 restore restored stop_owner owner_stopped restart_owner owner_restored finish; do
+        [ ! -e "/host/$flag" ] && [ ! -L "/host/$flag" ] || fail "stale launcher signal $flag"
+    done
+}
+
 boot_id() {
     case "$1" in ????????-????-????-????-????????????) ;; *) return 1 ;; esac
     case "$1" in *[!0-9a-f-]*|00000000-0000-0000-0000-000000000000) return 1 ;; esac
@@ -196,9 +202,7 @@ payload /host/settings && [ "$(wc -c </host/settings)" -le 8 ] || fail 'invalid 
     if IFS= read -r extra || [ -n "${extra-}" ]; then fail 'extra phase settings'; fi
 } </host/settings
 case "$phase" in fresh|reopen) ;; *) fail 'expected fresh or reopen';; esac
-for flag in go down1 stopped1 down2 stopped2 restore restored stop_owner owner_stopped restart_owner owner_restored finish; do
-    [ ! -e "/host/$flag" ] && [ ! -L "/host/$flag" ] || fail "stale launcher signal $flag"
-done
+check_launcher_signals
 [ -f "/host/$role.sh" ] && [ -r "/host/$role.sh" ] || fail "missing $role.sh"
 for tool in $tools; do [ -f "/host/$tool" ] && [ -x "/host/$tool" ] || fail "missing $tool"; done
 
@@ -223,7 +227,9 @@ mount_data rw
 check_volume
 write_identity running
 
-# The launcher and the offline verifier depend on the original stdout.
+# The router's existing boot line gates go. Refuse flags that appeared
+# during setup before announcing the router to the launcher.
+if [ "$role" = router ]; then check_launcher_signals; fi
 printf 'id=%s groups=2 boot=%s\n' "$id" "$boot"
 printf '%s\n' "$addresses" | grep 'inet '
 if [ "$role" = router ]; then set -- "$phase"; else set -- "$slot" "$phase"; fi

@@ -72,13 +72,20 @@ and leaves the exit marker to the supervisor.
 
 | Observe | Publish | Phase |
 | --- | --- | --- |
-| All three `OWNER_READY` and all three `VOTER_READY` | `go` | Both |
+| Router `id=1 groups=2 boot=UUID`, all three `OWNER_READY`, and all three `VOTER_READY` | `go` | Both |
 | `REQUEST_DOWN1` then `VOTER_DOWN slot=1` | `down1` after request, `stopped1` after down | Fresh |
 | `REQUEST_DOWN2` then `VOTER_DOWN slot=2` | `down2` after request, `stopped2` after down | Fresh |
 | `REQUEST_RESTORE` then both `VOTER_REJOINED` | `restore` after request, `restored` after both | Fresh |
 | `REQUEST_OWNER_STOP` then `OWNER_STOPPED slot=3` | `stop_owner` after request, `owner_stopped` after stop | Fresh |
 | `REQUEST_OWNER_RESTORE` then `OWNER_REJOINED slot=3` | `restart_owner` after request, `owner_restored` after rejoin | Fresh |
 | `ROUTER_COMPLETE phase=PHASE` | `finish` once for all guests | Both |
+
+The router guest checks for stale control flags again immediately before
+printing its boot line. Wait for that line even when the owners and
+voters report ready first. The router role waits for `go` before
+initializing or opening its configuration. During the fresh phase,
+the router, owner 3 and both stopped voters require wait status 137 for
+their deliberately killed service children before advancing.
 
 Wait for `OWNER_COMPLETE slot=N` from all owners and
 `VOTER_FINISHED slot=N` from all voters. Capture the terminal guest

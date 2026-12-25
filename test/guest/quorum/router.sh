@@ -78,8 +78,10 @@ if [ "$phase" = fresh ]; then
     probe seed "$a" 12 12
     probe verify "$b" 0 24
     kill -KILL "$pa"
-    wait "$pa" 2>/dev/null && fail 'expected router process loss'
+    status=0
+    wait "$pa" 2>/dev/null || status=$?
     pa=
+    [ "$status" -eq 137 ] || fail "router $a exit $status after KILL"
     start "$a"; pa=$child
     probe verify "$a" 0 24
     echo REQUEST_DOWN2
