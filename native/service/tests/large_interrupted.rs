@@ -1,4 +1,4 @@
-//! Kill the real owner during append with a child-local file size limit.
+//! Force a real owner append failure with a child-local file size limit.
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
@@ -29,6 +29,7 @@ use tonic::{
     Code, Request,
     transport::{Channel, Endpoint},
 };
+use wire::build::bazel::remote::execution::v2 as api;
 use wire::google::bytestream::{
     QueryWriteStatusRequest, ReadRequest, WriteRequest, byte_stream_client::ByteStreamClient,
 };
@@ -36,6 +37,7 @@ use wire::google::bytestream::{
 const CHUNK: usize = 256 << 10;
 const FRAME: usize = 64 << 10;
 const SIZE: usize = (16 << 20) + 1;
+const LARGE_PRIOR_SIZE: usize = 65 * CHUNK;
 const PRIOR_PHYSICAL: usize = 2 * CHUNK;
 const LIMIT: usize = (16 << 20) + CHUNK;
 const CAPACITY: usize = PRIOR_PHYSICAL + SIZE;
@@ -48,6 +50,7 @@ type Client = ByteStreamClient<Channel>;
 #[derive(Clone, Copy)]
 enum Blob {
     Prior,
+    LargePrior,
     Candidate,
 }
 
@@ -55,6 +58,7 @@ impl Blob {
     fn len(self) -> usize {
         match self {
             Self::Prior => 3 * CHUNK,
+            Self::LargePrior => LARGE_PRIOR_SIZE,
             Self::Candidate => SIZE,
         }
     }
@@ -67,11 +71,13 @@ impl Blob {
             let offset = at % CHUNK;
             let take = (CHUNK - offset).min(bytes.len());
             let (part, rest) = bytes.split_at_mut(take);
-            part.fill(if matches!(self, Self::Prior) && index == 1 {
-                8
-            } else {
-                7
-            });
+            part.fill(
+                if matches!(self, Self::Prior | Self::LargePrior) && index == 1 {
+                    8
+                } else {
+                    7
+                },
+            );
             if matches!(self, Self::Candidate) && offset == 0 {
                 part[0] = 64 + index as u8;
             }
@@ -108,7 +114,7 @@ fn profile(mut command: Command, strict: bool) -> Command {
     command
 }
 
-fn limited_owner(dir: &Path) -> Command {
+fn limited_owner(dir: &Path, ignore_signal: bool) -> Command {
     // Calibrate the shell's block units using Linux's byte-valued procfs.
     // The limit applies to the fixture service only. Disable core dumps.
     let mut command = Command::new("/bin/sh");
@@ -122,7 +128,11 @@ fn limited_owner(dir: &Path) -> Command {
             while read -r first second third soft rest; do
                 if [ "$first $second $third" = "Max file size" ]; then
                     ulimit -S -f "$((2 * $1 / soft))"
-                    trap - XFSZ
+                    if [ "$4" = ignore ]; then
+                        trap '' XFSZ
+                    else
+                        trap - XFSZ
+                    fi
                     exec "$2" "$3" 0 </dev/null
                 fi
             done </proc/self/limits
@@ -132,7 +142,8 @@ fn limited_owner(dir: &Path) -> Command {
         .arg("large-interrupted")
         .arg(LIMIT.to_string())
         .arg(env!("CARGO_BIN_EXE_forge-service"))
-        .arg(dir);
+        .arg(dir)
+        .arg(if ignore_signal { "ignore" } else { "default" });
     profile(command, true)
 }
 
@@ -158,11 +169,17 @@ fn stop(mut service: Service) {
     assert!(exit.status.success(), "{exit:?}");
 }
 
-async fn connect(service: &Service) -> Client {
-    let endpoint = Endpoint::from_shared(format!("http://{}", service.ready.address))
+async fn channel(service: &Service) -> Channel {
+    Endpoint::from_shared(format!("http://{}", service.ready.address))
         .unwrap()
-        .connect_timeout(START);
-    ByteStreamClient::new(endpoint.connect().await.expect("connect to owner"))
+        .connect_timeout(START)
+        .connect()
+        .await
+        .expect("connect to owner")
+}
+
+async fn connect(service: &Service) -> Client {
+    ByteStreamClient::new(channel(service).await)
         .max_encoding_message_size(FRAME + 256)
         .max_decoding_message_size(FRAME + 16)
 }
@@ -252,7 +269,7 @@ async fn interrupted_append_recovers_only_after_the_committed_prefix_authenticat
     drop(client);
     stop(original);
 
-    let mut interrupted = root.start(limited_owner(&dir), START).unwrap();
+    let mut interrupted = root.start(limited_owner(&dir, false), START).unwrap();
     let mut client = connect(&interrupted).await;
     assert!(
         upload(&mut client, Blob::Candidate, &candidate)
@@ -315,4 +332,139 @@ async fn interrupted_append_recovers_only_after_the_committed_prefix_authenticat
     verify(&mut client, Blob::Candidate, &candidate).await;
     drop(client);
     stop(reopened);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_append_fences_writes_but_retains_verified_large_reads() {
+    let root = TestRoot::new().unwrap();
+    let dir = root.store("fenced-live-owner").unwrap();
+    let payload = dir.join("payload.v1.seg");
+    let prior = Blob::LargePrior.name();
+    let candidate = Blob::Candidate.name();
+    let deduplicated = Blob::Prior.name();
+    let with_action_headroom = |mut command: Command| {
+        command
+            .env("FORGE_MAX_BYTES", (CAPACITY + 4096).to_string())
+            .env(
+                "FORGE_MAX_PARTS",
+                (LARGE_PRIOR_SIZE / CHUNK + SIZE.div_ceil(CHUNK) + 4).to_string(),
+            )
+            .env("FORGE_MAX_OBJECTS", "4");
+        command
+    };
+    let original = root
+        .start(with_action_headroom(owner(&root, &dir, false)), START)
+        .unwrap();
+    let mut client = connect(&original).await;
+    assert_eq!(
+        upload(&mut client, Blob::LargePrior, &prior).await.unwrap(),
+        LARGE_PRIOR_SIZE as i64
+    );
+    assert_eq!(fs::metadata(&payload).unwrap().len(), PRIOR_PHYSICAL as u64);
+
+    let action_input = b"large output before write fence";
+    let action = api::Digest {
+        hash: format!("{:x}", Sha256::digest(action_input)),
+        size_bytes: action_input.len() as i64,
+    };
+    let result = api::ActionResult {
+        stdout_digest: Some(api::Digest {
+            hash: prior.split('/').nth(1).unwrap().to_owned(),
+            size_bytes: LARGE_PRIOR_SIZE as i64,
+        }),
+        ..Default::default()
+    };
+    let mut actions = api::action_cache_client::ActionCacheClient::new(channel(&original).await);
+    let updated = timeout(
+        RPC,
+        actions.update_action_result(request(api::UpdateActionResultRequest {
+            action_digest: Some(action.clone()),
+            action_result: Some(result.clone()),
+            ..Default::default()
+        })),
+    )
+    .await
+    .expect("action update deadline")
+    .expect("publish prior action");
+    assert_eq!(updated.into_inner(), result);
+    drop((client, actions));
+    stop(original);
+
+    let fenced = root
+        .start(with_action_headroom(limited_owner(&dir, true)), START)
+        .unwrap();
+    let mut client = connect(&fenced).await;
+    // The candidate's entire scratch fits below LIMIT. The segment reaches
+    // that limit only after an actual partial append to the committed prefix.
+    let error = upload(&mut client, Blob::Candidate, &candidate)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::Internal, "{error}");
+    assert_eq!(fs::metadata(&payload).unwrap().len(), LIMIT as u64);
+    let query = |name: &str| {
+        request(QueryWriteStatusRequest {
+            resource_name: format!("uploads/interrupted/{name}"),
+        })
+    };
+    let committed = timeout(RPC, client.query_write_status(query(&prior)))
+        .await
+        .expect("prior status deadline")
+        .expect("prior upload still committed")
+        .into_inner();
+    assert!(committed.complete);
+    assert_eq!(committed.committed_size, LARGE_PRIOR_SIZE as i64);
+    assert_eq!(
+        timeout(RPC, client.query_write_status(query(&candidate)))
+            .await
+            .expect("candidate status deadline")
+            .unwrap_err()
+            .code(),
+        Code::NotFound,
+    );
+    assert_eq!(
+        timeout(
+            RPC,
+            client.read(request(ReadRequest {
+                resource_name: candidate,
+                ..Default::default()
+            }))
+        )
+        .await
+        .expect("candidate read deadline")
+        .unwrap_err()
+        .code(),
+        Code::NotFound,
+    );
+
+    // This distinct three-chunk manifest reuses only the prior object's
+    // extents. The file-size limit alone cannot prevent its admission.
+    let error = upload(&mut client, Blob::Prior, &deduplicated)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::Internal, "{error}");
+    assert_eq!(
+        timeout(RPC, client.query_write_status(query(&deduplicated)))
+            .await
+            .expect("deduplicated upload status deadline")
+            .unwrap_err()
+            .code(),
+        Code::NotFound,
+    );
+    assert_eq!(fs::metadata(&payload).unwrap().len(), LIMIT as u64);
+
+    verify(&mut client, Blob::LargePrior, &prior).await;
+    let mut actions = api::action_cache_client::ActionCacheClient::new(channel(&fenced).await);
+    let recovered = timeout(
+        RPC,
+        actions.get_action_result(request(api::GetActionResultRequest {
+            action_digest: Some(action),
+            ..Default::default()
+        })),
+    )
+    .await
+    .expect("action read deadline")
+    .expect("prior action remains readable");
+    assert_eq!(recovered.into_inner(), result);
+    drop((client, actions));
+    stop(fenced);
 }
