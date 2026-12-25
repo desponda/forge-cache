@@ -3,9 +3,11 @@ use super::{
     cas::{check_live_write_time, live_lookup, live_write},
     ranges::Plan,
 };
-use crate::bytestream::{FRAME, resource, timed, transfer, upload, validate_read};
+use crate::bytestream::{FRAME, ReadRange, resource, timed, transfer, upload, validate_read};
 use crate::frontend::{
-    Frontend, OWNER_TIMEOUT, forward_until,
+    Frontend, OWNER_TIMEOUT,
+    completion::{self, after_evidence},
+    forward_until, ram,
     stream::{Upload, frames},
 };
 use crate::wire::google::bytestream::{
@@ -62,16 +64,6 @@ pub(super) async fn check_peer(
     Ok(())
 }
 
-// Once an owner returns data or a receipt, a contradictory miss is never
-// permission to publish a degraded action with a repair obligation.
-fn after_evidence(error: Status) -> Status {
-    if error.code() == Code::NotFound {
-        Status::data_loss("replica disappeared mid-read")
-    } else {
-        error
-    }
-}
-
 // The trusted owner performs a fresh whole-object verification. A compact
 // receipt is valid for this one dependency only. Never use it for blob data.
 async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, Status> {
@@ -107,13 +99,12 @@ async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, St
         let invalid = || Status::data_loss("invalid owner verification receipt");
         let pins = reply.metadata().get_all(REPLICA);
         let mut ids = pins.iter();
-        if reply.metadata().contains_key("grpc-status")
-            || ids.next().map(|v| v.as_encoded_bytes()) != Some(expected.as_bytes())
+        if ids.next().map(|v| v.as_encoded_bytes()) != Some(expected.as_bytes())
             || ids.next().is_some()
         {
             return Err(invalid());
         }
-        let mut body = reply.into_inner();
+        let mut body = completion::body(reply)?;
         let entry = body.message().await?.ok_or_else(invalid)?;
         if entry.digest != plan.key
             || entry.size != plan.size as u64
@@ -121,17 +112,10 @@ async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, St
         {
             return Err(invalid());
         }
-        let trailers = body
-            .trailers()
+        let trailers = completion::finish(&mut body)
             .await
-            .map_err(after_evidence)?
-            .ok_or_else(invalid)?;
-        let statuses = trailers.get_all("grpc-status");
-        let mut statuses = statuses.iter();
-        if trailers.contains_key(REPLICA)
-            || statuses.next().map(|v| v.as_encoded_bytes()) != Some(b"0".as_slice())
-            || statuses.next().is_some()
-        {
+            .map_err(after_evidence)?;
+        if trailers.contains_key(REPLICA) {
             return Err(invalid());
         }
         Ok(Response::new(()))
@@ -198,13 +182,15 @@ async fn fetch(
                     plan.length as i64
                 },
             })
-            .await?
-            .into_inner();
-        Ok(input)
+            .await?;
+        completion::body(input)
     };
-    receive_replica(opening, plan, bytes, first_deadline)
-        .await
-        .map(Response::new)
+    receive_replica(opening, plan, bytes, first_deadline, async |body| {
+        completion::finish(body).await.map_err(after_evidence)?;
+        Ok(())
+    })
+    .await
+    .map(Response::new)
 }
 
 async fn receive_replica<S: Stream<Item = Result<ReadResponse, Status>> + Unpin>(
@@ -212,29 +198,50 @@ async fn receive_replica<S: Stream<Item = Result<ReadResponse, Status>> + Unpin>
     plan: &Plan,
     bytes: &mut Vec<u8>,
     deadline: Option<Instant>,
+    complete: impl AsyncFnOnce(&mut S) -> Result<(), Status>,
 ) -> Result<ReadAttempt, Status> {
-    let Some(deadline) = deadline else {
-        collect(opening.await?, plan, bytes).await?;
-        return Ok(ReadAttempt::Verified);
+    let (first, mut input) = if let Some(deadline) = deadline {
+        let first_frame = async {
+            let mut input = opening.await?;
+            let first = input.next().await;
+            Ok::<_, Status>((first, input))
+        };
+        match tokio::time::timeout_at(deadline, first_frame).await {
+            Ok(result) => result?,
+            Err(_) => return Ok(ReadAttempt::Deferred),
+        }
+    } else {
+        (None, opening.await?)
     };
-    let first_frame = async {
-        let mut input = opening.await?;
-        let first = input.next().await;
-        Ok::<_, Status>((first, input))
-    };
-    let (first, input) = match tokio::time::timeout_at(deadline, first_frame).await {
-        Ok(result) => result?,
-        Err(_) => return Ok(ReadAttempt::Deferred),
-    };
-    collect(tokio_stream::iter(first).chain(input), plan, bytes).await?;
+    let frames = tokio_stream::iter(first).chain(&mut input);
+    let blocks = verify_frames(frames, plan, bytes).await?;
+    complete(&mut input).await?;
+    plan.publish(blocks);
     Ok(ReadAttempt::Verified)
 }
 
+#[cfg(test)]
 async fn collect(
-    mut input: impl Stream<Item = Result<ReadResponse, Status>> + Unpin,
+    input: impl Stream<Item = Result<ReadResponse, Status>> + Unpin,
     plan: &Plan,
     bytes: &mut Vec<u8>,
 ) -> Result<(), Status> {
+    receive_replica(
+        std::future::ready(Ok(input)),
+        plan,
+        bytes,
+        None,
+        async |_| Ok(()),
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn verify_frames(
+    mut input: impl Stream<Item = Result<ReadResponse, Status>> + Unpin,
+    plan: &Plan,
+    bytes: &mut Vec<u8>,
+) -> Result<Option<super::ranges::Blocks>, Status> {
     bytes.clear();
     let mut hash = Sha256::new();
     let mut count = 0;
@@ -271,8 +278,7 @@ async fn collect(
     if received != plan.length || !plan.verified(hash, bytes).await {
         return Err(Status::data_loss("invalid replica content"));
     }
-    plan.publish(blocks);
-    Ok(())
+    Ok(blocks)
 }
 
 impl Cluster {
@@ -434,6 +440,59 @@ impl Cluster {
         }
         Err(failure)
     }
+
+    async fn read_frames(
+        &self,
+        range: &ReadRange,
+        deadline: Instant,
+    ) -> Result<BoxStream<ReadResponse>, Status> {
+        let budget = self.early_fallback.then_some(FIRST_FRAME_BUDGET);
+        if let Some(cache) = &self.ram {
+            if let Some(bytes) = cache.get(range) {
+                return Ok(ram::frames(bytes, range));
+            }
+            if cache.can_fill(range) {
+                // Candidate selection still verifies the complete object.
+                // A partial range proof cannot populate the RAM cache.
+                let bytes = if cache.coalesces() {
+                    let route = self.clone();
+                    let fill_cache = cache.clone();
+                    cache
+                        .coalesce(range, deadline, move |range| async move {
+                            let plan = Plan::whole(range.key, range.size);
+                            fill_cache
+                                .fill_verified(
+                                    &range,
+                                    deadline,
+                                    route.fetch_verified(&plan, budget),
+                                )
+                                .await
+                        })
+                        .await?
+                } else {
+                    let plan = Plan::whole(range.key, range.size);
+                    cache
+                        .fill_verified(range, deadline, self.fetch_verified(&plan, budget))
+                        .await?
+                };
+                return Ok(ram::frames(bytes, range));
+            }
+        }
+        let plan = self.proofs.streaming(range);
+        let bytes = self.fetch_verified(&plan, budget).await?;
+        let base = plan.offset + plan.retain.start;
+        let mut data =
+            Bytes::from(bytes).slice(range.start as usize - base..range.end as usize - base);
+        let stream = tokio_stream::iter(std::iter::from_fn(move || {
+            if data.is_empty() {
+                return None;
+            }
+            Some(Ok(ReadResponse {
+                data: data.split_to(data.len().min(FRAME)),
+            }))
+        }));
+        Ok(Box::pin(stream))
+    }
 }
 
 #[tonic::async_trait]
@@ -461,24 +520,11 @@ impl ByteStream for Cluster {
         let route = view.as_ref();
         let permit = route.stream_permit().await?;
         let deadline = Instant::now() + OWNER_TIMEOUT;
-        let budget = route.early_fallback.then_some(FIRST_FRAME_BUDGET);
         if range.size > OBJECT_LIMIT as u64 {
             return Err(Status::not_found("blob exceeds owner limit"));
         }
-        let plan = route.proofs.streaming(&range);
-        let bytes = route.fetch_verified(&plan, budget).await?;
-        let base = plan.offset + plan.retain.start;
-        let mut data =
-            Bytes::from(bytes).slice(range.start as usize - base..range.end as usize - base);
-        let stream = tokio_stream::iter(std::iter::from_fn(move || {
-            if data.is_empty() {
-                return None;
-            }
-            Some(Ok(ReadResponse {
-                data: data.split_to(data.len().min(FRAME)),
-            }))
-        }));
-        Ok(Response::new(timed(Box::pin(stream), permit, deadline)))
+        let stream = route.read_frames(&range, deadline).await?;
+        Ok(Response::new(timed(stream, permit, deadline)))
     }
 
     async fn write(
@@ -626,6 +672,7 @@ mod tests {
             &Plan::whole(key, 4),
             &mut bytes,
             Some(cutoff),
+            async |_| Ok(()),
         )
         .await
         .unwrap();
@@ -638,6 +685,7 @@ mod tests {
             &Plan::whole(key, 4),
             &mut bytes,
             Some(cutoff),
+            async |_| Ok(()),
         )
         .await;
         assert!(matches!(refused, Err(error) if error.code() == Code::DataLoss));
@@ -656,6 +704,7 @@ mod tests {
             &plan,
             &mut bytes,
             Some(cutoff),
+            async |_| Ok(()),
         );
         let rest = async move {
             tokio::time::sleep_until(cutoff + Duration::from_millis(1)).await;

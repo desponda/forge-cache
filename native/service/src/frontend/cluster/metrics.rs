@@ -1,5 +1,7 @@
-//! Volatile mirror traffic counters for the trusted loopback operator port.
+//! Router metrics for the trusted loopback operator port.
 use super::{Cluster, placement::MAX_GROUPS};
+use crate::frontend::{ram, ram_metrics};
+use hyper::StatusCode;
 use std::sync::Arc;
 use std::{
     fmt,
@@ -103,6 +105,21 @@ impl Metrics {
         self.visible().get(index).map(Arc::as_ref)
     }
 
+    pub(super) fn render_with_ram(
+        &self,
+        cache: Option<&ram::Cache>,
+        out: &mut dyn fmt::Write,
+    ) -> Result<(), StatusCode> {
+        self.render(out)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        // One process-wide snapshot, independent of the visible placements.
+        // Keep the disabled report identical to the original mirror report.
+        if cache.is_some() {
+            ram_metrics::render(cache, out)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn render(&self, out: &mut dyn fmt::Write) -> fmt::Result {
         // Take the same visibility snapshot for all families in a scrape.
         let groups = self.visible();
@@ -203,6 +220,9 @@ impl Metrics {
 fn write_family(out: &mut dyn fmt::Write, name: &str, help: &str) -> fmt::Result {
     writeln!(out, "# HELP {name} {help}\n# TYPE {name} counter")
 }
+
+#[cfg(test)]
+mod ram_tests;
 
 #[cfg(test)]
 mod tests {

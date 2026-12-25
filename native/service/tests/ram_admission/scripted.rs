@@ -1,7 +1,9 @@
 use super::*;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, StreamBody};
 use hyper::{
-    body::{Bytes, Incoming},
+    HeaderMap,
+    body::{Bytes, Frame, Incoming},
+    header::HeaderValue,
     server::conn::http2,
     service::service_fn,
 };
@@ -299,14 +301,35 @@ async fn second_hit_counts_only_verified_full_reads_with_successful_trailers() {
     stop(front);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn complete_payload_without_grpc_status_never_publishes() {
-    let root = TestRoot::new().unwrap();
-    let (socket, address) = listener().await;
-    let item = Blob::new(b"complete payload without a status");
+#[derive(Clone, Copy)]
+enum Completion {
+    Missing,
+    Conflicting,
+    Success,
+}
+
+struct RawReads {
+    calls: Arc<AtomicUsize>,
+    server: JoinHandle<()>,
+}
+
+impl RawReads {
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for RawReads {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+fn raw_reads(socket: TcpListener, item: &Blob, steps: &'static [Completion]) -> RawReads {
     let data = stall::envelope(&ReadResponse {
         data: Bytes::copy_from_slice(&item.bytes),
     });
+    let expected = stall::envelope(&item.request(0, 0));
     let calls = Arc::new(AtomicUsize::new(0));
     let count = Arc::clone(&calls);
     let server = tokio::spawn(async move {
@@ -316,21 +339,50 @@ async fn complete_payload_without_grpc_status_never_publishes() {
                 TokioIo::new(socket),
                 service_fn(move |request: hyper::Request<Incoming>| {
                     assert_eq!(request.uri().path(), READ_PATH);
-                    count.fetch_add(1, Ordering::Relaxed);
+                    let step = steps[count.fetch_add(1, Ordering::Relaxed)];
                     let data = data.clone();
+                    let expected = expected.clone();
                     async move {
-                        request.into_body().collect().await.unwrap();
+                        assert_eq!(
+                            request.into_body().collect().await.unwrap().to_bytes(),
+                            expected
+                        );
+                        let mut response =
+                            hyper::Response::builder().header("content-type", "application/grpc");
+                        let mut frames = vec![Ok::<_, Infallible>(Frame::data(data))];
+                        let terminal = match step {
+                            Completion::Missing => None,
+                            Completion::Conflicting => {
+                                response = response.header("grpc-status", "0");
+                                Some("15")
+                            }
+                            Completion::Success => Some("0"),
+                        };
+                        if let Some(status) = terminal {
+                            let mut trailers = HeaderMap::new();
+                            trailers.insert("grpc-status", HeaderValue::from_static(status));
+                            frames.push(Ok(Frame::trailers(trailers)));
+                        }
                         Ok::<_, Infallible>(
-                            hyper::Response::builder()
-                                .header("content-type", "application/grpc")
-                                .body(Full::new(data))
+                            response
+                                .body(StreamBody::new(tokio_stream::iter(frames)))
                                 .unwrap(),
                         )
                     }
                 }),
             )
             .await
+            .expect("serve raw owner replies");
     });
+    RawReads { calls, server }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn complete_payload_without_grpc_status_never_publishes() {
+    let root = TestRoot::new().unwrap();
+    let (socket, address) = listener().await;
+    let item = Blob::new(b"complete payload without a status");
+    let raw = raw_reads(socket, &item, &[Completion::Missing; 2]);
     let front = frontend(&root, address.port(), Some(RAM), None);
     let client = connect(front.ready.address).await;
     for _ in 0..2 {
@@ -339,8 +391,41 @@ async fn complete_payload_without_grpc_status_never_publishes() {
             Code::Unknown
         );
     }
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(raw.calls(), 2);
     drop(client);
     stop(front);
-    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conflicting_completion_never_counts_toward_second_hit() {
+    let root = TestRoot::new().unwrap();
+    let (socket, address) = listener().await;
+    let item = Blob::new(b"verified payload with contradictory gRPC completion");
+    let raw = raw_reads(
+        socket,
+        &item,
+        &[
+            Completion::Conflicting,
+            Completion::Success,
+            Completion::Success,
+        ],
+    );
+    let front = frontend(&root, address.port(), Some(RAM), Some("second-hit"));
+    let client = connect(front.ready.address).await;
+    assert_eq!(
+        read(&client, item.request(0, 0), &[], READ).await,
+        Code::DataLoss
+    );
+    assert_eq!(raw.calls(), 1);
+
+    // Both clean observations must reach the owner. Only the second clean
+    // response may promote this key and serve the following range locally.
+    for calls in [2, 3] {
+        exact(&client, &item, 0, 0, READ).await;
+        assert_eq!(raw.calls(), calls);
+    }
+    exact(&client, &item, 1, 3, READ).await;
+    assert_eq!(raw.calls(), 3);
+    drop(client);
+    stop(front);
 }
