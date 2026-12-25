@@ -18,6 +18,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
     signal::unix::{SignalKind, signal},
     task::JoinSet,
     time::{Instant, sleep, timeout},
@@ -25,9 +27,12 @@ use tokio::{
 use traffic::{BYTES, Blob, LANES, SEED};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const USAGE: &str = "rejoin-load FORGE_SERVICE [--quick]";
+const USAGE: &str = "rejoin-load FORGE_SERVICE [--quick | --isolation]";
 const OWNER_COUNT: usize = 6;
 const RETURNING_OWNER: usize = 0;
+const SECOND_RETURNING_OWNER: usize = 3;
+const ISOLATION_CALLS: usize = 192;
+const METRIC_POLL: Duration = Duration::from_millis(50);
 const RUN_LIMIT: Duration = Duration::from_secs(48);
 const PHASE_LIMIT: Duration = Duration::from_secs(8);
 const REPAIR_LIMIT: Duration = Duration::from_secs(14);
@@ -222,6 +227,80 @@ fn phase(name: &str, result: &traffic::Phase, calls: usize) {
     );
 }
 
+struct Trial {
+    root: Arc<TrialDir>,
+    actions: PathBuf,
+    paths: [PathBuf; OWNER_COUNT],
+    owners: Vec<Option<Node>>,
+    authority: Node,
+    edges: [Node; 2],
+    metrics: Option<SocketAddrV4>,
+}
+
+impl Trial {
+    async fn start(binary: &Path, observe_metrics: bool) -> Result<Self> {
+        let root = Arc::new(TrialDir::new()?);
+        let actions = root.0.join("authority");
+        fs::create_dir(&actions)?;
+        let paths = std::array::from_fn(|i| root.0.join(format!("owner-{i}")));
+        let mut owners = Vec::with_capacity(OWNER_COUNT);
+        for store in &paths {
+            fs::create_dir(store)?;
+            owners.push(Some(owner(binary, &root, store, 0).await?));
+        }
+        let mut launch = command(binary, &root.0);
+        enable_repair(&mut launch);
+        launch
+            .arg("cluster")
+            .arg(&actions)
+            .arg("0")
+            .arg(triple(&owners[..3]))
+            .arg(triple(&owners[3..]));
+        let (authority, metrics) = if observe_metrics {
+            launch.env("FORGE_INVENTORY_PORT", "0");
+            let (server, address, metrics) = Server::start(launch, &root, Some(" inventory="))
+                .await
+                .map_err(|e| format!("start action authority: {e}"))?;
+            (Node { server, address }, metrics)
+        } else {
+            (start(launch, &root, "action authority").await?, None)
+        };
+        let edges = [
+            edge(binary, &root, &actions, authority.address).await?,
+            edge(binary, &root, &actions, authority.address).await?,
+        ];
+        Ok(Self {
+            root,
+            actions,
+            paths,
+            owners,
+            authority,
+            edges,
+            metrics,
+        })
+    }
+}
+
+async fn warmed_clients(edges: &[Node; 2], probes: &[Blob]) -> Result<[traffic::Client; LANES]> {
+    let mut connections = Vec::with_capacity(LANES);
+    for lane in 0..LANES {
+        connections.push(traffic::warmed_client(edges[lane % 2].address, probes).await?);
+    }
+    Ok(connections.try_into().expect("four connections"))
+}
+
+async fn stop_trial(edges: [Node; 2], authority: Node, owners: Vec<Option<Node>>) -> Result<()> {
+    for mut node in edges
+        .into_iter()
+        .chain([authority])
+        .chain(owners.into_iter().flatten())
+    {
+        node.server.running()?;
+        node.server.stop().await?;
+    }
+    Ok(())
+}
+
 async fn run(binary: &Path, calls: usize) -> Result<()> {
     let dataset = traffic::corpus(calls)?;
     println!(
@@ -234,33 +313,16 @@ async fn run(binary: &Path, calls: usize) -> Result<()> {
         })
     );
 
-    let root = Arc::new(TrialDir::new()?);
-    let actions = root.0.join("authority");
-    fs::create_dir(&actions)?;
-    let paths: [PathBuf; OWNER_COUNT] = std::array::from_fn(|i| root.0.join(format!("owner-{i}")));
-    let mut owners = Vec::with_capacity(OWNER_COUNT);
-    for store in &paths {
-        fs::create_dir(store)?;
-        owners.push(Some(owner(binary, &root, store, 0).await?));
-    }
-    let mut launch = command(binary, &root.0);
-    enable_repair(&mut launch);
-    launch
-        .arg("cluster")
-        .arg(&actions)
-        .arg("0")
-        .arg(triple(&owners[..3]))
-        .arg(triple(&owners[3..]));
-    let authority = start(launch, &root, "action authority").await?;
-    let edges = [
-        edge(binary, &root, &actions, authority.address).await?,
-        edge(binary, &root, &actions, authority.address).await?,
-    ];
-    let mut connections = Vec::new();
-    for lane in 0..LANES {
-        connections.push(traffic::warmed_client(edges[lane % 2].address, &dataset[0][..2]).await?);
-    }
-    let clients: [traffic::Client; LANES] = connections.try_into().expect("four connections");
+    let Trial {
+        root,
+        actions,
+        paths,
+        mut owners,
+        authority,
+        edges,
+        ..
+    } = Trial::start(binary, false).await?;
+    let clients = warmed_clients(&edges, &dataset[0][..2]).await?;
 
     let healthy = timeout(PHASE_LIMIT, traffic::measure(&clients, &dataset[0])).await??;
     phase("healthy", &healthy, calls);
@@ -319,14 +381,7 @@ async fn run(binary: &Path, calls: usize) -> Result<()> {
         && degraded_status.iter().all(Option::is_none)
         && error.is_none();
 
-    for mut node in edges
-        .into_iter()
-        .chain([authority])
-        .chain(owners.into_iter().flatten())
-    {
-        node.server.running()?;
-        node.server.stop().await?;
-    }
+    stop_trial(edges, authority, owners).await?;
     println!(
         "{}",
         json!({
@@ -352,16 +407,176 @@ async fn run(binary: &Path, calls: usize) -> Result<()> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct RepairCounters {
+    completed: [u64; 2],
+    failed: [u64; 2],
+}
+
+impl RepairCounters {
+    fn parse(body: &str) -> Result<Self> {
+        let counters = |name: &str| -> Result<[u64; 2]> {
+            let mut counts = [0; 2];
+            for (group, value) in counts.iter_mut().enumerate() {
+                let prefix = format!("forge_mirror_repair_{name}_total{{group=\"{group}\"}} ");
+                let mut rows = body.lines().filter_map(|line| line.strip_prefix(&prefix));
+                *value = rows
+                    .next()
+                    .ok_or_else(|| format!("missing {prefix}"))?
+                    .parse()?;
+                if rows.next().is_some() {
+                    return Err(format!("duplicate {prefix}").into());
+                }
+            }
+            Ok(counts)
+        };
+        Ok(Self {
+            completed: counters("completions")?,
+            failed: counters("failures")?,
+        })
+    }
+
+    fn check_isolated(&self, expected: u64) -> Result<bool> {
+        let [blocked, returned] = self.completed;
+        if blocked != 0 || returned > expected {
+            return Err(format!("unexpected repair completions {:?}", self.completed).into());
+        }
+        Ok(returned == expected)
+    }
+}
+
+async fn repair_counters(address: SocketAddrV4) -> Result<RepairCounters> {
+    timeout(Duration::from_secs(2), async {
+        const LIMIT: u64 = 16 << 10;
+        let mut socket = TcpStream::connect(address).await?;
+        socket
+            .write_all(format!("GET /metrics HTTP/1.0\r\nHost: {address}\r\n\r\n").as_bytes())
+            .await?;
+        let mut bytes = Vec::new();
+        socket.take(LIMIT + 1).read_to_end(&mut bytes).await?;
+        if bytes.len() as u64 > LIMIT {
+            return Err("repair metrics exceeded response limit".into());
+        }
+        let (headers, body) = std::str::from_utf8(&bytes)?
+            .split_once("\r\n\r\n")
+            .ok_or("malformed repair metrics response")?;
+        if headers
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            != Some("200")
+        {
+            return Err("repair metrics request failed".into());
+        }
+        RepairCounters::parse(body)
+    })
+    .await?
+}
+
+async fn run_isolation(binary: &Path) -> Result<()> {
+    let [blobs, ..] = traffic::corpus(ISOLATION_CALLS)?;
+    let per_group = (ISOLATION_CALLS / 2) as u64;
+    println!(
+        "{}",
+        json!({
+            "type":"workload", "name":"forge-rejoin-isolation-v1", "binarySha256":local::binary_hash(binary)?,
+            "workloadSha256":traffic::fingerprint(&[blobs.clone(), vec![], vec![]]), "host":local::machine(),
+            "seed":SEED, "objectBytes":BYTES, "calls":ISOLATION_CALLS, "groups":2, "membersPerGroup":3,
+            "edges":2, "clients":LANES, "mirrorAcks":2, "edgeRepair":true,
+        })
+    );
+    let Trial {
+        root,
+        actions,
+        paths,
+        mut owners,
+        authority,
+        edges,
+        metrics,
+    } = Trial::start(binary, true).await?;
+    let address = metrics.ok_or("missing authority metrics address")?;
+    let clients = warmed_clients(&edges, &blobs[..2]).await?;
+    let mut ports = [0; 2];
+    for (group, member) in [RETURNING_OWNER, SECOND_RETURNING_OWNER]
+        .into_iter()
+        .enumerate()
+    {
+        let mut stopped = owners[member].take().unwrap();
+        stopped.server.running()?;
+        ports[group] = stopped.address.port();
+        stopped.server.stop().await?;
+    }
+    let offline = timeout(PHASE_LIMIT, traffic::measure(&clients, &blobs)).await??;
+    phase("both_groups_offline", &offline, ISOLATION_CALLS);
+    if !offline.passed(ISOLATION_CALLS) || offline.acknowledged().count() != ISOLATION_CALLS {
+        return Err("isolation requires every fixture write to be acknowledged".into());
+    }
+    let initial = queue(binary, &root.0, &actions).await?;
+    if initial != Queue([per_group; 2]) {
+        return Err(format!("unexpected initial isolation debt {initial:?}").into());
+    }
+    for (client, blob) in clients.iter().zip(&blobs[..2]) {
+        traffic::confirm(&mut client.clone(), blob).await?;
+    }
+    let before = repair_counters(address).await?;
+    if before.completed != [0, 0] {
+        return Err("repair completed while both members were offline".into());
+    }
+    owners[SECOND_RETURNING_OWNER] =
+        Some(owner(binary, &root, &paths[SECOND_RETURNING_OWNER], ports[1]).await?);
+    let ready = Instant::now();
+    let (drained, at_drain) = timeout(REPAIR_LIMIT, async {
+        loop {
+            let counters = repair_counters(address).await?;
+            if counters.check_isolated(per_group)? {
+                return Ok::<_, Box<dyn std::error::Error>>((Instant::now(), counters));
+            }
+            sleep(METRIC_POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| "second group did not drain while first stayed offline")??;
+    let isolated = queue(binary, &root.0, &actions).await?;
+    if isolated != Queue([per_group, 0]) {
+        return Err(format!("unexpected debt at isolated drain {isolated:?}").into());
+    }
+    let stalled_attempts = at_drain.failed[0]
+        .checked_sub(before.failed[0])
+        .ok_or("blocked-group failure counter regressed")?;
+
+    owners[RETURNING_OWNER] = Some(owner(binary, &root, &paths[RETURNING_OWNER], ports[0]).await?);
+    await_drain(binary, &root.0, &actions, REPAIR_LIMIT).await?;
+    let copies = timeout(VERIFY_LIMIT, verify(&owners, blobs)).await??;
+    stop_trial(edges, authority, owners).await?;
+    println!(
+        "{}",
+        json!({
+            "type":"isolation", "passed":true,
+            "initialDebtByGroup":initial.0, "debtAtSecondGroupDrain":isolated.0,
+            "finalDebtByGroup":[0,0], "verifiedReplicaCopies":copies,
+            "group1ReadyToObservedDrainMs":(drained - ready).as_secs_f64() * 1000.0,
+            "group0RepairFailuresFromBeforeGroup1Restart":stalled_attempts,
+        })
+    );
+    Ok(())
+}
+
+enum Profile {
+    Traffic(usize),
+    Isolation,
+}
+
 #[tokio::main(flavor = "current_thread")]
 pub async fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let (binary, calls) = match args.as_slice() {
+    let (binary, profile) = match args.as_slice() {
         [help] if help == "--help" => {
             println!("{USAGE}");
             return Ok(());
         }
-        [binary] => (binary, 32),
-        [binary, quick] if quick == "--quick" => (binary, 8),
+        [binary] => (binary, Profile::Traffic(32)),
+        [binary, quick] if quick == "--quick" => (binary, Profile::Traffic(8)),
+        [binary, isolation] if isolation == "--isolation" => (binary, Profile::Isolation),
         _ => return Err(USAGE.into()),
     };
     let binary = PathBuf::from(binary).canonicalize()?;
@@ -373,13 +588,57 @@ pub async fn main() -> Result<()> {
         biased;
         status = tokio::signal::ctrl_c() => { status?; Err("rejoin-load interrupted".into()) }
         _ = terminate.recv() => Err("rejoin-load terminated".into()),
-        result = timeout(RUN_LIMIT, run(&binary, calls)) => result.map_err(|_| "rejoin-load run deadline exceeded")?,
+        result = timeout(RUN_LIMIT, async {
+            match profile {
+                Profile::Traffic(calls) => run(&binary, calls).await,
+                Profile::Isolation => run_isolation(&binary).await,
+            }
+        }) => result.map_err(|_| "rejoin-load run deadline exceeded")?,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_drain_requires_all_returned_group_completions_and_none_elsewhere() {
+        let counts = |blocked, returned| RepairCounters {
+            completed: [blocked, returned],
+            failed: [2, 1],
+        };
+        assert!(!counts(0, 95).check_isolated(96).unwrap());
+        assert!(counts(0, 96).check_isolated(96).unwrap());
+        assert!(counts(1, 96).check_isolated(96).is_err());
+        assert!(counts(0, 97).check_isolated(96).is_err());
+        let body = concat!(
+            "forge_mirror_repair_completions_total{group=\"0\"} 0\n",
+            "forge_mirror_repair_completions_total{group=\"1\"} 96\n",
+            "forge_mirror_repair_failures_total{group=\"0\"} 2\n",
+            "forge_mirror_repair_failures_total{group=\"1\"} 1\n",
+        );
+        assert_eq!(RepairCounters::parse(body).unwrap(), counts(0, 96));
+        assert!(RepairCounters::parse(&format!("{body}{body}")).is_err());
+        assert!(RepairCounters::parse(body.lines().next().unwrap()).is_err());
+    }
+
+    #[test]
+    fn isolation_corpus_has_equal_debt_and_both_groups_on_every_lane() {
+        let [blobs, ..] = traffic::corpus(ISOLATION_CALLS).unwrap();
+        for lane in 0..LANES {
+            let lane_counts =
+                blobs
+                    .iter()
+                    .skip(lane)
+                    .step_by(LANES)
+                    .fold([0; 2], |mut counts, blob| {
+                        counts[blob.group()] += 1;
+                        counts
+                    });
+            assert_eq!(lane_counts, [24; 2]);
+        }
+        assert_eq!([blobs[0].group(), blobs[1].group()], [0, 1]);
+    }
 
     #[test]
     fn queue_snapshot_matches_fixture_bytes_and_bounds_the_owed_group() {
