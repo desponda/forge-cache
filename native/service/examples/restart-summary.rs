@@ -7,11 +7,12 @@ use std::{
     collections::BTreeMap,
     env,
     fs::File,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     path::Path,
 };
 
 const MAX_LOG_BYTES: u64 = 16 << 20;
+const MAX_LINE_BYTES: u64 = 1 << 20;
 const MAX_TRIALS: usize = 64;
 const BASELINE: &str = "service-mx-base";
 const CANDIDATE: &str = "service-fair";
@@ -19,6 +20,7 @@ const CANDIDATE: &str = "service-fair";
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
 struct Trial {
     mode: String,
     exit: i32,
@@ -52,28 +54,46 @@ fn bool_field(value: &Value, path: &str) -> Result<bool> {
 }
 
 fn parse_log(path: &Path) -> Result<Vec<Trial>> {
-    let size = std::fs::metadata(path)
-        .map_err(|e| format!("read {} metadata: {e}", path.display()))?
-        .len();
-    if size == 0 || size > MAX_LOG_BYTES {
-        return Err(format!(
-            "log size {size} is outside 1..={MAX_LOG_BYTES} bytes"
-        ));
+    let metadata =
+        std::fs::metadata(path).map_err(|e| format!("read {} metadata: {e}", path.display()))?;
+    if !metadata.is_file() || metadata.len() > MAX_LOG_BYTES {
+        return Err("expected a regular log of at most 16 MiB".into());
     }
-    let input = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    parse(BufReader::new(file.take(MAX_LOG_BYTES + 1)))
+}
+
+fn parse(input: impl BufRead) -> Result<Vec<Trial>> {
+    let mut input = input.take(MAX_LOG_BYTES + 1);
     let mut trials = Vec::new();
     let mut active: Option<(String, [Option<Value>; 4])> = None;
-    for (line_no, line) in input.lines().enumerate() {
-        let line = line.map_err(|e| format!("line {}: {e}", line_no + 1))?;
-        if line.len() > 1 << 20 {
-            return Err(format!("line {} exceeds 1 MiB", line_no + 1));
+    let mut bytes = Vec::new();
+    for line_no in 1.. {
+        bytes.clear();
+        // Allow CRLF after a full line. Read one extra total byte to detect a growing log.
+        let n = (&mut input)
+            .take(MAX_LINE_BYTES + 2)
+            .read_until(b'\n', &mut bytes)
+            .map_err(|e| format!("line {line_no}: {e}"))?;
+        if input.limit() == 0 {
+            return Err("log exceeds 16 MiB".into());
         }
+        if n == 0 {
+            break;
+        }
+        let line = bytes.strip_suffix(b"\n").map_or(bytes.as_slice(), |line| {
+            line.strip_suffix(b"\r").unwrap_or(line)
+        });
+        if line.len() as u64 > MAX_LINE_BYTES {
+            return Err(format!("line {line_no} exceeds 1 MiB"));
+        }
+        let line = std::str::from_utf8(line).map_err(|e| format!("line {line_no}: {e}"))?;
         if let Some(label) = line.strip_prefix("start ") {
             if active.is_some() {
-                return Err(format!("nested trial at line {}", line_no + 1));
+                return Err(format!("nested trial at line {}", line_no));
             }
             if label != BASELINE && label != CANDIDATE {
-                return Err(format!("unknown mode {label:?} at line {}", line_no + 1));
+                return Err(format!("unknown mode {label:?} at line {}", line_no));
             }
             active = Some((label.to_owned(), [const { None }; 4]));
             continue;
@@ -81,15 +101,15 @@ fn parse_log(path: &Path) -> Result<Vec<Trial>> {
         if let Some(rest) = line.strip_prefix("end ") {
             let (label, code) = rest
                 .rsplit_once(' ')
-                .ok_or_else(|| format!("malformed trial end at line {}", line_no + 1))?;
+                .ok_or_else(|| format!("malformed trial end at line {}", line_no))?;
             let code: i32 = code
                 .parse()
-                .map_err(|_| format!("invalid exit code at line {}", line_no + 1))?;
+                .map_err(|_| format!("invalid exit code at line {}", line_no))?;
             let Some((mode, [schedule, mixed, storage, restart])) = active.take() else {
-                return Err(format!("trial end without start at line {}", line_no + 1));
+                return Err(format!("trial end without start at line {}", line_no));
             };
             if label != mode {
-                return Err(format!("trial label mismatch at line {}", line_no + 1));
+                return Err(format!("trial label mismatch at line {}", line_no));
             }
             trials.push(Trial {
                 mode,
@@ -111,7 +131,7 @@ fn parse_log(path: &Path) -> Result<Vec<Trial>> {
             continue;
         }
         let value: Value = serde_json::from_str(&line)
-            .map_err(|e| format!("invalid JSON on line {}: {e}", line_no + 1))?;
+            .map_err(|e| format!("invalid JSON on line {}: {e}", line_no))?;
         let Some((_, [schedule, mixed, storage, restart])) = active.as_mut() else {
             continue;
         };
@@ -144,6 +164,7 @@ fn settings(trial: &Trial) -> Value {
     let mixed = &trial.mixed["result"];
     json!({
         "host": schedule["host"], "quick": schedule["quick"],
+        "ownerByteLimit": schedule["ownerByteLimit"], "restartTrigger": schedule["restartTrigger"],
         "parallel": schedule["parallel"], "groups": schedule["groups"],
         "membersPerGroup": schedule["membersPerGroup"],
         "replicaAcks": schedule["replicaAcks"],
@@ -158,51 +179,156 @@ fn settings(trial: &Trial) -> Value {
     })
 }
 
+fn count(value: &Value, key: &str) -> Result<u64> {
+    integer(field(value, key)?, key)
+}
+
+fn nonnegative(value: &Value, key: &str) -> Result<f64> {
+    let n = number(field(value, key)?, key)?;
+    if n < 0.0 {
+        return Err(format!("{key} must be nonnegative"));
+    }
+    Ok(n)
+}
+
+fn hash(value: &Value, key: &str) -> Result<()> {
+    if field(value, key)?
+        .as_str()
+        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Ok(());
+    }
+    Err(format!("{key} must contain 64 hex digits"))
+}
+
+fn empty_map(value: &Value, key: &str) -> Result<bool> {
+    field(value, key)?
+        .as_object()
+        .map(|map| map.is_empty())
+        .ok_or_else(|| format!("{key} must be an object"))
+}
+
+fn validate_latency(stats: &Value, key: &str, successes: u64) -> Result<()> {
+    let latency = field(stats, key)?;
+    let p99 = field(latency, "p99")?;
+    if count(latency, "samples")? != successes || p99.is_null() != (successes == 0) {
+        return Err(format!("{key} must describe exactly the successful calls"));
+    }
+    if successes != 0 {
+        nonnegative(latency, "p99")?;
+    }
+    Ok(())
+}
+
+fn validate_rate(stats: &Value, key: &str, items: u64, seconds: f64) -> Result<()> {
+    let expected = items as f64 / seconds;
+    let actual = nonnegative(stats, key)?;
+    if !expected.is_finite() || (actual - expected).abs() > expected * 1e-9 {
+        return Err(format!(
+            "{key} disagrees with item count and workload duration"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_trial(trial: &Trial) -> Result<()> {
-    let mixed = &trial.mixed["result"];
+    let mixed = field(&trial.mixed, "result")?;
+    let schedule = &trial.schedule;
+    let quick = bool_field(field(schedule, "quick")?, "quick")?;
+    let parallel = bool_field(field(schedule, "parallel")?, "parallel")?;
+    hash(schedule, "binarySha256")?;
+    hash(mixed, "traceSha256")?;
+    let rounds = if quick { 8 } else { 64 };
+    if schedule["name"] != "forge-readwidth-restart-v1"
+        || !schedule["host"].is_object()
+        || schedule["host"]
+            .as_object()
+            .is_some_and(|host| host.is_empty())
+        || schedule["groups"] != 4
+        || schedule["membersPerGroup"] != 3
+        || schedule["replicaAcks"] != 2
+        || schedule["returningGroup"] != 0
+        || schedule["returningMember"] != 2
+        || schedule["ownerByteLimit"] != (8 << 20)
+        || schedule["restartTrigger"] != "measured_join"
+        || schedule["initialDebtByGroup"] != json!([1, 0, 0, 0])
+        || schedule["sentinelBytes"] != (32 << 10)
+        || trial.mixed["profile"] != "restart"
+        || trial.mixed["parallel"] != parallel
+        || mixed["workload"] != "forge-readwidth-mixed-v1"
+        || mixed["quick"] != quick
+        || mixed["groups"] != 4
+        || mixed["blobBytes"] != (if quick { 8 } else { 32 } << 10)
+        || mixed["callsPerClient"] != rounds
+        || mixed["readClients"] != 4
+        || mixed["writeClients"] != 2
+        || mixed["readItemsPerCall"] != 32
+        || mixed["writeItemsPerCall"] != 4
+    {
+        return Err("unexpected workload settings for restart v1".into());
+    }
+    let expected_read_calls = rounds * 4;
+    let expected_read_items = expected_read_calls * 32;
+    let expected_write_calls = rounds * 2;
+    let expected_candidates = expected_write_calls * 4;
     let reads = field(mixed, "reads")?;
     let writes = field(mixed, "writes")?;
-    let expected_candidates = integer(field(mixed, "callsPerClient")?, "callsPerClient")?
-        .checked_mul(integer(field(mixed, "writeClients")?, "writeClients")?)
-        .and_then(|n| {
-            n.checked_mul(integer(&mixed["writeItemsPerCall"], "writeItemsPerCall").ok()?)
-        })
-        .ok_or_else(|| "candidate write count overflow or malformed field".to_owned())?;
-    let attempted = integer(field(writes, "attemptedCalls")?, "write attemptedCalls")?;
-    let expected_write_calls = integer(field(mixed, "callsPerClient")?, "callsPerClient")?
-        .checked_mul(integer(field(mixed, "writeClients")?, "writeClients")?)
-        .ok_or_else(|| "write call count overflow".to_owned())?;
-    let acked_calls = integer(field(writes, "acknowledgedCalls")?, "acknowledgedCalls")?;
-    let acked_items = integer(field(writes, "acknowledgedItems")?, "acknowledgedItems")?;
-    let post_verified = integer(
-        field(writes, "postWriteVerifiedItems")?,
-        "postWriteVerifiedItems",
-    )?;
-    if attempted != expected_write_calls
-        || acked_calls > attempted
-        || acked_items > expected_candidates
-        || post_verified > acked_items
-    {
-        return Err("mixed write counts are inconsistent".into());
-    }
-    let expected_read_calls = integer(field(mixed, "callsPerClient")?, "callsPerClient")?
-        .checked_mul(integer(field(mixed, "readClients")?, "readClients")?)
-        .ok_or_else(|| "read call count overflow".to_owned())?;
-    let expected_read_items = expected_read_calls
-        .checked_mul(integer(
-            field(mixed, "readItemsPerCall")?,
-            "readItemsPerCall",
-        )?)
-        .ok_or_else(|| "read item count overflow".to_owned())?;
-    if integer(field(reads, "attemptedCalls")?, "read attemptedCalls")? != expected_read_calls
-        || integer(field(reads, "verifiedItems")?, "verifiedItems")? > expected_read_items
-        || (trial.mode == CANDIDATE
-            && (integer(field(reads, "verifiedItems")?, "verifiedItems")? != expected_read_items
-                || integer(field(reads, "verifiedCalls")?, "verifiedCalls")?
-                    != expected_read_calls))
+    if count(reads, "attemptedCalls")? != expected_read_calls
+        || count(reads, "verifiedCalls")? != expected_read_calls
+        || count(reads, "verifiedItems")? != expected_read_items
+        || count(reads, "refusedCalls")? != 0
+        || !empty_map(reads, "refusalReasons")?
+        || !empty_map(reads, "errorReasons")?
     {
         return Err("mixed read totals do not match the configured workload".into());
     }
+
+    let acked_calls = count(writes, "acknowledgedCalls")?;
+    let acked_items = count(writes, "acknowledgedItems")?;
+    let refused = count(writes, "refusedCalls")?;
+    if count(writes, "attemptedCalls")? != expected_write_calls
+        || acked_calls.checked_add(refused) != Some(expected_write_calls)
+        || !(acked_calls * 4..=acked_calls * 4 + refused * 3).contains(&acked_items)
+        || count(writes, "postWriteVerifiedItems")? != acked_items
+        || count(mixed, "postWriteVerifiedItems")? != acked_items
+        || !field(mixed, "postWriteError")?.is_null()
+        || writes
+            .get("postWriteError")
+            .is_some_and(|error| !error.is_null())
+        || !empty_map(writes, "errorReasons")?
+        || count(&trial.restart, "acknowledgedWriteIdentities")? != acked_items
+    {
+        return Err("mixed write counts or readback are inconsistent".into());
+    }
+    let reasons = field(writes, "refusalReasons")?
+        .as_object()
+        .ok_or("write refusal reasons must be an object")?;
+    let refusal_items = reasons.iter().try_fold(0_u64, |sum, (reason, value)| {
+        let mut words = reason.split_whitespace();
+        let explicit = matches!(words.next(), Some("rpc" | "item"))
+            && words.next() == Some("ResourceExhausted");
+        let count = integer(value, "refusal reason count")?;
+        if !explicit || count == 0 {
+            return Err("expected explicit ResourceExhausted refusal reasons".to_owned());
+        }
+        sum.checked_add(count)
+            .ok_or_else(|| "refusal reason count overflow".to_owned())
+    })?;
+    if !(refused..=refused * 4).contains(&refusal_items) {
+        return Err("refusal reasons do not match refused write calls".into());
+    }
+
+    let seconds = nonnegative(mixed, "seconds")?;
+    validate_rate(
+        reads,
+        "verifiedItemsPerSecond",
+        expected_read_items,
+        seconds,
+    )?;
+    validate_rate(writes, "acknowledgedItemsPerSecond", acked_items, seconds)?;
+    validate_latency(reads, "verifiedLatencyMs", expected_read_calls)?;
+    validate_latency(writes, "acknowledgedLatencyMs", acked_calls)?;
+
     let storage = &trial.storage;
     let full = integer(field(storage, "fullCandidateKeys")?, "fullCandidateKeys")?;
     let partial = integer(
@@ -213,11 +339,18 @@ fn validate_trial(trial: &Trial) -> Result<()> {
         field(storage, "absentCandidateKeys")?,
         "absentCandidateKeys",
     )?;
-    if full + partial + absent != expected_candidates
+    if full
+        .checked_add(partial)
+        .and_then(|n| n.checked_add(absent))
+        != Some(expected_candidates)
+        || full < acked_items
         || integer(field(storage, "acknowledgedWrites")?, "acknowledgedWrites")? != acked_items
         || integer(field(storage, "seedCopies")?, "seedCopies")? != 96
         || integer(field(storage, "sentinelCopies")?, "sentinelCopies")? != 3
         || integer(field(storage, "owners")?, "owners")? != 12
+        || storage["groups"] != 4
+        || storage["quick"] != quick
+        || count(&trial.restart, "verifiedSentinelCopies")? != 3
         || !bool_field(
             field(storage, "allOwnerSummariesMatchIndependentContents")?,
             "summary match",
@@ -248,78 +381,52 @@ fn validate_trial(trial: &Trial) -> Result<()> {
             return Err(format!("memory report is missing {required}"));
         }
     }
-    let mut rss_sum = 0u64;
-    let mut hwm_sum = 0u64;
-    for process in processes.values() {
-        rss_sum += integer(field(process, "rssKiB")?, "rssKiB")?;
-        hwm_sum += integer(field(process, "lifetimeHwmKiB")?, "lifetimeHwmKiB")?;
-    }
-    if rss_sum != integer(field(memory, "rssTotalKiB")?, "rssTotalKiB")? || hwm_sum < rss_sum {
-        return Err("reported process RSS/HWM totals do not reconcile".into());
+    let rss_sum = processes.values().try_fold(0_u64, |sum, process| {
+        let rss = count(process, "rssKiB")?;
+        if count(process, "lifetimeHwmKiB")? < rss {
+            return Err("process lifetime HWM is below sampled RSS".to_owned());
+        }
+        sum.checked_add(rss)
+            .ok_or_else(|| "process RSS total overflow".to_owned())
+    })?;
+    if rss_sum != count(memory, "rssTotalKiB")? {
+        return Err("reported process RSS total does not reconcile".into());
     }
 
+    let read_overlap = count(reads, "successfulCallsOverlappingOtherTraffic")?;
+    let write_overlap = count(writes, "successfulCallsOverlappingOtherTraffic")?;
+    let startup_overlap = nonnegative(&trial.restart, "verifiedReadWriteStartupOverlapMs")?;
+    let owner_startup = nonnegative(&trial.restart, "ownerStartToReadyMs")?;
+    nonnegative(&trial.restart, "readyToObservedEmptyDebtMs")?;
+    nonnegative(&trial.restart, "mixedEndToObservedEmptyDebtMs")?;
     let mixed_pass = bool_field(field(mixed, "passed")?, "mixed passed")?;
     let restart_pass = bool_field(field(&trial.restart, "passed")?, "restart passed")?;
+    if read_overlap > expected_read_calls
+        || write_overlap > acked_calls
+        || (read_overlap > 0) != (write_overlap > 0)
+        || mixed_pass != (write_overlap > 0)
+        || startup_overlap > owner_startup
+        || (startup_overlap > 0.0 && !mixed_pass)
+        || restart_pass != (mixed_pass && startup_overlap > 0.0)
+    {
+        return Err("mixed and startup overlap witnesses disagree".into());
+    }
     if trial.mode == CANDIDATE {
         if trial.exit != 0
-            || !mixed_pass
             || !restart_pass
-            || acked_items != expected_candidates
-            || acked_calls != attempted
-            || post_verified != expected_candidates
+            || refused != 0
             || full != expected_candidates
             || partial != 0
             || absent != 0
-            || number(
-                field(&trial.restart, "verifiedReadWriteStartupOverlapMs")?,
-                "startup overlap",
-            )? <= 0.0
         {
             return Err(
                 "candidate trial did not pass complete mixed and restart verification".into(),
             );
         }
-    } else if !mixed_pass || !restart_pass || trial.exit != 0 {
-        let refusals = field(writes, "refusalReasons")?
-            .as_object()
-            .ok_or_else(|| "refusalReasons must be an object".to_owned())?;
-        let refusal_failure = integer(field(writes, "refusedCalls")?, "refusedCalls")? > 0
-            && !refusals.is_empty()
-            && refusals
-                .keys()
-                .all(|reason| reason.contains("ResourceExhausted"))
-            && field(writes, "errorReasons")?
-                .as_object()
-                .is_some_and(|m| m.is_empty())
-            && field(reads, "errorReasons")?
-                .as_object()
-                .is_some_and(|m| m.is_empty())
-            && field(reads, "refusalReasons")?
-                .as_object()
-                .is_some_and(|m| m.is_empty())
-            && integer(field(reads, "refusedCalls")?, "refusedCalls")? == 0
-            && integer(field(reads, "verifiedItems")?, "verifiedItems")? == expected_read_items;
-        let overlap_failure = mixed_pass
-            && acked_calls == attempted
-            && integer(field(writes, "refusedCalls")?, "refusedCalls")? == 0
-            && field(writes, "errorReasons")?
-                .as_object()
-                .is_some_and(|m| m.is_empty())
-            && post_verified == expected_candidates
-            && integer(field(reads, "verifiedItems")?, "verifiedItems")? == expected_read_items
-            && (number(
-                field(writes, "successfulCallsOverlappingOtherTraffic")?,
-                "successful write overlap",
-            )? == 0.0
-                || number(
-                    field(&trial.restart, "verifiedReadWriteStartupOverlapMs")?,
-                    "startup overlap",
-                )? == 0.0);
-        if trial.exit != 1 || (!refusal_failure && !overlap_failure) {
-            return Err("baseline failure is not attributable to explicit admission refusal or missing overlap".into());
-        }
+    } else if trial.exit != if restart_pass { 0 } else { 1 } {
+        return Err("baseline exit disagrees with reported mixed restart outcome".into());
     }
-    let _ = reads;
+
     Ok(())
 }
 
@@ -329,11 +436,8 @@ mod tests {
 
     fn trial(mode: &str, pass: bool) -> Trial {
         let candidate = mode == CANDIDATE;
-        let (acked, refused, successful_write_overlap) = if candidate {
-            (512, 0, 3.0)
-        } else {
-            (0, 128, 0.0)
-        };
+        let (acked, refused, successful_write_overlap) =
+            if candidate { (512, 0, 3) } else { (0, 128, 0) };
         let mut processes = serde_json::Map::new();
         for name in ["client", "router"] {
             processes.insert(name.into(), json!({"rssKiB": 10, "lifetimeHwmKiB": 20}));
@@ -351,25 +455,30 @@ mod tests {
             exit: if pass { 0 } else { 1 },
             schedule: json!({"type":"restart_schedule", "host":{"arch":"aarch64"}, "quick":false,
                 "parallel":true, "groups":4, "membersPerGroup":3, "replicaAcks":2,
+                "binarySha256":if candidate {"a".repeat(64)} else {"b".repeat(64)},
+                "name":"forge-readwidth-restart-v1", "initialDebtByGroup":[1,0,0,0],
+                "ownerByteLimit":8388608, "restartTrigger":"measured_join",
                 "returningGroup":0, "returningMember":2, "sentinelBytes":32768}),
-            mixed: json!({"type":"mixed", "result": {
-                "passed":candidate, "workload":"forge-readwidth-mixed-v1", "traceSha256":"trace",
-                "quick":false, "blobBytes":32768, "callsPerClient":64, "readClients":4,
+            mixed: json!({"type":"mixed", "profile":"restart", "parallel":true, "result": {
+                "passed":candidate, "workload":"forge-readwidth-mixed-v1", "traceSha256":"c".repeat(64),
+                "quick":false,"groups":4, "seconds":1.0,"postWriteError":null,"postWriteVerifiedItems":acked, "blobBytes":32768, "callsPerClient":64, "readClients":4,
                 "writeClients":2, "readItemsPerCall":32, "writeItemsPerCall":4,
-                "reads":{"attemptedCalls":256,"verifiedCalls":256,"verifiedItems":8192,"verifiedItemsPerSecond":100.0,"errorReasons":{},"refusedCalls":0,"refusalReasons":{},
-                    "verifiedLatencyMs":{"p99":10.0}},
+                "reads":{"attemptedCalls":256,"verifiedCalls":256,"verifiedItems":8192,"verifiedItemsPerSecond":8192.0,"errorReasons":{},"refusedCalls":0,"refusalReasons":{},
+                    "successfulCallsOverlappingOtherTraffic":successful_write_overlap, "verifiedLatencyMs":{"samples":256,"p99":10.0}},
                 "writes":{"attemptedCalls":128,"acknowledgedCalls":if candidate {128} else {0},
                     "acknowledgedItems":acked,"postWriteVerifiedItems":acked,"refusedCalls":refused,
                     "refusalReasons":if candidate {json!({})} else {json!({"rpc ResourceExhausted owner unary queue full":128})},
                     "errorReasons":{}, "successfulCallsOverlappingOtherTraffic":successful_write_overlap,
-                    "acknowledgedItemsPerSecond":if candidate {200.0} else {0.0},
-                    "acknowledgedLatencyMs":{"p99":if candidate {json!(5.0)} else {Value::Null}}}
+                    "acknowledgedItemsPerSecond":acked,
+                    "acknowledgedLatencyMs":{"samples":if candidate {128} else {0}, "p99":if candidate {json!(5.0)} else {Value::Null}}}
             }}),
             storage: json!({"fullCandidateKeys":if candidate {512} else {4},
                 "partialCandidateKeys":if candidate {0} else {20}, "absentCandidateKeys":if candidate {0} else {488},
-                "acknowledgedWrites":acked,"seedCopies":96,"sentinelCopies":3,"owners":12,
+                "acknowledgedWrites":acked,"groups":4,"quick":false,"seedCopies":96,"sentinelCopies":3,"owners":12,
                 "allOwnerSummariesMatchIndependentContents":true}),
             restart: json!({"passed":candidate,"verifiedReadWriteStartupOverlapMs":if candidate {3.0} else {0.0},
+                "ownerStartToReadyMs":10.0, "mixedEndToObservedEmptyDebtMs":1000.0,
+                "acknowledgedWriteIdentities":acked,"verifiedSentinelCopies":3,
                 "readyToObservedEmptyDebtMs":2000.0,"finalDebtByGroup":[0,0,0,0],
                 "memoryAfterDrain":{"rssTotalKiB":140,"processes":processes}}),
         }
@@ -410,7 +519,7 @@ mod tests {
             .contains("alternating order")
         );
         let mut changed = trial(CANDIDATE, true);
-        changed.schedule["replicaAcks"] = json!(3);
+        changed.schedule["host"]["arch"] = json!("x86_64");
         assert!(
             summarize(vec![
                 trial(BASELINE, false),
@@ -430,6 +539,135 @@ mod tests {
             ])
             .unwrap_err()
             .contains("candidate trial")
+        );
+    }
+
+    #[test]
+    fn bounds_input_reads_before_utf8_and_json_decoding() {
+        use std::io::{BufReader, repeat};
+
+        let line = repeat(b'x');
+        assert!(
+            parse(BufReader::new(line))
+                .unwrap_err()
+                .contains("line 1 exceeds")
+        );
+        let block = vec![b'x'; (MAX_LINE_BYTES - 1) as usize];
+        let block = [block, vec![b'\n']].concat();
+        let long = (0..17)
+            .flat_map(|_| block.iter().copied())
+            .collect::<Vec<_>>();
+        assert!(
+            parse(long.as_slice())
+                .unwrap_err()
+                .contains("log exceeds 16 MiB")
+        );
+    }
+
+    #[test]
+    fn rejects_between_pair_drift() {
+        let mut trials = vec![
+            trial(BASELINE, false),
+            trial(CANDIDATE, true),
+            trial(CANDIDATE, true),
+            trial(BASELINE, false),
+        ];
+        trials[2].schedule["binarySha256"] = json!("d".repeat(64));
+        assert!(
+            summarize(trials.clone())
+                .unwrap_err()
+                .contains("binary hash")
+        );
+        trials[2].schedule["binarySha256"] = trials[1].schedule["binarySha256"].clone();
+        for t in &mut trials[2..] {
+            t.mixed["result"]["traceSha256"] = json!("e".repeat(64));
+        }
+        assert!(
+            summarize(trials)
+                .unwrap_err()
+                .contains("mismatched workload settings")
+        );
+    }
+
+    #[test]
+    fn quick_profile_accounts_for_fixed_size_sentinel() {
+        let quick = |mut t: Trial, candidate: bool| {
+            t.schedule["quick"] = json!(true);
+            t.storage["quick"] = json!(true);
+            let m = &mut t.mixed["result"];
+            m["quick"] = json!(true);
+            m["blobBytes"] = json!(8192);
+            m["callsPerClient"] = json!(8);
+            for k in ["attemptedCalls", "verifiedCalls"] {
+                m["reads"][k] = json!(32);
+            }
+            for k in ["verifiedItems", "verifiedItemsPerSecond"] {
+                m["reads"][k] = json!(1024);
+            }
+            m["reads"]["verifiedLatencyMs"]["samples"] = json!(32);
+            m["writes"]["attemptedCalls"] = json!(16);
+            if candidate {
+                for k in [
+                    "acknowledgedItems",
+                    "acknowledgedItemsPerSecond",
+                    "postWriteVerifiedItems",
+                ] {
+                    m["writes"][k] = json!(64);
+                }
+                m["postWriteVerifiedItems"] = json!(64);
+                m["writes"]["acknowledgedCalls"] = json!(16);
+                m["writes"]["acknowledgedLatencyMs"]["samples"] = json!(16);
+                t.storage["acknowledgedWrites"] = json!(64);
+                t.restart["acknowledgedWriteIdentities"] = json!(64);
+                t.storage["fullCandidateKeys"] = json!(64);
+            } else {
+                m["writes"]["refusedCalls"] = json!(16);
+                m["writes"]["refusalReasons"]["rpc ResourceExhausted owner unary queue full"] =
+                    json!(16);
+                t.storage["absentCandidateKeys"] = json!(40);
+            }
+            t
+        };
+        let base = quick(trial(BASELINE, false), false);
+        let candidate = quick(trial(CANDIDATE, true), true);
+        let report = summarize(vec![base.clone(), candidate.clone(), candidate, base]).unwrap();
+        assert_eq!(
+            report["logicalOwnerBytesLowerBound"][CANDIDATE]["median"],
+            json!(2_457_600.0)
+        );
+    }
+
+    #[test]
+    fn rejects_inconsistent_outcomes_and_overflow() {
+        let good = trial(CANDIDATE, true);
+        let mut bad = good.clone();
+        bad.mixed["result"]["writes"]["acknowledgedLatencyMs"]["p99"] = Value::Null;
+        assert!(
+            validate_trial(&bad)
+                .unwrap_err()
+                .contains("successful calls")
+        );
+        let mut bad = good.clone();
+        bad.mixed["result"]["postWriteError"] = json!("bad bytes");
+        assert!(validate_trial(&bad).unwrap_err().contains("readback"));
+        let mut bad = trial(BASELINE, false);
+        bad.mixed["result"]["writes"]["refusedCalls"] = json!(129);
+        assert!(validate_trial(&bad).unwrap_err().contains("write counts"));
+        let mut bad = good.clone();
+        bad.storage["fullCandidateKeys"] = json!(u64::MAX);
+        bad.storage["partialCandidateKeys"] = json!(1);
+        assert!(
+            validate_trial(&bad)
+                .unwrap_err()
+                .contains("storage verdict")
+        );
+        let mut bad = good;
+        bad.restart["memoryAfterDrain"]["processes"]["client"]["rssKiB"] = json!(u64::MAX);
+        bad.restart["memoryAfterDrain"]["processes"]["client"]["lifetimeHwmKiB"] = json!(u64::MAX);
+        assert!(
+            validate_trial(&bad)
+                .unwrap_err()
+                .contains("RSS total overflow")
         );
     }
 
@@ -455,7 +693,7 @@ fn median_range(mut values: Vec<f64>) -> Value {
     values.sort_by(f64::total_cmp);
     let middle = values.len() / 2;
     let median = if values.len() % 2 == 0 {
-        (values[middle - 1] + values[middle]) / 2.0
+        values[middle - 1].midpoint(values[middle])
     } else {
         values[middle]
     };
@@ -472,18 +710,19 @@ fn metric(trial: &Trial, name: &str) -> Result<Option<f64>> {
         "read_p99_ms" => field(field(read, "verifiedLatencyMs")?, "p99")?,
         "write_p99_ms" => field(field(write, "acknowledgedLatencyMs")?, "p99")?,
         "startup_overlap_ms" => field(&trial.restart, "verifiedReadWriteStartupOverlapMs")?,
-        "repair_drain_ms" => field(&trial.restart, "readyToObservedEmptyDebtMs")?,
+        "ready_to_observed_empty_debt_ms" => field(&trial.restart, "readyToObservedEmptyDebtMs")?,
+        "mixed_end_to_observed_empty_debt_ms" => {
+            field(&trial.restart, "mixedEndToObservedEmptyDebtMs")?
+        }
         "rss_total_kib" => field(field(&trial.restart, "memoryAfterDrain")?, "rssTotalKiB")?,
         "process_hwm_sum_kib" => {
             let map = field(field(&trial.restart, "memoryAfterDrain")?, "processes")?
                 .as_object()
                 .ok_or_else(|| "memory process map missing".to_owned())?;
-            let sum: u64 = map
-                .values()
-                .map(|p| integer(&p["lifetimeHwmKiB"], "lifetimeHwmKiB"))
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .sum();
+            let sum = map.values().try_fold(0_u64, |sum, process| {
+                sum.checked_add(count(process, "lifetimeHwmKiB")?)
+                    .ok_or_else(|| "process HWM total overflow".to_owned())
+            })?;
             return Ok(Some(sum as f64));
         }
         _ => return Err(format!("unknown metric {name}")),
@@ -501,6 +740,11 @@ fn summarize(trials: Vec<Trial>) -> Result<Value> {
     for trial in &trials {
         validate_trial(trial).map_err(|e| format!("{}: {e}", trial.mode))?;
     }
+    let common_settings = settings(&trials[0]);
+    let binaries = [
+        &trials[0].schedule["binarySha256"],
+        &trials[1].schedule["binarySha256"],
+    ];
     let mut pairs = Vec::new();
     for (index, pair) in trials.as_chunks::<2>().0.iter().enumerate() {
         let expected = if index % 2 == 0 {
@@ -514,7 +758,7 @@ fn summarize(trials: Vec<Trial>) -> Result<Value> {
                 index + 1
             ));
         }
-        if settings(&pair[0]) != settings(&pair[1]) {
+        if pair.iter().any(|trial| settings(trial) != common_settings) {
             return Err(format!(
                 "pair {} has mismatched workload settings",
                 index + 1
@@ -530,6 +774,13 @@ fn summarize(trials: Vec<Trial>) -> Result<Value> {
         } else {
             &pair[1]
         };
+        if [
+            &base.schedule["binarySha256"],
+            &candidate.schedule["binarySha256"],
+        ] != binaries
+        {
+            return Err(format!("pair {} changes a service binary hash", index + 1));
+        }
         pairs.push((base, candidate));
     }
     let mut modes = BTreeMap::new();
@@ -539,7 +790,8 @@ fn summarize(trials: Vec<Trial>) -> Result<Value> {
         "read_p99_ms",
         "write_p99_ms",
         "startup_overlap_ms",
-        "repair_drain_ms",
+        "ready_to_observed_empty_debt_ms",
+        "mixed_end_to_observed_empty_debt_ms",
         "rss_total_kib",
         "process_hwm_sum_kib",
     ];
@@ -594,11 +846,14 @@ fn summarize(trials: Vec<Trial>) -> Result<Value> {
                 &trial.storage["partialCandidateKeys"],
                 "partialCandidateKeys",
             )?;
-            let fixed = integer(&trial.storage["seedCopies"], "seedCopies")?
-                + integer(&trial.storage["sentinelCopies"], "sentinelCopies")?;
-            let min = fixed + full * 3 + partial;
-            let max = fixed + full * 3 + partial * 2;
-            Ok::<_, String>((min * blob_bytes, max * blob_bytes))
+            // Workload validation bounds every count and both payload sizes.
+            let fixed = count(&trial.storage, "seedCopies")? * blob_bytes
+                + count(&trial.storage, "sentinelCopies")?
+                    * count(&trial.schedule, "sentinelBytes")?;
+            Ok::<_, String>((
+                fixed + (full * 3 + partial) * blob_bytes,
+                fixed + (full * 3 + partial * 2) * blob_bytes,
+            ))
         })
         .collect::<Result<Vec<_>>>()?;
     let byte_metrics = |mode: &str, upper: bool| {
@@ -613,7 +868,8 @@ fn summarize(trials: Vec<Trial>) -> Result<Value> {
     };
     let summary = json!({
         "type": "restart_pair_summary", "pairs": pairs.len(),
-        "alternatingOrder": true, "sameSettingsWithinPairs": true,
+        "alternatingOrder": true, "sameSettingsWithinPairs": true, "sameSettingsAcrossPairs": true,
+        "binarySha256ByMode": {(BASELINE): binaries[0], (CANDIDATE): binaries[1]},
         "blobBytes": blob_bytes,
         "modeMetrics": modes,
         "logicalOwnerBytesLowerBound": {BASELINE: byte_metrics(BASELINE, false), CANDIDATE: byte_metrics(CANDIDATE, false)},
