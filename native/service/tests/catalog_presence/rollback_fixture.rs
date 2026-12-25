@@ -1,5 +1,12 @@
 //! Shared setup for testing catalog writes during loss of a pending owner.
 
+#[path = "rollback_fixture/active.rs"]
+mod active;
+#[path = "rollback_fixture/identity.rs"]
+mod identity;
+#[path = "rollback_fixture/upload.rs"]
+mod upload;
+
 use super::*;
 use serde_json::Value;
 use std::{
