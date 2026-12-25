@@ -106,6 +106,25 @@ retained bootstrap and catalog revision. The fixed-placement drill's
 `PASS quorum-drill` line covers the failure scenarios above.
 [Growth probe receipt contract](../native/service/examples/quorum-growth-probe/README.md)
 
+### Owner-local destination checks
+
+Use the [fresh-boot transfer trial](../test/guest/quorum-growth/vm/TRAFFIC.md)
+to compare the copy worker with `FORGE_LOCAL_VERIFY=0` and `1` in the
+ten-guest layout. Keep all three destination owners opted in across arms.
+Use the guest-lab `guest-quorum-grow` command for this trial. The loopback
+equivalent is `quorum-grow`. Both use the enrolled acknowledgement policy
+and require verification on all three destinations before activation.
+The trial uses strict three-ack enrollment and pairs runs within each
+starting condition, empty or restaged destinations.
+
+Keep the flag unset or `0` on serving quorum routers, init, status,
+prepare and abort. A refusal from an unavailable
+verifier or a bad receipt leaves the append pending. Check status and
+the worker revision before resuming a stopped worker. Retain the
+destination audit, CONFIG receipts and both bounded NIC snapshots.
+The transfer trial ends on the first boot and has no foreground clients
+in the measured worker interval. [Rollout and failure handling](QUORUM.md#verify-on-the-destination-owners)
+
 ## Combined owner and voter outage after an append
 
 Run the `repair` mode of the [growth runner](../test/guest/quorum-growth/run.sh)

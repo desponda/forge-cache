@@ -18,6 +18,25 @@ and exact route, action and replica agreement after a second boot. Also
 exercise cancellation when a prepared destination goes offline. Keep
 strict catalog results separate from the local two-copy profile.
 
+For [owner-local destination checks](QUORUM.md#verify-on-the-destination-owners),
+run these focused commands on Linux from the repository root.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --features guest-lab --test quorum_cli_lab local_verification_opt_in_is_reserved_for_quorum_copy_workers -- --exact
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service frontend::cluster::catalog::routing::tests::prepared_route_inherits_worker_verification_in_both_views -- --exact
+```
+
+The CLI fixture checks the normal and guest operator forms. The routing
+fixture checks that both prepared views inherit the worker choice while
+keeping all three acknowledgements in either bootstrap policy. Use the
+[four fresh guest plans](../test/guest/quorum-growth/vm/TRAFFIC.md) for a
+transfer comparison. Keep seeding, caller restage and the final replica
+audit outside the measurement window. Save the raw NIC samples and
+CONFIG receipts. The trial covers one physical host and does not measure
+CPU cost or physical storage I/O.
+
 For the [opt-in shared two-copy policy](decisions/0020-catalog-repair.md)
 use both the [process exercise](QUORUM_DRILL.md#combined-owner-and-voter-outage-after-an-append)
 and the [ten-guest recovery procedure](../test/guest/quorum-growth/vm/OUTAGE.md).

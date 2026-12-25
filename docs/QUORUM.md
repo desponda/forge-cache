@@ -224,15 +224,6 @@ append from a committed successor. Takeover uses the worker revision.
 Abort uses the CONFIG revision and can proceed with the target unavailable.
 [Growth and recovery procedure](QUORUM_GROWTH.md)
 
-On trusted loopback, `quorum-grow` and `quorum-resume` can use
-`FORGE_LOCAL_VERIFY=1` after all three standard destination owners enable
-the same setting. The worker takes compact proofs of freshly verified
-content from the pinned owners. Actual copies still use ByteStream, and
-logical pacing, the three-copy requirement, and the cutover fence still
-apply. Other quorum commands reject enablement. See the worker commands,
-failure handling, and traffic accounting in
-[Verify copies at the destination owners](QUORUM_GROWTH.md#verify-copies-at-the-destination-owners).
-
 Use matching growth-capable router, coordinator and owner binaries before
 the first prepare. Generation-one routers built before catalog growth only
 understand the original CONFIG encoding and revision. Once a prepare changes
@@ -240,6 +231,42 @@ that record, older routers fail the catalog configuration check. An abort
 also advances its revision and records history, even
 if generation 1 remains active. Keep those older binaries out of service
 after a placement transition and preserve the catalog and bootstrap together.
+
+### Verify on the destination owners
+
+Run `quorum-grow` or `quorum-resume` with `FORGE_LOCAL_VERIFY=1` on
+trusted loopback after enabling it on all three standard destination
+owners. Use `guest-quorum-grow` or `guest-quorum-resume` with the same
+setting on the isolated links in a `guest-lab` build. Preserve the
+destinations' enrolled volumes and ports during any restart. Keep the
+flag unset or `0` for quorum init, router, status, prepare and abort.
+Quorum-serving reads, action validation and background repair retain
+their streamed checks.
+
+This process-local choice works with strict and two-copy catalogs.
+Keep `FORGE_MIRROR_ACKS` matched to the immutable enrollment. Every append
+still verifies all three pinned destination copies, paces the same
+logical bytes and checks the same placement and worker fences. Objects
+remain limited to 16 MiB. The owner freshly verifies the whole object's digest and
+length and returns one compact receipt with its pinned identity and
+successful terminal status. Definite misses trigger a verified source
+ByteStream read, uploads to missing destinations and a check of each
+new copy. The worker uses compact receipts for destination checks and
+ByteStream for transfers.
+
+A missing verifier, malformed receipt, wrong owner, corrupt object or
+unavailable peer stops the worker's checks before it can commit the
+successor. The worker does not fall back automatically to streaming.
+Inspect `quorum-status` with the flag unset or `0`. To resume with
+streamed verification, stop and reap the old worker first, then invoke
+`quorum-resume` with the exact recorded worker revision and the flag
+unset or `0` for the pending append. [Worker commands and operational limits](QUORUM_GROWTH.md#verify-copies-at-the-destination-owners)
+
+The [four-plan guest traffic trial](../test/guest/quorum-growth/vm/TRAFFIC.md)
+uses otherwise identical strict catalogs and opt-in destination owners
+with the worker toggled between compact receipts and streamed checks.
+Its paired NIC snapshots cover source, destination and voter traffic
+across one worker interval on a single physical host.
 
 ## Reproduce
 
