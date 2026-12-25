@@ -73,6 +73,20 @@ data in memory for one run. It binds an ephemeral loopback port, serves
 one request at a time, caps retained bytes and entry counts, and uses
 absolute request deadlines. Persistent HTTP serving is outside its scope.
 
+The Linux launcher gives each build 120 seconds by default. Set
+`FORGE_SMOKE_BUILD_SECONDS` to an integer from 1 to 120 for a shorter
+budget. The launcher sends TERM and then KILL to its owned process groups
+and limits its reaping wait. Run `bash scripts/test-linux-smoke.sh` for
+normal exit with a lingering descendant and for TERM-resistant build,
+frontend and owner processes. The check uses synthetic commands and
+temporary directories.
+
+On Windows the Rust launcher gives the PowerShell script five minutes.
+The script enrolls its dedicated process in a kill-on-close Job Object
+before starting Bazel. If Windows refuses the assignment, the smoke
+stops before starting a build. Termination covers processes in that job.
+A forced launcher exit can leave its disposable scratch directory.
+
 ## Node reference baseline
 
 Historical. The retired SQLite server and its original Bash and Node

@@ -108,6 +108,7 @@ jobs:
       - name: Linux Bazel gRPC and HTTP replay
         if: runner.os == 'Linux'
         run: |
+          bash scripts/test-linux-smoke.sh
           curl -fsSL https://releases.bazel.build/7.6.1/release/bazel-7.6.1-linux-x86_64 -o "$RUNNER_TEMP/bazel"
           echo "ac6249d1192aea9feaf49dfee2ab50c38cee2454b00cf29bbec985a11795c025  $RUNNER_TEMP/bazel" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/bazel"

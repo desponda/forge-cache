@@ -42,14 +42,21 @@ fn serve(bazel: Option<&OsStr>) -> io::Result<()> {
         time::{Duration, Instant},
     };
 
-    // The fixture owns this direct child. Kill it if an I/O error or the
-    // harness deadline ends the run before the script exits normally.
+    // The fixture owns this direct child. On Windows the script joins a
+    // kill-on-close Job Object before launching any build process.
     struct Script(Child);
     impl Drop for Script {
         fn drop(&mut self) {
             if !matches!(self.0.try_wait(), Ok(Some(_))) {
                 let _ = self.0.kill();
-                let _ = self.0.wait();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    if matches!(self.0.try_wait(), Ok(Some(_))) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                eprintln!("could not confirm the smoke launcher exited within two seconds");
             }
         }
     }
@@ -67,7 +74,8 @@ fn serve(bazel: Option<&OsStr>) -> io::Result<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .ok_or_else(|| io::Error::other("missing repository root"))?;
-        let script = Command::new("pwsh")
+        let mut command = Command::new("pwsh");
+        command
             .current_dir(root)
             .args(["-NoProfile", "-NonInteractive", "-File"])
             .arg(root.join("scripts/bazel-smoke.ps1"))
@@ -75,8 +83,10 @@ fn serve(bazel: Option<&OsStr>) -> io::Result<()> {
             .arg(format!("http://{address}"))
             .arg("-Bazel")
             .arg(bazel)
-            .stdin(Stdio::null())
-            .spawn()?;
+            .stdin(Stdio::null());
+        #[cfg(windows)]
+        command.arg("-ContainProcessTree");
+        let script = command.spawn()?;
         Some((Script(script), Instant::now() + Duration::from_secs(300)))
     } else {
         None
