@@ -598,9 +598,9 @@ The hot-read fixture compares the entire index and segment before and after 32 r
 
 ### Owner retention
 
-On Linux build the Rust service and install the Node dependencies using the commands under [Rust REAPI service](#rust-reapi-service). The script creates fresh temporary stores and starts loopback processes with explicit limits.
+Run the owner contract on Linux. Cargo builds the real service for the selected profile. The fixture creates fresh temporary stores and starts loopback processes with explicit limits.
 
-    node scripts/native-retention.mjs native/service/target/release/forge-service
+    cargo test --locked --release --manifest-path native/service/Cargo.toml --test retention_contract
     cargo test --locked --manifest-path native/service/Cargo.toml --test retention_batch
     cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service
 
@@ -980,13 +980,17 @@ Run `cargo test --locked --manifest-path native/service/Cargo.toml --test ram_ad
 
 ## Live replica recovery
 
-Run `node scripts/native-reconcile.mjs native/service/target/debug/forge-service` from the root on Linux. The [live recovery procedure](RECONCILE.md) covers disjoint inventories, direct replica checks, partial page replay and conflicting or corrupt owners.
+Run the [Linux replica recovery fixture](RECONCILE.md) from the repository root. It covers disjoint inventories, direct replica checks, partial page replay and conflicting or corrupt owners.
+
+    cargo test --locked --manifest-path native/service/Cargo.toml --test reconcile_contract
 
 ## Stalled owner
 
 Run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service --test wave_missing --test slow_upload` on Linux. Check fast and slow failures, cooldown expiry, strict mode, refusal of a second outage and durable repair for a degraded upload. Repeat the [guest outage replay](GUEST_OUTAGE.md#paired-slow-connection-replay) for elapsed time and independent disk audits.
 
-Run `node scripts/native-stall.mjs native/service/target/debug/forge-service` on Linux with Node 24. The fixture pauses a connected owner, acknowledges a batch after its deadline and checks a second batch, ByteStream upload, action publication, presence and upload status within four seconds total. It then pauses a second owner, requires refusal and verifies automatic recovery after resumption.
+Run the [stall fixture](../native/service/tests/transport_stall.rs) on Linux. It pauses a connected owner, acknowledges a batch after its deadline and checks a second batch, ByteStream upload, action publication, presence and upload status within four seconds total. It then pauses a second owner, requires refusal and verifies automatic recovery after resumption.
+
+    cargo test --locked --manifest-path native/service/Cargo.toml --test transport_stall -- --show-output
 
 In one ARM64 Linux VM debug run against `2e2dd3d`, the second batch alone took 5,012 ms and failed the budget. With cooldown the first request took 5,015 ms and the five subsequent operations took 68 ms combined. This is a deterministic process suspension scenario with tiny payloads. It provides no sustained throughput or tail latency estimate.
 
