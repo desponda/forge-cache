@@ -81,6 +81,7 @@ async fn receive(
         plan,
         bytes,
         Some(Instant::now() + Duration::from_secs(5)),
+        async |_| Ok(()),
     )
     .await
 }
@@ -257,6 +258,17 @@ async fn cold_capture_keeps_only_the_slice_and_never_seeds_from_a_failed_tail() 
         assert!(cache.streaming(&request).whole_read());
         assert_eq!(output.capacity(), 8);
     }
+    // Clean frame EOF alone cannot publish proofs if the status is ambiguous.
+    let failed = receive_replica(
+        ready(Ok(tokio_stream::iter(framed(&input)))),
+        &plan,
+        &mut output,
+        None,
+        async |_| Err(Status::data_loss("conflicting completion")),
+    )
+    .await;
+    assert!(matches!(failed, Err(e) if e.code() == Code::DataLoss));
+    assert!(cache.streaming(&request).whole_read());
     // A cancelled read received every logical byte but still awaits trailers.
     let pending = tokio_stream::iter(framed(&input)).chain(tokio_stream::pending());
     assert!(

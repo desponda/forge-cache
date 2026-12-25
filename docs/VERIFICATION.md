@@ -1252,6 +1252,26 @@ Three historical ARM64 Linux tmpfs trials with the Node driver against the prefi
 
 ## Frontend RAM verification
 
+For the [shared router cache](ROUTER_RAM.md) run the following on Linux.
+
+```sh
+cargo test --locked --manifest-path native/service/Cargo.toml \
+  --test router_ram --test router_ram_growth --test router_ram_validation \
+  --test router_ram_backpressure --test quorum_router_ram --test router_ram_integrity \
+  --test router_ram_join --test router_ram_settings --test wave_overlap \
+  --example router-hot
+```
+
+Verify that both public read APIs reuse the same bytes across shards, that
+live growth copies the actual replicas, and that missing receipts still gate
+reads. The stalled-client test closes every parked response and requires a
+replacement wave and graceful shutdown. The integrity fixture exercises
+corrupt copies, cancellation and fallback. The scripted owners also return
+conflicting completion statuses and an extra unary message. Neither can
+count as a verified fill or advance second-hit admission. For throughput, run the [paired
+trial](ROUTER_RAM.md#measurements) and report requests refused at capacity
+separately from verified calls.
+
 Run `cargo test --locked --manifest-path native/service/Cargo.toml --test ram_admission` on Linux. The Rust wire suite covers overlapping fills, missing trailers, zero-window response delivery after eviction and second-hit admission. The historical [RAM fixture](FRONTEND_RAM.md) observed 11 owner reads with caching off and 2 with 2 MiB enabled in an ARM64 VM. Unit tests also stall readers on four separate evicted allocations and verify that deadlines release memory and permits. [Wire test parity](RAM_ADMISSION_TESTS.md) records the assertion coverage.
 
 ## Live replica recovery

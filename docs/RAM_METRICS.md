@@ -1,6 +1,6 @@
 # Frontend RAM metrics
 
-The single-owner frontend can expose its [volatile read-cache](FRONTEND_RAM.md) metrics on a separate IPv4 loopback listener. Set `FORGE_FRONTEND_METRICS_PORT` on the frontend process. Omit the variable to keep the listener off. Use 0 to allocate a free port.
+A [cluster router](ROUTER_RAM.md) emits these same process-wide series alongside mirror metrics on `FORGE_INVENTORY_PORT` when RAM is enabled. The single-upstream frontend can expose its [volatile read-cache](FRONTEND_RAM.md) metrics on a separate IPv4 loopback listener. Set `FORGE_FRONTEND_METRICS_PORT` on the frontend process. Omit the variable to keep the listener off. Use 0 to allocate a free port.
 
     FORGE_FRONTEND_RAM_BYTES=67108864 FORGE_FRONTEND_METRICS_PORT=9093 forge-service frontend 9101 9092
 

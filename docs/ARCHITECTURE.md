@@ -176,7 +176,11 @@ The inventory captures admission charges and limits at the same revision. Treat 
 
 ## Verified frontend reads
 
-A [single-owner frontend](FRONTEND_RAM.md) can retain immutable full reads after size, SHA-256 and stream completion checks. Resident bytes and keys have separate ceilings. Four transfer permits bound concurrent fills and evicted payloads still pinned by readers. Visiting only occupied slots avoids walking thousands of empty entries under a small byte budget.
+A [single-upstream frontend](FRONTEND_RAM.md) can retain immutable full reads after size, SHA-256 and stream completion checks. Resident bytes and keys have separate ceilings. Four transfer permits bound concurrent fills and evicted payloads still pinned by readers. Visiting only occupied slots avoids walking thousands of empty entries under a small byte budget.
+
+A [router](ROUTER_RAM.md) shares one optional clock across all owner groups and routing snapshots in the process. The key is the digest and declared length in the one supported instance. Batch reads and complete ByteStream reads publish only verified objects. Range hits can use those bytes. Range misses stay on the existing proof path. A batch copies each admitted payload out of its RPC buffer so a small resident cannot pin an entire response. Each distinct key counts once per batch for admission. Ingress limits still cover the whole response, including repeated positions.
+
+The cache lives at the two public read handlers, after request validation, placement selection and any required quorum receipt checks. Internal reads, presence checks, dependency validation, repair and migration continue to use authoritative storage. A hit can outlive removal on storage. Operators must keep retention of verified bytes disabled when access must end at eviction.
 
 ## Live reconciliation
 
