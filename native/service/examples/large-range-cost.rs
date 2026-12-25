@@ -8,19 +8,17 @@
 //!
 //! Use the same measurement binary, unused loopback port and isolated TMPDIR
 //! for alternating control and candidate owners. Repeat for head, tail,
-//! whole and historical, with idle and pair load. Add --duplicate-before-read
+//! head-over, whole and historical, with idle and pair load. Add --duplicate-before-read
 //! to match the historical upload prelude. With pair, both independent RPCs
 //! must overlap at the client. The shared process counters cover both calls.
 //! Completion includes frame verification in the driver. Paired reads
 //! exercise CPU and read-path contention without a competing store writer.
 //!
 //! store/large_read.rs resolves all extents and authenticates the whole object
-//! before response headers at either offset. LargeRead::next_chunk then
-//! walks extent metadata to the requested offset and rereads each intersecting
-//! chunk, which can differ in length and count by offset. ByteStream schedules
-//! each delivery step on the blocking pool. store/large_put.rs and
-//! native/src/segment/append.rs change append/writeback cadence. Both arms
-//! use the same whole-object read path.
+//! before response headers at either offset. The streamed path then rereads
+//! each intersecting extent. The small-range path captures the slice during
+//! authentication. The receipt models both paths from CDC v1 boundaries in
+//! the fixed corpus, without the owner index or observed process I/O.
 //! Compare head/tail headers, first DATA, and process rchar/syscr/read_bytes to
 //! distinguish changed read work from offset-specific replay and cache or
 //! scheduling effects. Procfs counters include all activity in one owner.
@@ -86,14 +84,17 @@ mod trial {
     use tokio::time::timeout;
     use tonic::transport::{Channel, Endpoint};
 
-    const USAGE: &str = "large-range-cost FORGE_SERVICE PORT head|tail|whole|historical idle|pair [--duplicate-before-read]";
+    const USAGE: &str = "large-range-cost FORGE_SERVICE PORT head|tail|head-over|whole|historical idle|pair [--duplicate-before-read]";
     const SIZE: usize = 128 << 20;
     const SLICE: usize = 128 << 10;
+    const MIN_EXTENT: usize = 16 << 10;
+    const MAX_EXTENT: usize = 256 << 10;
 
     #[derive(Clone, Copy)]
     enum Shape {
         Head,
         Tail,
+        HeadOver,
         Whole,
         Historical,
     }
@@ -103,6 +104,7 @@ mod trial {
             match value {
                 "head" => Ok(Self::Head),
                 "tail" => Ok(Self::Tail),
+                "head-over" => Ok(Self::HeadOver),
                 "whole" => Ok(Self::Whole),
                 "historical" => Ok(Self::Historical),
                 _ => Err(USAGE.into()),
@@ -113,6 +115,7 @@ mod trial {
             match self {
                 Self::Head => "head",
                 Self::Tail => "tail",
+                Self::HeadOver => "head-over",
                 Self::Whole => "whole",
                 Self::Historical => "historical",
             }
@@ -122,6 +125,7 @@ mod trial {
             match self {
                 Self::Head => 0..SLICE,
                 Self::Tail => SIZE - SLICE..SIZE,
+                Self::HeadOver => 0..SLICE + 1,
                 Self::Whole => 0..SIZE,
                 Self::Historical => blob.range(),
             }
@@ -179,26 +183,113 @@ mod trial {
         u64::try_from(start.elapsed().as_nanos()).expect("bounded trial")
     }
 
-    // Regenerate the streamed-owner-cost v1 corpus at any offset without
-    // scanning earlier frames. The upload implementation supplies the digest.
-    fn check_bytes(offset: usize, bytes: &[u8]) -> bool {
-        let mut at = offset;
-        let mut left = bytes;
-        while !left.is_empty() {
-            let mut word = (workload::SEED ^ (SIZE as u64).rotate_left(32))
-                .wrapping_add((at as u64 / 8 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-            word = (word ^ (word >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            word = (word ^ (word >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            let expected = (word ^ (word >> 31)).to_le_bytes();
-            let start = at % 8;
-            let count = (8 - start).min(left.len());
-            if left[..count] != expected[start..start + count] {
-                return false;
-            }
-            at += count;
-            left = &left[count..];
+    // Regenerate the streamed-owner-cost v1 corpus with an explicit
+    // object size so unit tests can exercise the same oracle on small inputs.
+    fn word(size: usize, index: usize) -> [u8; 8] {
+        let mut word = (workload::SEED ^ (size as u64).rotate_left(32))
+            .wrapping_add((index as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        word = (word ^ (word >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        word = (word ^ (word >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (word ^ (word >> 31)).to_le_bytes()
+    }
+
+    fn fill(size: usize, mut offset: usize, mut output: &mut [u8]) {
+        while !output.is_empty() {
+            let expected = word(size, offset / 8);
+            let start = offset % 8;
+            let count = (8 - start).min(output.len());
+            output[..count].copy_from_slice(&expected[start..start + count]);
+            offset += count;
+            output = &mut output[count..];
         }
-        true
+    }
+
+    #[derive(Default, Debug, PartialEq, Eq)]
+    struct ExtentReads {
+        extents: usize,
+        bytes: usize,
+    }
+
+    impl ExtentReads {
+        fn record(&mut self, bytes: usize) {
+            self.extents += 1;
+            self.bytes += bytes;
+        }
+
+        fn json(&self) -> Value {
+            json!({"payload_extent_reads": self.extents, "payload_extent_bytes": self.bytes})
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ReadWork {
+        authentication: ExtentReads,
+        streamed: ExtentReads,
+    }
+
+    impl ReadWork {
+        fn predict(blob: &Blob, range: Range<usize>) -> Result<Self> {
+            if blob.size > SIZE || range.start >= range.end || range.end > blob.size {
+                return Err("invalid extent model input".into());
+            }
+            let mut authentication = ExtentReads::default();
+            let mut streamed = ExtentReads::default();
+            let mut window = vec![0; MAX_EXTENT];
+            let mut seen = std::collections::BTreeSet::new();
+            let mut whole = Sha256::new();
+            let mut offset = 0;
+            let mut carried = 0;
+            while offset < blob.size {
+                let used = MAX_EXTENT.min(blob.size - offset);
+                fill(blob.size, offset + carried, &mut window[carried..used]);
+                // A full maximum-size window is enough for one canonical
+                // cut. When the window is short it ends at the true EOF.
+                let chunk = forge_storage::split(&window[..used])
+                    .next()
+                    .ok_or("CDC v1 returned no extent")?;
+                let len = chunk.len();
+                let end = offset + len;
+                let digest: [u8; 32] = Sha256::digest(chunk).into();
+                if !seen.insert(digest) || seen.len() > blob.size.div_ceil(MIN_EXTENT) {
+                    return Err("workload extent model requires unique bounded CDC extents".into());
+                }
+                whole.update(chunk);
+                authentication.record(len);
+                if offset < range.end && range.start < end {
+                    streamed.record(len);
+                }
+                window.copy_within(len..used, 0);
+                carried = used - len;
+                offset = end;
+            }
+            if format!("{:x}", whole.finalize()) != blob.hash {
+                return Err("extent model corpus does not match upload digest".into());
+            }
+            Ok(Self {
+                authentication,
+                streamed,
+            })
+        }
+
+        fn post_authentication(&self, requested: usize) -> &ExtentReads {
+            const CAPTURED: ExtentReads = ExtentReads {
+                extents: 0,
+                bytes: 0,
+            };
+            if requested <= SLICE {
+                &CAPTURED
+            } else {
+                &self.streamed
+            }
+        }
+
+        fn json(&self, requested: usize) -> Value {
+            json!({
+                "authentication_per_read": self.authentication.json(),
+                "streamed_delivery_per_read": self.streamed.json(),
+                "bounded_range_delivery_per_read": self.post_authentication(requested).json(),
+            })
+        }
     }
 
     struct ReadCost {
@@ -238,16 +329,17 @@ mod trial {
         let headers_ns = elapsed_ns(phase);
         let mut first_data_ns = None;
         let mut at = range.start;
+        let mut expected = [0; workload::MAX_READ_FRAME];
         let mut hash = full.then(Sha256::new);
         while let Some(frame) = body.message().await? {
             first_data_ns.get_or_insert_with(|| elapsed_ns(phase));
             let len = frame.data.len();
-            if len == 0
-                || len > workload::MAX_READ_FRAME
-                || len > range.end - at
-                || !check_bytes(at, &frame.data)
-            {
+            if len == 0 || len > expected.len() || len > range.end - at {
                 return Err(format!("unexpected payload at logical offset {at}").into());
+            }
+            fill(SIZE, at, &mut expected[..len]);
+            if frame.data.as_ref() != &expected[..len] {
+                return Err(format!("incorrect bytes at logical offset {at}").into());
             }
             if let Some(hash) = &mut hash {
                 hash.update(&frame.data);
@@ -374,6 +466,7 @@ mod trial {
     async fn execute(options: Options) -> Result<()> {
         let blob = Blob::new(SIZE);
         let range = options.shape.range(&blob);
+        let model = ReadWork::predict(&blob, range.clone())?;
         let binary_hash = local::binary_hash(&options.binary)?;
         let kernel = sample::bounded("/proc/sys/kernel/osrelease")?;
         let root = Arc::new(TrialDir::new()?);
@@ -432,6 +525,7 @@ mod trial {
                 "workload": "streamed-owner-cost-v1", "object_sha256": blob.hash,
                 "object_bytes": SIZE, "shape": options.shape.name(),
                 "read_offset_bytes": range.start, "requested_range_bytes": range.len(),
+                "predicted_direct_owner_work": model.json(range.len()),
                 "foreground_reads": if options.paired { 2 } else { 1 },
                 "duplicate_before_read": options.duplicate,
                 "os_page_cache": "uncontrolled",
@@ -464,17 +558,57 @@ mod trial {
         use super::*;
 
         #[test]
-        fn offset_oracle_matches_known_unaligned_slices_and_detects_changes() {
+        fn offset_oracle_matches_known_unaligned_slices() {
             let blob = Blob::new(128 << 10);
-            let mut head = [35, 230, 127, 165, 112, 234, 195, 97, 13, 232, 233];
-            let tail = [176, 40, 99, 169, 202, 34, 253, 39, 160, 62, 107];
-            assert!(check_bytes(5, &head));
-            assert!(check_bytes(SIZE - tail.len(), &tail));
-            head[9] ^= 1;
-            assert!(!check_bytes(5, &head));
+            let mut actual = [0; 11];
+            fill(SIZE, 5, &mut actual);
+            assert_eq!(actual, [35, 230, 127, 165, 112, 234, 195, 97, 13, 232, 233]);
+            fill(SIZE, SIZE - actual.len(), &mut actual);
+            assert_eq!(actual, [176, 40, 99, 169, 202, 34, 253, 39, 160, 62, 107]);
             assert_eq!(Shape::Head.range(&blob), 0..SLICE);
             assert_eq!(Shape::Tail.range(&blob), SIZE - SLICE..SIZE);
+            assert_eq!(Shape::HeadOver.range(&blob), 0..SLICE + 1);
             assert_eq!(Shape::Whole.range(&blob), 0..SIZE);
+        }
+
+        #[test]
+        fn extent_model_distinguishes_head_tail_and_the_first_streamed_size() {
+            // Independently derived CDC v1 lengths for this smaller corpus:
+            // 173748, 53025, 37407, 50208, 73069, 100730, 36138.
+            let blob = Blob::new(524_325);
+            for (range, count, bytes) in [
+                (0..131_072, 1, 173_748),
+                (393_253..524_325, 2, 136_868),
+                (0..131_073, 1, 173_748),
+                (0..524_325, 7, 524_325),
+            ] {
+                let requested = range.len();
+                let work = ReadWork::predict(&blob, range).unwrap();
+                assert_eq!(
+                    work.authentication,
+                    ExtentReads {
+                        extents: 7,
+                        bytes: 524_325
+                    }
+                );
+                assert_eq!(
+                    work.streamed,
+                    ExtentReads {
+                        extents: count,
+                        bytes
+                    }
+                );
+                let delivery = if requested <= SLICE {
+                    ExtentReads::default()
+                } else {
+                    ExtentReads {
+                        extents: count,
+                        bytes,
+                    }
+                };
+                assert_eq!(work.post_authentication(requested), &delivery);
+            }
+            assert!(ReadWork::predict(&blob, 0..524_326).is_err());
         }
     }
 }

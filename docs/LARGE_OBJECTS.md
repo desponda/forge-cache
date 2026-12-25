@@ -107,7 +107,9 @@ In a disposable Linux guest with cached dependencies, set `TMPDIR` to a
 private ext4 directory. Use the same driver for both trusted local owner
 binaries, the same unused loopback port and alternating matched runs. For
 example, set `FORGE_CONTROL` and `FORGE_CANDIDATE` to their absolute paths,
-then run:
+then run the commands below. To isolate this prototype, use the owner at
+`9a619bbc` as the control and the owner at `5a6c16cd` as the candidate.
+Build both with the same release settings.
 
 ```sh
 CARGO_BUILD_JOBS=1 cargo build --release --locked --offline \
@@ -120,13 +122,33 @@ driver=native/service/target/release/examples/large-range-cost
 ```
 
 Repeat for `pair` and record the two overlapping calls separately.
-Use `whole` against both binaries as the full-download control.
+Use `head-over` to test 128 KiB plus one byte and `whole` for the
+full-download control. Both use the streamed path on both binaries.
 The `historical` shape requests 256 KiB plus 37 bytes and exercises the
 streamed path. Add `--duplicate-before-read` to both historical commands
 to reproduce the earlier upload prelude. Check matching object digest,
 offset, length and load in the receipts before comparing headers,
 first data, verified completion and process read counters. Strict reopen
 resets process state. OS page cache remains uncontrolled.
+
+The receipt's `predicted_direct_owner_work` uses CDC v1 lengths from
+the deterministic upload corpus and checks its digest against the upload
+fixture. For this unique-extent object each request authenticates exactly
+128 MiB of segment payload. The streamed path then rereads the **full
+length** of each intersecting extent. The buffered path rereads zero
+extent bytes through 128 KiB, including at the tail. Each prediction
+covers one read. Paired measurements report process-wide counters for
+both calls. Compare `rchar` and `syscr` deltas to the predicted work
+as diagnostics. Process `read_bytes` reports storage reads attributed
+to the process. Neither those counters nor the model measure guest
+device traffic, filesystem cache residency, or physical media writes.
+
+A routed large range still asks its selected owner for the full object
+and authenticates a whole scratch copy before serving the requested
+span. It therefore uses the owner's streamed path even when the client
+range is small. Router mirror attempt and selection counters count
+operations and selected items. Use the direct-owner experiment to
+measure the buffered path.
 
 ## Recover a stopped owner
 
