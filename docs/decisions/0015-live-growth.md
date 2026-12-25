@@ -99,6 +99,14 @@ persisting any change. A canceled transition must drain before another
 attempt starts. A transient per-item rejection follows the same rule
 without clearing invalid inputs or other item failures.
 
+A slow replica must not hide an integrity error already returned by
+another replica. Each parallel upload call expires at the same midpoint,
+so the router can inspect every outcome before deciding to cancel.
+Malformed replies and identity mismatches take precedence over capacity
+errors. A capacity error alone still fails the committed write policy.
+Presence and status checks have no remaining original write to reserve
+time for, so they share the full lookup deadline.
+
 Repair entries describe immutable digests. Keep them across the switch
 and re-evaluate them on the new map. A worker subscribes to route changes
 without retaining the RPC snapshot during drain. Replacing the route

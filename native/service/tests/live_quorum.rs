@@ -9,6 +9,8 @@ mod oracle;
 #[allow(dead_code)]
 #[path = "../examples/growth-load/process.rs"]
 mod process;
+#[path = "live_quorum/rehandoff.rs"]
+mod rehandoff;
 #[allow(dead_code)]
 mod support;
 

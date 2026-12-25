@@ -161,17 +161,18 @@ pub(super) async fn write_peer(
     payload: &Arc<Upload>,
 ) -> Result<(), Status> {
     let channel = peer.request_channel(&peer.upload_bodies, "owner upload queue full")?;
-    write_channel(channel, name, payload).await
+    write_channel(channel, name, payload, Instant::now() + PEER_TIMEOUT).await
 }
 
 async fn write_channel(
     channel: crate::frontend::RequestChannel,
     name: String,
     payload: &Arc<Upload>,
+    until: Instant,
 ) -> Result<(), Status> {
     let mut client = ByteStreamClient::new(channel).max_decoding_message_size(128);
     let body = tokio_stream::iter(frames(name, payload));
-    let reply = forward_until(client.write(body), Instant::now() + PEER_TIMEOUT).await?;
+    let reply = forward_until(client.write(body), until).await?;
     if reply.get_ref().committed_size != payload.bytes.len() as i64 {
         return Err(Status::data_loss("unexpected replica acknowledgement"));
     }
@@ -317,7 +318,13 @@ impl Cluster {
         let wave_payload = Arc::clone(payload);
         let acknowledgements = self
             .mirror_wave(group, WaveKind::Upload, async move |channel| {
-                write_channel(channel, name.clone(), &wave_payload).await
+                write_channel(
+                    channel,
+                    name.clone(),
+                    &wave_payload,
+                    until.unwrap_or_else(|| Instant::now() + PEER_TIMEOUT),
+                )
+                .await
             })
             .await?;
         if acknowledgements.iter().any(Option::is_none) {
@@ -482,11 +489,13 @@ impl ByteStream for Cluster {
         {
             let until = Instant::now() + PEER_TIMEOUT;
             live_write(until, async {
-                self.stage(
-                    until,
-                    target.write_upload(key, &name, &payload, Some(until)),
-                )
-                .await?;
+                // Time each peer against one midpoint. Timing out the
+                // whole wave can discard a completed integrity failure
+                // while a different destination is still silent.
+                let end = self.destination_deadline(until);
+                self.resolve_destination(
+                    target.write_upload(key, &name, &payload, Some(end)).await,
+                )?;
                 self.write_upload(key, &name, &payload, Some(until)).await
             })
             .await?;
@@ -514,13 +523,11 @@ impl ByteStream for Cluster {
                     .upload_status_omitted(group, request.clone(), size, false)
                     .await?;
                 if (omitted && !self.repair_pending(key, size).await?)
-                    || self
-                        .stage(
-                            until,
-                            target.upload_status_omitted(target.shard(&key), request, size, true),
-                        )
-                        .await?
-                        == Some(true)
+                    || self.resolve_destination(
+                        target
+                            .upload_status_omitted(target.shard(&key), request, size, true)
+                            .await,
+                    )? == Some(true)
                 {
                     return Err(Status::not_found("retry upload to confirm both placements"));
                 }

@@ -29,7 +29,7 @@ impl Cluster {
             }
             if publish && let Some(target) = self.destination() {
                 let until = tokio::time::Instant::now() + super::stream::PEER_TIMEOUT;
-                self.stage(until, super::live::stage_output(self, target, key, size))
+                self.stage_write(until, super::live::stage_output(self, target, key, size))
                     .await?;
             }
         }
