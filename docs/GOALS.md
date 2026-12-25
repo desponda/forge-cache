@@ -203,6 +203,9 @@ These are objectives. Use the [production gates](PRODUCTION.md) to evaluate them
 The [replacement preflight fixture](VERIFICATION.md#replacing-a-mirror)
 covers bounded survivor inventory during a local owner outage. Online copy,
 replacement publication, and admission through cutover remain open.
+The [replacement intent and restart guard](decisions/online-replacement-readiness.md#storage-boundary-implemented-first)
+define the storage boundary for the next step. Add the masked route and drain
+before connecting a candidate to foreground admission.
 
 In the [Linux foreground cluster](LOCAL_CLUSTER.md), the router kept
 serving with two healthy copies while one managed volume was missing.

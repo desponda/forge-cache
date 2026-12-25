@@ -112,6 +112,10 @@ mod retention;
 mod retention_metrics;
 pub use debt::{RepairCount, RepairReader, RepairSnapshot};
 pub use large_read::LargeRead;
+pub use placement::replacement::{
+    ReplacementIntent, ReplacementPhase, ReplacementPlan, ReplacementRecord, ReplacementRecovery,
+    ReplacementState,
+};
 pub use presence::PresenceIndex;
 mod space;
 pub use retention::{RetainingStore, RetentionPolicy, RetentionResult};
@@ -421,6 +425,12 @@ impl Store {
                 };
                 let tx = db.begin_read().map_err(Error::other)?;
                 member::read(&tx)?;
+                let replacement = placement::replacement::state(&tx)?;
+                if format == StoreFormat::Large
+                    && (replacement.active.is_some() || replacement.last.is_some())
+                {
+                    return Err(corrupt());
+                }
                 debt::audit(&tx)?;
                 let usage = tx.open_table(USAGE).map_err(Error::other)?;
                 let (actions, action_bytes) = action_usage(&usage)?;

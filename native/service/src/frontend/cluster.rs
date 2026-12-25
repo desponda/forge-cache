@@ -432,11 +432,13 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     let (actions, recover, admission) = match role {
         Role::Authority(_) => {
             let mut store = crate::open_local_store_mode(dir, require_existing)?;
-            if require_existing {
-                membership.require_receipt(&ports, &mut store)?;
-            } else {
-                membership.accept(&ports, &mut store)?;
-            }
+            replacement::reopen_authority(
+                &mut store,
+                &membership,
+                &ports,
+                require_existing,
+                tolerate_one && !edge_repair,
+            )?;
             store.on_commit_failure(move || {
                 let _ = notify.send(());
             });

@@ -113,9 +113,19 @@ impl State {
         // Edges retain their shared lock until all of their requests drain.
         let root = self.root.clone();
         let base = self.base.clone();
+        let store = current.cluster.local_actions()?.store.clone();
         let (guard, mut next) = tokio::task::spawn_blocking(move || -> io::Result<_> {
             let load = || -> Result<_> {
                 let guard = follow::exclusive(&root)?;
+                {
+                    let backend = store.try_read().map_err(|_| "action store unavailable")?;
+                    let Backend::Standard(db) = &*backend else {
+                        return Err("live growth requires standard storage".into());
+                    };
+                    if db.replacement_state()?.active.is_some() {
+                        return Err("an unresolved mirror replacement fences live growth".into());
+                    }
+                }
                 if read_layout(root.to_str().ok_or("invalid action path")?)? != base {
                     return Err("base layout changed".into());
                 }

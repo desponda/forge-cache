@@ -1,5 +1,8 @@
 //! Bounded index evidence for replacing one unavailable local CAS owner.
 
+mod authority;
+pub(super) use authority::reopen_authority;
+
 use super::{
     Frontend, action_pin, connect_owner,
     members::{Members, lock},

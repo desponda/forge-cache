@@ -247,6 +247,9 @@ impl Store {
         if items.is_empty() {
             return Ok(());
         }
+        // A pre-replacement worker may still own an old-generation proof.
+        // Preserve every ticket until the durable replacement is resolved.
+        self.require_no_replacement()?;
         let mut tx = index.begin_write().map_err(Error::other)?;
         tx.set_durability(Durability::Immediate);
         let mut changed = false;

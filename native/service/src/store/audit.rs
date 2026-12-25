@@ -154,6 +154,12 @@ impl Store {
         use redb::TableHandle;
         member::read(&tx)?;
         placement::read(&tx)?;
+        if placement::replacement::state(&tx)?.active.is_some() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "an unresolved mirror replacement fences maintenance",
+            ));
+        }
         debt::audit(&tx)?;
         let known = [
             OBJECTS.name(),
@@ -162,6 +168,7 @@ impl Store {
             ACTIONS.name(),
             member::MEMBER.name(),
             placement::RECEIPT.name(),
+            placement::replacement::REPLACEMENTS.name(),
             debt::REPAIRS.name(),
         ];
         if tx

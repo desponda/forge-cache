@@ -244,3 +244,31 @@ replacement run, persistent-volume interruption trials and independent-host
 availability measurements remain open. Use the existing preflight and
 replacement verification commands as the baseline for these checks.
 [Focused verification commands](../VERIFICATION.md#replacing-a-mirror)
+
+## Storage boundary implemented first
+
+The Rust `Store` owns the intent and the last resolved operation. The caller
+allocates the next operation ID from `replacement_state` and derives the plan
+with `Members::replacement_plan` while holding the authority's placement
+fence. An exact retry uses the same `ReplacementIntent`. `prepare_replacement`
+is reserved for a coordinator that has already established the mutation fence
+and completed successor verification. `abandon_replacement` and
+`resolve_abandoned_replacement` take the freshly validated published receipt.
+The coordinator must fence the candidate endpoint before resolving the abort.
+
+The intent and a second, checksummed placement receipt row commit together.
+The second row makes the previous single-row authority reader refuse the store
+while the intent is active. The prepared receipt and intent phase share one
+transaction. Finalization records the new receipt and the resolved operation
+and removes the active fence in one transaction. Growth, offline maintenance
+and repair ticket retirement are fenced while an intent is active. The
+initial storage guard preserves all repair tickets. A future coordinator can
+narrow that fence to the affected group after it carries the group proof into
+the retirement transaction.
+
+Strict two-ack reopen can finalize the exact prepared successor after
+validating its pins and placement. An unresolved predecessor remains fenced
+and refuses service pending the masked route implementation. The online copy,
+bridge, candidate admission and operator mutation command are follow-on work.
+[Storage state and transactions](../../native/service/src/store/placement/replacement.rs) ·
+[Authority restart guard](../../native/service/src/frontend/cluster/replacement/authority.rs)

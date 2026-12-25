@@ -1153,6 +1153,19 @@ checks a genuinely stale generation-1 request after generation 2 is published.
 The focused unit fixture starts a listener during sampling to exercise the
 second missing-port probe.
 
+Run the replacement intent and restart fixtures separately from the online
+preflight. The storage tests inject failures before and after index sync and
+require a whole receipt revision with repair tickets preserved. The authority
+tests check publication from the exact prepared membership, reject a partial
+file, and refuse to serve a predecessor without a masked route.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --lib store::placement::replacement
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --bin forge-service replacement::authority
+```
+
 For a fresh cluster, start all owners before the router. To upgrade a known port-only cluster, stop the router and upgrade all owners together. Inspect each store and confirm the original port assignments. With every owner running, execute the following once from the repository root.
 
     service=native/service/target/release/forge-service
