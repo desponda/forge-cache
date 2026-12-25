@@ -27,6 +27,8 @@ const FIRST_FRAME_BUDGET: Duration = Duration::from_millis(200);
 mod replay_fetch;
 mod replay_response;
 mod replay_upload;
+#[cfg(test)]
+mod spool_pressure;
 
 enum ReadAttempt {
     Verified,

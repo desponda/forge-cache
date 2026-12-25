@@ -6,13 +6,20 @@
 mod support;
 
 use forge_service::store::Store;
-use std::{fs, path::Path, process::Command, time::Duration};
+use std::{
+    fs,
+    net::{Ipv4Addr, TcpListener},
+    path::Path,
+    process::Command,
+    time::Duration,
+};
 use support::{Service, TestRoot};
 
 const SPOOL: &str = "FORGE_CLUSTER_SPOOL_DIR";
 const LARGE: &str = "FORGE_LARGE_BLOBS";
 const ACKS: &str = "FORGE_MIRROR_ACKS";
 const STRICT: &str = "FORGE_REQUIRE_EXISTING_STORE";
+const SLOW_FALLBACK: &str = "FORGE_CLUSTER_READ_FALLBACK";
 const MAX_BYTES: u64 = 16 << 20;
 const START: Duration = Duration::from_secs(10);
 const STOP: Duration = Duration::from_secs(5);
@@ -107,6 +114,63 @@ impl Receipt {
             accepted,
         }
     }
+}
+
+#[test]
+fn spool_setting_rejects_an_ordinary_owner_before_store_or_listener() {
+    let root = TestRoot::new().unwrap();
+    let cluster = root.store("cluster").unwrap();
+    let scratch = root.store("scratch").unwrap();
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut command = root.owner(&cluster, port);
+    command.env(SPOOL, &scratch);
+
+    refuse(&root, command, "spool setting on ordinary owner CLI");
+    assert!(fs::read_dir(&cluster).unwrap().next().is_none());
+    scratch_empty(&scratch);
+    assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok());
+}
+
+#[test]
+fn large_authority_rejects_slow_fallback_before_contacting_owners() {
+    let root = TestRoot::new().unwrap();
+    let scratch = root.store("scratch").unwrap();
+    let listeners = std::array::from_fn::<_, 3, _>(|_| {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        listener
+    });
+    let ports = listeners
+        .each_ref()
+        .map(|listener| listener.local_addr().unwrap().port());
+    let dir = root.store("large-authority").unwrap();
+    let mut command = authority_command(&root, &dir, &[ports], Some(&scratch), 3, false);
+    command.env(SLOW_FALLBACK, "1");
+
+    let Err(error) = root.start(command, START) else {
+        panic!("large authority unexpectedly accepted slow fallback");
+    };
+    assert!(error.cleanup_error.is_none(), "{error}");
+    let exit = error.exit.expect("startup must fail before readiness");
+    assert_eq!(exit.status.code(), Some(1), "{exit:?}");
+    assert!(exit.stdout.is_empty(), "{exit:?}");
+    assert!(
+        exit.stderr.to_ascii_lowercase().contains("fallback"),
+        "expected an explicit fallback incompatibility error: {exit:?}"
+    );
+    for listener in &listeners {
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "router contacted an owner before refusing the configuration"
+        );
+    }
+    unbound(&dir);
+    scratch_empty(&scratch);
 }
 
 #[test]
