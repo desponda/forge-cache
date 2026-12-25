@@ -55,11 +55,11 @@ fn verify_large_member(
     Ok(())
 }
 
-pub(super) async fn require_large_members(peers: &[[Frontend; 3]]) -> Result<()> {
+pub(super) async fn require_large_members(peers: &mut [[Frontend; 3]]) -> Result<()> {
     if peers.is_empty() || peers.len() > super::placement::MAX_GROUPS {
         return Err("invalid large owner group count".into());
     }
-    for (position, peer) in peers.iter().flatten().enumerate() {
+    for (position, peer) in peers.iter_mut().flatten().enumerate() {
         require_large_member(peer)
             .await
             .map_err(|error| format!("large owner at position {}: {error}", position + 1))?;
@@ -67,10 +67,12 @@ pub(super) async fn require_large_members(peers: &[[Frontend; 3]]) -> Result<()>
     Ok(())
 }
 
-async fn require_large_member(peer: &Frontend) -> Result<()> {
-    // Check the returned identity as well as sending the pin with the request.
-    let pin = peer.replica.as_ref().ok_or("owner is not pinned")?;
-    verify_large_member(pin, &capabilities(peer).await?)
+async fn require_large_member(peer: &mut Frontend) -> Result<()> {
+    // The probe uses the same profile-bound pin as future owner calls,
+    // while the response must still advertise the exact persisted identity.
+    let identity = peer.replica.take().ok_or("owner is not pinned")?;
+    peer.replica = Some(incoming::large_member_pin(&identity));
+    verify_large_member(&identity, &capabilities(peer).await?)
 }
 
 pub(super) fn lock(dir: &Path, shared: bool) -> Result<File> {
@@ -443,7 +445,7 @@ mod tests {
 
     #[tokio::test]
     async fn large_membership_rejects_an_empty_owner_list() {
-        assert!(require_large_members(&[]).await.is_err());
+        assert!(require_large_members(&mut []).await.is_err());
     }
 
     fn large_capabilities(max: Option<i64>) -> tonic::Response<api::ServerCapabilities> {

@@ -112,7 +112,10 @@ fn request<T>(message: T, pin: Option<&Pin>) -> Request<T> {
     let mut request = Request::new(message);
     request.set_timeout(RPC);
     if let Some(pin) = pin {
-        request.metadata_mut().insert(PIN_HEADER, pin.clone());
+        let pin = format!("large-v1.{}", pin.to_str().expect("ASCII owner identity"));
+        request
+            .metadata_mut()
+            .insert(PIN_HEADER, pin.parse().expect("profile-bound owner pin"));
     }
     request
 }

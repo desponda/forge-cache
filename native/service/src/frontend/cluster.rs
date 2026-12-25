@@ -392,9 +392,9 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         .placements(&ports)?
         .pop()
         .ok_or("missing placement")?;
-    let peers = membership.connect(&ports)?;
+    let mut peers = membership.connect(&ports)?;
     if spool.is_some() {
-        members::require_large_members(&peers).await?;
+        members::require_large_members(&mut peers).await?;
     }
     let pin = action_pin(root, &ports, &membership, authority_port)?;
     let follower_pin = if spool.is_none() && !edge_repair && !matches!(role, Role::Edge(_)) {

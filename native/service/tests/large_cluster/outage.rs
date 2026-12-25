@@ -383,6 +383,17 @@ async fn large_cluster_refuses_a_reconnected_standard_owner_with_the_same_id() {
         .expect_err("a profile mismatch must not appear absent");
     assert_eq!(error.code(), Code::Unavailable);
     assert_eq!(error.message(), "wrong storage member");
+    let error = client
+        .query_write_status(request(
+            QueryWriteStatusRequest {
+                resource_name: upload.clone(),
+            },
+            None,
+        ))
+        .await
+        .expect_err("a profile mismatch must not report a completed or missing write");
+    assert_eq!(error.code(), Code::Unavailable);
+    assert_eq!(error.message(), "wrong storage member");
     stop(standard);
 
     let third = owner(&root, &dirs[2], 0, QUOTA, true);
