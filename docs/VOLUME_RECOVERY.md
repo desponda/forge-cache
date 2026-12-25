@@ -46,10 +46,22 @@ follow [the Helm procedure](OPERATIONS.md#reopening-a-volume).
 | Unexpected initialized directory | Preserve it and its logs. Confirm which volume the last known-good writer used before mounting or opening either directory. Keep the stores separate. |
 | Known-good stopped snapshot selected | Restore and verify it on an isolated volume. Keep the segment and index from the same stopped revision. For an authority, include the committed placement, membership, action index and repair obligations from a coordinated recovery point. Record which acknowledgements came after that point. |
 
-The Helm `storage.requireExistingStore` check helps reject empty or
-incomplete claims. Continue to check claim identity and mounted paths.
-See [native settings](NATIVE_CONFIG.md#storage-owner-and-router-action-store)
-for quotas. Use the last working quotas and feature settings on reopen.
+Set `FORGE_REQUIRE_EXISTING_STORE=1` when the serving owner or cluster
+authority must reopen an existing volume. With a compatible binary this
+requires both regular store files at every start. A standard owner also
+requires its persisted member ID. For an authority, committed
+`placement.v1` and `members.v1` must agree with the membership receipt in
+the action index. A legacy store without the required owner ID or a
+matching authority receipt fails strict startup. Keep the volume stopped
+and confirm its provenance before planning a separate migration or
+enrollment.
+
+For Helm, `storage.requireExistingStore=true` enables the read-only init
+check and sets the variable on the serving owner. Use an image with
+strict-open support and `/bin/sh`. The init check alone only verifies
+file presence and basic readability. Continue to check volume identity,
+mounted paths and known data. Use the last working quotas and feature
+settings on reopen. [Native settings](NATIVE_CONFIG.md#storage-owner-and-router-action-store)
 
 ## Recover from capacity refusal or a write fence
 
@@ -84,8 +96,10 @@ recovery copy before any mutation.
 ## Distinguish owner loss from authority loss
 
 - **Original owner volume available.** Reopen it with the same identity
-  and port. Restart a normal owner with `forge-service DIR PORT`, and
-  an authority with `forge-service cluster ACTION_DIR PORT P1,P2,P3 ...`
+  and port. Restart the owner with
+  `FORGE_REQUIRE_EXISTING_STORE=1 forge-service DIR PORT`. Restart the
+  authority with
+  `FORGE_REQUIRE_EXISTING_STORE=1 forge-service cluster ACTION_DIR PORT P1,P2,P3 ...`
   using the original ordered groups and flags. Start verified owners
   before their router when recovering a stopped cluster. A known
   returning owner can receive automatic repair for durable obligations

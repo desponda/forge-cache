@@ -56,7 +56,7 @@ Apply a full set of overrides with `helm install build-rust deploy/helm/forge-ca
 | storage.minFreeMiB | 0 | Runtime free-space threshold for new writes, in whole MiB. Zero disables sampling and omits `FORGE_MIN_FREE_BYTES`. Use an owner image that supports the setting. |
 | storage.accessMode | ReadWriteOnce | Choose ReadWriteOncePod for a fresh generated claim on a compatible CSI driver and Kubernetes 1.29 or later. |
 | storage.existingClaim | unset | Mount a dedicated writable claim instead of creating one. Check free space and UID/GID 1000 access yourself. |
-| storage.requireExistingStore | false | Require both native store files before the first owner start in a pod. |
+| storage.requireExistingStore | false | Run the read-only init file check and set `FORGE_REQUIRE_EXISTING_STORE=1` for every owner start. Use an image that supports strict reopen and supplies `/bin/sh`. |
 | inventory.enabled and inventory.port | false and 9093 | Optional loopback dashboard, inventory API and metrics. |
 | inventory.trackOwners | false | Enable live ownership inspection when retention is off. Retention already tracks owners. |
 | probes.startupFailureThreshold | 0 | Optionally allow a bounded startup window using the same loopback check as readiness. |
@@ -67,6 +67,7 @@ Apply a full set of overrides with `helm install build-rust deploy/helm/forge-ca
 
 ## Lifecycle
 
+- With `storage.requireExistingStore=true`, the owner opens an existing segment and index without initializing missing files. A standard owner requires a persisted member ID. Verify the bound volume and known data before resuming clients. See the [volume recovery guide](../../../docs/VOLUME_RECOVERY.md#verify-the-mount-before-opening-a-store).
 - `storage.minFreeMiB` checks available filesystem space before admitting a new write. The owner requires the threshold plus the input bytes charged to the segment or index. A low-space refusal returns `RESOURCE_EXHAUSTED` without triggering retention eviction. Reads remain available. The setting reserves no blocks. The chart checks the threshold against a generated claim request. For a supplied claim, verify capacity and writable headroom with the [offline sizing check](../../../docs/SIZING.md#byte-quota-and-pvc-overhead).
 - Every 15 seconds the readiness probe runs `forge-service check` inside the pod. It gives a loopback REAPI FindMissingBlobs call two seconds to complete, including connection setup. Both a hit and a miss pass. Persistent storage-worker saturation can make the pod unready. The probe reads the index without reading payload or recording recency. It cannot certify payload integrity, available capacity or durable writes. No liveness restart is configured.
 - If an index commit returns an error, the server exits with code 1. Check pod logs for `uncertain index commit`. Clients may lose in-flight calls. Investigate persistent storage errors before relying on a restarted pod.
