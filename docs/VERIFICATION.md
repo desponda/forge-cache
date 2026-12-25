@@ -10,6 +10,14 @@ etcd and etcdctl binaries. The [guest trial](../test/guest/quorum/GUEST.md)
 requires a separate disposable environment and preserved volumes. Keep
 the operator, process and guest results separate.
 
+For [online catalog expansion](QUORUM_GROWTH.md), follow the
+[loopback and ten-guest procedures](../test/guest/quorum-growth/README.md).
+Verify a destination miss after a complete foreground acknowledgement,
+three matching copies before activation, rejection of stale worker claims,
+and exact route, action and replica agreement after a second boot. Also
+exercise cancellation when a prepared destination goes offline. Keep
+strict catalog results separate from the local two-copy profile.
+
 
 Run the [isolated guest protocol](GUEST_DISKS.md) for persistent disk, unavailable owner and independent replica checks. On Linux from the repository root, run the guest-lab CI command:
 
@@ -946,7 +954,7 @@ Run the following Linux tests against disposable local stores. The wire fixtures
     cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service frontend::cluster
     cargo test --locked --offline --manifest-path native/Cargo.toml --no-default-features --example cutover_oracle
 
-Use the [planning report](GROWTH_PLANNING.md) before starting a transfer. Check [source failures](GROWTH_OUTAGE.md), [per-invocation limits](PREFILL_POLICY.md), [repeated appends](REPEATED_GROWTH.md), [membership restoration](MEMBERSHIP_RECOVERY.md) and [interrupted repair](OUTAGE_SCRUB.md). Measure [foreground work](GROWTH_LOAD.md) separately from [local capacity](GROWTH_SPACE.md). The [cutover model](CUTOVER_INVARIANTS.md) describes a future transition protocol. Today the final switch requires stopped processes.
+Use the [planning report](GROWTH_PLANNING.md) before starting a transfer. Check [source failures](GROWTH_OUTAGE.md), [per-invocation limits](PREFILL_POLICY.md), [repeated appends](REPEATED_GROWTH.md), [membership restoration](MEMBERSHIP_RECOVERY.md) and [interrupted repair](OUTAGE_SCRUB.md). Measure [foreground work](GROWTH_LOAD.md) separately from [local capacity](GROWTH_SPACE.md). The [cutover model](CUTOVER_INVARIANTS.md) describes a future transition protocol. This offline workflow needs stopped processes for the final switch. The [live authority](LIVE_GROWTH.md) and [shared catalog](QUORUM_GROWTH.md) have separate online procedures.
 
 ### Rolling owner restarts
 

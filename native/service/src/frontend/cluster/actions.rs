@@ -19,7 +19,7 @@ fn publication_error(error: Status) -> Status {
 }
 
 impl Cluster {
-    async fn verify_outputs(&self, result: &ActionResult, publish: bool) -> Result<(), Status> {
+    async fn verify_outputs(&self, result: &ActionResult, publish: bool) -> Result<i64, Status> {
         // Keep one verified output at a time. Shared action validation caps
         // total distinct logical bytes and checks stdout and stderr too.
         let mut pending = Vec::new();
@@ -29,17 +29,21 @@ impl Cluster {
                 .require(&outputs.iter().copied().collect::<Vec<_>>())
                 .await?;
         }
+        let (view, revision) = self.routed()?;
+        let route = view.as_ref();
         for (key, size) in outputs {
-            if self.verify_dependency(key, size, publish).await? {
+            if route.verify_dependency(key, size, publish).await? {
                 pending.push((key, size));
             }
-            if publish && let Some(target) = self.destination() {
+            if publish && let Some(target) = route.destination() {
                 let until = tokio::time::Instant::now() + super::stream::PEER_TIMEOUT;
-                self.stage_write(until, super::live::stage_output(self, target, key, size))
+                route
+                    .stage_write(until, super::live::stage_output(route, target, key, size))
                     .await?;
             }
         }
-        self.record(pending).await
+        route.record(pending).await?;
+        Ok(revision)
     }
 }
 
@@ -92,15 +96,29 @@ impl ActionCache for Cluster {
             .action_result
             .ok_or_else(|| Status::invalid_argument("missing action result"))?;
         validate_result(&result)?;
+        if let Some(catalog) = self.catalog() {
+            let encoded = result.encode_to_vec();
+            // A confirmed placement mismatch invalidates the owner proofs.
+            // Re-check the outputs. A lost transaction reply is never retried.
+            for _ in 0..3 {
+                let revision = self
+                    .verify_outputs(&result, true)
+                    .await
+                    .map_err(publication_error)?;
+                if catalog
+                    .put_action_at(key, size, &encoded, Some(revision))
+                    .await?
+                {
+                    return Ok(Response::new(result));
+                }
+            }
+            return Err(Status::aborted(
+                "placement changed repeatedly during action publication",
+            ));
+        }
         self.verify_outputs(&result, true)
             .await
             .map_err(publication_error)?;
-        if let Some(catalog) = self.catalog() {
-            catalog
-                .put_action(key, size, &result.encode_to_vec())
-                .await?;
-            return Ok(Response::new(result));
-        }
         self.local_actions()?
             .run(move |store| {
                 let bytes = result.encode_to_vec();

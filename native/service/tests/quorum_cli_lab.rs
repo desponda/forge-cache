@@ -11,11 +11,19 @@ use std::{
     fs, net::Ipv4Addr, os::unix::fs::MetadataExt, path::Path, process::Command, time::Duration,
 };
 use support::TestRoot;
+use tokio::net::TcpSocket;
 
 const START: Duration = Duration::from_secs(5);
 const VOTERS: [u16; 3] = [19201, 19202, 19203];
 const OWNERS: [u16; 3] = [19101, 19102, 19103];
 const SECOND_GROUP: [u16; 3] = [19104, 19105, 19106];
+const OPERATORS: [(&str, usize); 5] = [
+    ("status", 0),
+    ("prepare", 3),
+    ("grow", 3),
+    ("abort", 4),
+    ("resume", 4),
+];
 
 fn service(mode: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
@@ -129,6 +137,68 @@ fn explicitly_guest_scoped_commands_reject_bad_arity_and_listener_ports() {
     ] {
         reject(&root, router(&path, port), reason);
         absent(&path);
+    }
+}
+
+#[test]
+fn guest_operator_aliases_reserve_their_arity_without_creating_a_store() {
+    let root = TestRoot::new().unwrap();
+    let args = ["catalog.conf", "1", "1", "19101,19102,19103", "42"];
+    for (index, (operator, tail)) in OPERATORS.into_iter().enumerate() {
+        let mode = format!("guest-quorum-{operator}");
+        let fallback = root.store(&mode).unwrap();
+        let diagnostic = format!("missing or invalid quorum-{operator} arguments");
+        let refuse = |args: &[&str], reason: &str| {
+            let mut child = service(&mode);
+            child.args(args);
+            reject(&root, child, reason);
+            assert_eq!(fs::read_dir(&fallback).unwrap().count(), 0);
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), index + 1);
+        };
+
+        refuse(&[], &diagnostic);
+        if tail > 0 {
+            refuse(&args[..tail], &diagnostic);
+            refuse(&["0"], &diagnostic);
+        } else {
+            // The status form takes a file path, including one named "0".
+            refuse(&["0"], "No such file or directory");
+        }
+        let correct = &args[..=tail];
+        let extra = [correct, &["extra"]].concat();
+        refuse(&extra, &diagnostic);
+        refuse(correct, "No such file or directory");
+    }
+}
+
+#[test]
+fn guest_operator_aliases_reject_a_sealed_non_guest_topology() {
+    let root = TestRoot::new().unwrap();
+    let path = root.path().join("catalog.conf");
+    // Reserve all ports without listening. If an alias erroneously uses
+    // ordinary loopback routing, no other local listener can answer it.
+    let sockets: [_; 12] = std::array::from_fn(|_| {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        socket
+    });
+    let [v1, v2, v3, a, b, c, d, e, f, x, y, z] =
+        std::array::from_fn(|i| sockets[i].local_addr().unwrap().port());
+    let mut voters = [v1, v2, v3];
+    voters.sort_unstable_by(|left, right| right.cmp(left));
+    let fixture = sealed(body(voters, &[[a, b, c], [d, e, f]]));
+    let target = format!("{x},{y},{z}");
+    for (operator, tail) in OPERATORS {
+        let mut child = service(&format!("guest-quorum-{operator}"));
+        child.arg(&path).args(&["1", "1", &target, "42"][..tail]);
+        reject_with_file(
+            &root,
+            &path,
+            &fixture,
+            child,
+            "expected one guest owner triple and three fixed guest voters",
+        );
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
     }
 }
 
@@ -289,6 +359,7 @@ fn standard_owner_in_guest_build_still_binds_ipv4_loopback() {
     // loopback port and announces readiness without dialing any peers.
     let mut owner = root.start(root.owner(&dir, 0), START).unwrap();
     assert_eq!(*owner.ready.address.ip(), Ipv4Addr::LOCALHOST);
+    assert!(owner.ready.inventory.is_none());
     let exit = owner.terminate(START).unwrap();
     assert!(exit.status.success(), "{exit:?}");
 }

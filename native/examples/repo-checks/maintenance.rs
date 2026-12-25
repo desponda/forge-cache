@@ -21,7 +21,7 @@ const GUIDES: &[&str] = &[
     DOC,
     "docs/LIVE_GROWTH.md",
 ];
-// Bare spellings from the previous checker. Keep recognition independent
+// Standalone operator verbs. Keep recognition independent
 // of the usage and inventory so removing both still exposes stale examples.
 const BARE_COMMANDS: &[&str] = &[
     "maintenance",
@@ -38,6 +38,11 @@ const BARE_COMMANDS: &[&str] = &[
     "grow-live",
     "quorum-init",
     "quorum-router",
+    "quorum-status",
+    "quorum-prepare",
+    "quorum-grow",
+    "quorum-abort",
+    "quorum-resume",
     "cluster-current",
     "grow",
     "finish-growth",
@@ -598,12 +603,16 @@ mod tests {
             errors: Vec::new(),
         };
         scan.guide(
-            "Read with `scrub ACTION_DIR 1 0 128 start`. Mention `scrub` and `maintenance preview`.\n\n```sh\nscrub ACTION_DIR 1 0 128 start\n```",
+            "Read with `scrub ACTION_DIR 1 0 128 start`. Mention `scrub` and `maintenance preview`.\n\n```sh\nscrub ACTION_DIR 1 0 128 start\nquorum-resume CONFIG 1 2 19104,19105,19106 42\n```",
             "guide.md",
         );
         assert_eq!(
             scan.errors,
-            ["guide.md: unknown forge-service command scrub"; 2]
+            [
+                "guide.md: unknown forge-service command scrub",
+                "guide.md: unknown forge-service command quorum-resume",
+                "guide.md: unknown forge-service command scrub",
+            ]
         );
     }
 

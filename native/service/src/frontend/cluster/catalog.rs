@@ -1,10 +1,13 @@
-//! Explicit static cluster profile. The same owners serve the bytes. A
+//! Shared cluster profile. The same owners serve the bytes. A
 //! quorum receipt is the publication point for a whole object, and the
 //! only mutable action state is in the same replicated catalog.
 mod client;
 mod config;
+pub(super) mod growth;
 mod operations;
 mod record;
+mod routes;
+mod routing;
 mod wire;
 
 use super::{Authority, Cluster, Placement, layout, members::Members, rotation};
@@ -23,19 +26,24 @@ pub(super) struct Catalog {
     client: Client,
     config: Vec<u8>,
     fingerprint: [u8; 32],
-    origin: std::sync::OnceLock<i64>,
+    base: Config,
+    listener: u16,
+    installed: std::sync::RwLock<Option<Arc<routing::Epoch>>>,
 }
 
 impl Catalog {
     fn new(config: &Config) -> io::Result<Self> {
         let client = Client::pinned(config.endpoints, config.cluster_id, config.member_ids);
+        let base = config.clone();
         let config = config.encode()?;
         let fingerprint = Sha256::digest(&config).into();
         Ok(Self {
             client,
             config,
             fingerprint,
-            origin: std::sync::OnceLock::new(),
+            base,
+            listener: 0,
+            installed: Default::default(),
         })
     }
 
@@ -132,11 +140,23 @@ pub(crate) async fn run(file: &str, port: u16) -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "guest-lab")]
     crate::guest::validate_catalog(config.endpoints, &config.groups)?;
     let shutdown = crate::shutdown::Shutdown::install()?;
-    let catalog = Catalog::new(&config)?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+    let addr = listener.local_addr()?;
+    config.validate(addr.port())?;
+    let mut catalog = Catalog::new(&config)?;
+    catalog.listener = addr.port();
     catalog.client.check_membership().await?;
     catalog.ready().await?;
+    let router = base_router(Arc::new(catalog))?;
+    router.routed()?;
+    println!("{addr}");
+    crate::serve(shutdown, listener, router, Default::default(), None).await
+}
+
+fn base_router(catalog: Arc<Catalog>) -> Result<Cluster, Box<dyn Error>> {
+    let config = &catalog.base;
     let peers = config.members.connect(&config.groups)?;
-    let router = Cluster {
+    Ok(Cluster {
         staging: None,
         debt: None,
         tolerate_one: false,
@@ -148,11 +168,6 @@ pub(crate) async fn run(file: &str, port: u16) -> Result<(), Box<dyn Error>> {
         metrics: None,
         placement: Arc::new(Placement::initial(peers.len())?),
         shards: Arc::new(peers),
-        actions: Authority::Quorum(Arc::new(catalog)),
-    };
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
-    let addr = listener.local_addr()?;
-    config.validate(addr.port())?;
-    println!("{addr}");
-    crate::serve(shutdown, listener, router, Default::default(), None).await
+        actions: Authority::Quorum(catalog),
+    })
 }

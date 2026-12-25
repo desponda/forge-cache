@@ -18,10 +18,10 @@ fn invalid() -> Status {
     Status::data_loss("inconsistent catalog snapshot")
 }
 
-struct Snapshot {
-    usage: Usage,
-    origin: i64,
-    revision: i64,
+pub(super) struct Snapshot {
+    pub(super) usage: Usage,
+    pub(super) epoch: std::sync::Arc<super::routing::Epoch>,
+    pub(super) revision: i64,
     rows: Vec<Option<Entry>>,
 }
 
@@ -41,51 +41,64 @@ fn distinct(keys: &[Blob]) -> Vec<Blob> {
 }
 
 impl Catalog {
-    async fn snapshot(&self, keys: &[Vec<u8>]) -> Result<Snapshot, Status> {
-        // Bootstrap ties the exact configuration to the creation of usage
-        // in one transaction. For reads, the pinned response identity
-        // and immutable revision suffice after that first snapshot.
-        let origin = self.origin.get().copied();
-        let mut ops = Vec::with_capacity(keys.len() + 2);
-        ops.extend(keys.iter().map(|key| Op::get(key)));
-        let guard = if let Some(revision) = origin {
-            Compare::revision(CONFIG, revision)
-        } else {
-            ops.push(Op::get(CONFIG));
-            Compare::value(CONFIG, &self.config)
+    pub(super) async fn snapshot(&self, keys: &[Vec<u8>]) -> Result<Snapshot, Status> {
+        // In steady state check the cached CONFIG revision in the same
+        // linearizable transaction as the requested rows. Only a cold
+        // router or a placement change transfers the full route record.
+        let mut cached = self.installed()?;
+        let mut reload = false;
+        let (epoch, row, rows) = loop {
+            let mut ops = Vec::with_capacity(keys.len() + 2);
+            ops.extend(keys.iter().map(|key| Op::get(key)));
+            let guard = if let Some(epoch) = &cached {
+                Compare::revision(CONFIG, epoch.revision)
+            } else {
+                ops.push(Op::get(CONFIG));
+                if reload {
+                    Compare::exists(CONFIG)
+                } else {
+                    // Preserve the generation-one bootstrap contract. A
+                    // mismatch may be a valid append on a cold router.
+                    Compare::value(CONFIG, &self.config)
+                }
+            };
+            ops.push(Op::get(USAGE_KEY));
+            let reply = self
+                .client
+                .transact(Txn {
+                    conditions: vec![guard],
+                    ops,
+                })
+                .await?;
+            let Some(mut rows) = reply else {
+                if !reload {
+                    reload = true;
+                    cached = None;
+                    continue;
+                }
+                return Err(Status::failed_precondition(
+                    "catalog configuration mismatch",
+                ));
+            };
+            let usage = rows.pop().flatten().ok_or_else(invalid)?;
+            let epoch = match cached {
+                Some(epoch) => epoch,
+                None => self.install(rows.pop().flatten().ok_or_else(invalid)?, usage.created)?,
+            };
+            break (epoch, usage, rows);
         };
-        ops.push(Op::get(USAGE_KEY));
-        let mut rows = self
-            .client
-            .transact(Txn {
-                conditions: vec![guard],
-                ops,
-            })
-            .await?
-            .ok_or_else(|| Status::failed_precondition("catalog configuration mismatch"))?;
-        let row = rows.pop().flatten().ok_or_else(invalid)?;
         let usage = Usage::decode(&row.value)?;
-        if origin.is_none() {
-            let config = rows.pop().flatten().ok_or_else(invalid)?;
-            if config.version != 1
-                || config.revision != config.created
-                || config.created != row.created
-                || config.value != self.config
-            {
-                return Err(invalid());
-            }
-        }
-        if rows
-            .iter()
-            .flatten()
-            .any(|v| v.created <= row.created || v.revision > row.revision)
-            || *self.origin.get_or_init(|| row.created) != row.created
+        if epoch.origin != row.created
+            || rows
+                .iter()
+                .flatten()
+                .any(|v| v.created <= row.created || v.revision > row.revision)
         {
             return Err(invalid());
         }
         Ok(Snapshot {
             usage,
-            origin: row.created,
+            epoch,
             revision: row.revision,
             rows,
         })
@@ -105,8 +118,8 @@ impl Catalog {
             // Revision numbers can coincide across clusters. If an endpoint
             // changes after the snapshot the reply identity check comes too
             // late to prevent a mutation against a different topology.
-            Compare::value(CONFIG, &self.config),
-            Compare::revision(CONFIG, snapshot.origin),
+            Compare::value(CONFIG, &snapshot.epoch.bytes),
+            Compare::revision(CONFIG, snapshot.epoch.revision),
             Compare::revision(USAGE_KEY, snapshot.revision),
         ];
         let mut ops = Vec::with_capacity(writes.len() + 1);
@@ -143,7 +156,7 @@ impl Catalog {
         Ok(snapshot)
     }
 
-    async fn inspect(&self, items: &[Blob]) -> Result<(HashSet<Blob>, Option<Usage>), Status> {
+    async fn inspect(&self, items: &[Blob]) -> Result<(HashSet<Blob>, Usage), Status> {
         let mut missing = HashSet::new();
         let mut usage = None;
         let mut observed = 0u64;
@@ -166,6 +179,12 @@ impl Catalog {
                 }
             }
         }
+        // An implicit empty blob has no receipt, but the following owner
+        // operation still needs the latest placement, even on an idle router.
+        let usage = match usage {
+            Some(usage) => usage,
+            None => self.snapshot(&[]).await?.usage,
+        };
         Ok((missing, usage))
     }
 
@@ -197,12 +216,26 @@ impl Catalog {
         }
         drop(sizes);
         let (missing, usage) = self.inspect(items).await?;
-        let Some(usage) = usage else {
-            self.ready().await?;
-            return Ok(missing);
-        };
         usage.add_blobs(missing.len() as u64)?;
         Ok(missing)
+    }
+
+    /// A receipt predating the prepare was committed only on the active
+    /// triple. A receipt created during the prepare proves a dual write.
+    pub(in super::super) async fn receipt_revision(
+        &self,
+        key: Key,
+        size: u64,
+    ) -> Result<i64, Status> {
+        if size == 0 && key == <[u8; 32]>::from(Sha256::digest([])) {
+            self.ready().await?;
+            return Ok(0);
+        }
+        let snapshot = self.blobs(&[record::object_key(key, size)]).await?;
+        snapshot.rows[0]
+            .as_ref()
+            .map(|entry| entry.created)
+            .ok_or_else(|| Status::not_found("object is not published"))
     }
 
     pub(in super::super) async fn require(&self, items: &[Blob]) -> Result<(), Status> {
@@ -213,7 +246,18 @@ impl Catalog {
         }
     }
 
-    pub(in super::super) async fn publish(&self, items: &[Blob]) -> Result<(), Status> {
+    #[cfg(test)]
+    async fn publish(&self, items: &[Blob]) -> Result<(), Status> {
+        self.publish_at(items, None).await.map(|_| ())
+    }
+
+    /// False means that a confirmed route change requires owner evidence
+    /// on the newer layout. Never translate an ambiguous reply to false.
+    pub(in super::super) async fn publish_at(
+        &self,
+        items: &[Blob],
+        admitted: Option<i64>,
+    ) -> Result<bool, Status> {
         // Leave room under the default transaction limit for the config,
         // the usage compare and the corresponding usage update.
         for page in distinct(items).chunks(LIMIT - 4) {
@@ -223,6 +267,9 @@ impl Catalog {
                 .collect();
             for attempt in 0..RETRIES {
                 let snapshot = self.blobs(&keys).await?;
+                if admitted.is_some_and(|r| r != snapshot.epoch.revision) {
+                    return Ok(false);
+                }
                 let writes: Vec<_> = keys
                     .iter()
                     .enumerate()
@@ -241,7 +288,7 @@ impl Catalog {
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(in super::super) async fn action(&self, key: Key, size: u64) -> Result<Vec<u8>, Status> {
@@ -256,15 +303,26 @@ impl Catalog {
         Ok(data.to_vec())
     }
 
-    pub(in super::super) async fn put_action(
+    #[cfg(test)]
+    async fn put_action(&self, digest: Key, size: u64, data: &[u8]) -> Result<(), Status> {
+        self.put_action_at(digest, size, data, None)
+            .await
+            .map(|_| ())
+    }
+
+    pub(in super::super) async fn put_action_at(
         &self,
         digest: Key,
         size: u64,
         data: &[u8],
-    ) -> Result<(), Status> {
+        admitted: Option<i64>,
+    ) -> Result<bool, Status> {
         let key = record::action_key(digest, size);
         for _ in 0..RETRIES {
             let snapshot = self.snapshot(std::slice::from_ref(&key)).await?;
+            if admitted.is_some_and(|r| r != snapshot.epoch.revision) {
+                return Ok(false);
+            }
             let previous = snapshot.rows[0]
                 .as_ref()
                 .map(|row| record::open(&key, &row.value))
@@ -273,11 +331,11 @@ impl Catalog {
                 .usage
                 .put_action(previous.map(|v| v.len() as u64), data.len() as u64)?;
             if previous == Some(data) {
-                return Ok(());
+                return Ok(true);
             }
             let writes = vec![(0, key.clone(), record::seal(&key, data))];
             if self.commit(&snapshot, writes, usage).await? {
-                return Ok(());
+                return Ok(true);
             }
         }
         Err(contention())

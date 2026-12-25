@@ -56,7 +56,15 @@ struct Predicate {
 
 impl Predicate {
     fn matches(&self, row: Option<&Entry>) -> bool {
-        assert_eq!(self.comparison, 0, "only equality is supported");
+        if self.comparison == 1 {
+            assert_eq!(
+                (self.target, self.version, self.modified, &self.value),
+                (0, Some(0), None, &None)
+            );
+            assert_eq!(self.key, CONFIG);
+            return row.is_some_and(|v| v.version > 0);
+        }
+        assert_eq!(self.comparison, 0, "unexpected comparison");
         match (self.target, self.version, self.modified, &self.value) {
             (0, Some(version), None, None) => row.map_or(0, |row| row.version) == version,
             (2, None, Some(revision), None) => row.map_or(0, |row| row.revision) == revision,
@@ -424,7 +432,9 @@ async fn config_change_between_snapshot_and_commit_fences_the_mutation() {
     assert_eq!(
         ledger.calls,
         Calls {
-            reads: 3,
+            // Both the retry and readiness must resolve the failed
+            // revision guard before rejecting the unknown route value.
+            reads: 5,
             writes: [1, 0, 0],
             committed: 0
         }
@@ -973,4 +983,10 @@ async fn publication_rechecks_quota_when_a_concurrent_mutation_wins_after_prefli
     ledger.assert_accounting([OBJECT_LIMIT, 0, 0]);
 }
 
+mod abort;
 mod boundary;
+mod expansion_race;
+mod growth;
+mod scan;
+mod status;
+mod worker;

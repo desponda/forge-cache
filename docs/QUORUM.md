@@ -1,10 +1,10 @@
 # Shared metadata with three voters
 
-Two or more router processes can use one pinned configuration to serve the
+Two or more router processes can use one pinned bootstrap configuration to serve the
 same immutable CAS receipts and mutable action results. A router can be
-restarted with its original configuration without moving its own volume.
-This opt-in profile tests **router and metadata recovery** in an isolated
-Linux lab. The normal build connects to loopback services only. Do not
+restarted with the original bootstrap file, including after a committed append.
+This opt-in profile tests router and metadata recovery and online placement
+appends in an isolated Linux lab. The normal build connects to loopback services only. Do not
 expose the experimental catalog or issue writes directly to its members.
 
 ## Choose one authority
@@ -15,13 +15,15 @@ expose the experimental catalog or issue writes directly to its members.
 | Restart a router | Start another with the same configuration and route clients to it | Recover the local action volume |
 | One metadata voter unavailable | Remaining majority can serve after any election | No external voters |
 | One storage owner unavailable | Existing data can be read, new data needs all three copies | [Two-ack recovery](CLUSTER_PRESSURE.md) is available with a durable repair queue |
-| Expand without stopping writes | Fixed generation 1 only | [Online expansion](LIVE_GROWTH.md) with a strict local authority |
-| Placement | One, two, four or eight ordered triples | See [cluster operation](NATIVE_CONFIG.md) |
+| Expand while routers serve | [Online quorum append](QUORUM_GROWTH.md) with destination-first writes and conditional publication | [Online expansion](LIVE_GROWTH.md) coordinated by the local authority |
+| Placement | Start with one, two, four or eight ordered triples. Append one weighted triple at a time up to eight groups. | See [cluster operation](NATIVE_CONFIG.md) |
 
 These profiles have separate catalogs. Keep their storage and configuration
-separate. There is no import, dual-authority handoff, automatic client
-failover, or live placement change for the quorum profile. A single router
-address is still a single point of interruption for clients using it.
+separate and choose one authority for the lifetime of a layout. Use
+`quorum-*` with the shared catalog and `grow-live` with the local action
+store. The latter uses its own placement, repair debt and recovery
+procedures. Clients using a single router address still need their own
+failover procedure.
 
 ## Start a disposable cluster
 
@@ -40,7 +42,8 @@ equivalent Forge commands in separate processes are
 "$FORGE" quorum-router "$CONFIG" 19001
 ```
 
-Use a new regular-file path in an existing private directory. Initialization
+Set `FORGE` to the matching service executable and `CONFIG` to a new
+regular-file path in an existing private directory. Initialization
 requires the same three voting members at every voter endpoint and records
 the cluster ID, ordered member IDs and distinct persisted owner identities.
 The catalog transaction precedes the local file sync. If the file is missing
@@ -53,18 +56,22 @@ is a different member. Use strict reopen on the owner processes.
 Startup verifies the saved configuration and current voting membership.
 The printed router address confirms a bound listener. Check owner readiness
 with real reads and writes before sending traffic. Use the
-[configuration reference](NATIVE_CONFIG.md) for accepted settings. Only the
-isolated [seven-guest fixture](../test/guest/quorum/GUEST.md) uses the
-`guest-lab` feature and fixed private links. Keep that build inside the lab.
+[configuration reference](NATIVE_CONFIG.md) for accepted settings. Use the
+`guest-lab` build and its fixed private links only in the isolated
+[seven-guest recovery](../test/guest/quorum/GUEST.md) or
+[quorum growth](QUORUM_GROWTH.md) lab.
 
 ## Publication and limits
 
 * A nonempty object becomes visible when the router commits a receipt for
-  the exact digest and size after all three owners acknowledge it. The empty
-  object is implicit. Directly reading a private owner can reveal an
+  the exact digest and size after all required owner acknowledgements.
+  The active triple must acknowledge every write. A moving write during
+  prepare requires the target triple first. The canonical empty object
+  is implicit and has no receipt. Directly reading a private owner can reveal an
   uncommitted copy. Routed presence, reads, completion queries and action
   dependencies cannot use it. Receipts alone do not prove current storage
-  health. A completion query also checks all three owners.
+  health. A completion query also checks all three active owners, plus the
+  pending triple for a moving receipt published during prepare.
 * Each preflight reads up to 64 distinct keys per linearizable transaction.
   A large request can observe different committed revisions across pages.
   An existing immutable receipt needs no second catalog read for publication.
@@ -72,17 +79,23 @@ isolated [seven-guest fixture](../test/guest/quorum/GUEST.md) uses the
   retrying can restore a missing copy. An already published duplicate can
   complete if quorum is lost after preflight. A new receipt requires a commit.
 * A publication page contains at most 60 new receipts. A fresh snapshot
-  checks the quota and current receipts after owner I/O. The transaction
-  compares configuration bytes and origin, the usage revision and individual
-  key versions. Conflicts permit up to eight attempts per page. Earlier
+  checks the quota and current receipts after owner I/O. Snapshot validation
+  binds the CONFIG creation revision to the usage namespace. The transaction
+  compares the exact CONFIG bytes and modification revision, the usage
+  revision and the absence or revision of each key written. Conflicts permit
+  up to eight attempts per page. Earlier
   committed pages survive a later conflict. The router rechecks visibility
   on definite contention or quota refusal. A lost mutation response is
   ambiguous. Never infer absence from a timeout. Recheck visibility through
   a healthy router before deciding which immutable data to retry.
-* An action publication verifies the referenced CAS objects first. The action
-  and accounting update commit together. Concurrent updates to one key can
-  both succeed in order. Read the authoritative result after an ambiguous
-  response. Blind replay could overwrite a newer result.
+* An action publication requires receipts for its referenced CAS objects
+  and verifies the bytes on every active owner for each output's group.
+  Moving outputs must also be verified on the pending group. A definite
+  missing copy can be staged from verified source bytes and checked again.
+  The action and accounting update commit together under that placement
+  fence. Concurrent updates to one key can both succeed in order. Read the
+  authoritative result after an ambiguous response. Blind replay could
+  overwrite a newer result.
 * Per router, the catalog admits four simultaneous metadata transactions.
   The per-endpoint attempt budget is 1.8 seconds. Read-only requests can try
   another pinned endpoint on unavailability. Mutations receive no automatic
@@ -94,6 +107,48 @@ isolated [seven-guest fixture](../test/guest/quorum/GUEST.md) uses the
   physical bytes left by incomplete writes. The catalog has no reclamation
   protocol. Stop adding data before either tier fills.
 
+## Placement during online growth
+
+Keep the bootstrap file unchanged. It pins the catalog cluster and its three
+voters and records the original owner identities. The catalog
+`/forge/v1/config` row holds the active placement, its modification revision
+and any pending placement. A warm router reads requested catalog rows under
+a conditional check of its cached CONFIG revision. A failed check triggers
+a linearizable reload and validates the successor against the original
+configuration and the router's known history.
+
+| Catalog state | Routing and publication |
+| --- | --- |
+| Original generation active | Reads and writes use the original placement. Each new receipt requires all three owner acknowledgements and a conditional catalog transaction. |
+| Append prepared (`copying`) | Reads use the current generation. Stationary writes still use its triple. Moving writes require the pending triple first, then the current triple. A completion query for a receipt predating prepare verifies the current triple. A moving receipt created during prepare requires both triples. |
+| Successor active | The new generation serves the committed placement. The router checks completion on the new active triple. Historical source bytes may remain on disk. |
+| Append aborted | The prior generation stays active and the CONFIG revision advances. The pending worker loses its publication fence. Destination bytes already written may remain on disk. |
+
+When a definite route change invalidates a new receipt's proofs, the router
+re-establishes the required owner evidence and retries conditional publication
+within a three-attempt routing bound. If an action update sees that change,
+it verifies its outputs against the new route before attempting the update.
+An ambiguous transaction response still requires observing the catalog
+before deciding how to proceed.
+
+The coordinator checks receipt coverage at a scan barrier and walks pages
+of up to 64 rows under both the prepared CONFIG revision and its worker
+claim. It verifies destination copies and fills definite misses for moving
+keys. Later receipts have already been subject to the destination-first
+write rule. Cutover checks the worker claim and CONFIG revision again.
+After interruption, use `quorum-status` to distinguish a still-pending
+append from a committed successor. Takeover uses the worker revision.
+Abort uses the CONFIG revision and can proceed with the target unavailable.
+[Growth and recovery procedure](QUORUM_GROWTH.md)
+
+Use matching growth-capable router, coordinator and owner binaries before
+the first prepare. Generation-one routers built before catalog growth only
+understand the original CONFIG encoding and revision. Once a prepare changes
+that record, older routers fail the catalog configuration check. An abort
+also advances its revision and records history, even
+if generation 1 remains active. Keep those older binaries out of service
+after a placement transition and preserve the catalog and bootstrap together.
+
 ## Reproduce
 
 Run in a disposable Linux environment with procfs, loopback and a private
@@ -103,9 +158,11 @@ Use the locked dependency cache and the default Cargo target directory.
 ```sh
 cd native/service
 cargo test --locked --offline --test catalog_presence --test quorum_contract
+cargo test --locked --offline --bin forge-service frontend::cluster::catalog
 cargo test --locked --offline --features guest-lab --test quorum_cli_lab
 cargo test --locked --offline --example quorum-load --example quorum-probe \
-  --example quorum-audit --example quorum-guests --example quorum-drill
+  --example quorum-audit --example quorum-guests --example quorum-drill \
+  --example quorum-growth-probe
 cargo build --locked --offline --release --bin forge-service \
   --example quorum-drill --example quorum-probe
 target/release/examples/quorum-drill "$ETCD" "$ETCDCTL" \
@@ -119,6 +176,10 @@ See the [process drill](../native/service/examples/quorum-drill/README.md),
 [wire probe](../native/service/examples/quorum-probe/README.md),
 [independent catalog audit](../native/service/examples/quorum-audit/README.md)
 and [two-router workload](../native/service/examples/quorum-load/README.md).
+The fixed-placement drill exercises restart and outage behavior. Use the
+[growth procedure](QUORUM_GROWTH.md) and
+[growth probe](../native/service/examples/quorum-growth-probe/README.md)
+for the prepared and committed placements.
 For the volume trial, use the [guest boot contract](../test/guest/quorum/GUEST.md),
 [voter restart sequence](../test/guest/quorum/voters.md) and
 [saved receipt verifier](../native/service/examples/quorum-guests/README.md).
@@ -127,7 +188,7 @@ The scripts do not provision hosts or cloud infrastructure.
 
 ## Evidence and remaining risks
 
-The Linux ARM64 run at `a43dae6` used two router processes on one guest,
+The historical fixed-placement Linux ARM64 run at `a43dae6` used two router processes on one guest,
 three owner guests and three voter guests. All seven rebooted on their own
 volumes. The reader accepted 14 distinct boots and 21 direct owner probe
 receipts. One voter and one router could be restarted. Losing two voters
@@ -154,9 +215,9 @@ and discards the reply. The original router returns unavailability. A new
 router reads the exact bytes and a subsequent retry leaves the revision,
 usage and single receipt unchanged.
 
-The next gates are simultaneous owner and voter failure, publication under
-sustained contention, catalog pressure and recovery, measured metadata cost,
-live membership changes and physical host failure. In particular the single
+The next gates are simultaneous owner and voter failure, publication and
+growth under sustained contention, catalog pressure and recovery, measured
+metadata cost, voter membership changes and physical host failure. In particular the single
 usage row serializes unrelated commits. Measure its impact before increasing
 the fixed quotas. See the [decision record](decisions/0018-shared-catalog.md)
 and [production gates](PRODUCTION.md).

@@ -21,6 +21,7 @@ const DIGEST_BYTES: usize = 32;
 const RECORD_BYTES: usize = 2 + 32;
 const MAX_BYTES: usize = 4096;
 
+#[derive(Clone)]
 pub(super) struct Config {
     pub(super) cluster_id: u64,
     pub(super) member_ids: [u64; 3],

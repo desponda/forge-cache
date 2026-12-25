@@ -1,8 +1,9 @@
 //! Minimal client-side representation of the etcd v3 KV transaction and
 //! linearizable membership APIs. Field numbers follow etcd v3.7.5
 //! https://github.com/etcd-io/etcd/tree/v3.7.5/api/{etcdserverpb,mvccpb}.
-//! The client only sends exact-key operations and equality comparisons.
-//! No leases, serializable reads, ranges, deletes or recursive messages.
+//! Exact-key operations use the default range fields. Receipt paging adds a
+//! bounded key range. No leases, serializable reads, historical reads, deletes
+//! or recursive messages.
 use prost::{Message, Oneof};
 
 #[derive(Clone, Message)]
@@ -59,6 +60,12 @@ pub(super) struct Entry {
 pub(super) struct Range {
     #[prost(bytes = "vec", tag = "1")]
     pub key: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub end: Vec<u8>,
+    #[prost(int64, tag = "3")]
+    pub limit: i64,
+    #[prost(int32, tag = "5")]
+    pub order: i32,
 }
 
 #[derive(Clone, Message)]
@@ -86,7 +93,10 @@ pub(super) enum RequestOp {
 impl Op {
     pub fn get(key: &[u8]) -> Self {
         Self {
-            op: Some(RequestOp::Get(Range { key: key.to_vec() })),
+            op: Some(RequestOp::Get(Range {
+                key: key.to_vec(),
+                ..Default::default()
+            })),
         }
     }
     pub fn put(key: Vec<u8>, value: Vec<u8>) -> Self {
@@ -98,8 +108,8 @@ impl Op {
 
 #[derive(Clone, Message)]
 pub(super) struct Compare {
-    // The omitted result is EQUAL. The chosen target must agree with
-    // the populated member of the target union, including zero values.
+    #[prost(int32, tag = "1")]
+    result: i32,
     #[prost(int32, tag = "2")]
     target: i32,
     #[prost(bytes = "vec", tag = "3")]
@@ -119,8 +129,16 @@ enum Target {
 }
 
 impl Compare {
+    /// EtcD GREATER tests the version against zero, even for missing rows.
+    pub fn exists(key: &[u8]) -> Self {
+        Self {
+            result: 1,
+            ..Self::missing(key)
+        }
+    }
     pub fn missing(key: &[u8]) -> Self {
         Self {
+            result: 0,
             target: 0,
             key: key.to_vec(),
             operand: Some(Target::Version(0)),
@@ -128,6 +146,7 @@ impl Compare {
     }
     pub fn revision(key: &[u8], rev: i64) -> Self {
         Self {
+            result: 0,
             target: 2,
             key: key.to_vec(),
             operand: Some(Target::Modified(rev)),
@@ -135,6 +154,7 @@ impl Compare {
     }
     pub fn value(key: &[u8], bytes: &[u8]) -> Self {
         Self {
+            result: 0,
             target: 3,
             key: key.to_vec(),
             operand: Some(Target::Value(bytes.to_vec())),

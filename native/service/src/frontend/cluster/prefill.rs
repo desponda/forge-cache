@@ -172,13 +172,27 @@ fn checkpoint(dir: &Path, id: [u8; 32], next: Option<(usize, [u8; 32])>) -> Resu
 
 // Charge logical input bytes before dispatch and leave at most one
 // object of burst. Idle time never accumulates extra credit.
-struct Pacer {
+pub(super) struct Pacer {
     next: tokio::time::Instant,
     rate: u64,
 }
 
 impl Pacer {
-    fn schedule(&mut self, now: tokio::time::Instant, bytes: u64) -> tokio::time::Instant {
+    pub(super) fn configured() -> Result<Self> {
+        let rate = crate::limit("FORGE_PREFILL_MIB_PER_SECOND", 64)?;
+        if !(1..=4096).contains(&rate) {
+            return Err("prefill rate must be 1..4096 MiB/s".into());
+        }
+        Ok(Self {
+            next: tokio::time::Instant::now(),
+            rate: rate << 20,
+        })
+    }
+    pub(super) fn schedule(
+        &mut self,
+        now: tokio::time::Instant,
+        bytes: u64,
+    ) -> tokio::time::Instant {
         let start = self.next.max(now);
         let nanos = (bytes * 1_000_000_000).div_ceil(self.rate);
         self.next = start + Duration::from_nanos(nanos);
@@ -367,10 +381,7 @@ pub(crate) async fn prefill(
         1 => true,
         _ => return Err("prefill defer must be 0 or 1".into()),
     };
-    let rate = crate::limit("FORGE_PREFILL_MIB_PER_SECOND", 64)?;
-    if !(1..=4096).contains(&rate) {
-        return Err("prefill rate must be 1..4096 MiB/s".into());
-    }
+    let pace = Pacer::configured()?;
     let root = Path::new(dir);
     let _guard = lock(root, true)?;
     let base = read_layout(dir)?;
@@ -387,10 +398,7 @@ pub(crate) async fn prefill(
         targets: stage.open(paths, true)?,
         remaining: budget,
         pages: 0,
-        pace: Pacer {
-            next: tokio::time::Instant::now(),
-            rate: rate << 20,
-        },
+        pace,
         bytes: 0,
     };
     let first = Path::new(paths[0]);
