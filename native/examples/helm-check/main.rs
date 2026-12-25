@@ -1,6 +1,9 @@
 //! Offline chart, resource plan, and retained-volume checks.
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+#[path = "../tooling/capture.rs"]
+mod capture;
 mod cli;
 mod guard;
 mod manifest;
@@ -15,72 +18,35 @@ mod storage;
 use serde_json::Value;
 use std::{
     env,
-    io::{self, Read},
-    path::Path,
-    process::{Command, ExitCode, ExitStatus, Stdio},
-    thread,
-    time::{Duration, Instant},
+    process::{ExitCode, ExitStatus},
 };
 
 const USAGE: &str = "usage: helm-check chart | storage CURRENT TARGET | resources MANIFEST [--cpu-target N] [--memory-target N] [--pvc-capacity N] [--disk-overhead N]";
 
-fn bounded(pipe: impl Read, limit: u64) -> Result<String, String> {
-    let mut text = String::new();
-    pipe.take(limit + 1)
-        .read_to_string(&mut text)
-        .map_err(|e| e.to_string())?;
-    if text.len() as u64 > limit {
-        return Err("Helm output exceeded its byte limit".into());
-    }
-    Ok(text)
-}
-
-fn wait(child: &mut std::process::Child) -> io::Result<ExitStatus> {
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(30) {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        "Helm command deadline",
-    ))
-}
-
+#[cfg(unix)]
 fn helm(prefix: &[&str], args: &[&str]) -> Result<(ExitStatus, String, String), String> {
+    use std::{path::Path, process::Command, time::Duration};
     let chart = Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/helm/forge-cache");
-    let mut child = Command::new("helm")
+    let mut command = Command::new("helm");
+    command
         .env_clear()
         .env("PATH", env::var_os("PATH").unwrap_or_default())
         .env("HELM_NO_PLUGINS", "1")
         .args(prefix)
         .arg(chart)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("start Helm: {e}"))?;
-    let stdout = child.stdout.take().expect("piped Helm stdout");
-    let stderr = child.stderr.take().expect("piped Helm stderr");
-    // Drain both pipes while the child runs. A stuck process must not
-    // prevent the deadline from firing while a reader waits for EOF.
-    thread::scope(|scope| {
-        let out = scope.spawn(move || bounded(stdout, 1 << 20));
-        let err = scope.spawn(move || bounded(stderr, 64 << 10));
-        let status = wait(&mut child).map_err(|error| {
-            let _ = child.kill();
-            let _ = child.wait();
-            error.to_string()
-        })?;
-        Ok((
-            status,
-            out.join().map_err(|_| "Helm stdout reader failed")??,
-            err.join().map_err(|_| "Helm stderr reader failed")??,
-        ))
-    })
+        .args(args);
+    let result = capture::capture(command, Duration::from_secs(30), [1 << 20, 64 << 10])
+        .map_err(|e| format!("run Helm: {e}"))?;
+    Ok((
+        result.status,
+        String::from_utf8(result.stdout).map_err(|e| format!("Helm stdout: {e}"))?,
+        String::from_utf8(result.stderr).map_err(|e| format!("Helm stderr: {e}"))?,
+    ))
+}
+
+#[cfg(not(unix))]
+fn helm(_: &[&str], _: &[&str]) -> Result<(ExitStatus, String, String), String> {
+    Err("chart checks require Helm and a Unix shell".into())
 }
 
 fn render(args: &[&str]) -> Result<Vec<Value>, String> {

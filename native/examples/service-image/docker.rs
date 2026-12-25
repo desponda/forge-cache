@@ -23,128 +23,23 @@ pub(crate) use process::Cli;
 #[cfg(unix)]
 mod process {
     use super::{Docker, Duration, Failure, Output};
-    use std::{
-        io::{self, Read},
-        path::Path,
-        process::{Child, Command, Stdio},
-        sync::mpsc::{self, Receiver, TryRecvError},
-        thread,
-        time::Instant,
-    };
+    use std::{io, path::Path, process::Command};
 
-    const OUTPUT_LIMIT: usize = 1 << 20;
-    const POLL: Duration = Duration::from_millis(10);
-    const REAP: Duration = Duration::from_secs(1);
-
-    fn drain(reader: impl Read + Send + 'static) -> io::Result<Receiver<Result<Vec<u8>, Failure>>> {
-        let (sender, receiver) = mpsc::sync_channel(1);
-        thread::Builder::new().spawn(move || {
-            let mut bytes = Vec::new();
-            let result = reader
-                .take((OUTPUT_LIMIT + 1) as u64)
-                .read_to_end(&mut bytes)
-                .map_err(|err| Failure::Other(format!("could not read Docker output: {err}")))
-                .and_then(|_| {
-                    if bytes.len() > OUTPUT_LIMIT {
-                        Err(Failure::Other(format!(
-                            "output exceeded {OUTPUT_LIMIT} bytes"
-                        )))
-                    } else {
-                        Ok(bytes)
-                    }
-                });
-            let _ = sender.send(result);
-        })?;
-        Ok(receiver)
-    }
-
-    fn poll_output(rx: &Receiver<Result<Vec<u8>, Failure>>) -> Result<Option<Vec<u8>>, Failure> {
-        match rx.try_recv() {
-            Ok(result) => result.map(Some),
-            Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => {
-                Err(Failure::Other("Docker output reader exited".into()))
-            }
-        }
-    }
-
-    fn capture(child: &mut Child, deadline: Instant) -> Result<Output, Failure> {
-        let stdout = drain(child.stdout.take().expect("piped stdout")).map_err(|err| {
-            Failure::Other(format!("could not start Docker output reader: {err}"))
-        })?;
-        let stderr = drain(child.stderr.take().expect("piped stderr")).map_err(|err| {
-            Failure::Other(format!("could not start Docker output reader: {err}"))
-        })?;
-        let (mut out, mut err) = (None, None);
-        loop {
-            if out.is_none() {
-                out = poll_output(&stdout)?;
-            }
-            if err.is_none() {
-                err = poll_output(&stderr)?;
-            }
-            let status = child
-                .try_wait()
-                .map_err(|err| Failure::Other(format!("could not wait for Docker: {err}")))?;
-            if Instant::now() >= deadline {
-                return Err(Failure::Timeout);
-            }
-            if let (Some(status), Some(stdout), Some(stderr)) = (status, &out, &err) {
-                return Ok(Output {
-                    code: status.code(),
-                    stdout: String::from_utf8_lossy(stdout).trim().to_owned(),
-                    stderr: String::from_utf8_lossy(stderr).trim().to_owned(),
-                });
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            thread::sleep(POLL.min(remaining));
-        }
-    }
-
-    fn terminate(child: &mut Child) -> bool {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return true;
-        }
-        let _ = child.kill();
-        let deadline = Instant::now() + REAP;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => return true,
-                Err(_) => return false,
-                Ok(None) => {}
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return false;
-            }
-            thread::sleep(POLL.min(remaining));
-        }
-    }
-
-    fn execute(mut command: Command, timeout: Duration) -> Result<Output, Failure> {
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or_else(|| Failure::Other("Docker command timeout out of range".into()))?;
-        let mut child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| {
-                if err.kind() == io::ErrorKind::NotFound {
-                    Failure::Other("Docker CLI is not installed".into())
-                } else {
-                    Failure::Other(format!("could not start Docker: {err}"))
+    fn execute(command: Command, timeout: Duration) -> Result<Output, Failure> {
+        let out =
+            crate::capture::capture(command, timeout, [1 << 20; 2]).map_err(|err| {
+                match err.kind() {
+                    io::ErrorKind::NotFound => Failure::Other("Docker CLI is not installed".into()),
+                    io::ErrorKind::TimedOut => Failure::Timeout,
+                    _ => Failure::Other(format!("Docker command: {err}")),
                 }
             })?;
-        let result = capture(&mut child, deadline);
-        if result.is_err() && !terminate(&mut child) {
-            return Err(Failure::Other(format!(
-                "could not reap Docker process {} after failure",
-                child.id()
-            )));
-        }
-        result
+        Ok(Output {
+            code: out.status.code(),
+            stdout: String::from_utf8(out.stdout)
+                .map_err(|e| Failure::Other(format!("Docker stdout: {e}")))?,
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        })
     }
 
     pub(crate) struct Cli {
@@ -179,11 +74,12 @@ mod process {
                     result.code, result.stderr
                 ));
             }
-            if !unix_endpoint(&result.stdout) {
+            let endpoint = result.stdout.strip_suffix('\n').unwrap_or(&result.stdout);
+            if endpoint.contains(['\n', '\r']) || !unix_endpoint(endpoint) {
                 return Err("image smoke requires a local Unix Docker socket".into());
             }
             Ok(Self {
-                endpoint: result.stdout,
+                endpoint: endpoint.to_owned(),
             })
         }
     }
@@ -217,14 +113,11 @@ mod process {
         }
 
         #[test]
-        fn output_collection_refuses_overflow() {
-            let bounded = drain(&[42; 4][..]).unwrap();
-            assert_eq!(bounded.recv_timeout(REAP).unwrap().unwrap(), [42; 4]);
-            let oversized = drain(io::Cursor::new(vec![42; OUTPUT_LIMIT + 1])).unwrap();
-            assert!(matches!(
-                oversized.recv_timeout(REAP).unwrap(),
-                Err(Failure::Other(_))
-            ));
+        fn output_preserves_marker_whitespace() {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "printf ' marker  \\n'"]);
+            let out = execute(command, Duration::from_secs(1)).unwrap();
+            assert_eq!(out.stdout, " marker  \n");
         }
     }
 }

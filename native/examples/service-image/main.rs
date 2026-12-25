@@ -1,6 +1,9 @@
 //! Offline runtime smoke check for a locally built Forge service image.
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+#[path = "../tooling/capture.rs"]
+mod capture;
 mod docker;
 mod fixture;
 mod smoke;
