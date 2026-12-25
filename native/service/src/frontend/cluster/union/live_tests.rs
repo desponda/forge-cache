@@ -245,6 +245,45 @@ async fn busy_retries_share_the_original_five_second_deadline() {
 }
 
 #[tokio::test]
+async fn scrub_inventory_tolerates_only_transient_writer_contention() {
+    use crate::frontend::cluster::reconcile::ReplicaWalk;
+    for (walk, status, retries) in [
+        (ReplicaWalk::Scrub, "store busy", true),
+        (ReplicaWalk::Scrub, "store busy upstream", false),
+        (ReplicaWalk::Reconcile, "store busy", false),
+    ] {
+        let peers = owners(Behavior::RefuseOnce(Code::Unavailable, status), false).await;
+        let result = timeout(WAIT, walk.inventory(&frontends(&peers), Some(CURSOR), 4))
+            .await
+            .expect("bounded walk deadline");
+        if retries {
+            assert_eq!(
+                result.unwrap(),
+                (
+                    vec![
+                        ([11; 32], 111),
+                        ([12; 32], 112),
+                        ([14; 32], 114),
+                        ([16; 32], 116)
+                    ],
+                    true
+                )
+            );
+            assert_eq!(
+                peers.each_ref().map(Peer::attempts),
+                [(1, 1), (2, 2), (1, 1)]
+            );
+        } else {
+            assert_status(result, Code::Unavailable, status);
+            assert_eq!(
+                peers.each_ref().map(Peer::attempts),
+                [(1, 1), (1, 1), (1, 1)]
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn ordinary_inventory_does_not_retry_store_busy() {
     let peers = owners(store_busy(), false).await;
     let result = timeout(WAIT, page(&frontends(&peers), Some(CURSOR), ROWS))
