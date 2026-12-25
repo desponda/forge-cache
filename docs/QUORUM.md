@@ -141,6 +141,15 @@ append from a committed successor. Takeover uses the worker revision.
 Abort uses the CONFIG revision and can proceed with the target unavailable.
 [Growth and recovery procedure](QUORUM_GROWTH.md)
 
+On trusted loopback, `quorum-grow` and `quorum-resume` can use
+`FORGE_LOCAL_VERIFY=1` after all three standard destination owners enable
+the same setting. The worker takes compact proofs of freshly verified
+content from the pinned owners. Actual copies still use ByteStream, and
+logical pacing, the three-copy requirement, and the cutover fence still
+apply. Other quorum commands reject enablement. See the worker commands,
+failure handling, and traffic accounting in
+[Verify copies at the destination owners](QUORUM_GROWTH.md#verify-copies-at-the-destination-owners).
+
 Use matching growth-capable router, coordinator and owner binaries before
 the first prepare. Generation-one routers built before catalog growth only
 understand the original CONFIG encoding and revision. Once a prepare changes

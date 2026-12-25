@@ -170,6 +170,74 @@ whether to write again. Blind replay can overwrite a newer action result.
 Treat an ambiguous growth mutation as an observation problem first. Confirm
 the exact route and worker claim before choosing a retry, takeover, or abort.
 
+## Verify copies at the destination owners
+
+For the disposable loopback setup above, `quorum-grow` and `quorum-resume`
+can opt in to `FORGE_LOCAL_VERIFY=1`. Enable it on all three standard
+destination owners before starting the worker. For a fresh lab, start these
+in separate supervised processes in place of the destination commands above.
+
+```sh
+FORGE_LOCAL_VERIFY=1 "$FORGE" "$LAB/owner-4" 19104
+FORGE_LOCAL_VERIFY=1 "$FORGE" "$LAB/owner-5" 19105
+FORGE_LOCAL_VERIFY=1 "$FORGE" "$LAB/owner-6" 19106
+```
+
+When restarting enrolled owners to change this setting, preserve their
+directories and ports and also set `FORGE_REQUIRE_EXISTING_STORE=1`. Set
+`FORGE_LOCAL_VERIFY` on each worker invocation. The setting is per process
+and is never stored in CONFIG. Run the resume command only after confirming
+the prior worker has stopped and reading its exact worker revision as above.
+
+```sh
+FORGE_LOCAL_VERIFY=1 FORGE_PREFILL_MIB_PER_SECOND=4 \
+  "$FORGE" quorum-grow "$CONFIG" 1 1 19104,19105,19106
+
+FORGE_LOCAL_VERIFY=1 FORGE_PREFILL_MIB_PER_SECOND=4 \
+  "$FORGE" quorum-resume "$CONFIG" 1 1 19104,19105,19106 "$WORKER_REVISION"
+```
+
+Each destination check asks the pinned owner to freshly verify the full
+object against its digest and size in the local store. The worker checks the
+owner identity, the compact digest-and-size reply, and successful RPC
+completion. The default streams the full payload to the worker for
+verification. With either setting, three verified copies are required. A
+definite missing copy can trigger a verified ByteStream read from a current
+owner, an upload to each missing destination, and verification after each
+upload. The worker still streams source payloads when it needs to copy them.
+
+A destination that lacks the verifier, reports corruption, returns an invalid
+receipt, has the wrong identity, or cannot be reached prevents the worker
+from completing its checks. There is no automatic fallback to streamed
+verification for that error. Inspect `quorum-status` with the flag unset
+and follow the recovery procedure above. To return to streamed verification,
+stop and reap the worker, then retry or take over with the flag unset or `0`.
+Keep the setting unset or `0` on routers, init, status, prepare, and abort.
+Other values are rejected. This procedure uses standard loopback owners.
+The `guest-owner` command used by the existing ten-guest fixture refuses
+`FORGE_LOCAL_VERIFY=1` at this revision.
+
+### Estimate transfer savings
+
+Both settings charge the same logical bytes at the same configured copy rate,
+including when all three destination copies already exist. For example, a
+successful scan of an already-copied object of size `B`, with healthy peers
+and no retry, streams `3 × B` of destination verification payload by default.
+Owner-local verification replaces those three payloads with compact replies.
+When copies are missing, source reads and destination uploads still carry
+payload. The savings are one object payload per successful destination check
+that would have streamed it, including checks after upload. A takeover can
+scan the same objects again and incur another round of checks.
+
+`logical_bytes` sums the sizes of moving receipts handled in the successful
+scan, once per receipt. Three times that total bounds object payload for one
+verification pass over all three replicas, with no retries. It excludes source
+reads, uploads, readbacks after uploads, and protocol overhead. A paired trial
+should hold the corpus, pre-existing copies, and pacing constant, and measure
+worker read and write payloads separately from verifier RPCs, foreground
+traffic, network overhead, owner CPU, and device reads. The recovery results
+below are from the existing fixture and provide no opt-in comparison.
+
 ## Operational bounds
 
 One append at a time adds one ordered triple with weight 1–256. The profile
