@@ -30,6 +30,7 @@ pub(crate) struct Fleet<'a> {
     root: &'a Path,
     owner: &'a Path,
     running: BTreeMap<String, Server>,
+    directory_outputs: bool,
 }
 
 struct Server {
@@ -84,7 +85,13 @@ impl<'a> Fleet<'a> {
             root,
             owner,
             running: BTreeMap::new(),
+            directory_outputs: false,
         }
+    }
+
+    pub(super) fn with_directory_outputs(mut self) -> Self {
+        self.directory_outputs = true;
+        self
     }
 
     pub(crate) fn start(
@@ -164,6 +171,9 @@ impl<'a> Fleet<'a> {
         }
 
         let mut child = command(self.owner, self.root);
+        if self.directory_outputs {
+            child.env("FORGE_DIRECTORY_OUTPUTS", "1");
+        }
         if router {
             child.arg("cluster");
         }
@@ -383,6 +393,11 @@ mod tests {
 
     const SERVICE: &str = r#"#!/bin/sh
 set -eu
+if [ -f expect-directory-outputs ]; then
+    test "$FORGE_DIRECTORY_OUTPUTS" = 1
+else
+    test -z "${FORGE_DIRECTORY_OUTPUTS+x}"
+fi
 case "$1" in
     inspect-fixture)
         printf 'maintenance stdout\n'
@@ -390,9 +405,13 @@ case "$1" in
         exit "$2"
         ;;
     cluster)
-        test "$FORGE_MIRROR_ACKS" = 2
+        if [ -f expect-directory-outputs ]; then
+            test -z "${FORGE_MIRROR_ACKS+x}"
+        else
+            test "$FORGE_MIRROR_ACKS" = 2
+        fi
         test "$4" = 18181,18184,18185
-        if [ -f "$2/strict-router" ]; then
+        if [ -f "$2/strict-router" ] && [ ! -f expect-directory-outputs ]; then
             test "$#" -eq 5
             test "$5" = 18186,18187,18188
         else
@@ -603,6 +622,36 @@ exec sleep 60
         );
         fleet.stop_all().unwrap();
         assert!(fleet.snapshot().unwrap().is_empty());
+    }
+
+    #[test]
+    fn directory_outputs_opt_in_applies_to_both_roles_before_and_after_strict_reopen() {
+        let (root, binary) = fixture();
+        fs::write(root.path().join("expect-directory-outputs"), []).unwrap();
+        let mut fleet = Fleet::new(root.path(), &binary).with_directory_outputs();
+        let owner = fleet.start("owner-0", 0, None, &[], false).unwrap();
+        let shards = ["18181,18184,18185".into()];
+        let router = fleet.start("actions", 0, None, &shards, false).unwrap();
+        fleet.stop_all().unwrap();
+
+        let strict_owner = root.path().join("strict-owner");
+        fs::rename(root.path().join("owner-0"), &strict_owner).unwrap();
+        fs::write(strict_owner.join("member-pinned"), []).unwrap();
+        fs::write(root.path().join("actions/member-pinned"), []).unwrap();
+        fs::write(root.path().join("actions/strict-router"), []).unwrap();
+        fleet
+            .restart_existing("strict-owner", owner.port(), None, &[], false)
+            .unwrap();
+        fleet
+            .restart_existing("actions", router.port(), None, &shards, false)
+            .unwrap();
+        fleet.stop_all().unwrap();
+
+        fs::remove_file(root.path().join("expect-directory-outputs")).unwrap();
+        let mut file_only = Fleet::new(root.path(), &binary);
+        let owner = file_only.start("owner-1", 0, None, &[], false).unwrap();
+        assert_eq!(owner.port(), 18184);
+        file_only.stop_all().unwrap();
     }
 
     #[test]

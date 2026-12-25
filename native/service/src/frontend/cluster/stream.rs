@@ -1,3 +1,4 @@
+mod tree;
 use super::{
     Cluster, WaveKind,
     cas::{check_live_write_time, live_lookup, live_write},
