@@ -178,15 +178,19 @@ impl Catalog {
     /// Retire a bounded page after all three pinned replicas verified.
     /// Other routers can finish the same repair. A different, even
     /// byte-identical, ticket belongs to a different verification pass.
+    /// Return the tickets whose exact deletion was confirmed. An error
+    /// withholds credit for the entire call, even after a confirmed prefix.
     pub(in crate::frontend::cluster) async fn retire_repairs(
         &self,
         revision: i64,
         items: &[(Blob, i64)],
-    ) -> Result<(), Status> {
+    ) -> Result<Vec<Blob>, Status> {
         if !self.base.two_copy || items.len() > LIMIT {
             return Err(invalid());
         }
+        let mut retired = Vec::with_capacity(items.len());
         for page in items.chunks(LIMIT - 4) {
+            let confirmed = retired.len();
             let mut keys = vec![record::DEBT_COUNT.to_vec()];
             keys.extend(page.iter().map(|&((k, n), _)| record::ticket(k, n)));
             for attempt in 0..RETRIES {
@@ -201,7 +205,7 @@ impl Catalog {
                     Compare::revision(record::DEBT_COUNT, row.revision),
                 ];
                 let mut ops = Vec::with_capacity(page.len() + 1);
-                for (i, &(_, expected)) in page.iter().enumerate() {
+                for (i, &(item, expected)) in page.iter().enumerate() {
                     let Some(entry) = &s.rows[i + 1] else {
                         continue;
                     };
@@ -215,6 +219,7 @@ impl Catalog {
                     }
                     conditions.push(Compare::revision(&entry.key, expected));
                     ops.push(Op::delete(entry.key.clone()));
+                    retired.push(item);
                 }
                 if ops.is_empty() {
                     break;
@@ -232,11 +237,13 @@ impl Catalog {
                 {
                     break;
                 }
+                // A definite compare failure deleted none of these rows.
+                retired.truncate(confirmed);
                 if attempt + 1 == RETRIES {
                     return Err(contention());
                 }
             }
         }
-        Ok(())
+        Ok(retired)
     }
 }

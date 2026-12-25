@@ -352,28 +352,38 @@ impl Worker<'_> {
             return;
         }
         let items = std::mem::take(&mut self.completed);
-        let mut counts = [0u64; MAX_GROUPS];
-        for (key, _) in &items {
-            counts[self.cluster.shard(key)] += 1;
-        }
-        let count = items.len() as u64;
-        let committed = match self.retirement {
-            Retirement::Local(generation) => self.cluster.retire_page(generation, items).await,
+        let count_groups = |items: &[Item]| {
+            let mut counts = [0u64; MAX_GROUPS];
+            for (key, _) in items {
+                counts[self.cluster.shard(key)] += 1;
+            }
+            counts
+        };
+        let (committed, counts) = match self.retirement {
+            Retirement::Local(generation) => {
+                let counts = count_groups(&items);
+                let committed = self.cluster.retire_page(generation, items).await.is_ok();
+                (committed, counts)
+            }
             Retirement::Catalog(batch) => {
                 let confirmed: Vec<_> = items
-                    .into_iter()
-                    .map(|item| (item, batch.tickets[&item]))
+                    .iter()
+                    .map(|&item| (item, batch.tickets[&item]))
                     .collect();
-                self.cluster
+                let retired = self
+                    .cluster
                     .catalog()
                     .expect("quorum repair route")
                     .retire_repairs(batch.revision, &confirmed)
-                    .await
+                    .await;
+                match retired {
+                    Ok(retired) => (true, count_groups(&retired)),
+                    Err(_) => (false, count_groups(&items)),
+                }
             }
-        }
-        .is_ok();
+        };
         if committed {
-            self.finished = self.finished.saturating_add(count);
+            self.finished = self.finished.saturating_add(counts.iter().sum());
         } else if !self.warned {
             eprintln!("repair completion batch was not confirmed");
             self.warned = true;
