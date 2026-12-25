@@ -56,7 +56,7 @@ The [guest scale sweep](GUEST_SCALE.md#read-results-and-bridge-drops) recorded 2
 
 [Verified range reads](decisions/0010-verified-ranges.md) reduce warm payload work while retaining independent owner and router checks. Measure cold and warm reads during replica rotation, concurrent pressure, retries and sustained churn on persistent volumes.
 
-Rust fixtures exercise the wire contract, process loss, inventory deadlines and stalled replicas. Linux CI also runs the weighted-growth evidence tests, image contract mocks and service dependency guard. The [tooling inventory](TOOLING.md) tracks remaining external clients. Establish matching Bazel replay evidence for single-owner and clustered scenarios before retiring existing checks.
+Rust fixtures exercise process loss, inventory deadlines, stalled replicas and the direct-owner and frontend wire contracts. [Native protocol fixture parity](WIRE_CONTRACT.md#native-protocol-fixture-parity) Linux CI also runs the weighted-growth evidence tests, image contract mocks and service dependency guard. The [tooling inventory](TOOLING.md) tracks remaining external clients. Establish matching Bazel replay evidence for single-owner and clustered scenarios before retiring existing checks.
 
 [Shared fills](RAM_LOAD.md) reduced duplicate owner calls and [early fallback](READ_FALLBACK.md) reduced the wait on a stopped primary in local trials. Next measure sustained foreground contention and concurrent cancellations on persistent volumes.
 

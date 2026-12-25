@@ -14,7 +14,7 @@ The interrupted-upload test closes an unfinished body and sends an extra frame a
 
 The idle-read test uses an HTTP/2 connection with zero receive credit per stream. It holds four responses without reading their bodies and checks that a fifth read encounters transfer backpressure. Cancelling the idle streams must free all four slots promptly. A second set remains open past the owner's 30-second body deadline. Four replacement reads must obtain headers while the old bodies remain unconsumed. A final range read verifies exact bytes and clean EOF. This test takes at least 31 seconds.
 
-Startup, RPCs and child reaping have separate deadlines. The [shared process harness](RUST_PROCESS_HARNESS.md) retains the disposable store directory through reaping and captures bounded diagnostic output. All payloads and fault injections stay in those stores. The fixture covers a focused subset of the executable's direct-owner wire contract. For the wider protocol and recovery suite, see [Rust REAPI verification](VERIFICATION.md#rust-reapi-service).
+Startup, RPCs and child reaping have separate deadlines. The [shared process harness](RUST_PROCESS_HARNESS.md) retains the disposable store directory through reaping and captures bounded diagnostic output. All payloads and fault injections stay in those stores. The fixture covers the direct-owner verification workload and its negative wire cases. For the wider protocol and recovery suite, see [Rust REAPI verification](VERIFICATION.md#rust-reapi-service).
 
 ## Native protocol fixture parity
 
@@ -25,7 +25,14 @@ CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/
   --test wire_contract --test frontend_contract
 ```
 
-The commands exercise the Rust replacements for [the direct-owner Node driver](../scripts/native-grpc.mjs) and [the frontend Node driver](../scripts/native-frontend.mjs). Both drivers remain available while Linux runtime results are verified. Frontend scenarios, including its paired restart and transport checks, are mapped in the [frontend contract guide](FRONTEND_CONTRACT.md).
+Linux CI runs both targets through the default service suite. The assertion maps record coverage of the retired direct-owner and frontend Node drivers, including paired restart and transport checks. [Frontend contract guide](FRONTEND_CONTRACT.md)
+
+The original drivers are available at revision `582035d738d59f0d45d9641ca3995dcb486a7384`. Inspect their historical source with Git.
+
+```sh
+git show 582035d:scripts/native-grpc.mjs
+git show 582035d:scripts/native-frontend.mjs
+```
 
 | Direct-owner Node assertion | Rust evidence |
 | --- | --- |

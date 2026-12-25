@@ -54,7 +54,10 @@ the historical checks and document the replacement witnesses.
 [RAM admission](RAM_ADMISSION_TESTS.md), [capacity and eviction](OWNER_CAPACITY_TESTS.md)
 and [durable append faults](DURABLE_FAULTS.md) also run in this suite.
 They cover owner restart, interrupted publication, file-size limits and
-the consistency of action results after eviction and refill.
+the consistency of action results after eviction and refill. The direct-owner
+and frontend contracts cover the retired Node protocol drivers, including
+capabilities, exact data after restart, inventory accounting and zero-window
+flow control. [Protocol fixture parity](WIRE_CONTRACT.md#native-protocol-fixture-parity)
 
 ## Migration inventory
 

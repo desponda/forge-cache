@@ -7,7 +7,7 @@ CARGO_BUILD_JOBS=1 cargo test --locked --offline \
   --manifest-path native/service/Cargo.toml --test frontend_contract
 ```
 
-This target covers the active [Node frontend fixture](../scripts/native-frontend.mjs) with real frontend processes, one real storage owner for persistence checks and scripted loopback owners for fault and transport checks. Every frontend enables `FORGE_SHARE_READS=1` and starts with an empty working directory. The fixture verifies that these directories stay empty. Process readiness, RPCs and shutdown have 10-, 5- and 3-second bounds respectively unless specified below. The Node fixture remains available while Linux runtime parity is verified.
+This target covers the retired Node frontend workload with real frontend processes, one real storage owner for persistence checks and scripted loopback owners for fault and transport checks. Every frontend enables `FORGE_SHARE_READS=1` and starts with an empty working directory. The fixture verifies that these directories stay empty. Process readiness, RPCs and shutdown have 10-, 5- and 3-second bounds respectively unless specified below. Linux CI runs this target in the default service suite. The original Node driver is pinned in the historical record. [Native protocol fixture parity](WIRE_CONTRACT.md#native-protocol-fixture-parity)
 
 | Original case | Rust wire checks |
 | --- | --- |
