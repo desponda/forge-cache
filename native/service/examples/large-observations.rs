@@ -147,7 +147,7 @@ fn records(input: &[u8], mode: Mode) -> Result<Vec<Value>> {
         }
         // The producer prints compact serde_json::Value records. Requiring
         // that encoding also rejects duplicate JSON keys lost by Value.
-        if value.to_string() != entry {
+        if serde_json::to_string(&value).map_err(|error| error.to_string())? != entry {
             return Err(format!(
                 "noncanonical or duplicate fields on line {}",
                 index + 1
