@@ -201,6 +201,32 @@ A preflight sample cannot reserve physical blocks. Verify [explicit owner refusa
 
 Verify [exclusive ownership](MAINTENANCE_FENCES.md) and replay the original reclamation cursor after a report failure. Measure lock occupancy, [index allocation through close and reopen](ALLOCATION_LOAD.md) and [volume headroom](SIZING.md) on representative storage. Short tmpfs runs cannot establish persistent volume cost or durability. Schedule independent scrub passes to detect payload damage that a membership probe cannot see.
 
+## Direct chunk mapping rollout
+
+Keep [chunk mapping](CHUNK_MAPPING.md) opt-in on dedicated direct volumes.
+Apply the general release gates above and qualify the additional work done by
+each mapping RPC.
+
+- Saturate the four shared transfer slots and 16 waiters with a mix of
+  registrations, mapping reads and ByteStream at the 16 MiB parent limit.
+  Verify bounded memory, timeouts, cancellation recovery and progress for
+  unary CAS and capability probes. Measure their tail latency while mapping
+  verification and index commits hold the writer.
+- Measure payload and allocated index growth, object and part charges, sync
+  cost and device writes separately. Exercise both verified extent reuse and
+  recipes that append new extents. Check inventory behavior and rehearse
+  exclusive maintenance, backup and strict restore using the mapping format.
+- Pin client versions and exercise the capability negotiation, default-off
+  fallback and retry after response loss. Keep an acknowledgement ledger and
+  verify both acknowledged parents and refused recipes after interruption.
+  Qualify quota, corruption, partial writes and uncertain commits on the
+  intended persistent volume.
+
+The [recorded upload receipts](CHUNK_MAPPING.md#recorded-upload-receipts) and
+[process and fault tests](VERIFICATION.md#direct-owner-chunk-mapping) supply
+loopback evidence. Client compatibility beyond the synthetic driver and
+deployment cost remain separate acceptance work.
+
 ## Read concurrency rollout
 
 Keep shared fills, early fallback and parallel scrub disabled by default. Before enabling them together, measure foreground latency and owner calls with healthy and slow members, memory under cancellation, and persistent storage throughput. A local stalled process cannot model cross-host failures.

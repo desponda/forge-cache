@@ -525,7 +525,7 @@ Refill all four upload, four unary and eight Read slots on the same owner connec
 
 The frontend contract test also runs two isolated stores in parallel. For each route a client advertises a zero HTTP/2 stream window and obtains four successful ByteStream response headers for a 2 MiB blob. A separate range read must fail with RESOURCE_EXHAUSTED, then return exact bytes after a 31-second wait with the original streams still open. These waits overlap the channel retirement check. Run `cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service bytestream::timed` for payload release, immediate cancellation, wakeup and terminal error checks. The Bazel replay requires a warm hit and correct output after editing the input.
 
-The [direct-owner wire contract](WIRE_CONTRACT.md) checks gRPC before and after restart. Require separate 3 MiB batch and 16 MiB blob limits, no advertised wire chunk mapping and INVALID_ARGUMENT for a declared upload one byte over the blob limit. With inventory enabled after restart, uploading a unique byte must increase the next snapshot’s indexed bytes by one while a pinned page retains the previous totals. The Rust occupancy fixture checks shared chunks, an interior hole, an uncommitted suffix, quota rejection and reopening. The client also reconciles ByteStream counters across misses, sequential reads, four concurrent ranges and invalid offsets. Rust tests force overlapping loads and verify shared buffers, error propagation, retry and independent digest sizes. Only the Rust binary is needed to serve requests.
+The [direct-owner wire contract](WIRE_CONTRACT.md) checks the default owner before and after restart. Require separate 3 MiB batch and 16 MiB blob limits, both mapping capability bits clear, and INVALID_ARGUMENT for a declared upload one byte over the blob limit. With inventory enabled after restart, uploading a unique byte must increase the next snapshot’s indexed bytes by one while a pinned page retains the previous totals. The Rust occupancy fixture checks shared chunks, an interior hole, an uncommitted suffix, quota rejection and reopening. The client also reconciles ByteStream counters across misses, sequential reads, four concurrent ranges and invalid offsets. Rust tests force overlapping loads and verify shared buffers, error propagation, retry and independent digest sizes. Only the Rust binary is needed to serve requests.
 
 The restarted fixture enables [ownership inspection](decisions/0005-offline-eviction.md#live-ownership-inspection). It checks a shared chunk, an invalid hash and a missing digest that becomes visible during pagination. It also replaces an action that refers to a file and a log with one that uses the same digest for both streams and the file. Check the dependency counts after a rejected update and restoration. The Rust ownership model compares raw constant blocks across surviving blobs, including repeats and a rejected batch item. It also checks the part ceiling and startup refusal after corruption.
 
@@ -540,6 +540,40 @@ For manual checks use an empty private directory and an available local port.
 Use the same directory on restart. A fresh directory starts a new cache. See [decision 0004](decisions/0004-rust-reapi.md) for supported methods and persistence guarantees.
 
 See [Bazel smoke](#bazel-smoke) for the 5 MiB cold, warm and edited fixture against this service.
+
+### Direct-owner chunk mapping
+
+Run the mapping-specific Linux tests with the locked dependencies available.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test chunk_mapping --test chunk_mapping_profile --test chunk_mapping_stream \
+  --test register_mapping --test register_mapping_limits
+CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --bin forge-service chunk_mapping
+CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --lib register_interruption
+```
+
+Check role-specific capability flags, format refusal on wrong-profile reopen,
+exact alias and parent reads, arbitrary ordered source cuts, and refused
+digests or requests before clean EOF. Hold and reset the four transfer slots,
+check bounded waiter refusal and unary progress, then verify no cancelled
+parent was published. Inject short payload writes and uncertain index commits
+and check acknowledged bytes and the unindexed tail after strict reopen.
+
+Follow the [paired upload and strict-reopen commands](CHUNK_MAPPING.md#paired-upload-and-strict-reopen)
+with a fresh pair for each shape. In the [recorded guest trial](CHUNK_MAPPING.md#recorded-upload-receipts),
+each owner first took an 8,388,608-byte seed. The mapping path sent
+84,839–348,370 uncompressed edit request gRPC record bytes across the three
+shapes, including edit presence requests, missing-chunk uploads and
+registration. The control sent 8,390,470–8,390,520 bytes for the full edit.
+The control's ByteStream upload and the mapping owner's registration both
+acknowledged the edit before SIGKILL. Read-only strict reopen verified both
+complete parents on both owners for every shape. These figures exclude
+response bytes and transport overhead. The guest recorded apparent segment
+lengths separately. Index allocation, device writes and
+application-client behavior remain unmeasured by that trial.
 
 ### Parallel Bazel action reuse
 

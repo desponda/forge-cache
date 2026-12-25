@@ -255,6 +255,9 @@ fn inspect(root: &Path, strict: bool) -> Result<bool> {
             continue;
         }
         populated += 1;
+        if metadata(&path.join("index.mapping.v1.redb"))?.is_some() {
+            return Err(format!("{}: store uses a different index format", path.display()).into());
+        }
         for name in STORE_FILES {
             check_file(&path.join(name), &mut identities)?;
         }

@@ -1,4 +1,3 @@
-use crate::wire::google::bytestream::ReadResponse;
 use std::{
     pin::Pin,
     sync::{Arc, Mutex},
@@ -8,13 +7,13 @@ use tokio::{sync::OwnedSemaphorePermit, task::JoinHandle, time::Instant};
 use tokio_stream::Stream;
 use tonic::{Status, codegen::BoxStream};
 
-struct Source {
-    frames: BoxStream<ReadResponse>,
+struct Source<T> {
+    frames: BoxStream<T>,
     _permit: Arc<OwnedSemaphorePermit>,
 }
 
-struct Timed {
-    input: Arc<Mutex<Option<Source>>>,
+struct Timed<T> {
+    input: Arc<Mutex<Option<Source<T>>>>,
     deadline: Instant,
     watchdog: JoinHandle<()>,
     done: bool,
@@ -22,11 +21,11 @@ struct Timed {
 
 // HTTP/2 send credit can run out indefinitely. Release the upstream body,
 // payload and transfer permit even when the transport stops polling us.
-pub(crate) fn timed(
-    frames: BoxStream<ReadResponse>,
+pub(crate) fn timed<T: Send + 'static>(
+    frames: BoxStream<T>,
     permit: impl Into<Arc<OwnedSemaphorePermit>>,
     deadline: Instant,
-) -> BoxStream<ReadResponse> {
+) -> BoxStream<T> {
     let input = Arc::new(Mutex::new(Some(Source {
         frames,
         _permit: permit.into(),
@@ -46,14 +45,14 @@ pub(crate) fn timed(
     })
 }
 
-impl Drop for Timed {
+impl<T> Drop for Timed<T> {
     fn drop(&mut self) {
         self.watchdog.abort();
     }
 }
 
-impl Stream for Timed {
-    type Item = Result<ReadResponse, Status>;
+impl<T> Stream for Timed<T> {
+    type Item = Result<T, Status>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if self.done {
@@ -82,6 +81,7 @@ impl Stream for Timed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::google::bytestream::ReadResponse;
     use std::time::Duration;
     use tokio::{sync::Semaphore, time::timeout};
     use tokio_stream::StreamExt;
@@ -112,7 +112,7 @@ mod tests {
         assert_eq!(slots.available_permits(), 0);
 
         // A consumer can stop polling after a prefix or even before the first frame.
-        let mut pending = timed(
+        let mut pending = timed::<ReadResponse>(
             Box::pin(tokio_stream::pending()),
             Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
             deadline,
@@ -143,7 +143,7 @@ mod tests {
     async fn cancellation_releases_input_immediately_and_expired_reads_never_start() {
         let slots = Arc::new(Semaphore::new(1));
         let permit = slots.clone().try_acquire_owned().unwrap();
-        let mut stream = timed(
+        let mut stream = timed::<ReadResponse>(
             Box::pin(tokio_stream::pending()),
             permit,
             Instant::now() + Duration::from_secs(60),
