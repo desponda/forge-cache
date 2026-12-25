@@ -9,7 +9,14 @@ use tokio::sync::oneshot;
 use tonic::Status;
 
 type Reply = Result<Vec<io::Result<()>>, Status>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Batch,
+    Stream,
+}
+
 struct Job {
+    kind: Kind,
     enqueued: Option<Instant>,
     items: Vec<BatchInput>,
     cancel: oneshot::Sender<()>,
@@ -17,7 +24,11 @@ struct Job {
 }
 
 #[derive(Default)]
-pub(crate) struct Queue(Mutex<VecDeque<Job>>, Option<Arc<Uploads>>);
+pub(crate) struct Queue(
+    Mutex<VecDeque<Job>>,
+    Option<Arc<Uploads>>,
+    #[cfg(test)] std::sync::atomic::AtomicUsize,
+);
 
 fn cancelled() -> Status {
     Status::cancelled("client disconnected")
@@ -36,7 +47,12 @@ fn check_reply(result: io::Result<Vec<io::Result<()>>>, count: usize) -> Reply {
 
 impl Queue {
     pub fn observed(metrics: Arc<Uploads>) -> Self {
-        Self(Mutex::default(), Some(metrics))
+        Self(
+            Mutex::default(),
+            Some(metrics),
+            #[cfg(test)]
+            Default::default(),
+        )
     }
 
     fn flush<'a>(
@@ -84,6 +100,29 @@ impl Queue {
         items: Vec<BatchInput>,
         cancel: oneshot::Sender<()>,
     ) -> Reply {
+        self.submit_job(store, items, cancel, Kind::Batch)
+    }
+
+    pub(crate) fn submit_stream(
+        &self,
+        store: &RwLock<Backend>,
+        item: BatchInput,
+        cancel: oneshot::Sender<()>,
+    ) -> Result<(), Status> {
+        let mut outcomes = self.submit_job(store, vec![item], cancel, Kind::Stream)?;
+        outcomes
+            .pop()
+            .ok_or_else(unavailable)?
+            .map_err(storage_error)
+    }
+
+    fn submit_job(
+        &self,
+        store: &RwLock<Backend>,
+        items: Vec<BatchInput>,
+        cancel: oneshot::Sender<()>,
+        kind: Kind,
+    ) -> Reply {
         let mut queue = self.0.lock().map_err(|_| unavailable())?;
         if queue.is_empty()
             && let Ok(mut db) = store.try_write()
@@ -92,10 +131,14 @@ impl Queue {
             if cancel.is_closed() {
                 return Err(cancelled());
             }
+            if kind == Kind::Stream {
+                return Self::one_stream(&mut db, &items);
+            }
             return self.flush(&mut db, items.iter(), &[]);
         }
         let (notify, mut answer) = oneshot::channel();
         queue.push_back(Job {
+            kind,
             enqueued: self.1.as_ref().map(|_| Instant::now()),
             items,
             cancel,
@@ -130,6 +173,9 @@ impl Queue {
                 };
                 let mut remaining = (budget as usize).saturating_sub(input.as_pair().1.len());
                 while let Some(job) = queue.front() {
+                    if job.kind != jobs[0].kind {
+                        break;
+                    }
                     let [input] = job.items.as_slice() else {
                         break;
                     };
@@ -149,6 +195,50 @@ impl Queue {
         }
     }
 
+    #[cfg(test)]
+    fn stream_groups(&self) -> usize {
+        self.2.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn one_stream(db: &mut Backend, inputs: &[BatchInput]) -> Reply {
+        let (Backend::Standard(owner), [input]) = (db, inputs) else {
+            return Err(unavailable());
+        };
+        Ok(vec![owner.put_input(input)])
+    }
+
+    // Buffering, admission and permits stay per call. Group only streams
+    // already waiting behind another writer, never a batch and a stream.
+    fn streams(&self, db: &mut Backend, jobs: Vec<Job>) {
+        let result = match db {
+            Backend::Standard(owner) if jobs.len() > 1 => {
+                let items = jobs.iter().map(|job| &job.items[0]).collect::<Vec<_>>();
+                owner.try_group_fresh(&items)
+            }
+            _ => Ok(None),
+        };
+        let reply = match result {
+            Ok(None) => {
+                for job in jobs {
+                    let result = if job.cancel.is_closed() {
+                        Err(cancelled())
+                    } else {
+                        Self::one_stream(db, &job.items)
+                    };
+                    let _ = job.notify.send(result);
+                }
+                return;
+            }
+            Ok(Some(values)) => {
+                #[cfg(test)]
+                self.2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                check_reply(Ok(values), jobs.len())
+            }
+            Err(error) => Err(storage_error(error)),
+        };
+        Self::deliver(jobs, reply);
+    }
+
     fn dispatch(&self, db: &mut Backend, jobs: Vec<Job>) {
         let jobs: Vec<_> = jobs
             .into_iter()
@@ -161,16 +251,25 @@ impl Queue {
                 }
             })
             .collect();
-        if !jobs.is_empty() {
-            let inputs = jobs.iter().flat_map(|job| &job.items);
-            let mut results = self.flush(db, inputs, &jobs).map(Vec::into_iter);
-            for job in jobs {
-                let reply = match &mut results {
-                    Ok(values) => Ok(values.by_ref().take(job.items.len()).collect()),
-                    Err(status) => Err(status.clone()),
-                };
-                let _ = job.notify.send(reply);
-            }
+        let Some(first) = jobs.first() else {
+            return;
+        };
+        if first.kind == Kind::Stream {
+            return self.streams(db, jobs);
+        }
+        let inputs = jobs.iter().flat_map(|job| &job.items);
+        let result = self.flush(db, inputs, &jobs);
+        Self::deliver(jobs, result);
+    }
+
+    fn deliver(jobs: Vec<Job>, result: Reply) {
+        let mut results = result.map(Vec::into_iter);
+        for job in jobs {
+            let reply = match &mut results {
+                Ok(values) => Ok(values.by_ref().take(job.items.len()).collect()),
+                Err(status) => Err(status.clone()),
+            };
+            let _ = job.notify.send(reply);
         }
     }
 }
@@ -199,6 +298,7 @@ mod tests {
         let (cancel, alive) = oneshot::channel();
         let (notify, answer) = oneshot::channel();
         queue.0.lock().unwrap().push_back(Job {
+            kind: Kind::Batch,
             enqueued: queue.1.as_ref().map(|_| Instant::now()),
             items: items.into_iter().map(raw).collect(),
             cancel,
@@ -549,5 +649,7 @@ mod tests {
 #[cfg(test)]
 mod first_wave;
 
+#[cfg(test)]
+mod stream_group_tests;
 #[cfg(test)]
 mod stream_isolation;

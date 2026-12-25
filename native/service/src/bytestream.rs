@@ -236,6 +236,8 @@ impl ByteStream for Cache {
         let staging = self.staging.as_ref().map(|budget| (budget, &mut permit));
         let upload = receive(request.into_inner(), staging).await?;
         let standard = self.standard_store;
+        let updates = self.updates.clone();
+        let (cancel, _alive) = tokio::sync::oneshot::channel::<()>();
         self.run(move |store| {
             let _hold = permit;
             let lock = || {
@@ -252,12 +254,16 @@ impl ByteStream for Cache {
                         // Admission keeps reserve and stored-data error precedence.
                         input.prevalidate();
                     }
-                    let mut db = lock()?;
-                    if let crate::Backend::Standard(owner) = &mut *db {
-                        owner.put_input(&input).map_err(storage_error)?;
+                    if standard && size <= crate::BATCH {
+                        updates.submit_stream(store, input, cancel)?;
                     } else {
-                        let (key, bytes) = input.as_pair();
-                        db.put(key, bytes).map_err(storage_error)?;
+                        let mut db = lock()?;
+                        if let crate::Backend::Standard(owner) = &mut *db {
+                            owner.put_input(&input).map_err(storage_error)?;
+                        } else {
+                            let (key, bytes) = input.as_pair();
+                            db.put(key, bytes).map_err(storage_error)?;
+                        }
                     }
                     size
                 }

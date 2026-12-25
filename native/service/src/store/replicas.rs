@@ -153,6 +153,62 @@ impl Input for Prepared<'_> {
 }
 
 impl Store {
+    /// Publish queued ByteStream uploads with a shared sync only when none
+    /// can fail verification of bytes that another request did not supply.
+    /// None leaves every input untouched for ordinary singleton admission.
+    /// Once publication starts, return storage errors without retrying.
+    pub fn try_group_fresh(
+        &mut self,
+        items: &[&BatchInput],
+    ) -> io::Result<Option<Vec<io::Result<()>>>> {
+        if !(2..=4).contains(&items.len())
+            || self.format != super::StoreFormat::Standard
+            || self.owners.is_some()
+            || self.min_free_bytes != 0
+            || items
+                .iter()
+                .any(|input| input.valid != Some(true) || input.data.is_empty())
+            || items
+                .iter()
+                .try_fold(3usize << 20, |left, item| left.checked_sub(item.data.len()))
+                .is_none()
+        {
+            return Ok(None);
+        }
+        let Some(prepared) = self.index_mutation(|store| store.fresh_inputs(items))? else {
+            return Ok(None);
+        };
+        self.admit_batch(&prepared).map(Some)
+    }
+
+    // Caller retains the exclusive Store borrow through admission. Keep no
+    // read transaction during writes, and reuse these exact chunk boundaries.
+    fn fresh_inputs<'a>(&self, items: &[&'a BatchInput]) -> io::Result<Option<Vec<Prepared<'a>>>> {
+        self.payload.ensure_writable()?;
+        let view = self.index()?.begin_read().map_err(Error::other)?;
+        let objects = view.open_table(super::OBJECTS).map_err(Error::other)?;
+        let chunks = view.open_table(super::CHUNKS).map_err(Error::other)?;
+        let mut uploads = Vec::with_capacity(items.len());
+        for &item in items {
+            let (key, data) = item.as_pair();
+            if objects.get(&key).map_err(Error::other)?.is_some() {
+                return Ok(None);
+            }
+            let mut fresh = Vec::new();
+            for (hash, part) in input_chunks(key, data) {
+                if chunks.get(&hash).map_err(Error::other)?.is_some() {
+                    return Ok(None);
+                }
+                fresh.push((hash, part));
+            }
+            uploads.push(Prepared {
+                object: (key, data),
+                chunks: fresh,
+            });
+        }
+        Ok(Some(uploads))
+    }
+
     /// Copy one growth batch to exactly three independent stores in order.
     /// Validate the complete input before writing. A storage error may leave
     /// a partial batch on any visited store. Reopen after an uncertain commit
