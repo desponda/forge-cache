@@ -6,7 +6,7 @@ use std::{
     future::Future,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicUsize, Ordering},
     },
 };
 use tokio::{
@@ -51,6 +51,32 @@ impl Decision {
 pub(in crate::frontend::cluster) struct Bridge {
     target: Cluster,
     decision: Decision,
+    pub(super) writers: Writers,
+}
+
+/// A hint for scheduling the single walker. Never gate a write, the copy
+/// decision or publication on this count. An RPC owns this guard until its
+/// handler returns, including timeout, cancellation and rollback.
+#[derive(Default)]
+pub(super) struct Writers(AtomicUsize);
+
+pub(super) struct Writer<'a>(&'a AtomicUsize);
+
+impl Writers {
+    pub(super) fn begin(&self) -> Writer<'_> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Writer(&self.0)
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.0.load(Ordering::Relaxed) != 0
+    }
+}
+
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Bridge {
@@ -60,6 +86,7 @@ impl Bridge {
         Arc::new(Self {
             target,
             decision: Decision::default(),
+            writers: Writers::default(),
         })
     }
 
@@ -73,6 +100,10 @@ impl Bridge {
 }
 
 impl Cluster {
+    pub(super) fn foreground_writer(&self) -> Option<Writer<'_>> {
+        self.staging.as_ref().map(|bridge| bridge.writers.begin())
+    }
+
     pub(in crate::frontend::cluster) fn destination(&self) -> Option<&Self> {
         self.staging.as_ref().map(|bridge| &bridge.target)
     }
@@ -132,6 +163,26 @@ impl Cluster {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn write_pressure_ends_when_the_last_caller_is_cancelled() {
+        let writers = Writers::default();
+        assert!(!writers.busy());
+        let active = writers.begin();
+        let mut pending = Box::pin(async {
+            let _guard = writers.begin();
+            std::future::pending::<()>().await;
+        });
+        tokio::select! {
+            biased;
+            _ = &mut pending => unreachable!(),
+            _ = std::future::ready(()) => {}
+        }
+        drop(active);
+        assert!(writers.busy());
+        drop(pending);
+        assert!(!writers.busy());
+    }
 
     #[tokio::test]
     async fn notification_survives_early_rollback_and_the_decision_is_final() {

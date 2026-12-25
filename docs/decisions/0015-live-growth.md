@@ -118,6 +118,25 @@ worker leaves the entries for the new worker. Restart uses the persisted
 map and queue. The pinned edge repair endpoint cannot change generations
 in place and remains excluded.
 
+## Scheduling the online copy
+
+Holding an owner write lock during an unrelated upload can make inventory
+report a busy store. Abandoning the entire walk at that point wasted
+completed transfer work in two [persistent trials](../GROWTH_TRIALS.md).
+Retry only the busy peer at the same cursor and within the page deadline.
+Replaying other owners would multiply work and mix observations from
+different attempts. A poisoned store, identity mismatch or malformed page
+still fails the walk.
+
+Keep only one moving object in flight. [Pacing](../LIVE_PACING.md)
+charges the logical object even on a retry and overlaps at most two
+independent destination writes. Parallelizing the walk itself would retain
+additional source buffers and compete with live traffic. Under pressure,
+preserve foreground capacity first and allow a bounded serial fallback
+when the reserve prevents progress. The final audit uses the original
+reserve. Failed copies leave immutable bytes that a retry can verify
+and reuse. No copy worker can publish the map on its own.
+
 See [operator procedure](../LIVE_GROWTH.md),
 [regressions](../VERIFICATION.md#live-capacity-expansion) and the
 [placement model](0008-weighted-growth.md).

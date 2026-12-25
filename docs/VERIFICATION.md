@@ -813,6 +813,13 @@ This evidence covers trusted loopback and process loss only.
 
 For persistent-volume replay, follow the [seven-guest append and cold per-owner audit](GUEST_EXPANSION.md). Preserve the recorded pre-publication progress predicate and verify both the retained copies on the original group and the expected final placement. Use the [scale sweep](GUEST_SCALE.md) for matched fixed-placement trials and the client calibration and phase accounting commands. These checks exercise virtual disks on one physical host.
 
+Use the [paired growth runner](GROWTH_TRIALS.md) with a fresh volume set for each trial. Exercise its cold placement oracle and launcher failure paths from the repository root.
+
+    cargo test --locked --offline --manifest-path native/service/Cargo.toml --example growth-trials
+    sh test/guest/growth-trials/test-run-pairs.sh
+
+The live growth process tests kill the authority with an overlapping destination copy and new two-copy debt. The router recovery tests overlap an authority outage with owner loss and check live edges and independent cached reads. Keep those process checks separate from timing trials.
+
 ### Weighted growth
 
 The nine-owner case in `cluster_contract` checks independent vectors for weights 1, 1, 2. Two old groups each release 16,384 of their 32,768 partitions. The fixture requires a report of 14 scanned source rows and four distinct moved objects totaling 19 logical bytes per new replica. Two objects exist on only one source apiece. It verifies placement directly on all nine endpoints across two router starts. It replaces a member from an original group and a member from the new group, then rechecks the action results. The closed-output cases verify the committed generation when growth or replacement cannot write its report. [Run the static cluster tests](#sharded-mirrors) [Closed-output checks](MAINTENANCE_FENCES.md#closed-report-output-after-publication)

@@ -18,7 +18,7 @@ use tonic::transport::{Channel, Endpoint};
 pub(super) struct Owner {
     endpoint: Endpoint,
     port: u16,
-    current: Mutex<Option<Generation>>,
+    current: Arc<Mutex<Option<Generation>>>,
 }
 
 struct Generation {
@@ -66,21 +66,42 @@ impl Generation {
     }
 }
 
+// The placement can disappear on rollback while HTTP/2 still owns DATA.
+// Keep the generation under its original deadline until its final charge
+// drops. A normal retirement must not interrupt a legitimate in-flight RPC.
+fn maintain(current: &mut Option<Generation>, detached: bool) -> bool {
+    if let Some(generation) = current
+        && (generation.drained() || (detached && !generation.pending.is_live()))
+    {
+        current.take();
+    }
+    !detached || current.is_some()
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // Drop ordinary idle channels immediately, without waiting for a tick.
+        let current = &mut *self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if current.as_ref().is_some_and(|g| !g.pending.is_live()) {
+            current.take();
+        }
+    }
+}
+
 impl Owner {
     pub(super) fn new(endpoint: Endpoint, port: u16) -> Arc<Self> {
         let owner = Arc::new(Self {
             endpoint,
             port,
-            current: Mutex::default(),
+            current: Arc::default(),
         });
-        let weak = Arc::downgrade(&owner);
+        let current = owner.current.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(CHECK_INTERVAL).await;
-                let Some(owner) = weak.upgrade() else { return };
-                let mut current = owner.current.lock().unwrap();
-                if current.as_ref().is_some_and(Generation::drained) {
-                    current.take();
+                let detached = Arc::strong_count(&current) == 1;
+                if !maintain(&mut current.lock().unwrap(), detached) {
+                    return;
                 }
             }
         });
@@ -133,6 +154,9 @@ impl Owner {
         }
     }
 }
+
+#[cfg(test)]
+mod abandoned;
 
 #[cfg(test)]
 mod tests {
@@ -189,6 +213,36 @@ mod tests {
         sockets.register(&next).unwrap();
         assert_eq!(sockets.live.len(), 16);
     }
+    #[tokio::test]
+    async fn detached_generation_outlives_only_outstanding_body_charges() {
+        let owner = Owner::new(Endpoint::from_static("http://127.0.0.1:1"), 1);
+        let pool = Arc::new(tokio::sync::Semaphore::new(1));
+        let slot = Arc::new(pool.clone().try_acquire_owned().unwrap());
+        drop(owner.channel(&slot).unwrap());
+        let guard = owner.current.clone();
+        drop(owner);
+        let mut current = guard.lock().unwrap();
+        assert!(maintain(&mut current, true));
+        assert!(!current.as_ref().unwrap().sockets.lock().unwrap().retired);
+        assert_eq!(pool.available_permits(), 0);
+        drop(slot);
+        assert!(!maintain(&mut current, true));
+        assert!(current.is_none());
+        assert_eq!(pool.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn idle_detach_releases_the_channel_without_waiting_for_the_timer() {
+        let owner = Owner::new(Endpoint::from_static("http://127.0.0.1:1"), 1);
+        let pool = Arc::new(tokio::sync::Semaphore::new(1));
+        let slot = Arc::new(pool.try_acquire_owned().unwrap());
+        drop(owner.channel(&slot).unwrap());
+        let guard = owner.current.clone();
+        drop(slot);
+        drop(owner);
+        assert!(guard.lock().unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn shutdown_retry_never_dispatches_on_a_retired_channel() {
         let owner = Owner::new(Endpoint::from_static("http://127.0.0.1:1"), 1);

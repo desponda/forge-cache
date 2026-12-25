@@ -53,6 +53,8 @@ struct State {
     metrics_port: Option<u16>,
     router: Router,
     admission: AdmissionLayer,
+    // Retain both transport limits across cancelled growth attempts.
+    copy_budget: copy::CopyBudget,
     // A still-running dual writer from a previous attempt must not escape
     // the drain of a subsequent attempt with a different destination.
     retired: Weak<Route>,
@@ -76,6 +78,7 @@ impl Coordinator {
                 metrics_port,
                 router: router.clone(),
                 admission: admission.clone(),
+                copy_budget: copy::CopyBudget::new(),
                 retired: Weak::new(),
             },
         })
@@ -150,7 +153,7 @@ impl State {
         }
         // Also require an inventory-capable destination so a subsequent
         // expansion can enumerate this group without restarting its owners.
-        union::page(&triple, None, 1).await?;
+        union::live_page(&triple, None, 1).await?;
         shards.push(triple.try_into().map_err(|_| "incomplete new group")?);
         let cluster = Cluster {
             shards: Arc::new(shards),
@@ -202,7 +205,7 @@ impl State {
             biased;
             _=client.read(&mut byte)=>Err("control connection closed or sent extra input".into()),
             _=bridge.cancelled()=>Err(RETAIN.into()),
-            result=migrate(&previous,&plan.route)=>result,
+            result=migrate(&previous,&plan.route,&bridge.writers,&self.copy_budget)=>result,
         };
         // The select can finish on a different task from a failed write.
         // Claim publication before any durable change to close that race.
@@ -263,7 +266,12 @@ impl State {
     }
 }
 
-async fn migrate(previous: &Arc<Route>, next: &Route) -> Result<(copy::Report, u64)> {
+async fn migrate(
+    previous: &Arc<Route>,
+    next: &Route,
+    writers: &bridge::Writers,
+    copy_budget: &copy::CopyBudget,
+) -> Result<(copy::Report, u64)> {
     // Every RPC admitted after the exchange uses the write bridge, including
     // requests on already established HTTP/2 connections. Only earlier
     // handlers need to drain before the first page.
@@ -274,7 +282,7 @@ async fn migrate(previous: &Arc<Route>, next: &Route) -> Result<(copy::Report, u
     })
     .await
     .map_err(|_| "pre-transition RPCs did not drain")?;
-    let report = copy::migrate(&previous.cluster, &next.cluster).await?;
+    let report = copy::migrate(&previous.cluster, &next.cluster, writers, copy_budget).await?;
     let actions = audit::verify(&next.cluster).await?;
     Ok((report, actions))
 }
