@@ -1,5 +1,6 @@
 use crate::metrics::Uploads;
 use crate::{BATCH, Backend, storage_error};
+use forge_service::store::BatchInput;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex, RwLock};
@@ -7,11 +8,10 @@ use std::time::Instant;
 use tokio::sync::oneshot;
 use tonic::Status;
 
-type Item = ([u8; 32], Vec<u8>);
 type Reply = Result<Vec<io::Result<()>>, Status>;
 struct Job {
     enqueued: Option<Instant>,
-    items: Vec<Item>,
+    items: Vec<BatchInput>,
     cancel: oneshot::Sender<()>,
     notify: oneshot::Sender<Reply>,
 }
@@ -26,9 +26,9 @@ fn unavailable() -> Status {
     Status::internal("store unavailable")
 }
 
-fn write(db: &mut Backend, items: &[([u8; 32], &[u8])]) -> Reply {
-    let outcomes = db.put_batch(items).map_err(storage_error)?;
-    if outcomes.len() != items.len() {
+fn check_reply(result: io::Result<Vec<io::Result<()>>>, count: usize) -> Reply {
+    let outcomes = result.map_err(storage_error)?;
+    if outcomes.len() != count {
         return Err(Status::internal("incomplete batch result"));
     }
     Ok(outcomes)
@@ -39,14 +39,34 @@ impl Queue {
         Self(Mutex::default(), Some(metrics))
     }
 
+    fn flush<'a>(
+        &self,
+        db: &mut Backend,
+        inputs: impl Iterator<Item = &'a BatchInput>,
+        jobs: &[Job],
+    ) -> Reply {
+        if let Backend::Standard(store) = db {
+            let inputs: Vec<_> = inputs.collect();
+            self.observe_flush(jobs, inputs.len(), || store.put_batch_inputs(&inputs))
+        } else {
+            let parts: Vec<_> = inputs.map(BatchInput::as_pair).collect();
+            self.observe_flush(jobs, parts.len(), || db.put_batch(&parts))
+        }
+    }
+
     // One duration per storage flush, one wait per participating queued
     // RPC. A direct call never enters the FIFO and has no queue wait.
-    fn flush(&self, db: &mut Backend, items: &[([u8; 32], &[u8])], jobs: &[Job]) -> Reply {
+    fn observe_flush(
+        &self,
+        jobs: &[Job],
+        count: usize,
+        write: impl FnOnce() -> io::Result<Vec<io::Result<()>>>,
+    ) -> Reply {
         let Some(metrics) = &self.1 else {
-            return write(db, items);
+            return check_reply(write(), count);
         };
         let start = Instant::now();
-        let result = write(db, items);
+        let result = check_reply(write(), count);
         let service = start.elapsed().as_nanos() as u64;
         let wait = jobs
             .iter()
@@ -61,7 +81,7 @@ impl Queue {
     pub fn submit(
         &self,
         store: &RwLock<Backend>,
-        items: Vec<Item>,
+        items: Vec<BatchInput>,
         cancel: oneshot::Sender<()>,
     ) -> Reply {
         let mut queue = self.0.lock().map_err(|_| unavailable())?;
@@ -72,11 +92,7 @@ impl Queue {
             if cancel.is_closed() {
                 return Err(cancelled());
             }
-            let parts: Vec<_> = items
-                .iter()
-                .map(|(key, data)| (*key, data.as_slice()))
-                .collect();
-            return self.flush(&mut db, &parts, &[]);
+            return self.flush(&mut db, items.iter(), &[]);
         }
         let (notify, mut answer) = oneshot::channel();
         queue.push_back(Job {
@@ -105,22 +121,23 @@ impl Queue {
             let mut queue = self.0.lock().map_err(|_| unavailable())?;
             let first = queue.pop_front().ok_or_else(unavailable)?;
             let mut jobs = vec![first];
-            if let [(_, bytes)] = jobs[0].items.as_slice() {
+            if let [input] = jobs[0].items.as_slice() {
                 // A client batch remains indivisible. Only limit optional
                 // grouping of independent calls, never the first request.
                 let budget = match &*db {
                     Backend::Standard(_) => BATCH,
                     Backend::Retaining(db, _) => BATCH.min(db.grouping_budget()),
                 };
-                let mut remaining = (budget as usize).saturating_sub(bytes.len());
+                let mut remaining = (budget as usize).saturating_sub(input.as_pair().1.len());
                 while let Some(job) = queue.front() {
-                    let [(_, data)] = job.items.as_slice() else {
+                    let [input] = job.items.as_slice() else {
                         break;
                     };
-                    if data.len() > remaining {
+                    let len = input.as_pair().1.len();
+                    if len > remaining {
                         break;
                     }
-                    remaining -= data.len();
+                    remaining -= len;
                     jobs.push(queue.pop_front().unwrap());
                 }
             }
@@ -145,11 +162,8 @@ impl Queue {
             })
             .collect();
         if !jobs.is_empty() {
-            let parts: Vec<_> = jobs
-                .iter()
-                .flat_map(|job| job.items.iter().map(|(key, data)| (*key, data.as_slice())))
-                .collect();
-            let mut results = self.flush(db, &parts, &jobs).map(Vec::into_iter);
+            let inputs = jobs.iter().flat_map(|job| &job.items);
+            let mut results = self.flush(db, inputs, &jobs).map(Vec::into_iter);
             for job in jobs {
                 let reply = match &mut results {
                     Ok(values) => Ok(values.by_ref().take(job.items.len()).collect()),
@@ -168,6 +182,12 @@ mod tests {
     use sha2::{Digest, Sha256};
     use tonic::Code;
 
+    type Item = ([u8; 32], Vec<u8>);
+
+    fn raw((key, data): Item) -> BatchInput {
+        BatchInput::new(key, data)
+    }
+
     fn item(n: u8) -> Item {
         (Sha256::digest([n]).into(), vec![n])
     }
@@ -180,7 +200,7 @@ mod tests {
         let (notify, answer) = oneshot::channel();
         queue.0.lock().unwrap().push_back(Job {
             enqueued: queue.1.as_ref().map(|_| Instant::now()),
-            items,
+            items: items.into_iter().map(raw).collect(),
             cancel,
             notify,
         });
@@ -226,7 +246,7 @@ mod tests {
         let (_c, mut c) = enqueue(&q, vec![item(2), item(3)]);
         let (cancel, _guard) = oneshot::channel();
         assert_eq!(
-            q.submit(&db, vec![item(4)], cancel).unwrap()[0]
+            q.submit(&db, vec![raw(item(4))], cancel).unwrap()[0]
                 .as_ref()
                 .unwrap_err()
                 .kind(),
@@ -278,7 +298,9 @@ mod tests {
         assert_eq!(q.wait(&db, &mut a).unwrap_err().code(), Code::Internal);
         let (cancel, _guard) = oneshot::channel();
         assert_eq!(
-            q.submit(&db, vec![item(2)], cancel).unwrap_err().code(),
+            q.submit(&db, vec![raw(item(2))], cancel)
+                .unwrap_err()
+                .code(),
             Code::Internal
         );
         assert!(q.0.lock().unwrap().is_empty());
@@ -296,7 +318,9 @@ mod tests {
                 let (db, q) = (&db, &q);
                 scope.spawn(move || {
                     let (cancel, _guard) = oneshot::channel();
-                    assert!(q.submit(db, vec![item(n)], cancel).unwrap()[0].is_ok());
+                    let mut input = raw(item(n));
+                    input.prevalidate();
+                    assert!(q.submit(db, vec![input], cancel).unwrap()[0].is_ok());
                 });
             }
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

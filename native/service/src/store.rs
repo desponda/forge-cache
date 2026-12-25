@@ -25,6 +25,36 @@ pub enum Placement {
 
 pub const OBJECT_LIMIT: usize = 16 << 20;
 pub const LARGE_OBJECT_LIMIT: usize = 128 << 20;
+
+/// A queued item that owns its bytes and optionally records their validation.
+pub struct BatchInput {
+    key: Key,
+    data: Vec<u8>,
+    valid: Option<bool>,
+}
+
+impl BatchInput {
+    pub fn new(key: Key, data: Vec<u8>) -> Self {
+        Self {
+            key,
+            data,
+            valid: None,
+        }
+    }
+
+    /// Prepare the verdict outside the store lock. Admit invalid items in
+    /// their original positions so storage-wide failures retain precedence.
+    pub fn prevalidate(&mut self) {
+        if self.valid.is_none() {
+            self.valid = Some(self.as_pair().valid());
+        }
+    }
+
+    pub fn as_pair(&self) -> (Key, &[u8]) {
+        (self.key, &self.data)
+    }
+}
+
 // Logical length followed by ordered 32-byte chunk keys, including repeats.
 const OBJECTS: TableDefinition<&Key, (u32, &[u8])> = TableDefinition::new("objects");
 const CHUNKS: TableDefinition<&Key, (u64, u32)> = TableDefinition::new("chunks");
@@ -423,10 +453,21 @@ impl Store {
 
     /// Item errors reject that item only. Storage errors fail the whole batch.
     pub fn put_batch(&mut self, items: &[(Key, &[u8])]) -> io::Result<Vec<io::Result<()>>> {
+        self.admit_batch(items)
+    }
+
+    /// Admit queued items using their immutable inputs and any recorded verdicts.
+    pub fn put_batch_inputs(&mut self, items: &[&BatchInput]) -> io::Result<Vec<io::Result<()>>> {
+        self.admit_batch(items)
+    }
+
+    fn admit_batch(&mut self, items: &[impl Input]) -> io::Result<Vec<io::Result<()>>> {
         if items.len() > 4096
             || items
                 .iter()
-                .try_fold(3usize << 20, |left, (_, data)| left.checked_sub(data.len()))
+                .try_fold(3usize << 20, |left, item| {
+                    left.checked_sub(item.object().1.len())
+                })
                 .is_none()
         {
             return Err(Error::new(ErrorKind::InvalidInput, "batch exceeds limit"));

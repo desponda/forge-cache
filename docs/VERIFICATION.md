@@ -545,6 +545,20 @@ The service tests cover the 64-chunk group boundary with a rejected item and the
 
 ## Concurrent singleton uploads
 
+For standard-owner `BatchUpdateBlobs`, the admitted worker validates input
+hashes before enqueueing the whole request. Compare duplicate and fresh
+128 KiB batches under concurrency. Record end-to-end latency alongside
+lock and queue timing because the existing flush counters start after this
+input work. The prepared batch tests check item positions, stored corruption
+and redb quarantine. The queue tests cover FIFO and retaining-owner admission.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --offline --locked \
+  --manifest-path native/service/Cargo.toml --lib prepared_batch_
+CARGO_BUILD_JOBS=1 cargo test --offline --locked \
+  --manifest-path native/service/Cargo.toml --bin forge-service updates::
+```
+
 Use the same release examples and test filesystem as the serial trial.
 
     TMPDIR=/absolute/path/to/scratch native/service/target/release/examples/admission-trial \

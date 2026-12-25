@@ -1,6 +1,6 @@
 //! Share immutable input work only. Every destination still checks its own
 //! space, existing objects, reused chunks and durability independently.
-use super::{Error, ErrorKind, Key, OBJECT_LIMIT, Store, digest, io, split};
+use super::{BatchInput, Error, ErrorKind, Key, OBJECT_LIMIT, Store, digest, io, split};
 
 #[cfg(test)]
 #[derive(Default)]
@@ -73,6 +73,32 @@ impl Input for (Key, &[u8]) {
     fn chunks_measured<'a>(&'a self, work: &'a InputWork) -> impl Iterator<Item = (Key, &'a [u8])> {
         self.chunks()
             .inspect(move |(_, part)| work.chunk(part.len(), part.len() != self.1.len()))
+    }
+}
+
+impl Input for &BatchInput {
+    fn object(&self) -> (Key, &[u8]) {
+        self.as_pair()
+    }
+
+    fn valid(&self) -> bool {
+        self.valid.unwrap_or_else(|| self.as_pair().valid())
+    }
+
+    fn chunks(&self) -> impl Iterator<Item = (Key, &[u8])> {
+        input_chunks(self.key, &self.data)
+    }
+
+    #[cfg(test)]
+    fn valid_measured(&self, work: &InputWork) -> bool {
+        self.valid
+            .unwrap_or_else(|| self.as_pair().valid_measured(work))
+    }
+
+    #[cfg(test)]
+    fn chunks_measured<'a>(&'a self, work: &'a InputWork) -> impl Iterator<Item = (Key, &'a [u8])> {
+        self.chunks()
+            .inspect(move |(_, part)| work.chunk(part.len(), part.len() != self.data.len()))
     }
 }
 
