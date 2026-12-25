@@ -4,15 +4,18 @@ Run this fixture to check that an explicit owner write error stays visible to a 
 
 ## Run
 
-Build the locked service and install the Node dependencies as in the [verification guide](VERIFICATION.md#rust-reapi-service). Use the default invocation in CI for both cases. It requires Python 3 on `PATH` to apply a file-size limit to one disposable process. A missing launcher fails the run.
+Run the Rust integration test on Linux. Cargo builds the service automatically. Use release mode to match the historical manual invocation, or omit `--release` for a debug correctness run. [Cluster pressure test](../native/service/tests/cluster_pressure.rs)
 
-    node scripts/native-cluster-pressure.mjs native/service/target/release/forge-service
+```sh
+cargo test --locked --release --manifest-path native/service/Cargo.toml \
+  --test cluster_pressure -- --nocapture
+cargo test --locked --release --manifest-path native/service/Cargo.toml \
+  --test cluster_pressure -- --ignored --exact quota_only --nocapture
+```
 
-On a minimal Linux environment such as Alpine without Python, select the configured quota case explicitly.
+The default test runs both cases. The file-size case uses `/bin/sh` and `/proc/self/limits` to verify both limits in bytes before it ignores SIGXFSZ and starts the disposable owner. The explicit quota-only test skips this setup. Run both cases to collect file-write fault evidence. The historical Node driver used a Python launcher and a `--quota-only` argument.
 
-    node scripts/native-cluster-pressure.mjs native/service/target/release/forge-service --quota-only
-
-The quota-only invocation uses Node and the service binary without a file-limit launcher. Each case emits its own results. The final JSON summary lists `completedCases` only after the requested cases and cleanup succeed. The default reports `["quota","fsize"]`. Quota-only reports `["quota"]` and supplies no file-write fault evidence.
+Each completed case prints its JSON results alongside the test harness output. The final `completedCases` summary is emitted after cleanup succeeds. It reports `["quota","fsize"]` for the default test and `["quota"]` for the quota-only test.
 
 Each run creates private directories under the temporary directory and binds loopback listeners on ephemeral ports. The stores have small logical limits, and the fixture writes only fixed synthetic data.
 
@@ -22,7 +25,7 @@ Each run creates private directories under the temporary directory and binds loo
 | --- | --- | --- |
 | Configured quota | The last member reaches its 2.25 MiB admission limit after seeding. | BatchUpdateBlobs reports `RESOURCE_EXHAUSTED` for the affected item and succeeds for the item routed to the other shard. ByteStream Write returns `RESOURCE_EXHAUSTED`. |
 | Quota with a disconnected peer | The middle member is stopped and the last member continues serving at its admission limit. | The affected BatchUpdateBlobs item and ByteStream Write still return `RESOURCE_EXHAUSTED`. Independent writes on the other shard succeed. |
-| Short payload write | The last member has `RLIMIT_FSIZE` set halfway into the next 256 KiB chunk. The launcher ignores SIGXFSZ in that child, allowing the short write to reach an EFBIG return. | BatchUpdateBlobs and ByteStream Write return `INTERNAL`. The owner stays responsive to reads of seeded data. Its segment contains the seed and exactly 128 KiB of an unpublished suffix. |
+| Short payload write | The last member has `RLIMIT_FSIZE` set halfway into the next 256 KiB chunk. The launcher ignores SIGXFSZ in that child, allowing the short write to reach an EFBIG return. | Both RPCs fail with `INTERNAL`. The owner stays responsive to reads of seeded data. Its segment contains the seed and exactly 128 KiB of an unpublished suffix. |
 
 The fixture calculates initial shard placement independently from the digest and checks bytes directly on the owners. With all owners connected, the first two owners contain both refused objects and the pressured member misses both. Under the combined fault, the first owner contains both new objects, the quota-limited member misses them, and the middle member also misses them when reopened. The fixture requires zero entries from [repair status](REPAIR_STATUS.md) while the faults still prevent healing.
 
