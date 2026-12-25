@@ -1,5 +1,8 @@
 //! Real RLIMIT_FSIZE faults against owned, unreaped fixture children.
-use super::{Blob, Client, START, STOP, TestRoot, stop};
+use super::wire::google::bytestream::{
+    QueryWriteStatusRequest, ReadRequest, WriteRequest, byte_stream_client::ByteStreamClient,
+};
+use super::{Blob, Client, RPC, START, STOP, TestRoot, request, stop};
 use rustix::{
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
     process::{Pid, Resource, Rlimit, Signal, kill_process, prlimit},
@@ -14,11 +17,14 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tonic::Code;
+use tokio::time::timeout;
+use tonic::{Code, Status};
 
 const BLOCK: usize = 256 << 10;
 const PREFIX: usize = 12 * BLOCK;
 const FILE_LIMIT: usize = PREFIX + BLOCK + BLOCK / 2;
+const CAPACITY: usize = 16 * BLOCK + 1024;
+const MULTI_CAPACITY: usize = PREFIX + 17 * BLOCK + 1024;
 const LOG_LIMIT: usize = 8 << 10;
 
 /// Unlike the general supervisor, this narrow fixture keeps the child's
@@ -205,14 +211,14 @@ fn drain(pipe: &mut impl Read, out: &mut Vec<u8>) {
     }
 }
 
-fn limits(command: &mut Command) {
+fn limits(command: &mut Command, capacity: usize) {
     command
-        .env("FORGE_MAX_BYTES", (16 * BLOCK + 1024).to_string())
+        .env("FORGE_MAX_BYTES", capacity.to_string())
         .env("FORGE_MAX_OBJECTS", "8")
         .env("FORGE_MAX_PARTS", "32");
 }
 
-fn limited(root: &Arc<TestRoot>, dir: &Path) -> ControlledChild {
+fn limited(root: &Arc<TestRoot>, dir: &Path, capacity: usize) -> ControlledChild {
     // Set the disposition only in the shell child. exec retains the PID
     // and inherited ignore action, so the service observes EFBIG.
     let mut command = Command::new("/bin/sh");
@@ -227,13 +233,13 @@ fn limited(root: &Arc<TestRoot>, dir: &Path) -> ControlledChild {
         .arg(env!("CARGO_BIN_EXE_forge-service"))
         .arg(dir)
         .arg("0");
-    limits(&mut command);
+    limits(&mut command, capacity);
     ControlledChild::start(root, command)
 }
 
 async fn reopen(root: &TestRoot, dir: &Path) -> (super::Service, Client) {
     let mut command = root.owner(dir, 0);
-    limits(&mut command);
+    limits(&mut command, CAPACITY);
     let service = root
         .start(command, START)
         .expect("reopen without the file limit");
@@ -242,10 +248,14 @@ async fn reopen(root: &TestRoot, dir: &Path) -> (super::Service, Client) {
 }
 
 fn payload(dir: &Path) -> Vec<u8> {
+    payload_bounded(dir, CAPACITY)
+}
+
+fn payload_bounded(dir: &Path, capacity: usize) -> Vec<u8> {
     let mut data = Vec::new();
     File::open(dir.join("payload.v1.seg"))
         .unwrap()
-        .take((16 * BLOCK + 1025) as u64)
+        .take(capacity as u64 + 1)
         .read_to_end(&mut data)
         .unwrap();
     data
@@ -284,7 +294,7 @@ async fn payload_short_write_fences_mutation_charges_tail_and_requires_trim() {
     .concat();
     assert_eq!(partial.len(), FILE_LIMIT);
 
-    let mut child = limited(&root, &dir);
+    let mut child = limited(&root, &dir, CAPACITY);
     let address = child.ready();
     child.cap(FILE_LIMIT as u64);
     let client = Client::connect(address).await;
@@ -324,7 +334,7 @@ async fn payload_short_write_fences_mutation_charges_tail_and_requires_trim() {
     for bytes in [FILE_LIMIT - PREFIX, 0] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
         command.env_clear().args(["maintenance", "trim"]).arg(&dir);
-        limits(&mut command);
+        limits(&mut command, CAPACITY);
         let mut trim = ControlledChild::start(&root, command);
         assert!(trim.wait().success(), "{}", trim.error());
         assert_eq!(trim.out, format!("reclaimed_bytes={bytes}\n").as_bytes());
@@ -359,12 +369,208 @@ async fn payload_short_write_fences_mutation_charges_tail_and_requires_trim() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn second_append_group_short_write_preserves_the_committed_prefix() {
+    let root = Arc::new(TestRoot::new().unwrap());
+    let dir = root.store("second-group-short-write").unwrap();
+    let prefix = allocate_prefix();
+    let pending = Blob::new(
+        (13..=29)
+            .flat_map(|tag| std::iter::repeat_n(tag, BLOCK))
+            .collect(),
+    );
+    // A standard owner's first append window takes sixteen maximum-size
+    // chunks. The limit permits half of the one remaining chunk to land.
+    assert!(
+        forge_storage::split(&pending.data)
+            .map(<[u8]>::len)
+            .eq([BLOCK; 17])
+    );
+    let partial_bytes = 16 * BLOCK + BLOCK / 2;
+    let file_limit = PREFIX + partial_bytes;
+    let partial = [prefix.data.as_slice(), &pending.data[..partial_bytes]].concat();
+    assert_eq!(partial.len(), file_limit);
+    let action = Blob::new(b"second group recovery action".to_vec());
+    let marker = Blob::new(b"rejected while the segment is fenced".to_vec());
+    let first_group = Blob::new(pending.data[..16 * BLOCK].to_vec());
+    let alias = Blob::new(pending.data[..BLOCK].to_vec());
+    let absent = [&alias, &marker];
+
+    let mut child = limited(&root, &dir, MULTI_CAPACITY);
+    let address = child.ready();
+    child.cap(file_limit as u64);
+    let client = Client::connect(address).await;
+    client.put(&[&prefix], Code::Ok).await.unwrap();
+    assert_eq!(client.update_action(&action, &prefix, 7).await.unwrap(), 7);
+    assert!(payload_bounded(&dir, MULTI_CAPACITY) == prefix.data);
+
+    assert_eq!(
+        write_stream(&client, &pending).await.unwrap_err().code(),
+        Code::Internal
+    );
+    assert!(payload_bounded(&dir, MULTI_CAPACITY) == partial);
+    assert_eq!(
+        client.put(&[&marker], Code::Ok).await.unwrap_err().code(),
+        Code::Internal
+    );
+    client.verify(&[&prefix], &[]).await;
+    client.verify(&[], &absent).await;
+    assert_unpublished(&client, &pending).await;
+    assert_unpublished(&client, &first_group).await;
+    client.verify_action(&action, &prefix, 7).await;
+    drop(client);
+    child.terminate();
+
+    let reopen_strict = || {
+        let mut command = root.owner(&dir, 0);
+        limits(&mut command, MULTI_CAPACITY);
+        command.env("FORGE_REQUIRE_EXISTING_STORE", "1");
+        root.start(command, START)
+            .expect("strictly reopen owner without the file limit")
+    };
+    let owner = reopen_strict();
+    let client = Client::connect(owner.ready.address).await;
+    client.verify(&[&prefix], &[]).await;
+    client.verify(&[], &absent).await;
+    client.verify_action(&action, &prefix, 7).await;
+    assert_unpublished(&client, &pending).await;
+    assert_unpublished(&client, &first_group).await;
+    assert_eq!(
+        write_stream(&client, &pending).await.unwrap_err().code(),
+        Code::ResourceExhausted
+    );
+    assert!(payload_bounded(&dir, MULTI_CAPACITY) == partial);
+    drop(client);
+    stop(owner);
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
+    command.env_clear().args(["maintenance", "trim"]).arg(&dir);
+    limits(&mut command, MULTI_CAPACITY);
+    let mut trim = ControlledChild::start(&root, command);
+    assert!(trim.wait().success(), "{}", trim.error());
+    assert_eq!(
+        trim.out,
+        format!("reclaimed_bytes={partial_bytes}\n").as_bytes()
+    );
+    assert!(payload_bounded(&dir, MULTI_CAPACITY) == prefix.data);
+
+    let owner = reopen_strict();
+    let client = Client::connect(owner.ready.address).await;
+    assert_unpublished(&client, &pending).await;
+    assert_eq!(
+        write_stream(&client, &pending).await.unwrap(),
+        pending.data.len() as i64
+    );
+    drop(client);
+    stop(owner);
+
+    let owner = reopen_strict();
+    let client = Client::connect(owner.ready.address).await;
+    assert_eq!(
+        upload_length(&client, &pending).await.unwrap(),
+        pending.data.len() as i64
+    );
+    verify_stream(&client, &pending).await;
+    client.verify(&[&prefix], &[]).await;
+    client.verify(&[], &absent).await;
+    client.verify_action(&action, &prefix, 7).await;
+    let final_payload = [prefix.data.as_slice(), pending.data.as_slice()].concat();
+    assert!(payload_bounded(&dir, MULTI_CAPACITY) == final_payload);
+    drop(client);
+    stop(owner);
+}
+
+fn resource(blob: &Blob) -> String {
+    format!("blobs/{}/{}", blob.digest.hash, blob.digest.size_bytes)
+}
+
+fn upload_name(blob: &Blob) -> String {
+    format!("uploads/second-group/{}", resource(blob))
+}
+
+async fn write_stream(client: &Client, blob: &Blob) -> Result<i64, Status> {
+    // Tonic owns this bounded fixture and constructs one frame at a time.
+    let data = blob.data.clone();
+    let len = data.len();
+    let mut name = upload_name(blob);
+    let frames = (0..len).step_by(64 << 10).map(move |offset| {
+        let end = (offset + (64 << 10)).min(len);
+        WriteRequest {
+            resource_name: std::mem::take(&mut name),
+            write_offset: offset as i64,
+            finish_write: end == len,
+            data: data[offset..end].to_vec(),
+        }
+    });
+    let mut stream = ByteStreamClient::new(client.0.clone());
+    let reply = timeout(RPC, stream.write(request(tokio_stream::iter(frames))))
+        .await
+        .expect("buffered stream write deadline")?
+        .into_inner();
+    Ok(reply.committed_size)
+}
+
+async fn upload_length(client: &Client, blob: &Blob) -> Result<i64, Status> {
+    let mut stream = ByteStreamClient::new(client.0.clone());
+    let reply = timeout(
+        RPC,
+        stream.query_write_status(request(QueryWriteStatusRequest {
+            resource_name: upload_name(blob),
+        })),
+    )
+    .await
+    .expect("stream status deadline")?
+    .into_inner();
+    assert!(reply.complete);
+    Ok(reply.committed_size)
+}
+
+async fn assert_unpublished(client: &Client, blob: &Blob) {
+    let mut stream = ByteStreamClient::new(client.0.clone());
+    let reply = timeout(
+        RPC,
+        stream.read(request(ReadRequest {
+            resource_name: resource(blob),
+            ..Default::default()
+        })),
+    )
+    .await
+    .expect("unpublished stream read deadline");
+    assert_eq!(reply.unwrap_err().code(), Code::NotFound);
+    assert_eq!(
+        upload_length(client, blob).await.unwrap_err().code(),
+        Code::NotFound
+    );
+}
+
+async fn verify_stream(client: &Client, blob: &Blob) {
+    timeout(RPC, async {
+        let mut stream = ByteStreamClient::new(client.0.clone());
+        let mut response = stream
+            .read(request(ReadRequest {
+                resource_name: resource(blob),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut remaining = blob.data.as_slice();
+        while let Some(frame) = response.message().await.unwrap() {
+            assert!(!frame.data.is_empty() && remaining.starts_with(&frame.data));
+            remaining = &remaining[frame.data.len()..];
+        }
+        assert!(remaining.is_empty(), "short recovered stream");
+    })
+    .await
+    .expect("read exact recovered stream deadline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn index_writeback_fault_exits_and_preserves_original_action() {
     let root = Arc::new(TestRoot::new().unwrap());
     let dir = root.store("index-fault").unwrap();
     let prefix = allocate_prefix();
     let action = Blob::new(b"probe".to_vec());
-    let mut child = limited(&root, &dir);
+    let mut child = limited(&root, &dir, CAPACITY);
     let client = Client::connect(child.ready()).await;
     client.put(&[&prefix], Code::Ok).await.unwrap();
     assert_eq!(client.update_action(&action, &prefix, 1).await.unwrap(), 1);
