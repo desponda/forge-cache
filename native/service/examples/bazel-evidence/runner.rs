@@ -17,6 +17,8 @@ use std::{
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 const BUILD_TIMEOUT: Duration = Duration::from_secs(90);
 const ADDRESS_LIMIT: u64 = 32;
+const LINUX_REPLAYS: &str =
+    "cluster, restart, growth, rebuild and tree-output replays require Linux";
 
 const BUNDLES: &[&str] = &["admin.bundle", "shop.bundle", "isolated.bundle"];
 const INDEXES: &[&str] = &["admin.sources", "shop.sources", "isolated.sources"];
@@ -36,11 +38,12 @@ pub(crate) enum Mode {
     WeightedGrowth,
     LiveGrowth,
     Rebuild,
+    TreeOutputs,
 }
 
 pub(crate) fn run(owner: &Path, bazel: &Path, jobs: u8, mode: Mode) -> Result<()> {
     if !cfg!(target_os = "linux") && mode != Mode::Standalone {
-        return Err("cluster, restart, growth and rebuild replays require Linux".into());
+        return Err(LINUX_REPLAYS.into());
     }
     let owner = executable(owner)?;
     let bazel = standalone_bazel(bazel)?;
@@ -210,7 +213,11 @@ fn run_scenario(root: &Path, owner: &Path, bazel: &Path, jobs: u8, mode: Mode) -
     for name in ["home", "tmp"] {
         fs::create_dir(root.join(name)).map_err(|e| format!("create {name}: {e}"))?;
     }
-    evidence::create_fixture(root)?;
+    if mode == Mode::TreeOutputs {
+        crate::tree_fixture::fixture(root).map_err(|error| error.to_string())?;
+    } else {
+        evidence::create_fixture(root)?;
+    }
 
     let version_log = root.join("bazel-version.log");
     let version_errors = root.join("bazel-version.stderr");
@@ -246,8 +253,10 @@ fn run_scenario(root: &Path, owner: &Path, bazel: &Path, jobs: u8, mode: Mode) -
         Mode::LiveGrowth => crate::expansion::run_live(root, owner, bazel, jobs),
         #[cfg(target_os = "linux")]
         Mode::Rebuild => crate::replacement::run(root, owner, bazel, jobs),
+        #[cfg(target_os = "linux")]
+        Mode::TreeOutputs => crate::tree_runner::run(root, owner, bazel, jobs),
         #[cfg(not(target_os = "linux"))]
-        _ => Err("cluster, restart, growth and rebuild replays require Linux".into()),
+        _ => Err(LINUX_REPLAYS.into()),
     }
 }
 
@@ -332,7 +341,7 @@ fn parse_address(bytes: &[u8]) -> Result<SocketAddrV4> {
 pub(crate) struct Replay<'a> {
     root: &'a Path,
     bazel: &'a Path,
-    address: SocketAddrV4,
+    address: Option<SocketAddrV4>,
     jobs: u8,
 }
 
@@ -341,7 +350,17 @@ impl<'a> Replay<'a> {
         Self {
             root,
             bazel,
-            address,
+            address: Some(address),
+            jobs,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn local(root: &'a Path, bazel: &'a Path, jobs: u8) -> Self {
+        Self {
+            root,
+            bazel,
+            address: None,
             jobs,
         }
     }
@@ -351,14 +370,50 @@ impl<'a> Replay<'a> {
         phase: &str,
         index: bool,
         misses: &[&str],
-        mut check_owner: impl FnMut() -> Result<()>,
+        check_owner: impl FnMut() -> Result<()>,
     ) -> Result<Report> {
+        let flags = if index {
+            &["--output_groups=+source_index"][..]
+        } else {
+            &[]
+        };
+        let misses: Vec<_> = misses.iter().map(|miss| (*miss).to_owned()).collect();
+        self.build_checked(phase, flags, check_owner, || {
+            evidence::verify(self.root, phase, index, &misses)
+        })
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn build_tree(
+        &self,
+        phase: &str,
+        check_owner: impl FnMut() -> Result<()>,
+    ) -> Result<Report> {
+        self.build_checked(phase, self.tree_flags(phase), check_owner, || {
+            crate::tree_fixture::verify(self.root, phase)
+        })
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn tree_flags(&self, phase: &str) -> &'static [&'static str] {
+        if self.address.is_none() {
+            &[]
+        } else if matches!(phase, "warm" | "reopen") {
+            &[
+                "--noremote_cache_compression",
+                "--noremote_upload_local_results",
+            ]
+        } else {
+            &["--noremote_cache_compression"]
+        }
+    }
+
+    fn build_command(&self, phase: &str, flags: &[&str]) -> Result<Command> {
         let base = self.root.join(phase);
         let log = self.root.join(format!("{phase}.json"));
         require_absent(&base)?;
         require_absent(&log)?;
 
-        let output = self.root.join(format!("{phase}.log"));
         let mut command = command(self.bazel, self.root);
         command
             .current_dir(self.root.join("fixture"))
@@ -379,21 +434,29 @@ impl<'a> Replay<'a> {
                 "--remote_download_outputs=all",
             ])
             .arg(format!("--jobs={}", self.jobs))
-            .arg(format!("--remote_cache=grpc://{}", self.address))
             .arg(path_flag("--execution_log_json_file=", &log));
-        if self.jobs == 1 {
-            command.arg("--remote_max_connections=1");
+        if let Some(address) = self.address {
+            command.arg(format!("--remote_cache=grpc://{address}"));
+            if self.jobs == 1 {
+                command.arg("--remote_max_connections=1");
+            }
         }
-        if index {
-            command.arg("--output_groups=+source_index");
-        }
-        command.arg("//:all");
+        command.args(flags).arg("//:all");
+        Ok(command)
+    }
 
+    fn build_checked(
+        &self,
+        phase: &str,
+        flags: &[&str],
+        mut check_owner: impl FnMut() -> Result<()>,
+        verify: impl FnOnce() -> Result<Report>,
+    ) -> Result<Report> {
+        let command = self.build_command(phase, flags)?;
+        let output = self.root.join(format!("{phase}.log"));
         let name = format!("{phase} Bazel build");
         Process::start(command, &name, &output, None)?.finish(BUILD_TIMEOUT, &mut check_owner)?;
-        let misses: Vec<_> = misses.iter().map(|miss| (*miss).to_owned()).collect();
-        let report = evidence::verify(self.root, phase, index, &misses)
-            .map_err(|e| process::with_log(format!("{phase}: {e}"), &output))?;
+        let report = verify().map_err(|e| process::with_log(format!("{phase}: {e}"), &output))?;
         check_owner().map_err(|error| process::with_log(format!("{phase}: {error}"), &output))?;
         crate::print_report(phase, &report);
         Ok(report)

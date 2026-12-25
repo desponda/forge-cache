@@ -38,6 +38,8 @@ mod rolling;
 mod runner;
 #[cfg(unix)]
 mod tree_fixture;
+#[cfg(target_os = "linux")]
+mod tree_runner;
 
 use std::borrow::Borrow;
 use std::path::Path;
@@ -53,7 +55,7 @@ const USAGE: &str = concat!(
     "bazel-evidence tree-edit ROOT\n",
     "bazel-evidence tree-verify ROOT control|cold|warm|edit|reopen\n",
     "bazel-evidence run FORGE_SERVICE BAZEL [--jobs=1|--jobs=3] ",
-    "[--cluster|--rolling-restart|--weighted-growth|--live-growth|--rebuild]",
+    "[--cluster|--rolling-restart|--weighted-growth|--live-growth|--rebuild|--tree-outputs]",
 );
 
 #[cfg(unix)]
@@ -78,13 +80,16 @@ fn parse_run_options(args: &[String]) -> evidence::Result<(u8, runner::Mode)> {
             "--weighted-growth" => Mode::WeightedGrowth,
             "--live-growth" => Mode::LiveGrowth,
             "--rebuild" => Mode::Rebuild,
+            "--tree-outputs" => Mode::TreeOutputs,
             _ => return Err(USAGE.into()),
         };
         if mode.replace(scenario).is_some() {
             return Err("specify at most one replay mode".into());
         }
     }
-    Ok((jobs.unwrap_or(3), mode.unwrap_or(Mode::Standalone)))
+    let mode = mode.unwrap_or(Mode::Standalone);
+    let default_jobs = if mode == Mode::TreeOutputs { 1 } else { 3 };
+    Ok((jobs.unwrap_or(default_jobs), mode))
 }
 
 fn run(args: &[String]) -> evidence::Result<()> {
