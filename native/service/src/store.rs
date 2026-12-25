@@ -287,8 +287,12 @@ impl Store {
     /// The retaining owner uses this to finish an already admitted turn after
     /// committing a victim removal. Explicit offline reuse is maintenance.
     pub fn put_reusing_gap(&mut self, key: Key, data: &[u8]) -> io::Result<()> {
+        self.refill_gap((key, data))
+    }
+
+    fn refill_gap(&mut self, input: impl Input) -> io::Result<()> {
         let gap = self.owners.as_ref().and_then(|owners| owners.gap);
-        self.admit_storage(&[(key, data)], gap)?.remove(0)
+        self.admit_storage(&[input], gap)?.remove(0)
     }
 
     fn verify_reused(&self, hash: Key, part: &[u8], (offset, len): (u64, u32)) -> io::Result<()> {
