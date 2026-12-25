@@ -50,6 +50,7 @@ service=native/service/target/debug/forge-service
 "$replay" run "$service" "$BAZEL" --weighted-growth
 "$replay" run "$service" "$BAZEL" --live-growth
 "$replay" run "$service" "$BAZEL" --rebuild
+"$replay" run "$service" "$BAZEL" --jobs=1 --tree-outputs
 ```
 
 Pass `--jobs=1` for the serialized control. Pass `--jobs=3` to select the
@@ -64,6 +65,16 @@ Select at most one mode in addition to the optional jobs flag.
 | `--weighted-growth` | Stops the original fleet to append a weight-two triple, then exercises moved outputs through an owner outage and repair. [Growth guide](GROWTH.md) |
 | `--live-growth` | Appends a triple while the original fleet stays up. A direct ByteStream canary checks a moved bundle on one router connection before and after activation and during a new-owner outage. The mode ends with a strict reopen. [Growth guide](GROWTH.md) |
 | `--rebuild` | A strict cluster replaces a failed mirror. The fixture checks the old and new owner pins and materializes cached outputs with the replacement as the affected group's only live owner. [Rebuild guide](../../../../docs/BAZEL_REBUILD.md) |
+| `--tree-outputs` | One strict three-owner group serves a declared directory artifact and its downstream consumer. Defaults to one job. Only this mode supplies `FORGE_DIRECTORY_OUTPUTS=1` to the router and owners. |
+
+The tree replay expects both actions to execute during control, cold, and
+edit, then both to hit the remote cache during warm and strict reopen.
+Every phase checks the nested binary, zero-byte file, script mode, and
+downstream bytes against the fixture. After strict reopen the router must
+also return both revisions of both persisted actions. A final stopped-store
+check verifies the original and edited Tree descriptors, embedded directory
+links, and file payloads on each mirror. The empty file uses the implicit
+empty CAS blob. The replay covers process restart on one Linux host.
 
 The runner checks the Bazel version before starting Forge services on
 `127.0.0.1`. It uses a private, mode-0700 scratch directory for the stores,

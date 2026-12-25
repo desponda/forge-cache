@@ -2,12 +2,15 @@
 use crate::{evidence::Result, fleet::Fleet, runner::Replay, tree_fixture};
 use std::path::Path;
 
+#[path = "tree_recovery.rs"]
+mod recovery;
+
 const OWNERS: [&str; 3] = ["owner-0", "owner-1", "owner-2"];
 const ROUTER: &str = "actions";
 
 pub(super) fn run(root: &Path, owner: &Path, bazel: &Path, jobs: u8) -> Result<()> {
     Replay::local(root, bazel, jobs).build_tree("control", || Ok(()))?;
-    let mut fleet = Fleet::new(root, owner);
+    let mut fleet = Fleet::new(root, owner).with_directory_outputs();
     let result = scenario(&mut fleet, root, bazel, jobs);
     match (result, fleet.stop_all()) {
         (result, Ok(())) => result,
@@ -34,11 +37,14 @@ fn scenario(fleet: &mut Fleet<'_>, root: &Path, bazel: &Path, jobs: u8) -> Resul
     // Kill and reap the old processes, then require the same persisted
     // identities, action receipt, volume directories and loopback ports.
     fleet.stop_all()?;
+    let keys = recovery::action_keys(&root.join(ROUTER))?;
     for (name, port) in OWNERS.into_iter().zip(ports) {
         fleet.restart_existing(name, port, None, &[], false)?;
     }
     let reopened = fleet.restart_existing(ROUTER, router.port(), None, &shards, false)?;
     let replay = Replay::new(root, bazel, reopened, jobs);
     replay.build_tree("reopen", || fleet.snapshot().map(|_| ()))?;
-    Ok(())
+    let directories = recovery::serving_actions(reopened, keys)?;
+    fleet.stop_all()?;
+    recovery::copies(root, &directories)
 }
