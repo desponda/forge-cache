@@ -5,6 +5,8 @@ use crate::{Backend, storage_error};
 use std::time::{Duration, Instant};
 use tonic::{Code, Status};
 
+mod worker;
+
 type Item = ([u8; 32], u64);
 
 pub(super) fn transient(error: &Status) -> bool {
@@ -161,7 +163,8 @@ impl Cluster {
     async fn retire_page(&self, items: Vec<Item>) -> Result<(), Status> {
         // The same non-retaining, identity-pinned owners remain assigned
         // throughout our action-store lock. A concurrent put of this digest
-        // cannot invalidate the three verified immutable copies.
+        // cannot invalidate the three verified immutable copies. A stalled
+        // page can retire verified subsets in separate immediate transactions.
         self.local_actions()?
             .run(move |store| {
                 let mut db = store
@@ -177,129 +180,14 @@ impl Cluster {
     }
 
     pub(super) async fn recover(&self) {
-        let mut cursor = None;
-        let mut warned = false;
-        let mut last_warning = None;
-        let mut finished = 0u64;
-        let mut sweep = 0usize;
-        let mut retry_at = [tokio::time::Instant::now(); super::placement::MAX_GROUPS];
-        loop {
-            let mut page = match self.page(cursor).await {
-                Ok(page) if !page.is_empty() => page,
-                result => {
-                    if let Err(error) = result {
-                        if !warned {
-                            eprintln!("repair backlog unavailable ({:?})", error.code());
-                        }
-                        warned = true;
-                    } else {
-                        warned = false;
-                        if cursor.is_none() && finished != 0 {
-                            eprintln!(
-                                "repair backlog drained after {finished} verified completions"
-                            );
-                            finished = 0;
-                        }
-                    }
-                    if cursor.is_some() {
-                        sweep = sweep.wrapping_add(1);
-                    }
-                    cursor = None;
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
-                }
-            };
-            cursor = Some(order_page(
-                &mut page,
-                sweep,
-                tokio::time::Instant::now(),
-                |key| retry_at[self.shard(key)],
-            ));
-            let mut completed = Vec::with_capacity(page.len());
-            let mut counts = [0u64; super::placement::MAX_GROUPS];
-            let mut deferred = [false; super::placement::MAX_GROUPS];
-            for (key, size) in page {
-                let group = self.shard(&key);
-                if deferred[group] {
-                    continue;
-                }
-                // One job at a time. Leave foreground transfer headroom
-                // and rotate past a blocked digest instead of busy retrying.
-                if retry_at[group] > tokio::time::Instant::now() {
-                    tokio::time::sleep_until(retry_at[group]).await;
-                }
-                tokio::time::sleep(Duration::from_millis(10 + size.div_ceil(32768))).await;
-                let Some(permit) = repair::background_permit(&self.transport().transfers) else {
-                    if let Some(metrics) = self.mirror_metrics(group) {
-                        metrics.repair_transfer_deferrals.add(1);
-                    }
-                    continue;
-                };
-                match repair::copy_verified(
-                    &self.shards[group],
-                    key,
-                    size,
-                    permit,
-                    self.local_verify,
-                )
-                .await
-                {
-                    Ok(_) => {
-                        completed.push((key, size));
-                        counts[group] += 1;
-                    }
-                    Err(error) => {
-                        if let Some(metrics) = self.mirror_metrics(group) {
-                            metrics.repair_failures.add(1);
-                        }
-                        let now = tokio::time::Instant::now();
-                        if last_warning
-                            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30))
-                        {
-                            eprintln!(
-                                "repair remains pending for group {group} ({:?})",
-                                error.code()
-                            );
-                            last_warning = Some(now);
-                        }
-                        if transient(&error) {
-                            deferred[group] = true;
-                            retry_at[group] = now + Duration::from_millis(100);
-                        }
-                    }
-                }
-            }
-            if completed.is_empty() {
-                continue;
-            }
-            // No completion is visible until every removal commits. A retry
-            // after interruption verifies the immutable copies again.
-            let count = completed.len() as u64;
-            let result = self.retire_page(completed).await;
-            if result.is_ok() {
-                finished = finished.saturating_add(count);
-            } else if !warned {
-                eprintln!("repair completion batch remains pending");
-                warned = true;
-            }
-            for (group, n) in counts.into_iter().enumerate() {
-                if n != 0
-                    && let Some(metrics) = self.mirror_metrics(group)
-                {
-                    if result.is_ok() {
-                        metrics.repair_completions.add(n);
-                    } else {
-                        metrics.repair_failures.add(n);
-                    }
-                }
-            }
-        }
+        worker::run(self).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn only_slow_transient_unavailability_extends_the_omission_window() {
