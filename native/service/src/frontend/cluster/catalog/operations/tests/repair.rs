@@ -125,7 +125,13 @@ async fn mixed_page_credits_only_the_exact_ticket_deleted_on_retry() {
     let second_value = f.ledger().rows[&second_key].value.clone();
     // The fake rewrites SECOND just before the first mutation compares. Even
     // identical bytes at a different revision represent a different repair.
-    f.fault(Fault::Concurrent(vec![put(&second_key, second_value)]));
+    // A real renewal rewrites the accounting row in the same transaction
+    // even when the number of objects stays constant.
+    let usage = f.ledger().rows[USAGE_KEY].value.clone();
+    f.fault(Fault::Concurrent(vec![
+        put(&second_key, second_value),
+        put(USAGE_KEY, usage),
+    ]));
     let before = mutations(&f);
     let credited = c
         .retire_repairs(
@@ -145,6 +151,25 @@ async fn mixed_page_credits_only_the_exact_ticket_deleted_on_retry() {
         assert_eq!(ledger.rows[&object(blob)].revision, original);
     }
     ledger.assert_accounting([3, 0, 0]);
+}
+
+#[tokio::test]
+async fn a_renewal_newer_than_the_usage_snapshot_fails_closed() {
+    let f = Fixture::start_two_copy([0; 3]).await;
+    let c = &f.catalog;
+    c.enqueue_repairs(1, &[FIRST]).await.unwrap();
+    let epoch = c.installed().unwrap().unwrap();
+    let key = ticket(FIRST);
+    let row = f.ledger().rows[&key].clone();
+    f.fault(Fault::Concurrent(vec![put(&key, row.value)]));
+    let before = mutations(&f);
+    let error = c
+        .retire_repairs(epoch.revision, &[(FIRST, row.revision)])
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::DataLoss);
+    assert_eq!(mutations(&f), (before.0 + 1, before.1));
+    assert_eq!(pending(&f), 1);
 }
 
 #[tokio::test]
