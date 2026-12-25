@@ -8,13 +8,41 @@ use crate::{
 use http_body_util::BodyExt;
 use hyper::body::{Body as _, Frame};
 use tonic::{Request, Response, Status, Streaming, body::Body, metadata::MetadataMap};
-use tower::ServiceExt;
 
 #[cfg(test)]
 mod tests;
 
 fn malformed() -> Status {
     Status::data_loss("invalid owner read completion")
+}
+
+// Tonic can report the first status before handing a response or trailers to
+// its caller. Inspect the wire envelope once for all forwarded owner calls.
+pub(super) fn inspect(reply: hyper::Response<Body>) -> hyper::Response<Body> {
+    let values = reply.headers().get_all("grpc-status");
+    let mut statuses = values.iter();
+    let first = statuses.next().is_some();
+    let ended = reply.body().is_end_stream();
+    if first && (!ended || statuses.next().is_some()) {
+        return malformed().into_http();
+    }
+    if ended {
+        return reply;
+    }
+    reply.map(|body| {
+        Body::new(body.map_frame(|frame| match frame.into_trailers() {
+            Ok(mut trailers) => {
+                if trailers.get_all("grpc-status").iter().nth(1).is_some() {
+                    trailers.clear();
+                    malformed()
+                        .add_header(&mut trailers)
+                        .expect("fixed gRPC status is valid");
+                }
+                Frame::trailers(trailers)
+            }
+            Err(data) => data,
+        }))
+    })
 }
 
 pub(super) fn body<T>(reply: Response<Streaming<T>>) -> Result<Streaming<T>, Status> {
@@ -71,38 +99,6 @@ where
     B: Send + Sync + 'static,
     C: tonic::codec::Codec<Encode = A, Decode = B>,
 {
-    // Tonic discards the raw trailers when their first status is a failure.
-    // Classify duplicate statuses before decoding so order cannot turn a
-    // malformed reply into an ordinary availability failure.
-    let channel = channel.map_response(|mut reply: hyper::Response<Body>| {
-        // A status in initial headers is valid only for a trailers-only response.
-        let count = reply
-            .headers()
-            .get_all("grpc-status")
-            .iter()
-            .take(2)
-            .count();
-        if count > 1 || (count == 1 && !reply.body().is_end_stream()) {
-            reply.headers_mut().remove("grpc-status");
-            malformed()
-                .add_header(reply.headers_mut())
-                .expect("fixed gRPC status is valid");
-        }
-        reply.map(|body| {
-            Body::new(body.map_frame(|frame| match frame.into_trailers() {
-                Ok(mut trailers) => {
-                    if trailers.get_all("grpc-status").iter().nth(1).is_some() {
-                        trailers.clear();
-                        malformed()
-                            .add_header(&mut trailers)
-                            .expect("fixed gRPC status is valid");
-                    }
-                    Frame::trailers(trailers)
-                }
-                Err(data) => data,
-            }))
-        })
-    });
     let mut client = tonic::client::Grpc::new(channel).max_decoding_message_size(limit);
     client
         .ready()

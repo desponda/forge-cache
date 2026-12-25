@@ -183,11 +183,15 @@ impl RequestChannel {
 }
 
 type HttpRequest = hyper::Request<tonic::body::Body>;
+type HttpResponse = hyper::Response<tonic::body::Body>;
 
 impl tower::Service<HttpRequest> for RequestChannel {
     type Response = <Channel as tower::Service<HttpRequest>>::Response;
     type Error = tonic::transport::Error;
-    type Future = <Channel as tower::Service<HttpRequest>>::Future;
+    type Future = tower::util::future::MapResponseFuture<
+        <Channel as tower::Service<HttpRequest>>::Future,
+        fn(HttpResponse) -> HttpResponse,
+    >;
 
     fn poll_ready(
         &mut self,
@@ -202,8 +206,11 @@ impl tower::Service<HttpRequest> for RequestChannel {
                 .headers_mut()
                 .insert(crate::incoming::REPLICA, id.clone());
         }
-        self.channel
-            .call(request.map(|body| crate::incoming::charge_body(body, self.permit.clone())))
+        use tower::ServiceExt as _;
+        let request = request.map(|body| crate::incoming::charge_body(body, self.permit.clone()));
+        (&mut self.channel)
+            .map_response(completion::inspect as fn(HttpResponse) -> HttpResponse)
+            .call(request)
     }
 }
 
