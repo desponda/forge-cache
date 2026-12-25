@@ -105,6 +105,17 @@ fn apply_write_replies(
         {
             return Err(malformed());
         }
+        // A member mismatch is never an ordinary unavailable replica.
+        // Preserve this distinction before sanitizing item errors.
+        if live
+            && outcome == Code::Unavailable
+            && item
+                .status
+                .as_ref()
+                .is_some_and(|s| s.message == crate::incoming::WRONG_MEMBER)
+        {
+            return Err(Status::unavailable(crate::incoming::WRONG_MEMBER));
+        }
         if outcome != Code::Ok {
             responses[position].status = failure(outcome);
         }

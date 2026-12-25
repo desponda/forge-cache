@@ -11,7 +11,7 @@ type Item = ([u8; 32], u64);
 
 pub(super) fn transient(error: &Status) -> bool {
     matches!(error.code(), Code::Unavailable | Code::DeadlineExceeded)
-        && error.message() != "wrong storage member"
+        && error.message() != crate::incoming::WRONG_MEMBER
 }
 
 // A failed connect can consume seconds and still surface as Unavailable.

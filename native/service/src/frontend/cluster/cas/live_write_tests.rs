@@ -40,6 +40,7 @@ enum Fault {
     FailRpc,
     WrongSize,
     WrongMember,
+    WrongItemMember,
     TransientItems(Code),
     StallUpload,
 }
@@ -155,6 +156,13 @@ impl ContentAddressableStorage for Owner {
         match self.fault {
             Fault::FailRpc => return Err(Status::unavailable("destination unavailable")),
             Fault::WrongDigest => responses[0].digest.as_mut().unwrap().size_bytes += 1,
+            Fault::WrongItemMember => {
+                responses[0].status = Some(crate::rpc::Status {
+                    code: Code::Unavailable as i32,
+                    message: "wrong storage member".to_owned(),
+                    ..Default::default()
+                });
+            }
             Fault::BadStatus => {
                 responses[0].status = Some(crate::rpc::Status {
                     code: 100,
@@ -743,6 +751,12 @@ async fn quorum_batch_rejects_wrong_member_and_malformed_reply_without_touching_
             Code::Unavailable,
             "wrong storage member",
             5,
+        ),
+        (
+            Fault::WrongItemMember,
+            Code::Unavailable,
+            "wrong storage member",
+            6,
         ),
         (
             Fault::WrongDigest,
