@@ -90,3 +90,9 @@ All six trials acknowledged all 96 writes and verified 288 assigned copies per r
 | Owner returning | 1293 | 1424 | 8.03 | 7.99 |
 
 Median time from readiness to observed drain was 2074 ms before and 2049 ms after. The sampling interval is too coarse to attribute that difference to the implementation. Offline throughput declined slightly. These short phases do not establish sustained capacity or prove a recovery speedup.
+
+No rejoining-phase RPC completed before the owner's readiness announcement in any of the six trials. The separate offline phase establishes progress with one owner absent. These measurements give limited evidence of traffic during startup itself.
+
+## Index completion cost
+
+Run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --lib verified_page_reduces_index_writes_and_sync_requests -- --show-output` on Linux. With the same 256 queued obligations, individual retirement passed 4,059,136 bytes and 256 sync requests to the redb backend. Pages of 16 passed 254,976 bytes and 16 sync requests on ARM64 Linux. Both reopened with an empty backlog. These are backend calls during retirement only. They exclude queue insertion, payload traffic, startup and shutdown, and cannot establish physical device write amplification.
