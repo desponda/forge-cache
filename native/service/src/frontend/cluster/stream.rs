@@ -33,6 +33,8 @@ mod replay_response;
 mod replay_upload;
 #[cfg(test)]
 mod spool_pressure;
+#[cfg(test)]
+mod status_tests;
 
 enum ReadAttempt {
     Verified,
