@@ -354,6 +354,37 @@ mod tests {
         (Sha256::digest([n]).into(), vec![n])
     }
 
+    #[test]
+    fn release_queued_input_before_waking_the_completed_caller() {
+        use std::task::{Context, Wake, Waker};
+
+        // Job owns its input before the cancellation sender. Observe that
+        // sender's destruction synchronously at the first possible wakeup.
+        struct Observer(Mutex<oneshot::Receiver<()>>);
+        impl Wake for Observer {
+            fn wake(self: Arc<Self>) {
+                assert_eq!(
+                    self.0.lock().unwrap().try_recv(),
+                    Err(oneshot::error::TryRecvError::Closed),
+                    "the caller could release its permit before the job was dropped"
+                );
+            }
+        }
+
+        let queue = Queue::default();
+        let (alive, mut answer) = enqueue(&queue, vec![item(1)]);
+        let waker = Waker::from(Arc::new(Observer(Mutex::new(alive))));
+        let mut context = Context::from_waker(&waker);
+        assert!(
+            std::pin::Pin::new(&mut answer)
+                .poll(&mut context)
+                .is_pending()
+        );
+        let job = queue.pending.lock().unwrap().jobs.pop_front().unwrap();
+        Queue::deliver(vec![job], Ok(vec![Ok(())]));
+        assert!(answer.try_recv().unwrap().unwrap()[0].is_ok());
+    }
+
     fn enqueue(
         queue: &Queue,
         items: Vec<Item>,
