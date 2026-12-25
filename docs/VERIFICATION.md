@@ -830,9 +830,56 @@ Mirror load v1 uses one 64 KiB digest, 24 warmups and 384 measured unary reads p
 
 ## Operator checks
 
-Run `node scripts/check-doc-links.mjs`, `python3 scripts/check-service-context.py` and `python3 scripts/check-chart.py` from the repository root with Helm 3 and PyYAML installed. The context check covers the current ignore patterns. Build the service image separately to verify Docker behavior.
+Run from the repository root. The offline commands require both locked Cargo
+caches for the Linux suite. For static checks on macOS, only the storage crate
+cache is needed. On a machine with registry access, populate the cache before
+running offline or preparing an offline guest.
 
-On Linux run `node scripts/native-health.mjs native/service/target/debug/forge-service` and `node scripts/native-capacity.mjs native/service/target/debug/forge-service` after the debug build. These passed in an ARM64 Linux VM alongside 198 Rust tests. See [probe interpretation](HEALTH.md) and [accounting](CAPACITY.md).
+```sh
+cargo fetch --locked --manifest-path native/Cargo.toml
+cargo fetch --locked --manifest-path native/service/Cargo.toml
+```
+
+```sh
+export CARGO_BUILD_JOBS=1
+cargo test --offline --locked --manifest-path native/Cargo.toml --no-default-features --example repo-checks
+cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-features --example repo-checks
+```
+
+`repo-checks` validates local Markdown targets and anchors, active maintenance
+commands and fixture paths, and the native configuration inventory.
+Pass `-- --root CHECKOUT` to Cargo to check a separate checkout.
+
+On Linux, build the default service executable and run the real fixtures. They
+generate fixture data in the local temporary directory. Use IPv4 loopback, a
+writable local filesystem with spare space, and `/bin/kill`. The operator
+commands run their workers in private process groups. The verifier signals the
+owned group on SIGINT, SIGTERM, deadline expiry, or worker exit and reaps the
+direct worker. The group deadline is 180 seconds.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml --example forge-verify --test process_lifecycle --test volume_pressure
+cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin=forge-service --example forge-verify
+service=native/service/target/debug/forge-service
+verify=native/service/target/debug/examples/forge-verify
+"$verify" context --check-only
+"$verify" native-cli "$service"
+"$verify" native-config "$service"
+"$verify" native-health "$service"
+"$verify" native-space "$service"
+"$verify" native-shutdown "$service"
+"$verify" native-maintenance-fences "$service"
+"$verify" native-inventory-pins "$service"
+```
+
+See the [maintenance CLI fixture](CLI.md#executable-contract-check),
+[filesystem reserve](SPACE.md#verification), [shutdown check](#native-shutdown),
+[maintenance fences](MAINTENANCE_FENCES.md), and [inventory pins](CAPACITY.md#inventory-pin-lifetime)
+for exact assertions. The inventory pin fixture waits for the real 30-second lease. Run `python3 scripts/check-service-context.py` and
+`python3 scripts/check-chart.py` with Helm 3 and PyYAML installed. Build the service
+image separately to verify Docker behavior.
+
+The previous Node health fixture and the capacity fixture passed in an ARM64 Linux VM alongside 198 Rust tests. See [probe interpretation](HEALTH.md) and [accounting](CAPACITY.md). The capacity fixture still runs with `node scripts/native-capacity.mjs native/service/target/debug/forge-service`.
 
 ## After expansion
 
@@ -858,7 +905,16 @@ In one ARM64 Linux VM debug run against `2e2dd3d`, the second batch alone took 5
 
 ## Native shutdown
 
-Run `node scripts/native-shutdown.mjs native/service/target/debug/forge-service` on Linux. The fixture requires an admitted upload to survive SIGTERM, verifies clean exit and reopens the store to check the exact bytes. It also exercises idle frontend and router shutdown. Run `python3 scripts/check-service-image.py --self-test` for offline harness checks. Mocked Docker tests do not verify a built image.
+Run from the repository root on Linux with the locked Rust dependencies cached.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin=forge-service --example forge-verify
+native/service/target/debug/examples/forge-verify native-shutdown native/service/target/debug/forge-service
+```
+
+The fixture uses a disposable owner and IPv4 loopback. It holds back the final frame of a 1,048,611-byte upload until the owner reports draining and sends GOAWAY covering that stream. It sends SIGTERM again, requires a successful acknowledgement and clean exit, and reopens the store to verify every byte. It also checks idle frontend and router shutdown using three local owners.
+
+Run `python3 scripts/check-service-image.py --self-test` for offline image harness checks. Mocked Docker tests do not verify a built image.
 
 ## Workload suite
 
@@ -870,7 +926,7 @@ Follow the [CLI contracts](CLI.md), [capacity fixture](CAPACITY.md), [reserve ch
 
 ## Maintenance and telemetry
 
-Run `node scripts/check-maintenance-docs.mjs`, `node scripts/check-native-config.mjs`, `python3 scripts/test-build-context.py` and, with the locked Linux dependencies already cached, `python3 scripts/check-build-context.py`. Run `python3 deploy/helm/test_check_owner_resources.py` with PyYAML. Follow the [CLI inventory](MAINTENANCE_COMMANDS.md), [configuration reference](NATIVE_CONFIG.md), [maintenance locks](MAINTENANCE_FENCES.md), [batch reclaim](RECLAIM_BATCH.md), [scrub](SCRUB.md), [mirror metrics](MIRROR_METRICS.md) and [RAM metrics](RAM_METRICS.md) guides for executable checks. Reproduce the [mixed admission](RAM_LOAD.md) and [allocation](ALLOCATION_LOAD.md) experiments with the release service.
+Run the [Rust repository checks](#operator-checks) and `python3 scripts/test-build-context.py`. With the locked Linux dependencies already cached, also run `python3 scripts/check-build-context.py`. Run `python3 deploy/helm/test_check_owner_resources.py` with PyYAML. Follow the [CLI inventory](MAINTENANCE_COMMANDS.md), [configuration reference](NATIVE_CONFIG.md), [maintenance locks](MAINTENANCE_FENCES.md), [batch reclaim](RECLAIM_BATCH.md), [scrub](SCRUB.md), [mirror metrics](MIRROR_METRICS.md) and [RAM metrics](RAM_METRICS.md) guides for executable checks. Reproduce the [mixed admission](RAM_LOAD.md) and [allocation](ALLOCATION_LOAD.md) experiments with the release service.
 
 ## Read concurrency experiments
 

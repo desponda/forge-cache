@@ -43,6 +43,11 @@ impl TestRoot {
         Ok(Self(Arc::new(dir)))
     }
 
+    #[allow(dead_code)] // The standalone CLI fixture also uses this directory.
+    pub fn path(&self) -> &Path {
+        &self.0.0
+    }
+
     pub fn store(&self, name: &str) -> io::Result<PathBuf> {
         let mut parts = Path::new(name).components();
         if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
@@ -71,7 +76,51 @@ impl TestRoot {
         command
     }
 
-    pub fn start(&self, mut command: Command, timeout: Duration) -> Result<Service, StartError> {
+    pub fn start(&self, command: Command, timeout: Duration) -> Result<Service, StartError> {
+        self.start_process(command, timeout, None, None)
+    }
+
+    #[allow(dead_code)] // The standalone CLI fixture supplies a shared budget.
+    pub fn start_until(
+        &self,
+        command: Command,
+        timeout: Duration,
+        deadline: Instant,
+    ) -> Result<Service, StartError> {
+        self.start_process(command, timeout, Some(deadline), None)
+    }
+
+    #[allow(dead_code)] // Used by the standalone shutdown fixture.
+    pub fn start_watching_stderr(
+        &self,
+        command: Command,
+        timeout: Duration,
+        line: &'static [u8],
+    ) -> Result<(Service, Receiver<()>), StartError> {
+        let (seen, watch) = mpsc::channel();
+        let service = self.start_process(
+            command,
+            timeout,
+            None,
+            Some(LineWatch {
+                expected: line,
+                seen,
+                matched: Some(0),
+            }),
+        )?;
+        Ok((service, watch))
+    }
+
+    fn start_process(
+        &self,
+        mut command: Command,
+        timeout: Duration,
+        deadline: Option<Instant>,
+        watch: Option<LineWatch>,
+    ) -> Result<Service, StartError> {
+        if fixture_time_left(deadline).is_zero() {
+            return Err(fixture_deadline_error().into());
+        }
         command
             .current_dir(&self.0.0)
             .stdin(Stdio::null())
@@ -86,7 +135,11 @@ impl TestRoot {
             .name("forge-fixture-child".into())
             .spawn(move || {
                 let _root = root;
-                let result = supervise(command, signals, &events);
+                let result = if fixture_time_left(deadline).is_zero() {
+                    Err(fixture_deadline_error())
+                } else {
+                    supervise(command, signals, &events, watch)
+                };
                 let _ = events.send(Event::Exited(result));
             })
             .map_err(StartError::from)?;
@@ -95,9 +148,16 @@ impl TestRoot {
             reports,
             finished: false,
             kill_requested: false,
+            deadline,
         };
-        let error = match process.reports.recv_timeout(timeout) {
-            Ok(Event::Ready(Ok(ready))) => return Ok(Service { ready, process }),
+        let error = match process
+            .reports
+            .recv_timeout(timeout.min(fixture_time_left(deadline)))
+        {
+            Ok(Event::Ready(Ok(ready))) if !fixture_time_left(deadline).is_zero() => {
+                return Ok(Service { ready, process });
+            }
+            Ok(Event::Ready(Ok(_))) => fixture_deadline_error(),
             Ok(Event::Ready(Err(error))) => error,
             Ok(Event::Exited(result)) => {
                 process.finished = true;
@@ -109,6 +169,9 @@ impl TestRoot {
                     }),
                     Err(error) => Err(StartError::from(error)),
                 };
+            }
+            Err(RecvTimeoutError::Timeout) if fixture_time_left(deadline).is_zero() => {
+                fixture_deadline_error()
             }
             Err(error) => wait_error(error, "readiness"),
         };
@@ -126,7 +189,12 @@ impl TestRoot {
 }
 
 fn service_command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
+    // These convenience builders are for integration tests. The example
+    // uses TestRoot::start with an executable explicitly supplied by its caller.
+    let Some(binary) = option_env!("CARGO_BIN_EXE_forge-service") else {
+        panic!("the integration-test owner and router builders need a service binary");
+    };
+    let mut command = Command::new(binary);
     command
         .env_clear()
         .env("FORGE_MAX_BYTES", (16 << 20).to_string())
@@ -223,7 +291,28 @@ impl Service {
     /// Send SIGTERM and return the real exit status. A timeout leaves the
     /// service supervised so the caller can observe it again or force a kill.
     pub fn terminate(&mut self, timeout: Duration) -> io::Result<Exit> {
-        self.process.stop(Signal::Terminate, timeout)
+        self.process.stop(Signal::Terminate(None), timeout)
+    }
+
+    #[allow(dead_code)] // Used by the standalone shutdown fixture.
+    pub fn signal_terminate(&self, timeout: Duration) -> io::Result<()> {
+        let (sent, response) = mpsc::channel();
+        self.process
+            .control
+            .send(Signal::Terminate(Some(sent)))
+            .map_err(|_| io::Error::other("process exited before SIGTERM"))?;
+        if !response
+            .recv_timeout(timeout)
+            .map_err(|error| wait_error(error, "SIGTERM delivery"))?
+        {
+            return Err(io::Error::other("could not send SIGTERM"));
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)] // Used by the standalone shutdown fixture.
+    pub fn wait(&mut self, timeout: Duration) -> io::Result<Exit> {
+        self.process.wait(timeout)
     }
 
     pub fn crash(&mut self, timeout: Duration) -> io::Result<Exit> {
@@ -236,9 +325,8 @@ enum Event {
     Exited(io::Result<Exit>),
 }
 
-#[derive(Clone, Copy)]
 enum Signal {
-    Terminate,
+    Terminate(Option<Sender<bool>>),
     Kill,
 }
 
@@ -247,6 +335,7 @@ struct Process {
     reports: Receiver<Event>,
     finished: bool,
     kill_requested: bool,
+    deadline: Option<Instant>,
 }
 
 impl Process {
@@ -254,19 +343,32 @@ impl Process {
         if self.finished {
             return Err(io::Error::other("exit has already been collected"));
         }
+        if matches!(signal, Signal::Terminate(_)) && fixture_time_left(self.deadline).is_zero() {
+            return Err(fixture_deadline_error());
+        }
         // A disconnected control channel may mean the exit is already queued.
         self.kill_requested |= matches!(signal, Signal::Kill);
         let _ = self.control.send(signal);
-        let deadline = Instant::now() + timeout;
+        self.wait(timeout)
+    }
+
+    fn wait(&mut self, timeout: Duration) -> io::Result<Exit> {
+        if self.finished {
+            return Err(io::Error::other("exit has already been collected"));
+        }
+        let started = Instant::now();
         loop {
-            match self
-                .reports
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            {
+            let remaining = timeout
+                .saturating_sub(started.elapsed())
+                .min(fixture_time_left(self.deadline));
+            match self.reports.recv_timeout(remaining) {
                 Ok(Event::Ready(_)) => {}
                 Ok(Event::Exited(result)) => {
                     self.finished = true;
                     return result;
+                }
+                Err(RecvTimeoutError::Timeout) if fixture_time_left(self.deadline).is_zero() => {
+                    return Err(fixture_deadline_error());
                 }
                 Err(error) => return Err(wait_error(error, "exit")),
             }
@@ -280,6 +382,16 @@ impl Drop for Process {
             let _ = self.stop(Signal::Kill, CLEANUP_TIMEOUT);
         }
     }
+}
+
+fn fixture_time_left(deadline: Option<Instant>) -> Duration {
+    deadline.map_or(Duration::MAX, |deadline| {
+        deadline.saturating_duration_since(Instant::now())
+    })
+}
+
+fn fixture_deadline_error() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "native CLI fixture deadline")
 }
 
 fn wait_error(error: RecvTimeoutError, phase: &str) -> io::Error {
@@ -306,10 +418,37 @@ impl Drop for ChildGuard {
     }
 }
 
+struct LineWatch {
+    expected: &'static [u8],
+    seen: Sender<()>,
+    matched: Option<usize>,
+}
+
+impl LineWatch {
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        for &byte in bytes {
+            if byte == b'\n' {
+                if self.matched == Some(self.expected.len()) {
+                    let _ = self.seen.send(());
+                    return true;
+                }
+                self.matched = Some(0);
+            } else {
+                self.matched = self
+                    .matched
+                    .filter(|&index| self.expected.get(index) == Some(&byte))
+                    .map(|index| index + 1);
+            }
+        }
+        false
+    }
+}
+
 fn supervise(
     mut command: Command,
     signals: Receiver<Signal>,
     events: &Sender<Event>,
+    mut watch: Option<LineWatch>,
 ) -> io::Result<Exit> {
     let mut guard = ChildGuard(Some(command.spawn()?));
     let child = guard.0.as_mut().unwrap();
@@ -320,6 +459,11 @@ fn supervise(
     let mut announcement = Some(Vec::new());
     let mut out_tail = VecDeque::new();
     let mut err_tail = VecDeque::new();
+    let mut observe_stderr = |bytes: &[u8]| {
+        if watch.as_mut().is_some_and(|watch| watch.feed(bytes)) {
+            watch = None;
+        }
+    };
     let status = loop {
         let mut ready = None;
         drain(&mut stdout, &mut out_tail, DRAIN_READS, |bytes| {
@@ -342,7 +486,7 @@ fn supervise(
                 }
             }
         })?;
-        drain(&mut stderr, &mut err_tail, DRAIN_READS, |_| {})?;
+        drain(&mut stderr, &mut err_tail, DRAIN_READS, &mut observe_stderr)?;
         if let Some(status) = child.try_wait()? {
             break status;
         }
@@ -350,7 +494,7 @@ fn supervise(
             let _ = events.send(Event::Ready(ready));
         }
         match signals.recv_timeout(POLL) {
-            Ok(Signal::Terminate) => {
+            Ok(Signal::Terminate(sent)) => {
                 let status = Command::new("/bin/kill")
                     .args(["-TERM", &child.id().to_string()])
                     .env_clear()
@@ -358,6 +502,9 @@ fn supervise(
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status()?;
+                if let Some(sent) = sent {
+                    let _ = sent.send(status.success());
+                }
                 if !status.success() && child.try_wait()?.is_none() {
                     return Err(io::Error::other("could not send SIGTERM"));
                 }
@@ -377,7 +524,7 @@ fn supervise(
     guard.0 = None;
     // Read pending output without waiting for pipe EOF from any inheritor.
     drain(&mut stdout, &mut out_tail, EXIT_DRAIN_READS, |_| {})?;
-    drain(&mut stderr, &mut err_tail, EXIT_DRAIN_READS, |_| {})?;
+    drain(&mut stderr, &mut err_tail, EXIT_DRAIN_READS, observe_stderr)?;
     Ok(Exit {
         status,
         stdout: String::from_utf8_lossy(out_tail.make_contiguous()).into_owned(),
@@ -415,4 +562,25 @@ fn drain(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod stderr_watch_tests {
+    use super::*;
+
+    #[test]
+    fn matches_one_complete_line_across_pipe_reads() {
+        let (seen, reports) = mpsc::channel();
+        let mut watch = LineWatch {
+            expected: b"draining gRPC requests",
+            seen,
+            matched: Some(0),
+        };
+        assert!(!watch.feed(b"x draining gRPC requests\ndraining gRPC requests suffix\ndraining "));
+        assert!(reports.try_recv().is_err());
+        assert!(!watch.feed(b"gRPC requests"));
+        assert!(reports.try_recv().is_err());
+        assert!(watch.feed(b"\n"));
+        assert_eq!(reports.try_recv(), Ok(()));
+    }
 }

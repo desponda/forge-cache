@@ -1,14 +1,13 @@
 # Maintenance lock verification
 
-From the repository root on Linux with Node 24, use the locked dependencies and build the native service.
+From the repository root on Linux with the locked Cargo dependencies cached, build the native service and verifier.
 
 ```sh
-npm ci --ignore-scripts
-cargo build --locked --release --manifest-path native/service/Cargo.toml
-node scripts/native-maintenance-fences.mjs native/service/target/release/forge-service
+cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin=forge-service --example forge-verify
+native/service/target/debug/examples/forge-verify native-maintenance-fences native/service/target/debug/forge-service
 ```
 
-The fixture uses private temporary directories, loopback listeners, two small blobs linked by an action result, and a disposable tail blob. Child startup, exit and cleanup waits have deadlines. Maintenance commands have a 15-second timeout and each gRPC call has a five-second deadline.
+The fixture uses private temporary directories, loopback listeners, two small blobs linked by an action result, and a disposable tail blob. Child startup, exit and cleanup waits have deadlines. Maintenance commands have a 15-second timeout and each gRPC call has a five-second deadline. Captured contenders inherit the worker’s process group and share its fixture deadline, so interrupting the watchdog also stops in-flight maintenance commands.
 
 1. With the first owner online, overlap a retaining-owner startup on its directory, an offline eviction of its tail blob, and a byte-checked read. Both competitors must report lock contention and the payload file must match byte for byte. After the first owner exits successfully on SIGTERM, the same eviction must remove the tail and leave both original blobs intact.
 2. Keep the router live with all three owners stopped. A read-only growth plan can still inspect the committed placement. A second router and offline growth must fail to acquire the action store, and owner mode must reject the action directory. After SIGKILL releases the router, reopen just one source on its original port. The same growth must now fail at the owner fence. Both refusals must leave the committed placement, membership, and all old payload files unchanged, with empty destination directories.
