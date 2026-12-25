@@ -6,7 +6,24 @@ Use Cargo examples and integration tests for native verification and replay. Kee
 
 Use Git, a current stable Rust toolchain and cached locked dependencies for offline checks. Both Rust manifests declare a 1.89 minimum. Use the linker for the selected target. The native service and its live replays require Linux, IPv4 loopback and a writable local scratch filesystem. Admission resource sampling uses Linux procfs.
 
-The remaining tools depend on the task. Bazel replays use Bazel 7.6.1 and Python 3. Helm chart checks use Helm 3, Python 3 and PyYAML. Local image runtime checks use Docker. The Windows smoke launcher uses PowerShell. Local catalog recovery drills need etcd and etcdctl, and device or syscall measurements use the tools named in their respective guides. [Verification commands](VERIFICATION.md)
+The remaining tools depend on the task. Bazel replays use Bazel 7.6.1 and Python 3. Helm chart checks use Helm 3 on `PATH` and a Unix shell for the rendered restore guard. Local image runtime checks use Docker. The Windows smoke launcher uses PowerShell. Local catalog recovery drills need etcd and etcdctl, and device or syscall measurements use the tools named in their respective guides. [Verification commands](VERIFICATION.md)
+
+## Offline Helm checks
+
+From the repository root, populate the locked Cargo cache on a host with
+dependency access before running the Helm checks offline. The Rust example
+belongs to the portable storage crate.
+
+```sh
+cargo fetch --locked --manifest-path native/Cargo.toml
+```
+
+Use `helm-check resources` to inspect a rendered manifest, `helm-check storage`
+to compare current and target manifests, and `helm-check chart` to run the
+offline lint, render, storage transition, and restore guard checks. See the
+[sizing examples](SIZING.md#check-a-rendered-candidate),
+[rollout preflight](OPERATIONS.md#preflight-both-revisions), and
+[chart verification commands](../deploy/helm/forge-cache/README.md#offline-checks).
 
 ## Repository and native acceptance checks
 
@@ -86,7 +103,7 @@ partition vectors and expected owner copies.
 | --- | --- | --- |
 | Docker build context | `forge-verify context` and its Rust fixtures run in Linux CI. CI also runs `scripts/check-service-context.py` as a separate static allowlist check. | Preserve tracked-input coverage, COPY stage order, installed target selection and isolated offline compilation. [Build context commands](BUILD_CONTEXT.md) |
 | Local image runtime | `scripts/check-service-image.py`. The workflow runs its offline self-test. Image smoke and verification guides document runtime and fixture commands. `scripts/check-image.sh` also exercises a local image through Docker directly. | Keep this separate from the offline context check. Verify offline failure cases and an actual cached image, including ID and volume ownership checks, readiness, persistence and bounded shutdown. |
-| Helm and owner preflight | `scripts/check-chart.py`, `deploy/helm/check-owner-resources.py`, `deploy/helm/check-owner-storage.py` and `deploy/helm/test_check_owner_resources.py`. PyYAML is used by the Helm checks and preflight. Callers include Linux CI, the chart README, sizing, operations and verification. | Preserve YAML interpretation and validation of rendered objects, quantity boundaries, maintenance transitions and rollback. Keep Helm as the renderer. Resolve parser and operator installation costs before switching the entrypoints. |
+| Helm and owner preflight | The Rust `helm-check` example provides `chart`, `resources`, and `storage`. The offline renderer is Helm 3. [Helm setup and examples](#offline-helm-checks) | Preserve YAML interpretation and validation of rendered objects, exact quantity boundaries, maintenance transitions, rollback, and store-file refusal. |
 | Bazel replay | `test/bazel/check.py`, `test/bazel/rebuild.py`, `test/bazel/test_growth.py` and `test/bazel/test_rebuild.py`. Linux CI runs the replays and Python unit discovery. The Bazel growth, rebuild and verification guides document manual variants. | Preserve independent output and execution-log expectations, topology and failure cases, fresh output bases and the pinned Bazel version. Compare offline fixtures and live cold, warm, edited, outage and recovery runs before switching. |
 | Bazel smoke | `native/examples/bazel-http`, `scripts/linux-smoke.sh` and `scripts/bazel-smoke.ps1`. The verification workflow runs Linux HTTP, Linux REAPI gRPC and Windows HTTP. | Rust owns both 5 MiB payload vectors and the test HTTP cache. Keep cold, warm and edited evidence, including digest-checked outputs and the Windows AC upload and read. |
 | Linux file-size fault | The [Rust pressure test](CLUSTER_PRESSURE.md) sets `RLIMIT_FSIZE` and ignores `SIGXFSZ` only in the disposable child process. | Both configured quota and file-size pressure must preserve the verified partial copies, refusal status and recovery. |

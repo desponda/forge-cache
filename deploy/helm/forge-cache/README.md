@@ -79,4 +79,18 @@ Apply a full set of overrides with `helm install build-rust deploy/helm/forge-ca
 
 ## Offline checks
 
-Run `python3 scripts/check-chart.py` from the repository root with Helm and PyYAML installed. The checks lint and render the chart, exercise alternate storage and scheduling, and reject unsafe or misspelled values. Test the actual storage driver, restart and port forwarding on a disposable cluster before relying on this setup.
+Run from the repository root with Helm 3 on `PATH` and a Unix shell. Fetch
+the locked Rust dependencies once before running the checks offline.
+
+```sh
+cargo fetch --locked --manifest-path native/Cargo.toml
+cargo test --locked --offline --manifest-path native/Cargo.toml --no-default-features \
+  --example helm-check
+cargo run --locked --offline --manifest-path native/Cargo.toml --no-default-features \
+  --example helm-check -- chart
+```
+
+The checks lint and render the chart, exercise alternate storage and
+scheduling, and reject unsafe or misspelled values. Test the actual storage
+driver, restart and port forwarding on a disposable cluster before relying
+on this setup.

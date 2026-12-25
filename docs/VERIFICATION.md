@@ -283,17 +283,19 @@ Every acknowledged upload must survive. The eight valid items in a single interr
 
 ## Persistent volume recovery
 
-Run on Linux from the repository root.
+Run on Linux from the repository root. For the offline chart check, use
+Helm 3 on `PATH` and [cache the locked Cargo dependencies](TOOLING.md#offline-helm-checks).
 
 ```sh
 cargo test --locked --manifest-path native/Cargo.toml --no-default-features --lib
 cargo test --locked --manifest-path native/service/Cargo.toml --lib --bin forge-service \
   --test strict_reopen --test authority_volume_recovery --test volume_pressure
 cargo build --locked --manifest-path native/service/Cargo.toml --example pressure-reopen
-python3 scripts/check-chart.py
+cargo run --locked --offline --manifest-path native/Cargo.toml --no-default-features \
+  --example helm-check -- chart
 ```
 
-The chart check requires Helm and PyYAML. The tests distinguish an uninitialized path from a committed volume, verify identity and receipt preservation, exercise missing and mismatched metadata, and check gRPC reserve refusals across restarts with and without retention. Run the [full disk drill](VOLUME_RECOVERY.md#full-disk-drill) separately on a disposable filesystem. The ordinary test suite never fills the host filesystem.
+The tests distinguish an uninitialized path from a committed volume, verify identity and receipt preservation, exercise missing and mismatched metadata, and check gRPC reserve refusals across restarts with and without retention. Run the [full disk drill](VOLUME_RECOVERY.md#full-disk-drill) separately on a disposable filesystem. The ordinary test suite never fills the host filesystem.
 
 ## Index sync failures
 
@@ -1032,8 +1034,8 @@ See the [maintenance CLI fixture](CLI.md#executable-contract-check),
 [maintenance fences](MAINTENANCE_FENCES.md), and [inventory pins](CAPACITY.md#inventory-pin-lifetime)
 for exact assertions. The inventory pin fixture waits for the real 30-second lease.
 The [full build-context check](BUILD_CONTEXT.md) reconstructs the tracked COPY
-inputs and compiles the service in a temporary directory. Run
-`python3 scripts/check-chart.py` with Helm 3 and PyYAML for the chart checks.
+inputs and compiles the service in a temporary directory. Run the
+[offline chart checks](../deploy/helm/forge-cache/README.md#offline-checks) separately.
 Build the service image separately to verify Docker behavior.
 
 The previous Node health and capacity fixtures passed in an ARM64 Linux VM alongside 198 Rust tests. Run the [Rust owner capacity and growth estimate tests](OWNER_CAPACITY_TESTS.md) for current coverage. See [probe interpretation](HEALTH.md) and [accounting](CAPACITY.md).
@@ -1134,7 +1136,7 @@ Follow the [CLI contracts](CLI.md), [capacity fixture](CAPACITY.md), [reserve ch
 
 ## Maintenance and telemetry
 
-Run the [Rust repository checks](#operator-checks) and the [build-context fixtures and full check](BUILD_CONTEXT.md). Run `python3 deploy/helm/test_check_owner_resources.py` with PyYAML. Follow the [CLI inventory](MAINTENANCE_COMMANDS.md), [configuration reference](NATIVE_CONFIG.md), [maintenance locks](MAINTENANCE_FENCES.md), [batch reclaim](RECLAIM_BATCH.md), [scrub](SCRUB.md), [mirror metrics](MIRROR_METRICS.md) and [RAM metrics](RAM_METRICS.md) guides for executable checks. Reproduce the [mixed admission](RAM_LOAD.md) and [allocation](ALLOCATION_LOAD.md) experiments with the release service.
+Run the [Rust repository checks](#operator-checks), the [build-context fixtures and full check](BUILD_CONTEXT.md), and the [offline Helm sizing fixtures](SIZING.md#offline-verification). Follow the [CLI inventory](MAINTENANCE_COMMANDS.md), [configuration reference](NATIVE_CONFIG.md), [maintenance locks](MAINTENANCE_FENCES.md), [batch reclaim](RECLAIM_BATCH.md), [scrub](SCRUB.md), [mirror metrics](MIRROR_METRICS.md) and [RAM metrics](RAM_METRICS.md) guides for executable checks. Reproduce the [mixed admission](RAM_LOAD.md) and [allocation](ALLOCATION_LOAD.md) experiments with the release service.
 
 ## Read concurrency experiments
 
