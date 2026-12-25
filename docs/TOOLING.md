@@ -8,11 +8,28 @@ Use Git, a current stable Rust toolchain and cached locked dependencies for offl
 
 The remaining tools depend on the task. Live Rust Bazel replays use Linux and
 an installed standalone Bazel 7.6.1 binary. Offline Bazel evidence tests use
-Cargo and cached dependencies. Helm chart checks use Helm 3 on PATH. Live
-image checks use Docker on a Unix host. The Windows smoke launcher uses
+Cargo and cached dependencies. Helm chart checks use Helm 3 on `PATH` and
+a Unix shell for the rendered restore guard. Live image checks use Docker on a Unix host. The Windows smoke launcher uses
 PowerShell. Local catalog recovery drills need etcd and etcdctl, and device or
 syscall measurements use the tools named in their respective guides.
 [Verification commands](VERIFICATION.md)
+
+## Offline Helm checks
+
+From the repository root, populate the locked Cargo cache on a host with
+dependency access before running the Helm checks offline. The Rust example
+belongs to the portable storage crate.
+
+```sh
+cargo fetch --locked --manifest-path native/Cargo.toml
+```
+
+Use `helm-check resources` to inspect a rendered manifest, `helm-check storage`
+to compare current and target manifests, and `helm-check chart` to run the
+offline lint, render, storage transition, and restore guard checks. See the
+[sizing examples](SIZING.md#check-a-rendered-candidate),
+[rollout preflight](OPERATIONS.md#preflight-both-revisions), and
+[chart verification commands](../deploy/helm/forge-cache/README.md#offline-checks).
 
 ## Repository and native acceptance checks
 
@@ -105,7 +122,7 @@ partition vectors and expected owner copies.
 | --- | --- | --- |
 | Docker build context | `service-context` checks the static allowlist. `forge-verify context` reconstructs and compiles the service inputs in Linux CI. [Build context commands](BUILD_CONTEXT.md) | Preserve tracked-input coverage, COPY stage order, installed target selection and isolated offline compilation. |
 | Local image runtime | `service-image --self-test` exercises the mocked Docker sequence. `service-image IMAGE` checks a locally built image. `scripts/check-image.sh` supplies additional image checks used by the chart quick start. [Image smoke commands](IMAGE_SMOKE.md) | Keep offline negative fixtures and exercise an actual cached image, including ID and volume ownership, readiness, restart persistence, and bounded shutdown. |
-| Helm and owner preflight | `scripts/check-chart.py`, `deploy/helm/check-owner-resources.py`, `deploy/helm/check-owner-storage.py` and `deploy/helm/test_check_owner_resources.py`. PyYAML is used by the Helm checks and preflight. Callers include Linux CI, the chart README, sizing, operations and verification. | Preserve YAML interpretation and validation of rendered objects, quantity boundaries, maintenance transitions and rollback. Keep Helm as the renderer. Resolve parser and operator installation costs before switching the entrypoints. |
+| Helm and owner preflight | The Rust `helm-check` example provides `chart`, `resources`, and `storage`. The offline renderer is Helm 3. [Helm setup and examples](#offline-helm-checks) | Preserve YAML interpretation and validation of rendered objects, exact quantity boundaries, maintenance transitions, rollback, and store-file refusal. |
 | Bazel replay | [`bazel-evidence run`](../native/service/examples/bazel-evidence/README.md#live-replay) runs the single-owner, cluster, rolling restart, weighted growth and rebuild scenarios. Its Cargo example tests run the offline fixtures. | Keep independent output and execution-log expectations, topology and failure cases, fresh output bases and the pinned Bazel version. |
 | Bazel smoke | `native/examples/bazel-http`, `scripts/linux-smoke.sh` and `scripts/bazel-smoke.ps1`. The verification workflow runs Linux HTTP, Linux REAPI gRPC and Windows HTTP. | Rust owns both 5 MiB payload vectors and the test HTTP cache. Keep cold, warm and edited evidence, including digest-checked outputs and the Windows AC upload and read. |
 | Linux file-size fault | The [Rust pressure test](CLUSTER_PRESSURE.md) sets `RLIMIT_FSIZE` and ignores `SIGXFSZ` only in the disposable child process. | Both configured quota and file-size pressure must preserve the verified partial copies, refusal status and recovery. |
