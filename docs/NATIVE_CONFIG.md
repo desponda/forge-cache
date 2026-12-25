@@ -4,6 +4,15 @@ This reference covers environment variables read by the native Rust service and 
 
 [Static cluster edges](EDGE.md#static-edges) serve CAS directly from pinned owners. They accept the router read fallback, parallel and inventory settings. They require three acknowledgements by default. For two acknowledgements set both `FORGE_MIRROR_ACKS=2` and `FORGE_EDGE_REPAIR=1` on the edge and its authority. Store quotas apply at the owners and action authority only.
 
+## Quorum lab
+
+The [quorum router](QUORUM.md) uses a fixed file and three local metadata
+endpoints. Use `quorum-init CONFIG E1,E2,E3 P1,P2,P3 ...` once per
+configuration file. Start each router with `quorum-router CONFIG PORT`.
+Start with no owner or cluster environment overrides. The only
+acknowledgement policy is `FORGE_MIRROR_ACKS=3`. The metadata quotas
+are fixed separately from each owner's payload budget.
+
 ## Storage owner and router action store
 
 The owner opens its local CAS store. A cluster router opens a local action store and uses the three quotas below. Offline owner and cluster maintenance use the same quotas when opening stores. A frontend has no local store and rejects these quota variables if set.
@@ -97,7 +106,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
 
 ```json native-config-inventory
 {
-  "usageCommands": ["cluster-edge", "cluster-live-edge", "cluster-current", "grow-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
+  "usageCommands": ["quorum-init", "quorum-router", "cluster-edge", "cluster-live-edge", "cluster-current", "grow-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
   "variables": [
     { "name": "FORGE_MAX_BYTES", "role": "owner and cluster router local stores", "default": "1073741824 bytes", "accepted": "unsigned byte count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_OBJECTS", "role": "owner and cluster router local stores", "default": "65536", "accepted": "unsigned count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },

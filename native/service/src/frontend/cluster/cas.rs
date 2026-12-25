@@ -421,6 +421,18 @@ impl ContentAddressableStorage for Cluster {
             .iter()
             .map(parse)
             .collect::<Result<Vec<_>, _>>()?;
+        if let Some(catalog) = self.catalog() {
+            let missing = catalog.missing(&keys).await?;
+            let missing_blob_digests = r
+                .blob_digests
+                .into_iter()
+                .zip(keys)
+                .filter_map(|(d, k)| missing.contains(&k).then_some(d))
+                .collect();
+            return Ok(Response::new(api::FindMissingBlobsResponse {
+                missing_blob_digests,
+            }));
+        }
         let mut groups = self.groups();
         let target = self.destination();
         let mut moving = None;
@@ -479,6 +491,9 @@ impl ContentAddressableStorage for Cluster {
         let r = request.into_inner();
         scope(&r.instance_name, r.digest_function, r.requests.len())?;
         batch(r.requests.iter().filter_map(|item| item.digest.as_ref()))?;
+        if let Some(catalog) = self.catalog() {
+            catalog.ready().await?;
+        }
         let mut groups = self.groups();
         let mut staging = self.destination().map(|target| (target, target.groups()));
         let mut responses = Vec::with_capacity(r.requests.len());
@@ -542,6 +557,14 @@ impl ContentAddressableStorage for Cluster {
             self.update_groups(&r, groups, &mut responses, kind, None)
                 .await?;
         }
+        if let Some(catalog) = self.catalog() {
+            let accepted = responses
+                .iter()
+                .filter(|item| code(item.status.as_ref()) == Code::Ok)
+                .map(|item| parse(item.digest.as_ref().ok_or_else(malformed)?))
+                .collect::<Result<Vec<_>, _>>()?;
+            catalog.publish(&accepted).await?;
+        }
         Ok(Response::new(api::BatchUpdateBlobsResponse { responses }))
     }
 
@@ -552,12 +575,29 @@ impl ContentAddressableStorage for Cluster {
         let r = request.into_inner();
         scope(&r.instance_name, r.digest_function, r.digests.len())?;
         batch(r.digests.iter())?;
+        let unpublished = if let Some(catalog) = self.catalog() {
+            let requested = r
+                .digests
+                .iter()
+                .filter_map(|d| parse(d).ok())
+                .collect::<Vec<_>>();
+            Some(catalog.missing(&requested).await?)
+        } else {
+            None
+        };
         let mut groups: Vec<Vec<ReadJob>> = (0..self.shards.len()).map(|_| Vec::new()).collect();
         let mut outcomes = vec![Err(Code::NotFound); r.digests.len()];
         let mut aliases = Vec::new();
         let mut leaders = HashMap::new();
         for (i, d) in r.digests.iter().enumerate() {
             match parse(d) {
+                Ok(key)
+                    if unpublished
+                        .as_ref()
+                        .is_some_and(|absent| absent.contains(&key)) =>
+                {
+                    continue;
+                }
                 Ok(key) => {
                     let group = &mut groups[self.shard(&key.0)];
                     if self.waves.is_some() {

@@ -1,0 +1,151 @@
+//! Explicit static cluster profile. The same owners serve the bytes. A
+//! quorum receipt is the publication point for a whole object, and the
+//! only mutable action state is in the same replicated catalog.
+mod client;
+mod config;
+mod operations;
+mod record;
+mod wire;
+
+use super::{Authority, Cluster, Placement, layout, members::Members, rotation};
+use client::Client;
+use config::Config;
+use record::{USAGE_KEY, Usage};
+use sha2::{Digest, Sha256};
+use std::{error::Error, io, net::Ipv4Addr, path::Path, sync::Arc};
+use tokio::net::TcpListener;
+use tonic::Status;
+use wire::{Compare, Op, Txn};
+
+const CONFIG: &[u8] = b"/forge/v1/config";
+
+pub(super) struct Catalog {
+    client: Client,
+    config: Vec<u8>,
+    fingerprint: [u8; 32],
+}
+
+impl Catalog {
+    fn new(config: &Config) -> io::Result<Self> {
+        let client = Client::pinned(config.endpoints, config.cluster_id, config.member_ids);
+        let config = config.encode()?;
+        let fingerprint = Sha256::digest(&config).into();
+        Ok(Self {
+            client,
+            config,
+            fingerprint,
+        })
+    }
+
+    async fn initialize(&self) -> Result<(), Status> {
+        // If a process dies between the commit and the local sync, a
+        // repeat with identical ports and identities may recover the file.
+        // A different configuration can never take over a used namespace.
+        let init = Txn {
+            conditions: vec![Compare::missing(CONFIG), Compare::missing(USAGE_KEY)],
+            ops: vec![
+                Op::put(CONFIG.to_vec(), self.config.clone()),
+                Op::put(USAGE_KEY.to_vec(), Usage::default().encode()),
+            ],
+        };
+        self.client.transact(init).await?;
+        self.ready().await
+    }
+}
+
+impl Cluster {
+    pub(super) fn catalog(&self) -> Option<&Catalog> {
+        match &self.actions {
+            Authority::Quorum(catalog) => Some(catalog),
+            _ => None,
+        }
+    }
+}
+
+fn policy() -> Result<(), Box<dyn Error>> {
+    if crate::limit("FORGE_MIRROR_ACKS", 3)? != 3 {
+        return Err("quorum routers require three mirror acknowledgements".into());
+    }
+    for name in [
+        "FORGE_RETENTION",
+        "FORGE_TRACK_OWNERS",
+        "FORGE_SHARE_READS",
+        "FORGE_PREFILL_SOURCE",
+        "FORGE_MIN_FREE_BYTES",
+        "FORGE_INVENTORY_PORT",
+        "FORGE_EDGE_REPAIR",
+        "FORGE_REQUIRE_EXISTING_STORE",
+        "FORGE_CLUSTER_PARALLEL",
+        "FORGE_CLUSTER_READ_FALLBACK",
+    ] {
+        if std::env::var_os(name).is_some() {
+            return Err(format!("{name} is unsupported on quorum routers").into());
+        }
+    }
+    if crate::local_verification()? {
+        return Err("quorum routers do not support local verification".into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn init(
+    file: &str,
+    endpoints: &str,
+    groups: &[String],
+) -> Result<(), Box<dyn Error>> {
+    policy()?;
+    let path = Path::new(file);
+    match path.symlink_metadata() {
+        Ok(_) => return Err("catalog configuration already exists".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    let endpoints = layout(&[endpoints.to_owned()], 0)?[0];
+    let groups = layout(groups, 0)?;
+    Placement::initial(groups.len())?;
+    if groups.iter().flatten().any(|port| endpoints.contains(port)) {
+        return Err("catalog and owner ports must be distinct".into());
+    }
+    let (cluster_id, member_ids) = Client::discover(endpoints).await?;
+    let members = Members::discover(&groups).await?;
+    let config = Config {
+        cluster_id,
+        member_ids,
+        endpoints,
+        groups,
+        members,
+    };
+    Catalog::new(&config)?.initialize().await?;
+    config.save(path)?;
+    Ok(())
+}
+
+pub(crate) async fn run(file: &str, port: u16) -> Result<(), Box<dyn Error>> {
+    policy()?;
+    let config = Config::load(Path::new(file))?;
+    config.validate(port)?;
+    let shutdown = crate::shutdown::Shutdown::install()?;
+    let catalog = Catalog::new(&config)?;
+    catalog.client.check_membership().await?;
+    catalog.ready().await?;
+    let peers = config.members.connect(&config.groups)?;
+    let router = Cluster {
+        staging: None,
+        debt: None,
+        tolerate_one: false,
+        early_fallback: false,
+        local_verify: false,
+        proofs: Arc::default(),
+        waves: None,
+        rotation: Arc::new(rotation::Rotation::new(peers.len())),
+        metrics: None,
+        placement: Arc::new(Placement::initial(peers.len())?),
+        shards: Arc::new(peers),
+        actions: Authority::Quorum(Arc::new(catalog)),
+    };
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+    let addr = listener.local_addr()?;
+    config.validate(addr.port())?;
+    println!("{addr}");
+    crate::serve(shutdown, listener, router, Default::default(), None).await
+}

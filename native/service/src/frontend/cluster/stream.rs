@@ -439,6 +439,9 @@ impl ByteStream for Cluster {
         request: Request<ReadRequest>,
     ) -> Result<Response<BoxStream<ReadResponse>>, Status> {
         let range = validate_read(request.get_ref())?;
+        if let Some(catalog) = self.catalog() {
+            catalog.require(&[(range.key, range.size)]).await?;
+        }
         let permit = self.stream_permit().await?;
         let deadline = Instant::now() + OWNER_TIMEOUT;
         let budget = self.early_fallback.then_some(FIRST_FRAME_BUDGET);
@@ -478,6 +481,9 @@ impl ByteStream for Cluster {
             return Err(Status::invalid_argument("upload digest mismatch"));
         }
         let committed_size = bytes.len() as i64;
+        if let Some(catalog) = self.catalog() {
+            catalog.ready().await?;
+        }
         let payload = Arc::new(Upload {
             bytes,
             _transfer: permit,
@@ -502,6 +508,9 @@ impl ByteStream for Cluster {
         } else {
             self.write_upload(key, &name, &payload, None).await?;
         }
+        if let Some(catalog) = self.catalog() {
+            catalog.publish(&[(key, committed_size as u64)]).await?;
+        }
         Ok(Response::new(WriteResponse { committed_size }))
     }
 
@@ -511,6 +520,13 @@ impl ByteStream for Cluster {
     ) -> Result<Response<QueryWriteStatusResponse>, Status> {
         let request = request.into_inner();
         let (key, size) = resource(&request.resource_name, true)?;
+        if let Some(catalog) = self.catalog() {
+            catalog.require(&[(key, size)]).await?;
+            return Ok(Response::new(QueryWriteStatusResponse {
+                committed_size: size as i64,
+                complete: true,
+            }));
+        }
         let group = self.shard(&key);
         if let Some(target) = self.destination()
             && target.shard(&key) != group
