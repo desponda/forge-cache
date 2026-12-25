@@ -34,7 +34,7 @@ pub(super) struct Gate {
 impl Gate {
     pub(super) fn enter(self: &Arc<Self>) -> Option<Lease> {
         self.state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 (state < CLOSED - 1).then(|| state + 1)
             })
             .ok()?;

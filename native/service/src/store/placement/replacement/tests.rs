@@ -325,7 +325,11 @@ fn replacement_never_reuses_candidate_after_an_intervening_abort() {
     let first = intent();
     let second = ReplacementIntent {
         id: 2,
-        plan: ReplacementPlan { candidate: [77; 32], next: (NEXT.0, [78; 32]), ..first.plan },
+        plan: ReplacementPlan {
+            candidate: [77; 32],
+            next: (NEXT.0, [78; 32]),
+            ..first.plan
+        },
     };
     for attempt in [first, second] {
         store.begin_replacement(attempt).unwrap();
@@ -334,6 +338,10 @@ fn replacement_never_reuses_candidate_after_an_intervening_abort() {
     }
     drop(store);
     let mut store = Store::open_existing(&dir.0, 4096, 16, 16).unwrap();
-    assert!(store.begin_replacement(ReplacementIntent { id: 3, ..first }).is_err());
+    assert!(
+        store
+            .begin_replacement(ReplacementIntent { id: 3, ..first })
+            .is_err()
+    );
     assert!(store.replacement_state().unwrap().active.is_none());
 }

@@ -279,8 +279,12 @@ fn replacement_restore_can_reopen_before_or_after_the_predecessor_rename() {
         let dir = Dir::new();
         let old = members();
         let (mut store, intent, lease) = staged(&dir, &old);
-        store.abandon_replacement(intent, intent.plan.current).unwrap();
-        let handoff = store.resolve_abandoned_replacement(intent, intent.plan.current).unwrap();
+        store
+            .abandon_replacement(intent, intent.plan.current)
+            .unwrap();
+        let handoff = store
+            .resolve_abandoned_replacement(intent, intent.plan.current)
+            .unwrap();
         if renamed {
             old.publish(&dir.0, &BASE).unwrap();
         }
@@ -293,11 +297,17 @@ fn replacement_restore_can_reopen_before_or_after_the_predecessor_rename() {
         let recovered = reopen_authority(&mut store, &snapshot, &BASE, true, true).unwrap();
         if renamed {
             assert!(recovered.is_none());
-            assert_eq!(store.replacement_state().unwrap().last.unwrap().phase, ReplacementPhase::Aborted);
+            assert_eq!(
+                store.replacement_state().unwrap().last.unwrap().phase,
+                ReplacementPhase::Aborted
+            );
         } else {
             assert_eq!(recovered, Some(handoff));
         }
-        assert_eq!(store.placement_receipt().unwrap(), Some(intent.plan.current));
+        assert_eq!(
+            store.placement_receipt().unwrap(),
+            Some(intent.plan.current)
+        );
         assert_eq!(store.pending_repairs(None).unwrap(), [TICKET]);
     }
 }

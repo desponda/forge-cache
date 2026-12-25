@@ -149,7 +149,7 @@ async fn retirement_cancels_a_dial_left_by_a_canceled_request() {
     let (listener, frontend) = fixture().await;
     let address = listener.local_addr().unwrap();
     let (entered, started) = oneshot::channel();
-    let (released, dropped) = oneshot::channel();
+    let (released, dropped) = oneshot::channel::<()>();
     let gate = Arc::new(Semaphore::new(0));
     let dial_gate = gate.clone();
     let signals = std::sync::Mutex::new(Some((entered, released)));

@@ -211,6 +211,7 @@ mod tests {
     };
     use tokio::{net::TcpListener, task::JoinSet};
     use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::transport::Server;
 
     const MEMBERS: [Key; 3] = [[1; 32], [2; 32], [3; 32]];
     const CANDIDATE: Key = [4; 32];
