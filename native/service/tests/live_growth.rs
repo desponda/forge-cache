@@ -7,6 +7,8 @@
 #[allow(clippy::duplicate_mod)]
 #[path = "../../tests/support/cas_dir.rs"]
 mod cas_dir;
+#[path = "live_growth/crash_ledger.rs"]
+mod crash_ledger;
 #[path = "live_growth/edge_cancel.rs"]
 mod edge_cancel;
 #[path = "live_growth/edge_identity.rs"]
