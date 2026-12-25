@@ -31,6 +31,8 @@ struct Inner {
     max_files: usize,
     max_bytes: u64,
     usage: Mutex<Usage>,
+    #[cfg(test)]
+    files_created: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Clone)]
@@ -55,6 +57,8 @@ pub(crate) struct SpoolFile {
     _reservation: Reservation,
     len: u64,
     proofs: Vec<[u8; 32]>,
+    #[cfg(test)]
+    replay_reads: Mutex<(usize, usize)>,
 }
 
 pub(super) struct Reservation {
@@ -95,6 +99,8 @@ impl SpoolLease {
                 root,
                 max_files,
                 max_bytes,
+                #[cfg(test)]
+                files_created: std::sync::atomic::AtomicUsize::new(0),
                 usage: Mutex::new(Usage {
                     files: 0,
                     bytes: 0,
@@ -178,6 +184,13 @@ impl SpoolLease {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn files_created(&self) -> usize {
+        self.inner
+            .files_created
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(crate) fn create(&self, len: u64) -> io::Result<SpoolWriter> {
         self.reserve(len)?.create()
     }
@@ -187,6 +200,10 @@ impl Reservation {
     pub(super) fn create(self) -> io::Result<SpoolWriter> {
         let len = self.bytes;
         let file = temporary(&self.inner.root)?;
+        #[cfg(test)]
+        self.inner
+            .files_created
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(SpoolWriter {
             file,
             reservation: self,
@@ -254,6 +271,8 @@ impl SpoolWriter {
             len: reservation.bytes,
             _reservation: reservation,
             proofs: self.proofs,
+            #[cfg(test)]
+            replay_reads: Mutex::new((0, 0)),
         }))
     }
 }
@@ -281,6 +300,12 @@ impl SpoolFile {
             .get(index as usize)
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "missing spool proof"))?;
         let check = |bytes: &mut [u8]| -> io::Result<()> {
+            #[cfg(test)]
+            {
+                let mut work = self.replay_reads.lock().unwrap();
+                work.0 += 1;
+                work.1 += bytes.len();
+            }
             self.file.read_exact_at(bytes, start).map_err(|error| {
                 if error.kind() == ErrorKind::UnexpectedEof {
                     io::Error::new(
@@ -307,6 +332,12 @@ impl SpoolFile {
             buffer[..count].copy_from_slice(&block[skip..skip + count]);
         }
         Ok(count)
+    }
+
+    /// Logical positioned-read requests, including reads whose proof fails.
+    #[cfg(test)]
+    pub(crate) fn replay_reads(&self) -> (usize, usize) {
+        *self.replay_reads.lock().unwrap()
     }
 }
 

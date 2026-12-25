@@ -1,18 +1,20 @@
-//! Authenticate a full pinned read into bounded anonymous scratch.
+//! Authenticate a full pinned read before exposing any requested bytes.
 
 use super::{after_evidence, blob_name};
 use crate::{
     bytestream::FRAME,
     frontend::{
         Frontend, forward_until,
-        spool_lease::{SpoolFile, SpoolLease},
+        spool_lease::{Reservation, SpoolFile, SpoolLease},
     },
-    wire::google::bytestream::{ReadRequest, byte_stream_client::ByteStreamClient},
+    wire::google::bytestream::{ReadRequest, ReadResponse, byte_stream_client::ByteStreamClient},
 };
 use forge_service::store::LARGE_OBJECT_LIMIT;
-use std::{error::Error, fmt, future::Future, io, sync::Arc};
+use prost::bytes::Bytes;
+use sha2::{Digest, Sha256};
+use std::{error::Error, fmt, future::Future, io, ops::Range, sync::Arc};
 use tokio::{sync::OwnedSemaphorePermit, task::JoinHandle, time::Instant};
-use tonic::{Request, Response, Status};
+use tonic::{Request, Response, Status, Streaming};
 
 const MAX_FRAMES: usize = 16_384;
 
@@ -129,6 +131,109 @@ pub(in crate::frontend::cluster) async fn fetch(
     until: Instant,
     purpose: Purpose,
 ) -> Result<Arc<SpoolFile>, Status> {
+    check_source(peer, size)?;
+    // A background copy may wait for scratch, but never hold an owner
+    // channel or extend the transfer deadline to do so.
+    let reservation = match purpose {
+        Purpose::Foreground => lease.reserve(size),
+        Purpose::Growth => tokio::time::timeout_at(until, lease.reserve_background(size))
+            .await
+            .map_err(|_| scratch_timeout())?,
+    }
+    .map_err(scratch_error)?;
+    let mut input = ReplicaInput::open(peer, key, size, until).await?;
+    let mut writer = blocking(&transfer, until, move || {
+        reservation.create().map_err(scratch_error)
+    })
+    .await?;
+    while let Some((offset, data)) = input.next().await? {
+        writer = blocking(&transfer, until, move || {
+            writer.append(offset, &data).map_err(scratch_error)
+        })
+        .await?;
+    }
+    input.finish().await?;
+    blocking(&transfer, until, move || {
+        writer.seal(key).map_err(seal_error)
+    })
+    .await
+}
+
+pub(super) enum ReadPayload {
+    Spooled(Arc<SpoolFile>),
+    Buffered(Bytes),
+}
+
+const BUFFERED_LIMIT: u64 = 128 << 10;
+
+pub(super) async fn foreground(
+    peer: &Frontend,
+    key: [u8; 32],
+    size: u64,
+    lease: &SpoolLease,
+    transfer: Arc<OwnedSemaphorePermit>,
+    until: Instant,
+    range: Range<u64>,
+) -> Result<ReadPayload, Status> {
+    if range.start > range.end || range.end > size {
+        return Err(Status::out_of_range("read range exceeds object"));
+    }
+    let len = range.end - range.start;
+    if len > BUFFERED_LIMIT || len == size {
+        return fetch(peer, key, size, lease, transfer, until, Purpose::Foreground)
+            .await
+            .map(ReadPayload::Spooled);
+    }
+
+    check_source(peer, size)?;
+    // Charge the same slot and declared bytes as scratch before dispatch.
+    let reservation = lease.reserve(size).map_err(scratch_error)?;
+    let mut input = ReplicaInput::open(peer, key, size, until).await?;
+    let mut captured = Vec::new();
+    captured
+        .try_reserve_exact(len as usize)
+        .map_err(|_| scratch_error(io::ErrorKind::StorageFull.into()))?;
+    let mut hash = Sha256::new();
+    while let Some((offset, data)) = input.next().await? {
+        hash.update(&data);
+        let start = offset.max(range.start);
+        let end = input.offset.min(range.end);
+        if start < end {
+            captured.extend_from_slice(&data[(start - offset) as usize..(end - offset) as usize]);
+        }
+        // An already buffered stream can otherwise monopolize this task's worker.
+        if input.count.is_multiple_of(16) {
+            tokio::task::yield_now().await;
+        }
+    }
+    input.finish().await?;
+    if Instant::now() >= until {
+        return Err(scratch_timeout());
+    }
+    if <[u8; 32]>::from(hash.finalize()) != key {
+        return Err(Status::data_loss("invalid replica digest"));
+    }
+    debug_assert_eq!(captured.len(), len as usize);
+    Ok(ReadPayload::Buffered(Bytes::from_owner(BufferedRange {
+        captured,
+        _reservation: reservation,
+        _transfer: transfer,
+    })))
+}
+
+struct BufferedRange {
+    captured: Vec<u8>,
+    _reservation: Reservation,
+    _transfer: Arc<OwnedSemaphorePermit>,
+}
+
+impl AsRef<[u8]> for BufferedRange {
+    fn as_ref(&self) -> &[u8] {
+        &self.captured
+    }
+}
+
+fn check_source(peer: &Frontend, size: u64) -> Result<(), Status> {
     if peer.replica.is_none() {
         return Err(Status::failed_precondition(
             "spooled reads require a pinned owner",
@@ -139,72 +244,80 @@ pub(in crate::frontend::cluster) async fn fetch(
             "spooled read exceeds the object limit",
         ));
     }
-    // A background copy may wait for scratch, but never hold an owner
-    // channel or extend the transfer deadline to do so.
-    let reservation = match purpose {
-        Purpose::Foreground => lease.reserve(size),
-        Purpose::Growth => tokio::time::timeout_at(until, lease.reserve_background(size))
-            .await
-            .map_err(|_| scratch_timeout())?,
-    }
-    .map_err(scratch_error)?;
-    let channel = peer.request_channel(&peer.read_bodies, "owner read queue full")?;
-    let mut client = ByteStreamClient::new(channel)
-        .max_encoding_message_size(256)
-        .max_decoding_message_size(FRAME + 16);
-    let mut request = Request::new(ReadRequest {
-        resource_name: blob_name(key, size),
-        read_offset: 0,
-        read_limit: 0,
-    });
-    request.set_timeout(until.saturating_duration_since(Instant::now()));
-    let reply = owner_wait(until, client.read(request)).await?;
-    if reply.metadata().contains_key("grpc-status") {
-        return Err(Status::data_loss(
-            "replica returned an early terminal status",
-        ));
-    }
-    let mut input = reply.into_inner();
+    Ok(())
+}
 
-    let mut writer = blocking(&transfer, until, move || {
-        reservation.create().map_err(scratch_error)
-    })
-    .await?;
-    let mut offset = 0;
-    let mut count = 0;
-    loop {
-        let next = owner_wait(until, input.message()).await;
-        let Some(frame) = (if count == 0 {
+struct ReplicaInput {
+    stream: Streaming<ReadResponse>,
+    size: u64,
+    offset: u64,
+    count: usize,
+    until: Instant,
+}
+
+impl ReplicaInput {
+    async fn open(
+        peer: &Frontend,
+        key: [u8; 32],
+        size: u64,
+        until: Instant,
+    ) -> Result<Self, Status> {
+        let channel = peer.request_channel(&peer.read_bodies, "owner read queue full")?;
+        let mut client = ByteStreamClient::new(channel)
+            .max_encoding_message_size(256)
+            .max_decoding_message_size(FRAME + 16);
+        let mut request = Request::new(ReadRequest {
+            resource_name: blob_name(key, size),
+            read_offset: 0,
+            read_limit: 0,
+        });
+        request.set_timeout(until.saturating_duration_since(Instant::now()));
+        let reply = owner_wait(until, client.read(request)).await?;
+        if reply.metadata().contains_key("grpc-status") {
+            return Err(Status::data_loss(
+                "replica returned an early terminal status",
+            ));
+        }
+        Ok(Self {
+            stream: reply.into_inner(),
+            size,
+            offset: 0,
+            count: 0,
+            until,
+        })
+    }
+
+    async fn next(&mut self) -> Result<Option<(u64, Bytes)>, Status> {
+        let next = owner_wait(self.until, self.stream.message()).await;
+        let Some(frame) = (if self.count == 0 {
             next?
         } else {
             next.map_err(after_evidence)?
         }) else {
-            break;
+            return Ok(None);
         };
-        count += 1;
-        let end = frame_end(count, offset, frame.data.len(), size)?;
-        writer = blocking(&transfer, until, move || {
-            writer.append(offset, &frame.data).map_err(scratch_error)
-        })
-        .await?;
-        offset = end;
+        let offset = self.offset;
+        self.count += 1;
+        self.offset = frame_end(self.count, offset, frame.data.len(), self.size)?;
+        Ok(Some((offset, frame.data)))
     }
-    let trailers = owner_wait(until, input.trailers())
-        .await
-        .map_err(after_evidence)?;
-    let trailers = trailers.ok_or_else(|| Status::data_loss("missing replica terminal status"))?;
-    let statuses = trailers.get_all("grpc-status");
-    let mut statuses = statuses.iter();
-    if statuses.next().map(|value| value.as_encoded_bytes()) != Some(b"0".as_slice())
-        || statuses.next().is_some()
-        || offset != size
-    {
-        return Err(Status::data_loss("invalid replica completion"));
+
+    async fn finish(&mut self) -> Result<(), Status> {
+        let trailers = owner_wait(self.until, self.stream.trailers())
+            .await
+            .map_err(after_evidence)?;
+        let trailers =
+            trailers.ok_or_else(|| Status::data_loss("missing replica terminal status"))?;
+        let statuses = trailers.get_all("grpc-status");
+        let mut statuses = statuses.iter();
+        if statuses.next().map(|value| value.as_encoded_bytes()) != Some(b"0".as_slice())
+            || statuses.next().is_some()
+            || self.offset != self.size
+        {
+            return Err(Status::data_loss("invalid replica completion"));
+        }
+        Ok(())
     }
-    blocking(&transfer, until, move || {
-        writer.seal(key).map_err(seal_error)
-    })
-    .await
 }
 
 #[cfg(test)]

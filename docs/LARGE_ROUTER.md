@@ -52,8 +52,10 @@ Recheck the scratch mount, available space, inodes, and permissions before
 reopening. [Owner scratch and quota details](LARGE_OBJECTS.md#capacity-and-transfer-cost)
 
 The optional [router RAM cache](ROUTER_RAM.md) admits verified objects of
-up to 4 MiB. Reads above 16 MiB use the bounded scratch replay from the
-assigned triple even when RAM caching is enabled.
+up to 4 MiB. Reads above 16 MiB verify the full response from a pinned
+owner even when RAM caching is enabled. A partial response of at most
+128 KiB is buffered for that request. Wider responses use verified
+scratch replay.
 
 ## Inspect the indexes
 
@@ -92,6 +94,43 @@ cutover the newly assigned triple serves it. Call `QueryWriteStatus`
 through the authority with the original `uploads/<id>/blobs/<sha256>/<size>` resource. If completion is
 absent, replay the same immutable payload from offset zero. For an
 interrupted read, discard the incomplete response and issue a fresh read.
+
+## Account for routed range reads
+
+For each large range attempt, the authority requests offset zero and
+unlimited length from a pinned owner. That owner's streamed
+response authenticates the whole object and then rereads every delivered
+extent. A unique-extent 128 MiB object therefore incurs 128 MiB of owner
+payload reads for authentication and another 128 MiB for delivery. The
+authority receives 128 MiB of payload and checks the exact size and
+digest. On the scratch path it writes the full payload, seals the file
+after successful owner trailers, and reads each intersecting 64 KiB
+proof block to serve the requested range. A short final block reads
+through EOF.
+
+Before range buffering, aligned first and last 128 KiB slices of a
+128 MiB object each read two proof blocks, or 131,072 bytes, from scratch. Shifting the head and tail
+ranges inward by 17 bytes, as in `large-range-cost routing`, touches three
+blocks and reads 196,608 bytes. These are logical payload bytes and
+positioned-read requests. The process counters also include unrelated
+process I/O and provide no device write count.
+
+The buffered path retains at most 128 KiB per admitted partial read
+while hashing the whole incoming owner stream. Each attempt captures its
+own bytes. The router sends successful response headers only after the
+exact length, whole-object digest, and terminal owner status agree.
+The same two-slot budget, declared-size reservation, and deadlines apply.
+Buffered payload totals at most 256 KiB across both slots, plus transport
+buffers and allocator overhead. Response slices keep their charges until
+the transport drops them.
+
+For either unaligned slice, the buffer removes 134,217,728 bytes of
+scratch writes and 196,608 bytes of scratch reads per successful attempt.
+The modeled savings total 134,414,336 logical scratch bytes, or
+134,348,800 bytes for an aligned slice. Owner verification and full
+payload transfer still apply. These figures describe logical application
+I/O. Process I/O, first-byte latency, and physical storage cost require
+separate measurements.
 
 ## Reopen and verify
 

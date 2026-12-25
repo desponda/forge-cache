@@ -130,10 +130,12 @@ worker before it starts. A worker already waiting on the store read lock
 keeps both charges until it acquires the lock and exits on cancellation.
 Once scanning, it checks caller interest during the manifest walk, before
 each extent run, and before hashing each occurrence of a repeated extent.
-An interrupted scan yields no reader. After verification, the response
-keeps the transfer permit and revalidates each delivered chunk. A
-cancelled or expired body aborts a queued chunk read. Running positional
-I/O keeps its charge until it returns.
+An interrupted scan yields no reader. For ranges through 128 KiB, the
+owner retains the requested slice from that scan. Its transfer permit
+follows the response and the last slice that shares the captured bytes.
+Larger responses keep the transfer permit and revalidate delivered
+chunks. A cancelled or expired body aborts a queued chunk read. Running
+positional I/O keeps its charge until it returns.
 
 The large router fetches a complete copy into one bounded scratch
 reservation and checks the digest, length and successful terminal owner

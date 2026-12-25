@@ -17,6 +17,7 @@ const MAX_SIZE: u64 = LARGE_OBJECT_LIMIT as u64;
 const MIN_CHUNK: usize = 16 << 10;
 const MAX_CHUNK: usize = 256 << 10;
 const MAX_PARTS: usize = LARGE_OBJECT_LIMIT / MIN_CHUNK;
+pub const LARGE_READ_BUFFER_LIMIT: usize = 128 << 10;
 
 /// A verified slice of an append-only object. The segment lease excludes
 /// extent reuse and retains the writer lock through the last read.
@@ -49,6 +50,64 @@ impl Store {
         range: Range<usize>,
         live: impl Fn() -> bool,
     ) -> io::Result<Option<LargeRead>> {
+        let Some((reader, locations)) =
+            self.authenticate_large_read(key, size, &range, live, |_| {})?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(LargeRead {
+            reader,
+            locations,
+            next: 0,
+            offset: 0,
+            range,
+        }))
+    }
+
+    /// Capture a small range from the bytes used for full authentication.
+    /// The result remains private until the entire manifest and digest pass.
+    pub fn large_read_buffered_while(
+        &self,
+        key: Key,
+        size: u64,
+        range: Range<usize>,
+        live: impl Fn() -> bool,
+    ) -> io::Result<Option<Vec<u8>>> {
+        if range.len() > LARGE_READ_BUFFER_LIMIT {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "large read buffer limit exceeded",
+            ));
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(range.len()).map_err(Error::other)?;
+        let mut offset = 0;
+        let authenticated = self.authenticate_large_read(key, size, &range, live, |part| {
+            let end = offset + part.len();
+            let start = offset.max(range.start);
+            let stop = end.min(range.end);
+            if start < stop {
+                bytes.extend_from_slice(&part[start - offset..stop - offset]);
+            }
+            offset = end;
+        })?;
+        if authenticated.is_none() {
+            return Ok(None);
+        }
+        if bytes.len() != range.len() {
+            return Err(corrupt());
+        }
+        Ok(Some(bytes))
+    }
+
+    fn authenticate_large_read(
+        &self,
+        key: Key,
+        size: u64,
+        range: &Range<usize>,
+        live: impl Fn() -> bool,
+        mut capture: impl FnMut(&[u8]),
+    ) -> io::Result<Option<(SegmentReader, Vec<Location>)>> {
         if !(MIN_SIZE..=MAX_SIZE).contains(&size)
             || range.start > range.end
             || range.end as u64 > size
@@ -93,20 +152,16 @@ impl Store {
             }
             for _ in run {
                 check()?;
-                whole.update(&data[..len]);
+                let part = &data[..len];
+                whole.update(part);
+                capture(part);
             }
         }
         check()?;
         if Key::from(whole.finalize()) != key {
             return Err(corrupt());
         }
-        Ok(Some(LargeRead {
-            reader,
-            locations,
-            next: 0,
-            offset: 0,
-            range,
-        }))
+        Ok(Some((reader, locations)))
     }
 
     fn large_locations(
@@ -344,6 +399,89 @@ mod tests {
         let mut eof = fixture.range(SIZE..SIZE).unwrap().unwrap();
         assert!(eof.next_chunk().unwrap().is_none());
         assert!(eof.next_chunk().unwrap().is_none());
+    }
+
+    #[test]
+    fn buffered_large_ranges_authenticate_once_and_copy_only_the_requested_bytes() {
+        let fixture = Fixture::new();
+        let head = prefix();
+        let cases = [
+            (0..1, head[..1].to_vec()),
+            (SIZE - 1..SIZE, TAIL[TAIL.len() - 1..].to_vec()),
+            (SIZE..SIZE, Vec::new()),
+            (
+                0..LARGE_READ_BUFFER_LIMIT,
+                [head.as_slice(), &vec![7; LARGE_READ_BUFFER_LIMIT - EARLY]].concat(),
+            ),
+            (
+                SIZE - LARGE_READ_BUFFER_LIMIT..SIZE,
+                [&vec![8; LARGE_READ_BUFFER_LIMIT - TAIL.len()][..], &TAIL].concat(),
+            ),
+            (EARLY - 5..EARLY + 7, [&head[EARLY - 5..], &[7; 7]].concat()),
+            (
+                EARLY + MAX_CHUNK - 5..EARLY + MAX_CHUNK + LARGE_READ_BUFFER_LIMIT - 5,
+                vec![7; LARGE_READ_BUFFER_LIMIT],
+            ),
+        ];
+        for (range, expected) in cases {
+            read_cost::take();
+            let result =
+                fixture
+                    .store
+                    .large_read_buffered_while(fixture.key, SIZE as u64, range, || true);
+            assert_eq!(result.unwrap().unwrap(), expected);
+            assert_eq!(
+                read_cost::take(),
+                (4, EARLY + 2 * MAX_CHUNK + TAIL.len()),
+                "buffering must avoid the delivery reread"
+            );
+        }
+
+        let wider = 0..LARGE_READ_BUFFER_LIMIT + 1;
+        assert_eq!(
+            fixture
+                .store
+                .large_read_buffered_while(fixture.key, SIZE as u64, wider.clone(), || true)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(read_cost::take(), (0, 0));
+        let mut streamed = fixture.range(wider.clone()).unwrap().unwrap();
+        assert_eq!(read_cost::take(), (4, EARLY + 2 * MAX_CHUNK + TAIL.len()));
+        assert_eq!(streamed.next_chunk().unwrap().unwrap(), head);
+        assert_eq!(
+            streamed.next_chunk().unwrap().unwrap(),
+            vec![7; wider.len() - EARLY]
+        );
+        assert!(streamed.next_chunk().unwrap().is_none());
+        assert_eq!(read_cost::take(), (2, EARLY + MAX_CHUNK));
+
+        let mut full = fixture.range(0..SIZE).unwrap().unwrap();
+        assert_eq!(read_cost::take(), (4, EARLY + 2 * MAX_CHUNK + TAIL.len()));
+        assert_eq!(full.next_chunk().unwrap().unwrap(), head);
+        for _ in 0..REPEATS {
+            let chunk = full.next_chunk().unwrap().unwrap();
+            assert_eq!(chunk.len(), MAX_CHUNK);
+            assert!(chunk.iter().all(|&byte| byte == 7));
+        }
+        assert_eq!(full.next_chunk().unwrap().unwrap(), vec![8; MAX_CHUNK]);
+        assert_eq!(full.next_chunk().unwrap().unwrap(), TAIL);
+        assert!(full.next_chunk().unwrap().is_none());
+        assert_eq!(read_cost::take(), (REPEATS + 3, SIZE));
+    }
+
+    #[test]
+    fn buffered_large_range_rejects_corruption_outside_its_slice() {
+        let fixture = Fixture::new();
+        fixture.overwrite(3, 0);
+        read_cost::take();
+        let error = fixture
+            .store
+            .large_read_buffered_while(fixture.key, SIZE as u64, 0..1, || true)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(read_cost::take(), (4, EARLY + 2 * MAX_CHUNK + TAIL.len()));
     }
 
     #[test]

@@ -111,7 +111,7 @@ mod range_tests;
 mod retention;
 mod retention_metrics;
 pub use debt::{RepairCount, RepairReader, RepairSnapshot};
-pub use large_read::LargeRead;
+pub use large_read::{LARGE_READ_BUFFER_LIMIT, LargeRead};
 pub use presence::PresenceIndex;
 mod space;
 pub use retention::{RetainingStore, RetentionPolicy, RetentionResult};

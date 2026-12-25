@@ -1,7 +1,7 @@
 //! Dedicated owner reads. Only one blocking chunk request may be in
 //! flight for a stream, even when the peer stops granting HTTP/2 credit.
 use super::{Cache, FRAME, ReadResponse, storage_error, timed};
-use forge_service::store::LargeRead;
+use forge_service::store::{LARGE_READ_BUFFER_LIMIT, LargeRead};
 use prost::bytes::Bytes;
 use std::{
     io,
@@ -76,22 +76,52 @@ pub(super) async fn read(
         if let Some(verifying) = verifying {
             let _ = verifying.send(());
         }
-        let reader = db
-            .large_read_while(key, size, range, || !caller.is_closed())
-            .map_err(storage_error)?
-            .ok_or_else(|| Status::not_found("missing blob"))?;
-        Ok((reader, Arc::new(permit)))
+        let permit = Arc::new(permit);
+        let live = || !caller.is_closed();
+        let (state, data) = if range.len() <= LARGE_READ_BUFFER_LIMIT {
+            let bytes = db
+                .large_read_buffered_while(key, size, range, live)
+                .map_err(storage_error)?
+                .ok_or_else(|| Status::not_found("missing blob"))?;
+            (
+                State::Done,
+                Bytes::from_owner(BufferedRange {
+                    bytes,
+                    _permit: permit.clone(),
+                }),
+            )
+        } else {
+            let reader = db
+                .large_read_while(key, size, range, live)
+                .map_err(storage_error)?
+                .ok_or_else(|| Status::not_found("missing blob"))?;
+            (State::Ready(reader), Bytes::new())
+        };
+        Ok((state, data, permit))
     })?);
-    let (read, permit) = (&mut worker.0)
+    let (state, data, permit) = (&mut worker.0)
         .await
         .map_err(|_| Status::internal("storage worker failed"))??;
     let frames = Frames {
-        state: State::Ready(read),
-        data: Bytes::new(),
+        state,
+        data,
         permit: permit.clone(),
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     Ok(Response::new(timed(Box::pin(frames), permit, deadline)))
+}
+
+// Retained slices may outlive their response stream. Keep the transfer
+// charged until the last descendant releases the backing allocation.
+struct BufferedRange {
+    bytes: Vec<u8>,
+    _permit: Arc<OwnedSemaphorePermit>,
+}
+
+impl AsRef<[u8]> for BufferedRange {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 enum State {
