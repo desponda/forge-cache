@@ -30,7 +30,7 @@ async fn bounded<T>(future: impl Future<Output = Reply<T>>) -> Reply<T> {
 }
 
 pub(super) async fn connect(port: u16) -> Result<Channel> {
-    async fn verified(port: u16) -> Result<Channel> {
+    async fn connect_and_probe(port: u16) -> Result<Channel> {
         let endpoint =
             Endpoint::from_shared(format!("http://127.0.0.1:{port}"))?.connect_timeout(CONNECT);
         let channel = tokio::time::timeout(CONNECT, endpoint.connect()).await??;
@@ -53,7 +53,7 @@ pub(super) async fn connect(port: u16) -> Result<Channel> {
         }
         Ok(channel)
     }
-    verified(port)
+    connect_and_probe(port)
         .await
         .map_err(|error| format!("router {port} capabilities: {error}").into())
 }
@@ -64,10 +64,9 @@ fn cas(channel: Channel) -> Cas {
         .max_encoding_message_size(MAX_MESSAGE)
 }
 
-pub(super) async fn fresh(channel: Channel, blobs: &[Blob]) -> Result<()> {
+pub(super) async fn require_routed_missing(channel: Channel, blobs: &[Blob]) -> Result<()> {
     let mut client = cas(channel);
     for batch in blobs.chunks(64) {
-        let expected: HashSet<_> = batch.iter().map(|blob| blob.digest.hash.as_str()).collect();
         let reply = bounded(
             client.find_missing_blobs(request(api::FindMissingBlobsRequest {
                 digest_function: SHA256,
@@ -77,18 +76,25 @@ pub(super) async fn fresh(channel: Channel, blobs: &[Blob]) -> Result<()> {
         )
         .await?
         .into_inner();
-        let absent = reply.missing_blob_digests;
-        let seen: HashSet<_> = absent.iter().map(|digest| digest.hash.as_str()).collect();
-        if absent.len() != batch.len()
-            || seen != expected
-            || absent
-                .iter()
-                .any(|digest| digest.size_bytes != super::BYTES as i64)
-        {
-            return Err(
-                "fixture keys must be fresh on both routers (or the reply is malformed)".into(),
-            );
-        }
+        check_missing_set(batch, &reply.missing_blob_digests)?;
+    }
+    Ok(())
+}
+
+fn check_missing_set(blobs: &[Blob], missing: &[api::Digest]) -> Result<()> {
+    let expected: HashSet<_> = blobs
+        .iter()
+        .map(|blob| (&blob.digest.hash, blob.digest.size_bytes))
+        .collect();
+    let observed: HashSet<_> = missing
+        .iter()
+        .map(|digest| (&digest.hash, digest.size_bytes))
+        .collect();
+    if missing.len() != blobs.len() || observed != expected {
+        return Err(
+            "routed FindMissingBlobs did not list every requested digest and size exactly once"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -246,6 +252,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn routed_preflight_requires_all_exact_missing_digests() {
+        let blobs = [Blob::new(42), Blob::new(43)];
+        let [first, second] = blobs.each_ref().map(|blob| blob.digest.clone());
+        assert!(check_missing_set(&blobs, &[second.clone(), first.clone()]).is_ok());
+        let mut wrong_size = second.clone();
+        wrong_size.size_bytes += 1;
+        for reply in [
+            vec![first.clone()],
+            vec![first.clone(), first.clone()],
+            vec![first.clone(), wrong_size],
+            vec![first.clone(), Blob::new(44).digest],
+            vec![first.clone(), second, first],
+        ] {
+            assert!(check_missing_set(&blobs, &reply).is_err());
+        }
+    }
+
+    #[test]
     fn unordered_partial_results_keep_only_exact_acknowledgements() {
         let a = Blob::new(42);
         let b = Blob::new(43);
@@ -293,6 +317,23 @@ mod tests {
             Some(vec![Code::Ok])
         );
         assert!(check_read(read(b.data.into()), &[&a]).fatal.is_some());
+        let missing = |data| api::BatchReadBlobsResponse {
+            responses: vec![api::batch_read_blobs_response::Response {
+                digest: Some(a.digest.clone()),
+                data,
+                compressor: 0,
+                status: Some(rpc::Status {
+                    code: Code::NotFound as i32,
+                    ..Default::default()
+                }),
+            }],
+        };
+        let negative = check_read(missing(Default::default()), &[&a]);
+        assert_eq!(negative.items, Some(vec![Code::NotFound]));
+        assert_eq!(negative.fatal, Some("acknowledged item was not readable"));
+        let leaked = check_read(missing(a.data.clone().into()), &[&a]);
+        assert!(leaked.items.is_none());
+        assert_eq!(leaked.fatal, Some("wrong bytes or encoding in read reply"));
         assert!(
             failed(Status::unavailable(WRONG_MEMBER), true)
                 .fatal
