@@ -322,12 +322,54 @@ fn open_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
 }
 
 fn open_local_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
-    Ok(Store::open(
+    open_local_store_mode(dir, false)
+}
+
+fn open_local_store_mode(
+    dir: &str,
+    require_existing: bool,
+) -> Result<Store, Box<dyn std::error::Error>> {
+    let open = if require_existing {
+        Store::open_existing
+    } else {
+        Store::open
+    };
+    Ok(open(
         Path::new(dir),
         limit("FORGE_MAX_BYTES", 1 << 30)?,
         limit("FORGE_MAX_OBJECTS", 65536)?,
         limit("FORGE_MAX_PARTS", 262144)?,
     )?)
+}
+
+fn require_existing_store() -> Result<bool, Box<dyn std::error::Error>> {
+    match std::env::var_os("FORGE_REQUIRE_EXISTING_STORE").as_deref() {
+        None => Ok(false),
+        Some(value) if value == "0" => Ok(false),
+        Some(value) if value == "1" => Ok(true),
+        _ => Err("FORGE_REQUIRE_EXISTING_STORE must be 0 or 1".into()),
+    }
+}
+
+fn open_serving_owner(
+    dir: &str,
+    require_existing: bool,
+) -> Result<Store, Box<dyn std::error::Error>> {
+    if !require_existing {
+        return open_store(dir);
+    }
+    for name in ["placement.v1", "members.v1"] {
+        match Path::new(dir).join(name).symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => return Err("use cluster mode for an action directory".into()),
+        }
+    }
+    let store = open_local_store_mode(dir, true)?;
+    if store.placement_receipt()?.is_some() {
+        return Err("use cluster mode for an action directory".into());
+    }
+    Ok(store)
 }
 
 fn existing_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
@@ -539,6 +581,7 @@ async fn serve_owner(
     #[cfg(not(feature = "guest-lab"))]
     debug_assert!(!guest_owner);
     use startup::Phase;
+    let require_existing = require_existing_store()?;
     let mut startup =
         startup::Phases::new(std::env::var_os("FORGE_OWNER_STARTUP_PHASES").as_deref())?;
     let mut shutdown = shutdown::Shutdown::install()?;
@@ -572,13 +615,20 @@ async fn serve_owner(
     };
     let min_free_bytes = limit("FORGE_MIN_FREE_BYTES", 0)
         .map_err(|_| "FORGE_MIN_FREE_BYTES must be an unsigned byte count")?;
-    let mut store = startup.measure(Phase::VolumeOpen, || open_store(dir))?;
+    let mut store = startup.measure(Phase::VolumeOpen, || {
+        open_serving_owner(dir, require_existing)
+    })?;
     store.set_min_free_bytes(min_free_bytes);
     let replica = if policy.is_none() {
         Some(startup.measure(Phase::Identity, || {
-            store
-                .ensure_member_id()
-                .map(|id| incoming::member_header(&id))
+            let id = if require_existing {
+                store
+                    .member_id()?
+                    .ok_or("missing existing owner member identity")?
+            } else {
+                store.ensure_member_id()?
+            };
+            Ok::<_, Box<dyn std::error::Error>>(incoming::member_header(&id))
         })?)
     } else {
         None
