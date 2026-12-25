@@ -43,7 +43,12 @@ struct Blob {
 
 impl Blob {
     fn new() -> Self {
-        let bytes: Vec<_> = (0..SIZE).map(|i| (i ^ (i >> 9)) as u8).collect();
+        Self::with_last_byte(0)
+    }
+
+    fn with_last_byte(mask: u8) -> Self {
+        let mut bytes: Vec<_> = (0..SIZE).map(|i| (i ^ (i >> 9)) as u8).collect();
+        bytes[SIZE - 1] ^= mask;
         let hash = format!("{:x}", Sha256::digest(&bytes));
         Self {
             digest: Digest {
@@ -75,6 +80,12 @@ struct Calls {
     write_bytes: AtomicUsize,
     returned: AtomicBool,
     stored: AtomicBool,
+    followup: OnceLock<FollowupOwner>,
+}
+
+struct FollowupOwner {
+    blob: Arc<Blob>,
+    unavailable: bool,
 }
 
 #[derive(Clone)]
@@ -94,15 +105,26 @@ impl Owner {
     }
 
     fn online(&self) -> Result<(), Status> {
-        if self.member == 2 && !self.calls.returned.load(Relaxed) {
+        let unavailable = self.calls.followup.get().map_or_else(
+            || self.member == 2 && !self.calls.returned.load(Relaxed),
+            |followup| followup.unavailable,
+        );
+        if unavailable {
             self.calls.refusals.fetch_add(1, Relaxed);
-            return Err(Status::unavailable("third fixture owner is offline"));
+            return Err(Status::unavailable("fixture owner is offline"));
         }
         Ok(())
     }
 
+    fn blob(&self) -> &Arc<Blob> {
+        self.calls
+            .followup
+            .get()
+            .map_or(&self.blob, |followup| &followup.blob)
+    }
+
     fn has_blob(&self) -> bool {
-        self.member != 2 || self.calls.stored.load(Relaxed)
+        self.calls.followup.get().is_some() || self.member != 2 || self.calls.stored.load(Relaxed)
     }
 }
 
@@ -130,9 +152,10 @@ impl ContentAddressableStorage for Owner {
         self.calls.probes.fetch_add(1, Relaxed);
         self.available(&request)?;
         let digests = request.into_inner().blob_digests;
+        let blob = self.blob();
         if digests.len() != 1
-            || digests[0].hash != self.blob.digest.hash
-            || digests[0].size_bytes != self.blob.digest.size_bytes
+            || digests[0].hash != blob.digest.hash
+            || digests[0].size_bytes != blob.digest.size_bytes
         {
             return Err(Status::invalid_argument(
                 "unexpected fixture presence probe",
@@ -151,26 +174,24 @@ impl ByteStream for Owner {
         request: Request<ReadRequest>,
     ) -> Result<Response<tonic::codegen::BoxStream<ReadResponse>>, Status> {
         self.calls.reads.fetch_add(1, Relaxed);
-        self.available(&request)?;
-        let request = request.into_inner();
-        if request.resource_name != self.blob.name
-            || request.read_offset != 0
-            || request.read_limit != 0
-        {
+        let read = request.get_ref();
+        let blob = self.blob().clone();
+        if read.resource_name != blob.name || read.read_offset != 0 || read.read_limit != 0 {
             return Err(Status::invalid_argument("expected whole fixture blob"));
         }
+        self.available(&request)?;
         if !self.has_blob() {
             self.calls.misses.fetch_add(1, Relaxed);
             return Err(Status::not_found("returning fixture owner needs the blob"));
         }
-        let owner = self.clone();
+        let calls = self.calls.clone();
         let frames = (0..=SIZE).step_by(FRAME).filter_map(move |start| {
             if start == SIZE {
-                owner.calls.completed_reads.fetch_add(1, Relaxed);
+                calls.completed_reads.fetch_add(1, Relaxed);
                 return None;
             }
-            let data = &owner.blob.bytes[start..start + FRAME];
-            owner.calls.bytes.fetch_add(data.len(), Relaxed);
+            let data = &blob.bytes[start..start + FRAME];
+            calls.bytes.fetch_add(data.len(), Relaxed);
             Some(Ok(ReadResponse {
                 data: data.to_vec().into(),
             }))
@@ -189,7 +210,7 @@ impl ByteStream for Owner {
             .strip_prefix("uploads/")
             .and_then(|tail| tail.split_once('/'))
             .map_or(name.as_str(), |(_, blob)| blob);
-        if suffix != self.blob.name {
+        if suffix != self.blob().name {
             return Err(Status::invalid_argument("unexpected fixture status probe"));
         }
         if !self.has_blob() {
@@ -212,12 +233,13 @@ impl ByteStream for Owner {
                 "fixture owner already has the blob",
             ));
         }
-        let name = format!("uploads/repair/{}", self.blob.name);
+        let blob = self.blob();
+        let name = format!("uploads/repair/{}", blob.name);
         let mut body = request.into_inner();
         let mut received = 0;
         let mut finished = false;
         while let Some(frame) = body.message().await? {
-            let expected = &self.blob.bytes[received..];
+            let expected = &blob.bytes[received..];
             if finished
                 || frame.write_offset != received as i64
                 || (frame.resource_name != name
@@ -340,15 +362,30 @@ impl RecoveryWitness {
 struct Ledger {
     fixture: MetadataFixture,
     // Bootstrap at revision 1, add one receipt and ticket at revision 2,
-    // and retire only that ticket and decrement debt at revision 3.
+    // and retire that ticket at revision 3. The follow-up may publish a
+    // distinct receipt and ticket at revision 4 after the empty scan.
     revision: AtomicI64,
     unexpected: AtomicUsize,
     fingerprint: [u8; 32],
-    object: Vec<u8>,
-    ticket: Vec<u8>,
+    first: BlobKeys,
+    followup: OnceLock<BlobKeys>,
     gates: mpsc::Sender<oneshot::Sender<()>>,
     recovery: OnceLock<RecoveryWitness>,
     polled_empty: Notify,
+}
+
+struct BlobKeys {
+    object: Vec<u8>,
+    ticket: Vec<u8>,
+}
+
+impl BlobKeys {
+    fn new(blob: &Blob) -> Self {
+        Self {
+            object: blob.key(b"/forge/v1/b/"),
+            ticket: blob.key(b"/forge/v1/d/"),
+        }
+    }
 }
 
 fn retirement(ledger: &Ledger) -> Transaction {
@@ -366,13 +403,13 @@ fn retirement(ledger: &Ledger) -> Transaction {
             ledger.fixture.bootstrap.comparisons[0].clone(),
             modified(CONFIG, 1),
             modified(DEBT, 2),
-            modified(&ledger.ticket, 2),
+            modified(&ledger.first.ticket, 2),
         ],
         success: vec![
             Mutation {
                 put: None,
                 delete: Some(ExactKey {
-                    key: ledger.ticket.clone(),
+                    key: ledger.first.ticket.clone(),
                 }),
             }
             .encode_to_vec(),
@@ -403,14 +440,23 @@ impl Endpoint for RepairCatalog {
         let ledger = &self.1;
         let fixture = &ledger.fixture;
         let mut revision = ledger.revision.load(Relaxed);
-        let present = revision >= 2;
-        let pending = revision == 2;
-        let count = u64::from(pending);
         let snapshot = revision;
+        let pending = matches!(snapshot, 2 | 4);
+        let count = u64::from(pending);
+        let (keys, published_at, usage_revision, blobs) = if snapshot == 4 {
+            (
+                ledger.followup.get().expect("installed follow-up ticket"),
+                4,
+                4,
+                2,
+            )
+        } else {
+            (&ledger.first, 2, snapshot.min(2), u8::from(snapshot >= 2))
+        };
         let debt = || row(DEBT, seal(DEBT, &count.to_be_bytes()), 1, snapshot);
         let mut usage = [0; 24];
-        usage[7] = u8::from(present);
-        let usage = || row(USAGE, seal(USAGE, &usage), 1, snapshot.min(2));
+        usage[7] = blobs;
+        let usage = || row(USAGE, seal(USAGE, &usage), 1, usage_revision);
         let bad = || {
             ledger.unexpected.fetch_add(1, Relaxed);
             Status::failed_precondition("unexpected fixture repair transaction")
@@ -422,7 +468,7 @@ impl Endpoint for RepairCatalog {
             && request.success == [get(DEBT), get(CONFIG), get(USAGE)]
         {
             vec![debt(), row(CONFIG, fixture.config.clone(), 1, 1), usage()]
-        } else if pending && request.comparisons.len() == 4 && request == retirement(ledger) {
+        } else if snapshot == 2 && request.comparisons.len() == 4 && request == retirement(ledger) {
             if !ledger.recovery.get().is_some_and(RecoveryWitness::verified) {
                 return Err(bad());
             }
@@ -448,24 +494,24 @@ impl Endpoint for RepairCatalog {
                 ledger.polled_empty.notify_one();
             }
             vec![debt(), usage()]
-        } else if pending && request.success == [get(DEBT), get(&ledger.ticket), get(USAGE)] {
+        } else if pending && request.success == [get(DEBT), get(&keys.ticket), get(USAGE)] {
             vec![
                 debt(),
                 row(
-                    &ledger.ticket,
-                    seal(&ledger.ticket, &ledger.fingerprint),
-                    2,
-                    2,
+                    &keys.ticket,
+                    seal(&keys.ticket, &ledger.fingerprint),
+                    published_at,
+                    published_at,
                 ),
                 usage(),
             ]
-        } else if present && request.success == [get(&ledger.object), get(USAGE)] {
+        } else if snapshot >= 2 && request.success == [get(&keys.object), get(USAGE)] {
             vec![
                 row(
-                    &ledger.object,
-                    seal(&ledger.object, &ledger.fingerprint),
-                    2,
-                    2,
+                    &keys.object,
+                    seal(&keys.object, &ledger.fingerprint),
+                    published_at,
+                    published_at,
                 ),
                 usage(),
             ]
@@ -486,10 +532,10 @@ impl Endpoint for RepairCatalog {
                 .map_err(|_| bad())?
                 .map_err(|_| Status::cancelled("fixture sweep gate closed"))?;
             vec![row(
-                &ledger.ticket,
-                seal(&ledger.ticket, &ledger.fingerprint),
-                2,
-                2,
+                &keys.ticket,
+                seal(&keys.ticket, &ledger.fingerprint),
+                published_at,
+                published_at,
             )]
         } else {
             return Err(bad());
@@ -596,8 +642,8 @@ async fn metadata(
         fixture: catalog_fixture(bytes),
         revision: AtomicI64::new(1),
         unexpected: AtomicUsize::new(0),
-        object: blob.key(b"/forge/v1/b/"),
-        ticket: blob.key(b"/forge/v1/d/"),
+        first: BlobKeys::new(blob),
+        followup: OnceLock::new(),
         gates: send,
         recovery: OnceLock::new(),
         polled_empty: Notify::new(),

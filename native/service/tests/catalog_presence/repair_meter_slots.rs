@@ -126,7 +126,7 @@ async fn verify_credits(router: &Service) {
     }
 }
 
-async fn returns_in_slot(order: [usize; 3]) {
+async fn returns_in_slot(order: [usize; 3], check_followup: bool) {
     let root = TestRoot::new().unwrap();
     let mut tasks = JoinSet::new();
     let blob = Arc::new(Blob::new());
@@ -195,17 +195,86 @@ async fn returns_in_slot(order: [usize; 3]) {
         assert_eq!(call.bytes.load(Relaxed) - before, SIZE);
         verify_source(port, pin, &blob).await;
     }
+    if check_followup {
+        followup(&ledger, &calls, &mut gates, order[0], &blob).await;
+    }
     stop(&mut router);
     assert_eq!(ledger.unexpected.load(Relaxed), 0);
     tasks.shutdown().await;
 }
 
+async fn followup(
+    ledger: &Ledger,
+    calls: &[Arc<Calls>; 3],
+    gates: &mut mpsc::Receiver<oneshot::Sender<()>>,
+    failed: usize,
+    first: &Blob,
+) {
+    assert_ne!(
+        failed, 2,
+        "the subsequent outage must affect a different owner"
+    );
+    let successor = Arc::new(Blob::with_last_byte(1));
+    assert_ne!(first.digest.hash, successor.digest.hash);
+    let reads = calls.each_ref().map(|owner| owner.reads.load(Relaxed));
+    let bytes = calls.each_ref().map(|owner| owner.bytes.load(Relaxed));
+    let refusals = calls[failed].refusals.load(Relaxed);
+    for (member, owner) in calls.iter().enumerate() {
+        assert!(
+            owner
+                .followup
+                .set(FollowupOwner {
+                    blob: successor.clone(),
+                    unavailable: member == failed,
+                })
+                .is_ok()
+        );
+    }
+    assert!(ledger.followup.set(BlobKeys::new(&successor)).is_ok());
+    ledger.revision.store(4, Relaxed);
+    next(gates)
+        .await
+        .send(())
+        .expect("live scan for the new digest");
+    let held = next(gates).await;
+    assert_eq!(calls[failed].refusals.load(Relaxed), refusals + 1);
+    // A stale hint would read the returned owner before wrapping to slot zero.
+    for (member, owner) in calls.iter().enumerate() {
+        assert_eq!(
+            owner.reads.load(Relaxed),
+            reads[member] + usize::from(member == failed),
+            "only the default first slot should be attempted on the new ticket"
+        );
+        assert_eq!(
+            owner.bytes.load(Relaxed),
+            bytes[member],
+            "unexpected source download for the new ticket"
+        );
+    }
+    assert_eq!(
+        calls.each_ref().map(|owner| owner.writes.load(Relaxed)),
+        [0, 0, 1]
+    );
+    assert_eq!(
+        ledger.revision.load(Relaxed),
+        4,
+        "unverified follow-up ticket retired"
+    );
+    assert_eq!(ledger.unexpected.load(Relaxed), 0);
+    drop(held);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn returning_last_owner_is_revalidated_before_exact_retirement() {
-    returns_in_slot([0, 1, 2]).await;
+    returns_in_slot([0, 1, 2], false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn returning_middle_owner_is_revalidated_before_exact_retirement() {
-    returns_in_slot([0, 2, 1]).await;
+    returns_in_slot([0, 2, 1], false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn successful_repair_resets_first_owner_for_a_distinct_ticket() {
+    returns_in_slot([0, 1, 2], true).await;
 }
