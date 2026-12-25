@@ -8,7 +8,11 @@ use api::{
     action_cache_client::ActionCacheClient, capabilities_client::CapabilitiesClient,
     content_addressable_storage_client::ContentAddressableStorageClient,
 };
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    net::{Ipv4Addr, SocketAddrV4},
+    time::Duration,
+};
 use tokio::time::timeout;
 use tonic::{
     Request, Response, Status,
@@ -21,6 +25,43 @@ const PIN: &str = "x-forge-static-replica-v1";
 const CONNECT: Duration = Duration::from_secs(4);
 const RPC: Duration = Duration::from_secs(10);
 const MESSAGE_LIMIT: usize = BYTES + (16 << 10);
+
+#[cfg(feature = "guest-lab")]
+pub(super) const GUEST_PORTS: [[u16; 3]; 2] = [[19101, 19102, 19103], [19104, 19105, 19106]];
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Network {
+    Loopback,
+    #[cfg(feature = "guest-lab")]
+    Guest,
+}
+
+impl Network {
+    pub(super) fn direct_mode(self) -> &'static str {
+        match self {
+            Self::Loopback => "direct",
+            #[cfg(feature = "guest-lab")]
+            Self::Guest => "guest-direct",
+        }
+    }
+
+    fn link(self, port: u16) -> Result<(SocketAddrV4, Option<Ipv4Addr>)> {
+        match self {
+            Self::Loopback => Ok((SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), None)),
+            #[cfg(feature = "guest-lab")]
+            Self::Guest => {
+                if !GUEST_PORTS.iter().flatten().any(|&allowed| allowed == port) {
+                    return Err(failure("port is outside the two fixed guest owner triples").into());
+                }
+                let destination =
+                    super::guest::owner(port).ok_or_else(|| failure("missing guest owner link"))?;
+                let [a, b, c, d] = destination.octets();
+                let source = Ipv4Addr::new(a, b, c, d - 1);
+                Ok((SocketAddrV4::new(destination, port), Some(source)))
+            }
+        }
+    }
+}
 
 pub(super) struct Router {
     port: u16,
@@ -41,9 +82,13 @@ fn request<T>(data: T) -> Request<T> {
     request
 }
 
-async fn connect(role: &str, port: u16) -> Result<Channel> {
-    let endpoint =
-        Endpoint::from_shared(format!("http://127.0.0.1:{port}"))?.connect_timeout(CONNECT);
+async fn connect(role: &str, port: u16, network: Network) -> Result<Channel> {
+    let (destination, source) = network.link(port)?;
+    // The guest owner accepts only the adjacent gateway address. Tonic binds
+    // each outgoing socket to that address, including on reconnect.
+    let endpoint = Endpoint::from_shared(format!("http://{destination}"))?
+        .local_address(source.map(Into::into))
+        .connect_timeout(CONNECT);
     timeout(CONNECT, endpoint.connect())
         .await
         .map_err(|_| failure(format!("{role} {port} connection deadline")))?
@@ -111,8 +156,8 @@ fn blob_request(
 }
 
 impl Owner {
-    pub(super) async fn connect(port: u16) -> Result<Self> {
-        let channel = connect("owner", port).await?;
+    pub(super) async fn connect(port: u16, network: Network) -> Result<Self> {
+        let channel = connect("owner", port, network).await?;
         let mut capabilities =
             CapabilitiesClient::new(channel.clone()).max_decoding_message_size(4096);
         let reply = rpc_response(
@@ -167,7 +212,7 @@ impl Owner {
 
 impl Router {
     pub(super) async fn connect(port: u16) -> Result<Self> {
-        let channel = connect("router", port).await?;
+        let channel = connect("router", port, Network::Loopback).await?;
         Ok(Self {
             port,
             cas: ContentAddressableStorageClient::new(channel.clone())
@@ -345,6 +390,35 @@ fn verify_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loopback_does_not_select_guest_network_by_port() {
+        let (destination, source) = Network::Loopback.link(19101).unwrap();
+        assert_eq!(destination, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 19101));
+        assert_eq!(source, None);
+    }
+
+    #[cfg(feature = "guest-lab")]
+    #[test]
+    fn guest_links_pin_both_addresses_and_only_the_two_owner_triples() {
+        let ports = GUEST_PORTS.into_iter().flatten();
+        for (port, octet) in ports.zip([2, 6, 10, 14, 18, 22]) {
+            let (destination, source) = Network::Guest.link(port).unwrap();
+            assert_eq!(
+                destination,
+                SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, octet), port)
+            );
+            let source = source.unwrap();
+            assert_eq!(source, Ipv4Addr::new(192, 0, 2, octet - 1));
+            assert!(super::super::guest::accepts(
+                destination.into(),
+                SocketAddrV4::new(source, 40000).into()
+            ));
+        }
+        for port in [0, 19100, 19107, 19112, 19113, 19201] {
+            assert!(Network::Guest.link(port).is_err(), "{port}");
+        }
+    }
 
     #[test]
     fn direct_identity_requires_exactly_one_canonical_storage_pin() {

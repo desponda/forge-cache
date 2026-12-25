@@ -4,7 +4,7 @@ use super::{
     corpus::{BYTES, Record},
     decimal, emit, failure, micros,
     placement::Placement,
-    rpc::Owner,
+    rpc::{Network, Owner},
     valid_range,
 };
 use serde_json::json;
@@ -14,6 +14,7 @@ use std::{collections::HashSet, time::Instant};
 pub(super) struct Options {
     old_ports: [u16; 3],
     new_ports: [u16; 3],
+    network: Network,
     weight: u16,
     first: u64,
     count: u64,
@@ -52,6 +53,29 @@ impl Options {
         {
             return Err(failure("direct audit requires six distinct owner ports").into());
         }
+        Self::parse_range(
+            old_ports,
+            new_ports,
+            Network::Loopback,
+            [weight, first, count],
+        )
+    }
+
+    #[cfg(feature = "guest-lab")]
+    pub(super) fn parse_guest(args: &[&str]) -> Result<Self> {
+        let &[weight, first, count] = args else {
+            return Err(failure(USAGE).into());
+        };
+        let [old_ports, new_ports] = super::rpc::GUEST_PORTS;
+        Self::parse_range(old_ports, new_ports, Network::Guest, [weight, first, count])
+    }
+
+    fn parse_range(
+        old_ports: [u16; 3],
+        new_ports: [u16; 3],
+        network: Network,
+        [weight, first, count]: [&str; 3],
+    ) -> Result<Self> {
         let weight = u16::try_from(decimal(weight)?)?;
         if !(1..=256).contains(&weight) {
             return Err(failure("append weight must be within 1..=256").into());
@@ -64,6 +88,7 @@ impl Options {
         Ok(Self {
             old_ports,
             new_ports,
+            network,
             weight,
             first,
             count,
@@ -71,15 +96,22 @@ impl Options {
     }
 }
 
-async fn connect([a, b, c]: [u16; 3]) -> Result<[Owner; 3]> {
-    let (a, b, c) = tokio::try_join!(Owner::connect(a), Owner::connect(b), Owner::connect(c))?;
+async fn connect([a, b, c]: [u16; 3], network: Network) -> Result<[Owner; 3]> {
+    let (a, b, c) = tokio::try_join!(
+        Owner::connect(a, network),
+        Owner::connect(b, network),
+        Owner::connect(c, network)
+    )?;
     Ok([a, b, c])
 }
 
 pub(super) async fn run(options: Options) -> Result<()> {
     let started = Instant::now();
     let placement = Placement::new(options.weight).map_err(failure)?;
-    let (old, new) = tokio::try_join!(connect(options.old_ports), connect(options.new_ports))?;
+    let (old, new) = tokio::try_join!(
+        connect(options.old_ports, options.network),
+        connect(options.new_ports, options.network)
+    )?;
     let old_ids = old.each_ref().map(Owner::identity);
     let new_ids = new.each_ref().map(Owner::identity);
     if old_ids.iter().chain(&new_ids).collect::<HashSet<_>>().len() != 6 {
@@ -101,7 +133,7 @@ pub(super) async fn run(options: Options) -> Result<()> {
     let copies = 3 * verified;
     emit(json!({
         "event": "summary",
-        "mode": "direct",
+        "mode": options.network.direct_mode(),
         "first": options.first,
         "last": options.first + (options.count - 1),
         "count": options.count,
@@ -154,5 +186,14 @@ mod tests {
         let placement = Placement::new(2).unwrap();
         assert_eq!(placement.group(&Record::new(1024).digest_bytes), 1);
         assert_eq!(placement.group(&Record::new(1025).digest_bytes), 0);
+    }
+
+    #[cfg(feature = "guest-lab")]
+    #[test]
+    fn guest_options_report_fixed_triples_in_placement_order() {
+        let options = Options::parse_guest(&["2", "1024", "2"]).unwrap();
+        assert_eq!(options.network.direct_mode(), "guest-direct");
+        assert_eq!(options.old_ports, [19101, 19102, 19103]);
+        assert_eq!(options.new_ports, [19104, 19105, 19106]);
     }
 }

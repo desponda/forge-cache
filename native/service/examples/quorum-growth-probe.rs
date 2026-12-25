@@ -5,6 +5,10 @@
 mod corpus;
 #[path = "quorum-growth-probe/direct.rs"]
 mod direct;
+#[cfg(feature = "guest-lab")]
+#[allow(dead_code)]
+#[path = "../src/guest.rs"]
+mod guest;
 #[path = "quorum-growth-probe/placement.rs"]
 mod placement;
 #[path = "quorum-growth-probe/rpc.rs"]
@@ -38,10 +42,12 @@ const PREFLIGHT_ITEMS: u64 = 32;
 const RUN_LIMIT: Duration = Duration::from_secs(600);
 const USAGE: &str = "usage: quorum-growth-probe seed|verify|traffic ROUTER_A_PORT ROUTER_B_PORT FIRST COUNT\n\
     quorum-growth-probe direct OLD_PORTS NEW_PORTS WEIGHT FIRST COUNT\n\
+    quorum-growth-probe guest-direct WEIGHT FIRST COUNT (guest-lab only)\n\
     Direct takes two comma-separated triples of distinct owner ports. It\n\
     verifies three exact copies on each key's current group. moved_items\n\
     counts keys assigned to the incoming group, including later writes.\n\
-    Use IPv4 loopback ports and 1..=4096 guest-load-v1 indices. Routed modes\n\
+    Guest-direct uses the fixed guest links for owners 19101 through 19106.\n\
+    Other modes use IPv4 loopback ports. Use 1..=4096 guest-load-v1 indices. Routed modes\n\
     take two distinct router ports. Seed and traffic require a fresh routed\n\
     blob range on both routers. Seed\n\
     writes each blob and action through the router selected by ID parity and\n\
@@ -112,10 +118,13 @@ enum Command {
 
 impl Command {
     fn parse(args: &[&str]) -> Result<Self> {
-        if let Some(&"direct") = args.first() {
-            Ok(Self::Direct(direct::Options::parse(&args[1..])?))
-        } else {
-            Ok(Self::Routed(Options::parse(args)?))
+        match args {
+            ["direct", rest @ ..] => Ok(Self::Direct(direct::Options::parse(rest)?)),
+            #[cfg(feature = "guest-lab")]
+            ["guest-direct", rest @ ..] => Ok(Self::Direct(direct::Options::parse_guest(rest)?)),
+            #[cfg(not(feature = "guest-lab"))]
+            ["guest-direct", ..] => Err(failure("guest-direct requires a guest-lab build").into()),
+            _ => Ok(Self::Routed(Options::parse(args)?)),
         }
     }
 
@@ -306,6 +315,24 @@ mod tests {
             Command::parse(&["verify", "19000", "19001", "0", "256"]).unwrap(),
             Command::Routed(_)
         ));
+    }
+
+    #[test]
+    fn guest_direct_requires_explicit_build_and_exact_arguments() {
+        let args = ["guest-direct", "2", "1024", "2"];
+        #[cfg(feature = "guest-lab")]
+        {
+            assert!(matches!(Command::parse(&args).unwrap(), Command::Direct(_)));
+            assert!(Command::parse(&args[..3]).is_err());
+            assert!(Command::parse(&["guest-direct", "2", "1024", "2", "19101"]).is_err());
+            assert!(Command::parse(&["guest-direct", "257", "0", "1"]).is_err());
+            assert!(Command::parse(&["guest-direct", "2", "0", "4097"]).is_err());
+        }
+        #[cfg(not(feature = "guest-lab"))]
+        {
+            let error = Command::parse(&args).err().unwrap();
+            assert_eq!(error.to_string(), "guest-direct requires a guest-lab build");
+        }
     }
 
     #[test]
