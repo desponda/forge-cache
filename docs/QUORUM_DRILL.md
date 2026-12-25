@@ -125,6 +125,58 @@ destination audit, CONFIG receipts and both bounded NIC snapshots.
 The transfer trial ends on the first boot and has no foreground clients
 in the measured worker interval. [Rollout and failure handling](QUORUM.md#verify-on-the-destination-owners)
 
+### Missing verifier and worker takeover on loopback
+
+Use `verify-negative` in a single disposable Linux BusyBox guest with
+procfs, IPv4 loopback up, and an empty writable ext4 volume at `/data`.
+Use the [warm loopback prerequisites](../test/guest/quorum-growth/README.md#warm-loopback-drill).
+Build both binaries from the same checkout on a Linux host that matches
+the guest architecture. Set `ETCD` and `ETCDCTL` to the matching 3.7.5
+executables and `SHARE` to the private directory mounted read-only at
+`/host` in the guest.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo build --offline --locked --release \
+  --manifest-path native/service/Cargo.toml --bin forge-service \
+  --example quorum-growth-probe
+release=native/service/target/release
+growth=test/guest/quorum-growth
+install -m 0755 "$release/forge-service" "$SHARE/forge-service"
+install -m 0755 "$release/examples/quorum-growth-probe" "$SHARE/quorum-growth-probe"
+install -m 0755 "$ETCD" "$SHARE/etcd"
+install -m 0755 "$ETCDCTL" "$SHARE/etcdctl"
+install -m 0644 "$growth/run.sh" "$SHARE/growth.sh"
+install -m 0644 "$growth/abort.sh" "$growth/verify-negative.sh" "$SHARE/"
+```
+
+After guest setup, run this command. If the initrd invokes `/host/run.sh`
+without arguments, stage a wrapper there that executes the same command
+after setup. The runner sources `/host/abort.sh` and
+`/host/verify-negative.sh`.
+
+```sh
+sh /host/growth.sh verify-negative
+```
+
+The two preflight abort cycles require `acks=3`, `repairs=0`, and
+160 objects and 160 actions under generation 1. The third prepare
+retains those two recorded aborts. All owners start with the verifier
+disabled. The direct preflight accepts a CAS miss for moving ID 44 from
+any destination. The opted-in worker must exit 1 with `Unimplemented`,
+retain its claim under the unchanged pending CONFIG, and leave all three
+destination segments empty. Both routers must still verify the 160 seeds.
+
+The runner strictly reopens the three destinations on their original
+volumes and ports with verification enabled. The source owners keep
+verification disabled. Resume uses the failed worker's exact claim and
+must record a newer claim before activating generation 2 with the
+prepared pins. Require both routed verifications and a direct audit of
+480 assigned copies, including 252 copies of the 84 moved objects. Keep
+`/data/evidence` and the console. Require clean shutdown, exit zero,
+and `complete seeds=160 verified=160 copies=480`. The retained ARM64
+run recorded failed claim 328 followed by takeover claim 329 and a
+clean guest exit. This drill changes processes within one guest boot.
+
 ## Combined owner and voter outage after an append
 
 Run the `repair` mode of the [growth runner](../test/guest/quorum-growth/run.sh)
@@ -218,9 +270,12 @@ writes in this cohort. [Probe contract](../native/service/examples/quorum-growth
 
 Use the [ten-guest outage procedure](../test/guest/quorum-growth/vm/OUTAGE.md)
 to place the six owners, three voters and control on separate guest
-volumes. The fresh phase uses the same repair cohort. The host coordinates
-the owner and voter markers with guest receipts. After ordered recovery
-and clean shutdown, boot those volumes again in the original slots.
+volumes. Build with `--features guest-lab` and stage
+`vm/boot.sh` as `/host/run.sh` and the main runner as `/host/growth.sh`.
+In the fresh phase the boot script dispatches `growth.sh guest-repair`.
+The host coordinates the owner and voter markers with guest receipts.
+After ordered recovery and clean shutdown, boot those volumes again in
+the original slots.
 
 From the repository root, supply the saved log directory as `ROOT`.
 It must contain `fresh/` and `reopen/`, each with `node1.log` through
