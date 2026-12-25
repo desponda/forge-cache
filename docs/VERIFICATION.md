@@ -456,6 +456,9 @@ CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/
 CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test large_cluster two_to_three::large_live_two_to_three_requires_committed_cli_order \
   -- --ignored --exact --test-threads=1
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster tree_move::nested_large_tree_leaf_uses_new_placement_after_live_growth_and_reopen \
+  -- --ignored --exact --test-threads=1
 ```
 
 - The one-to-two drill checks moved and stationary objects, action
@@ -469,6 +472,9 @@ CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/
 - The two-to-three drill preserves the original base manifest, refuses a
   reordered explicit startup list, and checks the published receipt,
   exact bytes and action dependencies after strict reopen in committed order.
+- The Tree drill keeps the descriptor on the original owners and moves
+  a large nested file. It checks the missing-file refusal, exact restored
+  action and separate placement of descriptor and leaf after strict reopen.
 
 The drills exercise a single action authority on loopback. Capacity and
 latency under sustained load require separate measurement.

@@ -110,6 +110,10 @@ can append one weighted triple while a local three-ack authority serves
 ByteStream objects up to 128 MiB. The [manual Linux drills](VERIFICATION.md#large-cluster-live-append)
 check exact destination copies, a sealed foreground upload behind the
 inventory scan and strict reopen with the ordered committed list.
+Nine separate drills passed on a disposable Linux ext4 guest at
+`8d35ad94`, including a 128 MiB transfer, a moving nested Tree output,
+loss of a destination after acknowledgement and a quota refusal followed
+by a retry. The guest used a single host.
 Next quantify foreground tail latency and refusals when migration and
 clients contend for scratch on nearly full persistent volumes.
 
