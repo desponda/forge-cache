@@ -14,11 +14,12 @@ use std::{
 
 const PAYLOAD: &str = "payload.v1.seg";
 const INDEX: &str = "index.mapping.v1.redb";
-const SHORT_WRITE_ROOT: &str = "FORGE_TEST_REGISTER_SHORT_WRITE_ROOT";
+const SHORT_WRITE_ROOT: &str = "TEST_REGISTER_SHORT_WRITE_ROOT";
 const MAX_CHUNK: usize = 256 << 10;
 const SHORT_CHUNK: usize = (16 << 10) + 2;
 const PRIOR_OBJECTS: u64 = 5;
-const PRIOR_PARTS: u64 = 12;
+const PADDING_PARTS: u8 = 24;
+const PRIOR_PARTS: u64 = PADDING_PARTS as u64 + 4;
 const TOTAL_PARTS: u64 = PRIOR_PARTS + 3;
 
 fn object(bytes: &[u8]) -> (Key, u64) {
@@ -57,7 +58,7 @@ impl Assembly {
         Self {
             // Keep the file-size limit safely above the fixture's redb file.
             // Each constant tagged run is a distinct maximum-width extent.
-            padding: (20..28)
+            padding: (20..20 + PADDING_PARTS)
                 .flat_map(|tag| std::iter::repeat_n(tag, MAX_CHUNK))
                 .collect(),
             sources,
@@ -281,7 +282,11 @@ fn short_write_child() {
     let mut store = case.open(root, true);
     let appended = SHORT_CHUNK + 731;
     let cap = case.committed(false) + appended as u64;
-    assert!(fs::metadata(root.join(INDEX)).unwrap().len() < cap);
+    let index_len = fs::metadata(root.join(INDEX)).unwrap().len();
+    assert!(
+        index_len < cap,
+        "index {index_len} must be shorter than file limit {cap}"
+    );
     let old_limit = getrlimit(Resource::Fsize);
     setrlimit(
         Resource::Fsize,
