@@ -972,3 +972,5 @@ async fn publication_rechecks_quota_when_a_concurrent_mutation_wins_after_prefli
     );
     ledger.assert_accounting([OBJECT_LIMIT, 0, 0]);
 }
+
+mod boundary;
