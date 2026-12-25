@@ -75,6 +75,49 @@ fn verified_missing(
     Ok(missing)
 }
 
+async fn missing_with_repair(
+    requested: &HashSet<BlobKey>,
+    replies: [Option<HashSet<BlobKey>>; 3],
+    require_repair: bool,
+    pending: impl AsyncFn([u8; 32], u64) -> Result<bool, Status>,
+) -> Result<HashSet<BlobKey>, Status> {
+    let omitted = replies.iter().filter(|reply| reply.is_none()).count();
+    let mut missing: HashSet<_> = replies.into_iter().flatten().flatten().collect();
+    if !require_repair || omitted == 0 {
+        return Ok(missing);
+    }
+    if omitted != 1 {
+        return Err(Status::unavailable("insufficient presence replies"));
+    }
+    // Two surviving copies alone can come from an unacknowledged write.
+    // A missing report still wins, even when the ledger has a ticket.
+    let until = deadline();
+    for &(key, size) in requested {
+        if missing.contains(&(key, size)) {
+            continue;
+        }
+        let pending = timeout_at(until, pending(key, size))
+            .await
+            .map_err(|_| Status::deadline_exceeded("presence repair check timed out"))??;
+        if !pending {
+            missing.insert((key, size));
+        }
+    }
+    Ok(missing)
+}
+
+fn ordered_missing(
+    digests: Vec<api::Digest>,
+    keys: Vec<BlobKey>,
+    missing: &HashSet<BlobKey>,
+) -> Vec<api::Digest> {
+    digests
+        .into_iter()
+        .zip(keys)
+        .filter_map(|(digest, key)| missing.contains(&key).then_some(digest))
+        .collect()
+}
+
 fn failure(code: Code) -> Option<crate::rpc::Status> {
     status(Some(Status::new(code, "replica operation failed")))
 }
@@ -265,17 +308,24 @@ impl Cluster {
                 .collect(),
             ..Default::default()
         };
+        let expected = &requested;
         let call = async move |channel: RequestChannel| {
             let mut client = channel.into_cas();
             let reply = forward_until(client.find_missing_blobs(query.clone()), deadline()).await?;
-            verified_missing(&requested, reply.into_inner())
+            verified_missing(expected, reply.into_inner())
         };
         let replies = match dispatch {
             LookupDispatch::Normal => self.mirror_wave(group, kind, call).await?,
             LookupDispatch::Reserved(slots) => self.parallel_group(group, slots, call).await?,
             LookupDispatch::Serial => self.serial_lookup(group, kind, call).await?,
         };
-        Ok(replies.into_iter().flatten().flatten().collect())
+        missing_with_repair(
+            &requested,
+            replies,
+            self.spool.is_some() && self.tolerate_one,
+            async |key, size| self.repair_pending(key, size).await,
+        )
+        .await
     }
 
     // The staging proof uses only the existing common unary pool, visiting
@@ -490,12 +540,7 @@ impl ContentAddressableStorage for Cluster {
         } else {
             route.missing_groups(groups, &r, &keys, kind).await?
         };
-        let missing_blob_digests = r
-            .blob_digests
-            .into_iter()
-            .zip(keys)
-            .filter_map(|(d, k)| missing.contains(&k).then_some(d))
-            .collect();
+        let missing_blob_digests = ordered_missing(r.blob_digests, keys, &missing);
         Ok(Response::new(api::FindMissingBlobsResponse {
             missing_blob_digests,
         }))
@@ -779,6 +824,10 @@ impl ContentAddressableStorage for Cluster {
         Ok(Response::new(api::BatchReadBlobsResponse { responses }))
     }
 }
+
+#[cfg(test)]
+#[path = "cas/large_missing.rs"]
+mod large_missing;
 
 #[cfg(test)]
 #[path = "cas/live_write_tests.rs"]
