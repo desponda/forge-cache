@@ -1,0 +1,262 @@
+//! Copy the forward closure of the source CAS while the live write fence holds.
+use super::super::{Cluster, Frontend, Placement, reconcile, repair, stream, union};
+use crate::{
+    api,
+    frontend::{CapabilitiesClient, stream::Upload},
+    incoming::REPLICA,
+};
+use std::{error::Error, sync::Arc, time::Duration};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::{sleep, timeout},
+};
+use tonic::{Code, Status};
+
+type Key = [u8; 32];
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const PAGE_ROWS: usize = 128;
+const PERMIT_WAIT: Duration = Duration::from_secs(2);
+const PERMIT_POLL: Duration = Duration::from_millis(25);
+
+#[derive(Debug, Default)]
+pub(super) struct Report {
+    pub(super) scanned: u64,
+    pub(super) moved: u64,
+    pub(super) bytes: u64,
+    pub(super) writes: u64,
+}
+
+/// The caller has drained old-only writers and prevents eviction. From before
+/// the first inventory request until cutover, a moving write must reach every
+/// target replica before touching the source. Such inserts can sort behind
+/// the walk cursor because their target copies already exist.
+pub(super) async fn migrate(source: &Cluster, target: &Cluster) -> Result<Report> {
+    let new_group = validate_expansion(source, target)?;
+    let destinations = &target.shards[new_group];
+    for peer in destinations {
+        check_identity(peer).await?;
+    }
+
+    let mut report = Report::default();
+    for (group, peers) in source.shards.iter().enumerate() {
+        let mut cursor = None;
+        loop {
+            let (rows, more) = union::page(peers, cursor, PAGE_ROWS).await?;
+            let last = rows.last().map(|&(key, _)| key);
+            for (key, size) in rows {
+                add(&mut report.scanned, 1)?;
+                if !moves(&source.placement, &target.placement, group, &key) {
+                    continue;
+                }
+                reconcile::pace(size).await;
+                let permit = reserve(&source.transport().transfers).await?;
+                let writes =
+                    copy_object(peers, destinations, key, size, permit, target.local_verify)
+                        .await?;
+                add(&mut report.moved, 1)?;
+                add(&mut report.bytes, size)?;
+                add(&mut report.writes, writes)?;
+            }
+            if !more {
+                break;
+            }
+            cursor = Some(last.ok_or("live migration inventory did not advance")?);
+        }
+    }
+    Ok(report)
+}
+
+fn add(counter: &mut u64, value: u64) -> Result<()> {
+    *counter = counter
+        .checked_add(value)
+        .ok_or("live migration counter overflow")?;
+    Ok(())
+}
+
+fn moves(source: &Placement, target: &Placement, group: usize, key: &Key) -> bool {
+    // Earlier appends can leave immutable objects on an old, unassigned group.
+    source.route(key) == group && target.route(key) == source.weights().len()
+}
+
+fn validate_placement(source: &Placement, target: &Placement) -> Result<()> {
+    let (weight, prefix) = target
+        .weights()
+        .split_last()
+        .ok_or("missing target weights")?;
+    if source.weights() != prefix || source.append(*weight)?.buckets() != target.buckets() {
+        return Err("live migration requires a single placement append".into());
+    }
+    Ok(())
+}
+
+fn validate_expansion(source: &Cluster, target: &Cluster) -> Result<usize> {
+    validate_placement(&source.placement, &target.placement)?;
+    let new_group = source.shards.len();
+    if new_group != source.placement.weights().len()
+        || target.shards.len() != target.placement.weights().len()
+    {
+        return Err("live migration membership does not match placement".into());
+    }
+
+    let pools = source.transport();
+    let mut ids = Vec::with_capacity(target.shards.len() * 3);
+    for (group, peers) in target.shards.iter().enumerate() {
+        for (member, peer) in peers.iter().enumerate() {
+            let pin = peer
+                .replica
+                .as_ref()
+                .ok_or("live migration requires pinned owners")?;
+            if group < new_group {
+                let old = &source.shards[group][member];
+                if old.replica.as_ref() != Some(pin) || !shared_pools(pools, old) {
+                    return Err("live migration changed an existing owner or its budgets".into());
+                }
+            }
+            let id = crate::parse_hash(pin.to_str()?)?;
+            if id == [0; 32] || ids.contains(&id) || !shared_pools(pools, peer) {
+                return Err("live migration requires distinct owners and shared budgets".into());
+            }
+            ids.push(id);
+        }
+    }
+    Ok(new_group)
+}
+
+fn shared_pools(origin: &Frontend, peer: &Frontend) -> bool {
+    Arc::ptr_eq(&origin.transfers, &peer.transfers)
+        && Arc::ptr_eq(&origin.transfer_waiters, &peer.transfer_waiters)
+        && Arc::ptr_eq(&origin.upload_bodies, &peer.upload_bodies)
+        && Arc::ptr_eq(&origin.read_bodies, &peer.read_bodies)
+        && Arc::ptr_eq(&origin.unary, &peer.unary)
+}
+
+async fn check_identity(peer: &Frontend) -> Result<()> {
+    let pin = peer
+        .replica
+        .as_ref()
+        .ok_or("live migration requires pinned owners")?;
+    let reply = timeout(
+        Duration::from_secs(5),
+        CapabilitiesClient::new(peer.unary_channel()?)
+            .max_decoding_message_size(4096)
+            .get_capabilities(api::GetCapabilitiesRequest::default()),
+    )
+    .await??;
+    let metadata = reply.metadata().get_all(REPLICA);
+    let mut ids = metadata.iter();
+    if ids.next().map(|id| id.as_encoded_bytes()) != Some(pin.as_bytes()) || ids.next().is_some() {
+        return Err(Status::data_loss("invalid migration target owner identity").into());
+    }
+    Ok(())
+}
+
+async fn reserve(slots: &Arc<Semaphore>) -> std::result::Result<OwnedSemaphorePermit, Status> {
+    timeout(PERMIT_WAIT, async {
+        loop {
+            if let Some(permit) = repair::background_permit(slots) {
+                return permit;
+            }
+            sleep(PERMIT_POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| Status::resource_exhausted("live migration transfer budget saturated"))
+}
+
+// An output can sort after the current page, or belong to an upload
+// whose caller disconnected before the transition. A concurrent action
+// may only outlive the old layout once its dependencies are in both.
+pub(in crate::frontend::cluster) async fn stage_output(
+    source: &Cluster,
+    target: &Cluster,
+    key: Key,
+    size: u64,
+) -> std::result::Result<(), Status> {
+    let origin = source.shard(&key);
+    let dest = target.shard(&key);
+    if origin == dest {
+        return Ok(());
+    }
+    // Most new outputs were just written to both placements. Avoid
+    // materializing them again unless a target reports a real miss.
+    match target.verify_dependency(key, size, true).await {
+        Ok(false) => return Ok(()),
+        Ok(true) => {
+            return Err(Status::failed_precondition(
+                "live action requires every replica",
+            ));
+        }
+        Err(error) if error.code() == Code::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let permit = source.stream_permit().await?;
+    copy_object(
+        &source.shards[origin],
+        &target.shards[dest],
+        key,
+        size,
+        permit,
+        target.local_verify,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn copy_object(
+    sources: &[Frontend; 3],
+    destinations: &[Frontend; 3],
+    key: Key,
+    size: u64,
+    permit: OwnedSemaphorePermit,
+    local_verify: bool,
+) -> std::result::Result<u64, Status> {
+    // The inventory decoder bounds size. Keep one whole payload at a time.
+    let mut bytes = Vec::with_capacity(size as usize);
+    let mut found = false;
+    for source in sources {
+        match stream::read_peer(source, key, size, &mut bytes).await {
+            Ok(()) => {
+                found = true;
+                break;
+            }
+            Err(error) if error.code() == Code::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if !found {
+        return Err(Status::data_loss(
+            "listed migration object missing from source group",
+        ));
+    }
+
+    // Finish all three checks before dispatching any write.
+    let mut missing = [false; 3];
+    for (peer, absent) in destinations.iter().zip(&mut missing) {
+        match stream::check_peer(peer, key, size, local_verify).await {
+            Ok(()) => {}
+            Err(error) if error.code() == Code::NotFound => *absent = true,
+            Err(error) => return Err(error),
+        }
+    }
+    let payload = Arc::new(Upload {
+        bytes,
+        _transfer: permit,
+    });
+    let mut writes = 0;
+    for (peer, absent) in destinations.iter().zip(missing) {
+        if absent {
+            stream::write_peer(
+                peer,
+                format!("uploads/growth/{}", stream::blob_name(key, size)),
+                &payload,
+            )
+            .await?;
+            stream::check_peer(peer, key, size, local_verify).await?;
+            writes += 1;
+        }
+    }
+    Ok(writes)
+}
+
+#[cfg(test)]
+mod tests;

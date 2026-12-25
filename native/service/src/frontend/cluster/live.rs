@@ -1,0 +1,254 @@
+//! Append a pinned triple while staying on the same RPC listener. The old
+//! route remains authoritative until destination-first writes and a complete
+//! inventory walk cover every key that will move.
+mod audit;
+mod control;
+mod copy;
+mod route;
+pub(crate) use control::grow_live;
+pub(super) use control::serve;
+pub(super) use copy::stage_output;
+pub(super) use route::{Route, Router};
+
+use super::{
+    Cluster, Frontend, Ports, action_pin, connect_owner, layout,
+    members::{self, Members},
+    read_layout, repair_status, rotation, union,
+};
+use crate::{
+    Backend,
+    incoming::{self, AdmissionLayer},
+};
+use std::{
+    error::Error,
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Weak},
+    time::Duration,
+};
+use tokio::{
+    io::AsyncReadExt,
+    net::UnixStream,
+    time::{sleep, timeout},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+pub(super) struct Coordinator {
+    socket: control::Socket,
+    state: State,
+}
+
+struct State {
+    root: PathBuf,
+    base: Vec<Ports>,
+    port: u16,
+    metrics_port: Option<u16>,
+    router: Router,
+    admission: AdmissionLayer,
+    // A still-running dual writer from a previous attempt must not escape
+    // the drain of a subsequent attempt with a different destination.
+    retired: Weak<Route>,
+}
+
+impl Coordinator {
+    pub(super) fn bind(
+        root: &Path,
+        base: &[Ports],
+        port: u16,
+        metrics_port: Option<u16>,
+        router: &Router,
+        admission: &AdmissionLayer,
+    ) -> Result<Self> {
+        Ok(Self {
+            socket: control::Socket::bind(root)?,
+            state: State {
+                root: root.to_owned(),
+                base: base.to_vec(),
+                port,
+                metrics_port,
+                router: router.clone(),
+                admission: admission.clone(),
+                retired: Weak::new(),
+            },
+        })
+    }
+}
+
+type Receipt = (u64, [u8; 32]);
+struct Plan {
+    guard: File,
+    expected: Receipt,
+    next: Members,
+    route: Arc<Route>,
+    pin: hyper::header::HeaderValue,
+}
+
+impl State {
+    async fn plan(&self, request: control::Request) -> Result<Plan> {
+        let current = self.router.snapshot();
+        if current.generation != request.generation {
+            return Err("expected generation differs from serving generation".into());
+        }
+        if self.retired.strong_count() != 0 {
+            return Err("previous transition is still draining, retry shortly".into());
+        }
+        if request
+            .ports
+            .iter()
+            .any(|port| *port == self.port || Some(*port) == self.metrics_port)
+        {
+            return Err("new owner overlaps router listener".into());
+        }
+        // Edges retain their shared lock until all of their requests drain.
+        let root = self.root.clone();
+        let base = self.base.clone();
+        let (guard, mut next) = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let load = || -> Result<_> {
+                let guard = members::lock(&root, false)?;
+                if read_layout(root.to_str().ok_or("invalid action path")?)? != base {
+                    return Err("base layout changed".into());
+                }
+                Ok((guard, Members::load(&root, &base)?))
+            };
+            load().map_err(|e| io::Error::other(e.to_string()))
+        })
+        .await??;
+        if next.generation != current.generation
+            || repair_status::fingerprint(&next, &self.base)? != current.fingerprint
+        {
+            return Err("membership differs from active authority".into());
+        }
+        let expected = (next.generation, next.fingerprint(&self.base)?);
+        next.generation = next
+            .generation
+            .checked_add(1)
+            .ok_or("membership generation exhausted")?;
+        next.added.push((request.ports, request.weight));
+        let groups = next.ports(&self.base)?;
+        #[cfg(feature = "guest-lab")]
+        crate::guest::validate(&groups)?;
+        let ids = Members::discover(&[request.ports]).await?.ids;
+        next.ids.extend_from_slice(&ids);
+        let fingerprint = repair_status::fingerprint(&next, &self.base)?;
+        let action_pin = action_pin(&self.root, &self.base, &next, self.port)?;
+        let mut shards = current.cluster.shards.as_ref().clone();
+        let mut triple = Vec::with_capacity(3);
+        for (port, id) in request.ports.into_iter().zip(ids) {
+            triple.push(Frontend {
+                owner: connect_owner(port)?,
+                replica: Some(incoming::member_header(&id)),
+                ..current.cluster.transport().clone()
+            });
+        }
+        // Also require an inventory-capable destination so a subsequent
+        // expansion can enumerate this group without restarting its owners.
+        union::page(&triple, None, 1).await?;
+        shards.push(triple.try_into().map_err(|_| "incomplete new group")?);
+        let cluster = Cluster {
+            shards: Arc::new(shards),
+            placement: Arc::new(current.cluster.placement.append(request.weight)?),
+            rotation: Arc::new(rotation::Rotation::new(groups.len())),
+            metrics: current
+                .cluster
+                .metrics
+                .as_ref()
+                .map(|m| Arc::new(m.expanded())),
+            ..current.cluster.clone()
+        };
+        let pin = action_pin.parse()?;
+        let route = Arc::new(Route {
+            cluster,
+            generation: next.generation,
+            fingerprint,
+            action_pin,
+        });
+        Ok(Plan {
+            guard,
+            expected,
+            next,
+            route,
+            pin,
+        })
+    }
+
+    // Inner errors leave the old route live. An outer error means publication
+    // may have reached durable storage and the authority must stop serving.
+    async fn execute(
+        &mut self,
+        request: control::Request,
+        client: &mut UnixStream,
+    ) -> Result<Result<String>> {
+        let plan = match self.plan(request).await {
+            Ok(plan) => plan,
+            Err(error) => return Ok(Err(error)),
+        };
+        let mut transition = self.router.snapshot().as_ref().clone();
+        transition.cluster.staging = Some(Arc::new(plan.route.cluster.clone()));
+        let previous = self.router.swap(Arc::new(transition));
+        let mut byte = [0];
+        let copied = tokio::select! {
+            biased;
+            _=client.read(&mut byte)=>Err("control connection closed or sent extra input".into()),
+            result=migrate(&previous,&plan.route)=>result,
+        };
+        let (report, actions) = match copied {
+            Ok(report) => report,
+            Err(error) => {
+                self.retired = Arc::downgrade(&self.router.swap(previous));
+                return Ok(Err(error));
+            }
+        };
+        let Plan {
+            guard,
+            expected,
+            next,
+            route,
+            pin,
+        } = plan;
+        let root = self.root.clone();
+        let base = self.base.clone();
+        let store = previous.cluster.local_actions()?.store.clone();
+        let generation = next.generation;
+        let successor = (generation, next.fingerprint(&base)?);
+        // Move the fence into the blocking job as well. A shutdown cannot
+        // release it in the middle of a durable publication.
+        let _guard = tokio::task::spawn_blocking(move || -> io::Result<File> {
+            let mut backend = store
+                .write()
+                .map_err(|_| io::Error::other("action store unavailable"))?;
+            let Backend::Standard(db) = &mut *backend else {
+                return Err(io::Error::other("live growth requires standard storage"));
+            };
+            db.prepare_placement(expected, successor)?;
+            next.publish(&root, &base)
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            db.resume_placement(successor.0, successor.1)?;
+            Ok(guard)
+        })
+        .await??;
+        self.admission.replace_action_pin(pin);
+        self.retired = Arc::downgrade(&self.router.swap(route));
+        Ok(Ok(format!(
+            "generation={generation} scanned={} moved={} bytes={} writes={} actions={actions}",
+            report.scanned, report.moved, report.bytes, report.writes
+        )))
+    }
+}
+
+async fn migrate(previous: &Arc<Route>, next: &Route) -> Result<(copy::Report, u64)> {
+    // Every RPC admitted after the exchange uses the write bridge, including
+    // requests on already established HTTP/2 connections. Only earlier
+    // handlers need to drain before the first page.
+    timeout(Duration::from_secs(35), async {
+        while Arc::strong_count(previous) > 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .map_err(|_| "pre-transition RPCs did not drain")?;
+    let report = copy::migrate(&previous.cluster, &next.cluster).await?;
+    let actions = audit::verify(&next.cluster).await?;
+    Ok((report, actions))
+}

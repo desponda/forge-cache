@@ -1,5 +1,6 @@
 //! Volatile mirror traffic counters for the trusted loopback operator port.
 use super::Cluster;
+use std::sync::Arc;
 use std::{
     fmt,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
@@ -31,17 +32,25 @@ pub(super) struct Group {
     pub(super) repair_transfer_deferrals: Counter,
 }
 
-pub(super) struct Metrics(Vec<Group>);
+pub(super) struct Metrics(Vec<Arc<Group>>);
 
 impl Cluster {
     pub(super) fn mirror_metrics(&self, group: usize) -> Option<&Group> {
-        self.metrics.as_ref().map(|metrics| &metrics.0[group])
+        self.metrics
+            .as_ref()
+            .map(|metrics| metrics.0[group].as_ref())
     }
 }
 
 impl Metrics {
     pub(super) fn new(groups: usize) -> Self {
-        Self((0..groups).map(|_| Group::default()).collect())
+        Self((0..groups).map(|_| Arc::default()).collect())
+    }
+
+    pub(super) fn expanded(&self) -> Self {
+        let mut groups = self.0.clone();
+        groups.push(Arc::default());
+        Self(groups)
     }
 
     pub(super) fn render(&self, out: &mut dyn fmt::Write) -> fmt::Result {

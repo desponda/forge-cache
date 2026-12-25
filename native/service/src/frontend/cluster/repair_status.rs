@@ -1,5 +1,5 @@
 //! Read diagnostics through the active authority's existing redb handle.
-use super::{Cluster, Ports, members::Members, read_layout};
+use super::{Cluster, Ports, live::Router, members::Members, read_layout};
 use crate::Backend;
 use forge_service::store::{RepairSnapshot, Store};
 use serde_json::{Value, json};
@@ -24,43 +24,37 @@ const VERSION: u64 = 1;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const SCAN_LIMIT: Duration = Duration::from_secs(1);
 
-fn fingerprint(membership: &Members, base: &[Ports]) -> Result<String, Box<dyn Error>> {
+pub(super) fn fingerprint(membership: &Members, base: &[Ports]) -> Result<String, Box<dyn Error>> {
     // The canonical encoding also binds the base layout and placement replay.
     Ok(format!("{:x}", Sha256::digest(membership.encode(base)?)))
 }
 
 fn endpoint(dir: &Path) -> io::Result<(TokioAddr, u32)> {
+    local_endpoint(dir, "repair-status")
+}
+
+pub(super) fn local_endpoint(dir: &Path, purpose: &str) -> io::Result<(TokioAddr, u32)> {
     let metadata = fs::metadata(dir)?;
     let (local, _) = UnixStream::pair()?;
     let uid = local.peer_cred()?.uid();
     // Device and inode let directory aliases resolve to the same address.
     // Linux releases abstract names on close, including after a process crash.
     let name = format!(
-        "forge-repair-status-v1-{uid}-{}-{}",
+        "forge-{purpose}-v1-{uid}-{}-{}",
         metadata.dev(),
         metadata.ino()
     );
     Ok((SocketAddr::from_abstract_name(name)?.into(), uid))
 }
 
-pub(super) fn start(
-    dir: &Path,
-    base: &[Ports],
-    membership: &Members,
-    router: &Cluster,
-    action_pin: String,
-) -> Result<(), Box<dyn Error>> {
-    let generation = membership.generation;
-    let fingerprint = fingerprint(membership, base)?;
+pub(super) fn start(dir: &Path, router: &Router) -> Result<(), Box<dyn Error>> {
     let (addr, uid) = endpoint(dir)?;
     let mut listener = UnixListener::bind_addr(&addr);
     let router = router.clone();
     tokio::spawn(async move {
         loop {
             let error = match listener {
-                Ok(bound) => {
-                    serve(bound, uid, generation, &fingerprint, &router, &action_pin).await
-                }
+                Ok(bound) => serve(bound, uid, &router).await,
                 Err(error) => error,
             };
             eprintln!("repair status listener unavailable, retrying ({error})");
@@ -77,14 +71,7 @@ pub(super) fn start(
     Ok(())
 }
 
-async fn serve(
-    listener: UnixListener,
-    uid: u32,
-    generation: u64,
-    fingerprint: &str,
-    router: &Cluster,
-    action_pin: &str,
-) -> io::Error {
+async fn serve(listener: UnixListener, uid: u32, router: &Router) -> io::Error {
     let mut next_sample = Instant::now();
     loop {
         let (mut stream, _) = match listener.accept().await {
@@ -94,24 +81,26 @@ async fn serve(
         if !stream.peer_cred().is_ok_and(|peer| peer.uid() == uid) {
             continue;
         }
+        let route = router.snapshot();
+        let generation = route.generation;
         let mut report = if Instant::now() < next_sample {
             json!({ "error": "repair status busy" })
         } else {
             next_sample = Instant::now() + SAMPLE_INTERVAL;
-            let router = router.clone();
+            let router = route.cluster.clone();
             let deadline = std::time::Instant::now() + SCAN_LIMIT;
             // Wait for the blocking scan even if the client times out. A
             // disconnected client must never free a sampling slot early.
             match tokio::task::spawn_blocking(move || sample(&router, generation, deadline)).await {
                 Ok(Ok(report)) => {
-                    json!({ "membership_fingerprint": fingerprint, "report": report })
+                    json!({ "membership_fingerprint": route.fingerprint, "report": report })
                 }
                 Ok(Err(message)) => json!({ "error": message }),
                 Err(_) => json!({ "error": "repair status worker failed" }),
             }
         };
         // The local identity handshake is independent of repair sampling.
-        report["action_pin"] = json!(action_pin);
+        report["action_pin"] = json!(route.action_pin);
         let bytes = report.to_string();
         let _ = timeout(DEADLINE, stream.write_all(bytes.as_bytes())).await;
     }

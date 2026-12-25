@@ -62,6 +62,9 @@ fn action_usage(usage: &impl ReadableTable<u8, (u64, u64)>) -> io::Result<(u64, 
 }
 
 mod debt;
+#[cfg(test)]
+#[path = "store/tests/failed_sync.rs"]
+mod failed_sync;
 mod member;
 mod placement;
 mod presence;
@@ -161,6 +164,26 @@ impl Store {
     }
 
     pub fn open(dir: &Path, max_bytes: u64, max_objects: u64, max_parts: u64) -> io::Result<Self> {
+        Self::open_mode(dir, max_bytes, max_objects, max_parts, false)
+    }
+
+    /// Recover existing regular store files without initializing either file.
+    pub fn open_existing(
+        dir: &Path,
+        max_bytes: u64,
+        max_objects: u64,
+        max_parts: u64,
+    ) -> io::Result<Self> {
+        Self::open_mode(dir, max_bytes, max_objects, max_parts, true)
+    }
+
+    fn open_mode(
+        dir: &Path,
+        max_bytes: u64,
+        max_objects: u64,
+        max_parts: u64,
+        require_existing: bool,
+    ) -> io::Result<Self> {
         for name in [
             "index.db",
             "payload.seg",
@@ -182,10 +205,27 @@ impl Store {
         }
         let seg = dir.join("payload.v1.seg");
         let index = dir.join("index.v1.redb");
+        let create = if require_existing {
+            for path in [&seg, &index] {
+                if !path.symlink_metadata()?.is_file() {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "expected regular native store files",
+                    ));
+                }
+            }
+            false
+        } else {
+            match (seg.try_exists()?, index.try_exists()?) {
+                (false, false) => true,
+                (true, true) => false,
+                _ => return Err(corrupt()),
+            }
+        };
         let mut builder = Database::builder();
         builder.set_cache_size(16 << 20);
-        let (payload, db) = match (seg.try_exists()?, index.try_exists()?) {
-            (false, false) => {
+        let (payload, db) = match create {
+            true => {
                 let payload = Segment::create(&seg, max_bytes)?;
                 let db = builder
                     .create_file(File::create_new(&index)?)
@@ -202,7 +242,7 @@ impl Store {
                 File::open(dir)?.sync_all()?;
                 (payload, db)
             }
-            (true, true) => {
+            false => {
                 if seg.metadata()?.len() > max_bytes {
                     return Err(full());
                 }
@@ -247,7 +287,6 @@ impl Store {
                 }
                 (payload, db)
             }
-            _ => return Err(corrupt()),
         };
         Ok(Self {
             db: Arc::new(db),
@@ -790,6 +829,37 @@ fn trim_range(mut data: Vec<u8>, range: std::ops::Range<usize>) -> Vec<u8> {
 #[cfg(test)]
 #[path = "../../tests/support/cas_dir.rs"]
 mod cas_dir;
+
+#[test]
+fn existing_open_preserves_absent_files_and_rejects_symlinks() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let dir = cas_dir::Dir::new();
+    let reopen = || Store::open_existing(&dir.0, 1024, 8, 16);
+    assert!(reopen().is_err());
+    assert!(fs::read_dir(&dir.0).unwrap().next().is_none());
+
+    let mut store = Store::open(&dir.0, 1024, 8, 16).unwrap();
+    let key = digest(b"retained");
+    store.put(key, b"retained").unwrap();
+    drop(store);
+    for name in ["payload.v1.seg", "index.v1.redb"] {
+        let path = dir.0.join(name);
+        let detached = dir.0.join("detached");
+        fs::rename(&path, &detached).unwrap();
+        assert!(reopen().is_err());
+        assert!(!path.exists());
+        symlink(&detached, &path).unwrap();
+        assert!(reopen().is_err());
+        assert!(path.symlink_metadata().unwrap().is_symlink());
+        fs::remove_file(&path).unwrap();
+        fs::rename(detached, path).unwrap();
+    }
+    assert_eq!(
+        reopen().unwrap().get(key, 8).unwrap().as_deref(),
+        Some(&b"retained"[..])
+    );
+}
 
 #[test]
 fn verified_manifest_requires_the_same_ordered_chunks() {

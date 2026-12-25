@@ -130,7 +130,7 @@ assert env["FORGE_RETENTION"] == "second-chance"
 assert env["FORGE_INVENTORY_PORT"] == "9093"
 assert "FORGE_TRACK_OWNERS" not in env
 
-spec, pod, container, _ = render(
+spec, pod, container, env = render(
     "--kube-version", "1.29.3-gke.100", "--is-upgrade",
     "--set", "storage.accessMode=ReadWriteOncePod,storage.requireExistingStore=true,"
              "storage.size=2Gi,storage.reserveMiB=1024,probes.startupFailureThreshold=30",
@@ -142,7 +142,9 @@ assert container["startupProbe"] == {
     "exec": {"command": ["forge-service", "check"]},
     "timeoutSeconds": 5, "periodSeconds": 5, "failureThreshold": 30,
 }
+assert env["FORGE_REQUIRE_EXISTING_STORE"] == "1"
 guard, = pod["initContainers"]
+assert "FORGE_REQUIRE_EXISTING_STORE" not in {item["name"] for item in guard.get("env", [])}
 assert guard["name"] == "require-existing-store"
 assert guard["image"] == container["image"] == "forge-cache:verified"
 assert guard["imagePullPolicy"] == container["imagePullPolicy"] == "IfNotPresent"
@@ -184,10 +186,19 @@ with TemporaryDirectory() as directory:
         else:
             assert payload.read_bytes() == b"" and index.read_bytes() == b"fixture"
 
-spec, pod, _, _ = render("--set", "storage.existingClaim=private-cache,storage.requireExistingStore=true")
+spec, pod, _, env = render("--set", "storage.existingClaim=private-cache,storage.requireExistingStore=true")
 assert "volumeClaimTemplates" not in spec
 assert "persistentVolumeClaimRetentionPolicy" not in spec
 assert pod["initContainers"][0]["volumeMounts"] == guard["volumeMounts"]
+assert env["FORGE_REQUIRE_EXISTING_STORE"] == "1"
+_, maintenance_pod, _, maintenance_env = render(
+    "--set", "storage.requireExistingStore=true,lifecycle.maintenance=true", replicas=0,
+)
+assert maintenance_pod["initContainers"][0]["name"] == "require-existing-store"
+assert maintenance_env["FORGE_REQUIRE_EXISTING_STORE"] == "1"
+_, pod, _, env = render("--set", "storage.existingClaim=private-cache,storage.requireExistingStore=false")
+assert "initContainers" not in pod
+assert "FORGE_REQUIRE_EXISTING_STORE" not in env
 
 # Run the operator preflight on real Helm output. A saved rollback manifest
 # travels through the same comparison as an upgrade preview.
