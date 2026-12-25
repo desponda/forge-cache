@@ -39,18 +39,6 @@ impl Object {
 }
 
 #[derive(Clone, PartialEq, Message)]
-struct Revision {
-    #[prost(int32, tag = "2")]
-    target: i32,
-    #[prost(bytes, tag = "3")]
-    key: Vec<u8>,
-    #[prost(int64, optional, tag = "4")]
-    version: Option<i64>,
-    #[prost(int64, optional, tag = "6")]
-    modified: Option<i64>,
-}
-
-#[derive(Clone, PartialEq, Message)]
 struct Put {
     #[prost(bytes, tag = "1")]
     key: Vec<u8>,

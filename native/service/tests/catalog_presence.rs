@@ -138,6 +138,18 @@ struct ConfigComparison {
 }
 
 #[derive(Clone, PartialEq, Message)]
+struct Revision {
+    #[prost(int32, tag = "2")]
+    target: i32,
+    #[prost(bytes, tag = "3")]
+    key: Vec<u8>,
+    #[prost(int64, optional, tag = "4")]
+    version: Option<i64>,
+    #[prost(int64, optional, tag = "6")]
+    modified: Option<i64>,
+}
+
+#[derive(Clone, PartialEq, Message)]
 struct ExactKey {
     #[prost(bytes, tag = "1")]
     key: Vec<u8>,
@@ -264,6 +276,8 @@ impl Endpoint for Membership {
 }
 
 struct MetadataFixture {
+    config: Vec<u8>,
+    bootstrap: Transaction,
     ready: Transaction,
     probe: Transaction,
     usage: Vec<u8>,
@@ -287,7 +301,20 @@ impl Endpoint for Catalog {
             return Err(error);
         }
         let mut responses = Vec::new();
-        if request == self.1.probe
+        if request == self.1.bootstrap {
+            responses.push(ReadReply {
+                range: Some(RangeReply {
+                    rows: vec![Row {
+                        key: CONFIG.to_vec(),
+                        created: 1,
+                        revision: 1,
+                        version: 1,
+                        value: self.1.config.clone(),
+                    }],
+                    count: 1,
+                }),
+            });
+        } else if request == self.1.probe
             || self
                 .1
                 .uploads
@@ -333,12 +360,25 @@ fn get(key: &[u8]) -> Vec<u8> {
 }
 
 fn catalog_fixture(config: Vec<u8>) -> MetadataFixture {
-    let ready = Transaction {
+    let bootstrap = Transaction {
         comparisons: vec![
             ConfigComparison {
                 target: 3,
                 key: CONFIG.to_vec(),
-                value: config,
+                value: config.clone(),
+            }
+            .encode_to_vec(),
+        ],
+        success: vec![get(CONFIG), get(USAGE)],
+        failure: vec![],
+    };
+    let ready = Transaction {
+        comparisons: vec![
+            Revision {
+                target: 2,
+                key: CONFIG.to_vec(),
+                version: None,
+                modified: Some(1),
             }
             .encode_to_vec(),
         ],
@@ -352,6 +392,8 @@ fn catalog_fixture(config: Vec<u8>) -> MetadataFixture {
     probe.success.insert(0, get(&key));
 
     MetadataFixture {
+        config,
+        bootstrap,
         ready,
         probe,
         usage: seal(USAGE, &[0; 24]),

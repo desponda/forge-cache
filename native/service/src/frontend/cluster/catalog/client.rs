@@ -60,13 +60,24 @@ where
         grpc.ready().await.map_err(|_| unavailable())?;
         let mut request = tonic::Request::new(input);
         request.set_timeout(ATTEMPT);
-        grpc.unary(
-            request,
-            PathAndQuery::from_static(path),
-            ProstCodec::default(),
-        )
+        // A mutation result is meaningful only after exactly one message
+        // and a successful terminal status, both inside this attempt.
+        async {
+            let mut stream = grpc
+                .server_streaming(
+                    request,
+                    PathAndQuery::from_static(path),
+                    ProstCodec::default(),
+                )
+                .await?
+                .into_inner();
+            let reply = stream.message().await?.ok_or_else(invalid)?;
+            if stream.message().await?.is_some() {
+                return Err(invalid());
+            }
+            Ok(reply)
+        }
         .await
-        .map(|r| r.into_inner())
         .map_err(|e| match e.code() {
             Code::ResourceExhausted => Status::resource_exhausted("metadata capacity exhausted"),
             Code::DataLoss | Code::InvalidArgument | Code::OutOfRange | Code::Unimplemented => {
@@ -161,7 +172,7 @@ impl Client {
             .try_acquire()
             .map_err(|_| Status::resource_exhausted("metadata RPC limit"))?;
         if request.ops.is_empty()
-            || request.ops.len() > LIMIT + 1
+            || request.ops.len() > LIMIT + 2
             || request.conditions.len() > LIMIT + 3
         {
             return Err(Status::internal("invalid metadata transaction shape"));

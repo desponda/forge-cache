@@ -20,6 +20,7 @@ fn invalid() -> Status {
 
 struct Snapshot {
     usage: Usage,
+    origin: i64,
     revision: i64,
     rows: Vec<Option<Entry>>,
 }
@@ -40,29 +41,51 @@ fn distinct(keys: &[Blob]) -> Vec<Blob> {
 }
 
 impl Catalog {
-    fn guard(&self) -> Compare {
-        Compare::value(CONFIG, &self.config)
-    }
-
     async fn snapshot(&self, keys: &[Vec<u8>]) -> Result<Snapshot, Status> {
-        let mut ops = Vec::with_capacity(keys.len() + 1);
+        // Bootstrap ties the exact configuration to the creation of usage
+        // in one transaction. Thereafter the immutable revision suffices,
+        // avoiding retransmission of the entire topology on every page.
+        let origin = self.origin.get().copied();
+        let mut ops = Vec::with_capacity(keys.len() + 2);
         ops.extend(keys.iter().map(|key| Op::get(key)));
+        let guard = if let Some(revision) = origin {
+            Compare::revision(CONFIG, revision)
+        } else {
+            ops.push(Op::get(CONFIG));
+            Compare::value(CONFIG, &self.config)
+        };
         ops.push(Op::get(USAGE_KEY));
         let mut rows = self
             .client
             .transact(Txn {
-                conditions: vec![self.guard()],
+                conditions: vec![guard],
                 ops,
             })
             .await?
             .ok_or_else(|| Status::failed_precondition("catalog configuration mismatch"))?;
         let row = rows.pop().flatten().ok_or_else(invalid)?;
         let usage = Usage::decode(&row.value)?;
-        if rows.iter().flatten().any(|v| v.revision > row.revision) {
+        if origin.is_none() {
+            let config = rows.pop().flatten().ok_or_else(invalid)?;
+            if config.version != 1
+                || config.revision != config.created
+                || config.created != row.created
+                || config.value != self.config
+            {
+                return Err(invalid());
+            }
+        }
+        if rows
+            .iter()
+            .flatten()
+            .any(|v| v.created <= row.created || v.revision > row.revision)
+            || *self.origin.get_or_init(|| row.created) != row.created
+        {
             return Err(invalid());
         }
         Ok(Snapshot {
             usage,
+            origin: row.created,
             revision: row.revision,
             rows,
         })
@@ -79,7 +102,7 @@ impl Catalog {
         usage: Usage,
     ) -> Result<bool, Status> {
         let mut conditions = vec![
-            self.guard(),
+            Compare::revision(CONFIG, snapshot.origin),
             Compare::revision(USAGE_KEY, snapshot.revision),
         ];
         let mut ops = Vec::with_capacity(writes.len() + 1);
@@ -119,12 +142,19 @@ impl Catalog {
     async fn inspect(&self, items: &[Blob]) -> Result<(HashSet<Blob>, Option<Usage>), Status> {
         let mut missing = HashSet::new();
         let mut usage = None;
+        let mut observed = 0u64;
         for page in distinct(items).chunks(LIMIT) {
             let keys: Vec<_> = page
                 .iter()
                 .map(|&(k, n)| record::object_key(k, n))
                 .collect();
             let snapshot = self.blobs(&keys).await?;
+            // Every earlier page's distinct immutable receipts must still
+            // be included in the latest linearizable usage count.
+            observed += snapshot.rows.iter().flatten().count() as u64;
+            if observed > snapshot.usage.blobs {
+                return Err(invalid());
+            }
             usage = Some(snapshot.usage);
             for (blob, row) in page.iter().zip(snapshot.rows) {
                 if row.is_none() {
@@ -210,9 +240,9 @@ impl Catalog {
             .as_ref()
             .ok_or_else(|| Status::not_found("missing action"))?;
         let data = record::open(&row.key, &row.value)?;
-        if snapshot.usage.actions == 0 || snapshot.usage.action_bytes < data.len() as u64 {
-            return Err(invalid());
-        }
+        // Apply the same residual quota invariant as an unchanged update.
+        let len = data.len() as u64;
+        snapshot.usage.put_action(Some(len), len)?;
         Ok(data.to_vec())
     }
 

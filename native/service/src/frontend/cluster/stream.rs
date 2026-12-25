@@ -508,6 +508,9 @@ impl ByteStream for Cluster {
         } else {
             self.write_upload(key, &name, &payload, None).await?;
         }
+        // Each HTTP/2 body retains its own reference until drained. Once
+        // the owners replied, metadata I/O needs only the digest and size.
+        drop(payload);
         if let Some(catalog) = self.catalog() {
             catalog.publish(&[(key, committed_size as u64)]).await?;
         }

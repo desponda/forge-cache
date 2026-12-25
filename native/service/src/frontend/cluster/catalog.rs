@@ -23,6 +23,7 @@ pub(super) struct Catalog {
     client: Client,
     config: Vec<u8>,
     fingerprint: [u8; 32],
+    origin: std::sync::OnceLock<i64>,
 }
 
 impl Catalog {
@@ -34,6 +35,7 @@ impl Catalog {
             client,
             config,
             fingerprint,
+            origin: std::sync::OnceLock::new(),
         })
     }
 
