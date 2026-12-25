@@ -24,6 +24,16 @@ struct Job {
     notify: oneshot::Sender<Reply>,
 }
 
+impl Job {
+    fn finish(self, reply: Reply) {
+        // A woken caller can immediately return both its worker and transfer
+        // permits. Release the input they cover before publishing the reply.
+        drop(self.items);
+        drop(self.cancel);
+        let _ = self.notify.send(reply);
+    }
+}
+
 #[derive(Default)]
 struct Pending {
     jobs: VecDeque<Job>,
@@ -288,7 +298,7 @@ impl Queue {
                 } else {
                     Self::one_stream(db, &job.items)
                 };
-                let _ = job.notify.send(result);
+                job.finish(result);
                 return;
             }
             Ok(Some(values)) => {
@@ -307,7 +317,7 @@ impl Queue {
             .into_iter()
             .filter_map(|job| {
                 if job.cancel.is_closed() {
-                    let _ = job.notify.send(Err(cancelled()));
+                    job.finish(Err(cancelled()));
                     None
                 } else {
                     Some(job)
@@ -332,7 +342,7 @@ impl Queue {
                 Ok(values) => Ok(values.by_ref().take(job.items.len()).collect()),
                 Err(status) => Err(status.clone()),
             };
-            let _ = job.notify.send(reply);
+            job.finish(reply);
         }
     }
 }

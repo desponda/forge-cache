@@ -80,10 +80,9 @@ uses no extra payload copy.
 Independent admission can use up to 3 MiB to verify one stored duplicate
 or up to 256 KiB to verify a reused chunk.
 
-One completed job of up to 3 MiB can briefly outlive its permit when
-its caller collects the reply before the writer drops the input.
-That handoff happens after the writer releases its verification scratch,
-so either can raise the logical queued-stream payload bound to 15 MiB.
+The writer releases a completed input before publishing its reply.
+Including one duplicate verification buffer, the logical queued-stream
+payload bound is 15 MiB.
 After handoff to a storage worker, disconnects can skip unstarted jobs
 but do not interrupt blocking storage work or release its permits early.
 The 12 MiB overlaps the four × 16 MiB budget for standard upload
