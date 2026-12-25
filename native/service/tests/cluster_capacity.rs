@@ -2,9 +2,6 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
-#[path = "../examples/forge-verify/process.rs"]
-#[allow(dead_code)]
-mod process;
 #[path = "../examples/forge-verify/operator/rpc.rs"]
 #[allow(dead_code)]
 mod rpc;
@@ -138,7 +135,15 @@ async fn report(root: &TestRoot, config: &Path, complete: bool) -> Value {
         .current_dir(root.path())
         .arg("cluster-capacity")
         .arg(config);
-    let output = tokio::task::spawn_blocking(move || process::output(&mut command, CALL, 32 << 10))
+    let (reader, writer) = io::pipe().unwrap();
+    let child = root.start_report(command, writer).unwrap();
+    let stdout = tokio::task::spawn_blocking(move || {
+        let mut buf = Vec::new();
+        reader.take((32 << 10) + 1).read_to_end(&mut buf).unwrap();
+        assert!(buf.len() <= 32 << 10);
+        buf
+    });
+    let output = tokio::task::spawn_blocking(move || child.wait(CALL))
         .await
         .unwrap()
         .expect("bounded cluster-capacity invocation");
@@ -147,7 +152,8 @@ async fn report(root: &TestRoot, config: &Path, complete: bool) -> Value {
         Some(i32::from(!complete)),
         "{output:?}"
     );
-    let json: Value = serde_json::from_slice(&output.stdout).expect("one JSON capacity report");
+    let json: Value =
+        serde_json::from_slice(&stdout.await.unwrap()).expect("one JSON capacity report");
     assert_eq!(json["generation"], 1);
     assert_eq!(json["complete"], complete);
     assert_eq!(json["groups"].as_array().unwrap().len(), 1);

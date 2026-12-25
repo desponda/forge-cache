@@ -170,11 +170,21 @@ fn result(exit_code: i32) -> ActionResult {
     }
 }
 
+async fn stop(mut service: Service) {
+    // Keep driving the client runtime while the last HTTP/2 connection
+    // drains. Blocking this task can prevent the owner from finishing.
+    let exit = tokio::task::spawn_blocking(move || service.terminate(START))
+        .await
+        .unwrap()
+        .expect("capacity owner shutdown");
+    assert!(exit.status.success(), "{exit:?}");
+}
+
 #[tokio::test]
 async fn pinned_capacity_tracks_pressure_and_strict_reopen() {
     let root = TestRoot::new().unwrap();
     let path = root.store("pinned-capacity").unwrap();
-    let mut service = owner(&root, &path, false, false, false);
+    let service = owner(&root, &path, false, false, false);
     let original_pin = pin(channel(&service)).await;
     let pins = std::slice::from_ref(&original_pin);
     let mut migration = MigrationClient::new(channel(&service));
@@ -191,9 +201,9 @@ async fn pinned_capacity_tracks_pressure_and_strict_reopen() {
     .unwrap_err();
     assert_eq!(disabled.code(), Code::Unimplemented);
     drop(migration);
-    assert!(service.terminate(START).unwrap().status.success());
+    stop(service).await;
 
-    let mut service = owner(&root, &path, true, false, true);
+    let service = owner(&root, &path, true, false, true);
     let mut migration = MigrationClient::new(channel(&service));
     assert_eq!(
         capacity(&mut migration, &[]).await.unwrap_err().code(),
@@ -263,7 +273,7 @@ async fn pinned_capacity_tracks_pressure_and_strict_reopen() {
     );
     drop(client);
     drop(migration);
-    assert!(service.terminate(START).unwrap().status.success());
+    stop(service).await;
 
     // An unindexed suffix occupies bytes without adding an object, part or
     // committed chunk. Append it only while the private fixture is stopped.
@@ -275,7 +285,7 @@ async fn pinned_capacity_tracks_pressure_and_strict_reopen() {
     segment.sync_data().unwrap();
     drop(segment);
 
-    let mut service = owner(&root, &path, true, true, true);
+    let service = owner(&root, &path, true, true, true);
     assert_eq!(pin(channel(&service)).await, original_pin);
     let mut migration = MigrationClient::new(channel(&service));
     ledger.tail = 1;
@@ -323,5 +333,5 @@ async fn pinned_capacity_tracks_pressure_and_strict_reopen() {
     );
     drop(client);
     drop(migration);
-    assert!(service.terminate(START).unwrap().status.success());
+    stop(service).await;
 }
