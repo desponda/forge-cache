@@ -139,6 +139,8 @@ async fn exercise() {
     closed
         .bind((std::net::Ipv4Addr::LOCALHOST, target_ports[1]).into())
         .unwrap();
+    // Allow rebinding after close, then reserve the offline port exclusively.
+    closed.set_reuseaddr(false).unwrap();
     expect_lookup(address, &moving, 2, 1, 2, [true, false, true]).await;
     expect_lookup(address, &stationary, 2, 0, 2, [true; 3]).await;
     for owner in &source {

@@ -22,7 +22,7 @@ To manage the owner processes and router separately, use the following steps.
 
    ```sh
    CARGO_BUILD_JOBS=1 cargo build --offline --locked \
-     --manifest-path native/service/Cargo.toml --bin forge-service
+     --manifest-path native/service/Cargo.toml --target-dir native/service/target --bin forge-service
    service="$PWD/native/service/target/debug/forge-service"
    umask 077
    demo=$(mktemp -d /tmp/forge-dashboard.XXXXXXXX) || exit 1
