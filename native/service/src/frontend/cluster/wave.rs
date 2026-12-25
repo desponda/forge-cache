@@ -105,9 +105,15 @@ fn decide<T>(
     let mut values = [None, None, None];
     let mut failed = 0;
     let mut first = None;
+    let mut capacity = None;
     for (i, reply) in replies.into_iter().enumerate() {
         match reply {
             Some(Ok(value)) => values[i] = Some(value),
+            // A saturated candidate may abort an append. It must never
+            // mask a bad acknowledgement or identity mismatch elsewhere.
+            Some(Err(error)) if error.code() == tonic::Code::ResourceExhausted => {
+                capacity.get_or_insert(error);
+            }
             Some(Err(error)) if !transient(&error) => {
                 return Err(error);
             }
@@ -117,6 +123,9 @@ fn decide<T>(
             }
             None => failed += 1,
         }
+    }
+    if let Some(error) = capacity {
+        return Err(error);
     }
     if failed > usize::from(tolerate_one) {
         return Err(first.unwrap_or_else(|| Status::unavailable("mirror reply omitted")));

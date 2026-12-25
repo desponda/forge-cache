@@ -62,12 +62,7 @@ pub(crate) async fn grow_live(dir: &str, generation: u64, weight: u16, triple: &
     let (addr, uid) = repair_status::local_endpoint(Path::new(dir), "grow")?;
     let mut socket = timeout(HANDSHAKE, UnixStream::connect_addr(&addr))
         .await?
-        .map_err(|err| {
-            io::Error::new(
-                err.kind(),
-                format!("cannot reach strict live authority: {err}"),
-            )
-        })?;
+        .map_err(|err| io::Error::new(err.kind(), format!("cannot reach live authority: {err}")))?;
     if socket.peer_cred()?.uid() != uid {
         return Err("unexpected action authority UID".into());
     }

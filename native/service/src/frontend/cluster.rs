@@ -57,7 +57,7 @@ type Ports = [u16; 3];
 
 #[derive(Clone)]
 struct Cluster {
-    staging: Option<Arc<Cluster>>,
+    staging: Option<Arc<live::Bridge>>,
     shards: Arc<Vec<[Frontend; 3]>>,
     actions: Authority,
     debt: Option<Arc<edge_repair::Endpoint>>,
@@ -389,7 +389,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     });
     let mut growth = None;
     if matches!(role, Role::Authority(_)) {
-        if !recover {
+        if !edge_repair {
             growth = Some(live::Coordinator::bind(
                 root,
                 &ports,
@@ -430,9 +430,9 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
             result?;
             Err("edge repair listener stopped".into())
         }
-        _=router.recover(), if recover => Err("repair worker stopped".into()),
+        _=routes.recover(), if recover => Err("repair worker stopped".into()),
         result = live::serve(growth) => result,
-        result = crate::serve(shutdown, listener, routes, admission,None) => result,
+        result = crate::serve(shutdown, listener, routes.clone(), admission,None) => result,
         Ok(()) = failed => Err("uncertain action commit, restart required".into()),
     }
 }
