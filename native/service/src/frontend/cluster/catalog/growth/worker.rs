@@ -17,10 +17,12 @@ fn config_guard(epoch: &Epoch) -> Vec<Compare> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Worker(pub(super) i64);
+pub(in crate::frontend::cluster::catalog) struct Worker(
+    pub(in crate::frontend::cluster::catalog) i64,
+);
 
 impl Worker {
-    pub(super) fn guard(self) -> Compare {
+    pub(in crate::frontend::cluster::catalog) fn guard(self) -> Compare {
         Compare::revision(WORKER, self.0)
     }
 }
@@ -58,7 +60,10 @@ impl Catalog {
         Ok(row)
     }
 
-    pub(super) async fn worker_revision(&self, epoch: &Epoch) -> Result<Option<i64>> {
+    pub(in crate::frontend::cluster::catalog) async fn worker_revision(
+        &self,
+        epoch: &Epoch,
+    ) -> Result<Option<i64>> {
         Ok(self
             .worker_record(epoch)
             .await?
@@ -66,7 +71,11 @@ impl Catalog {
             .filter(|&r| r > epoch.revision))
     }
 
-    pub(super) async fn claim(&self, epoch: &Epoch, takeover: Option<i64>) -> Result<Worker> {
+    pub(in crate::frontend::cluster::catalog) async fn claim(
+        &self,
+        epoch: &Epoch,
+        takeover: Option<i64>,
+    ) -> Result<Worker> {
         if epoch.routes.next.is_none() {
             return Err("no prepared placement".into());
         }

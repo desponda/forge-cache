@@ -405,6 +405,26 @@ fn existing_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
     #[cfg(feature = "guest-lab")]
+    let args = {
+        let mut args = args;
+        if let Some(verb) = args.get_mut(1)
+            && matches!(
+                verb.as_str(),
+                "guest-quorum-status"
+                    | "guest-quorum-prepare"
+                    | "guest-quorum-grow"
+                    | "guest-quorum-abort"
+                    | "guest-quorum-resume"
+            )
+        {
+            // The operator parser is shared. Its guest path accepts only
+            // the fixed base voters, owner links and consecutive additions.
+            guest::router();
+            *verb = verb["guest-".len()..].to_owned();
+        }
+        args
+    };
+    #[cfg(feature = "guest-lab")]
     match args.as_slice() {
         [_, cmd, file] if cmd == "guest-quorum-init" => {
             guest::router();
@@ -579,7 +599,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         [_, cmd, file, generation, weight, triple, revision]
             if matches!(cmd.as_str(), "quorum-abort" | "quorum-resume") =>
         {
-            let revision = revision.parse()?;
+            let revision = revision.parse::<i64>().ok().filter(|&v| v > 0).ok_or(
+                if cmd == "quorum-abort" {
+                    "expected a positive prepare revision"
+                } else {
+                    "expected a positive worker revision"
+                },
+            )?;
             let operation = if cmd == "quorum-abort" {
                 frontend::cluster::QuorumOperation::Abort(revision)
             } else {

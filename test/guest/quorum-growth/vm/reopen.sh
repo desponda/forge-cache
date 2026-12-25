@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run with no arguments on the cold-boot control guest, after the launcher
 # observes six owner and three voter ready markers. The launcher owns their
-# shutdown and may publish /run/shared/stop after our terminal success line.
+# shutdown and may publish /host/stop after our terminal success line.
 # The control guest's links and retained ext4 /data are already configured.
 set -efu
 umask 077
@@ -132,7 +132,7 @@ route_pins() {
         }
         END {if (!found) exit 1}' "$scratch/route.out") || fail 'CONFIG revision or value disagrees with status'
     printf '%s' "$encoded" | base64 -d >"$scratch/route.bin" || fail 'invalid CONFIG encoding'
-    [ "$(wc -c <"$scratch/route.bin")" -eq 350 ] || fail 'invalid committed CONFIG length'
+    [ "$(wc -c <"$scratch/route.bin")" -eq 358 ] || fail 'invalid committed CONFIG length'
     {
         od -An -v -tx1 "$config" | tr -d ' \n'
         printf '\n'
@@ -145,22 +145,23 @@ route_pins() {
             for (i=0;i<3;i++) old[i]=at(73+34*i,32)
         }
         NR == 2 {
-            if (length($0) != 700 || at(0,24) != "666f7267652d636174616c6f672d726f757465732d763100" ||
+            if (length($0) != 716 || at(0,24) != "666f7267652d636174616c6f672d726f757465732d763100" ||
                 at(24,32) != config_hash || at(56,4) != "02010000" ||
-                at(60,17) != "666f7267652d6d656d626572732d763200" ||
-                at(77,8) != "0200000000000000" || at(85,1) != "01" ||
-                at(86,8) != "a04aa14aa24a0100") exit 1
+                at(60,8) != "0000000000000000" ||
+                at(68,17) != "666f7267652d6d656d626572732d763200" ||
+                at(85,8) != "0200000000000000" || at(93,1) != "01" ||
+                at(94,8) != "a04aa14aa24a0100") exit 1
             for (i=0;i<6;i++) {
-                pin=at(94+i*32,32)
+                pin=at(102+i*32,32)
                 if (pin !~ /[1-9a-f]/ || seen[pin]++ || (i<3 && old[i] != pin)) exit 1
                 printf "\"%s\"%s", pin, (i%3 == 2 ? "\n" : ",")
             }
-            print at(318,32)
+            print at(326,32)
             valid=1
         }
         END {if (NR != 2 || !valid) exit 1}' >"$scratch/pins" ||
         fail 'CONFIG owner pins, bootstrap fingerprint, or published weight disagree'
-    digest=$(head -c 318 "$scratch/route.bin" | sha256sum)
+    digest=$(head -c 326 "$scratch/route.bin" | sha256sum)
     [ "${digest%% *}" = "$(tail -n 1 "$scratch/pins")" ] || fail 'CONFIG checksum mismatch'
 }
 

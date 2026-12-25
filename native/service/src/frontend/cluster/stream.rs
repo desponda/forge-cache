@@ -440,6 +440,17 @@ impl ByteStream for Cluster {
     ) -> Result<Response<BoxStream<ReadResponse>>, Status> {
         let range = validate_read(request.get_ref())?;
         if let Some(catalog) = self.catalog() {
+            // The canonical empty object has neither a catalog row nor any
+            // storage bytes. Serve it independently of the current layout.
+            // Still bound the response lifetime like every other read.
+            if range.size == 0 && range.key == <[u8; 32]>::from(Sha256::digest([])) {
+                let permit = self.stream_permit().await?;
+                return Ok(Response::new(timed(
+                    Box::pin(tokio_stream::empty()),
+                    permit,
+                    Instant::now() + OWNER_TIMEOUT,
+                )));
+            }
             catalog.require(&[(range.key, range.size)]).await?;
         }
         let (view, _) = self.routed()?;

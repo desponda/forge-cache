@@ -94,7 +94,7 @@ impl Catalog {
     /// Compare both the exact route bytes and the observed revision.
     /// A lost response allows observation of the requested state only.
     /// Never replay the mutation or interpret a different append as success.
-    async fn advance(
+    pub(super) async fn advance(
         &self,
         before: &Epoch,
         after: &Routes,
@@ -346,7 +346,7 @@ pub(crate) async fn grow(
         }
     }
     coverage.finish()?;
-    confirm_pins(&base, pending).await?;
+    confirm_pins(base, pending).await?;
     catalog
         .advance(epoch, &epoch.routes.finish()?, Some(worker))
         .await?;

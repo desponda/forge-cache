@@ -8,7 +8,13 @@ export LC_ALL=C TMPDIR=/data PATH=/bin:/sbin:/usr/bin:/usr/sbin
 
 fail() { printf 'QUORUM_GROWTH_FAIL %s\n' "$*" >&2; exit 1; }
 
-[ "$#" -eq 0 ] || fail 'run.sh takes no arguments'
+# In guest mode a separate launcher supervises owner and voter lifetimes.
+# Its control VM can only reach the fixed lab links.
+case "$#:${1:-}" in
+    0:) remote=0 prefix= first_voter=127.0.0.1 abort_count=0200000000000000 ;;
+    1:guest) remote=1 prefix=guest- first_voter=198.51.100.2 abort_count=0000000000000000 ;;
+    *) fail 'usage: sh run.sh [guest]' ;;
+esac
 [ -r /proc/uptime ] || fail 'expected Linux procfs'
 awk '$2 == "/data" {
          seen++
@@ -36,7 +42,7 @@ done
 out=/data/evidence
 jobs=$out/jobs
 mkdir "$out" "$jobs"
-config=/data/quorum.conf
+config=/data/catalog.conf
 router_a=19000 router_b=19001
 voters=19201,19202,19203
 source_triple=19101,19102,19103
@@ -182,7 +188,7 @@ complete() {
 }
 
 refusal() {
-    launch "$1" 4096 /host/forge-service quorum-grow "$config" 1 "$2" "$3"
+    launch "$1" 4096 /host/forge-service "${prefix}"quorum-grow "$config" 1 "$2" "$3"
     collect "$1" 15 4096
     [ "$collected" -eq 1 ] && [ ! -s "$out/$1.out" ] && [ -s "$out/$1.err" ] ||
         fail "expected a clean refusal for $1 (status $collected)"
@@ -249,7 +255,7 @@ start_owners() {
 }
 
 start_router() {
-    launch "$1" 16384 /host/forge-service quorum-router "$config" "$2"
+    launch "$1" 16384 /host/forge-service "${prefix}"quorum-router "$config" "$2"
     listener "$1" "$2"
     mark "router_ready role=$1 port=$2"
 }
@@ -276,7 +282,7 @@ probe_receipt() {
 }
 
 snapshot_config() {
-    launch "$1" 8192 /host/etcdctl --endpoints=http://127.0.0.1:19201 \
+    launch "$1" 8192 /host/etcdctl --endpoints="http://$first_voter:19201" \
         --dial-timeout=1s --command-timeout=3s --write-out=json \
         get /forge/v1/config --consistency=l --limit=2
     complete "$1" 5 8192
@@ -340,21 +346,22 @@ bootstrap_pins() {
 
 route_pins() {
     route_hex=$(record_hex "$out/$1.bin") || fail "cannot read CONFIG at $1"
-    printf '%s\n' "$route_hex" | awk -v phase="$2" -v base="$base" '
+    printf '%s\n' "$route_hex" | awk -v phase="$2" -v base="$base" -v aborts="$abort_count" '
         function at(off, len) { return substr($0, 2 * off + 1, 2 * len) }
         {
             if (at(0, 24) != "666f7267652d636174616c6f672d726f757465732d763100" || at(24, 32) != base)
                 exit 1
+            if (at(60, 8) != aborts) exit 1
             if (phase == "pending") {
-                if (length($0) != 1006 || at(56, 4) != "99000201" ||
-                    at(60, 17) != "666f7267652d6d656d626572732d763100" || at(77, 8) != "0100000000000000")
+                if (length($0) != 1022 || at(56, 4) != "99000201" ||
+                    at(68, 17) != "666f7267652d6d656d626572732d763100" || at(85, 8) != "0100000000000000")
                     exit 1
-                start = 213
-                if (at(85, 96) != at(start + 34, 96)) exit 1
+                start = 221
+                if (at(93, 96) != at(start + 34, 96)) exit 1
             } else {
-                if (phase != "committed" || length($0) != 700 || at(56, 4) != "02010000")
+                if (phase != "committed" || length($0) != 716 || at(56, 4) != "02010000")
                     exit 1
-                start = 60
+                start = 68
             }
             if (at(start, 17) != "666f7267652d6d656d626572732d763200" ||
                 at(start + 17, 8) != "0200000000000000" || at(start + 25, 1) != "01" ||
@@ -370,14 +377,22 @@ route_pins() {
         }
         END { exit !valid }
     ' >"$out/$1.pins" || fail "bad $2 placement or pin roster at $1"
-    case "$2" in pending) body=471;; committed) body=318;; esac
+    case "$2" in pending) body=479;; committed) body=326;; esac
     check_seal "$out/$1.bin" "$body" "$(tail -n 1 "$out/$1.pins")"
     [ "$(head -n 1 "$out/$1.pins")" = "$(head -n 1 "$out/bootstrap.pins")" ] ||
         fail "original owner pins changed at $1"
 }
 
+launch_direct() {
+    if [ "$remote" = 1 ]; then
+        launch "$1" 4096 /host/quorum-growth-probe guest-direct 1 "$2" "$3"
+    else
+        launch "$1" 4096 /host/quorum-growth-probe direct "$source_triple" "$target_triple" 1 "$2" "$3"
+    fi
+}
+
 direct_probe() {
-    launch "$1" 4096 /host/quorum-growth-probe direct "$source_triple" "$target_triple" 1 "$2" "$3"
+    launch_direct "$1" "$2" "$3"
     complete "$1" 120 4096
     direct_receipt "$1" "$2" "$3" "$4" route-committed
     mv "$out/$1.out" "$out/$1.jsonl"
@@ -389,7 +404,7 @@ direct_receipt() {
     old_ids=$(sed -n '1p' "$out/$5.pins")
     new_ids=$(sed -n '2p' "$out/$5.pins")
     grep -F '"schema":"forge-quorum-growth-probe-v1"' "$out/$1.out" |
-        grep -F '"event":"summary"' | grep -F '"mode":"direct"' | grep -F '"passed":true' |
+        grep -F '"event":"summary"' | grep -F "\"mode\":\"${prefix}direct\"" | grep -F '"passed":true' |
         grep -F "\"old_ports\":[$source_triple]" | grep -F "\"new_ports\":[$target_triple]" |
         grep -F "\"old_owner_ids\":[$old_ids]" | grep -F "\"new_owner_ids\":[$new_ids]" |
         grep -E '"weight":1[,}]' |
@@ -411,16 +426,16 @@ observe_copy() {
     copy_end=$(seconds)
     copy_end=$((copy_end + 25))
     copy_attempt=0
-    while running grow; do
+    while running "$1"; do
         copy_attempt=$((copy_attempt + 1))
-        copy_job=copy-start-$copy_attempt
-        launch "$copy_job" 4096 /host/quorum-growth-probe direct "$source_triple" "$target_triple" 1 44 1
+        copy_job=$1-copy-start-$copy_attempt
+        launch_direct "$copy_job" 44 1
         collect "$copy_job" 6 4096
         if [ "$collected" -eq 0 ]; then
             direct_receipt "$copy_job" 44 1 1 route-pending
-            mv "$out/$copy_job.out" "$out/copy-start.jsonl"
-            snapshot_config route-copying
-            require_pending route-copying
+            mv "$out/$copy_job.out" "$out/$1-copy-start.jsonl"
+            snapshot_config "$1-route-copying"
+            require_pending "$1-route-copying"
             mark 'growth_copy_verified id=44 copies=3'
             return
         fi
@@ -481,17 +496,25 @@ witness_after() {
         END { exit !found }' "$1"
 }
 
-start_voters
-start_owners
-launch init 4096 /host/forge-service quorum-init "$config" "$voters" "$source_triple"
+if [ "$remote" = 1 ]; then
+    launch init 4096 /host/forge-service guest-quorum-init "$config"
+else
+    start_voters
+    start_owners
+    launch init 4096 /host/forge-service quorum-init "$config" "$voters" "$source_triple"
+fi
 complete init 30 4096
 bootstrap_pins
 start_router router-a-initial "$router_a"
 start_router router-b-initial "$router_b"
 probe seed seed 0 160
 probe verify-seed verify 0 160
+if [ "$remote" = 0 ]; then
+    . /host/abort.sh
+    test_abort
+fi
 
-launch prepare 4096 /host/forge-service quorum-prepare "$config" 1 1 "$target_triple"
+launch prepare 4096 /host/forge-service "${prefix}"quorum-prepare "$config" 1 1 "$target_triple"
 complete prepare 30 4096
 snapshot_config route-pending
 route_pins route-pending pending
@@ -500,16 +523,53 @@ stop_server router-a-initial KILL 137
 start_router router-a-pending "$router_a"
 probe verify-pending verify 0 160
 
-for slot in 4 5 6; do
-    segment=/data/owner-$slot/payload.v1.seg
-    [ -f "$segment" ] && [ ! -L "$segment" ] && [ ! -s "$segment" ] ||
-        fail "target owner $slot has bytes before growth"
-done
+if [ "$remote" = 0 ]; then
+    for slot in 4 5 6; do
+        segment=/data/owner-$slot/payload.v1.seg
+        [ -f "$segment" ] && [ ! -L "$segment" ] && [ ! -s "$segment" ] ||
+            fail "target owner $slot has bytes before growth"
+    done
+fi
+# Prove a stopped copier cannot authorize a second scan or a stale takeover.
+# The old worker may have transferred bytes. None are evidence of commit.
+worker_status() {
+    launch "$1" 4096 /host/forge-service "${prefix}"quorum-status "$config"
+    complete "$1" 12 4096
+    live_worker=$(sed -n 's/.*"worker_revision":\([1-9][0-9]*\).*/\1/p' "$out/$1.out")
+    [ -n "$live_worker" ] && grep -q '"state":"copying"' "$out/$1.out" ||
+        fail "expected a claimed, pending worker at $1"
+}
+worker_refusal() {
+    worker_job=$1
+    shift
+    launch "$worker_job" 4096 /host/forge-service "$@"
+    collect "$worker_job" 12 4096
+    [ "$collected" -eq 1 ] && [ ! -s "$out/$worker_job.out" ] &&
+        grep -q 'worker claim differs' "$out/$worker_job.err" ||
+        fail "worker was not fenced at $worker_job"
+}
+launch first-worker 16384 env FORGE_PREFILL_MIB_PER_SECOND=1 /host/forge-service \
+    "${prefix}"quorum-grow "$config" 1 1 "$target_triple"
+# The first worker is paced. Wait for a verified moving key on the
+# destination before interrupting it, including on separate machines.
+observe_copy first-worker
+worker_status first-worker-status
+first_worker=$live_worker
+worker_refusal duplicate-worker "${prefix}"quorum-grow "$config" 1 1 "$target_triple"
+stop_server first-worker KILL 137
+worker_status after-worker-stop
+[ "$first_worker" = "$live_worker" ] || fail 'worker claim changed after worker exit'
+snapshot_config route-interrupted
+require_pending route-interrupted
 launch grow 16384 env FORGE_PREFILL_MIB_PER_SECOND=4 /host/forge-service \
-    quorum-grow "$config" 1 1 "$target_triple"
+    "${prefix}"quorum-resume "$config" 1 1 "$target_triple" "$first_worker"
 grow_fence=0
 mark "growth_started traffic_fence=$grow_fence"
-observe_copy
+observe_copy grow
+worker_status resumed-worker
+[ "$live_worker" -gt "$first_worker" ] || fail 'takeover did not fence prior worker'
+worker_refusal stale-worker "${prefix}"quorum-resume "$config" 1 1 "$target_triple" "$first_worker"
+mark "worker_resumed previous=$first_worker current=$live_worker"
 launch traffic 131072 /host/quorum-growth-probe traffic "$router_a" "$router_b" 160 95
 witness_end=$(seconds)
 witness_end=$((witness_end + 30))
@@ -557,7 +617,7 @@ start_router router-a-reopen "$router_a"
 start_router router-b-reopen "$router_b"
 probe verify-restart verify 0 256
 
-launch repeat 4096 /host/forge-service quorum-grow "$config" 1 1 "$target_triple"
+launch repeat 4096 /host/forge-service "${prefix}"quorum-grow "$config" 1 1 "$target_triple"
 complete repeat 30 4096
 refusal wrong-triple 1 "$other_triple"
 refusal wrong-weight 2 "$target_triple"
@@ -574,14 +634,16 @@ direct_probe direct-after 255 1 1
 
 stop_server router-a-reopen TERM 0
 stop_server router-b-reopen TERM 0
-for slot in 1 2 3 4 5 6; do stop_server "owner-$slot" TERM 0; done
-for slot in 1 2 3; do
-    running "voter-$slot" || fail "voter $slot exited before shutdown"
-    kill -TERM "$running_pid"
-done
-for slot in 1 2 3; do
-    collect "voter-$slot" 18 16384
-    case "$collected" in 0|143) ;; *) fail "voter $slot exit $collected after TERM";; esac
-    mark "stopped role=voter-$slot signal=TERM status=$collected"
-done
+if [ "$remote" = 0 ]; then
+    for slot in 1 2 3 4 5 6; do stop_server "owner-$slot" TERM 0; done
+    for slot in 1 2 3; do
+        running "voter-$slot" || fail "voter $slot exited before shutdown"
+        kill -TERM "$running_pid"
+    done
+    for slot in 1 2 3; do
+        collect "voter-$slot" 18 16384
+        case "$collected" in 0|143) ;; *) fail "voter $slot exit $collected after TERM";; esac
+        mark "stopped role=voter-$slot signal=TERM status=$collected"
+    done
+fi
 mark 'complete seeds=160 traffic=96 verified=256'

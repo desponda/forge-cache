@@ -1,11 +1,11 @@
 #!/bin/sh
 # Isolated guest role, with lifecycle helpers sourced by the sibling voter.sh.
-# /data is the assigned ext4 volume. /run/shared is fresh for each boot phase.
+# /data is the assigned ext4 volume. /host is a fresh read-only launcher share.
 set -efu
 umask 077
 export LC_ALL=C PATH=/bin:/sbin:/usr/bin:/usr/sbin
 
-shared=/run/shared
+shared=/host
 receipt=/data/.quorum-growth-role
 guard=/data/.quorum-growth-lock
 pid= born= logger= logger_born= scratch=
@@ -106,15 +106,14 @@ write_receipt() {
 prepare() {
     started=$(seconds) || fail 'cannot read guest uptime'
     deadline=$((started + 330))
-    ready=$shared/$role$slot.ready
     awk '
         $2 == "/data" {data++; if ($3 == "ext4" && $4 ~ /(^|,)rw(,|$)/) rw++}
         $2 ~ /^\/data\// {bad=1}
-        $2 == "/run/shared" {share++; if ($3 == "virtiofs" && $4 ~ /(^|,)rw(,|$)/) shared++}
+        $2 == "/host" {share++; if ($3 == "virtiofs" && $4 ~ /(^|,)ro(,|$)/) shared++}
         END {exit !(data == 1 && rw == 1 && !bad && share == 1 && shared == 1)}
-    ' /proc/mounts || fail 'requires dedicated ext4 /data and writable virtiofs /run/shared'
-    [ -w "$shared" ] && ! exists "$ready" && ! exists "$shared/stop" ||
-        fail 'missing writable shared directory or stale phase marker'
+    ' /proc/mounts || fail 'requires dedicated ext4 /data and read-only virtiofs /host'
+    ! exists "$shared/stop" ||
+        fail 'stale phase marker'
     IFS= read -r boot </proc/sys/kernel/random/boot_id
     boot_id "$boot" || fail 'invalid guest boot ID'
     if [ "$phase" = fresh ]; then
@@ -183,7 +182,11 @@ start_daemon() {
     : >"$scratch/daemon.log"
     # Write each captured byte as it arrives so a small readiness line is
     # visible even when the daemon has not flushed a full utility buffer.
-    (dd bs=1 count=8193 of="$scratch/daemon.log" 2>/dev/null; exec cat >/dev/null) <"$fifo" &
+    # Keep the 8 KiB workload limit. A closing voter can continue
+    # logging failed leader transfers after its peers have stopped.
+    capture=8193
+    if [ "$role" = voter ]; then capture=$((capture + 16384)); fi
+    (dd bs=1 count="$capture" of="$scratch/daemon.log" 2>/dev/null; exec cat >/dev/null) <"$fifo" &
     logger=$!
     if child "$logger"; then logger_born=$birth; fi
     env -i LC_ALL=C TMPDIR=/run "$@" >"$fifo" 2>&1 &
@@ -204,8 +207,8 @@ budget() {
 ready_and_wait() {
     budget
     ! exists "$shared/stop" || fail 'stop arrived before readiness'
-    # The empty marker is a create-new notification. The console carries evidence.
-    (set -C; : >"$ready") || fail 'cannot publish unique readiness marker'
+    # The launcher observes this on the console. Guests cannot change
+    # the executable image or another machine's readiness evidence.
     printf '%s_READY slot=%s phase=%s boot=%s endpoint=%s\n' "$label" "$slot" "$phase" "$boot" "$endpoint"
     while :; do
         budget
@@ -217,6 +220,8 @@ ready_and_wait() {
 
 stop_daemon() {
     live "$pid" "$born" || fail 'daemon exited before requested stop'
+    before_stop=$(wc -c <"$scratch/daemon.log")
+    [ "$before_stop" -le 8192 ] || fail 'daemon log exceeded 8 KiB before shutdown'
     kill -TERM "$pid" || fail 'cannot send SIGTERM'
     exited "$pid" "$born" 18 || fail 'daemon did not exit after SIGTERM'
     daemon_status=$status
@@ -224,7 +229,14 @@ stop_daemon() {
     exited "$logger" "$logger_born" 2 || fail 'daemon log reader did not drain'
     logger=
     [ "$status" = 0 ] || fail 'daemon log reader failed'
-    [ "$(wc -c <"$scratch/daemon.log")" -le 8192 ] || fail 'daemon log exceeded 8 KiB'
+    total=$(wc -c <"$scratch/daemon.log")
+    if [ "$role" = voter ]; then
+        [ "$((total - before_stop))" -le 16384 ] || fail 'voter shutdown log exceeded 16 KiB'
+    else
+        [ "$total" -le 8192 ] || fail 'owner log exceeded 8 KiB'
+    fi
+    printf '%s_LOG slot=%s active_bytes=%s shutdown_bytes=%s\n' \
+        "$label" "$slot" "$before_stop" "$((total - before_stop))"
     case "$role:$daemon_status" in owner:0|voter:0|voter:143) ;; *)
         fail "daemon exit $daemon_status after SIGTERM" ;;
     esac

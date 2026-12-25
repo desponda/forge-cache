@@ -156,7 +156,7 @@ impl Catalog {
         Ok(snapshot)
     }
 
-    async fn inspect(&self, items: &[Blob]) -> Result<(HashSet<Blob>, Option<Usage>), Status> {
+    async fn inspect(&self, items: &[Blob]) -> Result<(HashSet<Blob>, Usage), Status> {
         let mut missing = HashSet::new();
         let mut usage = None;
         let mut observed = 0u64;
@@ -179,6 +179,12 @@ impl Catalog {
                 }
             }
         }
+        // An implicit empty blob has no receipt, but the following owner
+        // operation still needs the latest placement, even on an idle router.
+        let usage = match usage {
+            Some(usage) => usage,
+            None => self.snapshot(&[]).await?.usage,
+        };
         Ok((missing, usage))
     }
 
@@ -210,10 +216,6 @@ impl Catalog {
         }
         drop(sizes);
         let (missing, usage) = self.inspect(items).await?;
-        let Some(usage) = usage else {
-            self.ready().await?;
-            return Ok(missing);
-        };
         usage.add_blobs(missing.len() as u64)?;
         Ok(missing)
     }
@@ -226,6 +228,7 @@ impl Catalog {
         size: u64,
     ) -> Result<i64, Status> {
         if size == 0 && key == <[u8; 32]>::from(Sha256::digest([])) {
+            self.ready().await?;
             return Ok(0);
         }
         let snapshot = self.blobs(&[record::object_key(key, size)]).await?;
