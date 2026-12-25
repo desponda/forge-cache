@@ -1,10 +1,12 @@
+use crate::frontend::spool_lease::{SpoolFile, SpoolLease, SpoolWriter};
 use crate::wire::google::bytestream::{
     QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse, WriteRequest,
     WriteResponse, byte_stream_server::ByteStream,
 };
 use crate::{Cache, api, parse, storage_error};
-use forge_service::store::OBJECT_LIMIT;
+use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
 use prost::bytes::Bytes;
+use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Request, Response, Status, Streaming, codegen::BoxStream};
@@ -96,21 +98,54 @@ pub(crate) async fn upload(
     input: Streaming<WriteRequest>,
 ) -> Result<([u8; 32], String, Vec<u8>), Status> {
     match receive(input, None).await? {
-        Upload::Buffered(key, name, bytes) => Ok((key, name, bytes)),
-        Upload::Staged(_) => Err(Status::internal("unexpected staged upload")),
+        Upload::Routed(RouterUpload::Buffered(key, name, bytes)) => Ok((key, name, bytes)),
+        _ => Err(Status::internal("unexpected staged upload")),
     }
 }
 
-enum Upload {
+pub(crate) enum RouterUpload {
     Buffered([u8; 32], String, Vec<u8>),
+    Sealed([u8; 32], String, Arc<SpoolFile>),
+}
+
+/// Validate a complete routed upload before exposing either backing to the caller.
+pub(crate) async fn router_upload(
+    input: Streaming<WriteRequest>,
+    lease: &SpoolLease,
+    permit: &mut Option<OwnedSemaphorePermit>,
+) -> Result<RouterUpload, Status> {
+    let Upload::Routed(upload) = receive(input, Some(ScratchTarget::Router(lease, permit))).await?
+    else {
+        return Err(Status::internal("unexpected owner upload"));
+    };
+    if let RouterUpload::Buffered(key, _, bytes) = &upload
+        && <[u8; 32]>::from(Sha256::digest(bytes)) != *key
+    {
+        return Err(Status::invalid_argument("upload digest mismatch"));
+    }
+    Ok(upload)
+}
+
+enum Upload {
+    Routed(RouterUpload),
     Staged(staging::Prepared),
 }
 
+enum ScratchTarget<'a> {
+    Owner(&'a Budget, &'a mut Option<OwnedSemaphorePermit>),
+    Router(&'a SpoolLease, &'a mut Option<OwnedSemaphorePermit>),
+}
+
+enum ScratchWriter {
+    Owner(staging::Writer),
+    Router(SpoolWriter),
+}
+
 // Use the same resource, offset, length and clean-EOF rules for memory
-// and scratch uploads. A frontend never passes an owner staging budget.
+// and scratch uploads.
 async fn receive(
     mut input: Streaming<WriteRequest>,
-    staging: Option<(&Budget, &mut Option<OwnedSemaphorePermit>)>,
+    target: Option<ScratchTarget<'_>>,
 ) -> Result<Upload, Status> {
     let mut frame = input
         .message()
@@ -120,11 +155,23 @@ async fn receive(
     let (key, size) = resource(&name, true)?;
     let mut bytes = Vec::new();
     let mut scratch = if size > OBJECT_LIMIT as u64 {
-        let (budget, permit) =
-            staging.ok_or_else(|| Status::invalid_argument("blob exceeds 16 MiB"))?;
-        let reserved = budget.reserve(key, size).map_err(large::scratch_error)?;
-        let writer = large::blocking(permit, move || reserved.open()).await?;
-        Some((writer, permit))
+        let scratch = match target {
+            Some(ScratchTarget::Owner(budget, permit)) => {
+                let reserved = budget.reserve(key, size).map_err(large::scratch_error)?;
+                let writer = large::blocking(permit, move || reserved.open()).await?;
+                (ScratchWriter::Owner(writer), permit)
+            }
+            Some(ScratchTarget::Router(lease, permit)) => {
+                if size > LARGE_OBJECT_LIMIT as u64 {
+                    return Err(Status::invalid_argument("blob exceeds 128 MiB"));
+                }
+                let lease = lease.clone();
+                let writer = large::blocking(permit, move || lease.create(size)).await?;
+                (ScratchWriter::Router(writer), permit)
+            }
+            None => return Err(Status::invalid_argument("blob exceeds 16 MiB")),
+        };
+        Some(scratch)
     } else {
         bytes.reserve_exact(size as usize);
         None
@@ -148,7 +195,15 @@ async fn receive(
         }
         if let Some((writer, permit)) = scratch.take() {
             let data = frame.data;
-            let writer = large::blocking(permit, move || writer.append(offset, &data)).await?;
+            let writer = large::blocking(permit, move || match writer {
+                ScratchWriter::Owner(writer) => {
+                    writer.append(offset, &data).map(ScratchWriter::Owner)
+                }
+                ScratchWriter::Router(writer) => {
+                    writer.append(offset, &data).map(ScratchWriter::Router)
+                }
+            })
+            .await?;
             scratch = Some((writer, permit));
         } else {
             bytes.extend_from_slice(&frame.data);
@@ -166,10 +221,14 @@ async fn receive(
             .ok_or_else(|| Status::invalid_argument("unfinished upload"))?;
     }
     match scratch {
-        Some((writer, permit)) => Ok(Upload::Staged(
+        Some((ScratchWriter::Owner(writer), permit)) => Ok(Upload::Staged(
             large::blocking(permit, move || writer.prepare()).await?,
         )),
-        None => Ok(Upload::Buffered(key, name, bytes)),
+        Some((ScratchWriter::Router(writer), permit)) => {
+            let file = large::blocking(permit, move || writer.seal(key)).await?;
+            Ok(Upload::Routed(RouterUpload::Sealed(key, name, file)))
+        }
+        None => Ok(Upload::Routed(RouterUpload::Buffered(key, name, bytes))),
     }
 }
 
@@ -236,7 +295,10 @@ impl ByteStream for Cache {
         request: Request<Streaming<WriteRequest>>,
     ) -> Result<Response<WriteResponse>, Status> {
         let mut permit = Some(transfer(&self.transfers, &self.transfer_waiters).await?);
-        let staging = self.staging.as_ref().map(|budget| (budget, &mut permit));
+        let staging = self
+            .staging
+            .as_ref()
+            .map(|budget| ScratchTarget::Owner(budget, &mut permit));
         let upload = receive(request.into_inner(), staging).await?;
         self.run(move |store| {
             let _hold = permit;
@@ -244,7 +306,7 @@ impl ByteStream for Cache {
                 .write()
                 .map_err(|_| Status::internal("store unavailable"))?;
             let size = match upload {
-                Upload::Buffered(key, _, bytes) => {
+                Upload::Routed(RouterUpload::Buffered(key, _, bytes)) => {
                     db.put(key, &bytes).map_err(storage_error)?;
                     bytes.len() as u64
                 }
@@ -253,6 +315,9 @@ impl ByteStream for Cache {
                         return Err(Status::internal("large owner policy changed"));
                     };
                     prepared.admit(owner).map_err(storage_error)?
+                }
+                Upload::Routed(RouterUpload::Sealed(..)) => {
+                    return Err(Status::internal("unexpected router upload"));
                 }
             };
             Ok(WriteResponse {
