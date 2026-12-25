@@ -82,6 +82,8 @@ The owner must review these gates before issuing a production release. Existing 
 
 The [guest scale sweep](GUEST_SCALE.md) and [persistent live append](GUEST_EXPANSION.md) supply single-host controls for verified bytes, replica placement, latency and guest block traffic. The clean scale repeat reached 27.7% of linear throughput at 12 owners with two client lanes and a 64 MiB corpus. Before using a new run for the scale gate, demonstrate measured client headroom with the same corpus and agreed p99 and error budgets, report bridge drops and per-shard skew, and collect independent device and network counters. Separate fresh seeds, steady verified hits and mixed activity when accounting for storage writes.
 
+The [four-guest traffic drill](K3S_REOPEN.md#foreground-traffic-and-repair) uses one host and a planned router gap. Keep the foreground client running through router replacement on independent machines before claiming continuous availability. Match every acknowledgement to a readback on the repaired owners and report both refusal counts and unacknowledged attempts.
+
 ## Capacity planning
 
 Run the portable Rust calculator for 1 PB of unique encoded payload, three copies, 32 TB per node and 75% target occupancy.

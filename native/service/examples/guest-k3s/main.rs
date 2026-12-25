@@ -12,6 +12,7 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 mod json;
+mod traffic;
 mod verdict;
 
 const MAX_JSON: usize = 1 << 20;
@@ -32,7 +33,9 @@ guest-k3s volume CLAIM PVC_JSON PV_JSON Read two JSON files. Print CLAIM PVC_UID
 guest-k3s health full|one_unavailable [GENERATION]
                                         Read guest-health JSON on stdin. Print its generation.
 guest-k3s debt GENERATION COUNT         Read repair-status JSON on stdin.
-guest-k3s load MODE PORT FIRST COUNT    Check one guest-load seed or verify receipt on stdin.
+guest-k3s load MODE PORT FIRST COUNT    Check a seed, verify or verify-owner receipt on stdin.
+guest-k3s traffic MODE FIRST FENCE      Check pod traffic JSONL on stdin. Print the witness
+                                        index or final CSV for mode witness or final.
 guest-k3s chart-reopen BEFORE AFTER     Check the two retained chart object snapshots.
 guest-k3s verdict distributed           Require the direct rejoined-owner workload witness.
 guest-k3s verdict distributed-routed    Check an older four-guest console for routed evidence.
@@ -399,6 +402,15 @@ fn dispatch(args: &[OsString], input: impl Read, mut output: impl Write) -> Resu
         }
         [cmd, generation, count] if cmd == "debt" => {
             debt(&json::read(input)?, decimal(generation)?, decimal(count)?)?;
+        }
+        [cmd, mode, first, fence] if cmd == "traffic" => {
+            traffic::ledger(
+                argument(mode)?,
+                decimal(first)?,
+                decimal(fence)?,
+                input,
+                &mut output,
+            )?;
         }
         [cmd, mode, port, first, count] if cmd == "load" => {
             verdict::workload_report(

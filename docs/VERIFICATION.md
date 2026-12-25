@@ -7,7 +7,7 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml --featur
   --bin forge-service --test guest_cli --example guest-load --example guest-k3s \
   --example disk-reopen --example disk-deltas --example disk-receipts --example pressure-reopen \
   --example guest-usage --example guest-summary --example guest-cost \
-  --example guest-cost-replay --example guest-expansion-cost
+  --example guest-cost-replay --example guest-expansion-cost --example pod-traffic
 ```
 
 The `guest-k3s` tests consume synthetic evidence offline. Run the
@@ -16,6 +16,16 @@ replay the private control console with `guest-k3s verdict chart` or
 `guest-k3s verdict distributed`. The [recorded candidate runs](K3S_REOPEN.md#recorded-candidate-runs)
 include both inline chart binding witnesses and the direct read on the
 returning owner. Use `distributed-routed` only for older routed-only logs.
+
+The [traffic drill](../test/k3s/traffic/README.md) has separate receipts.
+Check the offline fixtures in CI and run the [four-guest scenario](K3S_REOPEN.md#foreground-traffic-and-repair)
+in fresh guests. Preserve all foreground attempts and direct read results.
+
+    cargo test --locked --offline --manifest-path native/service/Cargo.toml --example guest-load -- verify_owner_is_unavailable_without_guest_lab
+    cargo build --locked --offline --manifest-path native/service/Cargo.toml --example guest-k3s
+    PATH="$PWD/native/service/target/debug/examples:$PATH" sh test/k3s/traffic/test-ledger.sh
+    sh test/k3s/traffic/test-status.sh
+    sh test/k3s/traffic/test-direct.sh
 
 With Helm on PATH, run the offline mount and cleanup faults using
 `cargo run --locked --offline --manifest-path native/service/Cargo.toml --example guest-k3s-audit`.
