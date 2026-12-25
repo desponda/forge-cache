@@ -257,9 +257,14 @@ fn replacement_envelope_cannot_reopen_against_a_stale_or_resolved_receipt() {
     store
         .abandon_replacement(record.intent, intent.plan.current)
         .unwrap();
-    let aborted = store
+    store
         .resolve_abandoned_replacement(intent, intent.plan.current)
         .unwrap();
+    lease.restore_predecessor(&BASE, &mut store, intent).unwrap();
+    let canonical = lease.load(&BASE).unwrap();
+    assert!(reopen_authority(&mut store, &canonical, &BASE, true, true).unwrap().is_none());
+    let aborted = store.replacement_state().unwrap().last.unwrap();
+    assert_eq!(aborted.phase, ReplacementPhase::Aborted);
     assert!(reopen_authority(&mut store, &snapshot, &BASE, true, true).is_err());
     assert_eq!(store.replacement_state().unwrap().last, Some(aborted));
     assert!(store.replacement_state().unwrap().active.is_none());
@@ -286,7 +291,7 @@ fn replacement_restore_can_reopen_before_or_after_the_predecessor_rename() {
             .resolve_abandoned_replacement(intent, intent.plan.current)
             .unwrap();
         if renamed {
-            old.publish(&dir.0, &BASE).unwrap();
+            lease.restore_predecessor(&BASE, &mut store, intent).unwrap();
         }
         drop((store, lease));
 

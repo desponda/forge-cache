@@ -44,7 +44,7 @@ impl Members {
         })
     }
 
-    fn replacement_receipt(
+    pub(super) fn replacement_receipt(
         &self,
         base: &[Ports],
         plan: ReplacementPlan,
@@ -122,6 +122,10 @@ pub(in crate::frontend::cluster) fn reopen_authority(
 
     let active = state.active.ok_or("missing replacement intent")?;
     let receipt = membership.replacement_receipt(base, active.intent.plan)?;
+    if active.phase == ReplacementPhase::Restoring && receipt == active.intent.plan.current {
+        store.finish_restoring_replacement(active.intent, receipt)?;
+        return Ok(None);
+    }
     if receipt != active.intent.plan.next {
         return Err(
             "active replacement predecessor lacks the authority membership envelope".into(),

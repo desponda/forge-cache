@@ -5,7 +5,7 @@ use super::{
     super::{Ports, live, members, read_layout},
     Members, Result,
 };
-use forge_service::store::ReplacementIntent;
+use forge_service::store::{ReplacementIntent, ReplacementPhase};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -115,6 +115,51 @@ impl PlacementLease {
         } else {
             let bytes = encode(&current.members, base, intent)?;
             members::publish_bytes(&self.root, &bytes, sync)?;
+        }
+        Ok(())
+    }
+
+    /// Publish the canonical predecessor after the durable restore handoff.
+    /// The caller keeps both the lease and its exclusive Store borrow through
+    /// strict reload and finalization. Retrying a lost sync is safe.
+    #[allow(dead_code, reason = "the live abort coordinator calls this after draining")]
+    pub(in crate::frontend::cluster) fn restore_predecessor(
+        &self,
+        base: &[Ports],
+        store: &mut crate::Store,
+        intent: ReplacementIntent,
+    ) -> Result<()> {
+        self.restore_with(base, store, intent, File::sync_all)
+    }
+
+    fn restore_with(
+        &self,
+        base: &[Ports],
+        store: &mut crate::Store,
+        intent: ReplacementIntent,
+        sync: impl Fn(&File) -> io::Result<()>,
+    ) -> Result<()> {
+        self.check_layout(base)?;
+        let active = store.replacement_state()?.active;
+        if !active.is_some_and(|row| {
+            row.intent == intent && row.phase == ReplacementPhase::Restoring
+        }) {
+            return Err("predecessor restore requires the exact durable handoff".into());
+        }
+        let (current, file) = AuthorityMembership::read(&self.root, base)?;
+        if current.members.replacement_receipt(base, intent.plan)? != intent.plan.current {
+            return Err("restore cannot overwrite the replacement successor".into());
+        }
+        match current.intent {
+            Some(existing) if existing == intent => {
+                let bytes = current.members.encode(base)?;
+                members::publish_bytes(&self.root, &bytes, sync)?;
+            }
+            Some(_) => return Err("restore envelope differs from the durable handoff".into()),
+            None => {
+                sync(&file)?;
+                sync(&File::open(&self.root)?)?;
+            }
         }
         Ok(())
     }

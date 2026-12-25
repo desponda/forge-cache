@@ -4,6 +4,9 @@ use super::*;
 
 pub(in crate::store) const REPLACEMENTS: TableDefinition<u8, &[u8]> =
     TableDefinition::new("placement.replacement.v1");
+pub(in crate::store) const CANDIDATES: TableDefinition<&Key, u64> =
+    TableDefinition::new("placement.replacement.candidates.v1");
+const MAX_ATTEMPTS: u64 = 4096;
 const ACTIVE: u8 = 0;
 const LAST: u8 = 1;
 const MAGIC: &[u8] = b"forge-replacement-v1\0";
@@ -36,6 +39,7 @@ pub enum ReplacementPhase {
     Abandoned = 3,
     Committed = 4,
     Aborted = 5,
+    Restoring = 6,
 }
 
 impl ReplacementPhase {
@@ -121,6 +125,7 @@ fn decode(bytes: &[u8]) -> io::Result<ReplacementRecord> {
         3 => ReplacementPhase::Abandoned,
         4 => ReplacementPhase::Committed,
         5 => ReplacementPhase::Aborted,
+        6 => ReplacementPhase::Restoring,
         _ => return Err(corrupt()),
     };
     let id = u64::from_le_bytes(take(&mut row)?);
@@ -157,7 +162,7 @@ pub(in crate::store) fn state(tx: &redb::ReadTransaction) -> io::Result<Replacem
     let table = match tx.open_table(REPLACEMENTS) {
         Ok(table) => table,
         Err(redb::TableError::TableDoesNotExist(_)) => {
-            return if receipt.is_some_and(|(_, fenced)| fenced) {
+            return if receipt.is_some_and(|(_, fenced)| fenced) || candidates(tx)?.is_some() {
                 Err(corrupt())
             } else {
                 Ok(ReplacementState::default())
@@ -205,7 +210,32 @@ pub(in crate::store) fn state(tx: &redb::ReadTransaction) -> io::Result<Replacem
             return Err(corrupt());
         }
     }
+    let ledger = candidates(tx)?.ok_or_else(corrupt)?;
+    let attempts = active.or(last).ok_or_else(corrupt)?.intent.id;
+    if attempts > MAX_ATTEMPTS || ledger.len().map_err(Error::other)? != attempts {
+        return Err(corrupt());
+    }
+    for record in active.into_iter().chain(last) {
+        let intent = record.intent;
+        if !ledger
+            .get(&intent.plan.candidate)
+            .map_err(Error::other)?
+            .is_some_and(|entry| entry.value() == intent.id)
+        {
+            return Err(corrupt());
+        }
+    }
     Ok(ReplacementState { active, last })
+}
+
+fn candidates(
+    tx: &redb::ReadTransaction,
+) -> io::Result<Option<redb::ReadOnlyTable<&'static Key, u64>>> {
+    match tx.open_table(CANDIDATES) {
+        Ok(table) => Ok(Some(table)),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(error) => Err(Error::other(error)),
+    }
 }
 
 impl ReplacementState {
@@ -232,37 +262,60 @@ impl Store {
         Ok(())
     }
 
-    /// Retry the identical operation ID and plan or start the next ID. The
-    /// authority holds its placement fence and has checked the enrolled pins.
+    /// Validate before publishing the authority envelope or masking a slot.
+    /// An exact retry returns its existing receipt without allocating history.
+    /// The caller holds the placement fence through envelope and intent writes.
+    pub fn check_replacement_start(
+        &self,
+        intent: ReplacementIntent,
+    ) -> io::Result<Option<ReplacementRecord>> {
+        let tx = self.index()?.begin_read().map_err(Error::other)?;
+        let state = state(&tx)?;
+        if let Ok(record) = state.find(intent) {
+            return Ok(Some(record));
+        }
+        if !intent.valid()
+            || state.active.is_some()
+            || state.last.map_or(0, |last| last.intent.id).checked_add(1) != Some(intent.id)
+        {
+            return Err(refused("invalid, stale or concurrent replacement intent"));
+        }
+        if intent.id > MAX_ATTEMPTS {
+            return Err(Error::new(
+                ErrorKind::StorageFull,
+                "replacement candidate history exhausted",
+            ));
+        }
+        if let Some(ledger) = candidates(&tx)?
+            && ledger
+                .get(&intent.plan.candidate)
+                .map_err(Error::other)?
+                .is_some()
+        {
+            return Err(refused("replacement candidate was already used"));
+        }
+        if self.format != StoreFormat::Standard || member::read(&tx)?.is_some() {
+            return Err(refused(
+                "replacement intent requires a standard action authority",
+            ));
+        }
+        let (current, _) = read_fenced(&tx)?.ok_or_else(corrupt)?;
+        if current != intent.plan.current || read_pending(&tx, current)?.is_some() {
+            return Err(refused(
+                "committed placement changed or a transition is prepared",
+            ));
+        }
+        Ok(None)
+    }
+
+    /// Recheck before atomically allocating the candidate and active intent.
     pub fn begin_replacement(
         &mut self,
         intent: ReplacementIntent,
     ) -> io::Result<ReplacementRecord> {
         self.index_mutation(|store| {
-            let state = store.replacement_state()?;
-            if let Ok(record) = state.find(intent) {
+            if let Some(record) = store.check_replacement_start(intent)? {
                 return Ok(record);
-            }
-            if !intent.valid()
-                || state.active.is_some()
-                || state.last.map_or(0, |last| last.intent.id).checked_add(1) != Some(intent.id)
-                || state.last.is_some_and(|last| {
-                    last.phase == ReplacementPhase::Aborted
-                        && last.intent.plan.candidate == intent.plan.candidate
-                })
-            {
-                return Err(refused("invalid, stale or concurrent replacement intent"));
-            }
-            if store.format != StoreFormat::Standard || store.member_id()?.is_some() {
-                return Err(refused(
-                    "replacement intent requires a standard action authority",
-                ));
-            }
-            let (current, pending) = store.placement_transition()?;
-            if current != intent.plan.current || pending.is_some() {
-                return Err(refused(
-                    "committed placement changed or a transition is prepared",
-                ));
             }
             store.commit_replacement(intent, ReplacementPhase::Copying)
         })
@@ -301,14 +354,17 @@ impl Store {
                 ReplacementPhase::Copying | ReplacementPhase::Prepared => {
                     store.commit_replacement(intent, ReplacementPhase::Abandoned)
                 }
-                ReplacementPhase::Abandoned | ReplacementPhase::Aborted => Ok(record),
+                ReplacementPhase::Abandoned | ReplacementPhase::Restoring | ReplacementPhase::Aborted => {
+                    Ok(record)
+                }
                 ReplacementPhase::Committed => Err(refused("replacement already committed")),
             }
         })
     }
 
-    /// Clear an abandoned intent after the coordinator fences the candidate
-    /// endpoint and confirms that the original pin can serve again.
+    /// Record permission to restore the predecessor after the coordinator
+    /// drains and fences the candidate and verifies the original pin.
+    /// The active fence remains through the membership rename and sync.
     pub fn resolve_abandoned_replacement(
         &mut self,
         intent: ReplacementIntent,
@@ -321,10 +377,32 @@ impl Store {
             let record = store.replacement_state()?.find(intent)?;
             match record.phase {
                 ReplacementPhase::Abandoned => {
+                    store.commit_replacement(intent, ReplacementPhase::Restoring)
+                }
+                ReplacementPhase::Restoring | ReplacementPhase::Aborted => Ok(record),
+                _ => Err(refused("replacement is not abandoned")),
+            }
+        })
+    }
+
+    /// Finalize only after the coordinator has loaded the matching canonical
+    /// predecessor and synced both it and its containing directory.
+    pub fn finish_restoring_replacement(
+        &mut self,
+        intent: ReplacementIntent,
+        published: Receipt,
+    ) -> io::Result<ReplacementRecord> {
+        self.index_mutation(|store| {
+            if published != intent.plan.current {
+                return Err(refused("restored membership differs from the predecessor"));
+            }
+            let record = store.replacement_state()?.find(intent)?;
+            match record.phase {
+                ReplacementPhase::Restoring => {
                     store.commit_replacement(intent, ReplacementPhase::Aborted)
                 }
                 ReplacementPhase::Aborted => Ok(record),
-                _ => Err(refused("replacement is not abandoned")),
+                _ => Err(refused("replacement is not restoring the predecessor")),
             }
         })
     }
@@ -368,6 +446,15 @@ impl Store {
         tx.set_durability(Durability::Immediate);
         match phase {
             ReplacementPhase::Copying => {
+                if tx
+                    .open_table(CANDIDATES)
+                    .map_err(Error::other)?
+                    .insert(&intent.plan.candidate, intent.id)
+                    .map_err(Error::other)?
+                    .is_some()
+                {
+                    return Err(corrupt());
+                }
                 let current = intent.plan.current;
                 // Legacy authority readers require one receipt row and fail
                 // closed while replacement-specific recovery is required.
@@ -384,6 +471,7 @@ impl Store {
             ReplacementPhase::Abandoned => {
                 tx.delete_table(PENDING).map_err(Error::other)?;
             }
+            ReplacementPhase::Restoring => (),
             ReplacementPhase::Committed => stage_receipt(&tx, intent.plan.next)?,
             ReplacementPhase::Aborted => {
                 tx.open_table(RECEIPT)

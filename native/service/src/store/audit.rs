@@ -169,6 +169,7 @@ impl Store {
             member::MEMBER.name(),
             placement::RECEIPT.name(),
             placement::replacement::REPLACEMENTS.name(),
+            placement::replacement::CANDIDATES.name(),
             debt::REPAIRS.name(),
         ];
         if tx

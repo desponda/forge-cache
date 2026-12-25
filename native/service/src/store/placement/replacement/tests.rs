@@ -87,12 +87,23 @@ fn replacement_transition_fences_growth_and_preserves_debt_across_abandon_and_re
     assert!(store.prepare_replacement(first).is_err());
     assert!(store.recover_replacement(NEXT).is_err());
     assert!(store.complete_repair(TICKET.0, TICKET.1).is_err());
-    let resolved = store.resolve_abandoned_replacement(first, OLD).unwrap();
-    assert_eq!(resolved.phase, ReplacementPhase::Aborted);
+    assert!(store.finish_restoring_replacement(first, OLD).is_err());
+    let restoring = store.resolve_abandoned_replacement(first, OLD).unwrap();
+    assert_eq!(restoring.phase, ReplacementPhase::Restoring);
     assert_eq!(
         store.resolve_abandoned_replacement(first, OLD).unwrap(),
-        resolved
+        restoring
     );
+    assert_eq!(
+        store.recover_replacement(OLD).unwrap(),
+        Some(ReplacementRecovery::Masked(restoring))
+    );
+    assert!(store.recover_replacement(NEXT).is_err());
+    assert!(store.complete_repair(TICKET.0, TICKET.1).is_err());
+    assert!(store.finish_restoring_replacement(first, NEXT).is_err());
+    let resolved = store.finish_restoring_replacement(first, OLD).unwrap();
+    assert_eq!(resolved.phase, ReplacementPhase::Aborted);
+    assert_eq!(store.finish_restoring_replacement(first, OLD).unwrap(), resolved);
     assert_eq!(store.begin_replacement(first).unwrap(), resolved);
     drop(store);
 
@@ -204,7 +215,7 @@ fn replacement_admission_rejects_stale_receipts_invalid_pins_and_concurrent_inte
 
 #[test]
 fn replacement_restart_refuses_torn_records_missing_intents_and_mismatched_prepares() {
-    for damage in 0..5 {
+    for damage in 0..6 {
         let dir = Dir::new();
         let mut store = seeded(&dir);
         let record = store.begin_replacement(intent()).unwrap();
@@ -233,9 +244,9 @@ fn replacement_restart_refuses_torn_records_missing_intents_and_mismatched_prepa
                 .stage(&tx)
                 .unwrap();
             }
-            _ => {
+            4 => {
                 let mut bytes = encode(record);
-                bytes[MAGIC.len()] = 6;
+                bytes[MAGIC.len()] = 7;
                 let body = bytes.len() - 32;
                 let seal = digest(&bytes[..body]);
                 bytes[body..].copy_from_slice(&seal);
@@ -243,6 +254,9 @@ fn replacement_restart_refuses_torn_records_missing_intents_and_mismatched_prepa
                     .unwrap()
                     .insert(ACTIVE, bytes.as_slice())
                     .unwrap();
+            }
+            _ => {
+                tx.delete_table(CANDIDATES).unwrap();
             }
         }
         tx.commit().unwrap();
@@ -255,21 +269,24 @@ fn replacement_restart_refuses_torn_records_missing_intents_and_mismatched_prepa
 
 #[test]
 fn replacement_sync_error_keeps_receipt_intent_and_tickets_in_one_revision() {
-    use ReplacementPhase::{Abandoned, Aborted, Committed, Copying, Prepared};
+    use ReplacementPhase::{Abandoned, Aborted, Committed, Copying, Prepared, Restoring};
 
     for timing in [Timing::Before, Timing::After] {
-        for next in [Copying, Prepared, Abandoned, Aborted, Committed] {
+        for next in [Copying, Prepared, Abandoned, Restoring, Aborted, Committed] {
             let dir = Dir::new();
             let mut store = seeded(&dir);
             let plan = intent();
             if next != Copying {
                 store.begin_replacement(plan).unwrap();
             }
-            if matches!(next, Abandoned | Aborted | Committed) {
+            if matches!(next, Abandoned | Restoring | Aborted | Committed) {
                 store.prepare_replacement(plan).unwrap();
             }
-            if next == Aborted {
+            if matches!(next, Restoring | Aborted) {
                 store.abandon_replacement(plan, OLD).unwrap();
+            }
+            if next == Aborted {
+                store.resolve_abandoned_replacement(plan, OLD).unwrap();
             }
             let before = store.replacement_state().unwrap();
             let fault = inject(&mut store, &dir.0);
@@ -278,7 +295,8 @@ fn replacement_sync_error_keeps_receipt_intent_and_tickets_in_one_revision() {
                 Copying => store.begin_replacement(plan).map(|_| ()),
                 Prepared => store.prepare_replacement(plan).map(|_| ()),
                 Abandoned => store.abandon_replacement(plan, OLD).map(|_| ()),
-                Aborted => store.resolve_abandoned_replacement(plan, OLD).map(|_| ()),
+                Restoring => store.resolve_abandoned_replacement(plan, OLD).map(|_| ()),
+                Aborted => store.finish_restoring_replacement(plan, OLD).map(|_| ()),
                 Committed => store.recover_replacement(NEXT).map(|_| ()),
             };
             assert!(result.is_err(), "{next:?}");
@@ -335,13 +353,70 @@ fn replacement_never_reuses_candidate_after_an_intervening_abort() {
         store.begin_replacement(attempt).unwrap();
         store.abandon_replacement(attempt, OLD).unwrap();
         store.resolve_abandoned_replacement(attempt, OLD).unwrap();
+        store.finish_restoring_replacement(attempt, OLD).unwrap();
     }
     drop(store);
     let mut store = Store::open_existing(&dir.0, 4096, 16, 16).unwrap();
-    assert!(
-        store
-            .begin_replacement(ReplacementIntent { id: 3, ..first })
-            .is_err()
-    );
+    let reused = ReplacementIntent { id: 3, ..first };
+    assert!(store.check_replacement_start(reused).is_err());
+    assert!(store.begin_replacement(reused).is_err());
     assert!(store.replacement_state().unwrap().active.is_none());
+}
+
+#[test]
+fn replacement_candidate_budget_refuses_without_starting_or_forgetting_history() {
+    let dir = Dir::new();
+    let mut store = seeded(&dir);
+    let last = ReplacementRecord {
+        intent: ReplacementIntent {
+            id: MAX_ATTEMPTS,
+            ..intent()
+        },
+        phase: ReplacementPhase::Aborted,
+    };
+    // Seed an exact full history in one transaction. The foreground never
+    // evicts a candidate or writes a new receipt after reaching this bound.
+    let mut tx = store.db.begin_write().unwrap();
+    tx.set_durability(Durability::Immediate);
+    {
+        let mut ledger = tx.open_table(CANDIDATES).unwrap();
+        for id in 1..MAX_ATTEMPTS {
+            let mut candidate = [0; 32];
+            candidate[..8].copy_from_slice(&id.to_le_bytes());
+            ledger.insert(&candidate, id).unwrap();
+        }
+        ledger.insert(&last.intent.plan.candidate, MAX_ATTEMPTS).unwrap();
+        tx.open_table(REPLACEMENTS)
+            .unwrap()
+            .insert(LAST, encode(last).as_slice())
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    drop(store);
+
+    let mut store = reopen(&dir);
+    assert_eq!(store.check_replacement_start(last.intent).unwrap(), Some(last));
+    let overflow = ReplacementIntent {
+        id: MAX_ATTEMPTS + 1,
+        plan: ReplacementPlan {
+            candidate: [27; 32],
+            ..last.intent.plan
+        },
+    };
+    assert_eq!(
+        store.check_replacement_start(overflow).unwrap_err().kind(),
+        ErrorKind::StorageFull
+    );
+    assert_eq!(
+        store.begin_replacement(overflow).unwrap_err().kind(),
+        ErrorKind::StorageFull
+    );
+    assert_eq!(
+        store.replacement_state().unwrap(),
+        ReplacementState {
+            active: None,
+            last: Some(last),
+        }
+    );
+    assert_eq!(store.pending_repairs(None).unwrap(), [TICKET]);
 }

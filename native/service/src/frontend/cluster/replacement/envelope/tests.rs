@@ -170,3 +170,61 @@ fn envelope_lease_rejects_a_different_base_inode_with_identical_bytes() {
     assert!(lease.publish(&BASE, intent(&predecessor())).is_err());
     assert_eq!(Members::snapshot(&dir.0, &BASE).unwrap(), predecessor());
 }
+
+#[test]
+fn restoring_predecessor_reopens_safely_after_either_sync_fails() {
+    use super::super::authority::reopen_authority;
+
+    let old = predecessor();
+    let intent = ReplacementIntent {
+        id: 1,
+        ..intent(&old)
+    };
+    for cut in [1, 2] {
+        let dir = Dir::new();
+        let lease = layout(&dir);
+        let mut store = crate::Store::open(&dir.0, 4096, 16, 16).unwrap();
+        old.accept(&BASE, &mut store).unwrap();
+        lease.publish(&BASE, intent).unwrap();
+        store.begin_replacement(intent).unwrap();
+        store
+            .abandon_replacement(intent, intent.plan.current)
+            .unwrap();
+        assert!(lease.restore_predecessor(&BASE, &mut store, intent).is_err());
+        let restoring = store
+            .resolve_abandoned_replacement(intent, intent.plan.current)
+            .unwrap();
+        let calls = Cell::new(0);
+        let result = lease.restore_with(&BASE, &mut store, intent, |file| {
+            calls.set(calls.get() + 1);
+            if calls.get() == cut {
+                Err(io::Error::other("injected predecessor restore sync failure"))
+            } else {
+                file.sync_all()
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(calls.get(), cut);
+        assert_eq!(store.replacement_state().unwrap().active, Some(restoring));
+        drop((store, lease));
+
+        let lease = PlacementLease::acquire(&dir.0).unwrap();
+        let snapshot = lease.load(&BASE).unwrap();
+        let mut store = crate::Store::open_existing(&dir.0, 4096, 16, 16).unwrap();
+        assert_eq!(snapshot.intent(), (cut == 1).then_some(intent));
+        let masked = reopen_authority(&mut store, &snapshot, &BASE, true, true).unwrap();
+        if cut == 1 {
+            assert_eq!(masked, Some(restoring));
+            lease.restore_predecessor(&BASE, &mut store, intent).unwrap();
+            let canonical = lease.load(&BASE).unwrap();
+            assert!(reopen_authority(&mut store, &canonical, &BASE, true, true).unwrap().is_none());
+        } else {
+            assert!(masked.is_none());
+        }
+        assert_eq!(
+            store.replacement_state().unwrap().last.unwrap().phase,
+            ReplacementPhase::Aborted
+        );
+        assert_eq!(fs::read(dir.0.join("members.v1")).unwrap(), old.encode(&BASE).unwrap());
+    }
+}
