@@ -1,7 +1,13 @@
 //! Deterministic write and readback workload for an existing loopback REAPI endpoint.
 //! Audit targets one direct owner in the initial equal-weight placement.
+//! `audit-append` audits one physical group against the independent weighted
+//! two-group placement after cutover; it does not accept dual-assignment state.
+//! Audit new-only traffic on groups 0 and 1. For pre-existing data, use group
+//! 1 to check moved copies and `verify` on old owners to require full retention.
 #![forbid(unsafe_code)]
 
+#[path = "guest-load/audit_append.rs"]
+mod audit_append;
 #[path = "guest-load/scale.rs"]
 mod scale;
 
@@ -34,7 +40,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Client =
     content_addressable_storage_client::ContentAddressableStorageClient<tonic::transport::Channel>;
 
-const USAGE: &str = "guest-load seed|verify PORT FIRST COUNT (PORT 1..=65535, COUNT 1..=1048576)\n       guest-load audit PORT FIRST COUNT GROUP GROUPS (zero-based GROUP, GROUPS 1, 2 or 4)\n       guest-load scale seed|verify PORT FIRST COUNT CLIENTS (1..=4)";
+const USAGE: &str = "guest-load seed|verify PORT FIRST COUNT (PORT 1..=65535, COUNT 1..=1048576)\n       guest-load audit PORT FIRST COUNT GROUP GROUPS (zero-based GROUP, GROUPS 1, 2 or 4)\n       guest-load audit-append PORT FIRST COUNT GROUP WEIGHT (GROUP 0 or 1, WEIGHT 1..=256)\n       guest-load scale seed|verify PORT FIRST COUNT CLIENTS (1..=4)";
 const BLOB_BYTES: usize = 128 * 1024;
 const BATCH_ITEMS: usize = 16;
 const MAX_COUNT: u64 = 1 << 20;
@@ -50,12 +56,19 @@ enum Mode {
     Seed,
     Verify,
     Audit(Shard),
+    AuditAppend(AppendShard),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Shard {
     group: usize,
     groups: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppendShard {
+    group: usize,
+    weight: u16,
 }
 
 struct Options {
@@ -81,6 +94,14 @@ impl Options {
                 }
                 Mode::Audit(Shard { group, groups })
             }
+            ("audit-append", [group, weight]) => {
+                let group = group.parse()?;
+                let weight: u16 = weight.parse()?;
+                if group > 1 || !(1..=256).contains(&weight) {
+                    return Err(USAGE.into());
+                }
+                Mode::AuditAppend(AppendShard { group, weight })
+            }
             _ => return Err(USAGE.into()),
         };
         let port = port.parse()?;
@@ -101,6 +122,7 @@ impl Options {
 
 struct Blob {
     index: u64,
+    digest_bytes: [u8; 32],
     first_digest_byte: u8,
     digest: Digest,
     data: Vec<u8>,
@@ -126,13 +148,16 @@ impl Blob {
             *word = mix(state).to_le_bytes();
         }
         let hash = Sha256::digest(&data);
+        let hash_hex = format!("{hash:x}");
+        let digest_bytes: [u8; 32] = hash.into();
         let digest = Digest {
-            hash: format!("{hash:x}"),
+            hash: hash_hex,
             size_bytes: BLOB_BYTES as i64,
         };
         Self {
             index,
-            first_digest_byte: hash[0],
+            digest_bytes,
+            first_digest_byte: digest_bytes[0],
             digest,
             data,
         }
@@ -214,7 +239,11 @@ fn check_read(
     expected: &[Blob],
     reply: BatchReadBlobsResponse,
     shard: Option<Shard>,
+    append: Option<&audit_append::Plan>,
 ) -> Result<ReadCounts> {
+    if shard.is_some() && append.is_some() {
+        return Err("only one placement audit may be selected".into());
+    }
     let mut replies = Replies::new(expected, reply.responses.len())?;
     let mut counts = ReadCounts::default();
     for item in reply.responses {
@@ -222,16 +251,23 @@ fn check_read(
         if item.compressor != IDENTITY {
             return Err(format!("blob {} returned non-identity encoding", blob.index).into());
         }
-        if let Some(shard) = shard {
+        let placement = if let Some(shard) = shard {
             // Independent oracle for the equal-weight initial topology.
-            let group = usize::from(blob.first_digest_byte) % shard.groups;
+            Some((
+                usize::from(blob.first_digest_byte) % shard.groups,
+                shard.group,
+            ))
+        } else {
+            append.map(|plan| (plan.route(&blob.digest_bytes), plan.group()))
+        };
+        if let Some((group, requested_group)) = placement {
             counts.placement[group] += 1;
-            if group != shard.group {
+            if group != requested_group {
                 let status = item.status.map(|s| s.code);
                 if status != Some(Code::NotFound as i32) || !item.data.is_empty() {
                     return Err(format!(
-                        "blob {} belongs to group {group}, but owner in group {} returned status {status:?} and {} bytes (expected empty NOT_FOUND)",
-                        blob.index, shard.group, item.data.len()
+                        "blob {} belongs to group {group}, but owner in group {requested_group} returned status {status:?} and {} bytes (expected empty NOT_FOUND)",
+                        blob.index, item.data.len()
                     )
                     .into());
                 }
@@ -253,6 +289,7 @@ async fn run_batch(
     mode: Mode,
     expected: &mut [Blob],
     deadline: Deadline,
+    append: Option<&audit_append::Plan>,
 ) -> Result<(Duration, ReadCounts)> {
     let limit = deadline.min(Deadline::now() + RPC_TIMEOUT);
     match mode {
@@ -276,9 +313,13 @@ async fn run_batch(
             check_seed(expected, reply.into_inner())?;
             Ok((elapsed, ReadCounts::default()))
         }
-        Mode::Verify | Mode::Audit(_) => {
+        Mode::Verify | Mode::Audit(_) | Mode::AuditAppend(_) => {
             let shard = match mode {
                 Mode::Audit(shard) => Some(shard),
+                _ => None,
+            };
+            let append = match mode {
+                Mode::AuditAppend(_) => Some(append.ok_or("missing append placement oracle")?),
                 _ => None,
             };
             let mut request = Request::new(BatchReadBlobsRequest {
@@ -290,7 +331,7 @@ async fn run_batch(
             let start = Instant::now();
             let reply = timeout_at(limit, client.batch_read_blobs(request)).await??;
             let elapsed = start.elapsed();
-            let counts = check_read(expected, reply.into_inner(), shard)?;
+            let counts = check_read(expected, reply.into_inner(), shard, append)?;
             Ok((elapsed, counts))
         }
     }
@@ -302,6 +343,10 @@ fn percentile_ms(sorted: &[Duration], percentile: usize) -> f64 {
 }
 
 async fn run(options: Options) -> Result<()> {
+    let append = match options.mode {
+        Mode::AuditAppend(shard) => Some(audit_append::Plan::new(shard.group, shard.weight)?),
+        _ => None,
+    };
     let endpoint = Endpoint::from_shared(format!("http://127.0.0.1:{}", options.port))?
         .connect_timeout(CONNECT_TIMEOUT);
     let channel = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect()).await??;
@@ -320,7 +365,14 @@ async fn run(options: Options) -> Result<()> {
         let result = if Deadline::now() >= deadline {
             Err("phase deadline expired".into())
         } else {
-            run_batch(&mut client, options.mode, &mut expected, deadline).await
+            run_batch(
+                &mut client,
+                options.mode,
+                &mut expected,
+                deadline,
+                append.as_ref(),
+            )
+            .await
         };
         let (sample, batch_reads) = result.map_err(|error| {
             format!(
@@ -341,6 +393,7 @@ async fn run(options: Options) -> Result<()> {
         Mode::Seed => "seed",
         Mode::Verify => "verify",
         Mode::Audit(_) => "audit",
+        Mode::AuditAppend(_) => "audit-append",
     };
     let mut report = json!({
             "workload": "guest-load-v1",
@@ -369,6 +422,20 @@ async fn run(options: Options) -> Result<()> {
         report["verifiedBytes"] = json!(reads.present * BLOB_BYTES as u64);
         report["expectedGroupCounts"] = json!(placement);
         report["expectedPlacementSkewItems"] = json!(skew);
+    }
+    if let Some(plan) = append {
+        let selected = reads.placement[plan.group()];
+        report["groups"] = json!(2);
+        report["group"] = json!(plan.group());
+        report["weight"] = json!(plan.weight());
+        report["present"] = json!(reads.present);
+        report["notFound"] = json!(reads.not_found);
+        report["verifiedBytes"] = json!(reads.present * BLOB_BYTES as u64);
+        report["expectedGroupCounts"] = json!(reads.placement[..2]);
+        report["expectedPresent"] = json!(selected);
+        report["expectedAbsent"] = json!(completed - selected);
+        report["passed"] = json!(reads.present + reads.not_found == completed);
+        report["expectation"] = json!("selected-final-group-only");
     }
     println!("{report}");
     Ok(())
@@ -442,6 +509,28 @@ mod tests {
     }
 
     #[test]
+    fn audit_append_accepts_only_two_groups_and_a_valid_weight() {
+        for group in ["0", "1"] {
+            for weight in ["1", "256"] {
+                let options =
+                    Options::parse(&["audit-append", "1234", "42", "8", group, weight]).unwrap();
+                assert!(matches!(options.mode, Mode::AuditAppend(_)));
+            }
+        }
+        for (group, weight) in [
+            ("2", "1"),
+            ("-1", "1"),
+            ("0", "0"),
+            ("1", "257"),
+            ("0", "weight"),
+        ] {
+            assert!(Options::parse(&["audit-append", "1234", "42", "8", group, weight,]).is_err());
+        }
+        assert!(Options::parse(&["audit-append", "1234", "42", "8", "0"]).is_err());
+        assert!(Options::parse(&["audit-append", "1234", "42", "8", "0", "1", "extra",]).is_err());
+    }
+
+    #[test]
     fn corpus_is_stable_and_differs_across_the_payload() {
         let first = Blob::at(42);
         let later = Blob::at(43);
@@ -500,6 +589,7 @@ mod tests {
                 BatchReadBlobsResponse {
                     responses: vec![response],
                 },
+                None,
                 None,
             )
         };
@@ -569,6 +659,7 @@ mod tests {
                             batch,
                             BatchReadBlobsResponse { responses },
                             Some(Shard { group, groups }),
+                            None,
                         )
                         .unwrap(),
                     );
@@ -599,6 +690,7 @@ mod tests {
                     group: 2,
                     groups: 4,
                 }),
+                None,
             )
         };
         assert!(check(vec![hit(), miss(), other_miss()]).is_ok());
@@ -645,6 +737,99 @@ mod tests {
             ..hit()
         };
         assert!(check(vec![wrong_bytes, miss(), other_miss()]).is_err());
+    }
+
+    #[test]
+    fn appended_audit_checks_moving_and_staying_keys_on_both_groups() {
+        let oracle = audit_append::Plan::new(0, 1).unwrap();
+        let mut examples: [Option<Blob>; 2] = [None, None];
+        for index in 0..256 {
+            let blob = Blob::at(index);
+            let group = oracle.route(&blob.digest_bytes);
+            examples[group].get_or_insert(blob);
+            if examples.iter().all(Option::is_some) {
+                break;
+            }
+        }
+        let [Some(staying), Some(moving)] = examples else {
+            panic!("failed to construct both weighted placement classes");
+        };
+        let blobs = [staying, moving];
+        assert_eq!(oracle.route(&blobs[0].digest_bytes), 0);
+        assert_eq!(oracle.route(&blobs[1].digest_bytes), 1);
+
+        for group in 0..2 {
+            let plan = audit_append::Plan::new(group, 1).unwrap();
+            let responses = blobs
+                .iter()
+                .map(|blob| read_item(blob, plan.route(&blob.digest_bytes) == group))
+                .collect();
+            let counts = check_read(
+                &blobs,
+                BatchReadBlobsResponse { responses },
+                None,
+                Some(&plan),
+            )
+            .unwrap();
+            assert_eq!(counts.present, 1);
+            assert_eq!(counts.not_found, 1);
+            assert_eq!(counts.placement[..2], [1, 1]);
+        }
+    }
+
+    #[test]
+    fn appended_audit_rejects_wrong_presence_and_malformed_misses() {
+        let oracle = audit_append::Plan::new(1, 1).unwrap();
+        let mut staying = None;
+        let mut moving = None;
+        for index in 0..256 {
+            let blob = Blob::at(index);
+            match oracle.route(&blob.digest_bytes) {
+                0 => staying.get_or_insert(blob),
+                1 => moving.get_or_insert(blob),
+                _ => unreachable!(),
+            };
+            if staying.is_some() && moving.is_some() {
+                break;
+            }
+        }
+        let [Some(staying), Some(moving)] = [staying, moving] else {
+            panic!("failed to construct both weighted placement classes");
+        };
+        let blobs = [staying, moving];
+        let check = |staying_reply, moving_reply| {
+            check_read(
+                &blobs,
+                BatchReadBlobsResponse {
+                    responses: vec![staying_reply, moving_reply],
+                },
+                None,
+                Some(&oracle),
+            )
+        };
+
+        assert!(check(read_item(&blobs[0], true), read_item(&blobs[1], true)).is_err());
+        assert!(check(read_item(&blobs[0], false), read_item(&blobs[1], false)).is_err());
+        assert!(
+            check(
+                ReadItem {
+                    status: None,
+                    ..read_item(&blobs[0], false)
+                },
+                read_item(&blobs[1], true),
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                ReadItem {
+                    data: blobs[0].data.clone().into(),
+                    ..read_item(&blobs[0], false)
+                },
+                read_item(&blobs[1], true),
+            )
+            .is_err()
+        );
     }
 
     #[test]
