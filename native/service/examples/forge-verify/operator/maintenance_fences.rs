@@ -14,7 +14,7 @@ use std::{
     os::unix::process::ExitStatusExt,
     path::Path,
     process::{Command, Output},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const COMMAND: Duration = Duration::from_secs(15);
@@ -75,11 +75,13 @@ fn command(fixture: &Fixture) -> Command {
     cmd
 }
 
-async fn capture(mut cmd: Command) -> Result<Output> {
+pub(crate) async fn capture(mut cmd: Command, deadline: Instant) -> Result<Output> {
     let description = format!("{cmd:?}");
-    tokio::task::spawn_blocking(move || super::super::process::output(&mut cmd, COMMAND, 4096))
-        .await?
-        .map_err(|error| format!("{description}: {error}").into())
+    tokio::task::spawn_blocking(move || {
+        super::super::process::output_child_until(&mut cmd, COMMAND, deadline, 4096)
+    })
+    .await?
+    .map_err(|error| format!("{description}: {error}").into())
 }
 
 fn rejected(output: &Output, expectations: &[&str]) -> Result<()> {
@@ -185,6 +187,7 @@ async fn verify_action(
 }
 
 pub(super) async fn exercise(fixture: &Fixture) -> Result<()> {
+    let capture = |cmd| capture(cmd, fixture.deadline);
     let dirs = (0..6)
         .map(|i| fixture.root.store(&format!("owner-{i}")))
         .collect::<std::io::Result<Vec<_>>>()?;

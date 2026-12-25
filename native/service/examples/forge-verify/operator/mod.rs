@@ -3,6 +3,8 @@ mod config;
 mod health;
 mod inventory_pins;
 mod maintenance_fences;
+#[cfg(test)]
+pub(crate) use maintenance_fences::capture as capture_maintenance_contender;
 pub(super) mod rpc;
 mod shutdown;
 mod space;

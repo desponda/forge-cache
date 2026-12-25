@@ -20,6 +20,7 @@ fn helper(role: &str, case: &str, root: &Path) -> Command {
     command
 }
 
+#[track_caller]
 fn until(mut predicate: impl FnMut() -> bool) {
     let start = Instant::now();
     while !predicate() {
@@ -48,9 +49,22 @@ fn subprocess() {
                 signal => {
                     let error = result.unwrap_err();
                     assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+                    let signal = signal.strip_prefix("capture-").unwrap_or(signal);
                     assert!(error.to_string().ends_with(signal), "{error}");
                 }
             }
+        }
+        "worker" if case == "capture-SIGTERM" => {
+            let command = helper("descendant", &case, &root);
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(operator::capture_maintenance_contender(
+                    command,
+                    Instant::now() + WAIT,
+                ))
+                .unwrap();
         }
         "worker" => {
             let mut descendant = helper("descendant", &case, &root).spawn().unwrap();
@@ -103,6 +117,11 @@ fn check(case: &str, signal: Option<Signal>) {
 fn interruption_cleans_up_the_worker_group() {
     check("SIGINT", Some(Signal::INT));
     check("SIGTERM", Some(Signal::TERM));
+}
+
+#[test]
+fn interruption_cleans_up_a_captured_maintenance_contender() {
+    check("capture-SIGTERM", Some(Signal::TERM));
 }
 
 #[test]
