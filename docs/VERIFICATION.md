@@ -252,6 +252,24 @@ On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo
 
 On Linux run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service --test wave_overlap --test wave_failure --test wave_pressure --test wave_integrity --test wave_missing --example wave-load`. Use the [paired release workload](WAVE_LOAD.md) for throughput and [replica bounds](REPLICA_BOUNDS.md) for remaining stress cases.
 
+## Directory results
+
+Run the [Tree client replay and old-binary test](DIRECTORY_OUTPUTS.md)
+on Linux. Use fresh output bases. Require two local actions in the control,
+cold and edited phases and two remote hits for warm and strict reopen.
+After the final stop, compare both directory versions and all file bytes
+directly on all three mirrors. Run the synthetic cross-shard and catalog
+cases as well. They exercise missing, damaged and separately advertised
+directories, bounded graph expansion, repair after a two-copy acknowledgement,
+retention, growth and refusal of an incompatible volume.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --lib --bin forge-service --test action_directories --test catalog_presence \
+  --test reopen_action_eviction --test growth_dependencies --test closure_stream \
+  --test verify_live --test retention --example bazel-evidence
+```
+
 ## Bazel smoke
 
 Build the test-only HTTP cache and deterministic payload generator on

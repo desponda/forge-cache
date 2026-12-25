@@ -67,8 +67,8 @@ before treating availability as restored.
   within each file or directory list. Paths must be relative and
   nonoverlapping. A single directory with an empty path can represent the
   whole working directory when there are no separate file outputs.
-  Executable files and empty directories are supported. Symlinks,
-  node properties and inline output or log bytes are unsupported here.
+  Executable files and empty directories are supported. Symlinks, node
+  properties inside a Tree and inline output or log bytes are unsupported.
 - An action allows up to 32 distinct Tree descriptors totaling 1 MiB,
   256 encoded directories per descriptor, 4,096 expanded tree entries
   across its outputs, and up to 4,096 unique CAS dependencies totaling
@@ -96,6 +96,30 @@ CARGO_BUILD_JOBS=1 cargo test --offline --locked \
   --manifest-path native/service/Cargo.toml --test catalog_presence \
   quorum_directory_requires_receipts_and_live_owner_bytes
 ```
+
+## Test binary compatibility
+
+The ordinary test run skips the case that needs a second executable.
+With the locked dependencies cached, run the following on Linux from the
+repository root. The reference is the last verified main revision used in
+this compatibility check. It predates directory support.
+
+```sh
+set -e
+legacy=$(mktemp -d /tmp/forge-tree-legacy.XXXXXXXX)
+git archive 4959014772d38e6c7c876d576e6b0d26b638127c | tar -x -C "$legacy"
+cargo build --locked --offline --release --bin forge-service \
+  --manifest-path "$legacy/native/service/Cargo.toml" --target-dir "$legacy/target"
+FORGE_TEST_LEGACY_OWNER="$legacy/target/release/forge-service" \
+  cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+    --test action_directories -- --ignored --exact \
+    legacy::legacy_owner_refuses_strict_reopen_after_tree_publication
+```
+
+Require the earlier executable to read and publish a file-only result
+before upgrade. After the first directory publication it must exit before
+readiness. The current executable must still recover the acknowledged
+actions and payloads. Keep the original volume intact if either check fails.
 
 ## Upgrade, restart and roll back
 

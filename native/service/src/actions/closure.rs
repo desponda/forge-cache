@@ -107,8 +107,8 @@ impl Closure {
         }
         if separate {
             // Both fields promise the Tree and a separately walkable
-            // Directory hierarchy. Use the transmitted bytes, including
-            // unusual protobuf field ordering and unknown fields.
+            // Directory hierarchy. Hash the exact accepted Directory
+            // records embedded in the Tree, without re-encoding them.
             for record in parsed.directories {
                 self.add(record)?;
             }

@@ -121,6 +121,20 @@ A [cluster router](decisions/0007-sharded-mirrors.md) can instead distribute imm
 
 ## Publication and reads
 
+For [directory results](DIRECTORY_OUTPUTS.md) the publisher authenticates
+each Tree descriptor before deriving file dependencies. A result advertising
+a separate root also requires every exact Directory record in CAS. The
+expanded count, encoded bytes and unique dependency bytes have separate
+limits. Shared subtrees consume expansion budget at each use. A hit requires
+the complete closure on a verified read. Router RAM cannot prove a live
+replica or a shared catalog receipt.
+
+The action record stores a checksummed, sorted dependency list so eviction,
+growth and repair see the same dependencies after restart. The first local
+directory publication commits its member format marker, action and quota
+together. Shared catalog readers distinguish the new row version before
+replacement. File-only actions retain their encoding.
+
 When a cold slice omits at least 1 MiB, the Store authenticates the object in [bounded windows](COLD_RSS.md) and retains only the slice. Stopped growth and rebuild use fresh verification for payload checks that need no output. A full read can [reuse identical extents](REPEAT_EXTENT.md) within the current call.
 
 Standard owners hash each complete buffered ByteStream upload in its bounded
