@@ -38,6 +38,11 @@ enum Wire {
     InitialStatus(&'static str),
     ConflictingTrailers([&'static str; 2]),
     LateUnavailable,
+    Large {
+        headers: &'static [&'static str],
+        trailer: Option<&'static str>,
+        size: u64,
+    },
 }
 
 fn row(id: u8) -> ListResponse {
@@ -50,8 +55,8 @@ fn row(id: u8) -> ListResponse {
     }
 }
 
-fn message(id: u8) -> Frame<Bytes> {
-    let payload = row(id).encode_to_vec();
+fn message(row: ListResponse) -> Frame<Bytes> {
+    let payload = row.encode_to_vec();
     let mut bytes = vec![0]; // Uncompressed gRPC message flag.
     bytes.extend(u32::try_from(payload.len()).unwrap().to_be_bytes());
     bytes.extend(payload);
@@ -64,13 +69,17 @@ fn response(id: u8, wire: Wire) -> Response<Body> {
         // A genuine trailers-only status terminates the initial headers.
         return reply.header(STATUS, "14").body(Body::empty()).unwrap();
     }
-    let mut frames = vec![Ok::<_, Status>(message(id))];
+    let mut page = row(id);
+    if let Wire::Large { size, .. } = wire {
+        page.entries[0].size = size;
+    }
+    let mut frames = vec![Ok::<_, Status>(message(page))];
     let mut trailers = HeaderMap::new();
     trailers.insert(STATUS, HeaderValue::from_static("0"));
     match wire {
         Wire::Clean => (),
         Wire::Unavailable => unreachable!(),
-        Wire::ExtraMessage => frames.push(Ok(message(id + 90))),
+        Wire::ExtraMessage => frames.push(Ok(message(row(id + 90)))),
         Wire::InitialStatus(first) => {
             reply = reply.header(STATUS, first);
             let conflicting = if first == "0" { "14" } else { "0" };
@@ -82,6 +91,19 @@ fn response(id: u8, wire: Wire) -> Response<Body> {
         }
         Wire::LateUnavailable => {
             trailers.insert(STATUS, HeaderValue::from_static("14"));
+        }
+        Wire::Large {
+            headers, trailer, ..
+        } => {
+            for value in headers {
+                reply = reply.header("x-forge-large-inventory-v1", *value);
+            }
+            if let Some(value) = trailer {
+                trailers.insert(
+                    "x-forge-large-inventory-v1",
+                    HeaderValue::from_static(value),
+                );
+            }
         }
     }
     frames.push(Ok(Frame::trailers(trailers)));
@@ -98,6 +120,11 @@ struct Peer {
 
 impl Peer {
     async fn start(id: u8, wire: Wire) -> Self {
+        let large = matches!(wire, Wire::Large { .. });
+        Self::start_with_request(id, wire, large, None).await
+    }
+
+    async fn start_with_request(id: u8, wire: Wire, large: bool, after: Option<Key>) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let pin = member_header(&[id; 32]);
@@ -118,12 +145,26 @@ impl Peer {
                             let mut pins = request.headers().get_all(REPLICA).iter();
                             assert_eq!(pins.next(), Some(&expected));
                             assert!(pins.next().is_none());
+                            let profile = request.headers().get_all("x-forge-large-inventory-v1");
+                            let mut profile = profile.iter();
+                            let expected = large.then(|| HeaderValue::from_static("1"));
+                            assert_eq!(profile.next(), expected.as_ref());
+                            assert!(profile.next().is_none());
                             let payload = Limited::new(request.into_body(), 1024)
                                 .collect()
                                 .await
                                 .unwrap()
                                 .to_bytes();
-                            assert_eq!(&payload[..], &[0; 5], "expected one empty cursor request");
+                            let header = u32::try_from(payload.len() - 5).unwrap().to_be_bytes();
+                            assert_eq!(
+                                &payload[..5],
+                                &[0, header[0], header[1], header[2], header[3]]
+                            );
+                            let decoded = ListRequest::decode(&payload[5..]).unwrap();
+                            assert_eq!(
+                                decoded.after,
+                                after.as_ref().map_or(&[][..], |key| &key[..])
+                            );
                             count.fetch_add(1, Relaxed);
                             Ok::<_, Infallible>(response(id, wire))
                         }
@@ -144,6 +185,147 @@ impl Peer {
     }
 }
 
+async fn strict(
+    profile: Profile,
+    after: Option<Key>,
+    limit: usize,
+    replies: [(u8, Wire); 3],
+) -> Result<Page> {
+    let [(a, first), (b, second), (c, third)] = replies;
+    let large = matches!(profile, Profile::Large);
+    let peers = [
+        Peer::start_with_request(a, first, large, after).await,
+        Peer::start_with_request(b, second, large, after).await,
+        Peer::start_with_request(c, third, large, after).await,
+    ];
+    let frontends = peers.each_ref().map(|peer| peer.frontend.clone());
+    let page = timeout(WAIT, live_profile_page(&frontends, after, limit, profile))
+        .await
+        .expect("strict inventory deadline");
+    assert_eq!(
+        peers.each_ref().map(|peer| peer.calls.load(Relaxed)),
+        [1; 3]
+    );
+    page
+}
+
+fn marked(size: u64) -> Wire {
+    Wire::Large {
+        headers: &["1"],
+        trailer: None,
+        size,
+    }
+}
+
+#[tokio::test]
+async fn strict_large_inventory_honors_limits_order_and_cursor() {
+    let low = (16 << 20) + 1;
+    let high = 128 << 20;
+    let first = strict(
+        Profile::Large,
+        None,
+        2,
+        [(4, marked(high)), (2, marked(low)), (3, marked(high))],
+    )
+    .await
+    .unwrap();
+    assert_eq!(first, (vec![([2; 32], low), ([3; 32], high)], true));
+    let last = strict(
+        Profile::Large,
+        Some([3; 32]),
+        3,
+        [(4, marked(high)), (5, marked(low)), (6, marked(high))],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        last,
+        (
+            vec![([4; 32], high), ([5; 32], low), ([6; 32], high)],
+            false
+        )
+    );
+
+    for (cursor, middle) in [
+        (None, (5, marked(high + 1))),
+        (Some([3; 32]), (3, marked(low))),
+    ] {
+        let error = strict(
+            Profile::Large,
+            cursor,
+            1,
+            [(4, marked(low)), middle, (6, marked(high))],
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("invalid migration entry"));
+    }
+}
+
+#[tokio::test]
+async fn strict_inventory_requires_all_three_matching_profile_replies() {
+    for (wire, code) in [
+        (Wire::Unavailable, Code::Unavailable),
+        (Wire::Clean, Code::DataLoss),
+        (
+            Wire::Large {
+                headers: &["1", "1"],
+                trailer: None,
+                size: 128,
+            },
+            Code::DataLoss,
+        ),
+        (
+            Wire::Large {
+                headers: &["1"],
+                trailer: Some("1"),
+                size: 128,
+            },
+            Code::DataLoss,
+        ),
+    ] {
+        let error = strict(
+            Profile::Large,
+            None,
+            1,
+            [(1, marked(16)), (2, wire), (3, marked(32))],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<Status>().unwrap().code(),
+            code,
+            "{wire:?}"
+        );
+    }
+    let unmarked_oversize = Wire::Large {
+        headers: &[],
+        trailer: None,
+        size: (16 << 20) + 1,
+    };
+    let error = strict(
+        Profile::Standard,
+        None,
+        1,
+        [(1, Wire::Clean), (2, unmarked_oversize), (3, Wire::Clean)],
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("invalid migration entry"));
+    let error = strict(
+        Profile::Standard,
+        None,
+        1,
+        [(1, Wire::Clean), (2, marked(128)), (3, Wire::Clean)],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<Status>().unwrap().code(),
+        Code::DataLoss
+    );
+}
+
 impl Drop for Peer {
     fn drop(&mut self) {
         self.server.abort();
@@ -157,7 +339,7 @@ async fn observe(middle: Wire) -> Result<Observation> {
         Peer::start(3, Wire::Clean).await,
     ];
     let frontends = peers.each_ref().map(|peer| peer.frontend.clone());
-    let page = timeout(WAIT, observed(&frontends, None, 32))
+    let page = timeout(WAIT, observed(&frontends, None, 32, Profile::Standard))
         .await
         .expect("observed page deadline");
     assert_eq!(
@@ -176,8 +358,23 @@ async fn generated_list_cas_uses_the_first_message_and_first_status() {
         (Wire::InitialStatus("14"), Code::Unavailable),
     ] {
         let peer = Peer::start(2, wire).await;
-        let mut client = MigrationClient::new(peer.frontend.unary_channel().unwrap());
-        let reply = timeout(WAIT, client.list_cas(ListRequest { after: Vec::new() }))
+        // This is the generated decoder control. The production channel
+        // now rejects ambiguous statuses before the decoder sees them.
+        let dispatch = peer.frontend.unary_channel().unwrap();
+        let mut client = MigrationClient::new(dispatch.channel.clone());
+        let mut request = tonic::Request::new(ListRequest { after: Vec::new() });
+        request.metadata_mut().insert(
+            REPLICA,
+            dispatch
+                .replica
+                .as_ref()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap(),
+        );
+        let reply = timeout(WAIT, client.list_cas(request))
             .await
             .expect("generated client deadline");
         if code == Code::Ok {
@@ -231,5 +428,43 @@ async fn observed_rejects_the_whole_page_on_ambiguous_completion() {
         };
         let status = error.downcast_ref::<Status>().expect("gRPC failure");
         assert_eq!(status.code(), Code::DataLoss, "{wire:?}: {status}");
+    }
+}
+
+#[tokio::test]
+async fn large_dashboard_requires_profile_evidence_and_bounds_size() {
+    for (headers, trailer, size, accepted) in [
+        (&["1"][..], None, (16 << 20) + 1, true),
+        (&["1"][..], None, 128 << 20, true),
+        (&["1"][..], None, (128 << 20) + 1, false),
+        (&[][..], None, 128, false),
+        (&["0"][..], None, 128, false),
+        (&["1", "1"][..], None, 128, false),
+        (&[][..], Some("1"), 128, false),
+        (&["1"][..], Some("1"), 128, false),
+    ] {
+        let wire = Wire::Large {
+            headers,
+            trailer,
+            size,
+        };
+        let peers = [
+            Peer::start(1, wire).await,
+            Peer::start(2, wire).await,
+            Peer::start(3, wire).await,
+        ];
+        let frontends = peers.each_ref().map(|peer| peer.frontend.clone());
+        let result = timeout(WAIT, observed(&frontends, None, 32, Profile::Large))
+            .await
+            .expect("large inventory deadline");
+        assert_eq!(
+            peers.each_ref().map(|peer| peer.calls.load(Relaxed)),
+            [1; 3]
+        );
+        assert_eq!(result.is_ok(), accepted, "{wire:?}: {result:?}");
+        if let Ok(result) = result {
+            assert_eq!(result.rows.len(), 3);
+            assert!(result.rows.iter().all(|row| row.1 == size));
+        }
     }
 }

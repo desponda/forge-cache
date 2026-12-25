@@ -164,3 +164,66 @@ fn requires_one_exact_initial_pin_and_classifies_refusals() {
         assert_eq!(refusal(status), label);
     }
 }
+
+#[tokio::test]
+async fn capacity_rejects_wrong_large_reply_profile_even_with_exact_pin_and_payload() {
+    use http_body_util::StreamBody;
+    use hyper::{
+        HeaderMap, Request as HttpRequest, Response as HttpResponse,
+        body::{Bytes, Frame},
+    };
+    use prost::Message;
+    use std::convert::Infallible;
+
+    let pin = HeaderValue::from_static(
+        "large-v1.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    );
+    let encoded = sample().encode_to_vec();
+    let mut message = vec![0];
+    message.extend(u32::try_from(encoded.len()).unwrap().to_be_bytes());
+    message.extend(encoded);
+    let message = Bytes::from(message);
+
+    for (initial, terminal, accepted) in [
+        (&["1"][..], None, true),
+        (&[][..], None, false),
+        (&["2"][..], None, false),
+        (&["1", "1"][..], None, false),
+        (&[][..], Some("1"), false),
+        (&["1"][..], Some("1"), false),
+    ] {
+        let channel = tower::service_fn(|request: HttpRequest<Body>| {
+            assert_eq!(request.uri().path(), METHOD);
+            assert_eq!(request.headers()[incoming::REPLICA], pin);
+            assert_eq!(request.headers()[LARGE_INVENTORY], "1");
+            let mut trailers = HeaderMap::new();
+            trailers.insert("grpc-status", HeaderValue::from_static("0"));
+            if let Some(value) = terminal {
+                trailers.insert(LARGE_INVENTORY, HeaderValue::from_static(value));
+            }
+            let frames = [
+                Ok::<_, Infallible>(Frame::data(message.clone())),
+                Ok(Frame::trailers(trailers)),
+            ];
+            let mut reply =
+                HttpResponse::new(Body::new(StreamBody::new(tokio_stream::iter(frames))));
+            let headers = reply.headers_mut();
+            headers.insert("content-type", HeaderValue::from_static("application/grpc"));
+            headers.insert(incoming::REPLICA, pin.clone());
+            for &value in initial {
+                headers.append(LARGE_INVENTORY, HeaderValue::from_static(value));
+            }
+            std::future::ready(Ok::<_, Infallible>(reply))
+        });
+        let result = request_capacity(channel, &pin, Profile::Large).await;
+        if accepted {
+            assert_eq!(result.unwrap(), sample());
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                "invalid_response",
+                "{initial:?}/{terminal:?}"
+            );
+        }
+    }
+}

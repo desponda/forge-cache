@@ -7,6 +7,9 @@ mod owner;
 mod ram;
 mod ram_metrics;
 mod stream;
+mod upload_bodies;
+
+pub(crate) mod spool_lease;
 
 use crate::api::{
     self, action_cache_client::ActionCacheClient, action_cache_server::ActionCache,
@@ -21,6 +24,7 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
 };
 use tonic::{Code, Request, Response, Status, transport::Channel};
+use upload_bodies::UploadBodies;
 
 #[derive(Clone)]
 struct Frontend {
@@ -32,7 +36,7 @@ struct Frontend {
     ram: Option<Arc<ram::Cache>>,
     transfers: Arc<Semaphore>,
     transfer_waiters: Arc<Semaphore>,
-    upload_bodies: Arc<Semaphore>,
+    upload_bodies: Arc<UploadBodies>,
     read_bodies: Arc<Semaphore>,
 }
 
@@ -53,6 +57,7 @@ pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
         "FORGE_REQUIRE_EXISTING_STORE",
         "FORGE_LARGE_BLOBS",
         "FORGE_CHUNK_MAPPING",
+        "FORGE_LARGE_INVENTORY",
     ] {
         if std::env::var_os(name).is_some() {
             return Err(format!("{name} applies only to storage").into());
@@ -115,7 +120,7 @@ impl Frontend {
             ram: None,
             transfers: Arc::new(Semaphore::new(4)),
             transfer_waiters: Arc::new(Semaphore::new(16)),
-            upload_bodies: Arc::new(Semaphore::new(4)),
+            upload_bodies: Arc::new(UploadBodies::new(4)),
             read_bodies: Arc::new(Semaphore::new(8)),
         }
     }
@@ -134,6 +139,12 @@ impl Frontend {
             .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted(busy))?;
         self.dispatch(permit)
+    }
+
+    fn upload_slot(&self) -> Result<OwnedSemaphorePermit, Status> {
+        self.upload_bodies
+            .try_acquire()
+            .ok_or_else(|| Status::resource_exhausted("owner upload queue full"))
     }
 
     fn dispatch(&self, permit: OwnedSemaphorePermit) -> Result<RequestChannel, Status> {
@@ -182,11 +193,15 @@ impl RequestChannel {
 }
 
 type HttpRequest = hyper::Request<tonic::body::Body>;
+type HttpResponse = hyper::Response<tonic::body::Body>;
 
 impl tower::Service<HttpRequest> for RequestChannel {
     type Response = <Channel as tower::Service<HttpRequest>>::Response;
     type Error = tonic::transport::Error;
-    type Future = <Channel as tower::Service<HttpRequest>>::Future;
+    type Future = tower::util::future::MapResponseFuture<
+        <Channel as tower::Service<HttpRequest>>::Future,
+        fn(HttpResponse) -> HttpResponse,
+    >;
 
     fn poll_ready(
         &mut self,
@@ -201,8 +216,11 @@ impl tower::Service<HttpRequest> for RequestChannel {
                 .headers_mut()
                 .insert(crate::incoming::REPLICA, id.clone());
         }
-        self.channel
-            .call(request.map(|body| crate::incoming::charge_body(body, self.permit.clone())))
+        use tower::ServiceExt as _;
+        let request = request.map(|body| crate::incoming::charge_body(body, self.permit.clone()));
+        (&mut self.channel)
+            .map_response(completion::inspect as fn(HttpResponse) -> HttpResponse)
+            .call(request)
     }
 }
 

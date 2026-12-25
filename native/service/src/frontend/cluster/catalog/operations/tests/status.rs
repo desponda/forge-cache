@@ -88,6 +88,7 @@ fn router_fixture(fixture: &Fixture, old: [&Owner; 3]) -> (Arc<Catalog>, Cluster
             groups: vec![old.map(|owner| owner.port)],
             two_copy: false,
             members: Members {
+                large: false,
                 ids: old.map(|owner| owner.pin).into(),
                 generation: 1,
                 added: Vec::new(),

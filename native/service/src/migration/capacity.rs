@@ -19,6 +19,7 @@ pub(super) async fn get(
         return Err(Status::unavailable(incoming::WRONG_MEMBER));
     }
 
+    let profile = catalog.profile;
     let expected = pin.clone();
     let mut response = catalog
         .observe(move |db| {
@@ -33,7 +34,12 @@ pub(super) async fn get(
                     .member_id()
                     .map_err(storage_error)?
                     .ok_or_else(|| Status::unavailable(incoming::WRONG_MEMBER))?;
-                if incoming::member_header(&member).as_bytes() != expected.as_encoded_bytes() {
+                let identity = incoming::member_header(&member);
+                let actual = match profile {
+                    super::Profile::Standard => identity,
+                    super::Profile::Large => incoming::large_member_pin(&identity),
+                };
+                if actual.as_bytes() != expected.as_encoded_bytes() {
                     return Err(Status::unavailable(incoming::WRONG_MEMBER));
                 }
                 (

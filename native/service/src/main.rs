@@ -129,6 +129,16 @@ impl Cache {
         &self,
         work: impl FnOnce(&RwLock<Backend>) -> Result<T, Status> + Send + 'static,
     ) -> Result<Response<T>, Status> {
+        self.start_work(work)?
+            .await
+            .map_err(|_| Status::internal("storage worker failed"))?
+            .map(Response::new)
+    }
+
+    fn start_work<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&RwLock<Backend>) -> Result<T, Status> + Send + 'static,
+    ) -> Result<tokio::task::JoinHandle<Result<T, Status>>, Status> {
         // Cancellation of the RPC must not free a slot while sync I/O is in progress.
         let slot = self
             .slots
@@ -136,12 +146,10 @@ impl Cache {
             .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted("storage busy"))?;
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || {
+        Ok(tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            work(&store).map(Response::new)
-        })
-        .await
-        .map_err(|_| Status::internal("storage worker failed"))?
+            work(&store)
+        }))
     }
 }
 
@@ -510,6 +518,11 @@ fn existing_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
+    if std::env::var_os("FORGE_CLUSTER_SPOOL_DIR").is_some()
+        && !matches!(args.as_slice(), [_, command, _, _, _, ..] if command == "cluster")
+    {
+        return Err("FORGE_CLUSTER_SPOOL_DIR requires the explicit cluster command".into());
+    }
     let directory_outputs = match std::env::var_os("FORGE_DIRECTORY_OUTPUTS").as_deref() {
         None => false,
         Some(value) if value == "0" => false,
@@ -931,6 +944,15 @@ async fn serve_owner(
         }
         _ => return Err("FORGE_CHUNK_MAPPING must be 0 or 1".into()),
     };
+    let large_inventory = match std::env::var_os("FORGE_LARGE_INVENTORY").as_deref() {
+        None => false,
+        Some(v) if v == "0" => false,
+        Some(v) if v == "1" => true,
+        _ => return Err("FORGE_LARGE_INVENTORY must be 0 or 1".into()),
+    };
+    if large_inventory && !std::env::var_os("FORGE_LARGE_BLOBS").is_some_and(|value| value == "1") {
+        return Err("FORGE_LARGE_INVENTORY=1 requires FORGE_LARGE_BLOBS=1".into());
+    }
     let staging = match std::env::var_os("FORGE_LARGE_BLOBS").as_deref() {
         None => None,
         Some(v) if v == "0" => None,
@@ -1012,10 +1034,16 @@ async fn serve_owner(
         Backend::Retaining(db, _) => Some(db.monitor()),
     };
     let mut cache = Cache::new(store);
-    // Keep the volume identity for strict reopen. Dedicated profiles are
-    // ineligible for placement and cannot publish aliases behind a router.
-    let replica = replica.filter(|_| profile == OwnerProfile::Standard);
+    // Keep the mapping volume identity for strict reopen without
+    // advertising it to any standard or large replica placement.
+    let replica = replica.filter(|_| !chunk_mapping);
     cache.chunk_mapping = chunk_mapping;
+    let admission = incoming::AdmissionLayer::new(replica.clone());
+    let admission = if staging.is_some() {
+        admission.for_large_owner()
+    } else {
+        admission
+    };
     cache.staging = staging;
     let address = listener.local_addr()?;
     if let Some(value) = inventory_port {
@@ -1046,19 +1074,20 @@ async fn serve_owner(
         println!("{address}");
     }
     let services = OwnerServices {
-        catalog: prefill.then(|| migration::Catalog::new(cache.clone())),
+        catalog: if large_inventory {
+            Some(migration::Catalog::new(
+                cache.clone(),
+                migration::Profile::Large,
+            ))
+        } else {
+            prefill.then(|| migration::Catalog::new(cache.clone(), migration::Profile::Standard))
+        },
         verifier: replica
             .as_ref()
             .filter(|_| local_verify)
             .map(|id| local_verify::Verifier::new(cache.clone(), id.clone())),
     };
-    let server = serve(
-        shutdown,
-        listener,
-        cache,
-        incoming::AdmissionLayer::new(replica),
-        Some(services),
-    );
+    let server = serve(shutdown, listener, cache, admission, Some(services));
     // A listening socket would keep passing TCP readiness on an unusable index.
     tokio::select! {
         result = server => result,

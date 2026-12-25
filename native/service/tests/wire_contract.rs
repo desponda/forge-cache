@@ -741,10 +741,32 @@ async fn idle_readers_release_all_transfer_slots_on_cancel_and_deadline() {
     assert_eq!(parked.len(), 4);
     assert_eq!(replacement.len(), 4);
     drop((parked, replacement));
-    assert_eq!(
-        probe.read(&resource, 0, 2).await.unwrap(),
-        [b"\x52\x02RR".to_vec()]
-    );
+    // Dropping the eight bodies only schedules resets on the stalled
+    // connection. A probe on a different connection may beat those resets.
+    // Require the exact read within the same bound as the first refill,
+    // well before a replacement can expire on its own.
+    timeout(Duration::from_secs(4), async {
+        loop {
+            match probe.read(&resource, 0, 2).await {
+                Err(error)
+                    if error.code() == Code::ResourceExhausted
+                        && matches!(
+                            error.message(),
+                            "RPC capacity exhausted" | "transfer capacity exhausted"
+                        ) =>
+                {
+                    sleep(Duration::from_millis(20)).await;
+                }
+                Ok(frames) => {
+                    assert_eq!(frames, [b"\x52\x02RR".to_vec()]);
+                    return;
+                }
+                Err(error) => panic!("unexpected post-cancellation read: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("read capacity did not return after cancelling the stalled responses");
 }
 
 fn action_result(output: &Digest, empty: &Digest, exit_code: i64) -> Vec<u8> {

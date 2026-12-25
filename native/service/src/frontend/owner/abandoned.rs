@@ -110,7 +110,7 @@ async fn blocked_upload() -> (Frontend, JoinSet<()>, Incoming) {
     drop(reply);
 
     let initial_transfers = front.transfers.available_permits();
-    let slot = front.upload_bodies.clone().try_acquire_owned().unwrap();
+    let slot = front.upload_bodies.try_acquire().unwrap();
     let initial_uploads = front.upload_bodies.available_permits() + 1;
     let failure = upload(&front, slot, vec![7; 256 << 10]).await.unwrap_err();
     assert_eq!(
@@ -137,17 +137,9 @@ async fn early_reply_leaves_upload_charged_until_peer_disconnect() {
     let available = front.upload_bodies.available_permits();
     // Control: closing only the disposable peer must return its charge.
     server.shutdown().await;
-    let recovered = timeout(
-        RPC,
-        front
-            .upload_bodies
-            .clone()
-            .acquire_many_owned((available + 1) as u32),
-    )
-    .await
-    .expect("charge did not return after peer disconnect")
-    .unwrap();
-    drop(recovered);
+    timeout(RPC, front.upload_bodies.wait_for_available(available + 1))
+        .await
+        .expect("charge did not return after peer disconnect");
 }
 
 #[tokio::test]
@@ -158,12 +150,12 @@ async fn abandoned_owner_retires_transport_and_returns_upload_capacity() {
     let free = budget.available_permits();
     // Simulate rollback releasing the last Owner reference while the peer
     // remains connected. Keep the other slots occupied to require the old one.
-    let _foreground = budget.clone().try_acquire_many_owned(free as u32).unwrap();
+    let _foreground = budget.try_acquire_many(free as u32).unwrap();
     drop(front);
     let slot = timeout(RETIRE, async {
-        let (exit, slot) = tokio::join!(server.join_next(), budget.clone().acquire_owned());
+        let (exit, ()) = tokio::join!(server.join_next(), budget.wait_for_available(1));
         exit.expect("blocked connection task missing").unwrap();
-        slot.unwrap()
+        budget.try_acquire().unwrap()
     })
     .await
     .expect("abandoned owner failed to close the transport and return the upload charge");

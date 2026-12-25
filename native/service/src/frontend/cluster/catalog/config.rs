@@ -147,6 +147,7 @@ impl Config {
             groups,
             two_copy,
             members: Members {
+                large: false,
                 ids,
                 generation,
                 added: Vec::new(),

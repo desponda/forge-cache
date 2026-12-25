@@ -140,6 +140,7 @@ mod tests {
         }
         let cluster = Cluster {
             staging: None,
+            spool: None,
             actions: Authority::Remote(Arc::new(shards[0][0].clone())),
             shards: Arc::new(shards),
             debt: None,
