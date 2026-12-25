@@ -14,12 +14,17 @@ use std::{
 };
 use tokio::sync::OwnedSemaphorePermit;
 use tonic::transport::{Channel, Endpoint};
+use tower::Service as _;
+
+mod retirement;
+pub(super) use retirement::ResponseFuture;
 
 pub(super) struct Owner {
     endpoint: Endpoint,
     port: u16,
     masked: bool,
     current: Arc<Mutex<Option<Generation>>>,
+    retirement: Arc<retirement::Gate>,
 }
 
 struct Generation {
@@ -100,6 +105,7 @@ impl Owner {
             port,
             masked,
             current: Arc::default(),
+            retirement: Arc::default(),
         });
         if masked {
             return owner;
@@ -121,6 +127,26 @@ impl Owner {
         self.masked
     }
 
+    pub(super) fn is_retiring(&self) -> bool {
+        self.retirement.closed()
+    }
+
+    // Cluster replacement closes the original shared Owner, before permitting
+    // a fresh Owner with the successor pin to use the same port.
+    #[allow(dead_code, reason = "online replacement coordinator integration")]
+    pub(super) fn begin_retirement(&self) {
+        self.retirement.close();
+        self.current.lock().unwrap().take();
+    }
+
+    #[allow(dead_code, reason = "online replacement coordinator integration")]
+    pub(super) async fn drain_retirement(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), tonic::Status> {
+        self.retirement.drain(deadline).await
+    }
+
     pub(super) fn channel(
         &self,
         permit: &Arc<OwnedSemaphorePermit>,
@@ -131,6 +157,9 @@ impl Owner {
             ));
         }
         let mut current = self.current.lock().unwrap();
+        if self.is_retiring() {
+            return Err(retirement::refusal());
+        }
         let generation = current.get_or_insert_with(|| self.connect());
         if generation.sockets.lock().unwrap().retired {
             return Err(tonic::Status::unavailable("owner channel retiring"));
@@ -139,23 +168,49 @@ impl Owner {
         Ok(generation.channel.clone())
     }
 
+    pub(super) fn call(
+        &self,
+        channel: &mut Channel,
+        request: super::HttpRequest,
+        permit: Arc<OwnedSemaphorePermit>,
+    ) -> ResponseFuture {
+        let Some(lease) = self.retirement.enter().map(Arc::new) else {
+            return ResponseFuture::refused();
+        };
+        let request = request.map(|body| {
+            retirement::track(crate::incoming::charge_body(body, permit), lease.clone())
+        });
+        ResponseFuture::running(channel.call(request), lease)
+    }
+
     fn connect(&self) -> Generation {
+        let port = self.port;
+        self.connect_with(move || async move {
+            #[cfg(not(feature = "guest-lab"))]
+            let ip = Ipv4Addr::LOCALHOST;
+            #[cfg(feature = "guest-lab")]
+            let ip = crate::guest::destination(port)?;
+            tokio::net::TcpStream::connect((ip, port)).await
+        })
+    }
+
+    fn connect_with<F, Dial>(&self, dial: Dial) -> Generation
+    where
+        F: Future<Output = io::Result<tokio::net::TcpStream>> + Send + 'static,
+        Dial: Fn() -> F + Send + 'static,
+    {
         let sockets = Arc::new(Mutex::new(Sockets::default()));
         let weak = Arc::downgrade(&sockets);
-        let port = self.port;
         // Only the current generation owns its registry. Late connector
         // completions cannot attach to a replacement or keep an old one alive.
         let connector = tower::service_fn(move |_| {
             let weak = weak.clone();
+            let dial = dial();
             async move {
                 if weak.strong_count() == 0 {
                     return Err(io::ErrorKind::NotConnected.into());
                 }
-                #[cfg(not(feature = "guest-lab"))]
-                let ip = Ipv4Addr::LOCALHOST;
-                #[cfg(feature = "guest-lab")]
-                let ip = crate::guest::destination(port)?;
-                let stream = tokio::net::TcpStream::connect((ip, port)).await?;
+                let stream = dial.await?;
                 stream.set_nodelay(true)?;
                 let stream = stream.into_std()?;
                 let state = Arc::new(stream.try_clone()?);
@@ -166,7 +221,11 @@ impl Owner {
             }
         });
         Generation {
-            channel: self.endpoint.connect_with_connector_lazy(connector),
+            channel: self
+                .endpoint
+                .clone()
+                .executor(retirement::TransportExecutor(self.retirement.clone()))
+                .connect_with_connector_lazy(connector),
             pending: Pending::default(),
             sockets,
         }
