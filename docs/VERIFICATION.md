@@ -576,6 +576,37 @@ payload order and reject corrupt reused chunks before appending. See
 [grouped payload appends](#grouped-payload-appends) for faults during writes
 and publication.
 
+## Queued fresh ByteStream uploads
+
+On Linux, run from the repository root with the locked dependencies cached.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --offline --locked \
+  --manifest-path native/service/Cargo.toml --bin forge-service updates::
+CARGO_BUILD_JOBS=1 cargo test --offline --locked \
+  --manifest-path native/service/Cargo.toml --lib fresh_group_failure
+```
+
+The stream fixtures hold the store gate to establish queue order. They verify
+grouping of fresh streams without crossing a unary job, strict reopen with
+exact bytes, and separate outcomes for invalid digests, indexed duplicates,
+stored corruption, reserve refusals and cancelled calls. The fallback tests
+hold the next admission and require the first reply from either the dispatcher
+or a follower. They check that a requeued suffix keeps independent commits
+after a cancellation and a new arrival. The wakeup and unwind tests also check
+that ready replies survive a later blocked or poisoned writer and that a failed
+election releases unscheduled jobs. The library fixture proves an earlier
+quota refusal stays independent of a later index failure. Use the
+[payload and index fault checks](#grouped-payload-appends) to repeat the sync
+and recovery tests.
+
+Follow [the paired fresh-upload protocol](FRESH_UPLOADS.md#reproduce-and-audit)
+for release timings, guest device counters and strict readback. Keep one-,
+four- and eight-lane results distinct and preserve failed trials. The recorded
+comparison applies to the older measured candidate. The corrected FIFO
+fallback needs a new matched run. The fresh ByteStream workload is separate
+from the historical singleton BatchUpdateBlobs replay below.
+
 ## Concurrent singleton uploads
 
 For standard-owner `BatchUpdateBlobs`, the admitted worker validates input
