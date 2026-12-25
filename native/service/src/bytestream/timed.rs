@@ -10,7 +10,7 @@ use tonic::{Status, codegen::BoxStream};
 
 struct Source {
     frames: BoxStream<ReadResponse>,
-    _permit: OwnedSemaphorePermit,
+    _permit: Arc<OwnedSemaphorePermit>,
 }
 
 struct Timed {
@@ -24,12 +24,12 @@ struct Timed {
 // payload and transfer permit even when the transport stops polling us.
 pub(crate) fn timed(
     frames: BoxStream<ReadResponse>,
-    permit: OwnedSemaphorePermit,
+    permit: impl Into<Arc<OwnedSemaphorePermit>>,
     deadline: Instant,
 ) -> BoxStream<ReadResponse> {
     let input = Arc::new(Mutex::new(Some(Source {
         frames,
-        _permit: permit,
+        _permit: permit.into(),
     })));
     let weak = Arc::downgrade(&input);
     let watchdog = tokio::spawn(async move {

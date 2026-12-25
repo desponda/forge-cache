@@ -967,6 +967,9 @@ fn failed_compaction_sync_recovers_one_complete_layout() {
 #[path = "tests/admission_fault.rs"]
 mod admission_fault;
 
+#[path = "tests/post_payload_index.rs"]
+mod post_payload_index;
+
 #[path = "tests/refill_work.rs"]
 mod refill_work;
 

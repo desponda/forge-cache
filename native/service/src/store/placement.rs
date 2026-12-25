@@ -115,6 +115,10 @@ impl Store {
     /// coordinator must hold the exclusive placement lock and may replace a
     /// prepare only while the current membership is still published.
     pub fn prepare_placement(&mut self, expected: (u64, Key), next: (u64, Key)) -> io::Result<()> {
+        self.index_mutation(|store| store.write_prepared_placement(expected, next))
+    }
+
+    fn write_prepared_placement(&mut self, expected: Receipt, next: Receipt) -> io::Result<()> {
         let proposed = Pending {
             current: expected,
             next,
@@ -187,7 +191,11 @@ impl Store {
 
     // Offline adoption and strict finalization both clear the previous
     // transition in the same transaction that installs the new receipt.
-    fn commit_placement(&mut self, (generation, fingerprint): Receipt) -> io::Result<()> {
+    fn commit_placement(&mut self, receipt: Receipt) -> io::Result<()> {
+        self.index_mutation(|store| store.write_placement_receipt(receipt))
+    }
+
+    fn write_placement_receipt(&mut self, (generation, fingerprint): Receipt) -> io::Result<()> {
         let mut tx = self.index()?.begin_write().map_err(Error::other)?;
         tx.set_durability(Durability::Immediate);
         tx.open_table(RECEIPT)

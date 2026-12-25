@@ -32,9 +32,12 @@ follow [the Helm procedure](OPERATIONS.md#reopening-a-volume).
    ```
 
 4. Require the expected, writable filesystem and directory permissions
-   for the service account. Require both `payload.v1.seg` and
-   `index.v1.redb` to be regular files on that mount. The segment may be
-   empty. A cluster authority also requires its committed
+   for the service account. Require the segment `payload.v1.seg` and
+   the index for the recorded profile to be regular files on that
+   mount. Standard volumes use `index.v1.redb`. The
+   [dedicated large owner](LARGE_OBJECTS.md#recover-a-stopped-owner)
+   uses `index.large.v1.redb`. The segment may be empty. A cluster
+   authority also requires its committed
    `placement.v1` and `members.v1` from the same action directory.
    Check for unexpected symlinks, nested mounts and changes in the
    mounted subtree before launch.
@@ -48,9 +51,10 @@ follow [the Helm procedure](OPERATIONS.md#reopening-a-volume).
 
 Set `FORGE_REQUIRE_EXISTING_STORE=1` when the serving owner or cluster
 authority must reopen an existing volume. With a compatible binary this
-requires both regular store files at every start. A standard owner also
-requires its persisted member ID. For an authority, committed
-`placement.v1` and `members.v1` must agree with the membership receipt in
+requires both regular store files for the selected profile at every
+start. A non-retaining owner requires its persisted member ID in
+either format. For an authority, committed `placement.v1` and
+`members.v1` must agree with the membership receipt in
 the action index. A legacy store without the required owner ID or a
 matching authority receipt fails strict startup. Keep the volume stopped
 and confirm its provenance before planning a separate migration or
@@ -62,6 +66,12 @@ strict-open support and `/bin/sh`. The init check alone only verifies
 file presence and basic readability. Continue to check volume identity,
 mounted paths and known data. Use the last working quotas and feature
 settings on reopen. [Native settings](NATIVE_CONFIG.md#storage-owner-and-router-action-store)
+
+The stock Helm init check expects the standard file pair. Reopen a
+large volume on its dedicated direct owner with
+`FORGE_LARGE_BLOBS=1` and `FORGE_REQUIRE_EXISTING_STORE=1`. Confirm the
+mount and save the stopped pair before launch. Large-volume suffix
+recovery can run before the serving owner checks its persisted identity.
 
 ## Recover from capacity refusal or a write fence
 
@@ -76,28 +86,45 @@ settings on reopen. [Native settings](NATIVE_CONFIG.md#storage-owner-and-router-
   until reopen. Restore headroom through the supported volume expansion
   procedure or cleanup of unrelated files under their own retention
   policy. Raising a Forge quota does not create filesystem space.
-- **Uncertain index commit.** Preserve the diagnostic and the complete
-  stopped volume. The owner or authority fences the index and requests
-  restart. A request that returned an error or disconnected may still
-  have committed. After correcting the storage problem, reopen the
-  same volume and check the authoritative state before retrying
-  interrupted uploads, action updates or maintenance.
+- **Index I/O failure during a mutation.** Preserve the diagnostic and
+  the complete stopped volume. redb can fail while writing pages before
+  commit or while flushing a commit. Both failures fence the index and
+  request a restart on a serving owner or authority. A failed or
+  disconnected request may have committed if it reached commit.
+  After correcting the storage problem, reopen the same volume and
+  check the authoritative state before retrying interrupted uploads,
+  action updates or maintenance. Ordinary quota and input refusals do
+  not request a restart.
 
 Save logs, the mount record and any known digest and action ledger before
 touching the store. Keep the two native files together. Leave manual
 truncation, index deletion and file substitution out of the recovery
-procedure. If the verified owner reopens but an unpublished suffix
-still consumes quota, [offline maintenance](CLI.md#offline-owner-maintenance)
-documents `forge-service maintenance trim DIR`. It requires the owner
-stopped and a successful audit. It does not reclaim live chunks and is
-not a remedy for a missing or damaged index. Preserve a stopped
-recovery copy before any mutation.
+procedure. Preserve a stopped recovery copy before any operation that
+can truncate the segment.
+
+- **Standard volume.** If the verified volume reopens with an
+  unpublished suffix still charged against quota, the supported
+  [offline trim procedure](CLI.md#offline-owner-maintenance) requires
+  the owner stopped and a successful audit of the store. Live chunks
+  remain referenced. Missing or damaged indexes require separate
+  recovery.
+- **Large volume.** The compatible owner checks a pending suffix during
+  exclusive open. It verifies the committed CAS prefix against the
+  recovered index, then truncates and syncs the suffix only after
+  validation succeeds. Opening a clean segment skips that payload
+  scan. The offline trim procedure does not accept the large index.
+  If reopen rejects the prefix or automatic truncation or sync fails,
+  leave the volume stopped and keep the recovery copy and logs. Follow the
+  [large-owner runbook](LARGE_OBJECTS.md#recover-a-stopped-owner) before
+  retrying clients.
 
 ## Distinguish owner loss from authority loss
 
 - **Original owner volume available.** Reopen it with the same identity
-  and port. Restart the owner with
-  `FORGE_REQUIRE_EXISTING_STORE=1 forge-service DIR PORT`. Restart the
+  and port. For a standard volume, use
+  `FORGE_REQUIRE_EXISTING_STORE=1 forge-service DIR PORT`. For a large
+  volume, use the [dedicated owner runbook](LARGE_OBJECTS.md#recover-a-stopped-owner).
+  Restart a cluster
   authority with
   `FORGE_REQUIRE_EXISTING_STORE=1 forge-service cluster ACTION_DIR PORT P1,P2,P3 ...`
   using the original ordered groups and flags. Start verified owners
@@ -146,7 +173,9 @@ recovery copy before any mutation.
 3. Exercise a bounded synthetic write and readback on the recovered
    service under the intended acknowledgement policy, then monitor
    space, write errors and repair progress as traffic returns. For a
-   broader check, use one [bounded scrub walk](SCRUB.md) at a time.
+   broader cluster check, use one [bounded scrub walk](SCRUB.md) at a
+   time. On a dedicated large owner, verify directly against the
+   recorded acknowledgement ledger.
    A health probe checks reachability and identity. An empty repair
    queue only accounts for recorded work. Neither examines every
    durable object, and even a scrub cannot discover an object absent
