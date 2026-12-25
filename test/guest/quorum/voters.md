@@ -44,10 +44,11 @@ sh /host/voter.sh "$SLOT" fresh
    the existing backend, WAL and slot receipt before startup. They then
    require health and an exact match to the stored cluster and member
    identities. Run the router's post-recovery checks before finishing.
-4. Publish `finish` and wait for `VOTER_FINISHED slot=N` and a zero exit
-   from each guest. This requests SIGTERM and requires the etcd child to
-   exit without a forced kill. Retain each guest's volume for the reopen
-   phase. The launcher owns any subsequent unmount and guest shutdown.
+4. Publish one shared `finish` marker so all three voters begin SIGTERM
+   concurrently. Wait for `VOTER_FINISHED slot=N` and a zero exit from
+   each guest before reusing the volumes. A forced kill during failure
+   cleanup cannot produce a successful shutdown marker. The launcher
+   owns any subsequent unmount and guest shutdown.
 
 ## Reopen trial
 
@@ -61,8 +62,31 @@ three completion lines and exits.
 sh /host/voter.sh "$SLOT" reopen
 ```
 
-The voter uses a 250-second phase budget and bounded health commands,
-startup waits and shutdown grace. It retains the first 8 KiB of the
+## Shutdown timing
+
+The voter uses a 250-second phase budget and bounded health commands
+and startup waits. Stop polling uses 100 ms sleeps with up to 50 polls
+after SIGKILL and 180 after SIGTERM, for nominal waits of 5 and 18
+seconds. Scheduling and process reaping can add to those intervals.
+`VOTER_EXIT` records the signal, status and guest uptime immediately
+before signaling and after reaping the child. Require status 137 for
+the deliberate SIGKILL outage. The clean SIGTERM path accepts 0 or 143
+and must finish before it emits `VOTER_FINISHED`.
+
+A three-voter trial with the earlier five-second TERM wait failed at
+shutdown. With the current TERM budget, all seven guests exited with
+status zero in both phases of a subsequent fresh and reopen pair. The
+observed TERM waits by slot were 7.05, 1.04 and 1.22 seconds in the
+fresh phase and 1.12, 7.11 and 1.12 seconds in the reopen phase. Both fresh-phase SIGKILL
+waits completed within 0.11 seconds. These are individual guest uptime
+intervals from one trial pair.
+
+Run the offline controller regression with
+`sh test/guest/quorum/test-voter.sh`. It checks concurrent reopen with
+one finish release, a successful slow TERM and a TERM timeout that
+fails the phase.
+
+The voter retains the first 8 KiB of the
 current service log, caps client captures and emits at most 2 KiB from
 each capture on failure. Use a separate host deadline for the complete
 guest lifecycle. A stale `/data/.quorum-voter-lock` fails startup. Before
