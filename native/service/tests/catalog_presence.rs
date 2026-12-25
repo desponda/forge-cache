@@ -1,18 +1,29 @@
-//! A healthy metadata quorum must not mask unavailable pinned owners.
+//! Independent quorum router checks for owner availability and transfer admission.
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
 #[allow(dead_code)]
 mod support;
 
+#[path = "catalog_presence/upload_lifetime.rs"]
+mod upload_lifetime;
+
+#[allow(dead_code, clippy::doc_lazy_continuation)] // Generated upstream bindings.
+mod wire {
+    tonic::include_proto!("api");
+}
+
+mod codec {
+    pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
+}
+
 use prost::Message;
 use sha2::{Digest as _, Sha256};
 use std::{
     convert::Infallible,
     fs,
-    future::{Ready, ready},
     net::{Ipv4Addr, SocketAddrV4},
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     sync::Arc,
     task::{Context, Poll},
@@ -104,9 +115,8 @@ struct ListReply {
     voters: Vec<Voter>,
 }
 
-// The fake only understands the read-only subset of the transaction wire
-// format. Encode comparisons and operations as submessage bytes so exact
-// expected requests also reject ranges, puts and fallback operations.
+// Keep submessage bytes so the fixture accepts only exact comparisons and
+// operations, including the publication transactions in upload_lifetime.
 #[derive(Clone, PartialEq, Message)]
 struct Transaction {
     #[prost(bytes, repeated, tag = "1")]
@@ -177,12 +187,13 @@ struct TransactionReply {
     responses: Vec<ReadReply>,
 }
 
+#[tonic::async_trait]
 trait Endpoint: Clone + Send + Sync + 'static {
     type Input: Message + Default + Send + 'static;
     type Output: Message + Send + 'static;
     const SERVICE: &'static str;
     const PATH: &'static str;
-    fn reply(&self, request: Self::Input) -> Result<Self::Output, Status>;
+    async fn reply(&self, request: Self::Input) -> Result<Self::Output, Status>;
 }
 
 #[derive(Clone)]
@@ -194,10 +205,16 @@ impl<E: Endpoint> NamedService for Unary<E> {
 
 impl<E: Endpoint> UnaryService<E::Input> for Unary<E> {
     type Response = E::Output;
-    type Future = Ready<Result<Response<Self::Response>, Status>>;
+    type Future = BoxFuture<Response<Self::Response>, Status>;
 
     fn call(&mut self, request: Request<E::Input>) -> Self::Future {
-        ready(self.0.reply(request.into_inner()).map(Response::new))
+        let endpoint = self.0.clone();
+        Box::pin(async move {
+            endpoint
+                .reply(request.into_inner())
+                .await
+                .map(Response::new)
+        })
     }
 }
 
@@ -226,13 +243,14 @@ impl<E: Endpoint> HttpService<http::Request<Body>> for Unary<E> {
 #[derive(Clone)]
 struct Membership(u64);
 
+#[tonic::async_trait]
 impl Endpoint for Membership {
     type Input = ListRequest;
     type Output = ListReply;
     const SERVICE: &'static str = "etcdserverpb.Cluster";
     const PATH: &'static str = MEMBERS;
 
-    fn reply(&self, request: ListRequest) -> Result<ListReply, Status> {
+    async fn reply(&self, request: ListRequest) -> Result<ListReply, Status> {
         if !request.linearizable {
             return Err(Status::invalid_argument(
                 "fixture requires linearizable membership",
@@ -249,20 +267,33 @@ struct MetadataFixture {
     ready: Transaction,
     probe: Transaction,
     usage: Vec<u8>,
+    uploads: Option<upload_lifetime::Publications>,
 }
 
 #[derive(Clone)]
 struct Catalog(u64, Arc<MetadataFixture>);
 
+#[tonic::async_trait]
 impl Endpoint for Catalog {
     type Input = Transaction;
     type Output = TransactionReply;
     const SERVICE: &'static str = "etcdserverpb.KV";
     const PATH: &'static str = TXN;
 
-    fn reply(&self, request: Transaction) -> Result<TransactionReply, Status> {
+    async fn reply(&self, request: Transaction) -> Result<TransactionReply, Status> {
+        if let Some(uploads) = &self.1.uploads
+            && let Some(error) = uploads.hold(&request).await
+        {
+            return Err(error);
+        }
         let mut responses = Vec::new();
-        if request == self.1.probe {
+        if request == self.1.probe
+            || self
+                .1
+                .uploads
+                .as_ref()
+                .is_some_and(|uploads| uploads.is_unpublished_read(&request))
+        {
             responses.push(ReadReply {
                 range: Some(RangeReply {
                     rows: vec![],
@@ -320,22 +351,26 @@ fn catalog_fixture(config: Vec<u8>) -> MetadataFixture {
     let mut probe = ready.clone();
     probe.success.insert(0, get(&key));
 
-    let counts = [0u8; 24];
-    let checksum = Sha256::new()
-        .chain_update(b"forge-catalog-record\0\x01")
-        .chain_update((USAGE.len() as u64).to_be_bytes())
-        .chain_update(USAGE)
-        .chain_update((counts.len() as u64).to_be_bytes())
-        .chain_update(counts)
-        .finalize();
-    let mut usage = vec![1];
-    usage.extend(checksum);
-    usage.extend(counts);
     MetadataFixture {
         ready,
         probe,
-        usage,
+        usage: seal(USAGE, &[0; 24]),
+        uploads: None,
     }
+}
+
+fn seal(key: &[u8], value: &[u8]) -> Vec<u8> {
+    let checksum = Sha256::new()
+        .chain_update(b"forge-catalog-record\0\x01")
+        .chain_update((key.len() as u64).to_be_bytes())
+        .chain_update(key)
+        .chain_update((value.len() as u64).to_be_bytes())
+        .chain_update(value)
+        .finalize();
+    let mut record = vec![1];
+    record.extend(checksum);
+    record.extend(value);
+    record
 }
 
 fn configuration(voters: [u16; 3], owners: [u16; 3], pins: [[u8; 32]; 3]) -> Vec<u8> {
@@ -444,6 +479,48 @@ fn refused(phase: &str, result: Result<Digests, Status>, wrong: bool) {
     );
 }
 
+struct MetadataLab {
+    config: PathBuf,
+    first_voter: SocketAddrV4,
+    fixture: Arc<MetadataFixture>,
+    tasks: JoinSet<()>,
+}
+
+async fn start_metadata(
+    root: &TestRoot,
+    owner_ports: [u16; 3],
+    pins: [[u8; 32]; 3],
+    make_fixture: impl FnOnce(Vec<u8>) -> MetadataFixture,
+) -> MetadataLab {
+    let mut listeners = Vec::new();
+    for _ in VOTERS {
+        listeners.push(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+    }
+    let voters = std::array::from_fn(|index| listeners[index].local_addr().unwrap().port());
+    let bytes = configuration(voters, owner_ports, pins);
+    let config = root.path().join("catalog.conf");
+    fs::write(&config, &bytes).unwrap();
+    let fixture = Arc::new(make_fixture(bytes));
+    let mut tasks = JoinSet::new();
+    for (voter, listener) in VOTERS.into_iter().zip(listeners) {
+        let catalog = Catalog(voter, fixture.clone());
+        tasks.spawn(async move {
+            Server::builder()
+                .add_service(Unary(Membership(voter)))
+                .add_service(Unary(catalog))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+    }
+    MetadataLab {
+        config,
+        first_voter: SocketAddrV4::new(Ipv4Addr::LOCALHOST, voters[0]),
+        fixture,
+        tasks,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_readiness_requires_two_available_pinned_owners() {
     let root = TestRoot::new().unwrap();
@@ -454,30 +531,15 @@ async fn catalog_readiness_requires_two_available_pinned_owners() {
     let owner_ports = owners.each_ref().map(|owner| owner.ready.address.port());
     let (first_pin, second_pin, third_pin) =
         tokio::join!(pin(&owners[0]), pin(&owners[1]), pin(&owners[2]));
-
-    let mut listeners = Vec::new();
-    for _ in VOTERS {
-        listeners.push(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
-    }
-    let voters = std::array::from_fn(|index| listeners[index].local_addr().unwrap().port());
-    let bytes = configuration(voters, owner_ports, [first_pin, second_pin, third_pin]);
-    let config = root.path().join("catalog.conf");
-    fs::write(&config, &bytes).unwrap();
-    let fixture = Arc::new(catalog_fixture(bytes));
-    let mut metadata = JoinSet::new();
-    for (voter, listener) in VOTERS.into_iter().zip(listeners) {
-        let catalog = Catalog(voter, fixture.clone());
-        metadata.spawn(async move {
-            Server::builder()
-                .add_service(Unary(Membership(voter)))
-                .add_service(Unary(catalog))
-                .serve_with_incoming(TcpListenerStream::new(listener))
-                .await
-                .unwrap();
-        });
-    }
-    let mut router = start_router(&root, &config);
-    let mut cold_router = start_router(&root, &config);
+    let mut metadata = start_metadata(
+        &root,
+        owner_ports,
+        [first_pin, second_pin, third_pin],
+        catalog_fixture,
+    )
+    .await;
+    let mut router = start_router(&root, &metadata.config);
+    let mut cold_router = start_router(&root, &metadata.config);
     assert_eq!(
         probe(&router)
             .await
@@ -512,11 +574,11 @@ async fn catalog_readiness_requires_two_available_pinned_owners() {
     stop(&mut owners[0]);
     let three_down = probe(&router).await;
 
-    let voter = SocketAddrV4::new(Ipv4Addr::LOCALHOST, voters[0]);
-    let reply = unary::<_, TransactionReply>(voter, TXN, fixture.probe.clone())
-        .await
-        .expect("metadata remained healthy")
-        .into_inner();
+    let reply =
+        unary::<_, TransactionReply>(metadata.first_voter, TXN, metadata.fixture.probe.clone())
+            .await
+            .expect("metadata remained healthy")
+            .into_inner();
     assert!(reply.applied);
     assert_eq!(reply.responses[0].range.as_ref().unwrap().count, 0);
     for service in [&router, &cold_router] {
@@ -526,7 +588,7 @@ async fn catalog_readiness_requires_two_available_pinned_owners() {
     }
     stop(&mut router);
     stop(&mut cold_router);
-    metadata.shutdown().await;
+    metadata.tasks.shutdown().await;
 
     refused("two stopped pinned owners", two_down, false);
     refused("all pinned owners stopped", three_down, false);
