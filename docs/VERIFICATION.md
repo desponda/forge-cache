@@ -200,6 +200,20 @@ On Linux, run `node scripts/native-crash.mjs native/service/target/release/forge
 
 Every acknowledged upload must survive. The eight valid items in a single interrupted batch must be either all visible or all absent. Unacknowledged singletons may commit independently. File notifications can arrive after a commit. These tests cover process loss and cannot distinguish individual sync boundaries or establish power-loss safety.
 
+## Persistent volume recovery
+
+Run on Linux from the repository root.
+
+```sh
+cargo test --locked --manifest-path native/Cargo.toml --no-default-features --lib
+cargo test --locked --manifest-path native/service/Cargo.toml --lib --bin forge-service \
+  --test strict_reopen --test authority_volume_recovery --test volume_pressure
+cargo build --locked --manifest-path native/service/Cargo.toml --example pressure-reopen
+python3 scripts/check-chart.py
+```
+
+The chart check requires Helm and PyYAML. The tests distinguish an uninitialized path from a committed volume, verify identity and receipt preservation, exercise missing and mismatched metadata, and check gRPC reserve refusals across restarts with and without retention. Run the [full disk drill](VOLUME_RECOVERY.md#full-disk-drill) separately on a disposable filesystem. The ordinary test suite never fills the host filesystem.
+
 ## Index sync failures
 
 Run `cargo test --locked --lib failed_` in `native/service` on Linux. A test backend wraps redb’s file backend and returns an error immediately before or after a selected real sync. The original twelve cases cover batch publication, action replacement and both eviction phases after one-phase and two-phase commits. An error before sync leaves writes in the OS page cache. An error after the final sync tests a lost acknowledgement. Neither simulates power loss.
