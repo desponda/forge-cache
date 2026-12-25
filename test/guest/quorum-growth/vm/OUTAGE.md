@@ -279,7 +279,8 @@ outage handshake markers.
 
 Retain `node1.log` through `node10.log` and `host.log` for each phase,
 the fresh control volume's `/data/catalog.conf` and `/data/evidence`,
-and the launcher version, binary hashes, and image-to-slot map. Keep
+and the launcher version, binary hashes, image-to-slot map and outage
+handshake record. Keep
 both failed and successful captures. From the repository root on a Linux
 build host, run:
 
@@ -295,8 +296,11 @@ verifier binds the fresh timeline and exact probe receipts to the cold
 bootstrap, CONFIG revision, ordered pins, and copy checks. It also
 requires one bound switch receipt per network per phase with positive
 send counts and zero drops. The launcher supplies cross-guest ordering,
-image attachment, and network isolation. The log audit uses those
-witnesses and does not inspect the disk images itself.
+image attachment and network isolation. Preserve its record of which
+role boot IDs witnessed each outage confirmation. The reader checks
+each role pair by slot and previous boot ID. A same-slot fresh and
+reopen role log pair from another trial can pass, so confirming those
+roles participated in this controller's run requires launcher provenance.
 
 This profile exercises destination process loss before the copy worker
 claims the prepare, foreground abort and retry, and an orderly cold boot.

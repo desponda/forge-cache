@@ -110,9 +110,12 @@ protocol. Require one abort and zero outstanding repair tickets at cold
 reopen, and match the CONFIG bytes, revision and ordered owner pins
 across boots. Check seven objects, 21 destination copies, 14 routed
 reads, 14 completed write-status checks and two seed action reads in
-each cold audit. Retain both phases' serial and host logs. The verifier
-checks the captured receipts. The launcher supplies image attachment,
-network isolation and cross-guest ordering.
+each cold audit. Retain both phases' serial and host logs, the launcher's
+slot-to-image map and the outage handshake record. The verifier checks
+each role's fresh and cold receipts as a pair. A matched role log pair
+from another trial can pass if substituted in the same slot. Use the
+original launcher capture for image attachment, network isolation and
+cross-guest ordering.
 
 ### Quorum router metrics and repair retries
 

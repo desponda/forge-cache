@@ -431,6 +431,8 @@ reads, 14 completed upload-status replies and two seed action reads.
 All three voters returned, and the catalog had zero outstanding repair
 tickets.
 The [capture audit](../test/guest/quorum-growth/vm/OUTAGE.md#audit-the-capture)
-binds these results to 20 distinct boots and nine matching owner and voter
-volume receipts per order. The trial used orderly shutdown before cold boot.
+checks 20 distinct boot IDs and nine same-slot volume receipt pairs per
+order. The association of those pairs with the controller's timeline
+depends on the trusted launcher and the original capture. The trial used
+orderly shutdown before cold boot.
 An independent-host outage during sustained foreground writes remains open.
