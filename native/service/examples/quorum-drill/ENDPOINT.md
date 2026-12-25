@@ -6,7 +6,9 @@ WALs and three owner stores. Supply trusted local etcd and etcdctl 3.7.5
 executables. The controller creates its own strict three-copy catalog and
 all listeners. It takes no existing catalog or owner directory as input.
 Use a checkout containing the endpoint controller, probe mode and
-`quorum-health` CLI. Build with the locked dependencies already cached.
+`quorum-health` CLI. For the mid-read drill, verify that the controller
+also accepts `--endpoint-mid-read`. Build with the locked dependencies
+already cached.
 
 ```sh
 CARGO_BUILD_JOBS=1 cargo build --offline --locked \
@@ -25,7 +27,7 @@ includes the [cold recovery drill](README.md). Pass it as the sole
 optional flag. The supervised child environments are cleared, so the
 parent's acknowledgement policy cannot silently alter the fixture.
 
-## Switch and verify
+## Switch after a completed request
 
 1. Start two routers against the same catalog. The controller verifies
    that each child owns its announced listener. It runs real
@@ -92,6 +94,82 @@ disposable drill.
   PASS quorum-drill acknowledged=24 minority_rejected=4 read_only_verified=24 cold_verified_per_router=24 endpoint_failover=verified
   ```
 
+## Interrupt an active read
+
+Run the integrated mid-read mode as a separate disposable drill, using
+the same binaries and prerequisites.
+
+```sh
+"$target/examples/quorum-drill" "$ETCD" "$ETCDCTL" \
+  "$target/forge-service" "$target/examples/quorum-probe" --endpoint-mid-read
+```
+
+1. The controller starts both routers and seeds record 0 through router A.
+   The probe's first RPC through the relay is a full ByteStream read of
+   record 0's 131,089-byte stdout blob. The relay allows one primary
+   tunnel and caps bytes forwarded toward the client at 96 KiB (98,304
+   bytes) from TCP connection open, including protocol overhead. That
+   permits the first complete frame and prevents delivery of the entire
+   blob even if the router has already buffered it.
+2. The client compares every byte of its first 65,536-byte frame with the
+   expected corpus, sends `prefix 65536\n`, and keeps the original response
+   stream open. The controller switches future connections to B, stops
+   and reaps A, and explicitly resets the established primary tunnel.
+   The cut discards unsent bytes. B keeps its own listener and the relay
+   keeps the same client-facing address. The controller replies with
+   `switched\n`.
+3. The client drains the original response through a recognized terminal
+   transport error, checking the bytes of any additional frames. A clean
+   EOF, even after a short prefix, fails the drill. So do integrity errors,
+   a deadline, or a server status without a compatible typed transport
+   cause.
+4. The probe starts a new whole-object read at offset zero through the
+   original gRPC channel. It checks all 131,089 bytes and successful
+   stream completion, then verifies the seeded action once on that
+   channel. The endpoint phase issues zero writes. Afterward the controller
+   starts a replacement A, verifies record 0 directly and seeds the
+   remaining initial records there. The remaining cold recovery checks
+   use router listeners directly.
+
+The initial connect and prefix check have a 15-second budget. The client
+allows 30 seconds for the control exchange and another 15 seconds after
+`switched` for the original stream's terminal error, replay and action
+check together. The interrupted call and up to nine subsequent whole reads
+share a ten-attempt ceiling. Further retries wait 100 ms and require a
+recognized transport error. The existing relay tunnel and buffer limits
+also apply. The standby tunnel has no 96 KiB fault cap.
+The controller uses the same 65-second endpoint probe and 270-second
+cold drill budgets as the completed-request mode.
+
+### Evidence to retain
+
+Keep the `quorum-endpoint` line. Its `client` object has
+`schema` equal to `forge-endpoint-mid-read-v1`, the unchanged relay
+`port` and the expected ByteStream `resource` and `sha256`.
+
+| Field | Required value or meaning |
+| --- | --- |
+| `size_bytes`, `verified_bytes` | Both 131,089. The latter counts the independent successful whole read. |
+| `prefix_bytes`, `interrupted_bytes` | 65,536 for the initial frame and 65,536–98,304 verified bytes total from the interrupted stream. |
+| `initial_transport_failures`, `read_retries` | One terminal failure on the initial stream and 1–9 retries. The first whole-read replay counts as a retry. |
+| `terminal_success`, `action_verified`, `written_after` | `true`, `true`, and `0`. |
+| `prefix_to_cut_us` | Client time from starting the prefix notification through receipt of `switched`. |
+| `switch_to_verified_us` | Client time from receipt of `switched` through the completed read and action verification. |
+
+The `before` sample requires one primary connection, upstream traffic,
+65,536–98,304 downstream bytes and zero standby traffic. The cut freezes
+primary tunnel counters. In the `after` sample a new standby connection
+must have carried bytes in both directions. The samples count transport
+bytes. The client receipt supplies the exact byte comparison and terminal
+result. The controller's `switch_us` measures from starting the relay
+switch through sending `switched`, including the router stop, tunnel reset
+and standby listener recheck. Keep the `quorum-health-receipt` and
+`quorum-probe-receipt` lines, and require exit zero and the final line below.
+
+```text
+PASS quorum-drill acknowledged=24 minority_rejected=4 read_only_verified=24 cold_verified_per_router=24 endpoint_mid_read=verified
+```
+
 ## Monitor owner health separately
 
 The drill checks `quorum-health` before the switch and after deliberately
@@ -114,9 +192,11 @@ for interpreting a degraded report or an absent report after catalog
 failure or revision change. Owner capability checks do not measure the
 client's endpoint recovery or verify the bytes on each owner's disk.
 
-This is controlled endpoint recovery for one client on loopback. The
-primary read completes before the switch is armed. The evidence covers a
-new connection and subsequent verified operations on the same channel.
-In-flight RPC migration, ambiguous write recovery, production service
-discovery or load balancer behavior, independent host loss, and power-loss
-durability remain outside this drill.
+Both modes exercise endpoint recovery for one client on loopback. The
+completed-request mode verifies operations begun after the switch. The
+mid-read mode additionally verifies failure of the interrupted RPC and
+success of a new RPC on the same channel. Its two timing fields describe
+the controlled fault exchange and verification window. They do not measure
+client downtime. In-flight RPC migration, ambiguous write recovery,
+production service discovery or load balancer behavior, independent host
+loss, and power-loss durability remain outside these drills.
