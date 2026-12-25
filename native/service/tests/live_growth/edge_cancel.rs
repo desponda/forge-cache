@@ -1,4 +1,4 @@
-//! Exercise live edge cancellation and gate-aware admission across an outage.
+//! Preserve copies dispatched before client cancellation through growth retry.
 use super::{
     Blob, ByteStreamClient, Channel, Gate, MIGRATION, Placement, RPC, START, Service, TestRoot,
     WEIGHT, WriteKind, WriteRequest, channel, cli, copy_dispatched, corpus, grow, inspect, owner,
@@ -57,7 +57,7 @@ async fn copy_after_client_cancel(
     path: &Path,
     edge: &Channel,
     authority: &Channel,
-    source: &Gate,
+    (source, owners): (&Gate, &[Service; 3]),
     target: &Gate,
     target_ports: [u16; 3],
     [cancelled, bridge_probe]: [&Blob; 2],
@@ -102,10 +102,28 @@ async fn copy_after_client_cancel(
             "source inventory opened before the old edge request drained"
         );
 
-        // Install the copy observer before cancellation can release the
-        // authority's prior route. The cancelled upload may have left bytes.
+        // The serial upload already committed on the first two owners.
+        // Observe those exact copies while the third write is still held.
+        let [first, second, third] = owners
+            .each_ref()
+            .map(|member| channel(member.ready.address));
+        let present = [(cancelled, true)];
+        let absent = [(cancelled, false)];
+        tokio::join!(
+            read(&first, &present),
+            read(&second, &present),
+            read(&third, &absent),
+        );
+        assert!(
+            !release_old.is_closed(),
+            "the final source write escaped its gate"
+        );
+
         let (copy_arrival, release_copy) = target.arm();
         drop(old);
+        // An already dispatched owner call may finish. The recovery oracle
+        // is the exact bytes preserved through migration, regardless of
+        // whether cancellation reaches the third owner before completion.
         let _ = release_old.send(());
         copy_dispatched(&mut admin, copy_arrival).await;
         assert!(source.inventory_calls() > before);
@@ -117,7 +135,7 @@ async fn copy_after_client_cancel(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn live_edge_cancelled_upload_and_authority_loss_preserve_behind_cursor_admission() {
+async fn live_edge_cancelled_upload_preserves_dispatched_copies_through_growth_retry() {
     let root = TestRoot::new().unwrap();
     let path = root.store("edge-cancel-authority").unwrap();
     let initial = Placement::initial(1).unwrap();
@@ -160,7 +178,7 @@ async fn live_edge_cancelled_upload_and_authority_loss_preserve_behind_cursor_ad
         &path,
         &client,
         &authority,
-        &old_gate,
+        (&old_gate, &sources),
         &new_gate,
         new_ports,
         [&cancelled, &bridge],
@@ -191,12 +209,17 @@ async fn live_edge_cancelled_upload_and_authority_loss_preserve_behind_cursor_ad
     }
 
     let restored = router(&root, &path, port, &layout[..1]);
+    kill(&mut edge, "old edge before starting retry");
     let (copy_arrival, release_copy) = new_gate.arm();
     let mut growth = grow(&path, 1, new_ports);
     copy_dispatched(&mut growth, copy_arrival).await;
+    let edge_path = path.clone();
     let (replacement, fresh) = timeout(HELD_WINDOW, async {
-        kill(&mut edge, "edge during the retry copy");
-        let replacement = live_edge(&root, &path, edge_port, port);
+        let replacement = tokio::task::spawn_blocking(move || {
+            live_edge(&root, &edge_path, edge_port, port)
+        })
+        .await
+        .expect("restart edge process");
         let fresh = channel(replacement.ready.address);
 
         // The copy is still held, so the new admission has to use the active
@@ -222,9 +245,6 @@ async fn live_edge_cancelled_upload_and_authority_loss_preserve_behind_cursor_ad
         release_write.send(()).expect("release foreground bridge write");
         assert_eq!(retry_write.await.expect("acknowledge retry"), retry.digest.size_bytes);
         assert_eq!(fs::read(&members).unwrap(), before);
-        for member in sources.iter().chain(&targets) {
-            read(&channel(member.ready.address), &[(retry, true)]).await;
-        }
         // Hold on to the live replacement through cutover and readback.
         (replacement, fresh.clone())
     })
@@ -238,15 +258,18 @@ async fn live_edge_cancelled_upload_and_authority_loss_preserve_behind_cursor_ad
         .unwrap()
         .expect("commit retried expansion");
     inspect(&path, 2, &layout, &expanded).await;
+    for member in &sources {
+        read(&channel(member.ready.address), &[(retry, true)]).await;
+    }
     let expected: Vec<_> = seed
         .iter()
-        .chain([&bridge, retry])
+        .chain([&bridge, &cancelled, retry])
         .map(|blob| (blob, true))
         .collect();
     read(&fresh, &expected).await;
     let staged: Vec<_> = seed
         .iter()
-        .chain([&bridge, retry])
+        .chain([&bridge, &cancelled, retry])
         .map(|blob| (blob, blob.moves))
         .collect();
     for target in &targets {
