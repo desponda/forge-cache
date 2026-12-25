@@ -8,6 +8,8 @@ mod client;
 #[allow(dead_code)]
 #[path = "telemetry/http.rs"]
 mod http;
+#[path = "cluster_dashboard/lookup.rs"]
+mod lookup;
 #[allow(dead_code)]
 mod support;
 #[allow(dead_code, clippy::doc_lazy_continuation)]

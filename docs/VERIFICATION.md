@@ -433,6 +433,19 @@ Every acknowledged upload must survive. The eight valid items in a single interr
 
 ## Supervised local cluster
 
+Run the [first build](FIRST_BUILD.md) with the managed launcher. Expect
+three local actions, then three remote hits before and after strict
+reopen. Warm builds disable uploads. Try [digest lookup](CLUSTER_DASHBOARD.md)
+with a bundle hash from the result. The Linux dashboard tests check
+index hits, gaps, unreachable owners, terminal errors and the new assigned
+group after a live append.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service --test cluster_dashboard --test cluster_dashboard_pages \
+  --test cluster_dashboard_actions --test cluster_dashboard_policy
+```
+
 Run from the repository root on Linux with procfs mounted, a
 disposable writable temp directory and the locked dependencies cached.
 

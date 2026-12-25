@@ -55,13 +55,15 @@ independently compares each materialized bundle with the fixture inputs.
 build_phase() (
   phase=$1
   shift
+  upload=--noremote_upload_local_results
+  if [ "$phase" = cold ]; then upload=--remote_upload_local_results; fi
   cd "$trial/fixture" || exit 1
   test ! -e "$trial/$phase" && test ! -e "$trial/$phase.json" || exit 1
   bazel --ignore_all_rc_files --batch --host_jvm_args=-Xmx512m \
     --output_user_root="$trial/user" --output_base="$trial/$phase" build \
     --noenable_bzlmod --repository_disable_download --noshow_progress --color=no \
     --jobs=1 --remote_max_connections=1 --noexperimental_remote_cache_async \
-    --remote_cache=grpc://127.0.0.1:19092 --remote_download_outputs=all \
+    --remote_cache=grpc://127.0.0.1:19092 --remote_download_outputs=all "$upload" \
     --execution_log_json_file="$trial/$phase.json" //:all \
     >"$trial/$phase.log" 2>&1 || {
     tail -n 50 "$trial/$phase.log"
@@ -76,17 +78,21 @@ build_phase warm
 
 Expect `cold: 0 remote hits, 3 local executions` and
 `warm: 3 remote hits, 0 local executions`. Each phase reports the size and
-SHA-256 of all three bundles. The warm phase uses a fresh output base, so it
-has no access to the cold phase's local action state. If a check fails,
-keep the printed trial directory and inspect the phase's `.log` and
+SHA-256 of all three bundles. The warm phase uses a fresh output base and
+cannot use local action state from the cold phase. Only the cold build may
+upload results, so warm and restart checks cannot repopulate a missing entry.
+If a check fails, keep the printed trial directory and inspect the phase's `.log` and
 `.json` files.
 
 ## 3. Inspect cache status
 
 Open `http://127.0.0.1:PORT/` on the same host. Replace `PORT` with the
 inventory port from readiness. The CAS page shows observed indexed
-copies, and `/actions` lists action digests. For a JSON view use
-`/api/cluster?group=0` on the same address. These are metadata observations.
+copies, and `/actions` lists action digests. Paste the 64-character hash of
+a bundle printed by the warm phase into **SHA-256 digest** and select
+**Look up**. On this fresh cluster all three owners should say **Indexed**.
+To repeat the check in JSON, visit `/api/lookup?hash=H` on the same address,
+replacing `H` with that hash. These are metadata observations.
 The Bazel check above verifies the bytes the client received.
 [Dashboard guide](CLUSTER_DASHBOARD.md)
 

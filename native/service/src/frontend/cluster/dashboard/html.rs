@@ -47,7 +47,7 @@ fn lookup_form(out: &mut String, hash: Option<&str>) {
     let value = hash.unwrap_or_default();
     let _ = write!(
         out,
-        "<form class=lookup-form action=\"/lookup\" method=\"get\"><div class=lookup-field><label for=lookup-hash>SHA-256 digest</label><input id=lookup-hash name=hash type=text value=\"{value}\" minlength=64 maxlength=64 pattern=\"[0-9a-f]{{64}}\" title=\"64 lowercase hexadecimal characters\" autocomplete=off autocapitalize=off spellcheck=false required></div><button class=button type=submit>Look up</button></form>"
+        "<form class=lookup-form action=\"/lookup\" method=\"get\"><div class=lookup-field><label for=lookup-hash>SHA-256 digest</label><input id=lookup-hash name=hash type=text value=\"{value}\" minlength=64 pattern=\"[0-9a-f]{{64}}\" title=\"64 lowercase hexadecimal characters\" autocomplete=off autocapitalize=off spellcheck=false required></div><button class=button type=submit>Look up</button></form>"
     );
 }
 
@@ -456,7 +456,10 @@ mod tests {
         assert!(html.contains("action=\"/lookup\" method=\"get\""));
         assert!(html.contains("for=lookup-hash"));
         assert!(html.contains("name=hash type=text value=\"\""));
-        assert!(html.contains("minlength=64 maxlength=64 pattern=\"[0-9a-f]{64}\""));
+        // A maxlength attribute silently truncates pasted input before
+        // pattern validation. Reject an overlong value as a whole.
+        assert!(!html.contains("maxlength="));
+        assert!(html.contains("minlength=64 pattern=\"[0-9a-f]{64}\""));
         assert!(html.contains("spellcheck=false required"));
         assert!(html.contains("href=\"/actions\""));
         assert!(!html.contains("<script"));

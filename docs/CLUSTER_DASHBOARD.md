@@ -123,11 +123,16 @@ one-group cluster.
 | `group`, `groups` | Zero-based assigned group and total active group count. |
 | `hash` | The queried digest. |
 | `size` | Indexed size in bytes, or `null` when no answering owner reports the digest. |
-| `copies` | Three values in committed owner order. `true` means indexed, `false` means absent on an answering owner, and `null` means unknown. |
+| `copies` | Three values in committed owner order. `true` means indexed, `false` means no matching row on an answering owner, and `null` means unknown. |
 | `available` | Three booleans in the same order, indicating which member inventories answered. |
 | `complete` | All three members answered. An incomplete lookup can still show positive copy observations. |
 
+The empty blob is implicit in CAS and has no inventory row. Its digest
+can show three negative observations even while the empty read succeeds.
+
 The lookup requests one pinned inventory page per member of that group.
+Each of the three responses contains at most 128 metadata rows. Only
+the requested key appears in the result.
 The owner cursor is strictly exclusive, so the router starts just before the
 digest in key order and uses the initial page for the lowest key. The lookup
 has no continuation. It reads index metadata only, leaves inventory and

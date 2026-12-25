@@ -26,7 +26,7 @@ Use `bazel build --remote_cache=grpc://127.0.0.1:9092 //...` for trusted builds.
 
 By default the owner rejects writes at capacity. For experiments on a disposable cache, set `FORGE_RETENTION=second-chance` or `FORGE_RETENTION=fifo` on the owner. This enables [automatic CAS eviction](docs/decisions/0005-offline-eviction.md#opt-in-owner-retention) and a full startup audit. Previously uploaded blobs without direct action dependencies can disappear. Leave it unset to disable eviction.
 
-To inspect a local store, start the Rust server with `FORGE_INVENTORY_PORT=9093` and open http://127.0.0.1:9093/ on the same host. The read-only dashboard lists CAS digests and action results. [Inventory limits](docs/decisions/0004-rust-reapi.md#local-inventory) describe the snapshot lifetime and storage cost. Optional [ownership queries](docs/decisions/0005-offline-eviction.md#live-ownership-inspection) show which bytes belong exclusively to a blob and require a full audit at startup. Leave the dashboard disabled on shared hosts.
+To inspect a local store, start the Rust server with `FORGE_INVENTORY_PORT=9093` and open http://127.0.0.1:9093/ on the same host. The read-only dashboard lists CAS digests and indexed action metadata. [Inventory limits](docs/decisions/0004-rust-reapi.md#local-inventory) describe the snapshot lifetime and storage cost. Optional [ownership queries](docs/decisions/0005-offline-eviction.md#live-ownership-inspection) show which bytes belong exclusively to a blob and require a full audit at startup. Leave the dashboard disabled on shared hosts.
 
 ### Optional local frontend
 
@@ -40,23 +40,45 @@ For workloads with concurrent requests for the same blob, set `FORGE_SHARE_READS
 
 ### Sharded cache on Linux
 
-For an unprivileged foreground router with three supervised owners, see the
-[local cluster guide](docs/LOCAL_CLUSTER.md). The
-[cluster dashboard guide](docs/CLUSTER_DASHBOARD.md) shows how to browse
-placement and owner inventory with three independently started owners.
+Run [your first cached Bazel build](docs/FIRST_BUILD.md) to verify remote
+hits, inspect the stored bundles and repeat the build after a restart.
+For a trusted Linux host, the following foreground command starts a
+loopback router and three non-evicting owners under one private root.
 
-This configuration runs on one trusted host. Use six ordinary owners with separate private directories and no automatic retention. Set `FORGE_PREFILL_SOURCE=1` on each owner at provisioning to enable [live capacity expansion](docs/LIVE_GROWTH.md). Start the following processes in separate terminals from the same checkout. Replace the sample port numbers consistently if needed.
+```sh
+service=native/service/target/release/forge-service
+umask 077
+root=$(mktemp -d /tmp/forge-local.XXXXXXXX) || exit 1
+printf 'Cluster directory %s\n' "$root"
+FORGE_CLUSTER_DASHBOARD=1 FORGE_INVENTORY_PORT=0 \
+  "$service" local-cluster "$root" 19092 19101 19102 19103
+```
 
-    native/service/target/release/forge-service "$(mktemp -d)" 9101
-    native/service/target/release/forge-service "$(mktemp -d)" 9102
-    native/service/target/release/forge-service "$(mktemp -d)" 9103
-    native/service/target/release/forge-service "$(mktemp -d)" 9201
-    native/service/target/release/forge-service "$(mktemp -d)" 9202
-    native/service/target/release/forge-service "$(mktemp -d)" 9203
-    ACTION_DIR="$(mktemp -d)"
-    native/service/target/release/forge-service cluster "$ACTION_DIR" 9092 9101,9102,9103 9201,9202,9203
+Point Bazel at `grpc://127.0.0.1:19092` with `--remote_cache`. Open the
+printed inventory address in your browser and paste a bundle’s SHA-256
+into the [digest lookup](docs/CLUSTER_DASHBOARD.md). It shows the assigned
+shard and which of its three owners index the digest. An unavailable
+owner has an unknown result. Use [scrub](docs/SCRUB.md) to check bytes.
 
-Point Bazel at `grpc://127.0.0.1:9092` with `--remote_cache`. Each digest maps to one triple. To reuse hot data across the entire cluster, enable the [router RAM cache](docs/ROUTER_RAM.md). By default all three owners must acknowledge a write. For [rolling owner restarts](docs/decisions/0009-rolling-restarts.md), set `FORGE_MIRROR_ACKS=2` on the router and any live edges. It can accept writes with two healthy acknowledgements while one owner per shard is unavailable. Before a degraded immutable write succeeds, the router persists a missing-replica repair obligation. Its background worker retries until all copies are checked. Rotation distributes verified reads. The router and its local action authority remain single points of failure. Reads can use any verified copy. The router stores action results locally. Start every owner before the first router launch. Keep the original directories and ports across restarts. Existing clusters require [explicit enrollment](docs/VERIFICATION.md#replacing-a-mirror) when upgrading from the port-only format. See [placement and limits](docs/decisions/0007-sharded-mirrors.md) and [failure and repair checks](docs/VERIFICATION.md#sharded-mirrors). With either acknowledgement setting, the local authority can [append a weighted triple while serving](docs/LIVE_GROWTH.md) when all owners expose pinned inventories, edge repair is disabled and no static edge is attached. In two-copy mode a destination outage can cancel expansion so writes continue on the original group. The same frontend connection can stay open during cutover. [Offline expansion](docs/VERIFICATION.md#weighted-growth) and [live prefill](docs/VERIFICATION.md#live-prefill) remain available for maintenance workflows.
+- **Restart** with the same root, ordered ports and
+  `FORGE_REQUIRE_EXISTING_STORE=1`. All owners must respond at cold start.
+  The [launcher guide](docs/LOCAL_CLUSTER.md) covers recovery and live growth.
+- **Choose the write policy.** All three acknowledgements are required by
+  default. An unexpected child exit stops the launcher. With
+  `FORGE_MIRROR_ACKS=2`, it can recover one failed owner after readiness
+  while the router serves the other two and records missing replicas for
+  [repair](docs/decisions/0009-rolling-restarts.md). The router and its
+  local action database remain single points of failure.
+- **Add storage while serving.** Each digest maps to one triple. A
+  [live append](docs/LIVE_GROWTH.md) adds three owners. Use the
+  [Bazel growth replay](docs/BAZEL_GROWTH.md) to check cache hits and
+  replica repair. For independently started owners, see
+  [placement and limits](docs/decisions/0007-sharded-mirrors.md) and
+  [the dashboard setup](docs/CLUSTER_DASHBOARD.md). Older port-only
+  clusters require [enrollment](docs/VERIFICATION.md#replacing-a-mirror).
+- **Reuse hot blobs** across all shards with bounded
+  [router RAM caching](docs/ROUTER_RAM.md). Keep it off when evicting an
+  owner copy must immediately revoke cached access.
 
 For multiple writing routers on Linux, the [shared catalog](docs/QUORUM.md) uses three etcd voters. The default requires three owner acknowledgements. To continue accepting writes through one owner outage, enroll a new catalog with `FORGE_MIRROR_ACKS=2` and use the same setting on every participant. A degraded write publishes its receipt and repair ticket together. Routers resume outstanding work after restart. [Adding a group while serving](docs/QUORUM_GROWTH.md) requires an empty repair queue and full replication while the change is pending. See the [combined outage drill](test/guest/quorum-growth/vm/OUTAGE.md) for the conditions tested and the remaining limits.
 
