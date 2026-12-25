@@ -75,9 +75,9 @@ fn cancelled_verification_waiting_on_store_lock_skips_payload_scan() {
     let transfers = cache.transfers.available_permits() as u32;
     let storage = cache.slots.available_permits() as u32;
     let store_lock = cache.store.write().unwrap();
-    let verifying = runtime.block_on(async {
+    let (verify, verifying) = oneshot::channel();
+    runtime.block_on(async {
         let (started, ready) = oneshot::channel();
-        let (verify, verifying) = oneshot::channel();
         assert!(VERIFY_PROBE.with(|probe| probe.replace(Some((started, verify))).is_none()));
         let permit = cache.transfers.clone().try_acquire_owned().unwrap();
         let mut call = Box::pin(read(&cache, key, SIZE as u64, 0..1, permit));
@@ -92,7 +92,6 @@ fn cancelled_verification_waiting_on_store_lock_skips_payload_scan() {
         assert_eq!(cache.transfers.available_permits() as u32, transfers - 1);
         assert_eq!(cache.slots.available_permits() as u32, storage - 1);
         drop(call);
-        verifying
     });
     drop(store_lock);
     runtime.block_on(async {
