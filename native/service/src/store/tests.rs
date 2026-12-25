@@ -1051,6 +1051,9 @@ mod admission_fault;
 #[path = "tests/append_commit.rs"]
 mod append_commit;
 
+#[path = "tests/fresh_group_failure.rs"]
+mod fresh_group_failure;
+
 #[path = "tests/post_payload_index.rs"]
 mod post_payload_index;
 
