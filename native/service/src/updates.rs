@@ -44,7 +44,13 @@ struct Turn<'a>(&'a Queue);
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        let mut pending = self.0.pending.lock().unwrap_or_else(|err| err.into_inner());
+        let mut pending = self.0.pending.lock().unwrap_or_else(|err| {
+            // No caller can drain a poisoned queue. Disconnect every
+            // unscheduled reply and release its input buffer now.
+            let mut state = err.into_inner();
+            state.jobs.clear();
+            state
+        });
         pending.draining = false;
         drop(pending);
         self.0.changed.notify_all();
@@ -174,20 +180,23 @@ impl Queue {
     fn wait(&self, store: &RwLock<Backend>, answer: &mut oneshot::Receiver<Reply>) -> Reply {
         loop {
             let _turn = {
-                let mut pending = self.pending.lock().map_err(|_| unavailable())?;
+                let mut state = self.pending.lock();
                 loop {
+                    // Even a poisoned queue cannot revoke a receipt already
+                    // delivered by a previous turn.
                     match answer.try_recv() {
                         Ok(reply) => return reply,
                         Err(oneshot::error::TryRecvError::Closed) => return Err(unavailable()),
                         Err(oneshot::error::TryRecvError::Empty) => {}
                     }
+                    let mut pending = state.map_err(|_| unavailable())?;
                     if !pending.draining {
                         pending.draining = true;
                         break Turn(self);
                     }
                     #[cfg(test)]
                     fallback_commit_replies::before_follower_wait();
-                    pending = self.changed.wait(pending).map_err(|_| unavailable())?;
+                    state = self.changed.wait(pending);
                 }
             };
             let Ok(mut db) = store.write() else {
@@ -255,14 +264,25 @@ impl Queue {
         };
         let reply = match result {
             Ok(None) => {
-                for job in jobs {
-                    let result = if job.cancel.is_closed() {
-                        Err(cancelled())
-                    } else {
-                        Self::one_stream(db, &job.items)
+                // A fallback has independent commit points. Return the
+                // unstarted suffix to the front before doing any I/O so
+                // each turn can release its caller at its own commit.
+                let mut jobs = jobs.into_iter();
+                let job = jobs.next().expect("nonempty stream prefix");
+                if !jobs.as_slice().is_empty() {
+                    let Ok(mut pending) = self.pending.lock() else {
+                        return;
                     };
-                    let _ = job.notify.send(result);
+                    for request in jobs.rev() {
+                        pending.jobs.push_front(request);
+                    }
                 }
+                let result = if job.cancel.is_closed() {
+                    Err(cancelled())
+                } else {
+                    Self::one_stream(db, &job.items)
+                };
+                let _ = job.notify.send(result);
                 return;
             }
             Ok(Some(values)) => {
