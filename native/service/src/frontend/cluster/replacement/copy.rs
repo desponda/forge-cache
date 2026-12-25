@@ -1,6 +1,6 @@
 //! One bounded candidate copy page under an already-held replacement fence.
 
-use super::super::{Frontend, Placement, repair, stream, union};
+use super::super::{Frontend, Placement, reconcile, repair, stream, union};
 use crate::{
     api::{GetCapabilitiesRequest, ServerCapabilities},
     frontend::{completion, stream::Upload},
@@ -20,6 +20,7 @@ pub(in crate::frontend::cluster) struct CopyPage {
     pub(in crate::frontend::cluster) verified: usize,
     pub(in crate::frontend::cluster) copied: usize,
     pub(in crate::frontend::cluster) copied_bytes: u64,
+    pub(super) survivor_copies: u64,
     /// Exclusive input to the next call. None means this walk is exhausted.
     pub(in crate::frontend::cluster) next: Option<Key>,
 }
@@ -36,6 +37,38 @@ pub(in crate::frontend::cluster) async fn copy_page(
     candidate: &Frontend,
     after: Option<Key>,
     max_rows: usize,
+) -> Result<CopyPage> {
+    walk_page(plan, placement, survivors, candidate, after, max_rows, None).await
+}
+
+pub(super) async fn copy_closure_page(
+    plan: &ReplacementPlan,
+    placement: &Placement,
+    previous: &[Placement],
+    survivors: [&Frontend; 2],
+    candidate: &Frontend,
+    after: Option<Key>,
+) -> Result<CopyPage> {
+    walk_page(
+        plan,
+        placement,
+        survivors,
+        candidate,
+        after,
+        8,
+        Some(previous),
+    )
+    .await
+}
+
+async fn walk_page(
+    plan: &ReplacementPlan,
+    placement: &Placement,
+    survivors: [&Frontend; 2],
+    candidate: &Frontend,
+    after: Option<Key>,
+    max_rows: usize,
+    previous: Option<&[Placement]>,
 ) -> Result<CopyPage> {
     let group = usize::from(plan.group);
     let slot = usize::from(plan.slot);
@@ -84,9 +117,25 @@ pub(in crate::frontend::cluster) async fn copy_page(
         }
         for (key, size, presence) in inventory.rows {
             if placement.route(&key) != group {
+                if previous.is_some_and(|history| !history.iter().any(|p| p.route(&key) == group)) {
+                    return Err(Status::data_loss("unassigned replacement inventory row").into());
+                }
                 continue;
             }
-            let copied = copy_row(survivors, candidate, key, size, presence).await?;
+            if previous.is_some() {
+                // A source read, two target checks and up to two uploads with readback.
+                reconcile::pace(size * 7).await;
+            }
+            let (copied, survivor_copy) = copy_row(
+                survivors,
+                candidate,
+                key,
+                size,
+                presence,
+                previous.is_some(),
+            )
+            .await?;
+            page.survivor_copies += u64::from(survivor_copy);
             page.verified += 1;
             if copied {
                 page.copied += 1;
@@ -151,7 +200,8 @@ async fn copy_row(
     key: Key,
     size: u64,
     presence: [Option<bool>; 3],
-) -> std::result::Result<bool, Status> {
+    close_survivors: bool,
+) -> std::result::Result<(bool, bool), Status> {
     // The union has already bounded size and observed both original pins.
     let (source, verify_other) = match presence {
         [Some(true), Some(second), None] => (0, second),
@@ -169,10 +219,25 @@ async fn copy_row(
             .await
             .map_err(completion::after_evidence)?;
     }
-    match stream::check_peer(candidate, key, size, false).await {
-        Ok(()) => return Ok(false),
-        Err(error) if error.code() == Code::NotFound => {}
+    let candidate_missing = match stream::check_peer(candidate, key, size, false).await {
+        Ok(()) => false,
+        Err(error) if error.code() == Code::NotFound => true,
         Err(error) => return Err(error),
+    };
+    // Inventory alone does not certify a miss at write time. A concurrent
+    // bridge write may already have supplied the second survivor.
+    let other = survivors[1 - source];
+    let survivor_missing = if close_survivors && !verify_other {
+        match stream::check_peer(other, key, size, false).await {
+            Ok(()) => false,
+            Err(error) if error.code() == Code::NotFound => true,
+            Err(error) => return Err(error),
+        }
+    } else {
+        false
+    };
+    if !candidate_missing && !survivor_missing {
+        return Ok((false, false));
     }
 
     let upload = Arc::new(Upload {
@@ -180,15 +245,19 @@ async fn copy_row(
         _transfer: permit,
     });
     let name = format!("uploads/replacement/{}", stream::blob_name(key, size));
-    stream::write_peer(candidate, name, &upload).await?;
-    stream::check_peer(candidate, key, size, false)
-        .await
-        .map_err(completion::after_evidence)?;
-    Ok(true)
+    for (peer, missing) in [(other, survivor_missing), (candidate, candidate_missing)] {
+        if missing {
+            stream::write_peer(peer, name.clone(), &upload).await?;
+            stream::check_peer(peer, key, size, false)
+                .await
+                .map_err(completion::after_evidence)?;
+        }
+    }
+    Ok((candidate_missing, survivor_missing))
 }
 
 #[cfg(all(test, not(feature = "guest-lab")))]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         Cache, Store,
@@ -214,22 +283,26 @@ mod tests {
     use tonic::transport::Server;
 
     const MEMBERS: [Key; 3] = [[1; 32], [2; 32], [3; 32]];
-    const CANDIDATE: Key = [4; 32];
+    pub(in crate::frontend::cluster::replacement) const CANDIDATE: Key = [4; 32];
 
     fn hash(bytes: &[u8]) -> Key {
         Sha256::digest(bytes).into()
     }
 
-    struct Lab {
+    pub(in crate::frontend::cluster::replacement) struct Lab {
         servers: JoinSet<()>,
         dirs: [Dir; 3],
-        peers: [Frontend; 3],
-        plan: ReplacementPlan,
+        pub(in crate::frontend::cluster::replacement) peers: [Frontend; 3],
+        pub(in crate::frontend::cluster::replacement) plan: ReplacementPlan,
         candidate_writes: Arc<AtomicUsize>,
     }
 
     impl Lab {
-        async fn start(rows: [&[&[u8]]; 3], candidate_cap: u64, candidate_identity: Key) -> Self {
+        pub(in crate::frontend::cluster::replacement) async fn start(
+            rows: [&[&[u8]]; 3],
+            candidate_cap: u64,
+            candidate_identity: Key,
+        ) -> Self {
             let dirs = std::array::from_fn::<_, 3, _>(|_| Dir::new());
             let mut servers = JoinSet::new();
             let mut peers = Vec::<Frontend>::new();
@@ -314,11 +387,11 @@ mod tests {
             .await
         }
 
-        fn payload(&self, member: usize) -> Vec<u8> {
+        pub(in crate::frontend::cluster::replacement) fn payload(&self, member: usize) -> Vec<u8> {
             fs::read(self.dirs[member].0.join("payload.v1.seg")).unwrap()
         }
 
-        async fn finish(mut self) {
+        pub(in crate::frontend::cluster::replacement) async fn finish(mut self) {
             self.servers.shutdown().await;
         }
     }
@@ -366,6 +439,7 @@ mod tests {
                 verified: 1,
                 copied: 1,
                 copied_bytes: needed.len() as u64,
+                survivor_copies: 0,
                 next: None,
             }
         );

@@ -15,6 +15,17 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 /// admission rule. Neither the index snapshot nor the store lock spans an
 /// owner RPC.
 pub(super) async fn verify(target: &Cluster) -> Result<u64> {
+    walk(target, None).await
+}
+
+pub(in crate::frontend::cluster) async fn verify_group(
+    target: &Cluster,
+    group: usize,
+) -> Result<u64> {
+    walk(target, Some(group)).await
+}
+
+async fn walk(target: &Cluster, group: Option<usize>) -> Result<u64> {
     let actions = target.local_actions()?;
     let mut after = None;
     let mut checked = 0u64;
@@ -49,6 +60,9 @@ pub(super) async fn verify(target: &Cluster) -> Result<u64> {
                 .await?
                 .into_inner();
             for (digest, size) in dependencies {
+                if group.is_some_and(|group| target.shard(&digest) != group) {
+                    continue;
+                }
                 let index =
                     usize::from(u16::from_le_bytes([digest[0], digest[1]])) % verified.len();
                 if verified[index] != Some((digest, size)) {
@@ -67,7 +81,7 @@ pub(super) async fn verify(target: &Cluster) -> Result<u64> {
     }
 }
 
-fn read<T>(
+pub(in crate::frontend::cluster) fn read<T>(
     backend: &RwLock<Backend>,
     inspect: impl FnOnce(&Store) -> std::result::Result<T, Status>,
 ) -> std::result::Result<T, Status> {

@@ -5,6 +5,7 @@ pub(super) mod copy;
 pub(super) use authority::reopen_authority;
 mod envelope;
 pub(super) use envelope::{AuthorityMembership, PlacementLease};
+pub(super) mod verification;
 
 use super::{
     Frontend, action_pin, connect_owner,

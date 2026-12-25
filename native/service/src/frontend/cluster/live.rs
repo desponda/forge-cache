@@ -1,7 +1,7 @@
 //! Append a pinned triple while staying on the same RPC listener. The old
 //! route remains authoritative until destination-first writes and a complete
 //! inventory walk cover every key that will move.
-mod audit;
+pub(super) mod audit;
 mod bridge;
 pub(super) use bridge::Bridge;
 mod confirmation;
