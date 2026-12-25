@@ -34,6 +34,7 @@ pub(crate) enum Mode {
     Cluster,
     RollingRestart,
     WeightedGrowth,
+    LiveGrowth,
     Rebuild,
 }
 
@@ -241,6 +242,8 @@ fn run_scenario(root: &Path, owner: &Path, bazel: &Path, jobs: u8, mode: Mode) -
         }
         #[cfg(target_os = "linux")]
         Mode::WeightedGrowth => crate::expansion::run(root, owner, bazel, jobs),
+        #[cfg(target_os = "linux")]
+        Mode::LiveGrowth => crate::expansion::run_live(root, owner, bazel, jobs),
         #[cfg(target_os = "linux")]
         Mode::Rebuild => crate::replacement::run(root, owner, bazel, jobs),
         #[cfg(not(target_os = "linux"))]

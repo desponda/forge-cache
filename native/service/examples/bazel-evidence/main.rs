@@ -24,7 +24,12 @@ use std::borrow::Borrow;
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "bazel-evidence fixture ROOT\nbazel-evidence verify ROOT PHASE [--index] [MISS ...]\nbazel-evidence run FORGE_SERVICE BAZEL [--jobs=1|--jobs=3] [--cluster|--rolling-restart|--weighted-growth|--rebuild]";
+const USAGE: &str = concat!(
+    "bazel-evidence fixture ROOT\n",
+    "bazel-evidence verify ROOT PHASE [--index] [MISS ...]\n",
+    "bazel-evidence run FORGE_SERVICE BAZEL [--jobs=1|--jobs=3] ",
+    "[--cluster|--rolling-restart|--weighted-growth|--live-growth|--rebuild]",
+);
 
 #[cfg(unix)]
 fn parse_run_options(args: &[String]) -> evidence::Result<(u8, runner::Mode)> {
@@ -46,6 +51,7 @@ fn parse_run_options(args: &[String]) -> evidence::Result<(u8, runner::Mode)> {
             "--cluster" => Mode::Cluster,
             "--rolling-restart" => Mode::RollingRestart,
             "--weighted-growth" => Mode::WeightedGrowth,
+            "--live-growth" => Mode::LiveGrowth,
             "--rebuild" => Mode::Rebuild,
             _ => return Err(USAGE.into()),
         };
