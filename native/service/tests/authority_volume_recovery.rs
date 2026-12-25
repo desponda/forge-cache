@@ -144,7 +144,7 @@ fn assert_pending(authority: &Path) {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn strict_authority_reopen_refuses_incomplete_volumes_and_preserves_commits() {
     let root = TestRoot::new().unwrap();
     let authority = root.store("authority").unwrap();
