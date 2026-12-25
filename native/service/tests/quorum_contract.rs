@@ -95,6 +95,20 @@ fn checksummed(mut body: Vec<u8>) -> Vec<u8> {
     body
 }
 
+#[test]
+fn quorum_commands_refuse_the_dedicated_owner_profile_before_discovery() {
+    let root = TestRoot::new().unwrap();
+    let path = root.path().join("unused.conf");
+    let (_sockets, [v1, v2, v3, o1, o2, o3]) = offline_ports();
+    for setting in ["0", "1", ""] {
+        for mut cmd in [init(&path, [v1, v2, v3], [o1, o2, o3]), router(&path, 0)] {
+            cmd.env("FORGE_LARGE_BLOBS", setting);
+            refuse(&root, cmd, &["forge_large_blobs"]);
+            assert_absent(&path);
+        }
+    }
+}
+
 fn assert_absent(path: &Path) {
     assert_eq!(
         fs::symlink_metadata(path).unwrap_err().kind(),

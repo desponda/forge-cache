@@ -77,6 +77,7 @@ fn policy() -> Result<(), Box<dyn Error>> {
         "FORGE_INVENTORY_PORT",
         "FORGE_EDGE_REPAIR",
         "FORGE_REQUIRE_EXISTING_STORE",
+        "FORGE_LARGE_BLOBS",
         "FORGE_CLUSTER_PARALLEL",
         "FORGE_CLUSTER_READ_FALLBACK",
     ] {
