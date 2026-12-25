@@ -2,6 +2,7 @@
 //! digests and lengths. No queued entry establishes that bytes are present.
 use super::*;
 use std::ops::Bound::{Excluded, Unbounded};
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 const PAGE_SIZE: usize = 16;
@@ -9,6 +10,18 @@ const LIMIT: u64 = 65_536;
 // Read one additional row to reject an inconsistent length at the cap.
 const FULL_SCAN: usize = LIMIT as usize + 1;
 pub(super) const REPAIRS: TableDefinition<&Key, (u64, &Key)> = TableDefinition::new("repairs.v1");
+
+/// Keeps new repair admissions closed on one large authority until dropped.
+/// Owns no store lock, database handle or transaction.
+#[must_use = "dropping the token reopens repair admissions"]
+#[derive(Debug)]
+pub struct RepairFreeze(Arc<AtomicBool>);
+
+impl Drop for RepairFreeze {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 fn checksum(key: Key, size: u64) -> Key {
     Sha256::new()
@@ -167,6 +180,41 @@ impl RepairSnapshot {
 }
 
 impl Store {
+    /// Acquire under the store borrow, then hold the token through placement
+    /// publication or rollback. A repair insert needs `&mut Store` through
+    /// commit, so it cannot race the reservation or empty-ledger check.
+    pub fn freeze_empty_repairs(&self) -> io::Result<RepairFreeze> {
+        let frozen = self.repair_frozen.as_ref().ok_or_else(|| {
+            Error::new(
+                ErrorKind::Unsupported,
+                "repair freeze requires a large authority",
+            )
+        })?;
+        frozen
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .map_err(|_| Error::new(ErrorKind::WouldBlock, "repair admissions already frozen"))?;
+        let freeze = RepairFreeze(frozen.clone());
+        let tx = self.index()?.begin_read().map_err(Error::other)?;
+        match tx.open_table(REPAIRS) {
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(freeze),
+            Err(error) => Err(Error::other(error)),
+            Ok(table) => {
+                let count = table.len().map_err(Error::other)?;
+                match (count, table.first().map_err(Error::other)?) {
+                    (0, None) => Ok(freeze),
+                    (1..=LIMIT, Some((key, row))) => {
+                        self.repair_policy.checked(*key.value(), row.value())?;
+                        Err(Error::new(
+                            ErrorKind::WouldBlock,
+                            "repair backlog is not empty",
+                        ))
+                    }
+                    _ => Err(corrupt()),
+                }
+            }
+        }
+    }
+
     pub fn repair_reader(&self) -> io::Result<RepairReader> {
         self.index()?;
         Ok(RepairReader {
@@ -188,6 +236,16 @@ impl Store {
     /// One immediate transaction per changed batch. On capacity, invalid
     /// input or damaged metadata, no prefix of this batch is published.
     pub fn queue_repairs(&mut self, items: &[(Key, u64)]) -> io::Result<()> {
+        if self
+            .repair_frozen
+            .as_ref()
+            .is_some_and(|frozen| frozen.load(Ordering::Acquire))
+        {
+            return Err(Error::new(
+                ErrorKind::WouldBlock,
+                "repair admissions frozen",
+            ));
+        }
         self.index_mutation(|store| store.insert_repairs(items))
     }
 
@@ -339,6 +397,10 @@ impl Store {
         if changed { self.commit(tx) } else { Ok(()) }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/repair_freeze.rs"]
+mod repair_freeze;
 
 #[cfg(test)]
 mod tests {

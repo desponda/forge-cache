@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Error, ErrorKind};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 type Key = [u8; 32];
 
@@ -116,7 +116,7 @@ mod retention_metrics;
 #[cfg(test)]
 #[path = "store/tests/tree_marker.rs"]
 mod tree_marker;
-pub use debt::{RepairCount, RepairReader, RepairSnapshot};
+pub use debt::{RepairCount, RepairFreeze, RepairReader, RepairSnapshot};
 pub use large_read::{LARGE_READ_BUFFER_LIMIT, LargeRead};
 pub use presence::PresenceIndex;
 mod space;
@@ -179,6 +179,7 @@ pub struct Ownership {
 pub struct Store {
     format: StoreFormat,
     repair_policy: debt::Policy,
+    repair_frozen: Option<Arc<AtomicBool>>,
     db: Arc<Database>,
     uncertain: bool,
     on_commit_failure: Option<Box<dyn FnOnce() + Send + Sync>>,
@@ -507,6 +508,8 @@ impl Store {
         Ok(Self {
             format,
             repair_policy,
+            repair_frozen: (repair_policy == debt::Policy::LargeAuthority)
+                .then(|| Arc::new(AtomicBool::new(false))),
             db: Arc::new(db),
             uncertain: false,
             on_commit_failure: None,
