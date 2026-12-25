@@ -22,12 +22,61 @@ pub(super) fn checksum(id: Key) -> Key {
         .into()
 }
 
+// A distinct key also fences older readers if someone renames an index.
+// There is deliberately no ordinary member record on a mapping volume.
+const MAPPING: u8 = 2;
+
+fn mapping_checksum(id: Key) -> Key {
+    Sha256::new()
+        .chain_update(b"forge-mapping-volume-v1\0")
+        .chain_update(id)
+        .finalize()
+        .into()
+}
+
 fn tree_checksum(id: Key) -> Key {
     Sha256::new()
         .chain_update(b"forge-member-v2\0tree-action\0")
         .chain_update(id)
         .finalize()
         .into()
+}
+
+fn fresh_id() -> io::Result<Key> {
+    let mut id = [0; 32];
+    File::open("/dev/urandom")?.read_exact(&mut id)?;
+    if id == [0; 32] {
+        return Err(Error::other("invalid member entropy"));
+    }
+    Ok(id)
+}
+
+pub(super) fn initialize_mapping(tx: &redb::WriteTransaction) -> io::Result<()> {
+    let id = fresh_id()?;
+    tx.open_table(MEMBER)
+        .map_err(Error::other)?
+        .insert(MAPPING, (&id, &mapping_checksum(id)))
+        .map_err(Error::other)?;
+    Ok(())
+}
+
+pub(super) fn read_for(tx: &redb::ReadTransaction, format: StoreFormat) -> io::Result<Option<Key>> {
+    if format != StoreFormat::Mapping {
+        return read(tx);
+    }
+    let table = tx.open_table(MEMBER).map_err(|_| corrupt())?;
+    if table.len().map_err(Error::other)? != 1 {
+        return Err(corrupt());
+    }
+    let row = table
+        .get(MAPPING)
+        .map_err(Error::other)?
+        .ok_or_else(corrupt)?;
+    let (id, expected) = row.value();
+    if *id == [0; 32] || mapping_checksum(*id) != *expected {
+        return Err(corrupt());
+    }
+    Ok(Some(*id))
 }
 
 fn state(tx: &redb::ReadTransaction) -> io::Result<Membership> {
@@ -84,7 +133,10 @@ pub(super) fn stage_tree_marker(tx: &redb::WriteTransaction, id: Key) -> io::Res
 impl Store {
     /// Inspect the persisted identity without assigning one.
     pub fn member_id(&self) -> io::Result<Option<[u8; 32]>> {
-        read(&self.index()?.begin_read().map_err(Error::other)?)
+        read_for(
+            &self.index()?.begin_read().map_err(Error::other)?,
+            self.format,
+        )
     }
 
     /// Assign once under exclusive store ownership. A failed commit fences
@@ -96,15 +148,14 @@ impl Store {
                 "large repair authority cannot enroll as an owner",
             ));
         }
+        if self.format == StoreFormat::Mapping {
+            return self.member_id()?.ok_or_else(corrupt);
+        }
         let old = state(&self.index()?.begin_read().map_err(Error::other)?)?;
         if let Some(id) = old.id {
             return Ok(id);
         }
-        let mut id = [0; 32];
-        File::open("/dev/urandom")?.read_exact(&mut id)?;
-        if id == [0; 32] {
-            return Err(Error::other("invalid member entropy"));
-        }
+        let id = fresh_id()?;
         self.index_mutation(|store| {
             let mut tx = store.index()?.begin_write().map_err(Error::other)?;
             tx.set_durability(Durability::Immediate);

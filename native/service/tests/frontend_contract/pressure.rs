@@ -81,6 +81,82 @@ async fn range(channel: &Channel, large: &Blob) -> Result<(), Status> {
     .expect("range deadline")
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ZeroWindowRead {
+    Parked,
+    TerminalTrailers,
+}
+
+fn zero_window_read(stream: &frames::Stream) -> Option<ZeroWindowRead> {
+    if stream.data != 0 || stream.reset.is_some() {
+        return None;
+    }
+    match (stream.headers, stream.end) {
+        (1, false) => Some(ZeroWindowRead::Parked),
+        (2, true) => Some(ZeroWindowRead::TerminalTrailers),
+        _ => None,
+    }
+}
+
+fn deadline_trailers(trailers: &hyper::HeaderMap) -> bool {
+    let statuses = trailers.get_all("grpc-status");
+    let mut codes = statuses.iter();
+    codes.next().is_some_and(|value| value.as_bytes() == b"4") && codes.next().is_none()
+}
+
+#[test]
+fn zero_window_reads_accept_only_parked_or_clean_deadline_paths() {
+    let parked = frames::Stream {
+        headers: 1,
+        ..Default::default()
+    };
+    let terminal = frames::Stream {
+        headers: 2,
+        end: true,
+        ..Default::default()
+    };
+    assert_eq!(zero_window_read(&parked), Some(ZeroWindowRead::Parked));
+    assert_eq!(
+        zero_window_read(&terminal),
+        Some(ZeroWindowRead::TerminalTrailers)
+    );
+    for invalid in [
+        frames::Stream {
+            end: true,
+            ..parked
+        },
+        frames::Stream {
+            end: false,
+            ..terminal
+        },
+        frames::Stream {
+            headers: 3,
+            ..terminal
+        },
+        frames::Stream {
+            data: 1,
+            ..terminal
+        },
+        frames::Stream {
+            reset: Some(8),
+            ..terminal
+        },
+    ] {
+        assert_eq!(zero_window_read(&invalid), None, "{invalid:?}");
+    }
+
+    let mut trailers = hyper::HeaderMap::new();
+    assert!(!deadline_trailers(&trailers));
+    for invalid in ["0", "1", "04", "4, 0"] {
+        trailers.insert("grpc-status", invalid.parse().unwrap());
+        assert!(!deadline_trailers(&trailers), "{invalid}");
+    }
+    trailers.insert("grpc-status", "4".parse().unwrap());
+    assert!(deadline_trailers(&trailers));
+    trailers.append("grpc-status", "0".parse().unwrap());
+    assert!(!deadline_trailers(&trailers));
+}
+
 async fn stall_response_credit(proxy: bool) {
     let root = TestRoot::new().unwrap();
     let dir = root.store("stalled-owner").unwrap();
@@ -142,7 +218,7 @@ async fn stall_response_credit(proxy: bool) {
             )
         })
         .collect::<Vec<_>>();
-    let held = timeout(HEADERS, async {
+    let mut held = timeout(HEADERS, async {
         let mut held = Vec::with_capacity(4);
         for request in requests {
             let response = request.await.unwrap();
@@ -158,15 +234,44 @@ async fn stall_response_credit(proxy: bool) {
         range(&probe, &large).await.unwrap_err().code(),
         Code::ResourceExhausted
     );
-    sleep(Duration::from_secs(31)).await;
     let flow = trace.received.borrow().clone();
     assert!(flow.open);
     for stream in &flow.streams[..4] {
-        assert_eq!(stream.headers, 1, "{stream:?}");
-        assert_eq!(stream.data, 0, "{stream:?}");
-        assert!(!stream.end && stream.reset.is_none(), "{stream:?}");
+        assert_eq!(
+            zero_window_read(stream),
+            Some(ZeroWindowRead::Parked),
+            "{stream:?}"
+        );
     }
-    range(&probe, &large).await.unwrap();
+
+    sleep(Duration::from_secs(31)).await;
+    // Recover on another connection while keeping every blocked body and
+    // the original HTTP/2 driver alive. Do not grant credit or cancel reads.
+    timeout(RPC, async {
+        range(&probe, &large).await.unwrap();
+        let flow = trace.received.borrow().clone();
+        assert!(flow.open);
+        for (stream, body) in flow.streams[..4].iter().zip(&mut held) {
+            match zero_window_read(stream) {
+                Some(ZeroWindowRead::Parked) => {}
+                Some(ZeroWindowRead::TerminalTrailers) => {
+                    // HTTP/2 does not charge HEADERS to the DATA window.
+                    let trailers = body
+                        .frame()
+                        .await
+                        .expect("missing deadline trailers")
+                        .expect("failed to decode deadline trailers")
+                        .into_trailers()
+                        .expect("unexpected DATA in a zero-window response");
+                    assert!(deadline_trailers(&trailers), "{trailers:?}");
+                    assert!(body.frame().await.is_none(), "extra frames after deadline");
+                }
+                None => panic!("invalid zero-window response: {stream:?}"),
+            }
+        }
+    })
+    .await
+    .expect("exact range recovery and deadline trailer verification");
     drop((held, client, probe, direct, driver));
     if let Some(front) = front {
         stop(front);

@@ -200,6 +200,24 @@ of four shared ByteStream transfer slots and one of eight storage-worker slots
 until its storage work returns. The transfer pool can hold up to 16 waiters for
 at most two seconds before reading upload messages.
 
+The [direct mapping owner](CHUNK_MAPPING.md) uses a dedicated index and
+serves REAPI 2.13 mapping RPCs for the default instance and SHA-256, up to
+16 MiB per parent. Mapping RPCs are direct-only and the dedicated volume is
+ineligible for placement and retention. GetChunkMapping verifies the parent
+and commits missing chunk aliases before streaming their digests.
+RegisterChunkMapping uses the first frame's header and retains at most 4,096
+ordered source digests. After clean EOF, the storage worker verifies the source
+bytes and assembled parent under the writer lock. It reuses verified extents or syncs new extents before
+committing the canonical manifest and usage. The acknowledgement follows the
+commit or a verified repeat of an existing parent.
+
+Mapping RPCs share the four transfer slots and 16 bounded waiters with
+ByteStream. Registration acquires its transfer before polling frames and
+keeps it through blocking storage work. Queued registrations use no unary
+permit. Alias publication can grow the index without appending payload.
+Offline standard-owner maintenance opens a different format. The operator
+must keep the mapping profile enabled to reopen its volume.
+
 The owner can group two to four complete, digest-verified, nonempty streams
 totaling at most 3 MiB. This path requires the standard store format without
 live ownership tracking, retention or an advisory free-space reserve. Each

@@ -130,6 +130,7 @@ fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
         "FORGE_EDGE_REPAIR",
         "FORGE_REQUIRE_EXISTING_STORE",
         "FORGE_LARGE_BLOBS",
+        "FORGE_CHUNK_MAPPING",
         "FORGE_LARGE_INVENTORY",
         "FORGE_CLUSTER_PARALLEL",
         "FORGE_CLUSTER_READ_FALLBACK",

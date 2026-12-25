@@ -14,6 +14,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Status, body::Body};
 use tower::{Layer, Service};
 
+const REGISTER: &str =
+    "/build.bazel.remote.execution.v2.ContentAddressableStorage/RegisterChunkMapping";
 const GET_ACTION: &str = "/build.bazel.remote.execution.v2.ActionCache/GetActionResult";
 const UPDATE_ACTION: &str = "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult";
 
@@ -134,7 +136,11 @@ where
         }
         let pool = match request.uri().path() {
             // Streaming uploads acquire transfer capacity before polling messages.
-            "/google.bytestream.ByteStream/Write" => return Box::pin(self.inner.call(request)),
+            // Keep both transfer holders and queued uploads out of the
+            // unary pool so ordinary lookups can still be admitted.
+            "/google.bytestream.ByteStream/Write" | REGISTER => {
+                return Box::pin(self.inner.call(request));
+            }
             "/google.bytestream.ByteStream/Read" => &self.limits.reads,
             _ => &self.limits.unary,
         };
