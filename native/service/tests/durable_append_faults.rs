@@ -36,16 +36,38 @@ const SHA256: i32 = api::digest_function::Value::Sha256 as i32;
 // failure in UNKNOWN. A server-supplied UNKNOWN has no local source.
 fn disconnected(status: &Status) -> bool {
     use std::error::Error;
-    status.code() == Code::Unavailable
-        || (status.code() == Code::Unknown
-            && status
-                .source()
-                .is_some_and(|e| e.is::<tonic::transport::Error>()))
+    if status.code() != Code::Unknown {
+        return status.code() == Code::Unavailable;
+    }
+    let Some(source) = status.source() else {
+        return false;
+    };
+    // After the headers arrive, a killed owner can interrupt the body
+    // directly in Hyper. h2 exposes its I/O cause through get_io(), not
+    // Error::source(). Never infer a disconnect from wire status text.
+    source.is::<tonic::transport::Error>()
+        || source
+            .downcast_ref::<hyper::Error>()
+            .and_then(Error::source)
+            .and_then(|cause| cause.downcast_ref::<h2::Error>())
+            .and_then(h2::Error::get_io)
+            .is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                )
+            })
 }
 
 #[test]
 fn a_wire_unknown_is_not_a_disconnected_client() {
     assert!(!disconnected(&Status::unknown("transport error")));
+    let mut error = Status::unknown("h2 protocol error: error reading a body from connection");
+    assert!(!disconnected(&error));
+    error.set_source(std::sync::Arc::new(h2::Error::from(
+        h2::Reason::INTERNAL_ERROR,
+    )));
+    assert!(!disconnected(&error));
     assert!(!disconnected(&Status::data_loss("broken pipe")));
 }
 

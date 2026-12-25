@@ -196,6 +196,7 @@ name = "forge-service"
 version = "0.1.0"
 dependencies = [
  "forge-storage",
+ "h2",
  "http-body-util",
  "hyper",
  "hyper-util",
