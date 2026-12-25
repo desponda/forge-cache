@@ -391,16 +391,22 @@ mod membership {
     }
 
     #[derive(Clone)]
-    struct VoterService {
+    struct VoterService<const KV: bool> {
         id: u64,
         observed: Arc<Mutex<Traffic>>,
     }
 
-    impl NamedService for VoterService {
-        const NAME: &'static str = "etcdserverpb.Cluster";
+    // Tonic dispatches by service prefix before inspecting the method.
+    // Register both paths against the same per-voter observation log.
+    impl<const KV: bool> NamedService for VoterService<KV> {
+        const NAME: &'static str = if KV {
+            "etcdserverpb.KV"
+        } else {
+            "etcdserverpb.Cluster"
+        };
     }
 
-    impl UnaryService<ListRequest> for VoterService {
+    impl<const KV: bool> UnaryService<ListRequest> for VoterService<KV> {
         type Response = ListReply;
         type Future = Ready<Result<Response<ListReply>, Status>>;
 
@@ -422,7 +428,7 @@ mod membership {
         }
     }
 
-    impl UnaryService<Txn> for VoterService {
+    impl<const KV: bool> UnaryService<Txn> for VoterService<KV> {
         type Response = super::Empty;
         type Future = Ready<Result<Response<Self::Response>, Status>>;
 
@@ -436,7 +442,7 @@ mod membership {
         }
     }
 
-    impl Service<http::Request<Body>> for VoterService {
+    impl<const KV: bool> Service<http::Request<Body>> for VoterService<KV> {
         type Response = http::Response<Body>;
         type Error = Infallible;
         type Future = BoxFuture<Self::Response, Self::Error>;
@@ -475,13 +481,18 @@ mod membership {
         for (port, id) in ports.iter_mut().zip([11, 12, 13]) {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             *port = listener.local_addr().unwrap().port();
-            let voter = VoterService {
+            let voter = VoterService::<false> {
+                id,
+                observed: observed.clone(),
+            };
+            let kv = VoterService::<true> {
                 id,
                 observed: observed.clone(),
             };
             tasks.spawn(async move {
                 Server::builder()
                     .add_service(voter)
+                    .add_service(kv)
                     .serve_with_incoming(TcpListenerStream::new(listener))
                     .await
                     .unwrap();

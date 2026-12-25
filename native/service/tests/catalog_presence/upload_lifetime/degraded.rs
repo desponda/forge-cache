@@ -193,7 +193,7 @@ async fn blocked_degraded_stream_publications_leave_the_transfer_pool_available(
     let (send, mut pauses) = mpsc::channel(SLOTS);
     let (config, mut voters) =
         start_voters(&root, ports, [first, second, third], &objects, send).await;
-    let mut router = start_router(&root, &config);
+    let mut router = start_router_with_policy(&root, &config, 2);
     let mut routed = client(&router).await;
     stop(&mut owners[2]);
 
