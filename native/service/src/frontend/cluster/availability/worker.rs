@@ -45,6 +45,28 @@ impl<'a> Worker<'a> {
     }
 }
 
+/// A scan advances by the raw ordered suffix, before the page is
+/// rotated for service. The cursor is a local optimization only.
+#[derive(Default)]
+struct Scan {
+    after: Option<Item>,
+    retry: bool,
+}
+
+impl Scan {
+    fn update(&mut self, result: &Result<Option<RepairPage>, Status>) {
+        self.retry = result.is_err();
+        self.after = match result {
+            Ok(Some(batch)) if batch.more => batch.tickets.keys().next_back().copied(),
+            // On transient errors leave the next key unchanged. Back off
+            // even when the resume point is nonempty. A moved placement,
+            // invalid page or end of scan starts a fresh sweep instead.
+            Err(e) if transient(e) || e.code() == tonic::Code::ResourceExhausted => self.after,
+            _ => None,
+        };
+    }
+}
+
 /// Every router can recover an abandoned ticket. No lease is held across
 /// owner I/O. The exact ticket revision and placement fence decide whether
 /// any worker's completion can still retire work.
@@ -52,17 +74,21 @@ pub(super) async fn run_catalog(cluster: &Cluster) {
     let Some(catalog) = cluster.catalog() else {
         return;
     };
-    let mut cursor = None;
+    let mut scan = Scan::default();
     let mut sweep = 0usize;
     let mut last_warning = None;
     let mut retry_at = [Instant::now(); MAX_GROUPS];
     let mut warned = false;
     loop {
-        if cursor.is_none() {
+        if scan.after.is_none() || scan.retry {
             sleep(Duration::from_secs(1)).await;
+        }
+        if scan.after.is_none() {
             sweep = sweep.wrapping_add(1);
         }
-        let batch = match catalog.repair_work(cursor.take()).await {
+        let result = catalog.repair_work(scan.after).await;
+        scan.update(&result);
+        let batch = match result {
             Ok(Some(batch)) => batch,
             Ok(None) => {
                 warned = false;
@@ -77,15 +103,14 @@ pub(super) async fn run_catalog(cluster: &Cluster) {
             }
         };
         let Ok((route, revision)) = cluster.routed() else {
+            scan.after = None;
             continue;
         };
         if revision != batch.revision || route.destination().is_some() {
+            scan.after = None;
             continue;
         }
         let mut page: Vec<_> = batch.tickets.keys().copied().collect();
-        if batch.more {
-            cursor = page.last().copied();
-        }
         let mut worker = Worker::new(&route, Retirement::Catalog(&batch));
         worker.last_warning = last_warning;
         worker.retry_at = retry_at;
@@ -369,3 +394,59 @@ impl Worker<'_> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    fn key(i: u8) -> Item {
+        ([i; 32], u64::from(i))
+    }
+
+    #[test]
+    fn failed_page_fetch_resumes_past_a_stalled_group() {
+        let mut scan = Scan::default();
+        let first = RepairPage {
+            revision: 3,
+            tickets: (1..=64).map(|i| (key(i), 4)).collect(),
+            more: true,
+        };
+        // No ticket on page one can be retired. Re-reading that page
+        // after every RPC limit would starve a reachable group on page two.
+        scan.update(&Ok(Some(first)));
+        assert_eq!(scan.after, Some(key(64)));
+        assert!(!scan.retry);
+        for error in [
+            Status::resource_exhausted("metadata RPC limit"),
+            Status::deadline_exceeded("deadline"),
+            Status::unavailable("catalog"),
+        ] {
+            scan.update(&Err(error));
+            assert!(scan.retry);
+            assert_eq!(scan.after, Some(key(64)));
+        }
+        let last = RepairPage {
+            revision: 3,
+            tickets: [(key(65), 4)].into_iter().collect(),
+            more: false,
+        };
+        scan.update(&Ok(Some(last)));
+        assert!(!scan.retry);
+        assert_eq!(scan.after, None);
+    }
+
+    #[test]
+    fn a_changed_placement_and_a_drained_tail_restart_the_scan() {
+        let mut scan = Scan {
+            after: Some(key(63)),
+            retry: false,
+        };
+        scan.update(&Err(Status::aborted("changed placement")));
+        assert!(scan.retry);
+        assert!(scan.after.is_none());
+        scan.after = Some(key(64));
+        scan.update(&Ok(None));
+        assert!(!scan.retry);
+        assert!(scan.after.is_none());
+    }
+}
