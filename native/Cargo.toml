@@ -19,6 +19,10 @@ sha2 = "0.10.9"
 rusqlite = { version = "0.37", features = ["bundled"], optional = true }
 httparse = { version = "1.10.1", optional = true }
 
+# Enable the library's runtime CPU detection and software fallback on ARM Linux.
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+sha2 = { version = "0.10.9", features = ["asm"] }
+
 [[test]]
 name = "cas"
 required-features = ["reference"]
