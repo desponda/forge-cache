@@ -22,6 +22,9 @@ Keep the tunnel open and run the following in a Bazel workspace. This image serv
 
     bazel build --remote_cache=grpc://127.0.0.1:9092 //...
 
+Use the [local image smoke check](../../../docs/IMAGE_SMOKE.md) to exercise
+restart, named-volume persistence, and shutdown on a local Docker daemon.
+
 The default pull policy is Never. Preload the image on every eligible node. For a registry use an image you control, set image.ref to its full digest reference and set image.pullPolicy to IfNotPresent. Supply image.pullSecrets as a list of existing secret names if needed. Change the digest to roll out a new build. The chart does not publish images.
 
 ## Tuning
