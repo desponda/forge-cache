@@ -58,7 +58,7 @@ struct Blob {
     moves: bool,
 }
 
-fn corpus(model: &Placement) -> ([Blob; 8], [Blob; 2], [Blob; 2], [Blob; 2]) {
+fn corpus(model: &Placement) -> ([Blob; 8], [[Blob; 2]; 4]) {
     let mut moving = Vec::new();
     let mut staying = Vec::new();
     for nonce in 0..128_u32 {
@@ -86,14 +86,13 @@ fn corpus(model: &Placement) -> ([Blob; 8], [Blob; 2], [Blob; 2], [Blob; 2]) {
     // Reserve the lowest moving digests for writes during copy. They can fall
     // behind a source cursor that has already returned the seed inventory.
     let during_success = pair();
+    let during_interrupt = pair();
     let during_failure = pair();
     let after = pair();
     let [[a, b], [c, d], [e, f], [g, h]] = std::array::from_fn(|_| pair());
     (
         [a, b, c, d, e, f, g, h],
-        during_failure,
-        during_success,
-        after,
+        [during_failure, during_interrupt, during_success, after],
     )
 }
 
@@ -268,12 +267,12 @@ async fn inspect(authority: &Path, generation: u64, ports: &[[u16; 3]], expected
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn live_growth_retains_foreground_writes_and_recovers_from_target_loss() {
+async fn live_growth_fences_edges_and_preserves_commits_through_owner_and_authority_loss() {
     let root = TestRoot::new().unwrap();
     let authority = root.store("authority").unwrap();
     let initial = Placement::initial(1).unwrap();
     let expanded = initial.append(WEIGHT).unwrap();
-    let (seed, during_failure, during_success, after) = corpus(&expanded);
+    let (seed, [during_failure, during_interrupt, during_success, after]) = corpus(&expanded);
     let sources = std::array::from_fn::<_, 3, _>(|i| {
         owner(&root, &root.store(&format!("source-{i}")).unwrap(), 0)
     });
@@ -293,7 +292,7 @@ async fn live_growth_retains_foreground_writes_and_recovers_from_target_loss() {
     ];
     let groups = [source_ports, target_ports];
 
-    let live_router = router(&root, &authority, 0, &groups[..1]);
+    let mut live_router = router(&root, &authority, 0, &groups[..1]);
     let port = live_router.ready.address.port();
     let foreground = channel(live_router.ready.address);
     write(&foreground, &seed).await;
@@ -335,14 +334,58 @@ async fn live_growth_retains_foreground_writes_and_recovers_from_target_loss() {
     refusal(failed).await;
     assert_eq!(fs::read(&members).unwrap(), old);
     inspect(&authority, 1, &groups[..1], &initial).await;
+    // Restore the lost destination first, so an attached edge is the only
+    // incompatibility when attempting the same migration.
+    first_target = owner(&root, &first_store, first_address.port());
+    let mut edge_command = cli(&authority, "cluster-edge");
+    edge_command.arg("0").arg(port.to_string());
+    let edge = root.start(edge_command, START).expect("attach strict edge");
+    let edge_channel = channel(edge.ready.address);
+    action_at(&edge_channel, &action_key, &action).await;
+    timeout(START, refusal(grow(&authority, 1, target_ports)))
+        .await
+        .expect("live growth must refuse while an edge is attached");
+    assert_eq!(fs::read(&members).unwrap(), old);
     let foreground_reads = [(&seed[0], true), (&seed[1], true)];
+    // This moving write is new even if an earlier attempt populated staging.
     tokio::join!(
-        read(&foreground, &foreground_reads),
+        read(&edge_channel, &foreground_reads),
         write(&foreground, &during_failure)
     );
+    stop(edge);
+
+    let (arrived, release) = gate.arm();
+    let mut interrupted = grow(&authority, 1, target_ports);
+    copy_dispatched(&mut interrupted, arrived).await;
+    write(&foreground, &during_interrupt).await;
+    assert_eq!(fs::read(&members).unwrap(), old);
+    assert!(
+        !release.is_closed(),
+        "target copy must still be blocked at authority kill"
+    );
+    assert!(
+        interrupted.poll().unwrap().is_none(),
+        "grow-live exited before authority kill"
+    );
+    let exit = live_router
+        .crash(Duration::from_secs(2))
+        .expect("kill serving authority");
+    assert_eq!(exit.status.signal(), Some(9), "{exit:?}");
+    // The authority may have cancelled the gated RPC as it died. In either
+    // case discard the release, so no test reply completes the interrupted copy.
+    drop(release);
+    refusal(interrupted).await;
+    assert_eq!(fs::read(&members).unwrap(), old);
+    inspect(&authority, 1, &groups[..1], &initial).await;
+    let interrupted_rows = [(&during_interrupt[0], true), (&during_interrupt[1], true)];
+    for member in &sources {
+        read(&channel(member.ready.address), &interrupted_rows).await;
+    }
+    let live_router = router(&root, &authority, port, &groups[..1]);
+    let foreground = channel(live_router.ready.address);
+    read(&foreground, &interrupted_rows).await;
     action_at(&foreground, &action_key, &action).await;
 
-    first_target = owner(&root, &first_store, first_address.port());
     let (arrived, release) = gate.arm();
     let mut growth = grow(&authority, 1, target_ports);
     copy_dispatched(&mut growth, arrived).await;
@@ -383,6 +426,7 @@ async fn live_growth_retains_foreground_writes_and_recovers_from_target_loss() {
     let all = seed
         .iter()
         .chain(&during_failure)
+        .chain(&during_interrupt)
         .chain(&during_success)
         .chain(&after);
     refusal(grow(&authority, 1, fresh_ports)).await;
