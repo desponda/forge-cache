@@ -62,9 +62,11 @@ for backlog because process-local observations can overlap.
 shared queue is empty. The prepare and first enqueue transactions compare
 each other's state. A pending route requires full replication, including
 both triples for a moving write. This prevents activation from stranding
-debt under an obsolete assignment. An owner outage during copy can refuse
-writes to an affected group until the member returns or the operator
-aborts the exact prepare. Activation or abort restores the enrolled policy.
+debt under an obsolete assignment. This decision originally required
+operator abort when an outage blocked a prepared append. The narrow
+two-copy foreground exception is recorded in
+[Decision 0022](0022-catalog-foreground-abort.md). Activation or abort
+restores the enrolled policy.
 
 ## Evidence and limits
 
