@@ -214,7 +214,7 @@ async fn exercise() {
     assert_eq!(rpc(client.action(&live)).await.unwrap(), live_result);
     assert_eq!(
         rpc(client.missing(&missing)).await.unwrap(),
-        [missing.digest.clone()]
+        std::slice::from_ref(&missing.digest)
     );
     assert_eq!(
         rpc(client.action(&stale))
