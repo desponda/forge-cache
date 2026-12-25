@@ -19,22 +19,41 @@ impl Input for (Key, &[u8]) {
 
     fn chunks(&self) -> impl Iterator<Item = (Key, &[u8])> {
         let (key, data) = *self;
-        split(data).map(move |part| {
-            let hash = if part.len() == data.len() {
-                key
-            } else {
-                digest(part)
-            };
-            (hash, part)
-        })
+        input_chunks(key, data)
     }
 }
 
-// Private to this module. The slices borrow the same immutable input for
-// the entire operation. No caller can supply precomputed hashes.
-struct Prepared<'a> {
+fn input_chunks(key: Key, data: &[u8]) -> impl Iterator<Item = (Key, &[u8])> {
+    split(data).map(move |part| {
+        let hash = if part.len() == data.len() {
+            key
+        } else {
+            digest(part)
+        };
+        (hash, part)
+    })
+}
+
+// The constructor binds the hashes and lengths to the borrowed input.
+pub(super) struct Prepared<'a> {
     object: (Key, &'a [u8]),
     chunks: Vec<(Key, &'a [u8])>,
+}
+
+impl<'a> Prepared<'a> {
+    pub(super) fn new(key: Key, data: &'a [u8]) -> io::Result<Self> {
+        let object = (key, data);
+        if !object.valid() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid object length or digest",
+            ));
+        }
+        Ok(Self {
+            object,
+            chunks: input_chunks(key, data).collect(),
+        })
+    }
 }
 
 impl Input for Prepared<'_> {
@@ -66,17 +85,8 @@ impl Store {
             return Err(Error::new(ErrorKind::InvalidInput, "invalid replica batch"));
         }
         let mut prepared = Vec::with_capacity(items.len());
-        for item in items {
-            if !item.valid() {
-                return Err(Error::new(
-                    ErrorKind::InvalidInput,
-                    "invalid object length or digest",
-                ));
-            }
-            prepared.push(Prepared {
-                object: *item,
-                chunks: item.chunks().collect(),
-            });
+        for &(key, data) in items {
+            prepared.push(Prepared::new(key, data)?);
         }
         for target in targets {
             for result in target.admit(&prepared, None)? {
@@ -84,5 +94,65 @@ impl Store {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr;
+
+    const CHUNK: usize = 256 << 10;
+
+    #[test]
+    fn preparation_borrows_exact_ordered_split_coverage() {
+        let bytes: Vec<_> = (0..2 * CHUNK + 31).map(|i| (i % 251) as u8).collect();
+        for size in [0, 1, 16 << 10, CHUNK, CHUNK + 1, bytes.len()] {
+            let data = &bytes[..size];
+            let key = digest(data);
+            let prepared = Prepared::new(key, data).unwrap();
+            assert!(prepared.valid());
+            let (prepared_key, original) = prepared.object();
+            assert_eq!(prepared_key, key);
+            assert!(ptr::eq(original, data));
+            let mut expected = split(data);
+            let mut offset = 0;
+            for (hash, part) in prepared.chunks() {
+                assert!(ptr::eq(part, expected.next().unwrap()));
+                assert_eq!(hash, digest(part));
+                let end = offset + part.len();
+                assert!(ptr::eq(part, &data[offset..end]));
+                offset = end;
+            }
+            assert!(expected.next().is_none());
+            assert_eq!(offset, data.len());
+        }
+    }
+
+    #[test]
+    fn preparation_preserves_duplicate_chunk_references() {
+        let data = vec![7; 2 * CHUNK];
+        let prepared = Prepared::new(digest(&data), &data).unwrap();
+        let chunks: Vec<_> = prepared.chunks().collect();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].0, chunks[1].0);
+        assert!(ptr::eq(chunks[0].1, &data[..CHUNK]));
+        assert!(ptr::eq(chunks[1].1, &data[CHUNK..]));
+    }
+
+    #[test]
+    fn preparation_rejects_bad_digests_and_an_oversized_object() {
+        let oversized = vec![9; OBJECT_LIMIT + 1];
+        for (key, data) in [
+            (digest(b"a"), &b"b"[..]),
+            (digest(b"a"), &b""[..]),
+            (digest(&oversized), oversized.as_slice()),
+        ] {
+            let Err(error) = Prepared::new(key, data) else {
+                panic!("invalid input was prepared");
+            };
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(error.to_string(), "invalid object length or digest");
+        }
     }
 }
