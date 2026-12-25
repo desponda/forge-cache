@@ -89,14 +89,22 @@ outage_control_fence() {
     done
 }
 
+outage_pin_config() {
+    outage_config_file=$out/$1.bin
+    [ -s "$outage_config_file" ] && [ "$(wc -c <"$outage_config_file")" -le 4096 ] ||
+        fail "missing guest CONFIG at $1"
+    outage_config_value=$(base64 <"$outage_config_file") || fail 'cannot encode guest CONFIG'
+    outage_config_value=$(printf '%s' "$outage_config_value" | tr -d '\n')
+}
+
 disconnect_pair() {
     [ "$#" = 0 ] && [ "$remote" = 1 ] && [ "${repair:-0}" = 1 ] &&
         [ -z "${outage_control_state-}" ] || fail 'expected a fresh ten-guest repair fault'
-    outage_config_file=$out/route-committed.bin
-    [ -s "$outage_config_file" ] && [ "$(wc -c <"$outage_config_file")" -le 4096 ] ||
-        fail 'missing committed guest CONFIG'
-    outage_config_value=$(base64 <"$outage_config_file") || fail 'cannot encode committed guest CONFIG'
-    outage_config_value=$(printf '%s' "$outage_config_value" | tr -d '\n')
+    if [ -n "${loss_order-}" ]; then
+        outage_pin_config route-pending
+    else
+        outage_pin_config route-committed
+    fi
     outage_control_fence before 1 2 3
     awk '
         NR == 1 { cluster = $1 }

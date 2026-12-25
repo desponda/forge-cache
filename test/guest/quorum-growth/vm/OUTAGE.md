@@ -172,3 +172,246 @@ phases. These counts describe one fixture on one host. The overlap
 measures client operations, and the switch counters measure packet sends.
 Power loss, independent-host recovery and physical I/O costs require
 separate evidence.
+
+## Pending destination loss during prepare
+
+Run `guest-batch-first` and `guest-stream-first` as separate ten-guest
+trials. Each order starts with its own ten empty ext4 images and has a
+fresh phase and a cold reopen. The [loopback procedure](../README.md#pending-destination-loss-on-loopback)
+exercises the same protocol orders with process restarts inside one
+guest. Here, the interrupted owner and voter run in separate guests, and
+all ten volumes are then cold-booted on the same physical host.
+
+### Stage both phases for one order
+
+Use the build command in the [parent guide](../README.md)
+with `--features guest-lab` and the matching guest architecture. Reuse the
+[ten-guest topology](../README.md#ten-guest-topology), four binaries, and
+[fixed setup](#fixed-setup) above. Build the pending-loss launcher on an
+ARM64 macOS 14 or later host with the Swift toolchain and Apple
+Virtualization.framework. It uses three isolated socketpair LANs.
+Stage [pending-loss.sh](../pending-loss.sh) and
+[reopen-pending.sh](reopen-pending.sh) in addition to the scripts above.
+Keep [debt.sh](../debt.sh) on the cold share for its linearizable range checks.
+Do not stage a traffic plan.
+
+From the repository root, set `ROOT` to the already staged trial directory
+containing `fresh/bin` and `reopen/bin`. Select one `ORDER` per directory.
+The following adds the pending-loss inputs to the two private shares.
+
+```sh
+ORDER=guest-batch-first  # Use guest-stream-first in a separate trial.
+(
+  set -eu
+  umask 077
+  case "$ORDER" in guest-batch-first|guest-stream-first) ;; *) exit 2;; esac
+  growth=test/guest/quorum-growth
+  for phase in fresh reopen; do
+    share="$ROOT/$phase/bin"
+    for marker in go stop offline offline-confirmed rejoin-owner owner-confirmed rejoin-voter voter-confirmed traffic-plan outage-mode pending-order; do
+      test ! -e "$share/$marker"
+      test ! -L "$share/$marker"
+    done
+    install -m 0644 "$growth/pending-loss.sh" "$share/pending-loss.sh"
+    install -m 0644 "$growth/vm/reopen-pending.sh" "$share/reopen-pending.sh"
+    printf '%s\n' "$phase" > "$share/settings"
+    printf '%s\n' "$ORDER" > "$share/pending-order"
+    : > "$share/outage-mode"
+    chmod 0444 "$share/outage-mode" "$share/pending-order"
+  done
+)
+```
+
+Build and sign the local lab executable from the repository root. Use an
+empty `ROOT/scale` path and stage this binary as `scale` in both phases.
+
+```sh
+swiftc -O -target arm64-apple-macos14 \
+  test/guest/quorum-growth/vm/host/main.swift \
+  test/guest/quorum-growth/vm/host/PendingEvidence.swift -o "$ROOT/scale"
+codesign --force -s - --entitlements test/guest/quorum-growth/vm/host/virtualization.plist "$ROOT/scale"
+install -m 0755 "$ROOT/scale" "$ROOT/fresh/scale"
+install -m 0755 "$ROOT/scale" "$ROOT/reopen/scale"
+```
+
+`outage-mode` is empty. `pending-order` contains exactly one
+newline-terminated mode. Both must be regular files. The control guest
+dispatches `sh /host/growth.sh "$ORDER"` on fresh boot and
+`sh /host/reopen.sh "$ORDER"` on cold boot. Stage ten empty serial logs
+per phase. Leave `reopen/images` absent and keep `fresh/images` until
+both phases finish. Run the following in order.
+
+```sh
+(
+  set -eu
+  (cd "$ROOT/fresh" && ./scale 3 >host.log 2>host.err)
+  ln -s ../fresh/images "$ROOT/reopen/images"
+  (cd "$ROOT/reopen" && ./scale 3 >host.log 2>host.err)
+)
+```
+
+The cold phase attaches the original files in their original slots.
+Copies and APFS clones have different file identities and are refused.
+The launcher checks the fresh attachment receipts before cold boot.
+The cold phase uses no outage handshake markers.
+
+Each phase has a 310-second launcher deadline and up to five additional
+seconds for failure teardown. The control guest receives three vCPUs and
+1,536 MiB. Each of the nine role guests receives one vCPU and at least
+640 MiB, rising to the platform minimum if needed. With 640 MiB role
+guests, the total guest allocation is 7,296 MiB before launcher and host
+overhead. The controller can unmount and exit as soon as its completion
+line is visible. The owners and voters wait for `stop`. After the VMs
+stop, the launcher allows up to two seconds for complete terminal
+console lines within the phase deadline.
+
+To check the launcher state machine on macOS with synthetic events and
+without starting guests, run the following from the repository root.
+
+```sh
+host_test=$(mktemp -d)
+swiftc test/guest/quorum-growth/vm/host/PendingEvidence.swift \
+  test/guest/quorum-growth/vm/host/PendingEvidenceTests.swift -o "$host_test/pending-host-tests"
+"$host_test/pending-host-tests"
+```
+
+### Fresh and cold evidence
+
+1. **Prepare and disconnect.** Start two-copy routers on 19000 and 19001.
+   Seed ID 255 and its action, then prepare the weight-one destination
+   triple 19104–19106 at generation 1. Require copying state, the
+   acknowledged pending revision, and an empty worker claim. Keep
+   source owners 1–3 up. After the linearizable three-voter fence and
+   `fault_request stage=offline`, publish `offline`. Require exit 137
+   witnesses from owner 6 (guest 7) and voter 3 (guest 10) before
+   publishing `offline-confirmed`. Voters 1 and 2 must still return
+   the prepared CONFIG.
+2. **Trigger the abort.** The first acknowledged write is batch ID 256
+   or ByteStream ID 257, according to the marker. The foreground write
+   triggers the abort. The runner issues no operator abort and starts no
+   copy worker here. Before writing the other five IDs, require active
+   generation 1 on the original triple, a newer CONFIG revision, one
+   abort, two objects, one action, and zero repairs. After all six
+   writes, require seven objects and one action.
+3. **Replace the routers and audit the source.** Keep owner 6 and voter 3
+   down while both routers are killed and restarted on their original
+   ports. The original owner processes keep serving in this phase. Check
+   byte-identical aborted CONFIG, its revision, and the bootstrap hash.
+   Read all seven IDs 255–261 directly on all three original pinned
+   owners for 21 exact source copies. The probe also checks routed reads
+   and completed upload status on the surviving placement.
+4. **Retry the append with two voters.** Confirm owner 6 rejoined on its
+   original store before running `guest-quorum-grow` for the same
+   destination and weight. While voter 3 is still offline, require
+   generation 2, unchanged ordered owner pins, all seven objects assigned
+   to the destination triple, and 21 exact destination copies. Require
+   14 routed reads, 14 completed write-status checks, and the seed
+   action through both routers. Only then confirm voter rejoin and check
+   the unchanged committed CONFIG bytes and modification revision.
+   Require the matching `pending_loss_complete` line and
+   `CONTROL_COMPLETE phase=fresh` before publishing `stop`.
+5. **Cold reopen.** Require new boot IDs and nine matching
+   `OUTAGE_DISK` receipts. The control guest checks all three voters,
+   identical committed CONFIG bytes and revision, and the sealed zero
+   debt count with no ticket rows. It checks both reopened routers on
+   18101 and 18102, including 14 exact reads, 14 complete write-status
+   replies, two seed action reads, and 21 direct copies on the pinned
+   destination owners. Require `QUORUM_GROWTH_PENDING_REOPEN_COMPLETE`
+   and `CONTROL_COMPLETE phase=reopen` before publishing `stop`.
+
+### Audit the capture
+
+Retain `node1.log` through `node10.log` and `host.log` for each phase,
+the fresh control volume's `/data/catalog.conf` and `/data/evidence`,
+and the launcher version, binary hashes and image-to-slot map. Keep
+both failed and successful captures. From the repository root on a Linux
+build host, run:
+
+```sh
+CARGO_BUILD_JOBS=1 cargo run --release --locked --offline \
+  --manifest-path native/service/Cargo.toml --example quorum-guests -- pending "$ROOT"
+```
+
+Audit each protocol order separately. Require exit zero, schema
+`forge-quorum-pending-guests-v2`, `unique_boots=20`,
+`matched_role_disks=9`, `launcher_bound_slots=10`,
+`launcher_matched_disks=10`, `launcher_outage_witnesses=4`, and an
+`audit.order` matching the marker. The
+verifier binds the fresh timeline and exact probe receipts to the cold
+bootstrap, CONFIG revision, ordered pins, and copy checks. It also
+requires one bound switch receipt per network per phase with positive
+send counts and zero drops. Before publishing `go`, the launcher records
+the phase, order and all ten boot IDs with the device and inode of each
+image file in slot order. Before confirming the three outage transitions,
+it records the two exact stop and two exact rejoin lines it observed.
+The reader compares these live host observations with the serial logs,
+checks the same ten file identities across both phases, and still
+requires the nine guest-written previous-boot receipts. Keep the original
+host stdout from the trusted launcher. The receipt checks establish
+consistency with that capture and assume its integrity.
+
+Use `pending-legacy` in place of `pending` solely for historical
+captures containing the three LAN rows per phase. The v1 result checks
+the guest receipts within each slot and cannot detect substitution of a
+complete same-slot log pair. Those captures do not establish launcher
+slot provenance.
+
+This profile exercises destination process loss before the copy worker
+claims the prepare, foreground abort and retry, and an orderly cold boot.
+The copies counted on the source and destination are separate checks.
+The trial provides no power-loss, independent-host, or sustained
+availability evidence.
+
+### Recorded v2 trials
+
+Both protocol orders passed on December 25, 2026. They used separate
+ten-guest ext4 image sets on one physical ARM64 host with Linux
+`7.3.9-0-virt` guests. The offline Linux replay passed all 54 verifier
+tests and accepted both captures. It matched all ten original image files,
+nine guest-written prior-boot receipts and four outage witnesses per
+order. Across the two captures, 40 guest boot IDs were distinct. All
+twelve phase-and-network receipts reported positive sends and zero drops.
+An offline substitution check swapped both logs for owner 6, then both
+logs for each of the three voters, between trials. With the original
+host receipts, strict replay refused each substitution in both directions.
+The [object and catalog results](../../../../docs/QUORUM_GROWTH.md#pending-destination-and-voter-loss)
+cover the original assignment after router replacement, the append retry
+and the cold readback.
+
+The prior v2 stream-first attempt used the pre-fix launcher. Its fresh
+console recorded four role witnesses followed by the controller's
+completion and clean exit. The launcher rejected the early controller exit
+before publishing `stop`, so that attempt produced no complete fresh
+receipt and counts as a failed capture. The launcher used for the passing
+runs accepts matching controller completion and exit in that order while
+requiring the owner and voter roles to wait for `stop`. Historical v1
+captures remain separate.
+
+Build the four native executables from
+`62c4f53124ea736fe27787c81a77035f0ea554ad` using the service manifest.
+Build and sign the host `scale` launcher from
+`1476811ba39f938eed8a4dec9eec41e01c1a0e0d` using the
+[staging instructions](#stage-both-phases-for-one-order).
+
+```sh
+CARGO_BUILD_JOBS=1 cargo build --release --locked --offline \
+  --target aarch64-unknown-linux-musl --features guest-lab \
+  --manifest-path native/service/Cargo.toml --bin forge-service \
+  --example quorum-growth-probe --example quorum-probe --example quorum-guests
+```
+
+`quorum-guests` audited the saved logs in a separate Linux guest.
+`quorum-probe` was staged with the growth probe. The recorded executable
+and boot image SHA-256 digests identify the measured inputs.
+
+| Input | SHA-256 |
+| --- | --- |
+| `forge-service` | `5f18e0b984f6379bee3df31af4d176cd020527cbe18723a14e9716765bd77c52` |
+| `quorum-growth-probe` | `19f2dd06f6b614891112cbf33f6ae2f236b0083ba4571ee4e6bda5f0c98fae4c` |
+| `quorum-probe` | `e2f04bf0fb5d27a4bee1d435e62a0e671af4b1eac11c79d1d3bec5791cb27862` |
+| `quorum-guests` | `37accfb840eb955c79ebc63d9a9f4447944f7d23ac48523f852926470debb557` |
+| `etcd` | `f9e274cfa45b4b4166165ea62972e2d3efb431de92befb0c57ad4c198649c648` |
+| `etcdctl` | `7b27da84f32edb3bcb388d04fec30a771de586120d2df98470d120f05dd0a532` |
+| `scale` | `db1d8612fd2d00a82966e9f56704af95d5dff81a85f73a6854b4aa66199b665b` |
+| `Image` | `9704c5270982d8e4fabf85a9aa3a0457c130c582be47ec1b8396e784486a779a` |
+| `initrd` | `6a19c41a1bf19195d0aef728cea9907b80e181084be5648ed009f7e9c9045a1b` |

@@ -403,3 +403,40 @@ network loss across physical hosts.
 
 Sustained growth under contention, independent host loss, storage costs,
 and recovery at scale remain open [production gates](PRODUCTION.md).
+
+### Pending destination and voter loss
+
+The [single-guest drill](QUORUM_DRILL.md#pending-destination-loss-and-retry)
+verified 21 source copies after reopening the original owner stores and
+21 destination copies after retry. On December 25, 2026, the v2
+[pending-loss drill](../test/guest/quorum-growth/vm/OUTAGE.md#pending-destination-loss-during-prepare)
+passed each order on a separate set of ten persistent Linux ARM64 guests.
+Both trials shared one physical host.
+
+In each trial the sixth owner and third voter stopped while the prepare
+had no worker claim. With both services down, the first moving upload
+aborted the prepare and completed on generation 1. Both routers were
+then killed and reopened, and the three original owners served 21 exact
+source copies. Owner 6 rejoined on its original volume. The append retry
+activated generation 2 while the third voter was still down.
+
+| First acknowledged upload | CONFIG revisions, prepared → aborted → committed | Source copies after router restart | Destination copies after retry | Destination copies after cold reopen |
+| --- | --- | ---: | ---: | ---: |
+| BatchUpdateBlobs, ID 256 | 5 → 6 → 15 | 21 | 21 | 21 |
+| ByteStream, ID 257 | 5 → 6 → 15 | 21 | 21 | 21 |
+
+Each cold audit matched the committed CONFIG, bootstrap and ordered owner
+pins. Across both reopened routers, the audit verified 14 exact object
+reads, 14 completed upload-status replies and two seed action reads.
+All three voters returned, and the catalog had zero outstanding repair
+tickets.
+
+The v2 audit matched ten original image files in their assigned slots
+across the orderly cold reboot of each trial. Each run also matched nine
+guest-written volume receipts and four launcher-observed role transitions
+in handshake order. The two captures contained 40 distinct guest boot IDs.
+Historical v1 captures have only the guest-written role volume pairs and
+the controller's network receipts. See the
+[recorded builds and prior launcher failure](../test/guest/quorum-growth/vm/OUTAGE.md#recorded-v2-trials).
+An independent-host outage, power interruption and sustained foreground
+availability remain open.

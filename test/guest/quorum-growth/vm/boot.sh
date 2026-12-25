@@ -37,6 +37,14 @@ if [ -e /host/outage-mode ] || [ -L /host/outage-mode ]; then
     mode=guest-repair
 fi
 
+if [ -e /host/pending-order ] || [ -L /host/pending-order ]; then
+    [ "$mode" = guest-repair ] && [ -f /host/pending-order ] && [ ! -L /host/pending-order ] &&
+        [ "$(wc -c </host/pending-order)" -le 19 ] || fail 'invalid pending-loss marker'
+    IFS= read -r mode </host/pending-order
+    case "$mode" in guest-batch-first|guest-stream-first) ;; *) fail 'unknown pending-loss order' ;; esac
+    [ "$(wc -c </host/pending-order)" = "$((${#mode} + 1))" ] || fail 'unexpected pending-loss marker length'
+fi
+
 if [ -e /host/traffic-plan ] || [ -L /host/traffic-plan ]; then
     [ "$phase" = fresh ] && [ "$mode" = guest ] &&
         [ -f /host/traffic-plan ] && [ ! -L /host/traffic-plan ] ||
@@ -89,7 +97,17 @@ control() {
             cat /data/evidence/outage.out
         fi
         sha256sum /data/catalog.conf
-        cat /data/evidence/grow.out
+        case "$mode" in
+            guest-*-first)
+                sha256sum /data/evidence/route-committed.bin
+                for receipt in loss-before loss-trigger loss-trigger-status loss-continue \
+                    loss-written loss-reopened loss-audit loss-final loss-final-probe; do
+                    cat "/data/evidence/$receipt.out"
+                done
+                cat /data/evidence/direct-all.jsonl
+                ;;
+            *) cat /data/evidence/grow.out ;;
+        esac
         if [ -f /host/traffic-plan ]; then
             cat /data/evidence/traffic-before.nic /data/evidence/traffic-after.nic
             for state in pending committed; do
@@ -113,7 +131,10 @@ control() {
             cat /data/evidence/direct-all.jsonl
         fi
     else
-        sh /host/reopen.sh
+        case "$mode" in
+            guest-*-first) sh /host/reopen.sh "$mode" ;;
+            *) sh /host/reopen.sh ;;
+        esac
     fi
     printf 'CONTROL_COMPLETE phase=%s boot=%s\n' "$phase" "$boot"
 }
