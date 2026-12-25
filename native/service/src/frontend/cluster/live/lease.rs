@@ -61,6 +61,8 @@ impl LeaseIndex {
         Ok(index)
     }
 
+    /// A queued writer does not exclude new readers. Publication needs a
+    /// reader-free interval to acquire its exclusive lock.
     pub(in crate::frontend::cluster) fn try_read(&self) -> io::Result<Read> {
         // Open a separate description for each guard. Duplicating a retained
         // descriptor would share its flock and couple unrelated requests.
@@ -132,94 +134,4 @@ fn invalid(message: &'static str) -> io::Error {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{cas_dir::Dir, frontend::cluster::members};
-    use std::{fs, os::unix::fs::symlink};
-
-    fn initialize(root: &Path) {
-        fs::write(root.join(LAYOUT), b"base layout").unwrap();
-        fs::write(root.join(MEMBERS), b"first members").unwrap();
-    }
-
-    fn capture(root: &Path) -> LeaseIndex {
-        let _guard = members::lock(root, true).unwrap();
-        LeaseIndex::capture(root).unwrap()
-    }
-
-    #[test]
-    fn leases_are_independent_and_conflict_with_exclusive_publication() {
-        let dir = Dir::new();
-        initialize(&dir.0);
-        let index = capture(&dir.0);
-        let Read::Current(first) = index.try_read().unwrap() else {
-            panic!("expected the first shared guard");
-        };
-        let Read::Current(second) = index.try_read().unwrap() else {
-            panic!("expected an independent shared guard");
-        };
-        drop(first);
-        assert!(members::lock(&dir.0, false).is_err());
-        drop(second);
-
-        let writer = members::lock(&dir.0, false).unwrap();
-        assert!(matches!(index.try_read().unwrap(), Read::Busy));
-        fs::write(dir.0.join("members.pending"), b"second members").unwrap();
-        fs::rename(dir.0.join("members.pending"), dir.0.join(MEMBERS)).unwrap();
-        assert!(matches!(index.try_read().unwrap(), Read::Busy));
-        drop(writer);
-
-        let Read::Changed(guard) = index.try_read().unwrap() else {
-            panic!("membership rename must require refresh");
-        };
-        assert!(members::lock(&dir.0, false).is_err());
-        let refreshed = LeaseIndex::capture(&dir.0).unwrap();
-        drop(guard);
-        assert!(matches!(refreshed.try_read().unwrap(), Read::Current(_)));
-        assert!(members::lock(&dir.0, false).is_ok());
-    }
-
-    #[test]
-    fn replaced_root_and_layout_are_errors_even_with_identical_files() {
-        let dir = Dir::new();
-        let root = dir.0.join("authority");
-        fs::create_dir(&root).unwrap();
-        initialize(&root);
-        let index = capture(&root);
-
-        let previous_root = dir.0.join("previous");
-        fs::rename(&root, &previous_root).unwrap();
-        fs::create_dir(&root).unwrap();
-        // Even with the exact inodes linked into the replacement directory,
-        // the old route cannot serve under a different authority path.
-        for name in [LAYOUT, MEMBERS] {
-            fs::hard_link(previous_root.join(name), root.join(name)).unwrap();
-        }
-        assert!(matches!(index.try_read(), Err(e) if e.kind() == io::ErrorKind::InvalidData));
-        fs::remove_dir_all(&root).unwrap();
-        fs::rename(&previous_root, &root).unwrap();
-        assert!(matches!(index.try_read().unwrap(), Read::Current(_)));
-
-        let replacement = root.join("layout.pending");
-        fs::write(&replacement, b"base layout").unwrap();
-        fs::rename(replacement, root.join(LAYOUT)).unwrap();
-        let writer = members::lock(&root, false).unwrap();
-        assert!(matches!(index.try_read(), Err(e) if e.kind() == io::ErrorKind::InvalidData));
-        drop(writer);
-    }
-
-    #[test]
-    fn invalid_member_paths_and_in_place_writes_fail_closed() {
-        let dir = Dir::new();
-        initialize(&dir.0);
-        let index = capture(&dir.0);
-        let path = dir.0.join(MEMBERS);
-        fs::write(&path, b"truncated").unwrap();
-        assert!(matches!(index.try_read(), Err(e) if e.kind() == io::ErrorKind::InvalidData));
-        fs::remove_file(&path).unwrap();
-        assert!(matches!(index.try_read(), Err(e) if e.kind() == io::ErrorKind::NotFound));
-        symlink(LAYOUT, path).unwrap();
-        assert!(matches!(index.try_read(), Err(e) if e.kind() == io::ErrorKind::InvalidData));
-        assert!(LeaseIndex::capture(&dir.0).is_err());
-    }
-}
+mod tests;
