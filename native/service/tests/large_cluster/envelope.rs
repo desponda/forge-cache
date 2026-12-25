@@ -1,4 +1,5 @@
-//! Observe the serial 128 MiB cluster fixture on a disposable Linux volume.
+//! Observe serial 128 MiB transfers and overlapping upload staging in a
+//! disposable Linux cluster.
 //! VmHWM is process-lifetime and VmRSS is current at the sample. Scratch
 //! peaks are sampled anonymous inode sizes and allocations, not reservations,
 //! device I/O, or filesystem cache. A gated upload guarantees one observation.
@@ -13,7 +14,7 @@ use std::{
     path::PathBuf,
     process::Command,
 };
-use tokio::{sync::oneshot, time::MissedTickBehavior};
+use tokio::{sync::oneshot, task::JoinSet, time::MissedTickBehavior};
 
 const SAMPLE_PERIOD: Duration = Duration::from_millis(25);
 const MAX_STATUS: u64 = 16 << 10;
@@ -260,6 +261,145 @@ fn start_router(
             if reopen { "1" } else { "0" },
         );
     Observed::start(root, command, "router".into(), scratch)
+}
+
+async fn wait_for_scratch(router: &Observed, files: usize, logical: usize) -> Sample {
+    timeout(START, async {
+        let mut tick = tokio::time::interval(SAMPLE_PERIOD);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let sample = router.sample();
+            assert!(sample.files <= 2, "more than two live scratch inodes");
+            if sample.files == files && sample.logical == logical as u64 {
+                return sample;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("expected {files} live scratch inodes holding {logical} bytes"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires procfs and disposable Linux scratch for overlapping large uploads"]
+async fn large_cluster_observes_overlapping_upload_scratch() {
+    let root = TestRoot::new().unwrap();
+    let dir = root.store("authority").unwrap();
+    let scratch = root.store("scratch").unwrap().canonicalize().unwrap();
+    let owners: [_; 3] = std::array::from_fn(|i| {
+        owner(
+            &root,
+            &root.store(&format!("owner-{i}")).unwrap(),
+            0,
+            64 << 20,
+            false,
+        )
+    });
+    let peers = owners.each_ref().map(|owner| owner.ready.address.port());
+    let router = start_router(&root, &dir, &scratch, peers, 0, false);
+    let channel = connect(router.address()).await;
+    let mut client = Streams::new(channel.clone());
+    let sizes = [BOUNDARY + 1, BOUNDARY + 2, BOUNDARY + 3];
+    let digests = sizes.map(large_digest);
+    let blobs = digests
+        .each_ref()
+        .map(|d| format!("blobs/{}/{}", d.hash, d.size_bytes));
+    let uploads = std::array::from_fn::<_, 3, _>(|i| format!("uploads/envelope-{i}/{}", blobs[i]));
+    let idle = wait_for_scratch(&router, 0, 0).await;
+    let mut held = JoinSet::new();
+    let [first, second] = std::array::from_fn(|i| {
+        let mut writer = Streams::new(channel.clone());
+        let frames = upload_frames(uploads[i].clone(), sizes[i])
+            .take(i + 1)
+            .chain(tokio_stream::pending());
+        held.spawn(async move { writer.write(request(frames, None)).await })
+    });
+
+    // Each stream has a different fixed prefix and can send neither EOF nor
+    // a final frame. The simultaneous logical sample follows actual writes.
+    let (both, one, after_retry, drained) = timeout(Duration::from_secs(20), async {
+        let both = wait_for_scratch(&router, 2, 3 * WRITE_FRAME).await;
+        let upload = || request(upload_frames(uploads[2].clone(), sizes[2]), None);
+        let error = client
+            .write(upload())
+            .await
+            .expect_err("third Write acquired scratch");
+        assert_eq!(
+            (error.code(), error.message()),
+            (Code::ResourceExhausted, "upload staging busy")
+        );
+        assert!(!first.is_finished() && !second.is_finished());
+        check_presence(channel.clone(), None, &digests[2], false).await;
+
+        first.abort();
+        let cancelled = held
+            .join_next()
+            .await
+            .unwrap()
+            .expect_err("held Write returned");
+        assert!(cancelled.is_cancelled());
+        let one = wait_for_scratch(&router, 1, 2 * WRITE_FRAME).await;
+        check_status(&mut client, None, &uploads[0], None).await;
+
+        let reply = client
+            .write(upload())
+            .await
+            .expect("one cancelled Write frees one slot");
+        assert_eq!(reply.into_inner().committed_size, digests[2].size_bytes);
+        check_status(&mut client, None, &uploads[2], Some(digests[2].size_bytes)).await;
+        let after_retry = wait_for_scratch(&router, 1, 2 * WRITE_FRAME).await;
+        assert!(
+            !second.is_finished(),
+            "the sibling must stay gated through acknowledgement"
+        );
+        second.abort();
+        let cancelled = held
+            .join_next()
+            .await
+            .unwrap()
+            .expect_err("sibling Write returned");
+        assert!(cancelled.is_cancelled());
+        check_status(&mut client, None, &uploads[1], None).await;
+        let drained = wait_for_scratch(&router, 0, 0).await;
+        (both, one, after_retry, drained)
+    })
+    .await
+    .expect("scratch handoff must complete before the held Write deadlines");
+    drop(client);
+    drop(channel);
+
+    let mut verified_direct_owners = 0;
+    for owner in &owners {
+        let channel = connect(owner.ready.address).await;
+        let pin = owner_pin(channel.clone(), None).await;
+        for digest in &digests[..2] {
+            check_presence(channel.clone(), Some(&pin), digest, false).await;
+        }
+        let mut direct = Streams::new(channel).max_decoding_message_size(READ_FRAME + 16);
+        check_status(
+            &mut direct,
+            Some(&pin),
+            &uploads[2],
+            Some(digests[2].size_bytes),
+        )
+        .await;
+        read_exact(&mut direct, Some(&pin), &blobs[2], 0, 0, sizes[2]).await;
+        verified_direct_owners += 1;
+    }
+    stop(router.service);
+    owners.into_iter().for_each(stop);
+    println!(
+        "{}",
+        json!({
+            "schema": "forge-large-cluster-upload-overlap-v1",
+            "declared_bytes_with_both_held": sizes[0] + sizes[1],
+            "router_pid": router.pid,
+            "idle": idle.json(), "both_held": both.json(),
+            "first_cancelled": one.json(), "retry_acknowledged": after_retry.json(),
+            "drained": drained.json(),
+            "acknowledged_bytes": sizes[2], "verified_direct_owners": verified_direct_owners,
+        })
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
