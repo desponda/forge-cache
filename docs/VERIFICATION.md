@@ -952,8 +952,9 @@ Use the debug profile for the durable reclaim checkpoint. The
 [one-page](RECLAIM.md#verify-the-fixture) and [batch](RECLAIM_BATCH.md#verify-the-fixture)
 fixtures check cursor scope, replica verification, capacity and lock refusals,
 and exact copies after partial commits and report failures. The
-[interrupted retry guide](RECLAIM_RESUME.md) retains the separate Node check for
-empty stdout after the killed process exits. The [repair status fixture](REPAIR_STATUS.md#verification)
+[interrupted retry test](RECLAIM_RESUME.md) requires empty stdout after reaping
+the killed command and verifies that both cursor retry paths preserve the same
+inventory. The [repair status fixture](REPAIR_STATUS.md#verification)
 covers command and restart behavior, [strict resumption](REPAIR_RESUMPTION.md) checks the durable
 queue and all replica bytes, and [repair fairness](REPAIR_FAIRNESS.md) preserves the blocked and
 control profiles with per-owner read accounting.

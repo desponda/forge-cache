@@ -62,8 +62,8 @@ flow control. [Protocol fixture parity](WIRE_CONTRACT.md#native-protocol-fixture
 The [reclaim and repair process suites](VERIFICATION.md#reclaim-and-repair-contracts)
 run in Linux service CI. They check real subprocess failures, durable partial
 removals, direct replica reads, repair queue accounting and recovery across shard
-groups. The separate Node [interrupted reclaim driver](RECLAIM_RESUME.md)
-still verifies the captured report after the killed child exits.
+groups. The [interrupted reclaim test](RECLAIM_RESUME.md) checks the final
+drained stdout after reaping and records both retry paths as JSON.
 
 ## Migration inventory
 
