@@ -71,6 +71,7 @@ enum Fault {
     #[default]
     None,
     Concurrent(Vec<Put>),
+    OtherCluster,
     RewriteConfig {
         lease: i64,
     },
@@ -189,6 +190,12 @@ impl Ledger {
                     self.write(replacement);
                     Fault::None
                 }
+                Fault::OtherCluster => {
+                    // A new endpoint can have precisely the same revisions.
+                    // Only its pinned voter and owner identities differ.
+                    self.rows.get_mut(CONFIG).unwrap().value = b"other cluster".to_vec();
+                    Fault::OtherCluster
+                }
                 Fault::RewriteConfig { lease } => {
                     self.rewrite_config(lease);
                     Fault::None
@@ -236,7 +243,11 @@ impl Ledger {
         }
         Ok(TxnReply {
             header: Some(Header {
-                cluster: CLUSTER,
+                cluster: if matches!(fault, Fault::OtherCluster) {
+                    CLUSTER + 1
+                } else {
+                    CLUSTER
+                },
                 member: VOTERS[index],
                 revision: self.revision,
                 term: 1,
@@ -380,6 +391,19 @@ const ACTION: Key = [3; 32];
 
 fn object(blob: Blob) -> Vec<u8> {
     record::object_key(blob.0, blob.1)
+}
+
+#[tokio::test]
+async fn changing_clusters_at_equal_revisions_cannot_publish_before_the_reply_is_checked() {
+    let fixture = Fixture::start([0; 3]).await;
+    fixture.fault(Fault::OtherCluster);
+    fixture.catalog.publish(&[FIRST]).await.unwrap_err();
+    let ledger = fixture.ledger();
+    assert_eq!(ledger.rows[CONFIG].value, b"other cluster");
+    assert_eq!(ledger.calls.committed, 0);
+    assert_eq!(ledger.calls.writes, [1, 0, 0]);
+    assert!(!ledger.rows.contains_key(&object(FIRST)));
+    ledger.assert_accounting([0; 3]);
 }
 
 #[tokio::test]

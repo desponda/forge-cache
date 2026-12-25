@@ -43,8 +43,8 @@ fn distinct(keys: &[Blob]) -> Vec<Blob> {
 impl Catalog {
     async fn snapshot(&self, keys: &[Vec<u8>]) -> Result<Snapshot, Status> {
         // Bootstrap ties the exact configuration to the creation of usage
-        // in one transaction. Thereafter the immutable revision suffices,
-        // avoiding retransmission of the entire topology on every page.
+        // in one transaction. For reads, the pinned response identity
+        // and immutable revision suffice after that first snapshot.
         let origin = self.origin.get().copied();
         let mut ops = Vec::with_capacity(keys.len() + 2);
         ops.extend(keys.iter().map(|key| Op::get(key)));
@@ -102,6 +102,10 @@ impl Catalog {
         usage: Usage,
     ) -> Result<bool, Status> {
         let mut conditions = vec![
+            // Revision numbers can coincide across clusters. If an endpoint
+            // changes after the snapshot the reply identity check comes too
+            // late to prevent a mutation against a different topology.
+            Compare::value(CONFIG, &self.config),
             Compare::revision(CONFIG, snapshot.origin),
             Compare::revision(USAGE_KEY, snapshot.revision),
         ];
