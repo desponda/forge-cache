@@ -68,7 +68,10 @@ jobs:
         run: |
           cargo test --locked --manifest-path ../Cargo.toml --no-default-features
           cargo test --locked
-          cargo test --locked --offline --features guest-lab --bin forge-service --test guest_cli --example guest-load --example guest-k3s --example disk-reopen --example disk-deltas --example disk-receipts --example pressure-reopen --example guest-usage --example guest-summary --example guest-cost --example guest-cost-replay --example guest-expansion-cost
+          cargo test --locked --offline --features guest-lab --bin forge-service --test guest_cli --example guest-load --example guest-k3s --example disk-reopen --example disk-deltas --example disk-receipts --example pressure-reopen --example guest-usage --example guest-summary --example guest-cost --example guest-cost-replay --example guest-expansion-cost --example pod-traffic
+          sh ../../test/k3s/traffic/test-ledger.sh
+          sh ../../test/k3s/traffic/test-status.sh
+          sh ../../test/k3s/traffic/test-direct.sh
           cargo build --locked --offline --example disk-deltas --example guest-usage --example guest-cost --example guest-summary --example guest-cost-replay
           timeout -k 5 30 target/debug/examples/guest-cost-replay target/debug/examples/disk-deltas target/debug/examples/guest-usage target/debug/examples/guest-cost target/debug/examples/guest-summary
           cargo run --locked --offline --example guest-k3s-audit

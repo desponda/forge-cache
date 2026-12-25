@@ -7,14 +7,15 @@ from the [four-guest smoke fixture](../../../docs/K3S_REOPEN.md#four-guest-recov
 Use the same [owner](../owners.yaml) and [router](../router.yaml)
 manifests and keep the original directory layout when staging the
 scripts. Use a fresh default namespace and exclusive control of the
-lab. The driver talks only to the guest's K3s API on
-`https://127.0.0.1:6443` and the host-network router on
-`127.0.0.1:19000`. It needs no forwarded port.
+lab. The driver uses the guest's K3s API on `https://127.0.0.1:6443`,
+the host-network router on `127.0.0.1:19000` and the three private
+owner links for the direct audit. It needs no forwarded port.
 
 Build `forge-service`, `guest-load` and `guest-k3s` as in the smoke
 guide. Build the [foreground client](../../../native/service/examples/pod-traffic/README.md)
-with the same locked toolchain. Put `guest-k3s`, `pod-traffic` and GNU
-`timeout` on the control guest's PATH. The preloaded image must contain
+with the same locked toolchain. Put `guest-k3s`, `guest-load` built with
+`guest-lab`, `pod-traffic` and `timeout` with kill-after support
+on the control guest's PATH. The preloaded image must contain
 `forge-service` and `/usr/local/bin/guest-load`. The controller uses
 shell utilities already needed by the smoke lab and `awk` for compact
 receipt processing.
@@ -22,7 +23,7 @@ receipt processing.
 ```sh
 # In the disposable control guest, from the staged project root.
 # EVIDENCE is an absolute new directory under an existing writable parent.
-timeout -k 5s 480s sh test/k3s/traffic/run.sh "$EVIDENCE"
+timeout -k 5 345 sh test/k3s/traffic/run.sh "$EVIDENCE"
 ```
 
 Use the fixed fixture without running the 48-object smoke test first.
@@ -68,8 +69,11 @@ Keep raw logs private.
    that debt is unchanged and owner 3 is absent.
 5. Restore owner 3 on the original binding with a new pod UID and
    container ID and zero restarts. Require all three owners healthy and
-   debt zero. Verify the old ledger again and run another foreground cycle
-   from index 2048. Require an exact
+   debt zero. Verify the old ledger through the router. Then replay the
+   32 seeds and each contiguous acknowledged range on every owner using
+   [the direct audit](direct.sh). Confirm the same pod, container and
+   volume identities across each direct read. Run another foreground
+   cycle from index 2048. Require an exact
    read and write witness, a successful final audit, and full health
    with zero debt afterward. Recheck all four live pod and container
    identities against their respective baselines. These are status
@@ -82,18 +86,30 @@ by acknowledged `index,sha256` records. Separate health, debt,
 placement, binding, container status and readback receipts allow checks
 against the observed states. A failed or incomplete phase stops the trial.
 
-The traffic client stays active across the storage pod scale-down. It
-does not run through the deliberate router gap, so this drill measures
-readability after router replacement rather than request availability
-during that gap. Repair drain comes from the router's versioned debt report, and byte
-checks use its REAPI. An independent physical replica check requires
-a separate direct-owner audit. The guests share one physical failure domain.
+The traffic client stays active across storage pod scale-down. It stops
+before the planned router replacement. The cold check establishes
+readability after the gap. It cannot establish availability during it.
+The repair count probe retries only an empty response accompanied by
+the exact busy diagnostic, up to five attempts with 250 ms pauses.
+The first valid count is binding during the cold verification.
+
+The additional read-only `guest-load verify-owner PORT FIRST COUNT` mode
+requires the `guest-lab` build and runs on the control guest. It binds
+the source of each request to the paired address on the existing
+private link. Ports 19101, 19102 and 19103 select 192.0.2.2, 192.0.2.6
+and 192.0.2.10, respectively. The client regenerates every expected blob
+and validates the reply. Keep `direct.summary.json` alongside the
+per-owner receipts and claim observations. A successful live owner read
+cannot establish power-loss durability. The guests share one physical
+failure domain.
 
 ## Offline checks
 
 ```sh
 sh -n test/k3s/traffic/run.sh
 sh test/k3s/traffic/test-ledger.sh
+sh test/k3s/traffic/test-status.sh
+sh test/k3s/traffic/test-direct.sh
 ```
 
 The tests check the raw attempt-to-receipt sequence, rejected or missing
