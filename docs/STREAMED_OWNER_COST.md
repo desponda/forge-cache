@@ -70,8 +70,8 @@ case. The kernel was `7.3.9-0-virt`. Odd pairs ran candidate first and
 even pairs ran control first. Each arm ran `16+37` then `128`.
 All six guests exited zero and produced 24 complete case reports. For
 each case the driver required exact committed sizes, verified the
-262,181-byte range and full payload after SIGKILL and strict reopen,
-and checked the segment grew exactly once by the object length.
+262,181-byte range before SIGKILL, checked status and the full payload
+after strict reopen, and checked the segment grew exactly once by the object length.
 
 The staged executable hashes matched across all six pairs.
 
