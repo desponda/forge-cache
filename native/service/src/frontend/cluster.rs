@@ -69,6 +69,9 @@ struct Cluster {
     tolerate_one: bool,
     early_fallback: bool,
     local_verify: bool,
+    // Exactly one resident budget across owner channels and routing snapshots.
+    // Internal verification, repair and placement workers never consult it.
+    ram: Option<Arc<super::ram::Cache>>,
     proofs: Arc<ranges::Proofs>,
     waves: Option<Arc<wave::Waves>>,
     rotation: Arc<rotation::Rotation>,
@@ -248,6 +251,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         crate::require_existing_store()? || matches!(role, Role::Authority(None));
     let mut shutdown = crate::shutdown::Shutdown::install()?;
     for key in [
+        "FORGE_FRONTEND_METRICS_PORT",
         "FORGE_RETENTION",
         "FORGE_TRACK_OWNERS",
         "FORGE_SHARE_READS",
@@ -289,6 +293,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     let address = listener.local_addr()?;
     let root = Path::new(dir);
     let inventory = metrics_listener().await?;
+    let ram = super::ram::Cache::from_env(inventory.is_some())?;
     let metrics_port = inventory
         .as_ref()
         .map(TcpListener::local_addr)
@@ -435,6 +440,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         tolerate_one,
         early_fallback,
         local_verify,
+        ram,
         proofs: Arc::default(),
         waves,
         rotation: Arc::new(rotation::Rotation::new(peers.len())),
@@ -490,14 +496,13 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         let metrics_router = routes.clone();
         println!("{address} inventory={}", inventory.local_addr()?);
         tokio::spawn(super::metrics_http::serve(inventory, move |out| {
-            metrics_router
-                .snapshot()
+            let route = metrics_router.snapshot();
+            route
                 .cluster
                 .metrics
                 .as_ref()
                 .expect("configured inventory")
-                .render(out)
-                .map_err(|_| hyper::StatusCode::INTERNAL_SERVER_ERROR)
+                .render_with_ram(route.cluster.ram.as_deref(), out)
         }));
     } else {
         println!("{address}");
