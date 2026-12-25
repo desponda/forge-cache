@@ -6,6 +6,8 @@ mod router;
 #[cfg(test)]
 #[path = "quorum-guests/tests.rs"]
 mod tests;
+#[path = "quorum-guests/voter.rs"]
+mod voter;
 
 use serde_json::{Value, json};
 use std::{
@@ -90,82 +92,121 @@ fn lower_hex(byte: u8) -> bool {
     matches!(byte, b'0'..=b'9' | b'a'..=b'f')
 }
 
-fn node_log(text: &str, id: usize) -> Result<(&str, Vec<&str>)> {
+struct Node<'a> {
+    kernel: &'a str,
+    boot: &'a str,
+    events: Vec<&'a str>,
+}
+
+fn node_log(text: &str, id: usize) -> Result<Node<'_>> {
     let mut lines = text.lines();
+    let exit = lines.next_back().ok_or("missing final VM exit")?;
+    if exit != EXIT {
+        let fail = format!(
+            "VOTER_FAIL slot={} etcd did not exit after TERM",
+            id.saturating_sub(4)
+        );
+        if id >= 5 && lines.clone().any(|line| line == fail) {
+            return Err("voter timed out waiting for TERM and did not exit cleanly".into());
+        }
+        return Err("missing clean final VM exit".into());
+    }
+    let kernel = lines
+        .next()
+        .filter(|line| {
+            line.starts_with("Linux ")
+                && line.ends_with(" aarch64 Linux")
+                && line.len() <= 256
+                && line
+                    .bytes()
+                    .all(|byte| byte.is_ascii_graphic() || byte == b' ')
+        })
+        .ok_or("missing Linux ARM64 uname preamble")?;
     let prefix = format!("id={id} groups=2 boot=");
     let boot = lines
         .next()
         .and_then(|line| line.strip_prefix(&prefix))
         .filter(|candidate| boot_id(candidate))
-        .ok_or("missing or invalid first guest identity")?;
-    require(
-        lines.next_back() == Some(EXIT),
-        "missing clean final VM exit",
-    )?;
+        .ok_or("missing or invalid guest identity after uname")?;
+    for expected in layout(id) {
+        require(
+            lines.next().map(str::trim_start) == Some(expected),
+            "unexpected guest IPv4 layout",
+        )?;
+    }
     let mut events = Vec::new();
     for line in lines {
+        let trimmed = line.trim_start();
         require(
-            !line.starts_with("id=") && !line.starts_with("FORGE_VM_EXIT"),
+            !trimmed.starts_with("id=") && !trimmed.starts_with("FORGE_VM_EXIT"),
             "duplicate guest identity or earlier VM exit",
         )?;
-        if line.starts_with('{')
+        require(
+            !trimmed.starts_with("Linux ") && !trimmed.starts_with("inet "),
+            "duplicate uname or extra IPv4 address",
+        )?;
+        if trimmed.starts_with('{')
             || ["ROUTER_", "VOTER_", "OWNER_", "REQUEST_", "CONFIG_SHA256"]
                 .iter()
-                .any(|prefix| line.starts_with(prefix))
+                .any(|prefix| trimmed.starts_with(prefix))
         {
+            require(trimmed == line, "unexpected indentation in guest evidence")?;
             events.push(line);
         }
     }
-    Ok((boot, events))
+    Ok(Node {
+        kernel,
+        boot,
+        events,
+    })
 }
 
-fn role(events: &[&str], phase: Phase, id: usize) -> Result<Option<String>> {
-    if id <= 4 {
-        let slot = id - 1;
-        let mut events = events;
-        let ready = format!("OWNER_READY slot={slot}");
-        events = events
-            .strip_prefix(&[ready.as_str()])
-            .ok_or("missing owner readiness")?;
-        if phase.fresh() && slot == 3 {
-            events = events
-                .strip_prefix(&["OWNER_STOPPED slot=3", "OWNER_REJOINED slot=3"])
-                .ok_or("missing owner loss and recovery")?;
-        }
-        let [original, refused, complete] = events else {
-            return Err("expected two direct owner checks and completion".into());
-        };
-        let pin = router::owner_audit(original, 0)?;
-        if slot == 3 {
-            router::probe(&mut [*refused].iter(), "missing", 19_090, 1 << 31, 24)?;
-        } else {
-            require(
-                router::owner_audit(refused, 1 << 31)? == pin,
-                "owner pin changed between direct checks",
-            )?;
-        }
-        require(
-            *complete == format!("OWNER_COMPLETE slot={slot}"),
-            "missing owner completion",
-        )?;
-        return Ok(Some(pin));
-    }
+fn layout(id: usize) -> impl Iterator<Item = &'static str> {
+    const LINKS: [&[&str]; 7] = [
+        &[
+            "inet 192.0.2.1/30 scope global eth0",
+            "inet 192.0.2.5/30 scope global eth0",
+            "inet 192.0.2.9/30 scope global eth0",
+            "inet 198.51.100.1/24 scope global eth1",
+        ],
+        &["inet 192.0.2.2/30 scope global eth0"],
+        &["inet 192.0.2.6/30 scope global eth0"],
+        &["inet 192.0.2.10/30 scope global eth0"],
+        &["inet 198.51.100.2/24 scope global eth0"],
+        &["inet 198.51.100.3/24 scope global eth0"],
+        &["inet 198.51.100.4/24 scope global eth0"],
+    ];
+    std::iter::once("inet 127.0.0.1/8 scope host lo").chain(LINKS[id - 1].iter().copied())
+}
 
-    let slot = id - 4;
-    let mut expected = vec![format!("VOTER_READY slot={slot}")];
-    if phase.fresh() && slot < 3 {
-        expected.push(format!("VOTER_DOWN slot={slot}"));
-        expected.push(format!("VOTER_REJOINED slot={slot}"));
+fn owner(events: &[&str], phase: Phase, slot: usize) -> Result<String> {
+    let mut events = events;
+    let ready = format!("OWNER_READY slot={slot}");
+    events = events
+        .strip_prefix(&[ready.as_str()])
+        .ok_or("missing owner readiness")?;
+    if phase.fresh() && slot == 3 {
+        events = events
+            .strip_prefix(&["OWNER_STOPPED slot=3", "OWNER_REJOINED slot=3"])
+            .ok_or("missing owner loss and recovery")?;
     }
-    expected.push(format!("VOTER_FINISHED slot={slot}"));
+    let [original, refused, complete] = events else {
+        return Err("expected two direct owner checks and completion".into());
+    };
+    let pin = router::owner_audit(original, 0)?;
+    if slot == 3 {
+        router::probe(&mut [*refused].iter(), "missing", 19_090, 1 << 31, 24)?;
+    } else {
+        require(
+            router::owner_audit(refused, 1 << 31)? == pin,
+            "owner pin changed between direct checks",
+        )?;
+    }
     require(
-        events
-            .iter()
-            .copied()
-            .eq(expected.iter().map(String::as_str)),
-        "unexpected voter transition",
+        *complete == format!("OWNER_COMPLETE slot={slot}"),
+        "missing owner completion",
     )?;
-    Ok(None)
+    Ok(pin)
 }
 
 fn counter(field: &str, prefix: &str) -> Result<u64> {
@@ -202,39 +243,64 @@ struct PhaseReceipt {
     audit: router::Audit,
     lan: [Value; 2],
     owners: Vec<String>,
+    voter_exits: Vec<Value>,
+    kernel: String,
 }
 
 fn phase(root: &Path, phase: Phase, boots: &mut BTreeSet<String>) -> Result<PhaseReceipt> {
     let directory = root.join(phase.name());
-    let mut receipt = None;
-    let mut owners = Vec::with_capacity(3);
-    for id in 1..=7 {
-        let path = directory.join(format!("node{id}.log"));
-        let mut inspect = || -> Result<()> {
-            let text = read_log(&path)?;
-            let (boot, events) = node_log(&text, id)?;
-            require(
-                boots.insert(boot.to_owned()),
-                "boot is reused across guests or phases",
-            )?;
-            if id == 1 {
-                receipt = Some(router::check(&events, phase)?);
-            } else if let Some(pin) = role(&events, phase, id)? {
-                require(!owners.contains(&pin), "duplicate direct owner pin")?;
-                owners.push(pin);
-            }
-            Ok(())
-        };
-        inspect().map_err(|error| format!("{}: {error}", path.display()))?;
+    let paths =
+        std::array::from_fn::<_, 7, _>(|index| directory.join(format!("node{}.log", index + 1)));
+    let logs = paths
+        .iter()
+        .map(|path| read_log(path).map_err(|error| format!("{}: {error}", path.display())))
+        .collect::<Result<Vec<_>>>()?;
+    // Verify every process envelope before interpreting role-specific receipts.
+    let nodes = logs
+        .iter()
+        .zip(&paths)
+        .enumerate()
+        .map(|(index, (text, path))| {
+            node_log(text, index + 1).map_err(|error| format!("{}: {error}", path.display()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let kernel = nodes[0].kernel;
+    for node in &nodes {
+        require(
+            node.kernel == kernel,
+            "kernel identity differs across guests",
+        )?;
+        require(
+            boots.insert(node.boot.to_owned()),
+            "boot is reused across guests or phases",
+        )?;
     }
+
+    let audit = router::check(&nodes[0].events, phase)
+        .map_err(|error| format!("{}: {error}", paths[0].display()))?;
+    let mut owners = Vec::with_capacity(3);
+    let mut voter_exits = Vec::with_capacity(5);
+    for slot in 1..=3 {
+        let pin = owner(&nodes[slot].events, phase, slot)
+            .map_err(|error| format!("{}: {error}", paths[slot].display()))?;
+        require(!owners.contains(&pin), "duplicate direct owner pin")?;
+        owners.push(pin);
+        voter_exits.extend(
+            voter::check(&nodes[slot + 3].events, phase, slot)
+                .map_err(|error| format!("{}: {error}", paths[slot + 3].display()))?,
+        );
+    }
+
     let host = directory.join("host.log");
     let network = read_log(&host)
         .and_then(|text| lan(&text))
         .map_err(|error| format!("{}: {error}", host.display()))?;
     Ok(PhaseReceipt {
-        audit: receipt.expect("checked router node"),
+        audit,
         lan: network,
         owners,
+        voter_exits,
+        kernel: kernel.to_owned(),
     })
 }
 
@@ -243,12 +309,16 @@ fn check(root: &Path) -> Result<Value> {
     let fresh = phase(root, Phase::Fresh, &mut boots)?;
     let reopen = phase(root, Phase::Reopen, &mut boots)?;
     require(
+        fresh.kernel == reopen.kernel,
+        "kernel identity changed on reopen",
+    )?;
+    require(
         fresh.audit.config == reopen.audit.config,
         "configuration fingerprint changed on reopen",
     )?;
     require(
-        reopen.audit.revision >= fresh.audit.revision,
-        "catalog revision regressed on reopen",
+        reopen.audit.revision == fresh.audit.revision,
+        "catalog revision changed before the reopen race",
     )?;
     require(
         fresh.owners == reopen.owners,
@@ -257,9 +327,17 @@ fn check(root: &Path) -> Result<Value> {
     Ok(json!({
         "schema": "forge-quorum-guests-v1",
         "unique_boots": boots.len(),
+        "kernel": reopen.kernel,
         "config_sha256": reopen.audit.config,
-        "fresh": {"catalog_revision": fresh.audit.revision, "lan": fresh.lan},
-        "reopen": {"catalog_revision_before_race": reopen.audit.revision, "lan": reopen.lan},
+        "fresh": {
+            "catalog_revision": fresh.audit.revision, "lan": fresh.lan, "voter_exits": fresh.voter_exits,
+        },
+        "reopen": {
+            "catalog_revision_before_race": reopen.audit.revision,
+            "lan": reopen.lan,
+            "voter_exits": reopen.voter_exits,
+            "race": reopen.audit.race,
+        },
         "committed_records_before_race": 24,
         "reopen_race_rounds": 8,
         "direct_owner_probe_receipts": 12,
