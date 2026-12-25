@@ -206,8 +206,12 @@ transfer configuration at the limits described below.
   replays and destination readbacks.
   One other scratch-backed operation can overlap if it acquires the
   remaining slot. Foreground reads and uploads compete for that slot.
-  Two foreground files can exhaust scratch before the walker starts
-  a fetch. A scratch refusal, transfer timeout or missing owner can stop
+  The walker waits up to two seconds for scratch within the peer deadline.
+  During the first 50 ms it leaves the last free slot to foreground work.
+  It may then borrow that slot. It never takes two reservations at once,
+  and waiting for scratch holds no remote read channel. Foreground requests
+  still receive an immediate refusal if all scratch is occupied.
+  A scratch refusal, transfer timeout or missing owner can stop
   growth. After confirming the committed generation, reduce simultaneous
   large transfers before retrying.
 - A large read reserves scratch before dispatch to a pinned owner.

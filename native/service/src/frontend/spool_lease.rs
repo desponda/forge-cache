@@ -42,7 +42,6 @@ pub(crate) struct SpoolLease {
 pub(crate) struct SpoolWriter {
     file: File,
     reservation: Reservation,
-    len: u64,
     written: u64,
     hash: Sha256,
     block: Sha256,
@@ -191,7 +190,6 @@ impl Reservation {
         Ok(SpoolWriter {
             file,
             reservation: self,
-            len,
             written: 0,
             hash: Sha256::new(),
             block: Sha256::new(),
@@ -209,7 +207,7 @@ impl SpoolWriter {
         }
         let end = offset
             .checked_add(bytes.len() as u64)
-            .filter(|&end| end <= self.len)
+            .filter(|&end| end <= self.reservation.bytes)
             .ok_or_else(|| invalid("spool exceeds declared length"))?;
         self.file.write_all(bytes)?;
         self.hash.update(bytes);
@@ -221,7 +219,7 @@ impl SpoolWriter {
             let (part, tail) = rest.split_at(rest.len().min(remaining));
             self.block.update(part);
             self.written += part.len() as u64;
-            if part.len() == remaining || self.written == self.len {
+            if part.len() == remaining || self.written == self.reservation.bytes {
                 self.proofs.push(self.block.finalize_reset().into());
             }
             rest = tail;
@@ -233,7 +231,7 @@ impl SpoolWriter {
     /// Seal only an exact-length file and return an Arc owner for replay readers. The directory lease follows
     /// that Arc until the final reader is dropped.
     pub(crate) fn seal(self, expected: [u8; 32]) -> io::Result<Arc<SpoolFile>> {
-        if self.written != self.len {
+        if self.written != self.reservation.bytes {
             return Err(invalid("spool shorter than declared length"));
         }
         if <[u8; 32]>::from(self.hash.clone().finalize()) != expected {
@@ -241,23 +239,20 @@ impl SpoolWriter {
         }
         let reader = read_only(&self.file)?;
         let actual_len = reader.metadata()?.len();
-        if actual_len != self.len {
+        if actual_len != self.reservation.bytes {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 "spool length changed before sealing",
             ));
         }
         let Self {
-            file,
-            reservation,
-            len,
-            ..
+            file, reservation, ..
         } = self;
         drop(file);
         Ok(Arc::new(SpoolFile {
             file: reader,
+            len: reservation.bytes,
             _reservation: reservation,
-            len,
             proofs: self.proofs,
         }))
     }

@@ -505,6 +505,7 @@ impl Cluster {
                 lease,
                 transfer.clone(),
                 deadline,
+                replay_fetch::Purpose::Foreground,
             )
             .await
             {

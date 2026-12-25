@@ -115,6 +115,11 @@ fn seal_error(error: io::Error) -> Status {
     scratch_error(error)
 }
 
+pub(in crate::frontend::cluster) enum Purpose {
+    Foreground,
+    Growth,
+}
+
 pub(in crate::frontend::cluster) async fn fetch(
     peer: &Frontend,
     key: [u8; 32],
@@ -122,6 +127,7 @@ pub(in crate::frontend::cluster) async fn fetch(
     lease: &SpoolLease,
     transfer: Arc<OwnedSemaphorePermit>,
     until: Instant,
+    purpose: Purpose,
 ) -> Result<Arc<SpoolFile>, Status> {
     if peer.replica.is_none() {
         return Err(Status::failed_precondition(
@@ -133,7 +139,15 @@ pub(in crate::frontend::cluster) async fn fetch(
             "spooled read exceeds the object limit",
         ));
     }
-    let reservation = lease.reserve(size).map_err(scratch_error)?;
+    // A background copy may wait for scratch, but never hold an owner
+    // channel or extend the transfer deadline to do so.
+    let reservation = match purpose {
+        Purpose::Foreground => lease.reserve(size),
+        Purpose::Growth => tokio::time::timeout_at(until, lease.reserve_background(size))
+            .await
+            .map_err(|_| scratch_timeout())?,
+    }
+    .map_err(scratch_error)?;
     let channel = peer.request_channel(&peer.read_bodies, "owner read queue full")?;
     let mut client = ByteStreamClient::new(channel)
         .max_encoding_message_size(256)

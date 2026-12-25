@@ -25,9 +25,9 @@ Each digest maps to one triple. The authority keeps the action index locally.
    acknowledgements. Startup checks every owner in a fresh placement.
 
    ```sh
-   FORGE_LARGE_BLOBS=1 forge-service "$OWNER1" 19101
-   FORGE_LARGE_BLOBS=1 forge-service "$OWNER2" 19102
-   FORGE_LARGE_BLOBS=1 forge-service "$OWNER3" 19103
+   FORGE_LARGE_BLOBS=1 FORGE_LARGE_INVENTORY=1 forge-service "$OWNER1" 19101
+   FORGE_LARGE_BLOBS=1 FORGE_LARGE_INVENTORY=1 forge-service "$OWNER2" 19102
+   FORGE_LARGE_BLOBS=1 FORGE_LARGE_INVENTORY=1 forge-service "$OWNER3" 19103
    FORGE_CLUSTER_SPOOL_DIR="$SPOOL" FORGE_MIRROR_ACKS=3 \
      forge-service cluster "$ACTIONS" 19000 19101,19102,19103
    ```
@@ -86,8 +86,10 @@ check the mounted filesystem, space, inodes, and permissions. A scratch
 error ends the read even when another owner is available.
 
 After an interrupted upload, some or all owners may already have committed
-the bytes. Restore the original triple and call `QueryWriteStatus` with
-the original `uploads/<id>/blobs/<sha256>/<size>` resource. If completion is
+the bytes. Restore the owners required by the current placement. During
+a live append a moving digest requires the old and pending triples. After
+cutover the newly assigned triple serves it. Call `QueryWriteStatus`
+through the authority with the original `uploads/<id>/blobs/<sha256>/<size>` resource. If completion is
 absent, replay the same immutable payload from offset zero. For an
 interrupted read, discard the incomplete response and issue a fresh read.
 

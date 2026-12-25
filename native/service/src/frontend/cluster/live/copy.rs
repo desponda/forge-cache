@@ -433,6 +433,7 @@ async fn copy_large(
             lease,
             transfer.clone(),
             Instant::now() + stream::payload_peer_timeout(size),
+            stream::replay_fetch::Purpose::Growth,
         )
         .await
         {
