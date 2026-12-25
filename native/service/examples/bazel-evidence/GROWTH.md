@@ -41,7 +41,7 @@ cargo test --offline --locked --manifest-path native/service/Cargo.toml --exampl
 ```
 
 The tests use literal action evidence and synthetic metrics and inventory
-pages. They exercise the validation cases from
-[`test_growth.py`](../../../../test/bazel/test_growth.py). The
-[existing Bazel growth replay](../../../../docs/BAZEL_GROWTH.md) still
-provides the Linux wire and lifecycle verification.
+pages. The earlier `test/bazel/test_growth.py` is available in checkout
+`7372f1d`. The [live Bazel growth replay](../../../../docs/BAZEL_GROWTH.md)
+uses `bazel-evidence run SERVICE BAZEL --weighted-growth` for the Linux
+wire and lifecycle checks.

@@ -271,7 +271,22 @@ See [Bazel smoke](#bazel-smoke) for the 5 MiB cold, warm and edited fixture agai
 
 ### Parallel Bazel action reuse
 
-Run `python3 test/bazel/check.py native/service/target/release/forge-service` with Bazel 7.6.1 on PATH on Linux. Use `--jobs=1` for the serialized control. The default uses three jobs. The fixture starts a fresh server, ignores Bazel configuration files, uses a new output base for every build and requests all output bytes. No disk cache is configured. Run without Python optimization so assertions remain enabled.
+Run the [Rust Bazel replay](../native/service/examples/bazel-evidence/README.md#live-replay)
+from the repository root on Linux. Set `BAZEL` to the installed standalone
+Bazel 7.6.1 binary and restrict the test environment to loopback.
+
+```sh
+cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+  --bin forge-service --example bazel-evidence
+native/service/target/release/examples/bazel-evidence run \
+  native/service/target/release/forge-service "$BAZEL"
+```
+
+Pass `--jobs=1` for the serialized control. The default uses three jobs.
+The fixture starts a fresh server, ignores Bazel configuration files, uses
+a new output base for every build, and requests all output bytes through
+the remote cache. The historical Python replay remains in checkout
+`7372f1d`.
 
 The test checks execution logs and output bytes for three bundles. Two share an input. A separate output group adds three byte-count files. Expect zero of three remote hits cold, three of three warm, three of six on first requesting the group and six of six on repetition. Editing a leaf permits four of six hits. Editing the shared input permits two of six. A successful Bazel exit alone can hide failed uploads. Check the per-action results.
 
@@ -792,11 +807,15 @@ cargo test --offline --locked --manifest-path native/service/Cargo.toml --test c
 
 The two-shard wire test checks response order, duplicate and invalid items, cross-shard actions, exact placement on all six owners, and full and ranged ByteStream reads, including a range that ends at EOF. During an outage it requires verified reads, refusal of full-replica checks and writes, and preservation of the previous action result after a failed update. After the missing owner returns, a partial write stays readable and `FindMissingBlobs` lists it until an immutable retry succeeds. The test restarts owners on their original ports and corrupts stopped disposable replicas one at a time. It requires fallback while a healthy copy remains, refusal to repair corrupt copies, and zero data frames when every copy is damaged. [Assertion map](../native/service/tests/cluster_contract/README.md)
 
-For the separate Bazel replay, use Bazel 7.6.1 and build the service binary. The replay uses separate output bases for cold, warm, output group and edited-input builds.
+For the separate Bazel replay, set `BAZEL` to the installed standalone
+Bazel 7.6.1 binary on Linux. The replay uses separate output bases for
+cold, warm, output group and edited-input builds.
 
 ```sh
-cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin forge-service
-python3 test/bazel/check.py native/service/target/debug/forge-service --cluster
+cargo build --offline --locked --manifest-path native/service/Cargo.toml \
+  --bin forge-service --example bazel-evidence
+native/service/target/debug/examples/bazel-evidence run \
+  native/service/target/debug/forge-service "$BAZEL" --cluster
 ```
 
 For manual recovery of a known missing immutable blob on the [static layout](decisions/0007-sharded-mirrors.md), keep all owners running and use the existing action directory, exact lowercase SHA-256 and decimal size.
@@ -806,6 +825,10 @@ For manual recovery of a known missing immutable blob on the [static layout](dec
 The count reports verified repairs. A second run on three healthy copies prints `repaired=0`. The tool checks the placement file independently. Investigate a mismatched layout, unavailable peer or corrupt payload before repeating. Never remove the placement file to force a new layout.
 
 ### Replacing a mirror
+
+Run the [Bazel mirror replacement replay](BAZEL_REBUILD.md) for a client
+check during recovery. It includes a warm build with the replacement as
+the only available owner of the affected shard.
 
 The static cluster contract checks first boot with a missing owner, duplicate identities, re-enrollment refusal, live locks, wrong sources and rejection of both an unrecognized volume and the retired volume at the original port. The replacement must recover distinct partial writes from both survivors. Other Rust tests cover identity commit faults, membership sync failures on either side of rename, corrupt input, pagination and insufficient destination capacity. [Run the static cluster tests](#sharded-mirrors)
 
@@ -952,14 +975,16 @@ Use the [planning report](GROWTH_PLANNING.md) before starting a transfer. Check 
 
 The static cluster contract distinguishes bytes on two surviving owners from a completed upload with durable repair debt. It checks degraded CAS and ByteStream writes, action publication, status and presence, refusal after a second outage, and verified reads from the single survivor. It kills the router before the missing member rejoins and verifies all acknowledged bytes directly on that owner before issuing another routed request. The rotation test checks two complete cycles of owner selections for both unary and stream reads, with exactly one owner serving each healthy request. The broader repair tests cover 65,536 repair entries, atomic overflow refusal, deduplication, checksums, failed sync and reopen. [Run the static cluster tests](#sharded-mirrors) [Two-ack recovery](decisions/0009-rolling-restarts.md)
 
-Run the separate replays from the repository root on Linux. Build the Rust rolling and mirror drivers with cached Cargo dependencies. The Bazel replay uses Bazel and Python.
+Run the separate replays from the repository root on Linux with cached
+Cargo dependencies. For the Bazel replay, set `BAZEL` to the installed
+standalone Bazel 7.6.1 binary and restrict the test environment to loopback.
 
     cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
-      --bin forge-service --example rolling-replay --example replica-reads
+      --bin forge-service --example rolling-replay --example replica-reads --example bazel-evidence
     service=native/service/target/release/forge-service
     native/service/target/release/examples/rolling-replay rolling "$service" "$service"
     native/service/target/release/examples/replica-reads mirror "$service" > mirror.jsonl
-    python3 test/bazel/check.py "$service" --rolling-restart
+    native/service/target/release/examples/bazel-evidence run "$service" "$BAZEL" --rolling-restart
 
 The two service paths select the strict and two-ack binaries in that order. For strict mode alone, run `native/service/target/release/examples/rolling-replay rolling --strict-only "$service"`. The Rust tonic client emits `forge-rolling-load-v1` rows with `driver: "rust"` and `node: null`. Use matching drivers when comparing timing samples.
 
@@ -1107,7 +1132,7 @@ Run `python3 scripts/check-service-image.py --self-test` for offline image harne
 
 ## Workload suite
 
-Reproduce the [cluster and frontend trials](CLUSTER_LOAD.md) with the release executable. The [RAM wire suite](RAM_ADMISSION_TESTS.md) checks the first-hit and second-hit owner-call counts. Run `python3 -m unittest discover -s test/bazel -p 'test_*.py'` for offline checks and follow [Bazel weighted growth](BAZEL_GROWTH.md) for the live replay.
+Reproduce the [cluster and frontend trials](CLUSTER_LOAD.md) with the release executable. The [RAM wire suite](RAM_ADMISSION_TESTS.md) checks the first-hit and second-hit owner-call counts. Run the [Rust Bazel offline tests](../native/service/examples/bazel-evidence/README.md#offline-tests) and follow [Bazel weighted growth](BAZEL_GROWTH.md) for the live replay.
 
 Run the native lifecycle replays from the repository root on Linux with cached Cargo dependencies. Use a private `TMPDIR` on the filesystem under test and run each workload separately.
 

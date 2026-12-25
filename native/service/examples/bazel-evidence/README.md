@@ -1,7 +1,6 @@
 # Bazel action and output evidence
 
-`bazel-evidence` checks the three-bundle fixture used by
-[`test/bazel/check.py`](../../../../test/bazel/check.py). It reads Bazel's
+`bazel-evidence` checks the three-bundle fixture. It reads Bazel's
 concatenated JSON execution log and requires one action record per requested
 artifact. The expected misses are explicit filenames. Every other requested
 action must report a remote cache hit. Each output is compared byte for byte
@@ -47,14 +46,27 @@ native/service/target/debug/examples/bazel-evidence run \
   native/service/target/debug/forge-service "$BAZEL"
 ```
 
-Pass `--jobs=1` for the serialized control. The default uses three jobs.
-The runner checks the Bazel version before starting a fresh Forge owner
-on `127.0.0.1` with an ephemeral port. It uses a private, mode-0700 scratch
-directory for the owner store, fixture, Bazel home, temporary files, user
-root, and all output bases. The runner provides a clean child environment,
+Pass `--jobs=1` for the serialized control. Pass `--jobs=3` to select the
+default three-job run explicitly.
+Select at most one mode in addition to the optional jobs flag.
+
+| Mode | Scenario |
+| --- | --- |
+| Default | A single owner serves all builds. |
+| `--cluster` | Two triples serve builds through a strict three-ack router. |
+| `--rolling-restart` | A two-ack router serves warm builds and an edit while one owner in each triple is stopped. The fixture reopens both owners on their original ports. |
+| `--weighted-growth` | An offline append adds a weight-two triple. Builds exercise the moved outputs during an owner outage, then check the returning owner's inventory. [Weighted growth guide](../../../../docs/BAZEL_GROWTH.md) |
+| `--rebuild` | A strict cluster replaces a failed mirror. The fixture checks the old and new owner pins and materializes cached outputs with the replacement as the affected group's only live owner. [Rebuild guide](../../../../docs/BAZEL_REBUILD.md) |
+
+The runner checks the Bazel version before starting Forge services on
+`127.0.0.1`. It uses a private, mode-0700 scratch directory for the stores,
+fixture, Bazel home, temporary files, user root and all output bases. The
+runner provides a clean child environment,
 disables Bazel configuration files and repository downloads, uses batch
 mode and caps the Bazel JVM heap at 512 MiB. The host supplies network
 isolation.
+
+The default single-owner replay expects the following results.
 
 | Phase | Remote hits | Local executions |
 | --- | ---: | ---: |
@@ -71,10 +83,12 @@ digests. The version check and owner startup each have a 10-second deadline.
 Each build has a 90-second deadline, with a 5-second reap allowance on
 forced shutdown. Diagnostics are polled for growth beyond 1 MiB and failures
 include up to the last 4 KiB of relevant output. These limits allow writes
-between polls. The runner stops the owner and removes its scratch tree on
+between polls. The runner checks service shutdown and removes its scratch tree on
 success or a reported failure. Forced termination of the runner itself can
 leave scratch files behind.
 
-Use the existing Python replay for distributed outage, inventory, and repair
-checks. Compare the live single-owner result with the Python fixture before
-changing the CI replay.
+These synthetic scenarios share a single physical host and small corpus. The
+weighted-growth inventory witness covers committed metadata for the edited
+outputs on the returning replica. Independent host loss, power loss and
+sustained recovery costs require separate trials. The earlier Python check,
+rebuild and unit fixtures are available in checkout `7372f1d`.

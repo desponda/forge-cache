@@ -1,10 +1,14 @@
 # Bazel recovery after mirror replacement
 
-From the repository root on Linux with Python 3 and Bazel 7.6.1 on PATH, build the locked release and run the fixture.
+From the repository root on Linux, use cached Cargo dependencies and an
+installed standalone Bazel 7.6.1 binary. Set `BAZEL` to its path and
+restrict the test environment to loopback.
 
 ```sh
-cargo build --locked --release --manifest-path native/service/Cargo.toml
-python3 test/bazel/rebuild.py native/service/target/release/forge-service
+cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+  --bin forge-service --example bazel-evidence
+native/service/target/release/examples/bazel-evidence run \
+  native/service/target/release/forge-service "$BAZEL" --rebuild
 ```
 
 The fixture uses synthetic sources, loopback listeners and temporary stores. It starts two shards with three owners each. The router requires three write acknowledgements. Each Bazel phase uses a fresh output base, ignores rc files, downloads all outputs and checks their bytes and per-action execution logs. The two outputs per app are a bundle and its byte count. Use `--jobs=1` for the serialized configuration.
@@ -27,7 +31,12 @@ To force the rebuilt copies to serve traffic, the fixture takes both original su
 Run the offline regression suite without Bazel or a Forge binary.
 
 ```sh
-python3 -m unittest discover -s test/bazel -p 'test_rebuild.py' -v
+cargo test --offline --locked --manifest-path native/service/Cargo.toml --example bazel-evidence
 ```
 
-The offline suite uses disposable child processes and simulated Bazel and operator commands. The real fixture checks single-host recovery of a small, known corpus. It does not measure rebuild duration or establish recovery after power loss, multi-host loss or loss of the action store.
+The offline suite uses disposable child processes and synthetic build,
+placement and health evidence. The historical Python replay
+(`test/bazel/rebuild.py` in checkout `7372f1d`) and the Rust replay both
+cover single-host recovery of a small, known corpus. Rebuild duration and
+recovery after power loss, multi-host loss or loss of the action store
+require separate trials.
