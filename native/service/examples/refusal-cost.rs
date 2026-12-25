@@ -1,7 +1,8 @@
 //! Run on Linux with procfs mounted and a private, local TMPDIR.
 //! cargo run --offline --locked --release --manifest-path native/service/Cargo.toml --example refusal-cost
 //!
-//! Six 2.5-second windows measure synchronous singleton puts. Setup, warmup,
+//! The default pin profile uses six 2.5-second windows. Pass `-- depth` for
+//! a single four-candidate ownership window. Setup, warmup,
 //! integrity checks and reopening are outside the windows. CPU time is the
 //! calling thread's scheduler runtime from /proc/thread-self/schedstat.
 //! One resident and its pin fill the object, part and byte quotas. The resident
@@ -96,41 +97,29 @@ fn thread_cpu_ns() -> io::Result<u64> {
 }
 
 fn measure(
-    store: &mut Store,
-    tracked: bool,
-    resident: Key,
     input: &Input<'_>,
+    config: Measurement,
+    mut submit: impl FnMut(&mut u64) -> io::Result<Placement>,
 ) -> io::Result<serde_json::Value> {
-    let eligible = input.data.len() <= REPLACEMENT_LIMIT;
-    let unsupported = eligible && !tracked;
-    let expected = if unsupported {
-        Err(ErrorKind::Unsupported)
-    } else {
-        Ok(Placement::Full)
-    };
-    let mut submit = |offers: &mut u64| {
-        let candidates = std::iter::once_with(|| {
-            *offers += 1;
-            resident
-        });
-        let outcome = store.put_with_coalescing(input.key, input.data, candidates);
+    let mut check = |offers: &mut u64| {
         assert_eq!(
-            outcome.map_err(|error| error.kind()),
-            expected,
-            "{} with tracked={tracked}",
-            input.name
+            submit(offers).map_err(|error| error.kind()),
+            config.expected,
+            "{} with tracking={}",
+            input.name,
+            config.tracking,
         );
     };
     let mut warmup_offers = 0;
-    submit(&mut warmup_offers);
-    assert_eq!(warmup_offers, u64::from(eligible && tracked));
+    check(&mut warmup_offers);
+    assert_eq!(warmup_offers, config.offers_per_attempt);
 
     let mut attempts = 0;
     let mut offers = 0;
     let cpu_start = thread_cpu_ns()?;
     let start = Instant::now();
     let wall = loop {
-        submit(&mut offers);
+        check(&mut offers);
         attempts += 1;
         let elapsed = start.elapsed();
         if elapsed >= WINDOW {
@@ -141,16 +130,17 @@ fn measure(
         .checked_sub(cpu_start)
         .filter(|&elapsed| elapsed != 0)
         .ok_or_else(|| io::Error::other("thread CPU clock did not advance"))?;
-    assert_eq!(offers, attempts * u64::from(eligible && tracked));
+    assert_eq!(offers, attempts * config.offers_per_attempt);
+    let unsupported = config.expected == Err(ErrorKind::Unsupported);
     Ok(json!({
         "schema_version": 1,
-        "tracking": if tracked { "actions" } else { "untracked" },
+        "tracking": config.tracking,
         "workload": input.name,
         "bytes_per_attempt": input.data.len(),
         "chunks_per_object": input.chunks,
-        "max_bytes": BYTES,
-        "max_objects": OBJECTS,
-        "max_parts": PARTS,
+        "max_bytes": config.max_bytes,
+        "max_objects": config.max_objects,
+        "max_parts": config.max_parts,
         "attempts": attempts,
         "full": if unsupported { 0 } else { attempts },
         "unsupported": if unsupported { attempts } else { 0 },
@@ -162,7 +152,16 @@ fn measure(
     }))
 }
 
-fn run(dir: &Path, tracked: bool, inputs: &[Input<'_>]) -> io::Result<()> {
+struct Measurement {
+    tracking: &'static str,
+    max_bytes: u64,
+    max_objects: u64,
+    max_parts: u64,
+    expected: Result<Placement, ErrorKind>,
+    offers_per_attempt: u64,
+}
+
+fn run_pin(dir: &Path, tracked: bool, inputs: &[Input<'_>]) -> io::Result<()> {
     DirBuilder::new().mode(0o700).create(dir)?;
     let open = || Store::open(dir, BYTES, OBJECTS, PARTS);
     let resident = Sha256::digest(RESIDENT).into();
@@ -176,7 +175,26 @@ fn run(dir: &Path, tracked: bool, inputs: &[Input<'_>]) -> io::Result<()> {
 
     let mut reports = Vec::with_capacity(inputs.len());
     for input in inputs {
-        reports.push(measure(&mut store, tracked, resident, input)?);
+        let eligible = input.data.len() <= REPLACEMENT_LIMIT;
+        let config = Measurement {
+            tracking: if tracked { "actions" } else { "untracked" },
+            max_bytes: BYTES,
+            max_objects: OBJECTS,
+            max_parts: PARTS,
+            expected: if eligible && !tracked {
+                Err(ErrorKind::Unsupported)
+            } else {
+                Ok(Placement::Full)
+            },
+            offers_per_attempt: u64::from(eligible && tracked),
+        };
+        reports.push(measure(input, config, |offers| {
+            let candidates = std::iter::once_with(|| {
+                *offers += 1;
+                resident
+            });
+            store.put_with_coalescing(input.key, input.data, candidates)
+        })?);
         verify_state(dir, &store, resident, inputs)?;
     }
     drop(store);
@@ -187,8 +205,7 @@ fn run(dir: &Path, tracked: bool, inputs: &[Input<'_>]) -> io::Result<()> {
     Ok(())
 }
 
-fn main() -> io::Result<()> {
-    let scratch = Scratch::create()?;
+fn pin_profile(scratch: &Scratch) -> io::Result<()> {
     let single = [0x80; 16 << 10];
     let mut multi = Vec::with_capacity(REPLACEMENT_LIMIT + 1);
     for byte in 1..=16 {
@@ -210,6 +227,96 @@ fn main() -> io::Result<()> {
             chunks,
         }
     });
-    run(&scratch.0.join("tracked"), true, &inputs)?;
-    run(&scratch.0.join("untracked"), false, &inputs)
+    run_pin(&scratch.0.join("tracked"), true, &inputs)?;
+    run_pin(&scratch.0.join("untracked"), false, &inputs)
+}
+
+fn no_actions(_: &[u8]) -> io::Result<Vec<(Key, u64)>> {
+    Err(io::Error::other("unexpected action in depth fixture"))
+}
+
+fn depth_profile(scratch: &Scratch) -> io::Result<()> {
+    const VICTIMS: usize = 4;
+    const MAX_BYTES: u64 = (VICTIMS * CHUNK) as u64;
+    // Leave metadata headroom so the refusal depends on payload capacity.
+    const MAX_OBJECTS: u64 = 8;
+    const MAX_PARTS: u64 = 8;
+    let victims = [21, 22, 23, 24].map(|byte| vec![byte; CHUNK]);
+    let keys = victims.each_ref().map(|bytes| Sha256::digest(bytes).into());
+    let mut bytes = vec![25; CHUNK];
+    bytes.resize(2 * CHUNK, 26);
+    assert!(forge_storage::split(&bytes).eq(bytes.chunks(CHUNK)));
+    let input = Input {
+        name: "four_candidate_capacity",
+        key: Sha256::digest(&bytes).into(),
+        data: &bytes,
+        chunks: 2,
+    };
+    let dir = scratch.0.join("depth");
+    DirBuilder::new().mode(0o700).create(&dir)?;
+    let open = || Store::open(&dir, MAX_BYTES, MAX_OBJECTS, MAX_PARTS);
+    let mut store = open()?;
+    for (&key, bytes) in keys.iter().zip(&victims) {
+        store.put(key, bytes)?;
+    }
+    store.enable_ownership_with_actions(no_actions)?;
+    let verify = |store: &Store| -> io::Result<()> {
+        let audit = store.audit(None)?;
+        assert_eq!((audit.actions, audit.action_bytes), (0, 0));
+        assert_eq!((audit.parts, audit.end), (VICTIMS as u64, MAX_BYTES));
+        let summary = store.inventory_summary()?;
+        assert_eq!(
+            (
+                summary.objects,
+                summary.chunks,
+                summary.indexed_bytes,
+                summary.tail_bytes
+            ),
+            (VICTIMS as u64, VICTIMS as u64, Some(MAX_BYTES), 0)
+        );
+        for (&key, bytes) in keys.iter().zip(&victims) {
+            let owner = store.ownership(key)?.expect("retained victim");
+            assert_eq!(
+                (owner.exclusive_bytes, owner.dependent_actions),
+                (CHUNK as u64, Some(0))
+            );
+            assert!(store.get(key, CHUNK as u64)?.as_deref() == Some(bytes));
+        }
+        assert!(!store.contains(input.key, input.data.len() as u64)?);
+        assert!(fs::read(dir.join("payload.v1.seg"))? == victims.concat());
+        Ok(())
+    };
+    verify(&store)?;
+    let config = Measurement {
+        tracking: "ownership_no_pins",
+        max_bytes: MAX_BYTES,
+        max_objects: MAX_OBJECTS,
+        max_parts: MAX_PARTS,
+        expected: Ok(Placement::Full),
+        offers_per_attempt: VICTIMS as u64,
+    };
+    let report = measure(&input, config, |offers| {
+        let candidates = keys.into_iter().inspect(|_| *offers += 1);
+        store.put_with_coalescing(input.key, input.data, candidates)
+    })?;
+    verify(&store)?;
+    drop(store);
+    let mut reopened = open()?;
+    reopened.enable_ownership_with_actions(no_actions)?;
+    verify(&reopened)?;
+    println!("{report}");
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    match args.as_slice() {
+        [] => pin_profile(&Scratch::create()?),
+        [profile] if profile == "pin" => pin_profile(&Scratch::create()?),
+        [profile] if profile == "depth" => depth_profile(&Scratch::create()?),
+        _ => Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "expected an optional profile: pin or depth",
+        )),
+    }
 }
