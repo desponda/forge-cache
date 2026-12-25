@@ -1,7 +1,8 @@
-# Large objects on a fixed cluster
+# Large objects on a local cluster
 
 The standard Linux build can serve a loopback profile with one action
-authority and fixed triples of dedicated owners. It serves SHA-256
+authority and triples of dedicated owners. The authority supports appending
+one triple at a time with `grow-live`. It serves SHA-256
 blobs up to 128 MiB (134,217,728 bytes) via ByteStream in the default
 instance. Batch calls
 retain the 3 MiB aggregate limit. The ActionCache still allows at most
@@ -18,35 +19,84 @@ distinct.
 Use fresh private directories for the owners and the action store.
 Give the action authority its own existing, absolute scratch directory
 with exclusive use. The scratch filesystem must support `O_TMPFILE`
-and read-only reopening via `/proc/self/fd`. Start the owners before
+and read-only reopening via `/proc/self/fd`. Start every owner with
+`FORGE_LARGE_INVENTORY=1` so its pinned CAS inventory is available for
+live growth. Start the owners before
 the router. Run each command below as a separate supervised process
 on a disposable Linux host or guest, with the paths rooted in your
 private test directory.
 
 ```sh
-FORGE_LARGE_BLOBS=1 FORGE_REQUIRE_EXISTING_STORE=0 forge-service "$OWNER1" 19101
-FORGE_LARGE_BLOBS=1 FORGE_REQUIRE_EXISTING_STORE=0 forge-service "$OWNER2" 19102
-FORGE_LARGE_BLOBS=1 FORGE_REQUIRE_EXISTING_STORE=0 forge-service "$OWNER3" 19103
+FORGE_LARGE_BLOBS=1 FORGE_LARGE_INVENTORY=1 FORGE_REQUIRE_EXISTING_STORE=0 \
+  forge-service "$OWNER1" 19101
+FORGE_LARGE_BLOBS=1 FORGE_LARGE_INVENTORY=1 FORGE_REQUIRE_EXISTING_STORE=0 \
+  forge-service "$OWNER2" 19102
+FORGE_LARGE_BLOBS=1 FORGE_LARGE_INVENTORY=1 FORGE_REQUIRE_EXISTING_STORE=0 \
+  forge-service "$OWNER3" 19103
 
 FORGE_CLUSTER_SPOOL_DIR="$SCRATCH" FORGE_MIRROR_ACKS=3 \
   FORGE_REQUIRE_EXISTING_STORE=0 forge-service cluster "$ACTIONS" 19000 19101,19102,19103
 ```
 
-Keep `FORGE_LARGE_BLOBS` on the owners only. Keep owner retention,
-owner tracking, prefill source and local replica verification disabled.
+Keep `FORGE_LARGE_BLOBS` and `FORGE_LARGE_INVENTORY` on the owners only.
+Keep owner retention, owner tracking, prefill source and local replica
+verification disabled.
 On the authority, leave `FORGE_CLUSTER_READ_FALLBACK` unset or set it
 to `0`. The `1` early-fallback setting is incompatible with this
 profile. The profile requires three acknowledgements and streamed
-verification. Use it only with the fixed `cluster` authority. The
+verification. Use the explicit local `cluster` authority. Support for the
 ordinary cluster profile, `cluster-current`, edges, shared-catalog
-routers, growth, and maintenance workflows do not support this
-placement.
+routers and offline placement workflows remains outside this profile.
+
+## Append a triple while serving
+
+Keep the current authority running with its spool and three-ack policy.
+Bring up the three new owners in fresh private directories on distinct
+unused loopback ports. Use the same owner flags as for the initial triple.
+Confirm that all existing and new owners are reachable with large inventory
+enabled. Allow room on each destination for its moved payloads and on the
+authority for scratch, alongside the space already needed for foreground
+traffic. Use the same release build across the authority and owners.
+
+Run the control command on the authority host as its user. Use the current
+committed generation and a weight from 1 through 256. A fresh placement
+starts at generation 1. This example adds one triple to the initial
+placement above with weight 2.
+
+```sh
+env -u FORGE_CLUSTER_SPOOL_DIR -u FORGE_CLUSTER_DASHBOARD \
+  forge-service grow-live "$ACTIONS" 1 2 19201,19202,19203
+```
+
+Record the returned generation and append the new triple to the saved
+ordered startup list. The base in `placement.v1` stays byte-for-byte the
+same. Live appends can produce intermediate counts such as three groups,
+up to eight total. The initial 1, 2, 4 or 8 restriction applies at
+bootstrap.
+
+While the bridge is active, a moving upload must reach all three
+destination owners before the authority writes to the original triple.
+The background walk verifies the required destination copies and the
+authority checks action dependencies before publication. Foreground
+requests and the walk share transfer and scratch capacity. The copy rate
+accounts for logical input bytes. Destination traffic and verification
+reads add to that cost. Capacity contention, a timeout or a missing
+owner can stop growth. Old copies can remain after success.
+
+A failure before publication leaves the old placement authoritative
+and can leave completed copies on only some destination owners. Keep
+all volumes. Before retrying, confirm the original generation is serving
+and reuse the intended destination ports and identities. If the control
+connection closes without a result, establish which membership and action
+receipt survived through strict reopen before another append. Preserve the
+recorded base, the previous ordered list and the planned list so either
+committed state can be checked. See [live growth](LIVE_GROWTH.md) for the publication
+sequence and [pacing](LIVE_PACING.md) for the logical-rate model.
 
 ## Inspect large CAS metadata
 
-To enable the fixed authority's loopback CAS dashboard, add
-`FORGE_LARGE_INVENTORY=1` to each owner's large-profile startup command.
-Add `FORGE_CLUSTER_DASHBOARD=1` and `FORGE_INVENTORY_PORT=18080` to the
+With large inventory already enabled on every owner, add
+`FORGE_CLUSTER_DASHBOARD=1` and `FORGE_INVENTORY_PORT=18080` to the
 authority command, using a free port distinct from the gRPC ports.
 Request `/api/cluster?group=0` on that HTTP listener.
 
@@ -96,13 +146,30 @@ transfer configuration at the limits described below.
 
 Stop the original processes and verify the intended mounts before
 restarting. Preserve each owner's `payload.v1.seg`, `index.large.v1.redb`
-and member identity. Keep the action directory intact, including its
-placement, membership and action database. Restart the owners on the
-same ports and the authority with the same ordered triples and profile
-settings, changing `FORGE_REQUIRE_EXISTING_STORE` to `1` on all four
-processes in the example. Strict reopen checks the saved placement and
-requires the original large-owner identities and capabilities. Inspect
-the startup error and restore the intended owner or mount if a pin or
+and member identity. Keep the action directory intact, including
+`placement.v1`, the profile-bound `members.v1` and the action database
+with its placement receipt. Use fresh private owner, action and scratch
+directories when moving from unpublished development prototypes. Their
+on-disk formats have no supported migration.
+
+Restart owners with their original ports and flags, including large
+inventory, and set `FORGE_REQUIRE_EXISTING_STORE=1`. Restart the authority
+with the same spool settings and the **full committed list in order**.
+List the original triples first, then each appended triple in publication
+order, keeping the member order within each triple. For the two-triple
+result of the preceding example, run:
+
+```sh
+FORGE_CLUSTER_SPOOL_DIR="$SCRATCH" FORGE_MIRROR_ACKS=3 \
+  FORGE_REQUIRE_EXISTING_STORE=1 forge-service cluster "$ACTIONS" 19000 \
+  19101,19102,19103 19201,19202,19203
+```
+
+Strict reopen checks the saved base, committed membership, action
+receipt and original large-owner identities and capabilities. It can
+start with one disconnected owner across the placement. Writes to
+that owner's triple still need all three acknowledgements. Inspect the
+startup error and restore the intended owner or mount if a pin or
 volume check fails.
 
 After reopen, check exact bytes and terminal status for known
@@ -122,6 +189,9 @@ CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/
   --bin forge-service replay_
 CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --bin forge-service scratch_cancel
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster growth::large_live_append_moves_exact_objects_and_reopens \
+  -- --exact --ignored --test-threads=1
 ```
 
 See the [large-authority verification commands](VERIFICATION.md#large-object-authorities)
