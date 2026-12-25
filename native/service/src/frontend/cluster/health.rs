@@ -1,11 +1,13 @@
 //! Observe the committed owner endpoints without opening any cache store.
-use super::{members, read_layout};
+use super::{Ports, members, placement::Placement, read_layout};
 use crate::{api, frontend::CapabilitiesClient, incoming};
 use serde_json::json;
 use std::{
     collections::HashMap,
     error::Error,
+    fs::File,
     io::{self, Write},
+    net::Ipv4Addr,
     path::Path,
     time::Duration,
 };
@@ -15,9 +17,16 @@ use tokio::{
 };
 use tonic::{Code, Request, metadata::MetadataValue, transport::Endpoint};
 
-const PROBE_LIMIT: Duration = Duration::from_secs(2);
+pub(super) const PROBE_LIMIT: Duration = Duration::from_secs(2);
 
-pub(crate) async fn health(dir: &str) -> Result<(), Box<dyn Error>> {
+pub(super) struct Topology {
+    pub guard: File,
+    pub members: members::Members,
+    pub ports: Vec<Ports>,
+    pub placement: Placement,
+}
+
+pub(super) fn snapshot(dir: &str) -> Result<Topology, Box<dyn Error>> {
     let root = Path::new(dir);
     let guard = members::lock(root, true)?;
     let base = read_layout(dir)?;
@@ -29,6 +38,27 @@ pub(crate) async fn health(dir: &str) -> Result<(), Box<dyn Error>> {
         .placements(&base)?
         .pop()
         .ok_or("missing placement")?;
+    Ok(Topology {
+        guard,
+        members,
+        ports,
+        placement,
+    })
+}
+
+pub(super) fn endpoint(ip: Ipv4Addr, port: u16) -> Result<Endpoint, tonic::transport::Error> {
+    Ok(Endpoint::from_shared(format!("http://{ip}:{port}"))?
+        .buffer_size(1)
+        .http2_max_header_list_size(4096))
+}
+
+pub(crate) async fn health(dir: &str) -> Result<(), Box<dyn Error>> {
+    let Topology {
+        guard,
+        members,
+        ports,
+        placement,
+    } = snapshot(dir)?;
     let mut buckets = vec![0; ports.len()];
     for &group in placement.buckets() {
         buckets[usize::from(group)] += 1;
@@ -40,12 +70,10 @@ pub(crate) async fn health(dir: &str) -> Result<(), Box<dyn Error>> {
     let mut pending = JoinSet::new();
     for (&port, id) in ports.iter().flatten().zip(members.ids) {
         #[cfg(not(feature = "guest-lab"))]
-        let ip = std::net::Ipv4Addr::LOCALHOST;
+        let ip = Ipv4Addr::LOCALHOST;
         #[cfg(feature = "guest-lab")]
         let ip = crate::guest::destination(port)?;
-        let endpoint = Endpoint::from_shared(format!("http://{ip}:{port}"))?
-            .buffer_size(1)
-            .http2_max_header_list_size(4096);
+        let endpoint = endpoint(ip, port)?;
         pending.spawn(async move {
             let started = Instant::now();
             let status = probe(endpoint, id, deadline).await;
