@@ -85,28 +85,25 @@ struct Ledger {
 }
 
 impl Ledger {
-    fn bootstrap(config: Vec<u8>) -> Self {
+    fn bootstrap(config: Vec<u8>, two_copy: bool) -> Self {
         Self {
             revision: 1,
-            rows: [
-                (CONFIG, config),
-                (USAGE, vec![0; 24]),
-                (DEBT, seal(DEBT, &[0; 8])),
-            ]
-            .into_iter()
-            .map(|(key, value)| {
-                (
-                    key.to_vec(),
-                    Row {
-                        key: key.to_vec(),
-                        value,
-                        created: 1,
-                        revision: 1,
-                        version: 1,
-                    },
-                )
-            })
-            .collect(),
+            rows: [(CONFIG, config), (USAGE, seal(USAGE, &[0; 24]))]
+                .into_iter()
+                .chain(two_copy.then(|| (DEBT, seal(DEBT, &[0; 8]))))
+                .map(|(key, value)| {
+                    (
+                        key.to_vec(),
+                        Row {
+                            key: key.to_vec(),
+                            value,
+                            created: 1,
+                            revision: 1,
+                            version: 1,
+                        },
+                    )
+                })
+                .collect(),
         }
     }
 
@@ -275,7 +272,7 @@ impl Fixture {
         }
         let config = root.path().join("rollback.conf");
         fs::write(&config, &bytes).unwrap();
-        let ledger = Arc::new(Mutex::new(Ledger::bootstrap(bytes)));
+        let ledger = Arc::new(Mutex::new(Ledger::bootstrap(bytes, acks == 2)));
         let mut tasks = JoinSet::new();
         for (voter, listener) in VOTERS.into_iter().zip(listeners) {
             let kv = VoterKv(voter, ledger.clone());
