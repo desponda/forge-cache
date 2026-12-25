@@ -505,6 +505,14 @@ Without readers the continuous medians were 193.8 and 193.5 ms respectively. Wit
 
 ## Verified native reads
 
+Run the [Linux ARM64 owner comparison](ARM_OWNER.md) with one client for
+both builds. Check the persisted bytes and action in both directions before
+timing warmed singleton requests. In `native/service`, run
+`cargo test --locked --offline --example guest-load --test owner_read_transfer`.
+The latter test changes a warmed payload while keeping the process and
+connection alive. It requires a data-loss status for that payload and
+unchanged item outcomes for independent reads.
+
 Run `cargo run --locked --release --manifest-path native/service/Cargo.toml --example read_bench` on Linux. Workload v1 checks seed-42 fixtures against fixed digests, warms each size and compares every timed result byte for byte. Alternate the two release binaries six times on an otherwise idle host. For a base without the example, copy the same example into both checkouts. Report medians across trials. The procfs thread read count excludes the observation itself. It measures calls, not physical disk access.
 
 Against 6dce0a5 on a shared Linux overlay filesystem, adjacent reads alone reduced calls per 4 MiB object from 47 to one but throughput fell from 481 to 468 MiB/s. In a separate six-pair run with verified manifest reuse, the baseline delivered 477 MiB/s and the candidate 839 MiB/s. Median latency fell from 8.18 to 4.49 ms. Each large trial has only 32 samples. The single-chunk 60 KiB case measured 965 and 992 MiB/s with one read per object in both versions. Treat that small difference as inconclusive. These warm store measurements exclude gRPC and eviction.

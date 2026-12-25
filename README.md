@@ -11,6 +11,10 @@ The [Rust server](docs/decisions/0004-rust-reapi.md) supports a subset of the Re
     cargo build --locked --release --manifest-path native/service/Cargo.toml
     native/service/target/release/forge-service "$(mktemp -d)" 9092
 
+On Linux ARM64 the digest library selects CPU acceleration at runtime.
+Cross builds need a target assembler and archiver. See the [build notes and
+owner measurements](docs/ARM_OWNER.md).
+
 Use `bazel build --remote_cache=grpc://127.0.0.1:9092 //...` for trusted builds. The Rust server supports batch CAS, ByteStream and ActionCache for file outputs. [Verification](docs/VERIFICATION.md#rust-reapi-service) covers cold builds, remote hits, edited inputs and restart. Blobs are limited to 16 MiB. Directory outputs and a persistent Bazel HTTP cache remain open.
 
 By default the owner rejects writes at capacity. For experiments on a disposable cache, set `FORGE_RETENTION=second-chance` or `FORGE_RETENTION=fifo` on the owner. This enables [automatic CAS eviction](docs/decisions/0005-offline-eviction.md#opt-in-owner-retention) and a full startup audit. Previously uploaded blobs without direct action dependencies can disappear. Leave it unset to disable eviction.
