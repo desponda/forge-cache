@@ -13,8 +13,13 @@ mod tree;
 mod tree_budget;
 mod tree_paths;
 use backend::Backend;
+#[path = "codec.rs"]
+mod batch_codec;
 mod bytestream;
-mod codec;
+mod chunk_mapping;
+mod codec {
+    pub(crate) use crate::{batch_codec::preflight, chunk_mapping::codec::BatchCodec};
+}
 mod flights;
 mod frontend;
 #[cfg(feature = "guest-lab")]
@@ -52,6 +57,7 @@ const ITEMS: usize = 4096;
 struct Cache {
     staging: Option<bytestream::Budget>,
     standard_store: bool,
+    chunk_mapping: bool,
     flights: Arc<flights::Flights>,
     transfers: Arc<Semaphore>,
     transfer_waiters: Arc<Semaphore>,
@@ -70,6 +76,7 @@ impl Cache {
         let store = store.into();
         Self {
             staging: None,
+            chunk_mapping: false,
             standard_store: matches!(&store, Backend::Standard(_)),
             flights: Arc::default(),
             transfers: Arc::new(Semaphore::new(4)),
@@ -213,6 +220,20 @@ fn status(err: Option<Status>) -> Option<rpc::Status> {
 
 #[tonic::async_trait]
 impl ContentAddressableStorage for Cache {
+    async fn get_chunk_mapping(
+        &self,
+        request: Request<api::GetChunkMappingRequest>,
+    ) -> Result<Response<tonic::codegen::BoxStream<api::GetChunkMappingResponse>>, Status> {
+        chunk_mapping::serve(self, request.into_inner()).await
+    }
+
+    async fn register_chunk_mapping(
+        &self,
+        request: Request<tonic::Streaming<api::RegisterChunkMappingRequest>>,
+    ) -> Result<Response<api::RegisterChunkMappingResponse>, Status> {
+        chunk_mapping::register(self, request.into_inner()).await
+    }
+
     async fn find_missing_blobs(
         &self,
         request: Request<api::FindMissingBlobsRequest>,
@@ -321,6 +342,19 @@ impl Capabilities for Cache {
     ) -> Result<Response<api::ServerCapabilities>, Status> {
         scope(&request.get_ref().instance_name, 0, 0)?;
         let mut reply = capabilities();
+        if self.chunk_mapping {
+            reply.high_api_version = Some(SemVer {
+                major: 2,
+                minor: 13,
+                ..Default::default()
+            });
+            // In v2.12 the same bit promises the obsolete SplitBlob RPC.
+            reply.low_api_version.clone_from(&reply.high_api_version);
+            if let Some(cas) = reply.cache_capabilities.as_mut() {
+                cas.split_blob_support = true;
+                cas.splice_blob_support = true;
+            }
+        }
         if self.staging.is_some()
             && let Some(cas) = reply.cache_capabilities.as_mut()
         {
@@ -408,16 +442,23 @@ fn cluster_dashboard() -> Result<bool, Box<dyn std::error::Error>> {
     }
 }
 
-fn open_serving_owner(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnerProfile {
+    Standard,
+    Large,
+    Mapping,
+}
+
+fn open_owner_store(
     dir: &str,
     require_existing: bool,
-    large: bool,
+    profile: OwnerProfile,
     pins: Option<[std::fs::File; 2]>,
 ) -> Result<Store, Box<dyn std::error::Error>> {
-    if pins.is_some() && (large || !require_existing) {
+    if pins.is_some() && (profile != OwnerProfile::Standard || !require_existing) {
         return Err("pinned owner requires strict standard recovery".into());
     }
-    if !require_existing && !large {
+    if !require_existing && profile == OwnerProfile::Standard {
         return open_store(dir);
     }
     for name in ["placement.v1", "members.v1"] {
@@ -427,8 +468,13 @@ fn open_serving_owner(
             Ok(_) => return Err("use cluster mode for an action directory".into()),
         }
     }
-    let store = if large {
-        Store::open_large(
+    let store = if profile != OwnerProfile::Standard {
+        let open = if profile == OwnerProfile::Mapping {
+            Store::open_mapping
+        } else {
+            Store::open_large
+        };
+        open(
             Path::new(dir),
             limit("FORGE_MAX_BYTES", 1 << 30)?,
             limit("FORGE_MAX_OBJECTS", 65536)?,
@@ -460,13 +506,27 @@ fn open_serving_owner(
     Ok(store)
 }
 
-fn existing_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
-    for file in ["payload.v1.seg", "index.v1.redb"] {
-        if !Path::new(dir).join(file).symlink_metadata()?.is_file() {
-            return Err("expected existing native store files".into());
-        }
+fn chunk_mapping_enabled() -> Result<bool, Box<dyn std::error::Error>> {
+    match std::env::var_os("FORGE_CHUNK_MAPPING").as_deref() {
+        None => Ok(false),
+        Some(v) if v == "0" => Ok(false),
+        Some(v) if v == "1" => Ok(true),
+        _ => Err("FORGE_CHUNK_MAPPING must be 0 or 1".into()),
     }
-    open_store(dir)
+}
+
+fn existing_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
+    // Maintenance must never initialize a new store or infer the format
+    // from the names left on disk after a failed publication.
+    let profile = if chunk_mapping_enabled()? {
+        if std::env::var_os("FORGE_LARGE_BLOBS").is_some_and(|v| v != "0") {
+            return Err("FORGE_CHUNK_MAPPING requires a dedicated standard owner".into());
+        }
+        OwnerProfile::Mapping
+    } else {
+        OwnerProfile::Standard
+    };
+    open_owner_store(dir, true, profile, None)
 }
 
 #[tokio::main(worker_threads = 2)]
@@ -483,6 +543,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(value) if value == "1" => true,
         _ => return Err("FORGE_DIRECTORY_OUTPUTS must be 0 or 1".into()),
     };
+    if directory_outputs
+        && std::env::var_os("FORGE_CHUNK_MAPPING").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        return Err(
+            "FORGE_CHUNK_MAPPING and FORGE_DIRECTORY_OUTPUTS require separate owners".into(),
+        );
+    }
     actions::configure_directory_outputs(directory_outputs);
     #[cfg(target_os = "linux")]
     match args.as_slice() {
@@ -907,6 +974,18 @@ async fn serve_owner(
     };
     let min_free_bytes = limit("FORGE_MIN_FREE_BYTES", 0)
         .map_err(|_| "FORGE_MIN_FREE_BYTES must be an unsigned byte count")?;
+    let chunk_mapping = chunk_mapping_enabled()?;
+    if chunk_mapping
+        && (guest_owner
+            || policy.is_some()
+            || track
+            || local_verify
+            || prefill
+            || replacement.is_some()
+            || std::env::var_os("FORGE_LARGE_BLOBS").is_some_and(|value| value != "0"))
+    {
+        return Err("FORGE_CHUNK_MAPPING requires a dedicated standard owner".into());
+    }
     let large_inventory = match std::env::var_os("FORGE_LARGE_INVENTORY").as_deref() {
         None => false,
         Some(v) if v == "0" => false,
@@ -930,9 +1009,16 @@ async fn serve_owner(
         }
         _ => return Err("FORGE_LARGE_BLOBS must be 0 or 1".into()),
     };
+    let profile = if chunk_mapping {
+        OwnerProfile::Mapping
+    } else if staging.is_some() {
+        OwnerProfile::Large
+    } else {
+        OwnerProfile::Standard
+    };
     let (expected_id, pins) = replacement.unzip();
     let mut store = startup.measure(Phase::VolumeOpen, || {
-        open_serving_owner(dir, require_existing, staging.is_some(), pins)
+        open_owner_store(dir, require_existing, profile, pins)
     })?;
     store.set_min_free_bytes(min_free_bytes);
     let replica = if policy.is_none() {
@@ -990,6 +1076,10 @@ async fn serve_owner(
         Backend::Retaining(db, _) => Some(db.monitor()),
     };
     let mut cache = Cache::new(store);
+    // Keep the mapping volume identity for strict reopen without
+    // advertising it to any standard or large replica placement.
+    let replica = replica.filter(|_| !chunk_mapping);
+    cache.chunk_mapping = chunk_mapping;
     let admission = incoming::AdmissionLayer::new(replica.clone());
     let admission = if staging.is_some() {
         admission.for_large_owner()

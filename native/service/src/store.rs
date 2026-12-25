@@ -92,6 +92,7 @@ fn action_usage(usage: &impl ReadableTable<u8, (u64, u64)>) -> io::Result<(u64, 
         .map_or((0, 0), |v| v.value()))
 }
 
+mod chunk_mapping;
 mod chunk_window;
 mod debt;
 #[cfg(test)]
@@ -108,6 +109,7 @@ mod placement;
 mod presence;
 #[cfg(test)]
 mod range_tests;
+mod register_mapping;
 mod retention;
 mod retention_metrics;
 #[cfg(test)]
@@ -131,6 +133,17 @@ use dependencies::{Decode, Dependencies};
 enum StoreFormat {
     Standard,
     Large,
+    Mapping,
+}
+
+impl StoreFormat {
+    fn index_name(self) -> &'static str {
+        match self {
+            Self::Standard => "index.v1.redb",
+            Self::Large => "index.large.v1.redb",
+            Self::Mapping => "index.mapping.v1.redb",
+        }
+    }
 }
 
 enum OpenMode {
@@ -312,9 +325,32 @@ impl Store {
         )
     }
 
+    /// Mapping aliases may belong to different shards. Never enroll this
+    /// volume or reinterpret an enrolled owner as a mapping service.
+    pub fn open_mapping(
+        dir: &Path,
+        max_bytes: u64,
+        max_objects: u64,
+        max_parts: u64,
+        require_existing: bool,
+    ) -> io::Result<Self> {
+        Self::open_mode(
+            dir,
+            max_bytes,
+            max_objects,
+            max_parts,
+            if require_existing {
+                OpenMode::Existing
+            } else {
+                OpenMode::CreateOrOpen
+            },
+            StoreFormat::Mapping,
+        )
+    }
+
     pub fn object_limit(&self) -> usize {
         match self.format {
-            StoreFormat::Standard => OBJECT_LIMIT,
+            StoreFormat::Standard | StoreFormat::Mapping => OBJECT_LIMIT,
             StoreFormat::Large => LARGE_OBJECT_LIMIT,
         }
     }
@@ -357,17 +393,19 @@ impl Store {
             }
         }
         let seg = dir.join("payload.v1.seg");
-        let (index, other_index) = match format {
-            StoreFormat::Standard => ("index.v1.redb", "index.large.v1.redb"),
-            StoreFormat::Large => ("index.large.v1.redb", "index.v1.redb"),
-        };
-        if store_file(&dir.join(other_index))?.is_some() {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "store uses a different index format",
-            ));
+        let index = dir.join(format.index_name());
+        for other in [
+            StoreFormat::Standard,
+            StoreFormat::Large,
+            StoreFormat::Mapping,
+        ] {
+            if other != format && store_file(&dir.join(other.index_name()))?.is_some() {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "store uses a different index format",
+                ));
+            }
         }
-        let index = dir.join(index);
         let segment_metadata = store_file(&seg)?;
         let create = match (&segment_metadata, store_file(&index)?) {
             (None, None) if matches!(mode, OpenMode::CreateOrOpen) => true,
@@ -384,7 +422,7 @@ impl Store {
         builder.set_cache_size(16 << 20);
         let (payload, db) = match create {
             true => {
-                // Both formats claim and sync the same segment before creating
+                // All formats claim and sync the same segment before creating
                 // an index. A competing initializer or a partial pair fails closed.
                 let payload = Segment::create(&seg, max_bytes)?;
                 let db = builder
@@ -392,6 +430,9 @@ impl Store {
                     .map_err(Error::other)?;
                 let mut tx = db.begin_write().map_err(Error::other)?;
                 tx.set_durability(Durability::Immediate);
+                if format == StoreFormat::Mapping {
+                    member::initialize_mapping(&tx)?;
+                }
                 tx.open_table(OBJECTS).map_err(Error::other)?;
                 tx.open_table(CHUNKS).map_err(Error::other)?;
                 tx.open_table(USAGE)
@@ -427,9 +468,9 @@ impl Store {
                     ),
                 };
                 let tx = db.begin_read().map_err(Error::other)?;
-                member::read(&tx)?;
+                member::read_for(&tx, format)?;
                 let replacement = placement::replacement::state(&tx)?;
-                if format == StoreFormat::Large
+                if format != StoreFormat::Standard
                     && (replacement.active.is_some() || replacement.last.is_some())
                 {
                     return Err(corrupt());

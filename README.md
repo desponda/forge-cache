@@ -28,6 +28,11 @@ By default the owner rejects writes at capacity. For experiments on a disposable
 
 To inspect a local store, start the Rust server with `FORGE_INVENTORY_PORT=9093` and open http://127.0.0.1:9093/ on the same host. The read-only dashboard lists CAS digests and indexed action metadata. [Inventory limits](docs/decisions/0004-rust-reapi.md#local-inventory) describe the snapshot lifetime and storage cost. Optional [ownership queries](docs/decisions/0005-offline-eviction.md#live-ownership-inspection) show which bytes belong exclusively to a blob and require a full audit at startup. Leave the dashboard disabled on shared hosts.
 
+For a direct protocol experiment, the [chunk mapping guide](docs/CHUNK_MAPPING.md)
+shows how to retrieve and register REAPI 2.13 mappings for blobs up to
+16 MiB on a separate opt-in owner volume. The guide uses a synthetic client
+and verifies both complete blobs after strict reopen.
+
 ### Optional local frontend
 
 To try separate processes, keep the storage server running on port 9092. Start a frontend from the same build in another terminal.
