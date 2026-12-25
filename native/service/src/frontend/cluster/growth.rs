@@ -100,11 +100,7 @@ impl Batch {
             .iter()
             .map(|(key, data)| (*key, data.as_slice()))
             .collect();
-        for target in targets {
-            for result in target.put_batch(&parts)? {
-                result?;
-            }
-        }
+        Store::put_replicas(targets, &parts)?;
         self.items.clear();
         self.bytes = 0;
         Ok(())
@@ -121,9 +117,7 @@ impl Batch {
             self.flush(targets)?;
         }
         if data.len() > MAX {
-            for target in targets {
-                target.put(key, &data)?;
-            }
+            Store::put_replicas(targets, &[(key, &data)])?;
         } else {
             self.bytes += data.len();
             self.items.push((key, data));
