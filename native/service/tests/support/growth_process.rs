@@ -85,13 +85,15 @@ impl Process {
         self.output(result)
     }
 
-    pub(super) fn crash(self, limit: Duration) {
+    /// Kill and reap the child, returning its final drained output.
+    pub(super) fn crash(self, limit: Duration) -> Output {
         self.stop
             .send(())
             .unwrap_or_else(|_| panic!("{} exited before the planned crash", self.label));
         let label = self.label.clone();
         let output = self.wait(limit);
         assert_eq!(output.status.signal(), Some(9), "{label}: {output:?}");
+        output
     }
 
     fn output(&self, result: io::Result<ExitStatus>) -> Output {

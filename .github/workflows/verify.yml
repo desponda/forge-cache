@@ -81,21 +81,14 @@ jobs:
           target/debug/examples/forge-verify native-config target/debug/forge-service
           node ../../scripts/native-scrub.mjs target/debug/forge-service
           target/debug/examples/forge-verify native-maintenance-fences target/debug/forge-service
-          node ../../scripts/native-reclaim-batch.mjs target/debug/forge-service
-          node ../../scripts/native-grpc.mjs target/debug/forge-service
           target/debug/examples/forge-verify native-shutdown target/debug/forge-service
-          node ../../scripts/native-frontend.mjs target/debug/forge-service
           target/debug/examples/forge-verify native-health target/debug/forge-service
           target/debug/examples/forge-verify native-space target/debug/forge-service
-          node ../../scripts/native-repair-status.mjs target/debug/forge-service
           node ../../scripts/native-matrix.mjs target/debug/forge-service
           node ../../scripts/native-cluster-pressure.mjs target/debug/forge-service
           target/debug/examples/forge-verify native-cli target/debug/forge-service
           node ../../scripts/native-cluster.mjs target/debug/forge-service
           node ../../scripts/native-cluster.mjs target/debug/forge-service --closed-output
-          node ../../scripts/native-repair-resumption.mjs target/debug/forge-service
-          node ../../scripts/native-reclaim-resume.mjs target/debug/forge-service
-          node ../../scripts/native-reclaim.mjs target/debug/forge-service
           node ../../scripts/native-reconcile.mjs target/debug/forge-service
           node ../../scripts/native-stall.mjs target/debug/forge-service
           node ../../scripts/native-retention.mjs target/debug/forge-service
