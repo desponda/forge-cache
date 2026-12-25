@@ -2,14 +2,23 @@
 //! both other members acknowledge and local repair work is durable.
 use super::{Cluster, repair};
 use crate::{Backend, storage_error};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tonic::{Code, Status};
+
+mod worker;
 
 type Item = ([u8; 32], u64);
 
 pub(super) fn transient(error: &Status) -> bool {
     matches!(error.code(), Code::Unavailable | Code::DeadlineExceeded)
         && error.message() != "wrong storage member"
+}
+
+// A failed connect can consume seconds and still surface as Unavailable.
+// Allow fast refusals to recover on the next call. Never turn a member
+// mismatch or an application error into an excuse to omit a future write.
+fn slow_unavailable(error: &Status, elapsed: Duration) -> bool {
+    elapsed >= Duration::from_secs(1) && error.code() == Code::Unavailable && transient(error)
 }
 
 // A transient failure skips its group for this page. A separate group timer
@@ -47,10 +56,9 @@ impl Cluster {
             *skipped = true;
             return Ok(None);
         }
-        match call.await {
+        match self.observe_mirror(group, member, call).await {
             Ok(reply) => Ok(Some(reply)),
             Err(error) => {
-                self.observe_failure(group, member, &error);
                 if self.tolerate_one && !*skipped && transient(&error) {
                     *skipped = true;
                     Ok(None)
@@ -61,10 +69,28 @@ impl Cluster {
         }
     }
 
+    pub(super) async fn observe_mirror<T>(
+        &self,
+        group: usize,
+        member: usize,
+        call: impl Future<Output = Result<T, Status>>,
+    ) -> Result<T, Status> {
+        let started = self.tolerate_one.then(Instant::now);
+        let result = call.await;
+        if let Err(error) = &result {
+            if started.is_some_and(|t| slow_unavailable(error, t.elapsed())) {
+                self.rotation.cool_down(group, member);
+            } else {
+                self.observe_failure(group, member, error);
+            }
+        }
+        result
+    }
+
     pub(super) fn observe_failure(&self, group: usize, member: usize, error: &Status) {
         match error.code() {
             Code::DeadlineExceeded => {
-                self.rotation.timed_out(group, member);
+                self.rotation.cool_down(group, member);
                 if let Some(metrics) = self.mirror_metrics(group) {
                     metrics.peers[member].deadline_failures.add(1);
                 }
@@ -137,7 +163,8 @@ impl Cluster {
     async fn retire_page(&self, items: Vec<Item>) -> Result<(), Status> {
         // The same non-retaining, identity-pinned owners remain assigned
         // throughout our action-store lock. A concurrent put of this digest
-        // cannot invalidate the three verified immutable copies.
+        // cannot invalidate the three verified immutable copies. A stalled
+        // page can retire verified subsets in separate immediate transactions.
         self.local_actions()?
             .run(move |store| {
                 let mut db = store
@@ -153,129 +180,33 @@ impl Cluster {
     }
 
     pub(super) async fn recover(&self) {
-        let mut cursor = None;
-        let mut warned = false;
-        let mut last_warning = None;
-        let mut finished = 0u64;
-        let mut sweep = 0usize;
-        let mut retry_at = [tokio::time::Instant::now(); super::placement::MAX_GROUPS];
-        loop {
-            let mut page = match self.page(cursor).await {
-                Ok(page) if !page.is_empty() => page,
-                result => {
-                    if let Err(error) = result {
-                        if !warned {
-                            eprintln!("repair backlog unavailable ({:?})", error.code());
-                        }
-                        warned = true;
-                    } else {
-                        warned = false;
-                        if cursor.is_none() && finished != 0 {
-                            eprintln!(
-                                "repair backlog drained after {finished} verified completions"
-                            );
-                            finished = 0;
-                        }
-                    }
-                    if cursor.is_some() {
-                        sweep = sweep.wrapping_add(1);
-                    }
-                    cursor = None;
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
-                }
-            };
-            cursor = Some(order_page(
-                &mut page,
-                sweep,
-                tokio::time::Instant::now(),
-                |key| retry_at[self.shard(key)],
-            ));
-            let mut completed = Vec::with_capacity(page.len());
-            let mut counts = [0u64; super::placement::MAX_GROUPS];
-            let mut deferred = [false; super::placement::MAX_GROUPS];
-            for (key, size) in page {
-                let group = self.shard(&key);
-                if deferred[group] {
-                    continue;
-                }
-                // One job at a time. Leave foreground transfer headroom
-                // and rotate past a blocked digest instead of busy retrying.
-                if retry_at[group] > tokio::time::Instant::now() {
-                    tokio::time::sleep_until(retry_at[group]).await;
-                }
-                tokio::time::sleep(Duration::from_millis(10 + size.div_ceil(32768))).await;
-                let Some(permit) = repair::background_permit(&self.transport().transfers) else {
-                    if let Some(metrics) = self.mirror_metrics(group) {
-                        metrics.repair_transfer_deferrals.add(1);
-                    }
-                    continue;
-                };
-                match repair::copy_verified(
-                    &self.shards[group],
-                    key,
-                    size,
-                    permit,
-                    self.local_verify,
-                )
-                .await
-                {
-                    Ok(_) => {
-                        completed.push((key, size));
-                        counts[group] += 1;
-                    }
-                    Err(error) => {
-                        if let Some(metrics) = self.mirror_metrics(group) {
-                            metrics.repair_failures.add(1);
-                        }
-                        let now = tokio::time::Instant::now();
-                        if last_warning
-                            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30))
-                        {
-                            eprintln!(
-                                "repair remains pending for group {group} ({:?})",
-                                error.code()
-                            );
-                            last_warning = Some(now);
-                        }
-                        if transient(&error) {
-                            deferred[group] = true;
-                            retry_at[group] = now + Duration::from_millis(100);
-                        }
-                    }
-                }
-            }
-            if completed.is_empty() {
-                continue;
-            }
-            // No completion is visible until every removal commits. A retry
-            // after interruption verifies the immutable copies again.
-            let count = completed.len() as u64;
-            let result = self.retire_page(completed).await;
-            if result.is_ok() {
-                finished = finished.saturating_add(count);
-            } else if !warned {
-                eprintln!("repair completion batch remains pending");
-                warned = true;
-            }
-            for (group, n) in counts.into_iter().enumerate() {
-                if n != 0
-                    && let Some(metrics) = self.mirror_metrics(group)
-                {
-                    if result.is_ok() {
-                        metrics.repair_completions.add(n);
-                    } else {
-                        metrics.repair_failures.add(n);
-                    }
-                }
-            }
-        }
+        worker::run(self).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn only_slow_transient_unavailability_extends_the_omission_window() {
+        let down = Status::unavailable("owner not reached");
+        let threshold = Duration::from_secs(1);
+        assert!(!slow_unavailable(
+            &down,
+            threshold - Duration::from_nanos(1)
+        ));
+        assert!(slow_unavailable(&down, threshold));
+        for status in [
+            Status::unavailable("wrong storage member"),
+            Status::resource_exhausted("owner busy"),
+            Status::data_loss("corrupt reply"),
+            Status::deadline_exceeded("counted separately"),
+        ] {
+            assert!(!slow_unavailable(&status, threshold));
+        }
+    }
 
     #[test]
     fn ready_groups_go_first_without_skipping_cooling_groups_or_changing_the_cursor() {
