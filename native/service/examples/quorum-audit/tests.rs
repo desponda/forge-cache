@@ -89,7 +89,7 @@ fn fixture() -> (Vec<u8>, Value) {
 }
 
 fn check(config: &[u8], snapshot: &Value) -> Result<Value> {
-    audit(&serde_json::to_vec(snapshot).unwrap(), config)
+    audit(&serde_json::to_vec(snapshot).unwrap(), config, false)
 }
 
 fn rejects(config: &[u8], snapshot: &Value, label: &str) {
@@ -151,7 +151,9 @@ fn exact_snapshot_accepts_both_omitted_and_explicit_zero_leases() {
     assert_eq!(
         parsed,
         json!({"revision": 150, "records": 24, "blob_keys": 72,
-        "action_keys": 24, "action_bytes": 5620})
+        "action_keys": 24, "action_bytes": 5620,
+        "config_sha256": format!("{:x}", Sha256::digest(&config)),
+        "owner_pins": ["01".repeat(32), "02".repeat(32), "03".repeat(32)]})
     );
 }
 
@@ -184,7 +186,7 @@ fn incomplete_extra_malformed_and_wrong_cluster_snapshots_fail() {
     document["header"]["member_id"] = json!(300);
     rejects(&config, &document, "pinned catalog");
     let valid_wire = serde_json::to_vec(&valid).unwrap();
-    assert!(audit(&valid_wire[..valid_wire.len() - 1], &config).is_err());
+    assert!(audit(&valid_wire[..valid_wire.len() - 1], &config, false).is_err());
     assert!(bounded(&[0u8; 5][..], 4).is_err());
 }
 
@@ -237,8 +239,61 @@ fn misbound_config_receipts_and_action_values_fail_even_with_valid_checksums() {
 
     document = valid;
     let usage = [72u64, 24, 1000].map(u64::to_be_bytes).concat();
-    document["kvs"][ROWS - 1] = row(USAGE, &seal(USAGE, &usage), 150);
+    document["kvs"][97] = row(USAGE, &seal(USAGE, &usage), 150);
     rejects(&config, &document, "usage does not match");
+}
+
+fn post_race_fixture() -> (Vec<u8>, Value) {
+    let (config, mut document) = fixture();
+    let mut new_blobs = BTreeSet::new();
+    let race = corpus::race(&mut new_blobs);
+    let fingerprint = Sha256::digest(&config);
+    let rows = document["kvs"].as_array_mut().unwrap();
+    rows.pop();
+    for (hash, size) in new_blobs {
+        let key = [BLOB, &hash[..], &size.to_be_bytes()].concat();
+        rows.push(row(&key, &seal(&key, &fingerprint), 1));
+    }
+    let mut action_bytes = 5620;
+    for ((hash, size), action) in race {
+        let key = [ACTION, &hash[..], &size.to_be_bytes()].concat();
+        let payload = &action.candidates[action.round % 2];
+        action_bytes += payload.len() as u64;
+        rows.push(row(&key, &seal(&key, payload), 3));
+    }
+    assert_eq!(action_bytes, 7493);
+    let usage = [144, 32, action_bytes].map(u64::to_be_bytes).concat();
+    rows.push(row(USAGE, &seal(USAGE, &usage), 246));
+    document["count"] = json!(rows.len());
+    document["header"]["revision"] = json!(246);
+    (config, document)
+}
+
+#[test]
+fn post_race_snapshot_requires_exact_rows_and_winner_values() {
+    let (config, snapshot) = post_race_fixture();
+    let check = |snapshot: &Value| audit(&serde_json::to_vec(snapshot).unwrap(), &config, true);
+    let receipt = check(&snapshot).unwrap();
+    assert_eq!(receipt["records"], 48);
+    assert_eq!(receipt["blob_keys"], 144);
+    assert_eq!(receipt["action_keys"], 32);
+    assert_eq!(receipt["action_bytes"], 7493);
+    assert_eq!(receipt["race_winners"], json!([1, 2, 1, 2, 1, 2, 1, 2]));
+
+    let mut mutated = snapshot.clone();
+    mutated["kvs"].as_array_mut().unwrap().remove(97);
+    assert!(check(&mutated).unwrap_err().contains("178 complete"));
+
+    let race_index = 169;
+    let key = encoded(&snapshot["kvs"][race_index], "key", 60).unwrap();
+    let wrong = encoded(&snapshot["kvs"][race_index + 1], "value", MAX_CONFIG).unwrap();
+    mutated = snapshot.clone();
+    mutated["kvs"][race_index] = row(&key, &seal(&key, &wrong[33..]), 3);
+    assert!(check(&mutated).unwrap_err().contains("either exact winner"));
+
+    mutated = snapshot.clone();
+    mutated["kvs"][race_index]["version"] = json!(2);
+    assert!(check(&mutated).unwrap_err().contains("two overwrites"));
 }
 
 #[test]

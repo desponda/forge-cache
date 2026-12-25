@@ -4,11 +4,16 @@ use serde_json::{Value, json};
 const A: u64 = 19_000;
 const B: u64 = 19_001;
 const COMPANION: u64 = 1 << 31;
+pub(super) const RACE_STARTS: [u64; 3] = [10_000, 20_000, 30_000];
+pub(super) const RACE_ROUNDS: u64 = 8;
+const RACE_WRITES_PER_ROUND: u64 = 12;
 
 pub(super) struct Audit {
     pub config: String,
     pub revision: u64,
+    pub pins: [String; 3],
     pub race: Option<Value>,
+    pub post_race: Option<Value>,
 }
 
 fn json_row(line: &str) -> Result<Value> {
@@ -80,16 +85,18 @@ pub(super) fn probe(
     )
 }
 
-pub(super) fn owner_audit(line: &str, first: u64) -> Result<String> {
-    let row = json_row(line)?;
-    let identity = row["owner_identity"]
+fn pin(value: &Value) -> Result<&str> {
+    value
         .as_str()
-        .filter(|identity| {
-            identity.len() == 64
-                && identity.bytes().all(lower_hex)
-                && identity.bytes().any(|byte| byte != b'0')
+        .filter(|pin| {
+            pin.len() == 64 && pin.bytes().all(lower_hex) && pin.bytes().any(|byte| byte != b'0')
         })
-        .ok_or("missing or invalid direct owner pin")?;
+        .ok_or_else(|| "missing or invalid owner pin".into())
+}
+
+pub(super) fn owner_audit(line: &str, first: u64, count: u64) -> Result<String> {
+    let row = json_row(line)?;
+    let identity = pin(&row["owner_identity"])?;
     require(
         row == json!({
             "schema": "forge-quorum-probe-v1",
@@ -97,23 +104,34 @@ pub(super) fn owner_audit(line: &str, first: u64) -> Result<String> {
             "port": 19_090,
             "owner_identity": identity,
             "first": first,
-            "count": 24,
-            "verified_records": 24,
-            "verified_blobs": 72,
-            "verified_bytes": logical_bytes(first, 24),
-            "missing_actions": 24,
+            "count": count,
+            "verified_records": count,
+            "verified_blobs": 3 * count,
+            "verified_bytes": logical_bytes(first, count),
+            "missing_actions": count,
         }),
         "incorrect direct physical owner audit",
     )?;
     Ok(identity.to_owned())
 }
 
-fn audit(remaining: &mut std::slice::Iter<'_, &str>) -> Result<u64> {
+fn audit(remaining: &mut std::slice::Iter<'_, &str>, config: &str) -> Result<(u64, [String; 3])> {
     let row = json_row(take(remaining)?)?;
     let revision = row["revision"]
         .as_u64()
         .filter(|&value| value != 0)
         .ok_or("missing catalog audit revision")?;
+    let pins = row["owner_pins"]
+        .as_array()
+        .ok_or("missing configured owner pins")?;
+    let [a, b, c] = pins.as_slice() else {
+        return Err("expected three configured owner pins".into());
+    };
+    let pins = [pin(a)?, pin(b)?, pin(c)?];
+    require(
+        pins[0] != pins[1] && pins[1] != pins[2] && pins[0] != pins[2],
+        "duplicate configured owner pin",
+    )?;
     require(
         row == json!({
             "revision": revision,
@@ -121,10 +139,67 @@ fn audit(remaining: &mut std::slice::Iter<'_, &str>) -> Result<u64> {
             "blob_keys": 72,
             "action_keys": 24,
             "action_bytes": 5620,
+            "config_sha256": config,
+            "owner_pins": pins,
         }),
         "incorrect pre-race catalog audit",
     )?;
-    Ok(revision)
+    Ok((revision, pins.map(str::to_owned)))
+}
+
+fn audit_after_race(
+    remaining: &mut std::slice::Iter<'_, &str>,
+    config: &str,
+    pins: &[String; 3],
+    previous: u64,
+    race: &Value,
+) -> Result<Value> {
+    let row = json_row(take(remaining)?)?;
+    let winner_rows = row["race_winners"]
+        .as_array()
+        .ok_or("missing catalog race winners")?;
+    require(
+        winner_rows.len() == RACE_ROUNDS as usize,
+        "wrong number of catalog race winners",
+    )?;
+    let mut winners = [0u64; 2];
+    let mut action_bytes = 5620;
+    for (round, winner) in winner_rows.iter().enumerate() {
+        let index = match winner.as_u64() {
+            Some(1) => 0,
+            Some(2) => 1,
+            _ => return Err("catalog race winner must be router 1 or 2".into()),
+        };
+        winners[index] += 1;
+        let id = RACE_STARTS[index] + round as u64;
+        // All other protobuf fields and lengths contribute a fixed 230 bytes.
+        let varint_bytes = |n: u64| u64::from(n.ilog2() / 7) + 1;
+        action_bytes +=
+            230 + varint_bytes(64 + (id % 9) * 4093) + varint_bytes(73 + (id % 5) * 131);
+    }
+    require(
+        race["first_router_action_wins"].as_u64() == Some(winners[0])
+            && race["second_router_action_wins"].as_u64() == Some(winners[1]),
+        "catalog winners disagree with routed race totals",
+    )?;
+    // Each round adds nine unique blob publications and three action mutations.
+    let revision = previous
+        .checked_add(RACE_ROUNDS * RACE_WRITES_PER_ROUND)
+        .ok_or("post-race catalog revision overflow")?;
+    require(
+        row == json!({
+            "revision": revision,
+            "records": 48,
+            "blob_keys": 144,
+            "action_keys": 32,
+            "action_bytes": action_bytes,
+            "config_sha256": config,
+            "owner_pins": pins,
+            "race_winners": winner_rows,
+        }),
+        "incorrect post-race catalog audit",
+    )?;
+    Ok(row)
 }
 
 fn race(remaining: &mut std::slice::Iter<'_, &str>) -> Result<Value> {
@@ -141,7 +216,7 @@ fn race(remaining: &mut std::slice::Iter<'_, &str>) -> Result<Value> {
     // Four three-RPC publications, one initial overwrite and two final
     // overwrites allow at most two contention retries per RPC per round.
     require(
-        first.checked_add(second) == Some(8) && retries <= 8 * 15 * 2,
+        first.checked_add(second) == Some(RACE_ROUNDS) && retries <= RACE_ROUNDS * 15 * 2,
         "invalid race totals",
     )?;
     require(
@@ -150,10 +225,10 @@ fn race(remaining: &mut std::slice::Iter<'_, &str>) -> Result<Value> {
             "mode": "race",
             "port": A,
             "second_port": B,
-            "count": 8,
-            "record_starts": [10_000, 20_000, 30_000],
-            "verified_records": 24,
-            "agreed_actions": 8,
+            "count": RACE_ROUNDS,
+            "record_starts": RACE_STARTS,
+            "verified_records": 3 * RACE_ROUNDS,
+            "agreed_actions": RACE_ROUNDS,
             "first_router_action_wins": first,
             "second_router_action_wins": second,
             "contention_retries": retries,
@@ -209,11 +284,13 @@ pub(super) fn check(events: &[&str], phase: Phase) -> Result<Audit> {
         probe(&mut evidence, "missing", port, 24, 4)?;
         probe(&mut evidence, "missing", port, COMPANION, 24)?;
     }
-    let revision = audit(&mut evidence)?;
-    let race = if phase.fresh() {
-        None
+    let (revision, pins) = audit(&mut evidence, &config)?;
+    let (race, post_race) = if phase.fresh() {
+        (None, None)
     } else {
-        Some(race(&mut evidence)?)
+        let race = race(&mut evidence)?;
+        let post_race = audit_after_race(&mut evidence, &config, &pins, revision, &race)?;
+        (Some(race), Some(post_race))
     };
     marker(
         &mut evidence,
@@ -223,6 +300,8 @@ pub(super) fn check(events: &[&str], phase: Phase) -> Result<Audit> {
     Ok(Audit {
         config,
         revision,
+        pins,
         race,
+        post_race,
     })
 }

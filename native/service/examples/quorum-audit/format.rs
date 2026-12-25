@@ -9,6 +9,11 @@ pub(super) struct Identity {
     pub cluster: u64,
     pub members: [u64; 3],
     pub fingerprint: [u8; 32],
+    pub pins: [[u8; 32]; 3],
+}
+
+pub(super) fn hex(bytes: [u8; 32]) -> String {
+    format!("{:x}", sha2::digest::Output::<Sha256>::from(bytes))
 }
 
 pub(super) fn field<const N: usize>(input: &mut &[u8]) -> Result<[u8; N]> {
@@ -43,14 +48,17 @@ pub(super) fn configuration(bytes: &[u8]) -> Result<Identity> {
         || cluster == 0
         || members.contains(&0)
         || members.into_iter().collect::<BTreeSet<_>>().len() != 3
-        || !matches!(groups, 1 | 2 | 4 | 8)
-        || rest.len() != usize::from(groups) * 3 * 34
+        || groups != 1
+        || rest.len() != 3 * 34
     {
         return Err("noncanonical configuration identity or size".into());
     }
-    let mut pins = BTreeSet::from([[0; 32]]);
-    for _ in 0..usize::from(groups) * 3 {
-        if !ports.insert(u16::from_le_bytes(field(&mut rest)?)) || !pins.insert(field(&mut rest)?) {
+    let mut seen = BTreeSet::from([[0; 32]]);
+    let mut pins = [[0; 32]; 3];
+    for pin in &mut pins {
+        let port = u16::from_le_bytes(field(&mut rest)?);
+        *pin = field(&mut rest)?;
+        if !ports.insert(port) || !seen.insert(*pin) {
             return Err("duplicate or zero owner port or pin".into());
         }
     }
@@ -58,6 +66,7 @@ pub(super) fn configuration(bytes: &[u8]) -> Result<Identity> {
         cluster,
         members,
         fingerprint: Sha256::digest(bytes).into(),
+        pins,
     })
 }
 
