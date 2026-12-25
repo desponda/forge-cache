@@ -51,12 +51,22 @@ enum Event {
     Bootstrap,
     Lookup(Vec<usize>),
     Publish(usize),
+    Offline(u64),
+    MutationAttempt(u64),
+    LostReply(u64),
+}
+
+enum Interruption {
+    AfterPreflight,
+    DropCommitReply { offline: u64 },
+    ReplyDropped { offline: u64 },
 }
 
 struct State {
     revision: i64,
     rows: [Option<i64>; 2],
     events: Vec<Event>,
+    interruption: Option<Interruption>,
 }
 
 impl State {
@@ -90,6 +100,7 @@ impl Repeated {
                 revision: 1,
                 rows: [None; 2],
                 events: Vec::new(),
+                interruption: None,
             }),
         }
     }
@@ -103,12 +114,34 @@ impl Repeated {
         (state.revision, state.rows)
     }
 
+    fn interrupt_after_preflight(&self) {
+        let mut state = self.state.lock().unwrap();
+        assert!(state.interruption.is_none());
+        assert_eq!(state.rows, [None; 2]);
+        state.interruption = Some(Interruption::AfterPreflight);
+    }
+
     pub(super) fn transact(
         &self,
         voter: u64,
         request: &Transaction,
     ) -> Result<TransactionReply, Status> {
         let mut state = self.state.lock().unwrap();
+        let mutation = request.success.iter().any(|op| {
+            Mutation::decode(op.as_slice()).is_ok_and(|operation| operation.put.is_some())
+        });
+        if state.interruption.is_some() && mutation {
+            // Include rejected attempts, including a replay sent to another voter.
+            state.record(Event::MutationAttempt(voter))?;
+        }
+        if matches!(
+            state.interruption.as_ref(),
+            Some(Interruption::DropCommitReply { offline } | Interruption::ReplyDropped { offline })
+                if *offline == voter
+        ) {
+            state.record(Event::Offline(voter))?;
+            return Err(Status::unavailable("fixture voter is offline"));
+        }
         let rows = if *request == self.bootstrap {
             state.record(Event::Bootstrap)?;
             vec![
@@ -122,9 +155,28 @@ impl Repeated {
                 usage(&state),
             ]
         } else if request.comparisons == self.ready.comparisons {
-            self.lookup(request, &mut state)?
+            let rows = self.lookup(request, &mut state)?;
+            if matches!(state.interruption, Some(Interruption::AfterPreflight)) {
+                assert_eq!(state.events.last(), Some(&Event::Lookup(vec![0])));
+                assert_eq!(state.revision, 1);
+                // Return the clean preflight snapshot, then keep this voter
+                // unavailable for the publication snapshot and later reads.
+                state.interruption = Some(Interruption::DropCommitReply { offline: voter });
+            }
+            rows
         } else {
-            self.publish(request, &mut state)?
+            let rows = self.publish(request, &mut state)?;
+            if let Some(Interruption::DropCommitReply { offline }) = &state.interruption {
+                let offline = *offline;
+                // The shared ledger already includes the receipt and usage
+                // update. Only the successful mutation response is lost.
+                state.interruption = Some(Interruption::ReplyDropped { offline });
+                state.record(Event::LostReply(voter))?;
+                return Err(Status::unavailable(
+                    "fixture lost committed mutation response",
+                ));
+            }
+            rows
         };
         Ok(TransactionReply {
             header: Some(Header {
@@ -257,7 +309,10 @@ fn digest(data: &[u8]) -> ApiDigest {
     }
 }
 
-async fn write_batch(router: &Service, items: &[usize]) {
+async fn batch_reply(
+    router: &Service,
+    items: &[usize],
+) -> Result<BatchUpdateBlobsResponse, Status> {
     let requests = items
         .iter()
         .map(|&index| {
@@ -269,7 +324,7 @@ async fn write_batch(router: &Service, items: &[usize]) {
             }
         })
         .collect();
-    let reply = unary::<_, BatchUpdateBlobsResponse>(
+    unary::<_, BatchUpdateBlobsResponse>(
         router.ready.address,
         WRITE,
         BatchUpdateBlobsRequest {
@@ -279,8 +334,13 @@ async fn write_batch(router: &Service, items: &[usize]) {
         },
     )
     .await
-    .expect("quorum batch write")
-    .into_inner();
+    .map(Response::into_inner)
+}
+
+async fn write_batch(router: &Service, items: &[usize]) {
+    let reply = batch_reply(router, items)
+        .await
+        .expect("quorum batch write");
     assert_eq!(reply.responses.len(), items.len());
     for (row, &index) in reply.responses.iter().zip(items) {
         assert_eq!(row.digest.as_ref(), Some(&digest(BODIES[index])));
@@ -432,6 +492,114 @@ async fn duplicate_recreates_owner_copy_without_an_extra_catalog_lookup() {
     }
 
     stop(&mut router);
+    for owner in &mut owners {
+        stop(owner);
+    }
+    metadata.tasks.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voter_outage_and_lost_publication_reply_preserve_one_blob_receipt() {
+    let root = TestRoot::new().unwrap();
+    let paths = ["first", "second", "third"].map(|name| root.store(name).unwrap());
+    let mut owners = paths
+        .each_ref()
+        .map(|dir| root.start(root.owner(dir, 0), START).unwrap());
+    let ports = owners.each_ref().map(|owner| owner.ready.address.port());
+    let (first, second, third) = tokio::join!(pin(&owners[0]), pin(&owners[1]), pin(&owners[2]));
+    let mut metadata = start_metadata(&root, ports, [first, second, third], |config| {
+        let mut fixture = catalog_fixture(config);
+        fixture.repeated = Some(Repeated::new(&fixture));
+        fixture
+    })
+    .await;
+    let catalog = metadata.fixture.repeated.as_ref().unwrap();
+    let mut router = start_router(&root, &metadata.config);
+    assert_eq!(catalog.take_events(), [Event::Bootstrap]);
+    catalog.interrupt_after_preflight();
+
+    let error = batch_reply(&router, &[0])
+        .await
+        .expect_err("the client must not receive success after an ambiguous commit");
+    assert_eq!(error.code(), Code::Unavailable, "{error}");
+    assert_eq!(
+        catalog.take_events(),
+        [
+            Event::Lookup(vec![0]),
+            Event::Offline(VOTERS[0]),
+            Event::Lookup(vec![0]),
+            Event::MutationAttempt(VOTERS[1]),
+            Event::Publish(0),
+            Event::LostReply(VOTERS[1]),
+        ],
+        "the publication read can fail over, but the ambiguous mutation must never replay",
+    );
+    assert_eq!(catalog.committed(), (2, [Some(2), None]));
+    for owner in &owners {
+        owner_bytes(owner, 0, true).await;
+    }
+
+    stop(&mut router);
+    let mut recovered = start_router(&root, &metadata.config);
+    // A different process reads the receipt from a surviving voter and
+    // validates the physical bytes. The first voter is still unavailable.
+    owner_bytes(&recovered, 0, true).await;
+    assert_eq!(
+        catalog.take_events(),
+        [
+            Event::Offline(VOTERS[0]),
+            Event::Bootstrap,
+            Event::Lookup(vec![0])
+        ],
+    );
+    write_batch(&recovered, &[0]).await;
+    assert_eq!(catalog.take_events(), [Event::Lookup(vec![0])]);
+    assert_eq!(catalog.committed(), (2, [Some(2), None]));
+
+    // Independently query the voter that received neither the preflight
+    // nor the mutation and verify both candidate receipt rows and usage.
+    let keys = BODIES.map(object_key);
+    let mut audit = metadata.fixture.ready.clone();
+    audit.success = vec![get(&keys[0]), get(&keys[1]), get(USAGE)];
+    let reply = unary::<_, TransactionReply>(metadata.voters[2], TXN, audit)
+        .await
+        .expect("surviving voter exposes committed metadata")
+        .into_inner();
+    assert!(reply.applied);
+    assert_eq!(reply.header.unwrap().revision, 2);
+    let [receipt, unexpected, usage]: [_; 3] = reply.responses.try_into().expect("audit rows");
+    let receipt = receipt.range.unwrap();
+    assert_eq!(receipt.count, 1);
+    let fingerprint: [u8; 32] = Sha256::digest(&metadata.fixture.config).into();
+    assert_eq!(
+        receipt.rows,
+        [Row {
+            key: keys[0].clone(),
+            created: 2,
+            revision: 2,
+            version: 1,
+            value: seal(&keys[0], &fingerprint),
+        }]
+    );
+    let unexpected = unexpected.range.unwrap();
+    assert_eq!(unexpected.count, 0);
+    assert!(unexpected.rows.is_empty());
+    let usage = usage.range.unwrap();
+    assert_eq!(usage.count, 1);
+    let [row]: [_; 1] = usage.rows.try_into().expect("one usage row");
+    assert_eq!(
+        row,
+        Row {
+            key: USAGE.to_vec(),
+            created: 1,
+            revision: 2,
+            version: 2,
+            value: seal(USAGE, &usage_body(1)),
+        }
+    );
+    assert_eq!(catalog.take_events(), [Event::Lookup(vec![0, 1])]);
+
+    stop(&mut recovered);
     for owner in &mut owners {
         stop(owner);
     }
