@@ -83,6 +83,11 @@ and leaves the exit marker to the supervisor.
 Wait for `OWNER_COMPLETE slot=N` from all owners and
 `VOTER_FINISHED slot=N` from all voters. Capture the terminal guest
 exit marker from the initrd supervisor after the script returns.
+The reopen router finishes its exact 178-row catalog audit before
+the shared `finish` marker. Each owner then reopens its store and
+checks all three eight-record race ranges locally, in addition to the
+original and unpublished companion ranges. Use the corresponding
+ordered pins from the catalog audit to verify each direct receipt.
 The [receipt verifier](../../../native/service/examples/quorum-guests/README.md)
 checks the two phases, boot roster and role-specific evidence. The
 seven guests still share one physical host and failure domain.

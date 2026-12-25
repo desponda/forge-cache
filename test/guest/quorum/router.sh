@@ -100,16 +100,23 @@ for port in "$a" "$b"; do
     probe missing "$port" 24 4
     probe missing "$port" 2147483648 24
 done
-# Independent inspection uses an exact bound one beyond the expected
-# 98 rows. A truncated snapshot or any extra row invalidates the run.
-(
-    ulimit -f 256
-    timeout -k 2 10 etcdctl --endpoints=http://198.51.100.4:19203 \
-        --command-timeout=6s --write-out=json get /forge/v1/ --prefix --limit=99
-) >/tmp/snapshot
-quorum-audit "$cfg" </tmp/snapshot
+# Query one row beyond each expected namespace size. Any extra row or a
+# truncated snapshot fails the independent auditor.
+audit_catalog() {
+    limit=$1
+    shift
+    (
+        ulimit -f 256
+        timeout -k 2 10 etcdctl --endpoints=http://198.51.100.4:19203 \
+            --command-timeout=6s --write-out=json get /forge/v1/ --prefix \
+            --consistency=l --limit="$limit"
+    ) >/tmp/snapshot
+    timeout -k 2 10 quorum-audit "$cfg" "$@" </tmp/snapshot
+}
+audit_catalog 99
 if [ "$phase" = reopen ]; then
     probe race "$a" "$b" 8
+    audit_catalog 179 --post-race
 fi
 cmp /data/initial "$cfg"
 stop "$pa"; pa=

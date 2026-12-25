@@ -86,5 +86,10 @@ done
 timeout -k 2 30 quorum-probe owner-audit "$port" 0 24
 if [ "$slot" = 3 ]; then mode=missing; else mode=owner-audit; fi
 timeout -k 2 30 quorum-probe "$mode" "$port" 2147483648 24
+if [ "$phase" = reopen ]; then
+    for first in 10000 20000 30000; do
+        timeout -k 2 30 quorum-probe owner-audit "$port" "$first" 8
+    done
+fi
 stop
 echo "OWNER_COMPLETE slot=$slot"

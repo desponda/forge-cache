@@ -35,17 +35,43 @@ fn race() -> String {
 }
 
 fn owner_audit(slot: usize, first: u64) -> String {
+    let (count, bytes) = match first {
+        0 => (24, 4_052_147),
+        2_147_483_648 => (24, COMPANION_BYTES),
+        10_000 => (8, 1_403_634),
+        20_000 => (8, 1_374_968),
+        30_000 => (8, 1_403_639),
+        _ => panic!("unexpected owner audit fixture range"),
+    };
     json!({
         "schema": "forge-quorum-probe-v1", "mode": "owner-audit", "port": 19090,
-        "owner_identity": format!("{slot:064x}"), "first": first, "count": 24,
-        "verified_records": 24, "verified_blobs": 72,
-        "verified_bytes": if first == 0 { 4_052_147 } else { COMPANION_BYTES },
-        "missing_actions": 24,
+        "owner_identity": format!("{slot:064x}"), "first": first, "count": count,
+        "verified_records": count, "verified_blobs": 3 * count,
+        "verified_bytes": bytes, "missing_actions": count,
     })
     .to_string()
 }
 
 const COMPANION_BYTES: u64 = 4_150_671;
+
+fn audit(post_race: bool) -> String {
+    let (revision, records, blob_keys, action_keys, action_bytes) = if post_race {
+        (246, 48, 144, 32, 7495)
+    } else {
+        (150, 24, 72, 24, 5620)
+    };
+    let pins = [1, 2, 3].map(|slot| format!("{slot:064x}"));
+    let mut receipt = json!({
+        "revision": revision, "records": records, "blob_keys": blob_keys,
+        "action_keys": action_keys, "action_bytes": action_bytes,
+        "config_sha256": format!("{:064x}", 7),
+        "owner_pins": pins,
+    });
+    if post_race {
+        receipt["race_winners"] = json!([1, 1, 1, 1, 1, 1, 1, 1]);
+    }
+    receipt.to_string()
+}
 
 const UNAME: &str = "Linux guest 7.3.9 #1 SMP aarch64 Linux";
 
@@ -97,13 +123,10 @@ fn router_log(fresh: bool) -> String {
             report("missing", port, 1 << 31, 24),
         ]);
     }
-    events.push(
-        json!({"revision": 150, "records": 24, "blob_keys": 72, "action_keys": 24,
-        "action_bytes": 5620})
-        .to_string(),
-    );
+    events.push(audit(false));
     if !fresh {
         events.push(race());
+        events.push(audit(true));
     }
     events.push(format!(
         "ROUTER_COMPLETE phase={}",
@@ -127,10 +150,18 @@ fn node(fresh: bool, id: usize) -> String {
         } else {
             owner_audit(slot, 1 << 31)
         };
-        format!(
-            "OWNER_READY slot={slot}\n{fault}{}\n{second}\nOWNER_COMPLETE slot={slot}",
+        let mut events = format!(
+            "OWNER_READY slot={slot}\n{fault}{}\n{second}\n",
             owner_audit(slot, 0)
-        )
+        );
+        if !fresh {
+            for first in [10_000, 20_000, 30_000] {
+                events.push_str(&owner_audit(slot, first));
+                events.push('\n');
+            }
+        }
+        events.push_str(&format!("OWNER_COMPLETE slot={slot}"));
+        events
     } else {
         let slot = id - 4;
         let fault = if fresh && slot < 3 {
@@ -179,7 +210,11 @@ impl Fixture {
     fn rejects(&self, path: &str, from: &str, to: &str, error: &str) {
         let path = self.0.join(path);
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains(from), "fixture match");
+        assert!(
+            text.contains(from),
+            "missing fixture text {from:?} in {}",
+            path.display()
+        );
         fs::write(&path, text.replacen(from, to, 1)).unwrap();
         let observed = check(&self.0).unwrap_err();
         fs::write(path, text).unwrap();
@@ -200,7 +235,8 @@ fn reports_complete_two_phase_receipts_including_postflight_and_lan_rows() {
     assert_eq!(receipt["unique_boots"], 14);
     assert_eq!(receipt["committed_records_before_race"], 24);
     assert_eq!(receipt["reopen_race_rounds"], 8);
-    assert_eq!(receipt["direct_owner_probe_receipts"], 12);
+    assert_eq!(receipt["direct_owner_probe_receipts"], 21);
+    assert_eq!(receipt["reopen"]["catalog_after_race"]["revision"], 246);
     assert_eq!(receipt["fresh"]["lan"][1]["dropped"], 1);
     assert_eq!(receipt["kernel"], UNAME);
     assert_eq!(receipt["reopen"]["race"]["first_router_action_wins"], 8);
@@ -271,7 +307,7 @@ fn refuses_incomplete_roles_changed_config_and_bad_direct_ownership() {
         "reopen/node1.log",
         &format!("CONFIG_SHA256={:064x}", 7),
         &format!("CONFIG_SHA256={:064x}", 8),
-        "fingerprint changed",
+        "incorrect pre-race catalog audit",
     );
     fixture.rejects(
         "reopen/node3.log",
@@ -308,9 +344,7 @@ fn refuses_wrong_probe_totals_out_of_order_audit_race_and_host_counters() {
         "\"action_bytes\":5619",
         "incorrect pre-race catalog audit",
     );
-    let audit = json!({"revision": 150, "records": 24, "blob_keys": 72, "action_keys": 24,
-        "action_bytes": 5620})
-    .to_string();
+    let audit = audit(false);
     fixture.rejects(
         "reopen/node1.log",
         &format!("{audit}\n{}", race()),
@@ -429,7 +463,7 @@ VOTER_READY slot=2",
         "extra IPv4 address",
     );
     fixture.rejects(
-        "reopen/node1.log",
+        "fresh/node1.log",
         "\"revision\":150",
         "\"revision\":151",
         "catalog revision changed",
@@ -437,6 +471,63 @@ VOTER_READY slot=2",
     let missing = fixture.0.join("reopen/node7.log");
     fs::remove_file(&missing).unwrap();
     assert!(check(&fixture.0).unwrap_err().contains("reopen/node7.log"));
+}
+
+#[test]
+fn rejects_unbound_pins_missing_direct_race_bytes_and_bad_post_race_catalog() {
+    let fixture = Fixture::new();
+    // Change every direct claim on one guest together. The catalog roster
+    // still binds that slot independently of agreement among its receipts.
+    let original = node(true, 2);
+    let swapped = original.replace(&format!("{:064x}", 1), &format!("{:064x}", 9));
+    fixture.rejects(
+        "fresh/node2.log",
+        &original,
+        &swapped,
+        "pin differs from catalog configuration",
+    );
+    fixture.rejects(
+        "reopen/node4.log",
+        &format!("{}\n", owner_audit(3, 30_000)),
+        "",
+        "complete direct owner checks",
+    );
+    fixture.rejects(
+        "reopen/node3.log",
+        &owner_audit(2, 20_000),
+        &owner_audit(1, 20_000),
+        "owner pin changed in direct race checks",
+    );
+    fixture.rejects(
+        "reopen/node3.log",
+        &owner_audit(2, 30_000),
+        &owner_audit(2, 20_000),
+        "incorrect direct physical owner audit",
+    );
+    fixture.rejects(
+        "reopen/node1.log",
+        &format!("{}\n", audit(true)),
+        "",
+        "expected a complete JSON receipt",
+    );
+    fixture.rejects(
+        "reopen/node1.log",
+        "\"race_winners\":[1,1,1,1,1,1,1,1]",
+        "\"race_winners\":[2,1,1,1,1,1,1,1]",
+        "catalog winners disagree with routed race totals",
+    );
+    for (from, to) in [
+        ("\"blob_keys\":144", "\"blob_keys\":143"),
+        ("\"action_bytes\":7495", "\"action_bytes\":7494"),
+        ("\"revision\":246", "\"revision\":245"),
+    ] {
+        fixture.rejects(
+            "reopen/node1.log",
+            from,
+            to,
+            "incorrect post-race catalog audit",
+        );
+    }
 }
 
 #[test]

@@ -190,20 +190,30 @@ fn owner(events: &[&str], phase: Phase, slot: usize) -> Result<String> {
             .strip_prefix(&["OWNER_STOPPED slot=3", "OWNER_REJOINED slot=3"])
             .ok_or("missing owner loss and recovery")?;
     }
-    let [original, refused, complete] = events else {
-        return Err("expected two direct owner checks and completion".into());
-    };
-    let pin = router::owner_audit(original, 0)?;
+    let count = if phase.fresh() { 3 } else { 6 };
+    require(
+        events.len() == count,
+        "expected complete direct owner checks and completion",
+    )?;
+    let pin = router::owner_audit(events[0], 0, 24)?;
     if slot == 3 {
-        router::probe(&mut [*refused].iter(), "missing", 19_090, 1 << 31, 24)?;
+        router::probe(&mut [events[1]].iter(), "missing", 19_090, 1 << 31, 24)?;
     } else {
         require(
-            router::owner_audit(refused, 1 << 31)? == pin,
+            router::owner_audit(events[1], 1 << 31, 24)? == pin,
             "owner pin changed between direct checks",
         )?;
     }
+    if !phase.fresh() {
+        for (event, first) in events[2..5].iter().zip(router::RACE_STARTS) {
+            require(
+                router::owner_audit(event, first, router::RACE_ROUNDS)? == pin,
+                "owner pin changed in direct race checks",
+            )?;
+        }
+    }
     require(
-        *complete == format!("OWNER_COMPLETE slot={slot}"),
+        events[count - 1] == format!("OWNER_COMPLETE slot={slot}"),
         "missing owner completion",
     )?;
     Ok(pin)
@@ -283,6 +293,10 @@ fn phase(root: &Path, phase: Phase, boots: &mut BTreeSet<String>) -> Result<Phas
     for slot in 1..=3 {
         let pin = owner(&nodes[slot].events, phase, slot)
             .map_err(|error| format!("{}: {error}", paths[slot].display()))?;
+        require(
+            pin == audit.pins[slot - 1],
+            &format!("owner slot {slot} pin differs from catalog configuration"),
+        )?;
         require(!owners.contains(&pin), "duplicate direct owner pin")?;
         owners.push(pin);
         voter_exits.extend(
@@ -329,6 +343,7 @@ fn check(root: &Path) -> Result<Value> {
         "unique_boots": boots.len(),
         "kernel": reopen.kernel,
         "config_sha256": reopen.audit.config,
+        "owner_pins": reopen.owners,
         "fresh": {
             "catalog_revision": fresh.audit.revision, "lan": fresh.lan, "voter_exits": fresh.voter_exits,
         },
@@ -337,10 +352,11 @@ fn check(root: &Path) -> Result<Value> {
             "lan": reopen.lan,
             "voter_exits": reopen.voter_exits,
             "race": reopen.audit.race,
+            "catalog_after_race": reopen.audit.post_race,
         },
         "committed_records_before_race": 24,
         "reopen_race_rounds": 8,
-        "direct_owner_probe_receipts": 12,
+        "direct_owner_probe_receipts": 21,
     }))
 }
 
