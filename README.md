@@ -62,8 +62,9 @@ separate gRPC smoke against the persistent Rust service.
 | `bash scripts/linux-smoke.sh native/service/target/release/forge-service` | Linux gRPC cold, warm and edited builds against the native service |
 | `cargo run --locked --manifest-path native/Cargo.toml --no-default-features --example bazel-http -- --bazel BAZEL` | Windows HTTP cold, warm and edited builds through PowerShell 7 |
 
-Retained JavaScript clients exercise the native service. Install their
-dependencies with `npm ci --ignore-scripts`. See the [tooling backlog](docs/TOOLING.md).
+Use the Cargo examples for native service benchmarks. The active native
+verification and replay commands require no Node.js or npm setup. See the
+[tooling guide](docs/TOOLING.md).
 
 GitHub Actions runs verification on Linux and Windows. Pushing a v-prefixed
 version tag publishes a source archive and checksum after verification.
@@ -81,7 +82,7 @@ This synthetic case exercises boundary recovery. It cannot establish NVMe endura
 | [native/service/](native/service/) | Rust REAPI server and persistent index |
 | [native/](native/) | CDC, storage tests and the portable HTTP smoke fixture |
 | [test/](test/) | Bazel replay fixtures |
-| [tools/](tools/) | Native service benchmark clients |
+| [native/service/examples/](native/service/examples/) | Native service benchmark clients and verification tools |
 | [scripts/](scripts/) | Linux and Windows Bazel smoke tests |
 | [proto/](proto/) | Vendored protocol definitions |
 | [docs/](docs/) | Architecture, production requirements and verification guides |

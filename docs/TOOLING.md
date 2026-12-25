@@ -1,6 +1,6 @@
 # Repository tooling
 
-Use Rust for new native verification and for tooling that exercises storage behavior or platform-specific process controls. Keep developer entrypoints in Cargo examples or integration tests. Use separate modules for fixture setup, process control and assertions where those responsibilities differ. Examples stay outside the production binary and container. The SQLite reference server is retired. Preserve the JavaScript protocol clients that exercise the native service until their Rust replacements have matching evidence. Keep shell and PowerShell for platform launch and environment setup. Avoid adding Python or JavaScript ports as an intermediate migration step.
+Use Rust for new native verification and for tooling that exercises storage behavior or platform-specific process controls. Keep developer entrypoints in Cargo examples or integration tests. Use separate modules for fixture setup, process control and assertions where those responsibilities differ. Examples stay outside the production binary and container. The SQLite reference server and native JavaScript clients can be reproduced from the revisions pinned in their guides. Keep shell and PowerShell for platform launch and environment setup.
 
 ## Repository and native acceptance checks
 
@@ -84,8 +84,8 @@ partition vectors and expected owner copies.
 | Bazel replay | `test/bazel/check.py`, `test/bazel/rebuild.py`, `test/bazel/test_growth.py` and `test/bazel/test_rebuild.py`. Linux CI runs the replays and Python unit discovery. The Bazel growth, rebuild and verification guides document manual variants. | Preserve independent output and execution-log expectations, topology and failure cases, fresh output bases and the pinned Bazel version. Compare offline fixtures and live cold, warm, edited, outage and recovery runs before switching. |
 | Bazel smoke | `native/examples/bazel-http`, `scripts/linux-smoke.sh` and `scripts/bazel-smoke.ps1`. The verification workflow runs Linux HTTP, Linux REAPI gRPC and Windows HTTP. | Rust owns both 5 MiB payload vectors and the test HTTP cache. Keep cold, warm and edited evidence, including digest-checked outputs and the Windows AC upload and read. |
 | Linux file-size fault | The [Rust pressure test](CLUSTER_PRESSURE.md) sets `RLIMIT_FSIZE` and ignores `SIGXFSZ` only in the disposable child process. | Both configured quota and file-size pressure must preserve the verified partial copies, refusal status and recovery. |
-| Durable admission and frontend benchmarks | `scripts/admit.py`, `tools/admit.mjs` and `tools/frontend-bursts.mjs` target native services. The verification guide records their commands and workload versions. | Preserve seeds, trial order, timings, checks, environment metadata and output schemas. The old Node HTTP pair remains historical. |
-| Native service protocol and lifecycle clients | `scripts/native-*.mjs`, `scripts/lib/` and shared gRPC dependencies in `package.json`. See `verify.yml` for CI selectors and the verification guide for experiments. | Port one fixture family at a time. Keep exact per-object ledgers, negative paths, outage/reopen evidence, deadlines and resource accounting. Remove each client only after its replacement passes on Linux. |
+| Durable admission and frontend benchmarks | The [paired admission trials](VERIFICATION.md#durable-admissions-over-grpc) use `admission-trial` and its sibling `rpc-replay` example. The [frontend bursts](VERIFICATION.md#frontend-read-bursts) use `rpc-replay bursts`. | Keep the driver revision fixed across both arms. Use the pinned historical checkouts to reproduce Python and Node measurements. |
+| Native service protocol and lifecycle clients | The [Rust service tests and examples](VERIFICATION.md#rust-only-verification) run the native protocol, restart and fault fixtures. | Keep exact per-object ledgers, negative paths, outage and reopen evidence, deadlines and resource accounting. |
 | Operator startup and health | `forge-verify native-config FORGE_SERVICE` and `forge-verify native-health FORGE_SERVICE` run in Linux CI. See the [operator checks](VERIFICATION.md#operator-checks). | Keep the runtime diagnostics, no-write startup rejections, exact group and owner reports, bounded stalls, and damaged-membership checks. |
 | Graceful shutdown | `forge-verify native-shutdown FORGE_SERVICE` runs in Linux CI. See [native shutdown](VERIFICATION.md#native-shutdown). | Preserve admitted upload flow control, GOAWAY, repeated SIGTERM, exact acknowledgement and reopen, and idle frontend and router termination. |
 | Maintenance fences and inventory pins | `forge-verify native-maintenance-fences FORGE_SERVICE` runs in Linux CI. Run `forge-verify native-inventory-pins FORGE_SERVICE` for the real 30-second lease and action churn. See [operator checks](VERIFICATION.md#operator-checks). | Preserve action and replica readback after the single winning cutover, the fixed pin deadline, and independent file allocation and charge checks. |
@@ -98,7 +98,7 @@ partition vectors and expected owner copies.
 Refresh the inventory with:
 
 ```sh
-git ls-files '*.py' '*.mjs'
+git ls-files '*.py'
 git grep -inE 'python|pyyaml|\.py\b' -- . ':!proto'
 ```
 

@@ -388,13 +388,15 @@ Against 6dce0a5 on a shared Linux overlay filesystem, adjacent reads alone reduc
 
 ## Durable admissions over gRPC
 
-With the Node 24 client dependencies installed, build two release binaries from separate revisions and run on Linux. Use an existing private directory on the filesystem under test for TMPDIR.
+Build the two service release binaries from separate revisions. On Linux, build the Rust trial runner and its sibling RPC client into the same release examples directory. Use an existing private directory on the test filesystem for `TMPDIR`.
 
-    TMPDIR=/absolute/path/to/scratch python3 scripts/admit.py /path/to/baseline /path/to/candidate > admissions.jsonl
+    cargo build --locked --release --manifest-path native/service/Cargo.toml --example admission-trial --example rpc-replay
+    TMPDIR=/absolute/path/to/scratch native/service/target/release/examples/admission-trial \
+      /path/to/baseline /path/to/candidate > admissions.jsonl
 
-Version 1 alternates six pairs with fresh 192 MiB stores. Each process receives distinct 60 KiB objects over one loopback channel. Time 128 calls each at widths one and sixteen after 16 and eight warmup calls respectively, then 512 warm reads after 32 warmup reads. Report per-call latency and blobs per second. The client checks every returned digest and byte, terminates the server, reopens the store and verifies all 2,320 objects. A failure stops the run. Confirm twelve rows and compare medians by binary, operation and width. The process CPU counters exclude client CPU. The restart check does not simulate power loss.
+Version 1 alternates six pairs with fresh 192 MiB stores. Each process receives distinct 60 KiB objects over one loopback channel. Time 128 calls each at widths one and sixteen after 16 and eight warmup calls respectively, then 512 warm reads after 32 warmup reads. Per-RPC latency runs through receipt of the decoded reply. Timed phase elapsed includes response verification and excludes warmup. The runner terminates the server, reopens the store and verifies all 2,320 objects. A failure stops the run. Confirm twelve rows and compare medians by binary, operation and width. Use the same driver build for both arms. Each row identifies the two service binaries and the RPC client by hash. Linux procfs CPU samples report server and client separately. The restart check does not simulate power loss.
 
-A six-pair development run against 6dce0a5 used the same v1 request sequence and restart checks on shared Linux overlay storage. The client was subsequently packaged with independent proto loading. All 27,840 reopened blobs matched. Median trial results follow.
+A historical six-pair development run against `6dce0a5` used the same v1 request sequence and restart checks on shared Linux overlay storage. The Node client was subsequently packaged with independent proto loading. The Python runner and Node client are available in the [grouped-write checkout](https://github.com/desponda/forge-cache/tree/785dc4d785f885f2005cc02e4e45cd05d6c659b3) at `scripts/admit.py` and `tools/admit.mjs`. All 27,840 reopened blobs matched. Median trial results follow.
 
 | Workload | Blobs/s before → after | RPC p50 ms | RPC p95 ms | RPC p99 ms |
 | --- | --- | --- | --- | --- |
@@ -412,9 +414,14 @@ The service tests cover the 64-chunk group boundary with a rejected item and the
 
 ## Concurrent singleton uploads
 
-Run `python3 scripts/admit.py --concurrent BASELINE_BINARY CANDIDATE_BINARY` using the same environment as the serial test. Workload v2 uses one loopback channel, one outstanding singleton per lane, 64 warmups and 512 timed uploads. Each lane visits its own deterministic partition of distinct 60 KiB blobs. Each of six pairs rotates the order of 1, 4 and 8 lanes and alternates server order. Check all 36 rows, including 576 verified blobs per reopen. Compare medians of the trial statistics by lane count.
+Use the same release examples and test filesystem as the serial trial.
 
-An initial dedicated writer improved eight-lane throughput but reduced single-lane throughput from 297 to 261 uploads/s. The next experiment kept the uncontended write on its original worker. A development run against e7d926d measured the following on shared Linux overlay storage. The client used the same fixture and partitioning before integration into the benchmark runner.
+    TMPDIR=/absolute/path/to/scratch native/service/target/release/examples/admission-trial \
+      --concurrent /path/to/baseline /path/to/candidate > concurrent.jsonl
+
+Workload v2 uses one loopback channel, one outstanding singleton per lane, 64 warmups and 512 timed uploads. Each lane visits its own deterministic partition of distinct 60 KiB blobs. Each of six pairs rotates the order of 1, 4 and 8 lanes and alternates server order. Check all 36 rows, including 576 verified blobs per reopen. Compare medians of the trial statistics by lane count.
+
+An initial dedicated writer improved eight-lane throughput but reduced single-lane throughput from 297 to 261 uploads/s. The next experiment kept the uncontended write on its original worker. A historical development run against `e7d926d` measured the following on shared Linux overlay storage. The Node client used the same fixture and partitioning before integration into the Python runner. Both historical drivers are available in the [contended-commit checkout](https://github.com/desponda/forge-cache/tree/e46ada0b440a27facf2db7230b57c212b79694a8).
 
 | Lanes | Uploads/s before → after | p50 ms | p95 ms | p99 ms | Server CPU µs/upload |
 | --- | --- | --- | --- | --- | --- |
@@ -473,20 +480,21 @@ The grouped placement fixture mixes one retained chunk, two new chunks and one r
 
 ## Frontend read bursts
 
-Run the v1 loopback workload after the [Rust service build](#rust-reapi-service) with storage overrides unset.
+Run the v1 loopback workload on Linux from the repository root with storage overrides unset.
 
-    FORGE_SHARE_READS=0 node tools/frontend-bursts.mjs native/service/target/release/forge-service
-    FORGE_SHARE_READS=1 node tools/frontend-bursts.mjs native/service/target/release/forge-service
+    cargo build --locked --release --manifest-path native/service/Cargo.toml --bin forge-service --example rpc-replay
+    FORGE_SHARE_READS=0 native/service/target/release/examples/rpc-replay bursts native/service/target/release/forge-service
+    FORGE_SHARE_READS=1 native/service/target/release/examples/rpc-replay bursts native/service/target/release/forge-service
 
 Run `cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service frontend::batch` for deterministic overlap. The handler test polls both requests before dispatch and counts owner operations with and without leader cancellation. The [frontend contract tests](FRONTEND_CONTRACT.md) also require DATA_LOSS on malformed singleton replies with sharing enabled. A new read after dispatch must not inherit an older pending miss.
 
-Use the same script for each binary. Start at least six fresh pairs, alternating binary order. Collect one JSON line per process. The script starts one storage owner with metrics and one frontend. It uploads four deterministic blobs per size (seed 42) directly to the owner. A single gRPC client sends four simultaneous singleton BatchReadBlobs calls through the frontend, rotating the key between bursts. Compare four requests for one digest with four different digests. Each cell runs four warmup bursts and 32 measured bursts. Wait for all four responses and verify their bytes before the next burst.
+Use the same release replay driver for both arms. Start at least six fresh pairs, alternating arm order. Collect one JSON line per invocation. The driver starts one storage owner with metrics and one frontend. It uploads four deterministic blobs per size (seed 42) directly to the owner. A single gRPC channel carries four simultaneous singleton BatchReadBlobs calls through the frontend, rotating the key between bursts. Compare four requests for one digest with four different digests. Each cell runs four warmup bursts and 32 measured bursts. The driver waits for all four responses and verifies their bytes before the next burst.
 
-For each size and pattern, report successful owner calls, verified bytes and the median and range of each latency percentile across trials. RPC times end when the client callback runs. Checking earlier replies on the same event loop can delay later callbacks. Cell elapsed time includes client verification. The 128 samples per cell give a noisy p99. Each distinct-key cell must reach the owner 128 times. The same-key count can range from 32 to 128 depending on overlap. Check that hits equal calls and bytes equal calls times object size. These counters cover origin traffic only. This synthetic workload does not measure disk writes or predict a real build's hit rate.
+For each size and pattern, report successful owner calls, verified bytes and the median and range of each latency percentile across trials. Rust RPC times run through receipt of the decoded reply. Cell elapsed time includes client verification. The 128 samples per cell give a noisy p99. Each distinct-key cell must reach the owner 128 times. The same-key count can range from 32 to 128 depending on overlap. Check that hits equal calls and bytes equal calls times object size. These counters cover origin traffic only. This synthetic workload does not measure disk writes or predict a real build's hit rate.
 
 ### Why sharing defaults to off
 
-In six alternating pairs on a shared Linux host, the forwarding baseline and the prototype with sharing and immutable response buffers each served 3,072 measured reads. The prototype preceded the runtime switch. Trials used the v1 request pattern above, Node 24.22.3 and release builds. No project builds ran during these pairs. Each row gives six prototype owner call counts and the medians of per-trial client percentiles in milliseconds. Each baseline cell made 128 owner calls.
+In six historical alternating pairs on a shared Linux host, the forwarding baseline and the prototype with sharing and immutable response buffers each served 3,072 measured reads. The prototype preceded the runtime switch. Trials used the v1 request pattern above, Node 24.22.3 and release builds. Node RPC times ended at callback execution, so checking earlier replies on the same event loop could delay later callbacks. No project builds ran during these pairs. Each row gives six prototype owner call counts and the medians of per-trial client percentiles in milliseconds. Each baseline cell made 128 owner calls.
 
 | Bytes | Pattern | Prototype owner calls by trial | p50 baseline → prototype | p95 | p99 |
 | --- | --- | --- | --- | --- | --- |
@@ -499,9 +507,9 @@ Every payload matched. With different keys, combined owner and frontend CPU per 
 
 ### Sharing off and on in the same release build
 
-The follow-up on [PR #60](https://github.com/desponda/forge-cache/pull/60) used one release binary for both settings (SHA-256 `83acbd00eff3ffdbacb226fb922c22fb5998cc0c97bc8de74c60bc309cc75461`). Six pairs alternated the order of `FORGE_SHARE_READS=0` and `1` on the frontend. Each trial started a fresh owner and frontend on Linux loopback. Node 24.22.3 sent the v1 bursts above over one channel, with four warmups and 32 timed four-way bursts per cell. All 6,144 timed responses matched their expected digests and bytes.
+The historical follow-up used one release binary for both settings (SHA-256 `83acbd00eff3ffdbacb226fb922c22fb5998cc0c97bc8de74c60bc309cc75461`). Six pairs alternated the order of `FORGE_SHARE_READS=0` and `1` on the frontend. Each trial started a fresh owner and frontend on Linux loopback. Node 24.22.3 sent the v1 bursts above over one channel, with four warmups and 32 timed four-way bursts per cell. All 6,144 timed responses matched their expected digests and bytes. [PR #60](https://github.com/desponda/forge-cache/pull/60) · [Historical burst driver](https://github.com/desponda/forge-cache/blob/53d9d35a41c7d95e8e999299ee173a6001fde967/tools/frontend-bursts.mjs)
 
-Owner calls are listed in pair order. Each timing is the median [minimum–maximum] across six trials in milliseconds. Client percentiles use nearest rank over 128 RPCs per trial. CPU sums owner and frontend task scheduling time per trial, excluding the client. The separate measurement harness sampled Linux /proc task schedstat counters before and after each cell. The checked-in client reports RPC timings and storage counters only.
+Owner calls are listed in pair order. Each timing is the median [minimum–maximum] across six trials in milliseconds. Client percentiles use nearest rank over 128 RPCs per trial. CPU sums owner and frontend task scheduling time per trial, excluding the client. The separate measurement harness sampled Linux /proc task schedstat counters before and after each cell. The Rust burst driver reports RPC timings and storage counters.
 
 | Size | Keys | Sharing | Owner calls | p50 | p95 | p99 | CPU |
 | --- | --- | --- | --- | --- | --- | --- | --- |
