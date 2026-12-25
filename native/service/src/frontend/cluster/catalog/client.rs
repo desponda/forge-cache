@@ -1,0 +1,153 @@
+//! Fixed three-voter etcd client. An exact, linearizable read may try
+//! another voter. A sent mutation is never reissued on transport failure.
+use super::wire::*;
+use prost::Message;
+use std::{sync::atomic::{AtomicUsize, Ordering}, time::Duration};
+use tokio::{sync::Semaphore,time::timeout};
+use tonic::{Code, Status,client::Grpc,codegen::http::uri::PathAndQuery,transport::Channel};
+use tonic_prost::ProstCodec;
+
+const TXN:&str="/etcdserverpb.KV/Txn";
+const MEMBERS:&str="/etcdserverpb.Cluster/MemberList";
+const ATTEMPT:Duration=Duration::from_millis(1800);
+const MAX_WIRE:usize=(1<<20)+(32<<10);
+pub(super) const LIMIT:usize=64;
+
+pub(super) struct Client {
+    channels:[Channel;3],
+    active:AtomicUsize,
+    slots:Semaphore,
+    cluster:u64,
+    voters:[u64;3],
+}
+
+fn invalid()->Status {Status::data_loss("invalid metadata quorum response")}
+fn unavailable()->Status {Status::unavailable("metadata quorum unavailable")}
+
+fn channel(port:u16)->Channel{
+    Channel::from_shared(format!("http://127.0.0.1:{port}"))
+        .expect("loopback endpoint with numeric port")
+        .buffer_size(4)
+        .concurrency_limit(4)
+        .connect_timeout(Duration::from_millis(350))
+        .timeout(ATTEMPT)
+        .connect_lazy()
+}
+
+async fn call<I,O>(endpoint:&Channel,path:&'static str,input:I)->Result<O,Status>
+where I:Message+Send+Sync+'static,O:Message+Default+Send+Sync+'static{
+    if input.encoded_len()>MAX_WIRE {
+        return Err(Status::resource_exhausted("metadata transaction too large"));
+    }
+    timeout(ATTEMPT,async {
+        let mut grpc=Grpc::new(endpoint.clone())
+            .max_encoding_message_size(MAX_WIRE)
+            .max_decoding_message_size(MAX_WIRE);
+        grpc.ready().await.map_err(|_|unavailable())?;
+        let mut request=tonic::Request::new(input);
+        request.set_timeout(ATTEMPT);
+        grpc.unary(request,PathAndQuery::from_static(path),ProstCodec::default())
+            .await.map(|r|r.into_inner()).map_err(|e|match e.code(){
+                Code::ResourceExhausted=>Status::resource_exhausted("metadata capacity exhausted"),
+                Code::DataLoss|Code::InvalidArgument|Code::OutOfRange|Code::Unimplemented=>invalid(),
+                _=>unavailable(),
+            })
+    }).await.map_err(|_|unavailable())?
+}
+
+fn membership(reply:Members)->Result<(u64,u64,[u64;3]),Status>{
+    let h=reply.header.ok_or_else(invalid)?;
+    if h.cluster==0 || h.member==0 || reply.members.len()!=3 || reply.members.iter().any(|v|v.learner||v.id==0){
+        return Err(invalid());
+    }
+    let mut ids:[u64;3]=std::array::from_fn(|i|reply.members[i].id);
+    ids.sort_unstable();
+    if !ids.contains(&h.member)||ids[0]==ids[1]||ids[1]==ids[2]{
+        return Err(invalid());
+    }
+    Ok((h.cluster,h.member,ids))
+}
+
+impl Client {
+    pub fn pinned(ports:[u16;3],cluster:u64,voters:[u64;3])->Self {
+        Self{channels:ports.map(channel),active:AtomicUsize::new(0),slots:Semaphore::new(4),cluster,voters}
+    }
+
+    /// Bootstrap is the only discovery point. It requires all three
+    /// distinct listeners to report the same cluster and voter set.
+    pub async fn discover(ports:[u16;3])->Result<(u64,[u64;3]),Status>{
+        let mut cluster=None;
+        let mut voters=[0;3];
+        for (i,port) in ports.into_iter().enumerate(){
+            let reply=call(&channel(port),MEMBERS,MemberList{linearizable:true}).await?;
+            let (id,member,ids)=membership(reply)?;
+            if cluster.replace((id,ids)).is_some_and(|old|old!=(id,ids)) || voters.contains(&member){
+                return Err(invalid());
+            }
+            voters[i]=member;
+        }
+        Ok((cluster.ok_or_else(invalid)?.0,voters))
+    }
+
+    pub async fn check_membership(&self)->Result<(),Status>{
+        let mut ids=self.voters;
+        ids.sort_unstable();
+        for index in 0..3 {
+            let result=call(&self.channels[index],MEMBERS,MemberList{linearizable:true}).await;
+            if result.as_ref().is_err_and(|e|e.code()==Code::Unavailable) {continue}
+            let observed=membership(result?)?;
+            if observed!=(self.cluster,self.voters[index],ids){
+                return Err(Status::failed_precondition("metadata voter identity changed"));
+            }
+            self.active.store(index,Ordering::Relaxed);
+            return Ok(());
+        }
+        Err(unavailable())
+    }
+
+    pub async fn transact(&self, request:Txn)->Result<Option<Vec<Option<Entry>>>,Status>{
+        let _slot=self.slots.try_acquire().map_err(|_|Status::resource_exhausted("metadata RPC limit"))?;
+        if request.ops.is_empty() || request.ops.len()>LIMIT+1 || request.conditions.len()>LIMIT+3 {
+            return Err(Status::internal("invalid metadata transaction shape"));
+        }
+        let read=request.ops.iter().all(|op|matches!(op.op,Some(RequestOp::Get(_))));
+        let start=self.active.load(Ordering::Relaxed);
+        for offset in 0..if read{3}else{1}{
+            let i=(start+offset)%3;
+            let result=call::<_,TxnReply>(&self.channels[i],TXN,request.clone()).await;
+            if read && result.as_ref().is_err_and(|e|e.code()==Code::Unavailable){continue}
+            let result=validate(self.cluster,self.voters[i],&request,result?)?;
+            self.active.store(i,Ordering::Relaxed);
+            return Ok(result)
+        }
+        Err(unavailable())
+    }
+}
+
+fn validate(cluster:u64,member:u64,request:&Txn,reply:TxnReply)->Result<Option<Vec<Option<Entry>>>,Status>{
+    let h=reply.header.ok_or_else(invalid)?;
+    if h.cluster!=cluster || h.member!=member || h.revision<=0 || h.term==0 {
+        return Err(Status::failed_precondition("unexpected metadata identity or revision"));
+    }
+    if !reply.applied {
+        return if reply.responses.is_empty(){Ok(None)}else{Err(invalid())};
+    }
+    if reply.responses.len()!=request.ops.len(){return Err(invalid())}
+    let mut rows=Vec::with_capacity(request.ops.len());
+    for (op,response) in request.ops.iter().zip(reply.responses){
+        match (&op.op,response.op){
+            (Some(RequestOp::Get(get)),Some(ResponseOp::Read(mut r)))=>{
+                if r.more || r.rows.len()>1 || r.count!=r.rows.len() as i64{return Err(invalid())}
+                let row=r.rows.pop();
+                if let Some(v)=&row && (v.key!=get.key || v.version<=0 || v.created<=0 || v.revision<v.created || v.revision>h.revision || v.lease!=0) {return Err(invalid())}
+                rows.push(row);
+            }
+            (Some(RequestOp::Put(_)),Some(ResponseOp::Written(_)))=>rows.push(None),
+            _=>return Err(invalid()),
+        }
+    }
+    Ok(Some(rows))
+}
+
+#[cfg(test)]
+mod tests;
