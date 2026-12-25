@@ -4,7 +4,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, fs::File, io::Read, sync::Arc, time::Instant};
+use std::{collections::HashSet, fs::File, io::Read, ops::Range, sync::Arc, time::Instant};
 
 const SEED: u32 = 42;
 const BYTES: usize = 60 << 10;
@@ -85,9 +85,50 @@ impl Cell {
         }
     }
 
-    fn batch(self, index: usize) -> std::ops::Range<usize> {
+    fn batch(self, index: usize) -> Range<usize> {
         let first = self.first + index * self.width % self.len;
         first..first + self.width
+    }
+
+    fn attempt(self, phase: &'static str, lane: usize, offset: usize, index: usize) -> Attempt {
+        Attempt {
+            phase,
+            lane,
+            index,
+            request: offset + index,
+            blobs: self.batch(offset + index),
+            put: self.put,
+        }
+    }
+}
+
+struct Attempt {
+    phase: &'static str,
+    // Both indices and the half-open blob range are zero-based. The phase
+    // index ignores warmup. The request index includes it for the cell.
+    lane: usize,
+    index: usize,
+    request: usize,
+    blobs: Range<usize>,
+    put: bool,
+}
+
+impl Attempt {
+    async fn run(self, cas: &mut Cas, blobs: &[Blob]) -> Result<f64> {
+        rpc::call(cas, &blobs[self.blobs.clone()], self.put, false)
+            .await
+            .map_err(|error| {
+                let operation = if self.put { "BatchUpdateBlobs" } else { "BatchReadBlobs" };
+                let cause = if let Some(status) = error.downcast_ref::<tonic::Status>() {
+                    format!("rpc status={} ({:?}): {}", status.code() as i32, status.code(), status.message())
+                } else {
+                    error.to_string()
+                };
+                format!(
+                    "admit phase={} lane={} phase_index={} request_index={} operation={operation} blobs={}..{}: {cause}",
+                    self.phase, self.lane, self.index, self.request, self.blobs.start, self.blobs.end,
+                ).into()
+            })
     }
 }
 
@@ -172,6 +213,7 @@ async fn phase(
     cas: &Cas,
     blobs: &Arc<[Blob]>,
     cell: Cell,
+    phase: &'static str,
     offset: usize,
     count: usize,
 ) -> Result<Vec<f64>> {
@@ -180,7 +222,9 @@ async fn phase(
         let mut samples = Vec::with_capacity(count);
         for i in 0..count {
             samples.push(
-                rpc::call(&mut client, &blobs[cell.batch(offset + i)], cell.put, false).await?,
+                cell.attempt(phase, 0, offset, i)
+                    .run(&mut client, blobs)
+                    .await?,
             );
         }
         return Ok(samples);
@@ -195,8 +239,10 @@ async fn phase(
         tasks.spawn(async move {
             let mut samples = Vec::with_capacity(count.div_ceil(cell.lanes));
             for i in (lane..count).step_by(cell.lanes) {
-                let ms =
-                    rpc::call(&mut client, &blobs[cell.batch(offset + i)], true, false).await?;
+                let ms = cell
+                    .attempt(phase, lane, offset, i)
+                    .run(&mut client, &blobs)
+                    .await?;
                 samples.push((i, ms));
             }
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(samples)
@@ -224,7 +270,7 @@ async fn measure(
     initial: Cpu,
     tick_ms: f64,
 ) -> Result<Value> {
-    phase(cas, blobs, cell, 0, cell.warm).await?;
+    phase(cas, blobs, cell, "warmup", 0, cell.warm).await?;
     let before = cpu(pid)?;
     before.since(initial)?;
     let [rss_before, _] = memory(pid)?;
@@ -233,7 +279,7 @@ async fn measure(
     // Procfs exposes those counters at CLK_TCK granularity.
     let client_before = cpu(client_pid)?;
     let start = Instant::now();
-    let mut samples = phase(cas, blobs, cell, cell.warm, cell.count).await?;
+    let mut samples = phase(cas, blobs, cell, "measured", cell.warm, cell.count).await?;
     let elapsed_ms = rpc::milliseconds(start.elapsed());
     let [client_user, client_system] = cpu(client_pid)?.since(client_before)?;
     let [user, system] = cpu(pid)?.since(before)?;
@@ -304,8 +350,17 @@ pub async fn run(port: &str, pid: &str, ticks: &str, sequence: &str) -> Result<V
     let mut cells = Vec::new();
     match mode {
         Mode::Lanes(0) | Mode::Serial([0]) => {
-            for items in blobs.chunks(16) {
-                rpc::call(&mut cas, items, false, false).await?;
+            for (index, first) in (0..blobs.len()).step_by(16).enumerate() {
+                Attempt {
+                    phase: "reopen",
+                    lane: 0,
+                    index,
+                    request: index,
+                    blobs: first..(first + 16).min(blobs.len()),
+                    put: false,
+                }
+                .run(&mut cas, &blobs)
+                .await?;
             }
         }
         Mode::Lanes(lanes) => {
@@ -344,6 +399,16 @@ pub async fn run(port: &str, pid: &str, ticks: &str, sequence: &str) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::build::bazel::remote::execution::v2::{
+        BatchUpdateBlobsRequest, BatchUpdateBlobsResponse, batch_update_blobs_response,
+        content_addressable_storage_server::{
+            ContentAddressableStorage, ContentAddressableStorageServer,
+        },
+    };
+    use std::{net::Ipv4Addr, sync::Mutex, time::Duration};
+    use tokio::{net::TcpListener, sync::oneshot, time::timeout};
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::{Request, Response, Status, transport::Server};
 
     #[test]
     fn admission_partition_matches_both_historical_corpora() {
@@ -418,5 +483,127 @@ mod tests {
         ] {
             assert!(arguments(port, pid, tick, "0").is_err());
         }
+    }
+
+    struct RefusingOwner {
+        refused: String,
+        rpc_failure: bool,
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[tonic::async_trait]
+    impl ContentAddressableStorage for RefusingOwner {
+        async fn batch_update_blobs(
+            &self,
+            request: Request<BatchUpdateBlobsRequest>,
+        ) -> std::result::Result<Response<BatchUpdateBlobsResponse>, Status> {
+            let requests = request.into_inner().requests;
+            let [item] = requests.as_slice() else {
+                panic!("concurrent admission must send singletons");
+            };
+            let digest = item.digest.as_ref().unwrap();
+            self.requests.lock().unwrap().push(digest.hash.clone());
+            let refused = digest.hash == self.refused;
+            if refused && self.rpc_failure {
+                return Err(Status::resource_exhausted("RPC capacity exhausted"));
+            }
+            let status = refused.then(|| crate::wire::google::rpc::Status {
+                code: tonic::Code::DataLoss as i32,
+                message: "fixture item refusal".into(),
+                ..Default::default()
+            });
+            Ok(Response::new(BatchUpdateBlobsResponse {
+                responses: vec![batch_update_blobs_response::Response {
+                    digest: Some(digest.clone()),
+                    status,
+                }],
+            }))
+        }
+    }
+
+    async fn refused_eight_lane_trial(rejected: usize, rpc_failure: bool) -> (String, Vec<usize>) {
+        const LIMIT: Duration = Duration::from_secs(8);
+        let mut state = SEED;
+        let blobs: Arc<[Blob]> = (0..LANE_BLOBS).map(|_| rpc::blob(&mut state, 16)).collect();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let owner = RefusingOwner {
+            refused: blobs[rejected].digest.hash.clone(),
+            rpc_failure,
+            requests: Arc::clone(&requests),
+        };
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (stop, stopping) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            Server::builder()
+                .add_service(ContentAddressableStorageServer::new(owner))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                    let _ = stopping.await;
+                })
+                .await
+        });
+
+        let cas = rpc::connect(port).unwrap();
+        let pid = std::process::id();
+        let result = timeout(
+            LIMIT,
+            measure(
+                &cas,
+                &blobs,
+                Cell::concurrent(8),
+                pid,
+                cpu(pid).unwrap(),
+                10.0,
+            ),
+        )
+        .await
+        .expect("fixture deadline");
+        drop(cas);
+        stop.send(()).unwrap();
+        timeout(LIMIT, server).await.unwrap().unwrap().unwrap();
+        let indices = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|hash| {
+                blobs
+                    .iter()
+                    .position(|blob| &blob.digest.hash == hash)
+                    .unwrap()
+            })
+            .collect();
+        (
+            result
+                .expect_err("refused trial reported success")
+                .to_string(),
+            indices,
+        )
+    }
+
+    #[tokio::test]
+    async fn warmup_rpc_and_item_refusals_abort_before_measurement() {
+        for (outer, cause) in [
+            (
+                true,
+                "rpc status=8 (ResourceExhausted): RPC capacity exhausted",
+            ),
+            (false, "item status=15 at request item 0"),
+        ] {
+            let (error, indices) = refused_eight_lane_trial(3, outer).await;
+            assert!(error.contains("phase=warmup lane=3 phase_index=3 request_index=3 operation=BatchUpdateBlobs blobs=3..4"), "{error}");
+            assert!(error.contains(cause), "{error}");
+            assert_eq!(indices.iter().filter(|&&id| id == 3).count(), 1);
+            assert!(indices.into_iter().all(|id| id < 64));
+        }
+    }
+
+    #[tokio::test]
+    async fn measured_refusal_identifies_lane_and_absolute_request_after_warmup() {
+        let (error, indices) = refused_eight_lane_trial(69, true).await;
+        assert!(error.contains("phase=measured lane=5 phase_index=5 request_index=69 operation=BatchUpdateBlobs blobs=69..70"), "{error}");
+        assert!(error.contains("rpc status=8"), "{error}");
+        assert_eq!(indices.iter().filter(|&&id| id == 69).count(), 1);
+        let warmup: HashSet<_> = indices.into_iter().filter(|&id| id < 64).collect();
+        assert_eq!(warmup.len(), 64);
     }
 }

@@ -130,8 +130,11 @@ fn verify<'a>(
             .position(|item| Some(&item.digest) == digest)
             .ok_or("unexpected RPC response digest or size")?;
         let bit = 1u32 << index;
-        if seen & bit != 0 || code != 0 {
-            return Err(format!("duplicate or refused RPC response item (status {code})").into());
+        if code != 0 {
+            return Err(format!("item status={code} at request item {index}").into());
+        }
+        if seen & bit != 0 {
+            return Err(format!("duplicate RPC response for request item {index}").into());
         }
         seen |= bit;
         if let Some((data, compressor)) = read
@@ -177,5 +180,19 @@ mod tests {
             assert!(verify(&items, [row_a, bad].into_iter(), false).is_err());
         }
         assert!(verify(&items, [row_a].into_iter(), false).is_err());
+    }
+
+    #[test]
+    fn every_nonzero_item_status_is_a_failure() {
+        let mut state = 42;
+        let items = [blob(&mut state, 16)];
+        for code in (-1..=17).filter(|&code| code != 0) {
+            let row = (Some(&items[0].digest), code, None);
+            let error = verify(&items, [row].into_iter(), false).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("item status={code} at request item 0")
+            );
+        }
     }
 }

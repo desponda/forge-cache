@@ -36,6 +36,15 @@ struct Trial {
     sequence: &'static str,
 }
 
+impl Trial {
+    fn failure(self, stage: &str, error: impl std::fmt::Display) -> String {
+        format!(
+            "round {} {} {} stage={stage}: {error}",
+            self.round, NAMES[self.binary], self.sequence
+        )
+    }
+}
+
 fn matrix(concurrent: bool) -> Vec<Trial> {
     let mut matrix = Vec::with_capacity(if concurrent { 36 } else { 12 });
     for round in 1..=6 {
@@ -209,18 +218,12 @@ async fn run_matrix(options: &Options) -> Result<()> {
     let reopened_sequence = if options.concurrent { "lanes=0" } else { "0" };
     for trial in matrix(options.concurrent) {
         let folder = TrialDir::new()?;
-        let describe = |error| {
-            format!(
-                "round {} {} {}: {error}",
-                trial.round, NAMES[trial.binary], trial.sequence
-            )
-        };
         let mut row = replay(options, trial.binary, &folder.0, trial.sequence)
             .await
-            .map_err(describe)?;
+            .map_err(|error| trial.failure("load", error))?;
         let reopened = replay(options, trial.binary, &folder.0, reopened_sequence)
             .await
-            .map_err(|error| format!("reopen: {}", describe(error)))?;
+            .map_err(|error| trial.failure("reopen", error))?;
         if files != options.hashes()? {
             return Err("benchmark inputs changed during the trial".into());
         }
@@ -258,6 +261,20 @@ pub async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_keeps_matrix_identity_and_client_diagnostics() {
+        let trial = matrix(true)[4];
+        let error = trial.failure("load", "phase=warmup lane=3 operation=BatchUpdateBlobs");
+        assert_eq!(
+            error,
+            "round 1 baseline lanes=8 stage=load: phase=warmup lane=3 operation=BatchUpdateBlobs"
+        );
+        assert_eq!(
+            trial.failure("reopen", "operation=BatchReadBlobs"),
+            "round 1 baseline lanes=8 stage=reopen: operation=BatchReadBlobs"
+        );
+    }
 
     #[test]
     fn matrix_matches_historical_pairs_and_rotating_lane_order() {
