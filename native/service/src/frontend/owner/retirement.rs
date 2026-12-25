@@ -164,4 +164,6 @@ pub(super) fn track(body: Body, lease: Arc<Lease>) -> Body {
 }
 
 #[cfg(test)]
+mod held_egress;
+#[cfg(test)]
 mod tests;
