@@ -138,12 +138,24 @@ validation. RPC latency covers the individual client call.
 Each p99 above is the highest observed RPC latency in its small sample.
 The grow command reported 562 scanned rows, 295 moving rows,
 38,666,240 logical bytes, 804 destination writes, and zero action rows.
-These are copy-walk counters. The final placement check accounts for
-304 incoming keys in the first 576 blobs, which includes concurrent
-writes completed through the live transition. After publication, 64
-more blobs were acknowledged. Routed verification read all 640 blobs
-and 83,886,080 exact bytes in 660.72 ms. After reboot it verified the
-same range in 810.04 ms.
+These are copy-walk counters. An independent replay regenerated the
+deterministic payloads, hashed them, and routed each digest using its
+first two bytes as a little-endian bucket index. The equal-weight append
+keeps the first 32,768 buckets in placement rank order on the original
+group and assigns the remaining buckets to the incoming group.
+
+| Write cohort | Original group | Incoming group |
+| --- | ---: | ---: |
+| Seed, indices 0–511 | 244 | 268 |
+| During transition, indices 512–575 | 28 | 36 |
+| After publication, indices 576–639 | 32 | 32 |
+| Total | 304 | 336 |
+
+The 804 destination writes are consistent with three copies for each of
+the 268 seed keys assigned to the incoming group. The aggregate
+copy-walk counters do not identify the individual keys it scanned.
+Routed verification read all 640 blobs and 83,886,080 exact bytes in
+660.72 ms. After reboot it verified the same range in 810.04 ms.
 
 | Direct audit, per owner | Earlier exact hits | Later exact hits | Expected misses |
 | --- | ---: | ---: | ---: |
@@ -170,7 +182,22 @@ The logged amplification denominator was zero, so the run has no
 write-amplification result. None of these counters measure host device
 traffic. The largest end-of-phase lifetime RSS high-water marks were
 16,540 KiB for the router, 13,792 KiB for an original owner and
-11,160 KiB for an incoming owner. These are individual process peaks.
+12,324 KiB for incoming owner 19106 (guest 7). These are individual
+process peaks.
+
+To reproduce the expansion totals from the saved `node1.log` through
+`node7.log`, run the offline receipt checker from the repository root.
+Set `EXPANSION_LOG_DIRECTORY` to the expansion phase's log directory.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo run --locked --offline \
+  --manifest-path native/service/Cargo.toml --example guest-expansion-cost \
+  -- "$EXPANSION_LOG_DIRECTORY"
+```
+
+The checker reconciles reported process and block counters for the
+complete roster. The saved runner defines the sampling intervals, and
+the output reports guest counters.
 
 This is one successful CAS-only append with planned clean restarts on a
 single physical host. It verifies the recorded corpus and its expected
