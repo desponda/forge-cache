@@ -1,8 +1,0 @@
-{
-  "name": "forge-cache",
-  "private": true,
-  "dependencies": {
-    "@grpc/grpc-js": "1.14.7",
-    "@grpc/proto-loader": "0.8.1"
-  }
-}

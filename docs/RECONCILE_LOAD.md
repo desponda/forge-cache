@@ -1,13 +1,15 @@
 # Live reconciliation under foreground reads
 
-Run from the repository root on a trusted Linux host with Node 24 and the repository dependencies installed. Use a release binary and point `TMPDIR` at the disposable filesystem under test. Record the service revision, build profile, CPU count, memory and filesystem alongside the JSONL.
+Run from the repository root on a trusted Linux host with cached Cargo dependencies. Use release builds and point `TMPDIR` at the disposable filesystem under test. Record the service revision, driver, build profile, CPU count, memory and filesystem alongside the JSONL.
 
 ```sh
-cargo build --locked --release --manifest-path native/service/Cargo.toml
-node scripts/native-reconcile-load.mjs native/service/target/release/forge-service > reconcile-load.jsonl
+cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+  --bin forge-service --example reconcile-replay
+service=native/service/target/release/forge-service
+native/service/target/release/examples/reconcile-replay "$service" > reconcile-load.jsonl
 ```
 
-The optional second argument sets the number of seed keys from 64 to 384. The default is 192. Compare runs with matching row count, payload sizes, binary profiles and filesystems. See [live reconciliation](RECONCILE.md) for the operator workflow and failure semantics.
+Append an optional seed count of 64–384 after the service path. The default is 192. The Rust tonic client retains the `forge-reconcile-load-v1` workload identifier and emits `driver: "rust-tonic"` and `node: null`. Compare runs with matching drivers, row counts, payload sizes, binary profiles and filesystems. See [live reconciliation](RECONCILE.md) for the operator workflow and failure semantics.
 
 ## Workload and oracle
 

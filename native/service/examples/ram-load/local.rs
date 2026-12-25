@@ -31,6 +31,12 @@ const REAP_POLL: Duration = Duration::from_millis(10);
 
 pub struct TrialDir(pub PathBuf, AtomicBool);
 
+impl AsRef<std::path::Path> for TrialDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
 impl TrialDir {
     pub fn new() -> io::Result<Self> {
         static NEXT: AtomicU32 = AtomicU32::new(0);

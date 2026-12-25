@@ -141,15 +141,20 @@ fn queue_count(report: &Value, max: usize) -> Result<usize> {
     Ok(entries as usize)
 }
 
-async fn drain(binary: &Path, root: &Path, authority: &Path, initial: usize) -> Result<usize> {
+async fn drain(
+    binary: &Path,
+    root: &Arc<TrialDir>,
+    authority: &Path,
+    initial: usize,
+) -> Result<usize> {
     let mut previous = initial;
     let mut observations = 0;
     loop {
         // repair-status reads a local Unix socket, keeping TCP traffic in the
         // interval attributable to the authority and the owners.
-        let mut command = Server::command(binary, root);
+        let mut command = Server::command(binary, &root.0);
         command.arg("repair-status").arg(authority);
-        let mut child = process::Process::start(&mut command, root)?;
+        let mut child = process::Process::start_in(&mut command, root)?;
         match timeout(Duration::from_secs(3), child.wait()).await? {
             Ok(out) => {
                 let remaining = queue_count(&serde_json::from_str(&out)?, previous)?;
@@ -228,7 +233,7 @@ async fn trial(
     let (mut router, ready, observations) = timeout(DRAIN_LIMIT, async {
         let (router, _, _) = Server::start(child, &root, None).await?;
         let ready = started.elapsed();
-        let observations = drain(binary, &root.0, &authority, blobs.len()).await?;
+        let observations = drain(binary, &root, &authority, blobs.len()).await?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((router, ready, observations))
     })
     .await

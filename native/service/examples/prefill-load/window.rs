@@ -69,7 +69,7 @@ fn segment_bytes(path: &Path) -> io::Result<u64> {
 
 pub async fn run(
     command: &mut Command,
-    root: &Path,
+    root: &std::sync::Arc<impl AsRef<Path> + Send + Sync + 'static>,
     segment: &Path,
     authority_pid: u32,
     owner_pids: &[u32],
@@ -88,7 +88,7 @@ pub async fn run(
             "prefill deadline expired",
         ));
     }
-    let mut child = Process::start(command, root)?;
+    let mut child = Process::start_in(command, root)?;
     phase.start_growth(child.pid())?;
     let mut next_sample = Instant::now() + COST_INTERVAL;
     while Instant::now() < deadline {

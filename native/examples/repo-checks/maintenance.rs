@@ -1,7 +1,11 @@
 use super::{Result, field, finish, inventory, list, read, relative_file};
 use regex::Regex;
 use serde_json::Value;
-use std::{collections::BTreeSet, path::Path, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::LazyLock,
+};
 
 const DOC: &str = "docs/MAINTENANCE_COMMANDS.md";
 const GUIDES: &[&str] = &[
@@ -43,11 +47,9 @@ const BARE_COMMANDS: &[&str] = &[
     "check",
 ];
 static TOKENS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#""([^"]*)"|'([^']*)'|([^\s]+)"#).unwrap());
+    LazyLock::new(|| Regex::new(r#""([^"]*)"|'([^']*)'|(2>&1)|([;&|]+)|([^\s;&|]+)"#).unwrap());
 static ASSIGNMENT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([A-Za-z_][A-Za-z0-9_]*)=(.+)$").unwrap());
-static BINARY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^|/)forge-service(?:$|\s)").unwrap());
+    LazyLock::new(|| Regex::new(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$").unwrap());
 static PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?-u:(?:^|\b)((?:scripts|deploy|native|docs)/[\w./-]+)$)").unwrap()
 });
@@ -56,17 +58,74 @@ static SHELL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(sh|bash|shel
 static INLINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([^`\n]+)`").unwrap());
 
 fn tokenize(line: &str) -> Vec<&str> {
+    shell_words(line).flatten().collect()
+}
+
+// A separator ends the current invocation. Quoted separators are words.
+fn shell_words(line: &str) -> impl Iterator<Item = Option<&str>> {
     TOKENS
         .captures_iter(line)
-        .map(|m| {
-            m.get(1)
-                .or_else(|| m.get(2))
-                .or_else(|| m.get(3))
-                .unwrap()
-                .as_str()
+        .filter(|m| m.get(3).is_none())
+        .map_while(|m| {
+            if m.get(5).is_some_and(|word| word.as_str().starts_with('#')) {
+                return None;
+            }
+            Some(
+                m.get(1)
+                    .or_else(|| m.get(2))
+                    .or_else(|| m.get(5))
+                    .map(|word| word.as_str()),
+            )
         })
-        .filter(|token| !matches!(*token, "&&" | "||" | "|" | ";" | "2>&1"))
-        .collect()
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn executable<'a>(word: &'a str, aliases: &BTreeMap<&str, &'a str>) -> &'a str {
+    if word.starts_with('-') || ASSIGNMENT.is_match(word) {
+        return word;
+    }
+    let Some(name) = word.strip_prefix('$') else {
+        return basename(word);
+    };
+    let name = name
+        .strip_prefix('{')
+        .and_then(|name| name.strip_suffix('}'))
+        .unwrap_or(name);
+    basename(aliases.get(name).copied().unwrap_or(word))
+}
+
+fn binary_argument(prefix: &[&str], aliases: &BTreeMap<&str, &str>) -> bool {
+    if let [.., replay, mode] = prefix
+        && matches!(
+            (executable(replay, aliases), *mode),
+            ("rpc-replay", "bursts")
+                | ("reclaim-replay", "batch")
+                | ("forge-verify", "native-health")
+        )
+    {
+        return true;
+    }
+    let Some((&"--bin", before_flag)) = prefix.split_last() else {
+        return false;
+    };
+    let cargo_args = before_flag
+        .rsplit(|&word| word == "--")
+        .next()
+        .unwrap_or_default();
+    cargo_args.iter().enumerate().any(|(i, word)| {
+        if executable(word, aliases) != "cargo" {
+            return false;
+        }
+        let rest = &cargo_args[i + 1..];
+        let action = rest.iter().find(|word| !word.starts_with('+'));
+        matches!(
+            action,
+            Some(&("build" | "check" | "clippy" | "run" | "test"))
+        )
+    })
 }
 
 fn matches(list: &Value, candidate: &str) -> bool {
@@ -179,19 +238,53 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn line(&mut self, line: &str, file: &str, aliases: &BTreeSet<String>) {
-        let tokens = tokenize(line.trim_end().strip_suffix('\\').unwrap_or(line));
-        for token in &tokens {
-            self.path(token, file);
+    fn line<'s>(&mut self, line: &'s str, file: &str, aliases: &mut BTreeMap<&'s str, &'s str>) {
+        let mut words = Vec::new();
+        for word in shell_words(line.trim_end().strip_suffix('\\').unwrap_or(line)) {
+            if let Some(word) = word {
+                words.push(word);
+            } else {
+                self.command(&words, file, aliases);
+                words.clear();
+            }
         }
-        if tokens.first() == Some(&"node") {
+        self.command(&words, file, aliases);
+    }
+
+    fn command<'s>(
+        &mut self,
+        tokens: &[&'s str],
+        file: &str,
+        aliases: &mut BTreeMap<&'s str, &'s str>,
+    ) {
+        // A standalone assignment changes only later invocations, including
+        // later commands on the same line. A command prefix is temporary.
+        if let [word] | ["export", word] = tokens
+            && let Some(assignment) = ASSIGNMENT.captures(word)
+        {
+            let name = assignment.get(1).unwrap().as_str();
+            let value = assignment
+                .get(2)
+                .unwrap()
+                .as_str()
+                .trim_matches(['\'', '"']);
+            self.path(value, file);
+            aliases.remove(name);
+            if matches!(
+                basename(value),
+                "forge-service" | "rpc-replay" | "reclaim-replay" | "forge-verify" | "cargo"
+            ) {
+                aliases.insert(name, value);
+            }
             return;
         }
-        if let Some(i) = tokens.iter().enumerate().find_map(|(i, token)| {
-            (*token == "forge-service"
-                || (i == 0 && token.ends_with("/forge-service"))
-                || aliases.contains(*token))
-            .then_some(i)
+        for token in tokens {
+            self.path(token, file);
+        }
+        // Validate service words after any wrapper. Only exempt known
+        // argument positions that receive a binary or Cargo target name.
+        if let Some((i, _)) = tokens.iter().enumerate().find(|&(i, token)| {
+            executable(token, aliases) == "forge-service" && !binary_argument(&tokens[..i], aliases)
         }) {
             self.invocation(&tokens[i + 1..], file);
         } else if tokens.first().is_some_and(|first| {
@@ -199,25 +292,18 @@ impl<'a> Scan<'a> {
                 || self.in_service_usage(first)
                 || self.forms.iter().any(|form| named(form, first))
         }) {
-            self.invocation(&tokens, file);
+            self.invocation(tokens, file);
         }
     }
 
     fn shell(&mut self, source: &str, file: &str) {
-        let mut aliases = BTreeSet::new();
+        let mut aliases = BTreeMap::new();
         let mut joined: Vec<String> = Vec::new();
         for line in source
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
         {
-            if let Some(assignment) = ASSIGNMENT.captures(line)
-                && BINARY.is_match(&assignment[2])
-            {
-                aliases.insert(format!("${}", &assignment[1]));
-                self.path(assignment[2].trim_matches(['\'', '"']), file);
-                continue;
-            }
             if let Some(previous) = joined.last_mut()
                 && previous.ends_with('\\')
             {
@@ -228,8 +314,8 @@ impl<'a> Scan<'a> {
                 joined.push(line.into());
             }
         }
-        for line in joined {
-            self.line(&line, file, &aliases);
+        for line in &joined {
+            self.line(line, file, &mut aliases);
         }
     }
 
@@ -276,14 +362,17 @@ impl<'a> Scan<'a> {
             self.shell(&block, file);
         }
 
-        let aliases = BTreeSet::new();
         for code in INLINE.captures_iter(&prose) {
             let line = code[1].trim();
             let tokens = tokenize(line);
             let Some(&first) = tokens.first() else {
                 continue;
             };
-            let is_inline_invocation = if first == "forge-service" {
+            let is_inline_invocation = if basename(first) == "forge-service"
+                || tokens
+                    .windows(2)
+                    .any(|words| basename(words[0]) == "forge-service")
+            {
                 tokens.len() > 1
             } else {
                 let mut matching = self
@@ -305,7 +394,7 @@ impl<'a> Scan<'a> {
                 }
             };
             if is_inline_invocation {
-                self.line(line, file, &aliases);
+                self.line(line, file, &mut BTreeMap::new());
             }
         }
     }
@@ -398,6 +487,106 @@ pub(super) fn check(root: &Path) -> Result<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn distinguishes_build_targets_and_replay_inputs_from_commands() {
+        let mut scan = Scan {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")),
+            forms: &[],
+            usage: "",
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.shell(
+            r#"service=native/service/target/release/forge-service
+               replay=native/service/target/release/examples/rpc-replay
+               cargo build --bin forge-service --example rpc-replay
+               FORGE_SHARE_READS=1 "$replay" bursts "$service"
+               timeout 10 "$replay" bursts "$service" && timeout 10 "$service" stale-after-replay
+               SERVICE_INPUT=./forge-service true
+               env FORGE_SHARE_READS=1 "$service" stale
+               kubectl exec pod -- forge-service stale
+               wrapper --bin ./forge-service stale-noncargo
+               if timeout 10 cargo +stable build --bin forge-service; then ./forge-service stale-after-build; fi"#,
+            "guide.md",
+        );
+        assert_eq!(
+            scan.errors,
+            [
+                "guide.md: unknown forge-service command stale-after-replay",
+                "guide.md: unknown forge-service command stale",
+                "guide.md: unknown forge-service command stale",
+                "guide.md: unknown forge-service command stale-noncargo",
+                "guide.md: unknown forge-service command stale-after-build",
+            ]
+        );
+    }
+
+    #[test]
+    fn checks_wrapped_aliases_and_paths_with_shell_terminators() {
+        let forms = [
+            json!({"id":"check", "prefix":["check"], "minArgs":1,"maxArgs":1}),
+            json!({"id":"scrub", "prefix":["scrub"], "minArgs":6,"maxArgs":6}),
+        ];
+        let mut scan = Scan {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")),
+            forms: &forms,
+            usage: "",
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.shell(
+            r#"service=native/service/target/release/forge-service
+               timeout -k 2 30 "$service" stale-alias
+               if "$service" stale-condition; then :; fi
+               timeout -k 2 30 ./forge-service stale-path
+               if env FORGE_MIRROR_ACKS=3 "$service" check; then :; fi
+               timeout -k 2 30 ./forge-service scrub "$ACTION_DIR" 1 0 128 start | cat"#,
+            "guide.md",
+        );
+        scan.guide("Use `timeout 30 ./forge-service stale-inline`.", "guide.md");
+        assert_eq!(
+            scan.errors,
+            [
+                "guide.md: unknown forge-service command stale-alias",
+                "guide.md: unknown forge-service command stale-condition",
+                "guide.md: unknown forge-service command stale-path",
+                "guide.md: unknown forge-service command stale-inline",
+            ]
+        );
+        assert_eq!(scan.documented, ["check", "scrub"].into());
+    }
+
+    #[test]
+    fn shell_applies_executable_bindings_in_command_order() {
+        let mut scan = Scan {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")),
+            forms: &[],
+            usage: "",
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.shell(
+            r#"
+            service=./other
+            "$service" ignored
+            service=./forge-service
+            timeout -k 2 30 "$service" first
+            service=./other
+            "$service" ignored
+            service=./forge-service; "$service" second; service=./other
+            "$service" ignored
+        "#,
+            "guide.md",
+        );
+        assert_eq!(
+            scan.errors,
+            [
+                "guide.md: unknown forge-service command first",
+                "guide.md: unknown forge-service command second",
+            ]
+        );
+    }
 
     #[test]
     fn recognizes_stale_bare_commands_without_usage_or_inventory_entries() {

@@ -4,6 +4,14 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+The final [Rust workload drivers](TOOLING.md#migration-inventory) cover
+allocation, restart, growth, rolling recovery, repair, reconciliation, scrub,
+frontend bursts and admission. The integrated Linux run completed all 12
+commands. A [response ownership fix](TRANSPORT_PRESSURE.md#terminal-response-ownership)
+also passed three complete eight-lane matrices after two earlier trials ended
+with a refusal. Next test the same operating point under slow readers and
+sustained disk pressure. Preserve all failed attempts in the comparison.
+
 The [shared catalog](QUORUM.md) now exercises independent action writers
 and metadata recovery on a fixed placement. The seven-guest run recovered
 24 records after reboot and agreed on eight conflicting updates. Keep the
@@ -16,11 +24,11 @@ A [seven-guest persistent-volume trial](GUEST_EXPANSION.md) added one triple dur
 
 The [wide expansion replay](GROWTH_TRIALS.md#wide-three-pair-replay) verified 2,624 objects per run after adding three owners. The paired median time to publish fell 15.1% while the foreground write phase took 3.7% longer. Reduce write contention without weakening acknowledgement or restart guarantees. Measure larger inventories and two-ack operation on independent hosts.
 
-The [Bazel smoke checks](VERIFICATION.md#bazel-smoke) use a portable Rust HTTP fixture and the native Linux gRPC service. Keep the [historical SQLite results](BOUNDED.md) tied to their original revision. [Rust operator fixtures](VERIFICATION.md#operator-checks) cover configuration, health, maintenance fences, inventory pins, filesystem reserve and SIGTERM. The [transport pressure](TRANSPORT_PRESSURE.md) and [telemetry](TELEMETRY_TESTS.md) targets now cover zero-window saturation, exact-byte recovery, mirror accounting and RAM coalescing in Rust. The [reclaim and repair process tests](VERIFICATION.md#reclaim-and-repair-contracts) cover cursor compatibility, partial commits, queue diagnostics and strict restart in Rust. Continue migrating the remaining clients after matching their workload and failure evidence.
+The [Bazel smoke checks](VERIFICATION.md#bazel-smoke) use a portable Rust HTTP fixture and the native Linux gRPC service. Keep the [historical SQLite results](BOUNDED.md) tied to their original revision. [Rust operator fixtures](VERIFICATION.md#operator-checks) cover configuration, health, maintenance fences, inventory pins, filesystem reserve and SIGTERM. The [transport pressure](TRANSPORT_PRESSURE.md) and [telemetry](TELEMETRY_TESTS.md) targets now cover zero-window saturation, exact-byte recovery, mirror accounting and RAM coalescing in Rust. The [reclaim and repair process tests](VERIFICATION.md#reclaim-and-repair-contracts) cover cursor compatibility, partial commits, queue diagnostics and strict restart in Rust.
 
-The [reference HTTP replay](VERIFICATION.md) restores a compiled object and links it after recovery. Rust drivers now cover the retention model, churn, pressure, writer waits, mirror reads, [prefill](PREFILL_IMPACT.md) and [reclaim costs](RECLAIM_COST.md). Linux CI runs without a Node setup step. Keep measurements on the same driver revision and convert the remaining standalone clients before retiring their dependencies.
+The historical [reference HTTP replay](BOUNDED.md) restores a compiled object and links it after recovery. Rust drivers cover the retention model, churn, pressure, writer waits, mirror reads, [prefill](PREFILL_IMPACT.md), [reclaim costs](RECLAIM_COST.md), [durable admission](VERIFICATION.md#durable-admissions-over-grpc), [frontend bursts](VERIFICATION.md#frontend-read-bursts) and the [native lifecycle workloads](VERIFICATION.md#workload-suite). Native verification runs without a Node setup step. Keep benchmark comparisons on the same driver revision and reproduce historical JavaScript results in the checkout named by the guide.
 
-Linux CI runs the [outage matrix](MATRIX.md), [partial-write recovery](CLUSTER_PRESSURE.md), [retention](VERIFICATION.md#owner-retention), [scrub](SCRUB.md), [reconciliation](RECONCILE.md) and [stalled-owner](VERIFICATION.md#stalled-owner) contracts in Rust. Keep the small deterministic fault fixtures alongside real multi-host qualification. The [cluster lifecycle tests](../native/service/tests/cluster_contract/README.md) check strict and degraded writes, copy recovery, identity and closed reports. Continue migrating load drivers with independent byte and timing checks.
+Linux CI runs the [outage matrix](MATRIX.md), [partial-write recovery](CLUSTER_PRESSURE.md), [retention](VERIFICATION.md#owner-retention), [scrub](SCRUB.md), [reconciliation](RECONCILE.md) and [stalled-owner](VERIFICATION.md#stalled-owner) contracts in Rust. Keep the small deterministic fault fixtures alongside real multi-host qualification. The [cluster lifecycle tests](../native/service/tests/cluster_contract/README.md) check strict and degraded writes, copy recovery, identity and closed reports. Eight-lane [admission trials](VERIFICATION.md#concurrent-singleton-uploads) reached the RPC capacity limit even with the same owner binary in both arms. Preserve the refusal evidence and identify which response lifetimes coincide with the failed admissions.
 
 [Strict reopen](VOLUME_RECOVERY.md) now checks initialized native volumes at each serving process start. A [four-boot ext4 drill](VOLUME_RECOVERY.md#full-disk-drill) recovered 16 existing blobs and an action after a short append and admitted the original retry. Next force an index sync failure on persistent media and validate recovery after unclean volume loss with an independent acknowledgement ledger.
 

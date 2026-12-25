@@ -57,13 +57,26 @@ separate gRPC smoke against the persistent Rust service.
 | Command | Evidence |
 | --- | --- |
 | `cargo test --locked --manifest-path native/service/Cargo.toml` | Linux REAPI, storage, and recovery checks |
+| `cargo run --offline --locked --manifest-path native/service/Cargo.toml --example forge-verify -- context` | Linux reconstruction and isolated compilation of the Docker build inputs using cached dependencies |
 | `cargo test --locked --manifest-path native/Cargo.toml --no-default-features --example bazel-http` | Portable HTTP requests, verified action dependencies and exact 5 MiB payload vectors |
+| `cargo build --locked --manifest-path native/Cargo.toml --no-default-features --example bazel-http` | Builds the debug fixture required by both Linux smoke commands |
 | `bash scripts/linux-smoke.sh --http` | Linux HTTP cold, warm and edited builds after building the fixture |
 | `bash scripts/linux-smoke.sh native/service/target/release/forge-service` | Linux gRPC cold, warm and edited builds against the native service |
 | `cargo run --locked --manifest-path native/Cargo.toml --no-default-features --example bazel-http -- --bazel BAZEL` | Windows HTTP cold, warm and edited builds through PowerShell 7 |
 
-Retained JavaScript clients exercise the native service. Install their
-dependencies with `npm ci --ignore-scripts`. See the [tooling backlog](docs/TOOLING.md).
+On Linux with cached Cargo dependencies, build the service and run one
+pair of frontend read burst replays.
+
+    cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+      --bin forge-service --example rpc-replay
+    service=native/service/target/release/forge-service
+    replay=native/service/target/release/examples/rpc-replay
+    FORGE_SHARE_READS=0 "$replay" bursts "$service"
+    FORGE_SHARE_READS=1 "$replay" bursts "$service"
+
+The [frontend replay guide](docs/VERIFICATION.md#frontend-read-bursts)
+describes the paired comparison. The [tooling guide](docs/TOOLING.md)
+lists the other Cargo examples and their prerequisites.
 
 GitHub Actions runs verification on Linux and Windows. Pushing a v-prefixed
 version tag publishes a source archive and checksum after verification.
@@ -81,7 +94,7 @@ This synthetic case exercises boundary recovery. It cannot establish NVMe endura
 | [native/service/](native/service/) | Rust REAPI server and persistent index |
 | [native/](native/) | CDC, storage tests and the portable HTTP smoke fixture |
 | [test/](test/) | Bazel replay fixtures |
-| [tools/](tools/) | Native service benchmark clients |
+| [native/service/examples/](native/service/examples/) | Native service benchmark clients and verification tools |
 | [scripts/](scripts/) | Linux and Windows Bazel smoke tests |
 | [proto/](proto/) | Vendored protocol definitions |
 | [docs/](docs/) | Architecture, production requirements and verification guides |
