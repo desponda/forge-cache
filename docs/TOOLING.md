@@ -46,6 +46,16 @@ rollback and file-checksum results stay with the historical server.
 | Hot reads preserve stored state after reopen | The [store suite](../native/service/tests/store.rs) checks payload bytes, unchanged index contents and the test thread's write syscall counter when procfs exposes it. These checks cover local file and syscall observations. |
 | Churn, shared ownership and stale action dependencies | [Retained replay](../native/service/tests/retained_replay.rs) checks an independent inventory and byte ledger through churn and reopen. [Disk reopen](GUEST_DISKS.md#independent-disk-reopen-oracle) checks exact live and absent CAS and action rows. [Retention cost](RETENTION_COST.md) preserves verified admission and reopen outcomes alongside timing. |
 
+The [Rust transport pressure](TRANSPORT_PRESSURE.md) and
+[telemetry](TELEMETRY_TESTS.md) targets are active in the Linux service
+suite. They cover the retired Node admission, mirror metrics, RAM
+metrics and RAM coalescing drivers. The linked traceability tables pin
+the historical checks and document the replacement witnesses.
+[RAM admission](RAM_ADMISSION_TESTS.md), [capacity and eviction](OWNER_CAPACITY_TESTS.md)
+and [durable append faults](DURABLE_FAULTS.md) also run in this suite.
+They cover owner restart, interrupted publication, file-size limits and
+the consistency of action results after eviction and refill.
+
 ## Migration inventory
 
 | Area | Current entrypoints and callers | Migration and acceptance |
@@ -61,6 +71,8 @@ rollback and file-checksum results stay with the historical server.
 | Operator startup and health | `forge-verify native-config FORGE_SERVICE` and `forge-verify native-health FORGE_SERVICE` run in Linux CI. See the [operator checks](VERIFICATION.md#operator-checks). | Keep the runtime diagnostics, no-write startup rejections, exact group and owner reports, bounded stalls, and damaged-membership checks. |
 | Graceful shutdown | `forge-verify native-shutdown FORGE_SERVICE` runs in Linux CI. See [native shutdown](VERIFICATION.md#native-shutdown). | Preserve admitted upload flow control, GOAWAY, repeated SIGTERM, exact acknowledgement and reopen, and idle frontend and router termination. |
 | Maintenance fences and inventory pins | `forge-verify native-maintenance-fences FORGE_SERVICE` runs in Linux CI. Run `forge-verify native-inventory-pins FORGE_SERVICE` for the real 30-second lease and action churn. See [operator checks](VERIFICATION.md#operator-checks). | Preserve action and replica readback after the single winning cutover, the fixed pin deadline, and independent file allocation and charge checks. |
+| Owner capacity and growth estimate | Linux CI runs `owner_capacity` in the service test suite. See the [traceability guide](OWNER_CAPACITY_TESTS.md). | Preserve exact capacity ledgers, logical and physical observations, cursor refusal, historical-only paging and verified cutover bytes. |
+| Offline action eviction | Linux CI runs `reopen_action_eviction` in the service test suite. See [offline action eviction](OWNER_CAPACITY_TESTS.md#offline-action-eviction). | Preserve live-lock refusal, exact reclaim accounting, shared bytes and selective action invalidation after CAS refill and strict restart. |
 | Owner reserve | `forge-verify native-space FORGE_SERVICE` checks owner reserve behavior in Linux CI. See [filesystem reserve](SPACE.md#verification). | Keep both retention modes, exact wire statuses, refusal without writes, and recovery after a failed filesystem query. |
 | Repository contracts | `repo-checks` validates Markdown links, active guide commands, fixture paths, and native configuration on macOS and Linux. `forge-verify native-cli FORGE_SERVICE` exercises the local executable. | Keep negative parser fixtures, bounded process lifetimes and byte-for-byte store checks during integration. |
 | Capacity planning | [Rust capacity example](../native/examples/capacity.rs), checked in Linux and Windows CI without default features. | The retired Node vectors are preserved alongside checked arithmetic at the integer boundary. Use the [production sizing example](PRODUCTION.md#capacity-planning). |

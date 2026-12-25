@@ -79,23 +79,15 @@ jobs:
           target/debug/examples/forge-verify context --check-only
           python3 ../../scripts/check-build-context.py
           target/debug/examples/forge-verify native-config target/debug/forge-service
-          node ../../scripts/native-mirror-metrics.mjs target/debug/forge-service
-          node ../../scripts/native-ram-metrics.mjs target/debug/forge-service
-          node ../../scripts/native-ram-coalescing.mjs target/debug/forge-service
           node ../../scripts/native-scrub.mjs target/debug/forge-service
           target/debug/examples/forge-verify native-maintenance-fences target/debug/forge-service
           node ../../scripts/native-reclaim-batch.mjs target/debug/forge-service
           node ../../scripts/native-grpc.mjs target/debug/forge-service
           target/debug/examples/forge-verify native-shutdown target/debug/forge-service
-          node ../../scripts/native-admission.mjs target/debug/forge-service
           node ../../scripts/native-frontend.mjs target/debug/forge-service
-          node ../../scripts/native-ram.mjs target/debug/forge-service
-          node ../../scripts/native-ram-admission.mjs target/debug/forge-service
           target/debug/examples/forge-verify native-health target/debug/forge-service
-          node ../../scripts/native-capacity.mjs target/debug/forge-service
           target/debug/examples/forge-verify native-space target/debug/forge-service
           node ../../scripts/native-repair-status.mjs target/debug/forge-service
-          node ../../scripts/native-estimate.mjs target/debug/forge-service
           node ../../scripts/native-matrix.mjs target/debug/forge-service
           node ../../scripts/native-cluster-pressure.mjs target/debug/forge-service
           target/debug/examples/forge-verify native-cli target/debug/forge-service
@@ -106,10 +98,7 @@ jobs:
           node ../../scripts/native-reclaim.mjs target/debug/forge-service
           node ../../scripts/native-reconcile.mjs target/debug/forge-service
           node ../../scripts/native-stall.mjs target/debug/forge-service
-          node ../../scripts/native-crash.mjs target/debug/forge-service
-          node ../../scripts/native-evict.mjs target/debug/forge-service
           node ../../scripts/native-retention.mjs target/debug/forge-service
-          node ../../scripts/native-fsize.mjs target/debug/forge-service
           cargo build --locked --example retention_bench
           node ../../scripts/retention-model.mjs target/debug/examples/retention_bench
           cargo build --locked --example writer_wait

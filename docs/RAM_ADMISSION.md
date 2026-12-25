@@ -18,12 +18,10 @@ This policy can protect a resident hot set while a scan reads other objects once
 
 ## Verification
 
-Run on Linux from a clean checkout with the pinned Node dependencies installed.
+Run on Linux from a clean checkout.
 
     cargo test --locked --manifest-path native/service/Cargo.toml --bin forge-service frontend::ram
-    cargo build --locked --release --manifest-path native/service/Cargo.toml
-    node scripts/native-ram-admission.mjs native/service/target/release/forge-service
-    node scripts/native-ram.mjs native/service/target/release/forge-service
+    cargo test --locked --manifest-path native/service/Cargo.toml --test ram_admission
 
 The admission fixture uses one loopback owner with synthetic preloaded objects and checks every response byte. It scrapes the owner's ByteStream counters directly. All measured calls are serial, so the joined count must stay flat.
 
@@ -33,4 +31,4 @@ The admission fixture uses one loopback owner with synthetic preloaded objects a
 | Read 12 unique cold objects, interleaving a hot read after each cold read | 24 | 12 |
 | Read a fresh four-object working set three times with space for all four | 4, 0, 0 | 4, 4, 0 |
 
-The fixture also promotes a second-use cold key, verifies ordinary resident eviction and checks that the displaced hot key needs two verified fills again. A scripted owner checks partial responses, missing keys, corruption, truncation, terminal errors and cancellation before EOF. Unit tests cover probation rollover, exact key matching and requalification. These checks measure owner-read savings and the extra warmup cost for these sequences. They leave sustained RSS, real workload skew and latency under mixed traffic open.
+The fixture also promotes a second-use cold key, verifies ordinary resident eviction and checks that the displaced hot key needs two verified fills again. A scripted owner checks partial responses, missing keys, corruption, truncation, terminal errors and cancellation before EOF. Unit tests cover probation rollover, exact key matching and requalification. [Wire test parity](RAM_ADMISSION_TESTS.md) records the fixture history and assertion coverage. These checks measure owner-read savings and the extra warmup cost for these sequences. They leave sustained RSS, real workload skew and latency under mixed traffic open.
