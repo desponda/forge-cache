@@ -49,7 +49,7 @@ const BARE_COMMANDS: &[&str] = &[
 static TOKENS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""([^"]*)"|'([^']*)'|(2>&1)|([;&|]+)|([^\s;&|]+)"#).unwrap());
 static ASSIGNMENT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([A-Za-z_][A-Za-z0-9_]*)=(.+)$").unwrap());
+    LazyLock::new(|| Regex::new(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$").unwrap());
 static PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?-u:(?:^|\b)((?:scripts|deploy|native|docs)/[\w./-]+)$)").unwrap()
 });
@@ -238,7 +238,7 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn line(&mut self, line: &str, file: &str, aliases: &BTreeMap<&str, &str>) {
+    fn line<'s>(&mut self, line: &'s str, file: &str, aliases: &mut BTreeMap<&'s str, &'s str>) {
         let mut words = Vec::new();
         for word in shell_words(line.trim_end().strip_suffix('\\').unwrap_or(line)) {
             if let Some(word) = word {
@@ -251,7 +251,33 @@ impl<'a> Scan<'a> {
         self.command(&words, file, aliases);
     }
 
-    fn command(&mut self, tokens: &[&str], file: &str, aliases: &BTreeMap<&str, &str>) {
+    fn command<'s>(
+        &mut self,
+        tokens: &[&'s str],
+        file: &str,
+        aliases: &mut BTreeMap<&'s str, &'s str>,
+    ) {
+        // A standalone assignment changes only later invocations, including
+        // later commands on the same line. A command prefix is temporary.
+        if let [word] | ["export", word] = tokens
+            && let Some(assignment) = ASSIGNMENT.captures(word)
+        {
+            let name = assignment.get(1).unwrap().as_str();
+            let value = assignment
+                .get(2)
+                .unwrap()
+                .as_str()
+                .trim_matches(['\'', '"']);
+            self.path(value, file);
+            aliases.remove(name);
+            if matches!(
+                basename(value),
+                "forge-service" | "rpc-replay" | "reclaim-replay" | "forge-verify" | "cargo"
+            ) {
+                aliases.insert(name, value);
+            }
+            return;
+        }
         for token in tokens {
             self.path(token, file);
         }
@@ -278,29 +304,6 @@ impl<'a> Scan<'a> {
             .map(str::trim)
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
         {
-            if let Some(assignment) = ASSIGNMENT.captures(line) {
-                let name = assignment.get(1).unwrap().as_str();
-                let value = assignment
-                    .get(2)
-                    .unwrap()
-                    .as_str()
-                    .trim_matches(['\'', '"']);
-                if !value.contains(char::is_whitespace) {
-                    aliases.remove(name);
-                    if matches!(
-                        basename(value),
-                        "forge-service"
-                            | "rpc-replay"
-                            | "reclaim-replay"
-                            | "forge-verify"
-                            | "cargo"
-                    ) {
-                        aliases.insert(name, value);
-                        self.path(value, file);
-                        continue;
-                    }
-                }
-            }
             if let Some(previous) = joined.last_mut()
                 && previous.ends_with('\\')
             {
@@ -311,8 +314,8 @@ impl<'a> Scan<'a> {
                 joined.push(line.into());
             }
         }
-        for line in joined {
-            self.line(&line, file, &aliases);
+        for line in &joined {
+            self.line(line, file, &mut aliases);
         }
     }
 
@@ -359,7 +362,6 @@ impl<'a> Scan<'a> {
             self.shell(&block, file);
         }
 
-        let aliases = BTreeMap::new();
         for code in INLINE.captures_iter(&prose) {
             let line = code[1].trim();
             let tokens = tokenize(line);
@@ -392,7 +394,7 @@ impl<'a> Scan<'a> {
                 }
             };
             if is_inline_invocation {
-                self.line(line, file, &aliases);
+                self.line(line, file, &mut BTreeMap::new());
             }
         }
     }
@@ -553,6 +555,37 @@ mod tests {
             ]
         );
         assert_eq!(scan.documented, ["check", "scrub"].into());
+    }
+
+    #[test]
+    fn shell_applies_executable_bindings_in_command_order() {
+        let mut scan = Scan {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")),
+            forms: &[],
+            usage: "",
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.shell(
+            r#"
+            service=./other
+            "$service" ignored
+            service=./forge-service
+            timeout -k 2 30 "$service" first
+            service=./other
+            "$service" ignored
+            service=./forge-service; "$service" second; service=./other
+            "$service" ignored
+        "#,
+            "guide.md",
+        );
+        assert_eq!(
+            scan.errors,
+            [
+                "guide.md: unknown forge-service command first",
+                "guide.md: unknown forge-service command second",
+            ]
+        );
     }
 
     #[test]
