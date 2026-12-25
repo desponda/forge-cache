@@ -1,0 +1,170 @@
+# Live expansion in the persistent guest lab
+
+One router guest appended a second three-owner group while serving CAS
+traffic. Seven ARM64 Linux guests used separate ext4 virtual volumes on
+one physical host. The run used experimental source revision
+`30a176e803c5f4245b2d7f0b4659dd09d160c4e5`, Alpine Linux
+`7.3.9-0-virt`, and the versioned `guest-load-v1` and
+`guest-load-scale-v1` workloads. The saved logs identify the guest
+kernel and workload versions. Record the Rust toolchain, guest images
+and launcher version for a repeat, since the saved logs omit those versions.
+
+## Prepare the isolated lab
+
+Reuse the [guest disk lab](GUEST_DISKS.md) with seven guests and already
+mounted, disposable volumes at `/data`. Keep link, port, guest and volume
+assignments fixed across phases. Use the first six owner links from the
+[guest scale lab](GUEST_SCALE.md). The router client listener is
+`127.0.0.1:19000`. The original group uses ports 19101–19103 and the
+incoming group 19104–19106. Router and owner addresses are
+`192.0.2.(1+4n)/30` and `192.0.2.(2+4n)/30` for link index
+`n = 0..5`. Keep the links isolated.
+
+Use the experimental revision and its cached dependencies to build for
+Linux ARM64. Make these binaries available on the guest PATH.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo build --locked --offline --release \
+  --manifest-path native/service/Cargo.toml --features guest-lab \
+  --bin forge-service --example guest-load --example guest-usage \
+  --example disk-deltas
+```
+
+Use supervised background processes with bounded readiness and phase
+waits. Capture complete guest output and reject nonzero exits. Keep the
+router's action volume and the six owner volumes together at clean phase
+boundaries. The host launcher and guest images are separate lab assets.
+
+## Append one group while serving
+
+1. Start six standard owners. Use fresh stores for this phase, with
+   `FORGE_PREFILL_SOURCE=1 forge-service guest-owner /data/store PORT`
+   on each owner. Start the router with
+   `FORGE_MIRROR_ACKS=3 FORGE_CLUSTER_PARALLEL=1 forge-service guest-router /data/actions 1`.
+   Require generation 1 and three responding members from
+   `forge-service guest-health /data/actions`. The new group is running
+   but outside the serving layout.
+2. Run `guest-load scale seed 19000 0 512 1`, then
+   `guest-load verify 19000 0 512` on the router guest. Keep the router
+   running. Save the original `members.v1` bytes and start
+   `forge-service grow-live /data/actions 1 1 19104,19105,19106` there
+   as a supervised background command. The two numeric arguments are
+   the expected generation and appended weight.
+3. Before issuing foreground traffic, require a destination progress
+   witness. The recorded harness watched owner 19106's segment become
+   nonempty and signaled the router guest. Bound this wait and fail if
+   the growth command exits before that signal. Use the router guest's
+   monotonic clock for the command start, observed progress and later
+   marks.
+4. With the growth command outstanding, run
+   `guest-load scale verify 19000 0 128 2` in the background and
+   `guest-load scale seed 19000 512 64 1` alongside it. Wait for both
+   to succeed. Run `guest-load verify 19000 512 64` for exact readback
+   before cutover. Require the saved `members.v1` to still match
+   byte for byte and the growth child to still exist at this checkpoint.
+   Any foreground RPC failure, missing bytes, or early publication
+   invalidates this overlap trial.
+5. Wait for successful growth completion with a bounded deadline.
+   Require generation 2, weights 1 and 1, and 32,768 buckets and three
+   responding members in each group. Check the committed ports with
+   `forge-service inspect-cluster /data/actions` and
+   `forge-service guest-health /data/actions`. Through the same router
+   process, run `guest-load seed 19000 576 64` and
+   `guest-load verify 19000 0 640`. Stop the services cleanly and
+   retain the complete seven-volume set.
+
+The live path pins the incoming owners and validates their inventory
+support before copying. It drains old-only handlers, writes moving
+foreground blobs to the incoming triple before the source triple, and
+walks the old inventory before publishing the new membership. The
+transition shares the normal transfer budgets. On failure, preserve the
+action and owner volumes and inspect the committed generation before a
+retry. The foreground trial covers a finite sequence during an active
+transition. The progress witness is a file-length observation, and
+there is no per-RPC proof of overlap with an individual copy operation.
+
+## Reopen and audit each replica
+
+Reboot all seven guests with their preserved volumes. Use
+`FORGE_REQUIRE_EXISTING_STORE=1` on the six owners and on
+`forge-service guest-router /data/actions 2`. Keep the same ports, owner prefill setting and router parallel setting. Require generation 2 and full guest health, then run
+`guest-load verify 19000 0 640` without seeding or repairing anything.
+Check that the captured boot IDs changed and that all guests exited
+successfully.
+
+For the direct audit, use another fresh boot of the same volume set after
+the services have stopped cleanly. Leave the router service stopped.
+Start only `FORGE_REQUIRE_EXISTING_STORE=1 forge-service /data/store 19090`
+on each owner to read its own volume through guest loopback. Run these
+checks on every member of the indicated group:
+
+| Owner group | Seed and foreground range | Post-publication range |
+| --- | --- | --- |
+| Original, 19101–19103 | `guest-load verify 19090 0 576` | `guest-load audit-append 19090 576 64 0 1` |
+| Incoming, 19104–19106 | `guest-load audit-append 19090 0 576 1 1` | `guest-load audit-append 19090 576 64 1 1` |
+
+`audit-append` computes the independent weighted placement. It requires
+exact bytes on the selected final group and empty `NOT_FOUND` replies
+for keys assigned elsewhere. The original group's first check
+deliberately requires every earlier blob, including the historical
+copies moved to the incoming group. This audit bypasses router fallback.
+
+## Recorded evidence
+
+Each blob is 128 KiB and a full 16-item batch carries 2 MiB. The initial
+seed acknowledged 512 blobs in
+3,063.91 ms and verified them in 580.83 ms. The router's monotonic
+markers put first observed destination growth 0.20 s after the growth
+launch marker, exact foreground readback complete at 1.07 s, and
+publication observed at 15.18 s. The first complete post-publication
+routed verification finished at 16.43 s from the launch mark. The marks
+have 0.01 s resolution and include the runner work between checkpoints.
+Foreground elapsed and RPC latency are from the client reports.
+
+| Foreground work | Blobs | RPCs | Elapsed | Observed RPC p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Two-client verified reads | 128 | 8 | 109.66 ms | 25.25 ms |
+| Acknowledged writes | 64 | 4 | 785.95 ms | 198.36 ms |
+| Exact write readback | 64 | 4 | 77.23 ms | 15.34 ms |
+
+Each p99 above is the highest observed RPC latency in its small sample.
+The grow command reported 562 scanned rows, 295 moving rows,
+38,666,240 logical bytes, 804 destination writes, and zero action rows.
+These are copy-walk counters. The final placement check accounts for
+304 incoming keys in the first 576 blobs, which includes concurrent
+writes completed through the live transition. After publication, 64
+more blobs were acknowledged. Routed verification read all 640 blobs
+and 83,886,080 exact bytes in 660.72 ms. After reboot it verified the
+same range in 810.04 ms.
+
+| Direct audit, per owner | Earlier exact hits | Later exact hits | Expected misses |
+| --- | ---: | ---: | ---: |
+| Original group | 576 | 32 | 32 |
+| Incoming group | 304 | 32 | 304 |
+
+The final routed distribution was 304/336. The six direct checks
+verified 2,832 copies totaling 371,195,904 bytes, including 912
+historical copies on the original group. They also verified 1,008
+expected absences. Use the partial-group report's `verifiedBytes`
+field for successful payload. Its `totalBytes` includes requested misses.
+
+The expansion phase recorded 437,551,104 guest-block write bytes and
+3,054 flushes across the six owners. Their process write counters
+totaled 413,982,720 bytes. The cold direct audit recorded 371,216,384
+guest-block read bytes across the owners and no guest-block writes
+during that sampled interval. These virtual-device counters bracket
+guest workload phases after the initial process start and end before
+service shutdown. Process counters are separately attributed by Linux.
+The expansion owner samples include seed, growth and later writes.
+The router's expansion sample starts after the initial seed verification.
+The logged amplification denominator was zero, so the run has no
+write-amplification result. None of these counters measure host device
+traffic. The largest end-of-phase lifetime RSS high-water marks were
+16,540 KiB for the router, 13,792 KiB for an original owner and
+11,160 KiB for an incoming owner. These are individual process peaks.
+
+This is one successful CAS-only append with planned clean restarts on a
+single physical host. It verifies the recorded corpus and its expected
+replicas. Crash and power-loss recovery, sustained contention, action
+migration with populated data, and independent host failure domains
+remain outside this run. [Production gates](PRODUCTION.md#evidence-required-before-release)

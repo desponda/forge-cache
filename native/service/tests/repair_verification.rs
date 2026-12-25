@@ -16,7 +16,8 @@ use forge_service::store::Store;
 use prost::bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::{
-    net::{Ipv4Addr, SocketAddrV4},
+    io::ErrorKind,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -27,10 +28,10 @@ use std::{
 };
 use support::{Service, TestRoot};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
-    task::{JoinSet, spawn_blocking},
+    sync::{mpsc, watch},
+    task::{JoinHandle, JoinSet, spawn_blocking},
     time::{sleep, timeout},
 };
 use tokio_stream::{Stream, wrappers::TcpListenerStream};
@@ -59,6 +60,7 @@ const PIN: &str = "x-forge-static-replica-v1";
 const TIME: Duration = Duration::from_secs(12);
 const STOP: Duration = Duration::from_secs(4);
 const OWNER_CAP: u64 = 16 << 20;
+const OWNER_CONNECTIONS: usize = 4;
 
 fn key() -> [u8; 32] {
     Sha256::digest(DATA).into()
@@ -215,6 +217,62 @@ impl ByteStream for Peer {
     }
 }
 
+// Keep the enrolled endpoint bound while switching from the scripted peer
+// to a real owner on a kernel-assigned port. Forward TCP without interpreting
+// the gRPC calls, so pins, stream EOF and verifier responses are unchanged.
+struct OwnerLink {
+    port: u16,
+    target: watch::Sender<SocketAddr>,
+    task: JoinHandle<()>,
+}
+
+impl OwnerLink {
+    async fn start(initial: SocketAddr) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (target, route) = watch::channel(initial);
+        let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    accept = listener.accept(), if connections.len() < OWNER_CONNECTIONS => {
+                        let (mut client, _) = accept.expect("accept fixture owner link");
+                        let mut route = route.clone();
+                        let destination = *route.borrow_and_update();
+                        connections.spawn(async move {
+                            let relay = async {
+                                if let Ok(Ok(mut owner)) = timeout(STOP, TcpStream::connect(destination)).await {
+                                    let _ = copy_bidirectional(&mut client, &mut owner).await;
+                                }
+                            };
+                            tokio::select! {
+                                () = relay => {},
+                                _ = route.changed() => {},
+                            }
+                        });
+                    }
+                    Some(result) = connections.join_next(), if !connections.is_empty() => {
+                        result.expect("fixture owner link task");
+                    }
+                }
+            }
+        });
+        Self { port, target, task }
+    }
+
+    fn retarget(&self, address: SocketAddrV4) {
+        self.target
+            .send(address.into())
+            .expect("fixture owner link is live");
+    }
+}
+
+impl Drop for OwnerLink {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 struct Fixture {
     root: TestRoot,
     actions: PathBuf,
@@ -223,6 +281,7 @@ struct Fixture {
     identities: [[u8; 32]; 3],
     router: Service,
     scripted: JoinSet<()>,
+    links: [OwnerLink; 3],
     events: mpsc::Receiver<Call>,
 }
 
@@ -240,16 +299,16 @@ impl Fixture {
             id
         });
         let (send, events) = mpsc::channel(64);
-        let mut ports = [0; 3];
+        let mut links = Vec::with_capacity(3);
         let mut scripted = JoinSet::new();
         let wrote = Arc::new(AtomicBool::new(false));
-        for (member, port) in ports.iter_mut().enumerate() {
+        for (member, store) in dirs.iter().enumerate() {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-            *port = listener.local_addr().unwrap().port();
+            links.push(OwnerLink::start(listener.local_addr().unwrap()).await);
             let id = sha2::digest::Output::<Sha256>::from(identities[member]);
             let peer = Peer {
                 member,
-                dir: dirs[member].clone(),
+                dir: store.clone(),
                 identity: format!("{id:x}").parse().unwrap(),
                 wrote: wrote.clone(),
                 events: send.clone(),
@@ -265,14 +324,15 @@ impl Fixture {
             });
         }
         drop(send);
+        let links: [OwnerLink; 3] = links.try_into().ok().expect("three enrolled owner links");
+        let ports = links.each_ref().map(|link| link.port);
         let init = root.router(&actions, 0, &[ports]);
         let mut first = tokio::task::block_in_place(|| root.start(init, TIME)).unwrap();
-        let authority_port = first.ready.address.port();
         stop(&mut first);
         open(&actions)
             .queue_repairs(&[(key(), DATA.len() as u64)])
             .unwrap();
-        let router = start_router(&root, &actions, authority_port, ports, verify);
+        let router = start_router(&root, &actions, ports, verify);
         Self {
             root,
             actions,
@@ -281,6 +341,7 @@ impl Fixture {
             identities,
             router,
             scripted,
+            links,
             events,
         }
     }
@@ -297,13 +358,21 @@ impl Fixture {
 
     async fn restart_real_owners(&mut self) -> [Service; 3] {
         timeout(STOP, self.scripted.shutdown()).await.unwrap();
+        for port in self.ports {
+            let error = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+                .await
+                .expect_err("enrolled owner address became available during handoff");
+            assert_eq!(error.kind(), ErrorKind::AddrInUse);
+        }
         std::array::from_fn(|member| {
-            let mut command = self.root.owner(&self.dirs[member], self.ports[member]);
+            let mut command = self.root.owner(&self.dirs[member], 0);
             // The source is deliberately a standard owner with Verify off.
             if member != 0 {
                 command.env("FORGE_LOCAL_VERIFY", "1");
             }
-            tokio::task::block_in_place(|| self.root.start(command, TIME)).unwrap()
+            let owner = tokio::task::block_in_place(|| self.root.start(command, TIME)).unwrap();
+            self.links[member].retarget(owner.ready.address);
+            owner
         })
     }
 
@@ -327,14 +396,9 @@ impl Fixture {
     }
 }
 
-fn start_router(
-    root: &TestRoot,
-    actions: &Path,
-    port: u16,
-    owners: [u16; 3],
-    verify: bool,
-) -> Service {
-    let mut command = root.router(actions, port, &[owners]);
+fn start_router(root: &TestRoot, actions: &Path, owners: [u16; 3], verify: bool) -> Service {
+    // No consumer pins the fixture authority's RPC port across reopens.
+    let mut command = root.router(actions, 0, &[owners]);
     command.env("FORGE_INVENTORY_PORT", "0");
     if verify {
         command.env("FORGE_LOCAL_VERIFY", "1");
@@ -405,13 +469,36 @@ async fn fresh_repair_holds_debt_until_post_write_verification_and_retries_after
         metric(fixture.router.ready.inventory.unwrap(), "completions").await,
         0
     );
-    let port = fixture.router.ready.address.port();
     stop(&mut fixture.router);
     fixture.debt(true);
     fixture.check_payloads();
 
+    // Reproduce the bind refusal with a known competitor. Prefer the
+    // just-retired address, but a different test may have already taken it.
+    let contender = match TcpListener::bind(fixture.router.ready.address).await {
+        Ok(listener) => listener,
+        Err(error) if error.kind() == ErrorKind::AddrInUse => {
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap()
+        }
+        Err(error) => panic!("reserve occupied-port witness: {error}"),
+    };
+    let occupied = contender.local_addr().unwrap().port();
+    let fixed = fixture
+        .root
+        .router(&fixture.actions, occupied, &[fixture.ports]);
+    let error = tokio::task::block_in_place(|| fixture.root.start(fixed, TIME))
+        .err()
+        .expect("explicit occupied authority port was accepted");
+    assert!(error.cleanup_error.is_none(), "{error}");
+    let exit = error.exit.unwrap();
+    assert_eq!(exit.status.code(), Some(1), "{exit:?}");
+    assert!(exit.stdout.is_empty(), "{exit:?}");
+    assert!(exit.stderr.contains("kind: AddrInUse"), "{exit:?}");
+
     let mut owners = fixture.restart_real_owners().await;
-    fixture.router = start_router(&fixture.root, &fixture.actions, port, fixture.ports, true);
+    fixture.router = start_router(&fixture.root, &fixture.actions, fixture.ports, true);
+    assert_ne!(fixture.router.ready.address.port(), occupied);
+    drop(contender);
     wait_metric(&fixture.router, "completions").await;
     assert_eq!(
         metric(fixture.router.ready.inventory.unwrap(), "completions").await,

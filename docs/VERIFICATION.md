@@ -1,6 +1,29 @@
 # Verification and benchmark protocol
 
-Run the [isolated guest protocol](GUEST_DISKS.md) for persistent disk, unavailable owner and independent replica checks. On Linux include `cargo test --locked --offline --manifest-path native/service/Cargo.toml --features guest-lab --tests --example guest-load --example disk-deltas --example disk-reopen --example disk-receipts` to cover guest dispatch and the evidence readers.
+Run the [isolated guest protocol](GUEST_DISKS.md) for persistent disk, unavailable owner and independent replica checks. On Linux include `cargo test --locked --offline --manifest-path native/service/Cargo.toml --features guest-lab --tests --example guest-load --example disk-deltas --example disk-reopen --example disk-receipts --example guest-summary --example guest-usage --example guest-cost` to cover guest dispatch and the evidence readers.
+
+The [guest scale cost verifier](GUEST_SCALE.md#phase-cost-verifier) has
+a CLI replay using deterministic snapshots. Run it on Linux from the
+repository root. It exercises synthetic seed and hit phases and compares
+one 3/6/12-owner triplet. It retains both HWM samples when growth is
+unavailable due to a regression. The negative fixtures cover decreasing
+block and CPU counters, changed process identity or boot, incorrect HWM
+growth, impossible RPC timing, and substituted trial, range or owner
+evidence.
+
+```sh
+cargo build --offline --locked --manifest-path native/service/Cargo.toml \
+  --example disk-deltas --example guest-usage --example guest-cost \
+  --example guest-summary --example guest-cost-replay
+examples=native/service/target/debug/examples
+"$examples/guest-cost-replay" "$examples/disk-deltas" "$examples/guest-usage" \
+  "$examples/guest-cost" "$examples/guest-summary"
+```
+
+The `guest-load` example tests also cover the
+[routed read diagnostic](../native/service/examples/guest-load/ROUTING.md)
+with deterministic scheduling, reply validation and accounting fixtures.
+Keep that workload separate from the fixed guest scale series.
 
 On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --lib --test retained_replay --test retention --test retention_batch --test replica_admission --example refusal-cost --example retention-cost`. Compare [successful replacement](REFILL_COST.md) against [rejected replacement](REFUSAL_COST.md) and retain the [mixed workload](RETENTION_COST.md) as a separate latency check.
 
@@ -751,6 +774,8 @@ a wrong member or bad size. They require the hard error and zero writes
 on the original map. Another pair delays the source lookup beyond the
 write midpoint and checks both placements before the overall deadline.
 This evidence covers trusted loopback and process loss only.
+
+For persistent-volume replay, follow the [seven-guest append and cold per-owner audit](GUEST_EXPANSION.md). Preserve the recorded pre-publication progress predicate and verify both the retained copies on the original group and the expected final placement. Use the [scale sweep](GUEST_SCALE.md) for matched fixed-placement trials and the client calibration and phase accounting commands. These checks exercise virtual disks on one physical host.
 
 ### Weighted growth
 
