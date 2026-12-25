@@ -36,6 +36,7 @@ use std::{
 use tokio::{
     io::AsyncReadExt,
     net::UnixStream,
+    sync::Semaphore,
     time::{sleep, timeout},
 };
 
@@ -53,6 +54,9 @@ struct State {
     metrics_port: Option<u16>,
     router: Router,
     admission: AdmissionLayer,
+    // One extra outgoing body for the inventory walker. A cancelled
+    // attempt can leave its HTTP/2 body alive into a later attempt.
+    copy_sibling: Arc<Semaphore>,
     // A still-running dual writer from a previous attempt must not escape
     // the drain of a subsequent attempt with a different destination.
     retired: Weak<Route>,
@@ -76,6 +80,7 @@ impl Coordinator {
                 metrics_port,
                 router: router.clone(),
                 admission: admission.clone(),
+                copy_sibling: Arc::new(Semaphore::new(1)),
                 retired: Weak::new(),
             },
         })
@@ -202,7 +207,7 @@ impl State {
             biased;
             _=client.read(&mut byte)=>Err("control connection closed or sent extra input".into()),
             _=bridge.cancelled()=>Err(RETAIN.into()),
-            result=migrate(&previous,&plan.route,&bridge.writers)=>result,
+            result=migrate(&previous,&plan.route,&bridge.writers,&self.copy_sibling)=>result,
         };
         // The select can finish on a different task from a failed write.
         // Claim publication before any durable change to close that race.
@@ -267,6 +272,7 @@ async fn migrate(
     previous: &Arc<Route>,
     next: &Route,
     writers: &bridge::Writers,
+    copy_sibling: &Arc<Semaphore>,
 ) -> Result<(copy::Report, u64)> {
     // Every RPC admitted after the exchange uses the write bridge, including
     // requests on already established HTTP/2 connections. Only earlier
@@ -278,7 +284,7 @@ async fn migrate(
     })
     .await
     .map_err(|_| "pre-transition RPCs did not drain")?;
-    let report = copy::migrate(&previous.cluster, &next.cluster, writers).await?;
+    let report = copy::migrate(&previous.cluster, &next.cluster, writers, copy_sibling).await?;
     let actions = audit::verify(&next.cluster).await?;
     Ok((report, actions))
 }

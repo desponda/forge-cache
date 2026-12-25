@@ -4,6 +4,16 @@ use tokio::time::{Instant, sleep_until};
 const RATE: NonZeroU64 = NonZeroU64::new(32 << 20).unwrap();
 const BURST: Duration = Duration::from_millis(4);
 
+// One foreground turn can span many tiny objects. Bound its frequency
+// by elapsed time rather than adding a fixed delay to every key.
+pub(super) fn writer_turn(next: &mut Instant, now: Instant, busy: bool) -> Option<Instant> {
+    if !busy || now < *next {
+        return None;
+    }
+    *next = now + Duration::from_millis(250);
+    Some(now + Duration::from_millis(75))
+}
+
 /// Accumulate at most a short interval of credit for logical bytes and per-key
 /// work. One walker uses this budget across every group and inventory page.
 pub(super) struct Pacer {
@@ -61,6 +71,34 @@ impl Pacer {
 mod tests {
     use super::*;
     use std::{cell::Cell, future::poll_fn, pin::pin, task::Poll};
+
+    #[test]
+    fn writer_turns_follow_elapsed_time_even_with_continuous_pressure() {
+        let start = Instant::now();
+        let mut next = start;
+        assert_eq!(writer_turn(&mut next, start, false), None);
+        let mut pauses = 0;
+        // Four turns across a second, even if a new object is eligible
+        // every millisecond. Idle time never banks future pauses.
+        for ms in 0..1000 {
+            let now = start + Duration::from_millis(ms);
+            if let Some(until) = writer_turn(&mut next, now, true) {
+                assert_eq!(ms, pauses * 250);
+                assert_eq!(until - now, Duration::from_millis(75));
+                pauses += 1;
+            }
+        }
+        assert_eq!(pauses, 4);
+        let late = start + Duration::from_secs(30);
+        assert_eq!(
+            writer_turn(&mut next, late, true),
+            Some(late + Duration::from_millis(75))
+        );
+        assert_eq!(
+            writer_turn(&mut next, late + Duration::from_millis(249), true),
+            None
+        );
+    }
 
     #[test]
     fn tiny_keys_share_one_burst_with_no_banked_idle_credit() {

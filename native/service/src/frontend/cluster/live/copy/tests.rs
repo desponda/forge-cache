@@ -232,6 +232,7 @@ impl ByteStream for Arc<Peer> {
 
 struct Fixture {
     _servers: JoinSet<()>,
+    sibling: Arc<Semaphore>,
     source: [Frontend; 3],
     targets: [Frontend; 3],
     peers: [Arc<Peer>; 3],
@@ -270,6 +271,7 @@ impl Fixture {
         }
         Self {
             _servers: servers,
+            sibling: Arc::new(Semaphore::new(1)),
             source: [source.clone(), source.clone(), source],
             targets,
             peers,
@@ -284,7 +286,7 @@ impl Fixture {
             SIZE as u64,
             reserve(&self.source[0].transfers).await?,
             false,
-            background,
+            background.then_some(&self.sibling),
         )
         .await
     }
@@ -444,7 +446,33 @@ async fn scarce_upload_slots_select_serial_dispatch_before_any_write() {
 }
 
 #[tokio::test]
-async fn stalled_growth_writes_leave_two_foreground_upload_slots() {
+async fn surviving_body_from_a_previous_walk_forces_serial_dispatch() {
+    let fixture = Fixture::new([
+        Peer {
+            write: Some(Semaphore::new(0)),
+            ..Peer::default()
+        },
+        Peer::default(),
+        Peer::default(),
+    ])
+    .await;
+    let previous = fixture.sibling.clone().try_acquire_owned().unwrap();
+    let observe = async {
+        until(|| fixture.writes()[0] == 1).await;
+        assert_eq!(fixture.writes(), [1, 0, 0]);
+        assert_eq!(fixture.source[0].upload_bodies.available_permits(), 3);
+        fixture.peers[0].write.as_ref().unwrap().add_permits(1);
+    };
+    let (result, ()) = tokio::join!(fixture.copy(true), observe);
+    assert_eq!(result.unwrap(), 3);
+    assert_eq!(fixture.writes(), [1; 3]);
+    assert_eq!(fixture.sibling.available_permits(), 0);
+    drop(previous);
+    assert_eq!(fixture.sibling.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn stalled_growth_pair_leaves_room_for_every_remaining_foreground_transfer() {
     let fixture = Fixture::new(std::array::from_fn(|_| Peer {
         write: Some(Semaphore::new(0)),
         ..Peer::default()
@@ -458,6 +486,12 @@ async fn stalled_growth_writes_leave_two_foreground_upload_slots() {
             .clone()
             .try_acquire_owned()
             .expect("two upload slots must remain available during a growth wave");
+        let _third = foreground
+            .clone()
+            .try_acquire_owned()
+            .expect("fanout may not displace the third foreground upload");
+        assert_eq!(fixture.sibling.available_permits(), 0);
+        assert!(foreground.clone().try_acquire_owned().is_err());
         assert_eq!(fixture.writes(), [1, 1, 0]);
         for peer in &fixture.peers {
             peer.write.as_ref().unwrap().add_permits(1);
@@ -487,10 +521,11 @@ async fn cancelled_wave_returns_the_one_shared_payload_permit() {
         let foreground = fixture.source[0]
             .upload_bodies
             .clone()
-            .try_acquire_many_owned(2);
+            .try_acquire_many_owned(3);
         assert!(foreground.is_ok());
     }
     assert_eq!(slots.available_permits(), capacity);
+    until(|| fixture.sibling.available_permits() == 1).await;
 }
 
 #[tokio::test]
@@ -577,19 +612,17 @@ async fn upload_pressure_refuses_full_pool_and_respects_queued_foreground() {
 #[test]
 fn background_upload_admission_preserves_two_shared_slots() {
     for held in 0..=4 {
-        for count in [1, 2] {
-            let pool = Arc::new(Semaphore::new(4));
-            let _foreground = pool.try_acquire_many(held).unwrap();
-            let reservation = reserve_uploads(&pool, count);
-            let available = 4 - held;
-            assert_eq!(reservation.is_some(), available >= count + 2);
-            assert_eq!(
-                pool.available_permits(),
-                (available - if reservation.is_some() { count } else { 0 }) as usize
-            );
-            drop(reservation);
-            assert_eq!(pool.available_permits(), available as usize);
-        }
+        let pool = Arc::new(Semaphore::new(4));
+        let _foreground = pool.try_acquire_many(held).unwrap();
+        let reservation = reserve_upload(&pool);
+        let available = 4 - held;
+        assert_eq!(reservation.is_some(), available >= 3);
+        assert_eq!(
+            pool.available_permits(),
+            (available - u32::from(reservation.is_some())) as usize
+        );
+        drop(reservation);
+        assert_eq!(pool.available_permits(), available as usize);
     }
 }
 

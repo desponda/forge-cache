@@ -36,6 +36,7 @@ pub(super) async fn migrate(
     source: &Cluster,
     target: &Cluster,
     writers: &super::bridge::Writers,
+    copy_sibling: &Arc<Semaphore>,
 ) -> Result<Report> {
     let new_group = validate_expansion(source, target)?;
     let destinations = &target.shards[new_group];
@@ -45,6 +46,7 @@ pub(super) async fn migrate(
 
     let mut report = Report::default();
     let mut pacer = pacing::Pacer::new();
+    let mut next_turn = tokio::time::Instant::now();
     for (group, peers) in source.shards.iter().enumerate() {
         let mut cursor = None;
         loop {
@@ -55,10 +57,11 @@ pub(super) async fn migrate(
                 if !moves(&source.placement, &target.placement, group, &key) {
                     continue;
                 }
-                // Give writers one bounded turn before the next copy. No
-                // permits are held. Never wait indefinitely for an idle gap.
-                if writers.busy() {
-                    sleep(Duration::from_millis(75)).await;
+                if let Some(until) =
+                    pacing::writer_turn(&mut next_turn, tokio::time::Instant::now(), writers.busy())
+                {
+                    // No payload or transfer slot is held while yielding.
+                    tokio::time::sleep_until(until).await;
                 }
                 let permit = pacer
                     .admit(size, reserve(&source.transport().transfers))
@@ -70,7 +73,7 @@ pub(super) async fn migrate(
                     size,
                     permit,
                     target.local_verify,
-                    true,
+                    Some(copy_sibling),
                 )
                 .await?;
                 add(&mut report.moved, 1)?;
@@ -250,7 +253,7 @@ pub(in crate::frontend::cluster) async fn stage_output(
         size,
         permit,
         target.local_verify,
-        false,
+        None,
     )
     .await?;
     Ok(())
@@ -263,7 +266,7 @@ async fn copy_object(
     size: u64,
     permit: OwnedSemaphorePermit,
     local_verify: bool,
-    background: bool,
+    copy_sibling: Option<&Arc<Semaphore>>,
 ) -> std::result::Result<u64, Status> {
     // The inventory decoder bounds size. Keep one whole payload at a time.
     let mut bytes = Vec::with_capacity(size as usize);
@@ -292,6 +295,7 @@ async fn copy_object(
         &destinations[0].read_bodies
     };
     let uploads = &destinations[0].upload_bodies;
+    let background = copy_sibling.is_some();
     // Finish all three checks before dispatching any write.
     let missing = each_destination(background && has_room(checks, 3), |member| async move {
         match stream::check_peer(&destinations[member], key, size, local_verify).await {
@@ -318,7 +322,7 @@ async fn copy_object(
                 None => {
                     wait_for_slot(
                         Some(uploads),
-                        || reserve_uploads(uploads, 1),
+                        || reserve_upload(uploads),
                         "live migration owner upload budget saturated",
                     )
                     .await?
@@ -337,17 +341,18 @@ async fn copy_object(
         stream::check_peer(peer, key, size, local_verify).await
     };
     let mut members = (0..3).filter(|&member| missing[member]);
-    if background
+    if let Some(sibling) = copy_sibling
         && count > 1
         && has_room(checks, 2)
-        && let Some(mut pair) = reserve_uploads(uploads, 2)
+        && has_room(uploads, 3)
+        && let Ok(second_slot) = sibling.clone().try_acquire_owned()
+        && let Some(first_slot) = reserve_upload(uploads)
     {
         let first = members.next().unwrap();
         let second = members.next().unwrap();
-        let first_slot = pair.split(1).unwrap();
         let (first, second) = tokio::join!(
             replicate(first, Some(first_slot)),
-            replicate(second, Some(pair)),
+            replicate(second, Some(second_slot)),
         );
         first?;
         second?;
@@ -358,11 +363,14 @@ async fn copy_object(
     Ok(count as u64)
 }
 
-fn reserve_uploads(pool: &Arc<Semaphore>, count: u32) -> Option<OwnedSemaphorePermit> {
-    // Leave two common slots available at admission. Even the serial branch
-    // applies the reserve since cancelled HTTP/2 bodies can still hold slots.
-    let mut reservation = pool.clone().try_acquire_many_owned(count + 2).ok()?;
-    reservation.split(count as usize)
+fn reserve_upload(pool: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
+    // Never borrow the foreground reserve, even momentarily. The second
+    // request shares the payload but pays for its own transport body.
+    if !has_room(pool, 2) {
+        return None;
+    }
+    let slot = pool.clone().try_acquire_owned().ok()?;
+    (pool.available_permits() >= 2).then_some(slot)
 }
 
 fn has_room(pool: &Semaphore, calls: usize) -> bool {
