@@ -7,6 +7,8 @@
 
 #[path = "large_cluster/cancel.rs"]
 mod cancel;
+#[path = "large_cluster/envelope.rs"]
+mod envelope;
 #[path = "large_cluster/growth.rs"]
 mod growth;
 #[path = "large_cluster/growth_fault.rs"]
