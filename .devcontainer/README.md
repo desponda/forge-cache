@@ -2,7 +2,7 @@
 
 Open the repository in a Dev Container on x86-64 or ARM64. The image uses
 the same Rust toolchain as the service image, with Clippy and rustfmt.
-It includes Bazel 7.6.1, Helm 3.18.6, Python 3 with PyYAML, Git, and the
+It includes Bazel 7.6.1, Helm 3.18.6, Git, and the
 native build tools. The workspace user has a private Cargo cache. The
 image build fetches the system tools. Workspace creation has no
 dependency-install hook.
