@@ -62,6 +62,26 @@ pub(super) async fn copy_closure_page(
     .await
 }
 
+#[cfg(test)]
+mod budget_tests;
+
+// Each row costs up to seven payloads of background pacing. A full
+// eight-row page at 16 MiB otherwise spends 28 s of its 30 s budget
+// before any network or storage work. Preserve the exclusive cursor
+// through historical rows, which do not require a transfer.
+fn page_prefix(rows: &[union::ObservedRow], include: impl Fn(&Key) -> bool) -> usize {
+    let mut remaining = 32u64 << 20;
+    for (index, (key, size, _)) in rows.iter().enumerate() {
+        if include(key) {
+            let Some(left) = remaining.checked_sub(*size) else {
+                return index;
+            };
+            remaining = left;
+        }
+    }
+    rows.len()
+}
+
 async fn walk_page(
     plan: &ReplacementPlan,
     placement: &Placement,
@@ -103,20 +123,20 @@ async fn walk_page(
     tokio::time::timeout(PAGE_TIMEOUT, async {
         confirm_candidate(candidate).await?;
         let inventory = union::survivors(survivors, after, max_rows).await?;
+        let scanned = page_prefix(&inventory.rows, |key| placement.route(key) == group);
         let mut page = CopyPage {
-            scanned: inventory.rows.len(),
+            scanned,
             ..CopyPage::default()
         };
-        if inventory.more {
+        if inventory.more || scanned < inventory.rows.len() {
             page.next = Some(
-                inventory
-                    .rows
+                inventory.rows[..scanned]
                     .last()
                     .ok_or("replacement copy did not advance")?
                     .0,
             );
         }
-        for (key, size, presence) in inventory.rows {
+        for (key, size, presence) in inventory.rows.into_iter().take(scanned) {
             if placement.route(&key) != group {
                 if previous.is_some_and(|history| !history.iter().any(|p| p.route(&key) == group)) {
                     return Err(Status::data_loss("unassigned replacement inventory row").into());

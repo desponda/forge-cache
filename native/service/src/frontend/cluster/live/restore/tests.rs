@@ -77,12 +77,23 @@ async fn replacement_restore_reports_writer_pressure_without_entering_publicatio
     let store = Arc::new(RwLock::new(Backend::Standard(
         Store::open(&dir.0, 4096, 32, 32).unwrap(),
     )));
-    let reader = store.read().unwrap();
+    let (entered, ready) = tokio::sync::oneshot::channel();
+    let (done, release) = std::sync::mpsc::channel();
+    let held = store.clone();
+    let reader = tokio::task::spawn_blocking(move || {
+        let _guard = held.read().unwrap();
+        entered.send(()).unwrap();
+        release
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+    });
+    ready.await.unwrap();
     let retry = persist(store.clone(), |_| panic!("busy store entered publication"))
         .await
         .unwrap();
     assert!(retry.unwrap_err().to_string().contains("busy"));
-    drop(reader);
+    done.send(()).unwrap();
+    reader.await.unwrap();
 
     let failure = persist(store, |_| Err("uncertain sync".into())).await;
     assert_eq!(failure.unwrap_err().to_string(), "uncertain sync");

@@ -19,7 +19,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Key = [u8; 32];
 pub(super) type Page = (Vec<(Key, u64)>, bool);
 pub(super) const ROWS: usize = 128;
-type ObservedRow = (Key, u64, [Option<bool>; 3]);
+pub(super) type ObservedRow = (Key, u64, [Option<bool>; 3]);
 
 #[derive(Debug)]
 pub(super) struct Observation {

@@ -310,18 +310,19 @@ async fn action_commit_requires_the_successor_closure() {
                 }));
         let (key, size) = parse(&action).unwrap();
         let reply = tokio::time::timeout(WAIT, update).await.unwrap();
-        let backend = fixture
-            .router
-            .local_actions()
-            .unwrap()
-            .store
-            .read()
-            .unwrap();
-        let crate::Backend::Standard(store) = &*backend else {
-            unreachable!()
+        let saved = {
+            let backend = fixture
+                .router
+                .local_actions()
+                .unwrap()
+                .store
+                .read()
+                .unwrap();
+            let crate::Backend::Standard(store) = &*backend else {
+                unreachable!()
+            };
+            store.get_action(key, size).unwrap()
         };
-        let saved = store.get_action(key, size).unwrap();
-        drop(backend);
         let blob = format!("blobs/{}/{}", digest.hash, digest.size_bytes);
         if matches!(fault, Fault::None) {
             assert_eq!(reply.unwrap().into_inner(), result);

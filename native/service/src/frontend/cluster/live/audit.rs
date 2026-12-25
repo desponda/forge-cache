@@ -3,7 +3,11 @@
 use super::super::{Cluster, reconcile, stream};
 use crate::{Backend, actions::stored_dependencies, storage_error};
 use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT, Store};
-use std::{error::Error, sync::RwLock};
+use std::{
+    collections::{HashSet, VecDeque},
+    error::Error,
+    sync::RwLock,
+};
 use tonic::Status;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -58,8 +62,12 @@ async fn walk(target: &Cluster, group: Option<usize>) -> Result<u64> {
     let mut checked = 0u64;
     // Dedicated pinned owners do not evict during the walk. Remember only
     // successful full-triple checks, local to this one target and attempt.
-    // A collision replaces the slot and can only cause a repeat check.
-    let mut verified = vec![None; 4096];
+    // Exact keys avoid re-reading and pacing two large dependencies on
+    // every action when their digest prefixes coincide. Bound both the
+    // membership index and its FIFO to a single walk.
+    const REMEMBER: usize = 4096;
+    let mut verified = HashSet::with_capacity(REMEMBER);
+    let mut order = VecDeque::with_capacity(REMEMBER);
 
     loop {
         let page = actions
@@ -90,11 +98,14 @@ async fn walk(target: &Cluster, group: Option<usize>) -> Result<u64> {
                 if group.is_some_and(|group| target.shard(&digest) != group) {
                     continue;
                 }
-                let index =
-                    usize::from(u16::from_le_bytes([digest[0], digest[1]])) % verified.len();
-                if verified[index] != Some((digest, size)) {
+                let dependency = (digest, size);
+                if !verified.contains(&dependency) {
                     verify_dependency(target, profile, digest, size).await?;
-                    verified[index] = Some((digest, size));
+                    if order.len() == REMEMBER {
+                        verified.remove(&order.pop_front().expect("nonempty audit FIFO"));
+                    }
+                    verified.insert(dependency);
+                    order.push_back(dependency);
                 }
             }
             after = Some(key);

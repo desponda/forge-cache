@@ -32,9 +32,13 @@ pub(super) struct Gate {
 }
 
 impl Gate {
+    #[allow(
+        deprecated,
+        reason = "try_update requires Rust 1.95, the service supports 1.89"
+    )]
     pub(super) fn enter(self: &Arc<Self>) -> Option<Lease> {
         self.state
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
                 (state < CLOSED - 1).then(|| state + 1)
             })
             .ok()?;

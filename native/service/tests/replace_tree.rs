@@ -10,6 +10,8 @@ mod gate;
 #[allow(dead_code, unsafe_code)]
 #[path = "../examples/forge-verify/process.rs"]
 mod process;
+#[path = "replace_live/retirement.rs"]
+mod retirement;
 #[allow(dead_code)]
 mod support;
 #[allow(dead_code, clippy::doc_lazy_continuation)]
@@ -127,6 +129,7 @@ async fn exercise() {
     let original = digest(b"acknowledged nested action before replacement");
     let during_copy = digest(b"acknowledged nested action during replacement");
     let ready = [&tree_ok, &tree_incomplete, &common, &good];
+    let closure = [&tree_ok, &common, &good];
     let all = [&tree_ok, &tree_incomplete, &common, &good, first, held];
     routed.put(&all).await;
     assert_eq!(routed.update(&original, &accepted).await.unwrap(), accepted);
@@ -186,6 +189,9 @@ async fn exercise() {
         direct
             .read(&[first, held], &[Code::Ok, Code::NotFound])
             .await;
+        for blob in closure {
+            assert_eq!(routed.query(blob).await.unwrap_err().code(), Code::NotFound);
+        }
         let refusal = routed.update(&original, &incomplete).await.unwrap_err();
         assert_eq!(refusal.code(), Code::FailedPrecondition, "{refusal}");
         assert_eq!(routed.action(&original).await.unwrap(), accepted);
@@ -193,6 +199,15 @@ async fn exercise() {
             routed.update(&during_copy, &accepted).await.unwrap(),
             accepted
         );
+        // A masked source can confirm completion only with a durable
+        // ticket for the exact digest and length. Verify all dependencies,
+        // including the descriptor, before the copy gate can open.
+        for blob in closure {
+            routed.complete(blob).await;
+        }
+        for blob in [&tree_incomplete, held] {
+            assert_eq!(routed.query(blob).await.unwrap_err().code(), Code::NotFound);
+        }
         assert_eq!(routed.action(&during_copy).await.unwrap(), accepted);
     })
     .await
@@ -202,12 +217,19 @@ async fn exercise() {
     assert!(reply.status.success(), "{reply:?}");
     let successor = Inspect::load(&actions);
     successor.assert_successor(&predecessor, candidate);
+    retirement::proof(
+        std::str::from_utf8(&reply.stdout).unwrap(),
+        1,
+        successor.generation,
+        closure.len(),
+    );
     for client in [&routed, &direct, &Client::new(&left), &Client::new(&right)] {
         client.read(&all, &[Code::Ok; 6]).await;
     }
     assert_eq!(routed.action(&original).await.unwrap(), accepted);
     assert_eq!(routed.action(&during_copy).await.unwrap(), accepted);
 
+    retirement::wait_for_retirement(&actions, successor.generation, &closure).await;
     drop((routed, direct));
     stop(router);
     gate.close().await;
@@ -236,6 +258,7 @@ async fn exercise() {
         stop(node);
     }
     fixture::assert_committed(&actions, &successor, intent);
+    assert!(open(&actions).pending_repairs(None).unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
