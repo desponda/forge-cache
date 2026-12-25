@@ -56,7 +56,7 @@ as failed observations.
 | Acknowledged write calls of 128 | 0 (0–0) | 128 (128–128) |
 | Verified read p99, ms | 14.17 (13.00–15.87) | 15.38 (14.09–16.79) |
 | Acknowledged write p99, ms | No acknowledgements | 28.58 (26.85–31.61) |
-| Router lifetime peak RSS, KiB | 11,832 (11,564–12,176) | 12,012 (11,976–12,484) |
+| Router lifetime peak RSS, KiB | 11,832 (11,564–12,176) | 12,012 (11,976–12,488) |
 
 All six baseline trials failed the overlap check. Every write hit a full
 unary queue. Each candidate trial acknowledged 512 distinct items,
