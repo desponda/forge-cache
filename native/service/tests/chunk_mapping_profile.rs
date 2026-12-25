@@ -16,7 +16,14 @@ mod codec {
 }
 
 use rpc::{Blob, Client};
-use std::{fs, io::Read, path::Path, process::Command, time::Duration};
+use std::{
+    fs,
+    io::Read,
+    net::{Ipv4Addr, TcpListener},
+    path::Path,
+    process::Command,
+    time::Duration,
+};
 use support::{Service, TestRoot};
 use tokio::time::timeout;
 use tonic::{
@@ -33,6 +40,10 @@ const FLAG: &str = "FORGE_CHUNK_MAPPING";
 const PIN: &str = "x-forge-static-replica-v1";
 const DEDICATED: &str = "FORGE_CHUNK_MAPPING requires a dedicated standard owner";
 const CLUSTER: &str = "FORGE_CHUNK_MAPPING is unsupported on cluster routers";
+const FORMAT_MISMATCH: &str = "store uses a different index format";
+const STANDARD_INDEX: &str = "index.v1.redb";
+const LARGE_INDEX: &str = "index.large.v1.redb";
+const MAPPING_INDEX: &str = "index.mapping.v1.redb";
 const START: Duration = Duration::from_secs(7);
 const STOP: Duration = Duration::from_secs(4);
 const RPC: Duration = Duration::from_secs(5);
@@ -221,13 +232,16 @@ async fn read_aliases(service: &Service, parent: &Blob) -> Vec<Blob> {
     .expect("read published mapping and its final status")
 }
 
-fn stop(mut service: Service) {
-    let exit = service.terminate(STOP).expect("stop and reap fixture");
+async fn stop(mut service: Service) {
+    let exit = tokio::task::spawn_blocking(move || service.terminate(STOP))
+        .await
+        .expect("fixture shutdown task")
+        .expect("stop and reap fixture");
     assert!(exit.status.success(), "{exit:?}");
 }
 
-fn persisted(dir: &Path) -> [Vec<u8>; 2] {
-    ["index.v1.redb", "payload.v1.seg"].map(|name| {
+fn persisted(dir: &Path, index: &str) -> [Vec<u8>; 2] {
+    [index, "payload.v1.seg"].map(|name| {
         const MAX: u64 = 8 << 20;
         let mut bytes = Vec::new();
         fs::File::open(dir.join(name))
@@ -240,8 +254,43 @@ fn persisted(dir: &Path) -> [Vec<u8>; 2] {
     })
 }
 
+async fn assert_mapping_capabilities(owner: &Service) {
+    let reply = capabilities(owner).await;
+    let capabilities = reply.get_ref();
+    for version in [
+        &capabilities.low_api_version,
+        &capabilities.high_api_version,
+    ] {
+        let version = version.as_ref().expect("mapping API version");
+        assert_eq!((version.major, version.minor, version.patch), (2, 13, 0));
+    }
+    let cache = capabilities.cache_capabilities.as_ref().unwrap();
+    assert!(cache.split_blob_support);
+    assert!(!cache.splice_blob_support);
+    assert!(
+        !reply.metadata().contains_key(PIN),
+        "dedicated owner advertised an enrollment pin"
+    );
+}
+
+fn supervised_refused(root: &TestRoot, dir: &Path, strict: &str) {
+    let listeners: [TcpListener; 4] =
+        std::array::from_fn(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+    let ports = listeners
+        .each_ref()
+        .map(|l| l.local_addr().unwrap().port().to_string());
+    let mut supervisor = command();
+    supervisor
+        .arg("local-cluster")
+        .arg(dir)
+        .args(ports)
+        .env("FORGE_REQUIRE_EXISTING_STORE", strict);
+    drop(listeners);
+    refused(root, supervisor, FORMAT_MISMATCH);
+}
+
 #[tokio::test]
-async fn dedicated_mapping_stays_direct_and_disabling_it_preserves_aliases() {
+async fn dedicated_mapping_volume_stays_direct_and_reopens_with_aliases() {
     timeout(Duration::from_secs(48), exercise())
         .await
         .expect("dedicated profile fixture deadline");
@@ -249,21 +298,11 @@ async fn dedicated_mapping_stays_direct_and_disabling_it_preserves_aliases() {
 
 async fn exercise() {
     let root = TestRoot::new().unwrap();
-    let dir = root.store("direct-owner").unwrap();
+    let supervised = root.store("supervised").unwrap();
+    let dir = supervised.join("owner-1");
+    fs::create_dir(&dir).unwrap();
     let direct = start_owner(&root, &dir, true, false);
-    let reply = capabilities(&direct).await;
-    assert!(
-        reply
-            .get_ref()
-            .cache_capabilities
-            .as_ref()
-            .unwrap()
-            .split_blob_support
-    );
-    assert!(
-        !reply.metadata().contains_key(PIN),
-        "dedicated owner advertised an enrollment pin"
-    );
+    assert_mapping_capabilities(&direct).await;
 
     let mut data = vec![0; MAX_CHUNK];
     data.extend_from_slice(b"fixture tail");
@@ -301,11 +340,34 @@ async fn exercise() {
         assert!(!actions.join(name).exists(), "enrollment created {name}");
     }
     for owner in normal {
-        stop(owner);
+        stop(owner).await;
     }
-    stop(direct);
+    stop(direct).await;
 
-    let before = persisted(&dir);
+    let before = persisted(&dir, MAPPING_INDEX);
+    for strict in ["0", "1"] {
+        for flag in [None, Some("0")] {
+            let mut ordinary = root.owner(&dir, 0);
+            ordinary.env("FORGE_REQUIRE_EXISTING_STORE", strict);
+            if let Some(value) = flag {
+                ordinary.env(FLAG, value);
+            }
+            refused(&root, ordinary, FORMAT_MISMATCH);
+        }
+        let mut large = root.owner(&dir, 0);
+        large
+            .env("FORGE_LARGE_BLOBS", "1")
+            .env("FORGE_REQUIRE_EXISTING_STORE", strict);
+        refused(&root, large, FORMAT_MISMATCH);
+        // Given a mapped owner in a managed role, reject its format before
+        // interpreting the other absent roles as a bootstrap opportunity.
+        supervised_refused(&root, &supervised, strict);
+        assert_eq!(
+            fs::read_dir(&supervised).unwrap().count(),
+            1,
+            "launcher provisioned roles before refusal"
+        );
+    }
     let mut incompatible = root.owner(&dir, 0);
     incompatible
         .env(FLAG, "1")
@@ -313,30 +375,79 @@ async fn exercise() {
         .env("FORGE_REQUIRE_EXISTING_STORE", "1");
     refused(&root, incompatible, DEDICATED);
     assert_eq!(
-        persisted(&dir),
+        persisted(&dir, MAPPING_INDEX),
         before,
         "refusal changed acknowledged storage"
     );
 
-    let reopened = start_owner(&root, &dir, false, true);
-    let reply = capabilities(&reopened).await;
-    assert!(
-        !reply
-            .get_ref()
-            .cache_capabilities
-            .as_ref()
-            .unwrap()
-            .split_blob_support
-    );
-    assert_eq!(reply.metadata().get_all(PIN).iter().count(), 1);
-    mapping_refused(&reopened, &parent).await;
+    assert!(!dir.join(STANDARD_INDEX).exists() && !dir.join(LARGE_INDEX).exists());
+    let reopened = start_owner(&root, &dir, true, true);
+    assert_mapping_capabilities(&reopened).await;
+    // Read aliases before GetChunkMapping can publish them again.
     Client::connect(&reopened)
         .await
         .unwrap()
         .read(&stored, &[])
         .await
         .unwrap();
-    stop(reopened);
+    let replay = read_aliases(&reopened, &parent).await;
+    assert!(
+        replay
+            .iter()
+            .map(|chunk| &chunk.digest)
+            .eq(aliases.iter().map(|chunk| &chunk.digest))
+    );
+    stop(reopened).await;
+}
+
+#[tokio::test]
+async fn mapping_owner_refuses_existing_standard_and_large_volumes() {
+    timeout(Duration::from_secs(40), async {
+        let root = TestRoot::new().unwrap();
+        let witness = Blob::new(b"original bytes in a non-mapping profile".to_vec());
+        for (role, index, large) in [
+            ("standard", STANDARD_INDEX, "0"),
+            ("large", LARGE_INDEX, "1"),
+        ] {
+            let dir = root.store(role).unwrap();
+            let owner = |strict| {
+                let mut cmd = root.owner(&dir, 0);
+                cmd.env("FORGE_LARGE_BLOBS", large)
+                    .env("FORGE_REQUIRE_EXISTING_STORE", strict)
+                    .env("TOKIO_WORKER_THREADS", "2");
+                root.start(cmd, START)
+                    .expect("start original owner profile")
+            };
+            let original = owner("0");
+            Client::connect(&original)
+                .await
+                .unwrap()
+                .put(&[&witness])
+                .await
+                .unwrap();
+            stop(original).await;
+            let before = persisted(&dir, index);
+            for strict in ["0", "1"] {
+                let mut convert = root.owner(&dir, 0);
+                convert
+                    .env(FLAG, "1")
+                    .env("FORGE_REQUIRE_EXISTING_STORE", strict);
+                refused(&root, convert, FORMAT_MISMATCH);
+                assert!(!dir.join(MAPPING_INDEX).exists());
+                assert_eq!(persisted(&dir, index), before);
+            }
+            let reopened = owner("1");
+            Client::connect(&reopened)
+                .await
+                .unwrap()
+                .read(&[&witness], &[])
+                .await
+                .unwrap();
+            stop(reopened).await;
+        }
+    })
+    .await
+    .expect("foreign-format fixture deadline");
 }
 
 #[tokio::test]
@@ -382,6 +493,6 @@ async fn frontend_never_advertises_unimplemented_mapping_from_its_owner() {
         "frontend advertised mapping that its own RPC refused"
     );
     assert!(!caps.splice_blob_support);
-    stop(frontend);
-    stop(owner);
+    stop(frontend).await;
+    stop(owner).await;
 }
