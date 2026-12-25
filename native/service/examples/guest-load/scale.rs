@@ -28,6 +28,9 @@ fn options(args: &[&str]) -> Result<(Options, usize)> {
     let [base @ .., clients] = args else {
         return Err(USAGE.into());
     };
+    if base.len() != 4 {
+        return Err(USAGE.into());
+    }
     let options = Options::parse(base)?;
     let clients = clients.parse()?;
     if !(1..=MAX_CLIENTS).contains(&clients) {
@@ -98,7 +101,7 @@ async fn lane(
         }
         report.attempted_calls += 1;
         match run_batch(&mut client, options.mode, &mut blobs, deadline).await {
-            Ok(elapsed) => {
+            Ok((elapsed, _)) => {
                 report.samples.push(elapsed);
                 for blob in &blobs {
                     let byte = u8::from_str_radix(&blob.digest.hash[..2], 16)

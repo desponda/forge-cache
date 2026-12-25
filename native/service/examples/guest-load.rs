@@ -2,6 +2,9 @@
 //! Audit targets one direct owner in the initial equal-weight placement.
 #![forbid(unsafe_code)]
 
+#[path = "guest-load/scale.rs"]
+mod scale;
+
 mod codec {
     pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
 }
@@ -31,7 +34,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Client =
     content_addressable_storage_client::ContentAddressableStorageClient<tonic::transport::Channel>;
 
-const USAGE: &str = "guest-load seed|verify PORT FIRST COUNT (PORT 1..=65535, COUNT 1..=1048576)\n       guest-load audit PORT FIRST COUNT GROUP GROUPS (zero-based GROUP, GROUPS 1, 2 or 4)";
+const USAGE: &str = "guest-load seed|verify PORT FIRST COUNT (PORT 1..=65535, COUNT 1..=1048576)\n       guest-load audit PORT FIRST COUNT GROUP GROUPS (zero-based GROUP, GROUPS 1, 2 or 4)\n       guest-load scale seed|verify PORT FIRST COUNT CLIENTS (1..=4)";
 const BLOB_BYTES: usize = 128 * 1024;
 const BATCH_ITEMS: usize = 16;
 const MAX_COUNT: u64 = 1 << 20;
@@ -375,9 +378,13 @@ async fn run(options: Options) -> Result<()> {
 async fn main() -> std::process::ExitCode {
     let args: Vec<_> = env::args().skip(1).take(7).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
-    let result = match Options::parse(&args) {
-        Ok(options) => run(options).await,
-        Err(error) => Err(error),
+    let result = if let ["scale", tail @ ..] = args.as_slice() {
+        scale::run(tail).await
+    } else {
+        match Options::parse(&args) {
+            Ok(options) => run(options).await,
+            Err(error) => Err(error),
+        }
     };
     if let Err(error) = result {
         eprintln!("guest-load: {error}");
