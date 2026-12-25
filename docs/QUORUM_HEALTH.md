@@ -22,7 +22,7 @@ It uses the lab's fixed voter and owner network layout and the same
 enrolled acknowledgement policy. See the [guest procedure](../test/guest/quorum/GUEST.md).
 
 ```sh
-FORGE_MIRROR_ACKS=2 "$FORGE" guest-quorum-health "$CONFIG"
+FORGE_MIRROR_ACKS=3 "$FORGE" guest-quorum-health /data/quorum.conf
 ```
 
 ## Read the report and exit status
@@ -74,13 +74,14 @@ can become stale immediately. See the [quorum growth protocol](QUORUM_GROWTH.md)
 
 Capture stdout, stderr and the exit code separately so a degraded report
 survives the nonzero exit. For a single sample with `FORGE`, `CONFIG`
-and the enrolled `ACKS` set, run:
+and the enrolled `ACKS` set, use GNU `timeout` to allow 30 seconds before
+termination and a further five seconds before a forced stop.
 
 ```sh
 (
   umask 077
   sample=$(mktemp -d) || exit 1
-  if FORGE_MIRROR_ACKS="$ACKS" "$FORGE" quorum-health "$CONFIG" \
+  if FORGE_MIRROR_ACKS="$ACKS" timeout -k 5s 30s "$FORGE" quorum-health "$CONFIG" \
       >"$sample/health.json" 2>"$sample/stderr"; then
     result=0
   else
@@ -94,8 +95,10 @@ and the enrolled `ACKS` set, run:
 1. In automation, keep one sample in flight per catalog and set a bounded
    retention period. Accept a report only if stdout contains exactly one
    complete object of the expected schema. Preserve the exit code even
-   when JSON is present. Treat missing or malformed output as an
-   unconfirmed sample.
+   when JSON is present. Treat timeouts, unexpected exit codes and
+   incomplete or malformed reports as unconfirmed samples. A task blocked
+   in kernel I/O can outlive the deadline. Wait for it to exit before
+   starting another probe.
 2. For a missing report, check stderr, the bootstrap path and the
    enrolled policy. Restore access to the original voter majority if
    needed. Run `quorum-status` with the same CONFIG and policy before

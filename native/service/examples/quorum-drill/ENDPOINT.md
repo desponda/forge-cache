@@ -2,8 +2,10 @@
 
 Run this drill in an isolated, disposable Linux guest or host with loopback,
 mounted procfs, and a private writable `TMPDIR` with space for three voter
-WALs and three owner stores. Supply trusted local etcd and etcdctl 3.7.5
-executables. The controller creates its own strict three-copy catalog and
+WALs and three owner stores. The controller needs to read each child's `/proc/<pid>/fd`
+and `/proc/<pid>/net/tcp` to confirm listener ownership. Run from the
+repository root with explicit paths to trusted local etcd and etcdctl
+3.7.5 executables. The controller creates its own strict three-copy catalog and
 all listeners. It takes no existing catalog or owner directory as input.
 Use a checkout containing the endpoint controller, probe mode and
 `quorum-health` CLI. For the mid-read drill, verify that the controller
@@ -60,14 +62,17 @@ application buffering across connections, or request replay.
 Only the post-switch read sequence for the pre-existing record can retry.
 It starts byte verification again on the same channel after a recognized
 transport failure. The retry classifier requires a compatible status with
-a typed connection cause. A server-side refusal, integrity error or plain
-status message does not qualify. Expect at most ten attempts with
+a typed connection cause. Both drills allow typed HTTP/2 `REFUSED_STREAM`
+and `GOAWAY(NO_ERROR)` with compatible statuses. Application-level gRPC
+refusals, integrity errors and plain status messages do not qualify. Expect at most ten attempts with
 100 ms between retryable failures, within the shared 15-second post-switch
 window. Action checks and writes have no replay loop. A fresh write is
-attempted only after absence is verified. The controller allows up to
+attempted only after absence is verified. The controller polls for up to
 65 seconds for the endpoint probe and 270 seconds for the enclosing cold
-drill. On failure, retain the diagnostics and rerun only as a fresh
-disposable drill.
+drill. Synchronous operations such as reaping a child or reading procfs
+can outlast a polling budget. Set an independent outer deadline on the
+disposable guest or supervised process group. On failure, retain the
+diagnostics and rerun only as a fresh disposable drill.
 
 ## Evidence to retain
 
