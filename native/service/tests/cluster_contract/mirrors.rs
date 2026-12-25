@@ -53,6 +53,34 @@ async fn retry_refusal(client: &Client, blob: &Blob) {
     }
 }
 
+async fn assert_placement(owners: &[Option<Service>; 6], items: &[(&Blob, usize)], large: &Blob) {
+    let small: Vec<_> = items.iter().map(|&(blob, _)| blob).collect();
+    let mut requested = small.clone();
+    requested.push(large);
+    for (i, owner) in owners.iter().enumerate() {
+        let group = i / 3;
+        let mut missing = Vec::new();
+        let mut codes = Vec::new();
+        for &(blob, expected_group) in items {
+            if group == expected_group {
+                codes.push(Code::Ok);
+            } else {
+                codes.push(Code::NotFound);
+                missing.push(blob);
+            }
+        }
+        if group == 0 {
+            missing.push(large);
+        }
+        let client = Client::new(owner.as_ref().unwrap());
+        client.missing(&requested, &missing).await;
+        client.read(&small, &codes).await;
+        if group == 1 {
+            client.stream(large, 0, 0, Code::Ok).await;
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn strict_clusters_distinguish_readable_from_fully_replicated() {
     let _case = CASE.lock().await;
@@ -158,6 +186,8 @@ async fn strict_clusters_distinguish_readable_from_fully_replicated() {
     for (offset, limit) in [(0, 0), (65533, 262151), (large.data.len() - 7, 64)] {
         client.stream(&large, offset, limit, Code::Ok).await;
     }
+    let placed = [(&left, 0), (&right, 1), (&partial, 0), (&retry, 1)];
+    assert_placement(&owners, &placed[..3], &large).await;
 
     stop(owners[3].take().unwrap());
     client.read(&[&right, &left, &right], &[Code::Ok; 3]).await;
@@ -175,28 +205,7 @@ async fn strict_clusters_distinguish_readable_from_fully_replicated() {
         .await;
     client.ready_for(&[&right, &retry], &[&retry]).await;
     client.put(&[&retry]).await;
-    let right_misses = [&right, &retry, &large];
-    let left_misses = [&left, &partial];
-    for i in 0..6 {
-        let requested = [&left, &right, &partial, &retry, &large];
-        let (expected, codes) = if i < 3 {
-            (
-                right_misses.as_slice(),
-                [Code::Ok, Code::NotFound, Code::Ok, Code::NotFound],
-            )
-        } else {
-            (
-                left_misses.as_slice(),
-                [Code::NotFound, Code::Ok, Code::NotFound, Code::Ok],
-            )
-        };
-        let owner = direct(i, &owners);
-        owner.missing(&requested, expected).await;
-        owner.read(&requested[..4], &codes).await;
-        if i >= 3 {
-            owner.stream(&large, 0, 0, Code::Ok).await;
-        }
-    }
+    assert_placement(&owners, &placed, &large).await;
 
     stop(owners[5].take().unwrap());
     refusal(
@@ -232,6 +241,12 @@ async fn strict_clusters_distinguish_readable_from_fully_replicated() {
     }
     stop(owners[3].take().unwrap());
     stop(route);
+    route = router(&root, &actions, router_port, &groups);
+    client = Client::new(&route);
+    client.stream(&large, 0, 0, Code::Ok).await;
+    assert_eq!(client.action(&action).await.unwrap(), result);
+    stop(route);
+
     let wrong = root.store("unrecognized-volume").unwrap();
     owners[3] = Some(start(&root, root.owner(&wrong, d)));
     route = router(&root, &actions, router_port, &groups);
@@ -242,6 +257,7 @@ async fn strict_clusters_distinguish_readable_from_fully_replicated() {
     );
     direct(3, &owners).read(&[&probe], &[Code::NotFound]).await;
     client.read(&[&right], &[Code::Ok]).await;
+    client.stream(&large, 0, 0, Code::Ok).await;
     assert_eq!(client.action(&action).await.unwrap(), result);
     stop(owners[3].take().unwrap());
     stop(route);
@@ -394,14 +410,16 @@ async fn partial_stream_status_requires_repair_debt_even_with_two_acks() {
     let mut route = start_router(0);
     let router_port = port(&route);
     let client = Client::new(&route);
-    let small = Blob::new(b"left");
+    let left = Blob::new(b"left");
+    let right = Blob::new(b"right");
     let large = Blob::artifact();
     let retry = Blob::new(b"two");
+    let committed = [&left, &right, &large];
     let key = digest(b"streamed action");
-    let action = action_result(&[&small, &large], None);
+    let action = action_result(&committed, None);
 
     stop(owners[0].take().unwrap());
-    client.put(&[&small, &small]).await;
+    client.put(&[&left, &right, &left]).await;
     for owner in owners[1..].iter().flatten() {
         let direct = Client::new(owner);
         assert_eq!(
@@ -417,16 +435,21 @@ async fn partial_stream_status_requires_repair_debt_even_with_two_acks() {
         large.data.len() as i64
     );
     client.complete(&large).await;
-    client.missing(&[&small, &large], &[]).await;
+    client.missing(&committed, &[]).await;
     assert_eq!(client.update(&key, &action).await.unwrap(), action);
     assert_eq!(client.action(&key).await.unwrap(), action);
+    for owner in owners[1..].iter().flatten() {
+        Client::new(owner)
+            .read(&[&left, &right], &[Code::Ok; 2])
+            .await;
+    }
 
     stop(owners[1].take().unwrap());
     retry_refusal(&client, &retry).await;
     refusal(client.upload(&large).await, Code::Unavailable);
     refusal(client.query(&large).await, Code::Unavailable);
-    refusal(client.find(&[&small, &large]).await, Code::Unavailable);
-    client.read(&[&small], &[Code::Ok]).await;
+    refusal(client.find(&committed).await, Code::Unavailable);
+    client.read(&[&left, &right], &[Code::Ok; 2]).await;
     client.stream(&large, 0, 0, Code::Ok).await;
 
     // No routed request drives recovery before the returning owner is verified.
@@ -435,19 +458,18 @@ async fn partial_stream_status_requires_repair_debt_even_with_two_acks() {
     route = start_router(router_port);
     owners[0] = Some(start(&root, root.owner(&paths[0], ports[0])));
     let returned = Client::new(owners[0].as_ref().unwrap());
-    let small_id = digest(&small.data);
-    let large_id = digest(&large.data);
+    let committed_ids = committed.map(|item| digest(&item.data));
     let until = tokio::time::Instant::now() + Duration::from_secs(30);
     tokio::time::timeout_at(until, async {
         loop {
-            let missing = returned.find(&[&small, &large]).await.unwrap();
+            let missing = returned.find(&committed).await.unwrap();
             if missing.is_empty() {
                 break;
             }
+            // A partial reply may contain only a subset, in request order.
+            let mut ids = committed_ids.iter();
             assert!(
-                missing == [small_id.clone(), large_id.clone()]
-                    || missing == [small_id.clone()]
-                    || missing == [large_id.clone()],
+                missing.iter().all(|id| ids.any(|expected| expected == id)),
                 "{missing:?}"
             );
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -455,7 +477,7 @@ async fn partial_stream_status_requires_repair_debt_even_with_two_acks() {
     })
     .await
     .expect("automatic repair deadline");
-    returned.read(&[&small], &[Code::Ok]).await;
+    returned.read(&[&left, &right], &[Code::Ok; 2]).await;
     returned.stream(&large, 0, 0, Code::Ok).await;
     assert_eq!(Client::new(&route).action(&key).await.unwrap(), action);
     stop(route);
