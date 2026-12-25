@@ -7,6 +7,7 @@ use std::{
     net::SocketAddrV4,
     time::{Duration, Instant},
 };
+use tokio::sync::oneshot;
 use tonic::{Code, Request, Status};
 use workload::Client;
 
@@ -21,6 +22,7 @@ const PHASE: Duration = Duration::from_secs(15);
 const NAME: &str = "forge-readwidth-mixed-v1";
 
 struct Blob {
+    key: [u8; 32],
     digest: api::Digest,
     data: Vec<u8>,
 }
@@ -56,6 +58,7 @@ impl Corpus {
                         hash: format!("{hash:x}"),
                         size_bytes: bytes as i64,
                     },
+                    key: hash.into(),
                     data,
                 });
             }
@@ -393,7 +396,7 @@ fn write_report(
     report
 }
 
-async fn readbacks(client: &mut Client, corpus: &Corpus, writes: &[Sample]) -> Result<usize> {
+fn acknowledged<'a>(corpus: &'a Corpus, writes: &[Sample]) -> Vec<&'a Blob> {
     let mut acknowledged = Vec::new();
     for sample in writes {
         let blobs = corpus.write(sample.lane, sample.round);
@@ -404,6 +407,10 @@ async fn readbacks(client: &mut Client, corpus: &Corpus, writes: &[Sample]) -> R
                 .filter_map(|(index, blob)| sample.outcome.accepted(index).then_some(blob)),
         );
     }
+    acknowledged
+}
+
+async fn readbacks(client: &mut Client, acknowledged: &[&Blob]) -> Result<usize> {
     for batch in acknowledged.chunks(READ_ITEMS) {
         read(client, batch)
             .await
@@ -412,7 +419,41 @@ async fn readbacks(client: &mut Client, corpus: &Corpus, writes: &[Sample]) -> R
     Ok(acknowledged.len())
 }
 
-async fn phase(router: SocketAddrV4, quick: bool) -> Result<Value> {
+pub(super) struct MeasuredRun {
+    pub(super) report: Value,
+    pub(super) acknowledgements: Vec<[u8; 32]>,
+    clock: Instant,
+    reads: Vec<Sample>,
+    writes: Vec<Sample>,
+}
+
+impl MeasuredRun {
+    pub(super) fn startup_overlap(&self, launched: Instant, ready: Instant) -> Duration {
+        let start = launched.saturating_duration_since(self.clock);
+        let end = ready.saturating_duration_since(self.clock);
+        self.reads
+            .iter()
+            .filter(|read| read.outcome.complete())
+            .flat_map(|read| {
+                self.writes
+                    .iter()
+                    .filter(|write| write.outcome.complete())
+                    .map(move |write| {
+                        end.min(read.end)
+                            .min(write.end)
+                            .saturating_sub(start.max(read.start).max(write.start))
+                    })
+            })
+            .max()
+            .unwrap_or_default()
+    }
+}
+
+async fn phase(
+    router: SocketAddrV4,
+    quick: bool,
+    measured: Option<oneshot::Sender<Instant>>,
+) -> Result<MeasuredRun> {
     let corpus = Corpus::build(quick)?;
     let mut setup = workload::connect(router).await?;
     write(&mut setup, &corpus.read(0, 0))
@@ -438,23 +479,36 @@ async fn phase(router: SocketAddrV4, quick: bool) -> Result<Value> {
     let [r0, r1, r2, r3, w0, w1]: [Client; READERS + WRITERS] =
         clients.try_into().map_err(|_| "wrong mixed client count")?;
     let clock = Instant::now();
-    let (r0, r1, r2, r3, w0, w1) = tokio::join!(
-        lane(r0, &corpus, Traffic::Read, 0, clock),
-        lane(r1, &corpus, Traffic::Read, 1, clock),
-        lane(r2, &corpus, Traffic::Read, 2, clock),
-        lane(r3, &corpus, Traffic::Read, 3, clock),
-        lane(w0, &corpus, Traffic::Write, 0, clock),
-        lane(w1, &corpus, Traffic::Write, 1, clock),
+    let traffic = async {
+        tokio::join!(
+            lane(r0, &corpus, Traffic::Read, 0, clock),
+            lane(r1, &corpus, Traffic::Read, 1, clock),
+            lane(r2, &corpus, Traffic::Read, 2, clock),
+            lane(r3, &corpus, Traffic::Read, 3, clock),
+            lane(w0, &corpus, Traffic::Write, 0, clock),
+            lane(w1, &corpus, Traffic::Write, 1, clock),
+        )
+    };
+    let ((r0, r1, r2, r3, w0, w1), start_signal) = tokio::join!(
+        biased;
+        traffic,
+        async {
+            // Run after the measured lanes have each been polled once. Setup
+            // and readbacks cannot send the owner restart rendezvous.
+            measured.map_or(Ok(()), |sender| sender.send(clock))
+        },
     );
+    start_signal.map_err(|_| "mixed restart observer cancelled")?;
     let seconds = clock.elapsed().as_secs_f64();
     let reads: Vec<_> = [r0, r1, r2, r3].into_iter().flatten().collect();
     let writes: Vec<_> = [w0, w1].into_iter().flatten().collect();
     let mut read_stats = report(&reads, &writes);
     success_metrics(&mut read_stats, &reads, &corpus, seconds, "verified");
-    let readback = readbacks(&mut setup, &corpus, &writes).await;
+    let acknowledged = acknowledged(&corpus, &writes);
+    let readback = readbacks(&mut setup, &acknowledged).await;
     let passed = readback.is_ok() && traffic_passed(&reads, &writes);
     let write_stats = write_report(&writes, &reads, &corpus, seconds, readback);
-    Ok(json!({
+    let report = json!({
         "workload": NAME, "traceSha256": corpus.fingerprint(), "quick": quick,
         "groups": GROUPS, "readClients": READERS, "writeClients": WRITERS,
         "callsPerClient": corpus.rounds, "blobBytes": corpus.bytes,
@@ -463,14 +517,38 @@ async fn phase(router: SocketAddrV4, quick: bool) -> Result<Value> {
         "postWriteVerifiedItems": write_stats["postWriteVerifiedItems"],
         "postWriteError": write_stats["postWriteError"],
         "passed": passed,
-    }))
+    });
+    let acknowledgements = acknowledged.iter().map(|blob| blob.key).collect();
+    Ok(MeasuredRun {
+        report,
+        acknowledgements,
+        clock,
+        reads,
+        writes,
+    })
 }
 
 pub(super) async fn run(router: SocketAddrV4, quick: bool) -> Result<Value> {
+    Ok(run_measured(router, quick, None).await?.report)
+}
+
+pub(super) async fn run_for_restart(
+    router: SocketAddrV4,
+    quick: bool,
+    measured: oneshot::Sender<Instant>,
+) -> Result<MeasuredRun> {
+    run_measured(router, quick, Some(measured)).await
+}
+
+async fn run_measured(
+    router: SocketAddrV4,
+    quick: bool,
+    measured: Option<oneshot::Sender<Instant>>,
+) -> Result<MeasuredRun> {
     if !router.ip().is_loopback() || router.port() == 0 {
         return Err("mixed workload requires an active IPv4 loopback address".into());
     }
-    tokio::time::timeout(PHASE, phase(router, quick))
+    tokio::time::timeout(PHASE, phase(router, quick, measured))
         .await
         .map_err(|_| "mixed phase deadline exceeded")?
 }
@@ -613,6 +691,49 @@ mod tests {
     }
 
     #[test]
+    fn restart_requires_a_three_way_intersection_of_successful_measured_intervals() {
+        let start = Instant::now();
+        let clock = start + Duration::from_millis(20);
+        let at = |offset| start + Duration::from_millis(offset);
+        let sample = |begin, end, refused| Sample {
+            lane: 0,
+            round: 0,
+            start: Duration::from_millis(begin),
+            end: Duration::from_millis(end),
+            outcome: Outcome {
+                refusals: if refused {
+                    vec!["rpc ResourceExhausted".into()]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            },
+        };
+        let mut run = MeasuredRun {
+            report: Value::Null,
+            acknowledgements: vec![],
+            clock,
+            reads: vec![sample(0, 10, false)],
+            writes: vec![sample(3, 7, false)],
+        };
+        // An owner can start and return during warmup with the invocation
+        // already active. Warmup is outside the measured clock.
+        assert_eq!(run.startup_overlap(at(2), at(19)), Duration::ZERO);
+        assert_eq!(
+            run.startup_overlap(at(23), at(25)),
+            Duration::from_millis(2)
+        );
+        assert_eq!(run.startup_overlap(at(27), at(29)), Duration::ZERO);
+        assert_eq!(run.startup_overlap(at(30), at(34)), Duration::ZERO);
+
+        // Each RPC intersects startup independently. They never overlap one
+        // another, even though another refused read would span both.
+        run.reads = vec![sample(1, 4, false), sample(2, 9, true)];
+        run.writes = vec![sample(4, 8, false)];
+        assert_eq!(run.startup_overlap(at(22), at(28)), Duration::ZERO);
+    }
+
+    #[test]
     fn failed_readback_preserves_acknowledgements_without_verified_write_metrics() {
         let corpus = Corpus::build(true).unwrap();
         let writes = [
@@ -655,5 +776,17 @@ mod tests {
         assert_eq!(passed["postWriteVerifiedItems"], 7);
         assert_eq!(passed["verifiedCalls"], 1);
         assert_eq!(passed["verifiedItemsPerSecond"], 3.5);
+
+        let keys: Vec<_> = acknowledged(&corpus, &writes)
+            .into_iter()
+            .map(|blob| blob.key)
+            .collect();
+        let expected: Vec<_> = corpus
+            .write(0, 0)
+            .into_iter()
+            .chain(corpus.write(1, 0).into_iter().take(3))
+            .map(|blob| blob.key)
+            .collect();
+        assert_eq!(keys, expected);
     }
 }

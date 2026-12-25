@@ -14,12 +14,11 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    time::{Instant, sleep, timeout},
+    sync::oneshot,
+    time::{sleep, timeout},
 };
 use tonic::{Request, transport::Endpoint};
 
@@ -28,9 +27,6 @@ const MEMBERS: usize = 3;
 const RETURNING_GROUP: usize = 0;
 const RETURNING_MEMBER: usize = 2;
 const SENTINEL_BYTES: usize = 32 << 10;
-const POLL: Duration = Duration::from_millis(5);
-// Four reader warmups, each with eight group 0 items.
-const WARMUP_ITEM_CEILING: u64 = 4 * 8;
 const REPAIR_LIMIT: Duration = Duration::from_secs(12);
 const RPC: Duration = Duration::from_secs(4);
 
@@ -237,69 +233,6 @@ async fn debt(binary: &Path, root: &Path, directory: &Path) -> Result<Debt> {
     .await?
 }
 
-fn selected_items(body: &str) -> Result<u64> {
-    let mut total = 0u64;
-    for peer in 0..MEMBERS {
-        let prefix = format!(
-            "forge_mirror_read_selected_items_total{{group=\"{RETURNING_GROUP}\",peer=\"{peer}\"}} "
-        );
-        let mut matches = body.lines().filter_map(|line| line.strip_prefix(&prefix));
-        let value = matches
-            .next()
-            .ok_or("missing returning group read counter")?
-            .parse()?;
-        if matches.next().is_some() {
-            return Err("repeated returning group read counter".into());
-        }
-        total = total.checked_add(value).ok_or("read counter overflow")?;
-    }
-    Ok(total)
-}
-
-async fn reads(address: SocketAddrV4) -> Result<u64> {
-    timeout(Duration::from_secs(2), async {
-        const LIMIT: u64 = 16 << 10;
-        let mut socket = TcpStream::connect(address).await?;
-        socket
-            .write_all(format!("GET /metrics HTTP/1.0\r\nHost: {address}\r\n\r\n").as_bytes())
-            .await?;
-        let mut bytes = Vec::new();
-        socket.take(LIMIT + 1).read_to_end(&mut bytes).await?;
-        if bytes.len() as u64 > LIMIT {
-            return Err("restart metrics exceeded response limit".into());
-        }
-        let (head, body) = std::str::from_utf8(&bytes)?
-            .split_once("\r\n\r\n")
-            .ok_or("malformed restart metrics response")?;
-        if head
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            != Some("200")
-        {
-            return Err("restart metrics request failed".into());
-        }
-        selected_items(body)
-    })
-    .await?
-}
-
-async fn wait_for_reads(address: SocketAddrV4, baseline: u64) -> Result<u64> {
-    let trigger = baseline
-        .checked_add(WARMUP_ITEM_CEILING)
-        .ok_or("read trigger overflow")?;
-    loop {
-        let total = reads(address).await?;
-        if total > trigger {
-            return Ok(total);
-        }
-        if total < baseline {
-            return Err("returning group read counter regressed".into());
-        }
-        sleep(POLL).await;
-    }
-}
-
 fn ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
@@ -323,7 +256,6 @@ async fn exercise(binary: &Path, quick: bool, parallel: bool) -> Result<()> {
     let mut cmd = command(binary, &root.0);
     cmd.env("FORGE_CLUSTER_PARALLEL", if parallel { "1" } else { "0" })
         .env("FORGE_MIRROR_ACKS", "2")
-        .env("FORGE_INVENTORY_PORT", "0")
         .arg("cluster")
         .arg(&actions)
         .arg("0")
@@ -334,9 +266,8 @@ async fn exercise(binary: &Path, quick: bool, parallel: bool) -> Result<()> {
                 .iter()
                 .map(|p| format!("{},{},{}", p[0], p[1], p[2])),
         );
-    let (mut router, address, metrics) =
-        local::Server::start(cmd, &root, Some(" inventory=")).await?;
-    let metrics = metrics.ok_or("missing restart metrics listener")?;
+    let mut router = start(cmd, &root, "router".into()).await?;
+    let address = router.address;
     let slot = RETURNING_GROUP * MEMBERS + RETURNING_MEMBER;
     let mut stopped = owners[slot].take().unwrap();
     let id = identity(stopped.address).await?;
@@ -352,7 +283,6 @@ async fn exercise(binary: &Path, quick: bool, parallel: bool) -> Result<()> {
     if initial.group_entries != expected || initial.bytes != SENTINEL_BYTES as u64 {
         return Err(format!("unexpected pre-restart debt {initial:?}").into());
     }
-    let baseline = reads(metrics).await?;
     println!(
         "{}",
         json!({
@@ -361,41 +291,46 @@ async fn exercise(binary: &Path, quick: bool, parallel: bool) -> Result<()> {
             "groups":GROUPS, "membersPerGroup":MEMBERS, "replicaAcks":2,
             "returningGroup":RETURNING_GROUP, "returningMember":RETURNING_MEMBER,
             "initialDebtByGroup":initial.group_entries, "sentinelBytes":SENTINEL_BYTES,
-        "ownerByteLimit":OWNER_LIMIT, "warmupSelectedItemCeiling":WARMUP_ITEM_CEILING,
+            "ownerByteLimit":OWNER_LIMIT, "restartTrigger":"measured_join",
         })
     );
 
     let mixed_started = Instant::now();
+    let (signal_measured, await_measured) = oneshot::channel();
     let mixed = async {
-        let result = timeout(Duration::from_secs(20), super::mixed::run(address, quick)).await??;
+        let result = super::mixed::run_for_restart(address, quick, signal_measured).await?;
         Ok::<_, Box<dyn std::error::Error>>((Instant::now(), result))
     };
     tokio::pin!(mixed);
-    let trigger_reads = tokio::select! {
-        observed = wait_for_reads(metrics, baseline) => observed?,
+    let measured_started = tokio::select! {
+        biased;
+        signal = await_measured => match signal {
+            Ok(clock) => clock,
+            Err(_) => {
+                (&mut mixed).await?;
+                return Err("mixed invocation omitted its measured rendezvous".into());
+            }
+        },
         result = &mut mixed => {
             let (_, result) = result?;
-            println!("{}", json!({"type":"mixed", "profile":"restart", "parallel":parallel, "result":result}));
-            return Err("mixed invocation finished before the restart trigger".into());
+            println!("{}", json!({"type":"mixed", "profile":"restart", "parallel":parallel, "result":result.report}));
+            return Err("mixed invocation finished before the measured rendezvous".into());
         }
     };
     let launched = Instant::now();
     let returning = async {
         let node = owner(binary, &root, &paths[slot], slot, ports[slot]).await?;
         let ready = Instant::now();
-        let ready_reads = reads(metrics).await?;
-        Ok::<_, Box<dyn std::error::Error>>((node, ready, ready_reads))
+        Ok::<_, Box<dyn std::error::Error>>((node, ready))
     };
-    let ((returned, ready, ready_reads), (mixed_done, mixed_result)) =
+    let ((returned, ready), (mixed_done, mixed_result)) =
         tokio::try_join!(biased; returning, &mut mixed)?;
-    let mixed_passed = mixed_result["passed"] == true;
+    let mixed_passed = mixed_result.report["passed"] == true;
+    let overlap = mixed_result.startup_overlap(launched, ready);
     println!(
         "{}",
-        json!({"type":"mixed", "profile":"restart", "parallel":parallel, "result":mixed_result})
+        json!({"type":"mixed", "profile":"restart", "parallel":parallel, "result":mixed_result.report})
     );
-    if ready_reads < trigger_reads || mixed_done <= launched {
-        return Err("mixed invocation did not overlap a valid owner restart".into());
-    }
     if identity(returned.address).await? != id {
         return Err("restarted owner identity did not match its enrollment".into());
     }
@@ -417,30 +352,38 @@ async fn exercise(binary: &Path, quick: bool, parallel: bool) -> Result<()> {
         let node = node.as_ref().ok_or("missing sentinel verification owner")?;
         sentinel.verify(node.address).await?;
     }
-    router.running()?;
-    router.stop().await?;
+    router.server.running()?;
+    router.server.stop().await?;
     for mut node in owners.into_iter().flatten() {
         node.server.running()?;
         node.server.stop().await?;
     }
-    let replicas = super::verdict::verify(&paths)?;
+    let replicas = super::verdict::verify_restart(&paths, quick, &mixed_result.acknowledgements)?;
+    println!("{replicas}");
     println!(
         "{}",
         json!({
-            "type":"restart", "passed":mixed_passed, "ownerOfflineBeforeMixedMs":ms(mixed_started-stopped_at),
+            "type":"restart", "passed":mixed_passed && !overlap.is_zero(),
+            "ownerOfflineBeforeMixedMs":ms(mixed_started-stopped_at),
             "mixedStartToRestartLaunchMs":ms(launched-mixed_started),
+            "measuredStartToRestartLaunchMs":ms(launched-measured_started),
             "ownerStartToReadyMs":ms(ready-launched),
             "mixedAndStartupOverlapMs":ms(ready.min(mixed_done)-launched),
             "mixedStillRunningAtReady":mixed_done > ready,
-            "groupSelectedItemsBetweenTriggerAndReadySample":ready_reads-trigger_reads,
+            "verifiedReadWriteStartupOverlapMs":ms(overlap),
+            "acknowledgedWriteIdentities":mixed_result.acknowledgements.len(),
             "readyToObservedEmptyDebtMs":ms(drained-ready),
             "mixedEndToObservedEmptyDebtMs":ms(drained-mixed_done),
             "verifiedSentinelCopies":MEMBERS, "finalDebtByGroup":final_debt.group_entries,
-            "replicaVerification":replicas,
         })
     );
     if !mixed_passed {
         return Err("mixed restart traffic verification failed".into());
+    }
+    if overlap.is_zero() {
+        return Err(
+            "no simultaneous successful measured read and write during owner startup".into(),
+        );
     }
     Ok(())
 }
@@ -465,15 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn restart_observers_reject_duplicate_counters_and_inconsistent_snapshots() {
-        let body = concat!(
-            "forge_mirror_read_selected_items_total{group=\"0\",peer=\"0\"} 1\n",
-            "forge_mirror_read_selected_items_total{group=\"0\",peer=\"1\"} 5\n",
-            "forge_mirror_read_selected_items_total{group=\"0\",peer=\"2\"} 3\n",
-            "forge_mirror_read_selected_items_total{group=\"1\",peer=\"0\"} 19\n",
-        );
-        assert_eq!(selected_items(body).unwrap(), 9);
-        assert!(selected_items(&format!("{body}{body}")).is_err());
+    fn restart_observer_rejects_inconsistent_snapshots() {
         let groups: Vec<_> = (0..GROUPS)
             .map(|group| {
                 let entries = usize::from(group == RETURNING_GROUP);
