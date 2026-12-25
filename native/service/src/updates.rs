@@ -9,15 +9,7 @@ use tokio::sync::oneshot;
 use tonic::Status;
 
 type Reply = Result<Vec<io::Result<()>>, Status>;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Batch,
-    Stream,
-}
-
 struct Job {
-    kind: Kind,
     enqueued: Option<Instant>,
     items: Vec<BatchInput>,
     cancel: oneshot::Sender<()>,
@@ -92,29 +84,6 @@ impl Queue {
         items: Vec<BatchInput>,
         cancel: oneshot::Sender<()>,
     ) -> Reply {
-        self.submit_job(store, Kind::Batch, items, cancel)
-    }
-
-    pub fn submit_stream(
-        &self,
-        store: &RwLock<Backend>,
-        input: BatchInput,
-        cancel: oneshot::Sender<()>,
-    ) -> Result<(), Status> {
-        let [outcome]: [_; 1] = self
-            .submit_job(store, Kind::Stream, vec![input], cancel)?
-            .try_into()
-            .map_err(|_| Status::internal("incomplete upload result"))?;
-        outcome.map_err(storage_error)
-    }
-
-    fn submit_job(
-        &self,
-        store: &RwLock<Backend>,
-        kind: Kind,
-        items: Vec<BatchInput>,
-        cancel: oneshot::Sender<()>,
-    ) -> Reply {
         let mut queue = self.0.lock().map_err(|_| unavailable())?;
         if queue.is_empty()
             && let Ok(mut db) = store.try_write()
@@ -127,7 +96,6 @@ impl Queue {
         }
         let (notify, mut answer) = oneshot::channel();
         queue.push_back(Job {
-            kind,
             enqueued: self.1.as_ref().map(|_| Instant::now()),
             items,
             cancel,
@@ -152,7 +120,6 @@ impl Queue {
             }
             let mut queue = self.0.lock().map_err(|_| unavailable())?;
             let first = queue.pop_front().ok_or_else(unavailable)?;
-            let kind = first.kind;
             let mut jobs = vec![first];
             if let [input] = jobs[0].items.as_slice() {
                 // A client batch remains indivisible. Only limit optional
@@ -163,11 +130,6 @@ impl Queue {
                 };
                 let mut remaining = (budget as usize).saturating_sub(input.as_pair().1.len());
                 while let Some(job) = queue.front() {
-                    // One failed transaction returns one error to all its
-                    // callers. Keep the two RPC kinds in separate FIFO flushes.
-                    if job.kind != kind {
-                        break;
-                    }
                     let [input] = job.items.as_slice() else {
                         break;
                     };
@@ -230,206 +192,6 @@ mod tests {
         (Sha256::digest([n]).into(), vec![n])
     }
 
-    async fn stream_write(
-        cache: &crate::Cache,
-        key: [u8; 32],
-        data: Vec<u8>,
-    ) -> Result<i64, Status> {
-        use crate::wire::google::bytestream::{
-            WriteRequest, WriteResponse, byte_stream_server::ByteStream,
-        };
-        use http_body_util::Full;
-        use prost::{Message, bytes::Bytes};
-        use tonic::{Request, Streaming, codec::Codec};
-
-        let digest = sha2::digest::Output::<Sha256>::from(key);
-        let request = WriteRequest {
-            resource_name: format!("uploads/grouped-owner/blobs/{digest:x}/{}", data.len()),
-            finish_write: true,
-            data,
-            ..Default::default()
-        };
-        let mut frame = vec![0];
-        frame.extend((request.encoded_len() as u32).to_be_bytes());
-        request.encode(&mut frame).unwrap();
-        let decoder = tonic_prost::ProstCodec::<WriteResponse, WriteRequest>::default().decoder();
-        let stream = Streaming::new_request(decoder, Full::new(Bytes::from(frame)), None, None);
-        Ok(tokio::time::timeout(
-            std::time::Duration::from_secs(8),
-            cache.write(Request::new(stream)),
-        )
-        .await
-        .expect("stream write deadline")?
-        .into_inner()
-        .committed_size)
-    }
-
-    async fn wait_for_queue(queue: &Queue, count: usize) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while queue.0.lock().unwrap().len() != count {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("upload jobs did not reach the queue");
-    }
-
-    #[tokio::test]
-    async fn mixed_queue_preserves_fifo_and_groups_streams_after_cancellation() {
-        use crate::{Cache, ContentAddressableStorage, api};
-        use std::time::Duration;
-
-        let dir = crate::cas_dir::Dir::new();
-        let metrics = Arc::new(Uploads::default());
-        let mut cache = Cache::new(Store::open(&dir.0, 3, 3, 3).unwrap());
-        cache.updates = Arc::new(Queue::observed(metrics.clone()));
-        let capacity = cache.transfers.available_permits();
-        let worker_capacity = cache.slots.available_permits();
-        let deadline = Duration::from_secs(5);
-        let (locked, ready) = oneshot::channel();
-        let (release, wait) = std::sync::mpsc::channel();
-        let store = cache.store.clone();
-        let fence = tokio::task::spawn_blocking(move || {
-            let _read = store.read().unwrap();
-            locked.send(()).unwrap();
-            let _ = wait.recv_timeout(Duration::from_secs(15));
-        });
-        tokio::time::timeout(deadline, ready)
-            .await
-            .unwrap()
-            .unwrap();
-
-        let start_stream = |n| {
-            let cache = cache.clone();
-            tokio::spawn(async move {
-                let (key, data) = item(n);
-                stream_write(&cache, key, data).await
-            })
-        };
-        let cancelled = start_stream(4);
-        wait_for_queue(&cache.updates, 1).await;
-        let accepted_stream = start_stream(1);
-        wait_for_queue(&cache.updates, 2).await;
-        let adjacent_stream = start_stream(5);
-        wait_for_queue(&cache.updates, 3).await;
-        let batch_cache = cache.clone();
-        let accepted_batch = tokio::spawn(async move {
-            let (key, data) = item(2);
-            batch_cache
-                .batch_update_blobs(tonic::Request::new(api::BatchUpdateBlobsRequest {
-                    requests: vec![api::batch_update_blobs_request::Request {
-                        digest: Some(api::Digest {
-                            hash: format!("{:x}", sha2::digest::Output::<Sha256>::from(key)),
-                            size_bytes: 1,
-                        }),
-                        data,
-                        ..Default::default()
-                    }],
-                    digest_function: 1,
-                    ..Default::default()
-                }))
-                .await
-        });
-        wait_for_queue(&cache.updates, 4).await;
-        let refused_stream = start_stream(3);
-        wait_for_queue(&cache.updates, 5).await;
-
-        cancelled.abort();
-        assert!(cancelled.await.unwrap_err().is_cancelled());
-        assert_eq!(cache.transfers.available_permits(), capacity - 4);
-        assert_eq!(cache.slots.available_permits(), worker_capacity - 5);
-        assert_eq!(metrics.snapshot().flushes, 0);
-        release.send(()).unwrap();
-        fence.await.unwrap();
-
-        tokio::time::timeout(deadline, async {
-            assert_eq!(accepted_stream.await.unwrap().unwrap(), 1);
-            assert_eq!(adjacent_stream.await.unwrap().unwrap(), 1);
-            let response = accepted_batch.await.unwrap().unwrap().into_inner();
-            let [outcome] = response.responses.as_slice() else {
-                panic!("expected a single batch result");
-            };
-            assert_eq!(
-                outcome.digest.as_ref().unwrap().hash,
-                format!("{:x}", Sha256::digest([2]))
-            );
-            assert_eq!(outcome.status.as_ref().map_or(0, |s| s.code), 0);
-            assert_eq!(
-                refused_stream.await.unwrap().unwrap_err().code(),
-                Code::ResourceExhausted
-            );
-            drop(cache.transfers.acquire_many(capacity as u32).await.unwrap());
-            drop(
-                cache
-                    .slots
-                    .acquire_many(worker_capacity as u32)
-                    .await
-                    .unwrap(),
-            );
-        })
-        .await
-        .expect("mixed owner flush did not release its jobs");
-
-        let counts = metrics.snapshot();
-        assert_eq!(
-            (
-                counts.direct,
-                counts.queued,
-                counts.flushes,
-                counts.failures
-            ),
-            (0, 4, 3, 0)
-        );
-        {
-            let store = cache.store.read().unwrap();
-            for n in 1..=5 {
-                let (key, data) = item(n);
-                assert_eq!(
-                    store.get(key, 1).unwrap(),
-                    matches!(n, 1 | 2 | 5).then_some(data)
-                );
-            }
-        }
-
-        let (key, data) = item(1);
-        assert_eq!(stream_write(&cache, key, data).await.unwrap(), 1);
-        assert_eq!(metrics.snapshot().direct, 1);
-        drop(cache);
-        let reopened = Store::open_existing(&dir.0, 3, 3, 3).unwrap();
-        for n in 1..=5 {
-            let (key, data) = item(n);
-            assert_eq!(
-                reopened.get(key, 1).unwrap(),
-                matches!(n, 1 | 2 | 5).then_some(data)
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn buffered_stream_duplicate_rejects_bad_input_and_corrupt_resident_bytes() {
-        use crate::Cache;
-        use std::{fs::OpenOptions, io::Write};
-
-        let dir = crate::cas_dir::Dir::new();
-        let cache = Cache::new(Store::open(&dir.0, 1, 1, 1).unwrap());
-        let (key, data) = item(1);
-        assert_eq!(stream_write(&cache, key, data.clone()).await.unwrap(), 1);
-        assert_eq!(
-            stream_write(&cache, key, vec![9]).await.unwrap_err().code(),
-            Code::InvalidArgument
-        );
-        let mut file = OpenOptions::new()
-            .write(true)
-            .open(dir.0.join("payload.v1.seg"))
-            .unwrap();
-        file.write_all(&[9]).unwrap();
-        file.sync_data().unwrap();
-        assert_eq!(
-            stream_write(&cache, key, data).await.unwrap_err().code(),
-            Code::DataLoss
-        );
-    }
-
     fn enqueue(
         queue: &Queue,
         items: Vec<Item>,
@@ -437,7 +199,6 @@ mod tests {
         let (cancel, alive) = oneshot::channel();
         let (notify, answer) = oneshot::channel();
         queue.0.lock().unwrap().push_back(Job {
-            kind: Kind::Batch,
             enqueued: queue.1.as_ref().map(|_| Instant::now()),
             items: items.into_iter().map(raw).collect(),
             cancel,
@@ -789,4 +550,4 @@ mod tests {
 mod first_wave;
 
 #[cfg(test)]
-mod mixed_failure;
+mod stream_isolation;
