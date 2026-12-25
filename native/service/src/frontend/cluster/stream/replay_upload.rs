@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::{
     sync::{Notify, OwnedSemaphorePermit},
-    task::{JoinHandle, spawn_blocking},
+    task::{AbortHandle, JoinHandle, spawn_blocking},
     time::Instant,
 };
 use tokio_stream::Stream;
@@ -25,25 +25,40 @@ enum Progress {
     Failed(Status),
 }
 
+// The RPC owns this guard even when the transport retains its request body.
 struct Replay {
+    source: Arc<Source>,
+}
+
+struct Source {
     spool: Arc<SpoolFile>,
     transfer: Arc<OwnedSemaphorePermit>,
     progress: Mutex<Progress>,
     failed: Notify,
+    read: Mutex<ReadJob>,
+}
+
+enum ReadJob {
+    Idle,
+    Submitted(AbortHandle),
+    Closed,
 }
 
 impl Replay {
-    fn new(spool: Arc<SpoolFile>, transfer: Arc<OwnedSemaphorePermit>) -> Arc<Self> {
-        Arc::new(Self {
-            spool,
-            transfer,
-            progress: Mutex::new(Progress::Sending),
-            failed: Notify::new(),
-        })
+    fn new(spool: Arc<SpoolFile>, transfer: Arc<OwnedSemaphorePermit>) -> Self {
+        Self {
+            source: Arc::new(Source {
+                spool,
+                transfer,
+                progress: Mutex::new(Progress::Sending),
+                failed: Notify::new(),
+                read: Mutex::new(ReadJob::Idle),
+            }),
+        }
     }
 
     fn verify_reply(&self, reply: Result<i64, Status>) -> Result<(), Status> {
-        let progress = self.progress.lock().unwrap();
+        let progress = self.source.progress.lock().unwrap();
         if let Progress::Failed(error) = &*progress {
             return Err(error.clone());
         }
@@ -51,17 +66,57 @@ impl Replay {
         if !matches!(*progress, Progress::Finished) {
             return Err(Status::data_loss("owner acknowledged an incomplete replay"));
         }
-        if u64::try_from(committed) != Ok(self.spool.len()) {
+        if u64::try_from(committed) != Ok(self.source.spool.len()) {
             return Err(Status::data_loss("unexpected owner acknowledgement"));
         }
         Ok(())
     }
 }
 
+impl Drop for Replay {
+    fn drop(&mut self) {
+        let mut read = self.source.read.lock().unwrap();
+        if let ReadJob::Submitted(read) = std::mem::replace(&mut *read, ReadJob::Closed) {
+            read.abort();
+        }
+    }
+}
+
+impl Source {
+    fn start_read(
+        &self,
+        offset: u64,
+        wanted: usize,
+        read_frame: impl FnOnce(Arc<SpoolFile>, u64, usize) -> io::Result<Vec<u8>> + Send + 'static,
+    ) -> Option<JoinHandle<io::Result<Vec<u8>>>> {
+        // Register atomically with RPC teardown. An already running read
+        // keeps both charges until its positional I/O returns.
+        let mut read = self.read.lock().unwrap();
+        if matches!(*read, ReadJob::Closed) {
+            return None;
+        }
+        let spool = Arc::clone(&self.spool);
+        let transfer = Arc::clone(&self.transfer);
+        let job = spawn_blocking(move || {
+            let _transfer = transfer;
+            read_frame(spool, offset, wanted)
+        });
+        *read = ReadJob::Submitted(job.abort_handle());
+        Some(job)
+    }
+
+    fn finish_read(&self) {
+        let mut read = self.read.lock().unwrap();
+        if matches!(*read, ReadJob::Submitted(_)) {
+            *read = ReadJob::Idle;
+        }
+    }
+}
+
 struct Frames {
     // The transport may outlive send(). Its ordinary outbound body permit
     // charges queued DATA, but it cannot start another read after send exits.
-    replay: Weak<Replay>,
+    replay: Weak<Source>,
     name: String,
     offset: u64,
     done: bool,
@@ -69,9 +124,9 @@ struct Frames {
 }
 
 impl Frames {
-    fn new(replay: &Arc<Replay>, name: &str) -> Self {
+    fn new(replay: &Replay, name: &str) -> Self {
         Self {
-            replay: Arc::downgrade(replay),
+            replay: Arc::downgrade(&replay.source),
             name: name.to_owned(),
             offset: 0,
             done: false,
@@ -102,20 +157,19 @@ impl Stream for Frames {
         let data = if wanted == 0 {
             Vec::new()
         } else {
-            let read = self.read.get_or_insert_with(|| {
-                let spool = replay.spool.clone();
-                let transfer = replay.transfer.clone();
-                spawn_blocking(move || {
-                    let _transfer = transfer;
-                    crate::bytestream::replay::frame(spool, offset, wanted)
-                })
-            });
+            if self.read.is_none() {
+                self.read = replay.start_read(offset, wanted, crate::bytestream::replay::frame);
+            }
+            let Some(read) = self.read.as_mut() else {
+                return Poll::Ready(None);
+            };
             let result = ready!(Pin::new(read).poll(cx))
                 .map_err(|error| Status::internal(format!("upload replay worker: {error}")))
                 .and_then(|read| {
                     read.map_err(|error| Status::data_loss(format!("read sealed upload: {error}")))
                 });
             self.read = None;
+            replay.finish_read();
             match result {
                 Ok(data) => data,
                 Err(status) => {
@@ -158,7 +212,7 @@ pub(super) async fn send(
     let request = Frames::new(&replay, name);
     let result = tokio::select! {
         biased;
-        () = replay.failed.notified() => Err(Status::internal("upload replay failed")),
+        () = replay.source.failed.notified() => Err(Status::internal("upload replay failed")),
         reply = forward_until(client.write(request), until) => {
             reply.map(|reply| reply.into_inner().committed_size)
         }
@@ -179,9 +233,13 @@ mod tests {
     const NAME: &str = "uploads/replay/blobs/test/size";
     const WAIT: Duration = Duration::from_secs(2);
 
-    fn replay(bytes: &[u8]) -> Arc<Replay> {
+    fn replay(bytes: &[u8]) -> Replay {
         let dir = Dir::new();
         let lease = SpoolLease::open(&dir.0, 1, bytes.len().max(1) as u64).unwrap();
+        replay_with(&lease, &Arc::new(Semaphore::new(1)), bytes)
+    }
+
+    fn replay_with(lease: &SpoolLease, slots: &Arc<Semaphore>, bytes: &[u8]) -> Replay {
         let spool = lease
             .create(bytes.len() as u64)
             .unwrap()
@@ -189,7 +247,7 @@ mod tests {
             .unwrap()
             .seal(Sha256::digest(bytes).into())
             .unwrap();
-        let transfer = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let transfer = Arc::clone(slots).try_acquire_owned().unwrap();
         Replay::new(spool, Arc::new(transfer))
     }
 
@@ -204,16 +262,8 @@ mod tests {
             let dir = Dir::new();
             let data = b"queued";
             let lease = SpoolLease::open(&dir.0, 1, data.len() as u64).unwrap();
-            let spool = lease
-                .create(data.len() as u64)
-                .unwrap()
-                .append(0, data)
-                .unwrap()
-                .seal(Sha256::digest(data).into())
-                .unwrap();
             let slots = Arc::new(Semaphore::new(1));
-            let transfer = Arc::clone(&slots).try_acquire_owned().unwrap();
-            let source = Replay::new(spool, Arc::new(transfer));
+            let source = replay_with(&lease, &slots, data);
             let mut frames = Frames::new(&source, NAME);
 
             let (started, entered) = tokio::sync::oneshot::channel();
@@ -240,6 +290,58 @@ mod tests {
             assert!(lease.reserve(data.len() as u64).is_ok());
             assert!(frames.next().await.is_none());
         });
+    }
+
+    #[tokio::test]
+    async fn replay_upload_keeps_running_read_charged_through_teardown() {
+        let dir = Dir::new();
+        let data = b"running";
+        let lease = SpoolLease::open(&dir.0, 1, data.len() as u64).unwrap();
+        let slots = Arc::new(Semaphore::new(1));
+        let source = replay_with(&lease, &slots, data);
+        let mut frames = Frames::new(&source, NAME);
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        frames.read = source
+            .source
+            .start_read(0, data.len(), move |spool, offset, len| {
+                started.send(()).unwrap();
+                gate.recv_timeout(WAIT).unwrap();
+                crate::bytestream::replay::frame(spool, offset, len)
+            });
+        timeout(WAIT, entered).await.unwrap().unwrap();
+
+        // Model a concurrent body poll that upgraded the weak source just
+        // before teardown. It must not be able to submit a read afterward.
+        let retained = Arc::clone(&source.source);
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let rpc = tokio::spawn(async move {
+            let _replay = source;
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        timeout(WAIT, entered).await.unwrap().unwrap();
+        rpc.abort();
+        assert!(
+            timeout(WAIT, rpc)
+                .await
+                .unwrap()
+                .unwrap_err()
+                .is_cancelled()
+        );
+        assert!(
+            retained
+                .start_read(0, data.len(), |_, _, _| panic!("replay closed"))
+                .is_none()
+        );
+        drop(retained);
+        drop(frames);
+        assert_eq!(slots.available_permits(), 0);
+        assert!(lease.reserve(data.len() as u64).is_err());
+
+        release.send(()).unwrap();
+        let _permit = timeout(WAIT, slots.acquire()).await.unwrap().unwrap();
+        assert!(lease.reserve(data.len() as u64).is_ok());
     }
 
     #[tokio::test]
@@ -270,13 +372,15 @@ mod tests {
     #[tokio::test]
     async fn replay_upload_short_read_wins_over_owner_reply() {
         let source = replay(&vec![3; FRAME + 1]);
-        source.spool.truncate_for_test(FRAME as u64).unwrap();
+        source.source.spool.truncate_for_test(FRAME as u64).unwrap();
         let mut frames = Frames::new(&source, NAME);
         let frame = timeout(WAIT, frames.next()).await.unwrap().unwrap();
         assert_eq!(frame.data.len(), FRAME);
         assert!(!frame.finish_write);
         assert!(timeout(WAIT, frames.next()).await.unwrap().is_none());
-        timeout(WAIT, source.failed.notified()).await.unwrap();
+        timeout(WAIT, source.source.failed.notified())
+            .await
+            .unwrap();
         let failure = source
             .verify_reply(Err(Status::unavailable("owner offline")))
             .unwrap_err();
