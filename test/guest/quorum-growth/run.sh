@@ -10,10 +10,13 @@ fail() { printf 'QUORUM_GROWTH_FAIL %s\n' "$*" >&2; exit 1; }
 
 # In guest mode a separate launcher supervises owner and voter lifetimes.
 # Its control VM can only reach the fixed lab links.
-repair=0
+repair=0 negative=0
 magic=666f7267652d636174616c6f672d636f6e6669672d763100
 case "$#:${1:-}" in
-    0:) remote=0 prefix= first_voter=127.0.0.1 abort_count=0200000000000000 ;;
+    0:|1:verify-negative)
+        remote=0 prefix= first_voter=127.0.0.1 abort_count=0200000000000000
+        if [ "$#" = 1 ]; then negative=1; fi
+        ;;
     1:guest) remote=1 prefix=guest- first_voter=198.51.100.2 abort_count=0000000000000000 ;;
     1:repair|1:guest-repair)
         case "$1" in
@@ -23,7 +26,7 @@ case "$#:${1:-}" in
         repair=1 abort_count=0000000000000000
         magic=666f7267652d636174616c6f672d636f6e6669672d326100
         ;;
-    *) fail 'usage: sh run.sh [guest|repair|guest-repair]' ;;
+    *) fail 'usage: sh run.sh [guest|repair|guest-repair|verify-negative]' ;;
 esac
 [ -r /proc/uptime ] || fail 'expected Linux procfs'
 awk '$2 == "/data" {
@@ -587,6 +590,28 @@ worker_refusal() {
         grep -q 'worker claim differs' "$out/$worker_job.err" ||
         fail "worker was not fenced at $worker_job"
 }
+stop_local_servers() {
+    for slot in 1 2 3; do stop_server "owner-$slot" TERM 0; done
+    for slot in 4 5 6; do stop_server "owner-$slot$1" TERM 0; done
+    for slot in 1 2 3; do
+        running "voter-$slot" || fail "voter $slot exited before shutdown"
+        kill -TERM "$running_pid"
+    done
+    for slot in 1 2 3; do
+        collect "voter-$slot" 18 16384
+        case "$collected" in 0|143) ;; *) fail "voter $slot exit $collected after TERM";; esac
+        mark "stopped role=voter-$slot signal=TERM status=$collected"
+    done
+}
+if [ "$negative" = 1 ]; then
+    . /host/verify-negative.sh
+    verify_negative
+    stop_server router-a-pending TERM 0
+    stop_server router-b-initial TERM 0
+    stop_local_servers -verified
+    mark 'complete seeds=160 verified=160 copies=480'
+    exit 0
+fi
 launch first-worker 16384 env FORGE_PREFILL_MIB_PER_SECOND=1 /host/forge-service \
     "${prefix}"quorum-grow "$config" 1 1 "$target_triple"
 # The first worker is paced. Wait for a verified moving key on the
@@ -689,16 +714,5 @@ direct_probe direct-after 255 1 1
 
 stop_server router-a-reopen TERM 0
 stop_server router-b-reopen TERM 0
-if [ "$remote" = 0 ]; then
-    for slot in 1 2 3 4 5 6; do stop_server "owner-$slot" TERM 0; done
-    for slot in 1 2 3; do
-        running "voter-$slot" || fail "voter $slot exited before shutdown"
-        kill -TERM "$running_pid"
-    done
-    for slot in 1 2 3; do
-        collect "voter-$slot" 18 16384
-        case "$collected" in 0|143) ;; *) fail "voter $slot exit $collected after TERM";; esac
-        mark "stopped role=voter-$slot signal=TERM status=$collected"
-    done
-fi
+if [ "$remote" = 0 ]; then stop_local_servers ''; fi
 mark 'complete seeds=160 traffic=96 verified=256'

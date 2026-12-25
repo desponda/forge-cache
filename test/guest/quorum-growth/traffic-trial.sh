@@ -86,9 +86,11 @@ growth_traffic_trial() {
     require_pending traffic-pending
     mark "traffic_worker_ready cohort=$traffic_cohort local_verify=$traffic_verify rate_mib=4"
     sh /host/traffic.sh traffic-before >"$out/traffic-before.nic" || fail 'missing before snapshot'
+    mark 'traffic_worker_start'
     launch grow 16384 env FORGE_LOCAL_VERIFY="$traffic_verify" FORGE_PREFILL_MIB_PER_SECOND=4 \
         /host/forge-service guest-quorum-grow "$config" 1 1 "$target_triple"
     complete grow 120 16384
+    mark 'traffic_worker_done'
     sh /host/traffic.sh traffic-after >"$out/traffic-after.nic" || fail 'missing after snapshot'
 
     [ "$(line_count "$out/grow.out")" -eq 1 ] && grep -Fxq \

@@ -37,13 +37,11 @@ verify_negative() {
         [ "$abort_count" = 0200000000000000 ] ||
         fail 'negative worker verification requires the strict loopback prepare'
     verify_negative_empty_targets prepare
-    # ID 44 moves to group 1. A valid pinned owner 4 must report a CAS
-    # miss before the worker runs, ruling out an unreachable destination.
+    # All three pinned targets lack the verifier. Concurrent direct reads
+    # can report the first miss from any of them.
     launch_direct verifier-target-empty 44 1
     collect verifier-target-empty 6 4096
     require_absent verifier-target-empty 44
-    grep -Fq 'direct ID 44 group 1: owner 19104 BatchReadBlobs item status 5: ' \
-        "$out/verifier-target-empty.err" || fail 'owner 4 did not serve the expected CAS miss'
 
     launch verifier-unsupported 16384 env FORGE_LOCAL_VERIFY=1 FORGE_PREFILL_MIB_PER_SECOND=4 \
         /host/forge-service quorum-grow "$config" 1 1 "$target_triple"
@@ -61,7 +59,7 @@ verify_negative() {
     require_pending verifier-refused-route
     verify_negative_empty_targets refusal
     probe verifier-active-read verify 0 160
-    mark "verifier_refused owner=4 worker_revision=$verify_failed_claim verified=160"
+    mark "verifier_refused group=1 worker_revision=$verify_failed_claim verified=160"
 
     for verify_slot in 4 5 6; do
         stop_server "owner-$verify_slot" TERM 0

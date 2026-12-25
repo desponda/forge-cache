@@ -47,7 +47,13 @@ struct Sample<'a> {
     counters: [u64; 4],
 }
 
-pub(super) fn check(lines: &[&str], boot: &str, cohort: &str, local: bool) -> Result<Value> {
+pub(super) struct Measurement {
+    pub(super) deltas: Value,
+    pub(super) before: (u64, u64),
+    pub(super) after: (u64, u64),
+}
+
+pub(super) fn check(lines: &[&str], boot: &str, cohort: &str, local: bool) -> Result<Measurement> {
     require(boot_id(boot), "invalid control boot ID")?;
     require(
         matches!(cohort, "initial" | "present"),
@@ -100,7 +106,11 @@ pub(super) fn check(lines: &[&str], boot: &str, cohort: &str, local: bool) -> Re
             "rx_packets": rx_packets, "tx_packets": tx_packets}),
         );
     }
-    Ok(Value::Array(report))
+    Ok(Measurement {
+        deltas: Value::Array(report),
+        before: (before[0].start, before[NETWORKS - 1].end),
+        after: (after[0].start, after[NETWORKS - 1].end),
+    })
 }
 
 fn snapshot<'a>(
@@ -208,7 +218,7 @@ fn number(text: &str) -> Option<u64> {
     text.parse().ok()
 }
 
-fn centiseconds(text: &str) -> Result<u64> {
+pub(super) fn centiseconds(text: &str) -> Result<u64> {
     let (seconds, hundredths) = text.split_once('.').ok_or("invalid NIC uptime format")?;
     require(
         hundredths.len() == 2 && hundredths.bytes().all(|byte| byte.is_ascii_digit()),
@@ -268,7 +278,10 @@ mod tests {
             {"network":1,"rx_bytes":41,"tx_bytes":47,"rx_packets":5,"tx_packets":9},
             {"network":2,"rx_bytes":0,"tx_bytes":2,"rx_packets":0,"tx_packets":1},
         ]);
-        assert_eq!(check(&LINES, BOOT, "initial", false).unwrap(), expected);
+        assert_eq!(
+            check(&LINES, BOOT, "initial", false).unwrap().deltas,
+            expected
+        );
         let local = LINES.map(|line| {
             line.replace(
                 "cohort=initial local_verify=0",
@@ -276,7 +289,9 @@ mod tests {
             )
         });
         assert_eq!(
-            check(&local.each_ref().map(String::as_str), BOOT, "present", true).unwrap(),
+            check(&local.each_ref().map(String::as_str), BOOT, "present", true)
+                .unwrap()
+                .deltas,
             expected
         );
     }
