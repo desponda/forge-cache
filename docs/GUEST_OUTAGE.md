@@ -169,3 +169,50 @@ acknowledgement under one guest outage, repair debt across reboot, and
 exact payload availability on the three reopened volumes. It leaves
 independent host loss, power-loss durability, sustained foreground
 latency, and physical storage costs to the [production gates](PRODUCTION.md).
+
+## Paired slow connection replay
+
+A failed connection to the missing guest took seconds but returned
+`Unavailable`. The router retried that member on every write because only
+`DeadlineExceeded` triggered the ten-second cooldown. The
+[restart policy](decisions/0009-rolling-restarts.md) now treats a transient
+mirror failure taking at least one second as a reason to use the same
+cooldown in two-ack mode. Fast refusals still allow an immediate retry on
+the next write. The first slow call still pays the connection cost.
+
+For each of six pairs, start two independent copy-on-write clones of the
+same four stopped, audited 288-object disks above. Build the same debug
+musl configuration for `3158066` and `f6c963e`. Leave the third owner guest
+off throughout each run. Repeat step 2 with first IDs 288, 304, 320, 336,
+352 and 368 and verify `288 96`. Use `FORGE_CLUSTER_PARALLEL=0` on the
+router for pairs 1–3 and `1` for pairs 4–6. Run the baseline first in odd
+pairs. This option affects admission and eligible mirror calls. Batch
+updates still contact each destination serially.
+
+Each row covers three boots. Times are milliseconds. Report the median
+first RPC, median and maximum over the 15 subsequent RPCs, median sum of
+the six RPC times per boot and median elapsed time for the 96-object
+verification. The final column is the median sum of block writes on the
+three active guest disks over the whole phase, in bytes.
+
+| Parallel | Service | First | Later | Later max | Six RPCs | Verify | Guest writes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Off | Baseline | 2,343.51 | 2,969.74 | 3,024.58 | 15,295.51 | 3,253.47 | 32,178,176 |
+| Off | Candidate | 2,343.92 | 320.86 | 607.33 | 3,908.61 | 1,283.66 | 32,165,888 |
+| On | Baseline | 2,326.98 | 2,971.28 | 3,022.60 | 15,234.54 | 3,242.13 | 32,178,176 |
+| On | Candidate | 2,343.85 | 319.84 | 335.43 | 3,939.53 | 1,254.18 | 32,165,888 |
+
+All twelve runs acknowledged the six batches, reported exactly 96 pending
+copies covering 12,582,912 bytes and returned all 96 payloads. On a clone
+of the first candidate run, repeat steps 3 and 4 with `0 384`. The first
+reopened status retained 96 entries. The router completed 96 verified
+repairs and reported zero remaining. All 384 blobs matched through the
+router and again on each of three independently reopened owners.
+
+The first call was slightly slower in both candidate cohorts. Every later
+candidate call in these short runs took less than one second. The host
+also ran occasional development work. These samples measure repeated
+connection failures within one cooldown on one host, with the scheduler
+from the named revisions. They do not bound latency over repeated
+cooldowns, simultaneous failures, long outages or independent machines.
+Measure unnecessary repairs when the missing owner returns early.

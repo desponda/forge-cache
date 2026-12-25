@@ -98,7 +98,7 @@ A [single-owner frontend](FRONTEND_RAM.md) can retain immutable full reads after
 
 ## Stalled storage owners
 
-A deadline failure creates a ten-second hint for a single pinned member. The [restart policy](decisions/0009-rolling-restarts.md) consumes the one permitted omission before dispatch in two-ack mode. Strict publication and background repair still contact every required member.
+A deadline failure creates a ten-second hint for a single pinned member. In two-ack mode a transient [mirror connection failure](GUEST_OUTAGE.md#paired-slow-connection-replay) reported as `Unavailable` after at least one second creates the same hint. The [restart policy](decisions/0009-rolling-restarts.md) consumes the one permitted omission before dispatch in two-ack mode. Strict publication and background repair still contact every required member.
 
 ## Process termination
 

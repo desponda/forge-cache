@@ -4,7 +4,7 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
-[Persistent guest recovery](GUEST_DISKS.md) restored 16 queued copies across a router reboot and an absent owner VM. All three reopened volumes returned all 64 blobs independently. Next measure repeated loss during active writes, timeout cost, disk pressure and the loss of the authority volume on separate physical machines.
+[Persistent guest recovery](GUEST_DISKS.md) restored 16 queued copies across a router reboot and an absent owner VM. All three reopened volumes returned all 64 blobs independently. A [longer outage](GUEST_OUTAGE.md#paired-slow-connection-replay) preserved 96 repairs and all 384 blobs on each owner. Later batches avoided the repeated slow connect. Next measure repeated loss during active writes, early rejoin cost, disk pressure and authority loss on separate physical machines.
 
 [Mixed restart traffic](READWIDTH_RESTART.md) exposed starvation of batch updates under parallel reads. Bounded waiting restored all 128 calls in six local trials with higher read p99. Measure sustained contention, larger writes and default serial behavior before rollout.
 
@@ -12,7 +12,7 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 [Foreground repair](REJOIN_PRESSURE.md) cleared all 96 obligations during two paced uploads in each of six local runs. Median paired foreground p99 increased by 4.6 ms. Measure sustained backlog and per-device bandwidth on persistent volumes. Three or more continuously occupied slots can still prevent progress.
 
-[Repair isolation](REJOIN_ISOLATION.md) covers separately returning groups. In the [connected-stall trials](STALL_COST.md#six-local-pairs-before-the-final-helper-refinement), the unrelated group showed a committed repair before release in all six development-candidate runs. Rerun on the final scheduler, then measure repair and foreground latency under sustained load on persistent storage. Establish independent-host recovery once membership fencing and remote routing support it.
+[Repair isolation](REJOIN_ISOLATION.md) covers separately returning groups. In the [connected-stall replay](STALL_COST.md#replay-after-helper-admission-and-retirement-changes), the unrelated group showed a committed repair before release in all six development-candidate runs. Measure repair and foreground latency under sustained load on persistent storage. Establish independent-host recovery once membership fencing and remote routing support it.
 
 [Retained refills](REFILL_COST.md) avoided repeated CDC and chunk hashing. Median paired time fell 12% for single and 13% for grouped successful replacements. [Mixed churn](RETENTION_COST.md) included higher batch p95, so verify tail costs on persistent storage before deployment.
 
@@ -131,8 +131,8 @@ The [optional dashboard](decisions/0004-rust-reapi.md#local-inventory) serves on
 | --- | --- | --- |
 | Remote storage | Local files | Verify forwarded requests under slow backends, cancellation, retry limits and partial responses. Bound fan-out and in-flight data. |
 | Weighted placement | One host | Measure skew, movement and latency on unequal nodes. Interrupt expansion and reject stale owners. |
-| Replication | One copy | Enforce the [replicated profile](PRODUCTION.md#data-contract) across failure domains. Verify acknowledged reads after host loss and refuse unsafe admissions. |
-| Repair | Detection only | Corrupt a replica, verify the source, throttle repair and restart mid-copy. Reconcile inventory and never discard the last healthy copy. |
+| Replication | Three pinned copies in the guest lab | Enforce the [replicated profile](PRODUCTION.md#data-contract) across failure domains. Verify acknowledged reads after host loss and refuse unsafe admissions. |
+| Repair | Durable queue for degraded writes and verified replay | Corrupt a replica, verify the source, throttle repair and restart mid-copy. Reconcile inventory and never discard the last healthy copy. |
 
 ### Baselines
 
