@@ -125,8 +125,12 @@ unmeasured.
 
 ### Reproduce the grouped-sync pairs
 
-Build `forge-service` offline in checkouts at `65fc18c` and `4dd01ce`
+Build `forge-service` offline in checkouts at `1875e96` and `4dd01ce`
 using the same release ARM64 Linux musl toolchain and locked dependencies.
+Use `1875e96` as the public control. The measured control `65fc18c` was
+a local revision that differed only in the churn example and a retention
+test. Its serving code and dependency locks match `1875e96`. Record fresh
+executable hashes for each run.
 Build `streamed-owner-cost` once at `4dd01ce` with the same settings.
 
 ```sh
