@@ -431,6 +431,29 @@ mod tests {
     }
 
     #[test]
+    fn entry_limit_counts_empty_actions_and_allows_replacement() {
+        let mut cache = Cache::default();
+        for i in 0..ENTRY_LIMIT {
+            assert!(matches!(
+                cache.put(Kind::Ac, format!("{i:064x}"), vec![]),
+                Status::Ok
+            ));
+        }
+        assert!(matches!(
+            cache.put(Kind::Ac, format!("{ENTRY_LIMIT:064x}"), vec![]),
+            Status::Full
+        ));
+        let key = format!("{:064x}", 0);
+        assert!(matches!(
+            cache.put(Kind::Ac, key.clone(), vec![0x20, 0]),
+            Status::Ok
+        ));
+        assert_eq!(cache.data(Kind::Ac, &key), Some(&[0x20, 0][..]));
+        assert_eq!(cache.objects.len(), ENTRY_LIMIT);
+        assert_eq!(cache.bytes, 2);
+    }
+
+    #[test]
     fn expect_continue_allows_bounded_body() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = listener.local_addr().unwrap();

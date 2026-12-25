@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { plan } from '../tools/capacity.mjs';
+import { plan } from './capacity.mjs';
 
 test('one PB includes replicated index and leaves target headroom', () => {
   assert.deepEqual(plan(), {

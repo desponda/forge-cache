@@ -1,5 +1,5 @@
 {
   "name": "Forge Cache Linux",
   "image": "mcr.microsoft.com/devcontainers/javascript-node:24-bookworm",
-  "postCreateCommand": "npm ci --ignore-scripts && npm test"
+  "postCreateCommand": "npm ci --ignore-scripts"
 }

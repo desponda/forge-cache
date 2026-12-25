@@ -1,6 +1,6 @@
 # Repository tooling
 
-Use Rust for new native verification and for tooling that exercises storage behavior or platform-specific process controls. Keep developer entrypoints in Cargo examples or integration tests. Use separate modules for fixture setup, process control and assertions where those responsibilities differ. Examples stay outside the production binary and container. Preserve the existing Node reference and its tests, including the JavaScript protocol clients that currently exercise the service. Keep shell and PowerShell for platform launch and environment setup. Avoid adding Python or JavaScript ports as an intermediate migration step.
+Use Rust for new native verification and for tooling that exercises storage behavior or platform-specific process controls. Keep developer entrypoints in Cargo examples or integration tests. Use separate modules for fixture setup, process control and assertions where those responsibilities differ. Examples stay outside the production binary and container. The SQLite reference server is retired. Preserve the JavaScript protocol clients that exercise the native service until their Rust replacements have matching evidence. Keep shell and PowerShell for platform launch and environment setup. Avoid adding Python or JavaScript ports as an intermediate migration step.
 
 ## Docker build context
 
@@ -20,24 +20,37 @@ The check verifies the reconstructed source and build path. Actual container sta
 
 The [Rust image contract](../native/service/examples/image-contract/README.md) runs mock-only tests in Linux CI. Its runtime check requires a locally built image and a local Docker socket. The [dependency guard](../native/service/examples/dependency-check/README.md) also runs in CI and checks the service's locked dependency graph without contacting the registry.
 
+## Reference retirement
+
+The old server, dashboard copy, and SQLite-specific test and benchmark
+drivers remain reproducible from the [historical checkout](BOUNDED.md).
+The [portable HTTP fixture](VERIFICATION.md#bazel-smoke) owns the active
+HTTP wire and action-dependency tests. The fixed [CDC compatibility
+vectors](../native/tests/compatibility.rs) continue to check boundaries
+independently of the Rust splitter. Native REAPI, maintenance, retention,
+and inventory tests still run against the actual Linux service. SQLite
+rollback and file-checksum results stay with the historical server.
+
 ## Migration inventory
 
-| Area | Current Python entrypoints and callers | Migration and acceptance |
+| Area | Current entrypoints and callers | Migration and acceptance |
 | --- | --- | --- |
 | Docker build context | `scripts/check-service-context.py`, `scripts/check-build-context.py`, `scripts/test-build-context.py`. Called by the Linux verification workflow and the build context and verification guides. | The Rust example is available for side-by-side checks. Compare the tracked input count, target selection and refusal cases before switching CI and removing the original entrypoints. |
 | Local image runtime | `scripts/check-service-image.py`. The workflow runs its offline self-test. Image smoke and verification guides document runtime and fixture commands. `scripts/check-image.sh` also exercises a local image through Docker directly. | Keep this separate from the offline context check. Verify offline failure cases and an actual cached image, including ID and volume ownership checks, readiness, persistence and bounded shutdown. |
 | Helm and owner preflight | `scripts/check-chart.py`, `deploy/helm/check-owner-resources.py`, `deploy/helm/check-owner-storage.py` and `deploy/helm/test_check_owner_resources.py`. PyYAML is used by the Helm checks and preflight. Callers include Linux CI, the chart README, sizing, operations and verification. | Preserve YAML interpretation and validation of rendered objects, quantity boundaries, maintenance transitions and rollback. Keep Helm as the renderer. Resolve parser and operator installation costs before switching the entrypoints. |
 | Bazel replay | `test/bazel/check.py`, `test/bazel/rebuild.py`, `test/bazel/test_growth.py` and `test/bazel/test_rebuild.py`. Linux CI runs the replays and Python unit discovery. The Bazel growth, rebuild and verification guides document manual variants. | Preserve independent output and execution-log expectations, topology and failure cases, fresh output bases and the pinned Bazel version. Compare offline fixtures and live cold, warm, edited, outage and recovery runs before switching. |
-| Linux smoke payload | `scripts/linux-smoke.sh` embeds Python to generate 5 MiB from a fixed seed for each transport. Linux CI and `npm run smoke:linux` use the launcher. | A Rust fixture can generate the payload while retaining the native smoke path's independence from Node. Confirm identical bytes for both seeds and the same cold, warm and edited assertions. |
+| Bazel smoke | `native/examples/bazel-http`, `scripts/linux-smoke.sh` and `scripts/bazel-smoke.ps1`. The verification workflow runs Linux HTTP, Linux REAPI gRPC and Windows HTTP. | Rust owns both 5 MiB payload vectors and the test HTTP cache. Keep cold, warm and edited evidence, including digest-checked outputs and the Windows AC upload and read. |
 | Linux file-size fault | `scripts/native-cluster-pressure.mjs` embeds Python to set `RLIMIT_FSIZE`, ignore `SIGXFSZ` and exec a disposable process. Linux CI and the pressure guide use the fixture. | Use a native fixture for the limit and signal disposition. Verify the exact partial-write refusal and recovery before removing the helper. Preserve the configured-quota case. |
-| Benchmarks | `scripts/admit.py` drives durable admissions and `scripts/http_pair.py` drives the paired HTTP comparison. The verification guide records their commands and workload versions. | Preserve seeds, trial order, timings, checks, environment metadata and output schemas. Compare matched runs before switching and retain historical measurements. |
+| Durable admission and frontend benchmarks | `scripts/admit.py`, `tools/admit.mjs` and `tools/frontend-bursts.mjs` target native services. The verification guide records their commands and workload versions. | Preserve seeds, trial order, timings, checks, environment metadata and output schemas. The old Node HTTP pair remains historical. |
+| Native service protocol and lifecycle clients | `scripts/native-*.mjs`, `scripts/lib/` and shared gRPC dependencies in `package.json`. See `verify.yml` for CI selectors and the verification guide for experiments. | Port one fixture family at a time. Keep exact per-object ledgers, negative paths, outage/reopen evidence, deadlines and resource accounting. Remove each client only after its replacement passes on Linux. |
+| Repository contracts and capacity | `scripts/check-doc-links.mjs`, `scripts/check-maintenance-docs.mjs`, `scripts/check-native-config.mjs`, `scripts/check-native-cli.mjs` and `tools/capacity.mjs`. | Preserve schema and doc drift failures, exact capacity vectors, and existing CLI behavior. Retire the capacity helper and its tests when the independent Rust replacement lands. |
 
 The Python vector attribution in `scripts/native-cluster.mjs` and upstream language references in the protocol schemas describe provenance. They require no runtime migration.
 
 Refresh the inventory with:
 
 ```sh
-git ls-files '*.py'
+git ls-files '*.py' '*.mjs'
 git grep -inE 'python|pyyaml|\.py\b' -- . ':!proto'
 ```
 
