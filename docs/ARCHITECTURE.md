@@ -13,6 +13,8 @@ flowchart TD
 
 ## Static cluster mode
 
+The optional [guest lab](GUEST_DISKS.md) compiles a fixed three-link topology for isolated test VMs. Only explicit guest commands select it. One router owns action metadata, membership and repair debt on its own volume. Three owners use distinct ext4 filesystems. The port triple uniquely determines the three private links within the experiment. Normal commands stay on loopback. Address checks depend on trusted point-to-point links. Keep lab volumes separate from other deployments.
+
 [Repair scheduling](decisions/0013-repair-completion.md#progress-past-a-connected-stall) uses one paced job in the normal path. After a job runs for 100 ms, the worker can also pace and process work from one ready group on the same page. At most two repairs run at once, in different groups. A page with no eligible second group or spare transfer capacity waits for the active job.
 
 [Repair admission](decisions/0013-repair-completion.md#foreground-transfer-admission) takes one of four shared transfer slots only when at least two are free. The worker never queues behind uploads. [Mirror counters](MIRROR_METRICS.md) distinguish capacity deferrals from failed attempts.

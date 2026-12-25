@@ -5,9 +5,11 @@ use crate::incoming::{
     drain::{CHECK_INTERVAL, Pending},
 };
 use hyper_util::rt::TokioIo;
+#[cfg(any(test, not(feature = "guest-lab")))]
+use std::net::Ipv4Addr;
 use std::{
     io,
-    net::{Ipv4Addr, Shutdown, TcpStream},
+    net::{Shutdown, TcpStream},
     sync::{Arc, Mutex, Weak},
 };
 use tokio::sync::OwnedSemaphorePermit;
@@ -110,7 +112,11 @@ impl Owner {
                 if weak.strong_count() == 0 {
                     return Err(io::ErrorKind::NotConnected.into());
                 }
-                let stream = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+                #[cfg(not(feature = "guest-lab"))]
+                let ip = Ipv4Addr::LOCALHOST;
+                #[cfg(feature = "guest-lab")]
+                let ip = crate::guest::destination(port)?;
+                let stream = tokio::net::TcpStream::connect((ip, port)).await?;
                 stream.set_nodelay(true)?;
                 let stream = stream.into_std()?;
                 let state = Arc::new(stream.try_clone()?);

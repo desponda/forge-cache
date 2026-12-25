@@ -13,6 +13,8 @@ mod bytestream;
 mod codec;
 mod flights;
 mod frontend;
+#[cfg(feature = "guest-lab")]
+mod guest;
 mod incoming;
 mod inventory;
 mod local_verify;
@@ -340,6 +342,22 @@ fn existing_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
+    #[cfg(feature = "guest-lab")]
+    match args.as_slice() {
+        [_, cmd, dir, port] if cmd == "guest-owner" => {
+            return serve_owner(dir, port, true).await;
+        }
+        [_, cmd, dir] if cmd == "guest-health" => {
+            guest::router();
+            return frontend::cluster::health(dir).await;
+        }
+        [_, cmd, dir] if cmd == "guest-router" => {
+            guest::router();
+            return frontend::cluster::run(dir, 19000, &["19101,19102,19103".to_owned()]).await;
+        }
+        [_, cmd, ..] if cmd.starts_with("guest-") => return Err("invalid guest command".into()),
+        _ => {}
+    };
     if matches!(args.as_slice(), [_, command] if command == "check") {
         return probe::check((std::net::Ipv4Addr::LOCALHOST, 9092).into()).await;
     }
@@ -510,6 +528,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let [_, dir, port] = args.as_slice() else {
         return Err("usage: forge-service DIR PORT | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | cluster-edge ACTION_DIR PORT AUTHORITY_PORT | inspect-cluster ACTION_DIR | cluster-health ACTION_DIR | repair-status ACTION_DIR | plan-growth ACTION_DIR WEIGHT | estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS... | reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
     };
+    serve_owner(dir, port, false).await
+}
+
+async fn serve_owner(
+    dir: &str,
+    port: &str,
+    guest_owner: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(not(feature = "guest-lab"))]
+    debug_assert!(!guest_owner);
     use startup::Phase;
     let mut startup =
         startup::Phases::new(std::env::var_os("FORGE_OWNER_STARTUP_PHASES").as_deref())?;
@@ -531,6 +559,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         0 => false,
         1 if policy.is_none() => true,
         _ => return Err("prefill requires a standard owner and a value of 0 or 1".into()),
+    };
+    let bind = std::net::Ipv4Addr::LOCALHOST;
+    #[cfg(feature = "guest-lab")]
+    let bind = if guest_owner {
+        if policy.is_some() || local_verify || prefill || inventory_port.is_some() {
+            return Err("expected a standard guest owner".into());
+        }
+        guest::owner(port).ok_or("expected guest port 19101 through 19103")?
+    } else {
+        bind
     };
     let min_free_bytes = limit("FORGE_MIN_FREE_BYTES", 0)
         .map_err(|_| "FORGE_MIN_FREE_BYTES must be an unsigned byte count")?;
@@ -576,7 +614,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let grpc_bind = startup.point();
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+    let listener = TcpListener::bind((bind, port)).await?;
     startup.finish(Phase::GrpcBind, grpc_bind);
     let retention = match &store {
         Backend::Standard(_) => None,

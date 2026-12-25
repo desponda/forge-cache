@@ -4,7 +4,7 @@
 
 ## Run a paired comparison
 
-Build the driver once and build both service revisions in release mode. Use the driver sources at `eca5112` or the identical sources in the integrated checkout. Use `14c9cea` for the serial baseline and `8ecb527` to qualify the final scheduler. Keep the driver executable fixed across the two services.
+Build the driver once and build both service revisions in release mode. Use the driver sources at `eca5112` or the identical sources in the integrated checkout. Use `14c9cea` for the serial baseline and `eb0921d` for the integrated scheduler below. Keep the driver executable fixed across the two services.
 
 ```sh
 CARGO_BUILD_JOBS=1 cargo build --release --locked --offline \
@@ -52,8 +52,7 @@ fingerprint shown above. The saved output labels the services `base` and
 `next` and predates the final `8ecb527` helper refinement. It preserves the
 order and trial rows, while binary hashes and the complete build identity
 are absent from that output. Treat the table as development evidence for the
-serial and concurrent scheduler shapes. The paired rerun on the exact
-`8ecb527` revision is pending.
+serial and concurrent scheduler shapes. The later paired replay below records the integrated scheduler separately.
 
 | Per-trial observation, median (min–max) | Serial baseline | Development candidate |
 | --- | ---: | ---: |
@@ -79,3 +78,33 @@ Keep the single-host tmpfs result separate from persistent-volume durability
 and independent-host availability. The next comparison needs sustained
 writes on persistent storage, per-device write and flush measurements, and
 exact recovery of acknowledged content after an owner or authority loss.
+
+## Replay after helper admission and retirement changes
+
+Six alternating pairs ran on Linux 7.3.9 ARM64, four vCPUs, 4 GiB RAM
+and 2 GiB tmpfs. Both services and the driver used Rust 1.101.0
+(4fe83d837) targeting aarch64-unknown-linux-musl in release mode.
+Use service `14c9cea` as the baseline and service and driver `eb0921d`
+as the candidate. That candidate includes the retry after a missed permit
+and allows a primary result to commit while the helper is still waiting.
+
+| Median across six trials (ms) | Serial | Integrated |
+| --- | ---: | ---: |
+| First verified copy in the healthy group | 1,528.43 | 124.93 |
+| First observed durable completion in the healthy group | 2,032.59 | 244.62 |
+| Full observed drain | 2,032.59 | 1,920.66 |
+
+Every trial finished with eight commits per group and zero reopened
+obligations. The healthy group committed during the hold in all six
+candidate runs and none of the baseline runs. The fixed delay dominates
+the full drain. This measures progress in the other group on a single
+page. It does not establish throughput under a sustained backlog.
+
+Recorded SHA-256 of the release files, in service baseline, service
+candidate and driver order.
+
+```text
+58db6ecce83f8e07e36f0ecfcd617ff0e13fd235c5223ab9317031fd2b69d137
+283eda47de5077483e45665be9a43279d2faaf3d8118a128b358fb2e756734e8
+0afdc473fb55b56af77abfcb3eefcc383048a72feef64bea7a506bc332de1aa9
+```

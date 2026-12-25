@@ -27,3 +27,6 @@ rustix = { version = "1.1", features = ["fs"] }
 [build-dependencies]
 tonic-prost-build = "0.14"
 protox = "0.9"
+
+[features]
+guest-lab = []
