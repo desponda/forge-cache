@@ -4,7 +4,8 @@
 //! then `guest-usage before.json after.json`. CPU units are guest clock ticks.
 //! Procfs files are read sequentially, so a snapshot is not atomic. Process
 //! I/O bytes are kernel accounting, not physical device traffic. RSS is an
-//! approximate gauge and HWM is the kernel's reported lifetime high water.
+//! approximate gauge. If the reported VmHWM falls between samples, the delta
+//! retains both samples and reports null for peak growth.
 #![forbid(unsafe_code)]
 
 use serde_json::{Value, json};
@@ -117,7 +118,7 @@ fn reconcile(before: &Snapshot, after: &Snapshot) -> io::Result<Value> {
         "system_ticks": delta("system_ticks", before.system_ticks, after.system_ticks)?,
         "read_bytes": delta("read_bytes", before.read_bytes, after.read_bytes)?,
         "write_bytes": delta("write_bytes", before.write_bytes, after.write_bytes)?,
-        "hwm_growth_kib": delta("hwm_kib", before.hwm_kib, after.hwm_kib)?,
+        "hwm_growth_kib": after.hwm_kib.checked_sub(before.hwm_kib),
         "before_hwm_kib": before.hwm_kib, "after_hwm_kib": after.hwm_kib,
         "before_rss_kib": before.rss_kib, "after_rss_kib": after.rss_kib,
         "rss_delta_kib": rss_delta,
@@ -421,6 +422,39 @@ mod tests {
     }
 
     #[test]
+    fn regressing_hwm_preserves_samples_and_other_interval_counters() {
+        let before = fixture();
+        let mut after = fixture();
+        after.hwm_kib -= 256;
+        after.rss_kib += 128;
+        after.user_ticks += 2;
+        after.system_ticks += 1;
+        after.read_bytes += 4096;
+        after.write_bytes += 8192;
+        let delta = reconcile(&before, &after).unwrap();
+        assert_eq!(delta.get("hwm_growth_kib"), Some(&Value::Null));
+        for (name, expected) in [
+            ("before_hwm_kib", 32768),
+            ("after_hwm_kib", 32512),
+            ("before_rss_kib", 16384),
+            ("after_rss_kib", 16512),
+            ("rss_delta_kib", 128),
+            ("user_ticks", 2),
+            ("system_ticks", 1),
+            ("read_bytes", 4096),
+            ("write_bytes", 8192),
+        ] {
+            assert_eq!(delta[name], expected, "{name}");
+        }
+        assert_eq!(reconcile(&before, &before).unwrap()["hwm_growth_kib"], 0);
+        let mut invalid_before = fixture();
+        invalid_before.rss_kib = invalid_before.hwm_kib + 1;
+        assert!(reconcile(&invalid_before, &after).is_err());
+        after.rss_kib = after.hwm_kib + 1;
+        assert!(reconcile(&before, &after).is_err());
+    }
+
+    #[test]
     fn rejects_pid_changes_reuse_other_boots_and_backwards_counters() {
         let mut baseline = fixture();
         baseline.read_bytes = 1;
@@ -430,13 +464,14 @@ mod tests {
             |x| x.boot_id.replace_range(..1, "7"),
             |x| x.user_ticks -= 1,
             |x| x.system_ticks -= 1,
-            |x| x.hwm_kib -= 1,
             |x| x.read_bytes -= 1,
             |x| x.write_bytes -= 1,
         ] {
             let mut next = fixture();
             next.read_bytes = 1;
             alter(&mut next);
+            assert!(reconcile(&baseline, &next).is_err());
+            next.hwm_kib -= 1;
             assert!(reconcile(&baseline, &next).is_err());
         }
     }
@@ -447,9 +482,7 @@ mod tests {
         use std::io::Write;
         use std::process::{Command, Stdio};
 
-        // Sample a separate, stable process as in the guest workload. Threads
-        // exiting in the test runner can make its procfs VmHWM fall between
-        // samples. Reconciliation must still refuse those intervals.
+        // Sample a separate, stable process as in the guest workload.
         let mut target = Command::new("cat")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -257,15 +257,18 @@ source and launcher revisions are absent from the saved scale logs.
 
 ## Memory and I/O accounting
 
-`guest-usage` reads Linux procfs for the service PID, not for itself.
-`after_hwm_kib` is that process's absolute lifetime `VmHWM` after the
-measured phase; `hwm_growth_kib` is only the increase over the pre-phase
-snapshot. Use the absolute after value when describing the observed
-per-process high-water mark. Do not treat HWM growth as peak memory or
-sum per-process lifetime peaks as a simultaneous group peak. RSS is an
-instantaneous sample and can be below HWM. The table gives the largest
-single-process `after_hwm_kib` seen across the three read runs for each
-role and topology, not an aggregate memory total.
+`guest-usage` reads Linux procfs for the service PID. The
+`before_hwm_kib` and `after_hwm_kib` fields preserve the kernel's
+reported `VmHWM` at the two endpoints. Linux can report a lower value at
+the end of an interval. When that happens, `hwm_growth_kib` is JSON
+`null` and the interval has no reliable high-water result. Exclude it
+from peak-memory calculations and report peak coverage separately.
+Otherwise, the field is the observed increase in `VmHWM`, including
+zero when both samples are equal. It measures the change in the reported
+lifetime gauge. Group-wide simultaneous peaks require separate sampling.
+RSS is an approximate endpoint sample that can fall. The table gives
+the largest single-process `after_hwm_kib` observed across the three
+historical read runs for each role and topology.
 
 | Run | Groups | Router max `after_hwm_kib` | Owner max `after_hwm_kib` |
 | --- | ---: | ---: | ---: |
@@ -304,8 +307,10 @@ per-guest raw snapshots and boot IDs. For each device, run
 snapshots and put its entire JSON result under `disk`. The zero divisor
 leaves logical input accounting to the verifier. Capture process
 snapshots with `guest-usage PID` before and after, then run
-`guest-usage BEFORE AFTER` to compute the process delta. This rejects a
-changed PID, process start time or boot ID.
+`guest-usage BEFORE AFTER` to compute the process delta. Reconciliation
+rejects a changed PID, process start time or boot ID, decreasing
+cumulative CPU or I/O counters, and invalid RSS or HWM samples. A
+regressing HWM leaves the validated CPU and I/O deltas usable.
 
 The `forge-guest-cost-input-v1` JSON manifest contains a `baseline`
 array of any unmeasured successful seed reports and an ordered `phases`
