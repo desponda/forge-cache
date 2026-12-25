@@ -9,7 +9,15 @@ use tokio::sync::oneshot;
 use tonic::Status;
 
 type Reply = Result<Vec<io::Result<()>>, Status>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Batch,
+    Stream,
+}
+
 struct Job {
+    kind: Kind,
     enqueued: Option<Instant>,
     items: Vec<BatchInput>,
     cancel: oneshot::Sender<()>,
@@ -84,6 +92,29 @@ impl Queue {
         items: Vec<BatchInput>,
         cancel: oneshot::Sender<()>,
     ) -> Reply {
+        self.submit_job(store, Kind::Batch, items, cancel)
+    }
+
+    pub fn submit_stream(
+        &self,
+        store: &RwLock<Backend>,
+        input: BatchInput,
+        cancel: oneshot::Sender<()>,
+    ) -> Result<(), Status> {
+        let [outcome]: [_; 1] = self
+            .submit_job(store, Kind::Stream, vec![input], cancel)?
+            .try_into()
+            .map_err(|_| Status::internal("incomplete upload result"))?;
+        outcome.map_err(storage_error)
+    }
+
+    fn submit_job(
+        &self,
+        store: &RwLock<Backend>,
+        kind: Kind,
+        items: Vec<BatchInput>,
+        cancel: oneshot::Sender<()>,
+    ) -> Reply {
         let mut queue = self.0.lock().map_err(|_| unavailable())?;
         if queue.is_empty()
             && let Ok(mut db) = store.try_write()
@@ -96,6 +127,7 @@ impl Queue {
         }
         let (notify, mut answer) = oneshot::channel();
         queue.push_back(Job {
+            kind,
             enqueued: self.1.as_ref().map(|_| Instant::now()),
             items,
             cancel,
@@ -120,6 +152,7 @@ impl Queue {
             }
             let mut queue = self.0.lock().map_err(|_| unavailable())?;
             let first = queue.pop_front().ok_or_else(unavailable)?;
+            let kind = first.kind;
             let mut jobs = vec![first];
             if let [input] = jobs[0].items.as_slice() {
                 // A client batch remains indivisible. Only limit optional
@@ -130,6 +163,11 @@ impl Queue {
                 };
                 let mut remaining = (budget as usize).saturating_sub(input.as_pair().1.len());
                 while let Some(job) = queue.front() {
+                    // One failed transaction returns one error to all its
+                    // callers. Keep the two RPC kinds in separate FIFO flushes.
+                    if job.kind != kind {
+                        break;
+                    }
                     let [input] = job.items.as_slice() else {
                         break;
                     };
@@ -237,13 +275,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mixed_stream_and_batch_flush_preserves_cancellation_and_per_item_outcomes() {
+    async fn mixed_queue_preserves_fifo_and_groups_streams_after_cancellation() {
         use crate::{Cache, ContentAddressableStorage, api};
         use std::time::Duration;
 
         let dir = crate::cas_dir::Dir::new();
         let metrics = Arc::new(Uploads::default());
-        let mut cache = Cache::new(Store::open(&dir.0, 2, 2, 2).unwrap());
+        let mut cache = Cache::new(Store::open(&dir.0, 3, 3, 3).unwrap());
         cache.updates = Arc::new(Queue::observed(metrics.clone()));
         let capacity = cache.transfers.available_permits();
         let worker_capacity = cache.slots.available_permits();
@@ -272,6 +310,8 @@ mod tests {
         wait_for_queue(&cache.updates, 1).await;
         let accepted_stream = start_stream(1);
         wait_for_queue(&cache.updates, 2).await;
+        let adjacent_stream = start_stream(5);
+        wait_for_queue(&cache.updates, 3).await;
         let batch_cache = cache.clone();
         let accepted_batch = tokio::spawn(async move {
             let (key, data) = item(2);
@@ -290,20 +330,21 @@ mod tests {
                 }))
                 .await
         });
-        wait_for_queue(&cache.updates, 3).await;
-        let refused_stream = start_stream(3);
         wait_for_queue(&cache.updates, 4).await;
+        let refused_stream = start_stream(3);
+        wait_for_queue(&cache.updates, 5).await;
 
         cancelled.abort();
         assert!(cancelled.await.unwrap_err().is_cancelled());
-        assert_eq!(cache.transfers.available_permits(), capacity - 3);
-        assert_eq!(cache.slots.available_permits(), worker_capacity - 4);
+        assert_eq!(cache.transfers.available_permits(), capacity - 4);
+        assert_eq!(cache.slots.available_permits(), worker_capacity - 5);
         assert_eq!(metrics.snapshot().flushes, 0);
         release.send(()).unwrap();
         fence.await.unwrap();
 
         tokio::time::timeout(deadline, async {
             assert_eq!(accepted_stream.await.unwrap().unwrap(), 1);
+            assert_eq!(adjacent_stream.await.unwrap().unwrap(), 1);
             let response = accepted_batch.await.unwrap().unwrap().into_inner();
             let [outcome] = response.responses.as_slice() else {
                 panic!("expected a single batch result");
@@ -337,13 +378,16 @@ mod tests {
                 counts.flushes,
                 counts.failures
             ),
-            (0, 3, 1, 0)
+            (0, 4, 3, 0)
         );
         {
             let store = cache.store.read().unwrap();
-            for n in 1..=4 {
+            for n in 1..=5 {
                 let (key, data) = item(n);
-                assert_eq!(store.get(key, 1).unwrap(), (n <= 2).then_some(data));
+                assert_eq!(
+                    store.get(key, 1).unwrap(),
+                    matches!(n, 1 | 2 | 5).then_some(data)
+                );
             }
         }
 
@@ -351,10 +395,13 @@ mod tests {
         assert_eq!(stream_write(&cache, key, data).await.unwrap(), 1);
         assert_eq!(metrics.snapshot().direct, 1);
         drop(cache);
-        let reopened = Store::open_existing(&dir.0, 2, 2, 2).unwrap();
-        for n in 1..=4 {
+        let reopened = Store::open_existing(&dir.0, 3, 3, 3).unwrap();
+        for n in 1..=5 {
             let (key, data) = item(n);
-            assert_eq!(reopened.get(key, 1).unwrap(), (n <= 2).then_some(data));
+            assert_eq!(
+                reopened.get(key, 1).unwrap(),
+                matches!(n, 1 | 2 | 5).then_some(data)
+            );
         }
     }
 
@@ -390,6 +437,7 @@ mod tests {
         let (cancel, alive) = oneshot::channel();
         let (notify, answer) = oneshot::channel();
         queue.0.lock().unwrap().push_back(Job {
+            kind: Kind::Batch,
             enqueued: queue.1.as_ref().map(|_| Instant::now()),
             items: items.into_iter().map(raw).collect(),
             cancel,

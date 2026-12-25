@@ -1,4 +1,4 @@
-use super::{BatchInput, Job};
+use super::{BatchInput, Job, Kind, Queue, Uploads};
 use crate::wire::google::bytestream::{
     WriteRequest, WriteResponse, byte_stream_server::ByteStream as _,
 };
@@ -6,7 +6,7 @@ use crate::{Cache, Store, cas_dir::Dir};
 use http_body_util::Full;
 use prost::{Message as _, bytes::Bytes};
 use sha2::{Digest as _, Sha256};
-use std::{fs::OpenOptions, io::Write as _, time::Duration};
+use std::{fs::OpenOptions, io::Write as _, sync::Arc, time::Duration};
 use tokio::{sync::oneshot, task::spawn_blocking, time::timeout};
 use tonic::{Code, Request, Streaming, codec::Codec as _};
 
@@ -28,13 +28,16 @@ async fn corrupt_unary_duplicate_does_not_abort_unrelated_stream_write() {
     segment.sync_data().unwrap();
     drop(segment);
 
-    let cache = Cache::new(store);
+    let metrics = Arc::new(Uploads::default());
+    let mut cache = Cache::new(store);
+    cache.updates = Arc::new(Queue::observed(metrics.clone()));
     // Put a unary singleton at the FIFO head before invoking the actual
     // ByteStream handler. Its reply remains live, and no second worker can
     // drain it early. This fixes group membership without scheduler timing.
     let (cancel, _caller) = oneshot::channel();
     let (notify, mut reply) = oneshot::channel();
     cache.updates.0.lock().unwrap().push_back(Job {
+        kind: Kind::Batch,
         enqueued: None,
         items: vec![BatchInput::new(resident_key, resident.to_vec())],
         cancel,
@@ -60,8 +63,7 @@ async fn corrupt_unary_duplicate_does_not_abort_unrelated_stream_write() {
         .await
         .expect("streamed write deadline");
 
-    // If streams use independent writes, explicitly drain the queued unary.
-    // If the stream drained it already, wait returns the existing reply.
+    // The stream drains the earlier unary job before its own flush.
     let unary = {
         let queue = cache.updates.clone();
         let store = cache.store.clone();
@@ -81,6 +83,8 @@ async fn corrupt_unary_duplicate_does_not_abort_unrelated_stream_write() {
             .committed_size,
         fresh.len() as i64
     );
+    let counts = metrics.snapshot();
+    assert_eq!((counts.queued, counts.flushes, counts.failures), (2, 2, 1));
     drop(cache);
     let reopened = Store::open_existing(&dir.0, 4096, 4, 8).unwrap();
     assert_eq!(

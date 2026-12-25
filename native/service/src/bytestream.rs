@@ -250,11 +250,7 @@ impl ByteStream for Cache {
                         if !cancel.is_closed() {
                             input.prevalidate();
                         }
-                        let [outcome]: [_; 1] = updates
-                            .submit(store, vec![input], cancel)?
-                            .try_into()
-                            .map_err(|_| Status::internal("incomplete upload result"))?;
-                        outcome.map_err(storage_error)?;
+                        updates.submit_stream(store, input, cancel)?;
                         Ok(WriteResponse { committed_size })
                     })
                     .await;
