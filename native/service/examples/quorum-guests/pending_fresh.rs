@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 const SOURCE: [u16; 3] = [19101, 19102, 19103];
 const TARGET: [u16; 3] = [19104, 19105, 19106];
 const ROUTERS: [u16; 2] = [19000, 19001];
-const BYTES: usize = 128 << 10;
+pub(super) const BYTES: usize = 128 << 10;
 const TIMELINE: &[&str] = &[
     "router_ready role=router-a-initial port=19000",
     "router_ready role=router-b-initial port=19001",
@@ -42,10 +42,38 @@ const TIMELINE: &[&str] = &[
 
 pub(super) struct Fresh {
     pub(super) mode: &'static str,
+    protocol: &'static str,
     pub(super) bootstrap_sha256: String,
     pub(super) route_sha256: String,
+    pub(super) pending_revision: i64,
     pub(super) revision: i64,
     pub(super) owner_ids: [String; 6],
+}
+
+impl Fresh {
+    pub(super) fn committed_status(&self) -> Value {
+        active(self.revision, 7, true)
+    }
+
+    pub(super) fn routed_receipt(&self, ports: [u16; 2]) -> Value {
+        json!({
+            "schema":"forge-quorum-growth-probe-v1", "event":"summary", "mode":"pending-loss",
+            "phase":"final", "first_protocol":self.protocol, "router_ports":ports,
+            "pending_revision":self.pending_revision, "committed_revision":self.revision,
+            "first":255, "count":7, "verified_routes":14, "verified_bytes":14 * BYTES,
+            "verified_write_statuses":14, "passed":true,
+        })
+    }
+
+    pub(super) fn direct_receipt(&self, elapsed: u64) -> Value {
+        let (old, new) = self.owner_ids.split_at(3);
+        json!({
+            "schema":"forge-quorum-growth-probe-v1", "event":"summary", "mode":"guest-direct",
+            "first":255, "last":261, "count":7, "weight":1, "old_ports":SOURCE, "new_ports":TARGET,
+            "old_owner_ids":old, "new_owner_ids":new, "verified_items":7, "verified_copies":21,
+            "verified_bytes":21 * BYTES, "moved_items":7, "elapsed_us":elapsed, "passed":true,
+        })
+    }
 }
 
 fn event(line: &str) -> Result<((u64, u8), &str)> {
@@ -79,7 +107,7 @@ fn fingerprint(row: &str, path: &str) -> Result<String> {
     Ok(hash.to_owned())
 }
 
-fn parse(row: &str, label: &str) -> Result<Value> {
+pub(super) fn parse(row: &str, label: &str) -> Result<Value> {
     require(row.len() <= 4096, "pending-loss JSON exceeds 4 KiB")?;
     evidence::parse(row).map_err(|error| format!("invalid {label} JSON: {error}"))
 }
@@ -91,8 +119,15 @@ fn revision(row: &Value) -> Result<i64> {
         .ok_or("invalid positive CONFIG revision".into())
 }
 
-fn exact(actual: &Value, expected: Value, label: &str) -> Result<()> {
+pub(super) fn exact(actual: &Value, expected: Value, label: &str) -> Result<()> {
     require(actual == &expected, &format!("unexpected {label} receipt"))
+}
+
+pub(super) fn elapsed(receipt: &Value) -> Result<u64> {
+    receipt["elapsed_us"]
+        .as_u64()
+        .filter(|&time| time > 0)
+        .ok_or("expected a positive receipt duration".into())
 }
 
 fn active(revision: i64, objects: usize, committed: bool) -> Value {
@@ -232,37 +267,8 @@ pub(super) fn check(events: &[&str]) -> Result<Fresh> {
         committed > aborted,
         "cutover did not advance CONFIG after abort",
     )?;
-    exact(
-        &final_status,
-        active(committed, 7, true),
-        "committed status",
-    )?;
-    exact(
-        &parse(final_probe, "final routed probe")?,
-        json!({
-            "schema":"forge-quorum-growth-probe-v1", "event":"summary", "mode":"pending-loss",
-            "phase":"final", "first_protocol":protocol, "router_ports":ROUTERS,
-            "pending_revision":pending, "committed_revision":committed, "first":255, "count":7,
-            "verified_routes":14, "verified_bytes":14 * BYTES, "verified_write_statuses":14, "passed":true,
-        }),
-        "final routed probe",
-    )?;
-
     let direct = parse(direct, "destination audit")?;
     let new = pins(&direct["new_owner_ids"])?;
-    let elapsed = direct["elapsed_us"]
-        .as_u64()
-        .ok_or("invalid direct audit duration")?;
-    exact(
-        &direct,
-        json!({
-            "schema":"forge-quorum-growth-probe-v1", "event":"summary", "mode":"guest-direct",
-            "first":255, "last":261, "count":7, "weight":1, "old_ports":SOURCE, "new_ports":TARGET,
-            "old_owner_ids":old, "new_owner_ids":new, "verified_items":7, "verified_copies":21,
-            "verified_bytes":21 * BYTES, "moved_items":7, "elapsed_us":elapsed, "passed":true,
-        }),
-        "destination audit",
-    )?;
     let owner_ids: [String; 6] = [old, new]
         .concat()
         .try_into()
@@ -274,17 +280,31 @@ pub(super) fn check(events: &[&str]) -> Result<Fresh> {
         )?;
     }
 
-    Ok(Fresh {
+    let fresh = Fresh {
         mode,
+        protocol,
         bootstrap_sha256,
         route_sha256,
+        pending_revision: pending,
         revision: committed,
         owner_ids,
-    })
+    };
+    exact(&final_status, fresh.committed_status(), "committed status")?;
+    exact(
+        &parse(final_probe, "final routed probe")?,
+        fresh.routed_receipt(ROUTERS),
+        "final routed probe",
+    )?;
+    exact(
+        &direct,
+        fresh.direct_receipt(elapsed(&direct)?),
+        "destination audit",
+    )?;
+    Ok(fresh)
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const BEFORE: usize = TIMELINE.len() + 2;
@@ -293,7 +313,7 @@ mod tests {
     const FINAL: usize = BEFORE + 8;
     const DIRECT: usize = BEFORE + 9;
 
-    fn fixture(batch: bool) -> Vec<String> {
+    pub(crate) fn fixture(batch: bool) -> Vec<String> {
         let (mode, protocol, id, remaining) = if batch {
             (
                 "guest-batch-first",
@@ -381,6 +401,7 @@ mod tests {
             assert_eq!(receipt.mode, expected);
             assert_eq!(receipt.bootstrap_sha256, "0a".repeat(32));
             assert_eq!(receipt.route_sha256, "0b".repeat(32));
+            assert_eq!(receipt.pending_revision, 9);
             assert_eq!(receipt.revision, 30);
             assert_eq!(
                 receipt.owner_ids,
@@ -411,6 +432,7 @@ mod tests {
             (FINAL, "verified_write_statuses", json!(13)),
             (DIRECT, "new_ports", json!([19106, 19105, 19104])),
             (DIRECT, "verified_bytes", json!(2752511)),
+            (DIRECT, "elapsed_us", json!(0)),
         ] {
             let mut lines = fixture(true);
             change(&mut lines, index, |row| row[key] = value);
