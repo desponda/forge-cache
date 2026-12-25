@@ -23,7 +23,8 @@ use std::{
 };
 use tokio::{
     signal::unix::{SignalKind, signal},
-    time::{sleep, timeout},
+    task::JoinSet,
+    time::{sleep, timeout, timeout_at},
 };
 use wire::build::bazel::remote::execution::v2 as api;
 
@@ -33,6 +34,7 @@ const READY: Duration = Duration::from_secs(10);
 const COMMAND: Duration = Duration::from_secs(15);
 const STOP: Duration = Duration::from_secs(3);
 const STDOUT_LIMIT: usize = 262_144;
+const ROUTER: usize = 3;
 
 fn require(condition: bool, message: &str) -> Result<()> {
     if condition {
@@ -63,6 +65,7 @@ struct Lab {
     action: PathBuf,
     binary: PathBuf,
     deadline: Instant,
+    nodes: [Option<Service>; 4],
 }
 
 impl Lab {
@@ -80,6 +83,7 @@ impl Lab {
             action,
             binary,
             deadline,
+            nodes: [None, None, None, None],
         })
     }
 
@@ -93,21 +97,33 @@ impl Lab {
         command
     }
 
-    fn start_owner(&self, owner: usize, port: u16) -> Result<Service> {
+    fn start_service(&mut self, slot: usize, command: Command, port: u16) -> Result<u16> {
+        require(self.nodes[slot].is_none(), "scrub service already tracked")?;
+        let readiness = READY.min(self.deadline.saturating_duration_since(Instant::now()));
+        require(!readiness.is_zero(), "scrub startup deadline expired")?;
+        // Apply the workload deadline to readiness only. The live handle
+        // must still be able to wait for SIGKILL after that deadline expires.
+        let service = self.root.start(command, readiness)?;
+        let bound = service.ready.address.port();
+        self.nodes[slot] = Some(service);
+        require(
+            Instant::now() < self.deadline,
+            "scrub startup deadline expired",
+        )?;
+        require(port == 0 || port == bound, "service reopened on wrong port")?;
+        Ok(bound)
+    }
+
+    fn start_owner(&mut self, owner: usize, port: u16) -> Result<u16> {
         let mut command = self.command();
         command
             .arg(self.owners[owner].canonicalize()?)
             .arg(port.to_string())
             .env("FORGE_PREFILL_SOURCE", "1");
-        let process = self.root.start_until(command, READY, self.deadline)?;
-        require(
-            port == 0 || process.ready.address.port() == port,
-            "owner reopened on wrong port",
-        )?;
-        Ok(process)
+        self.start_service(owner, command, port)
     }
 
-    fn start_router(&self, [a, b, c]: [u16; 3]) -> Result<Service> {
+    fn start_router(&mut self, [a, b, c]: [u16; 3]) -> Result<u16> {
         let mut command = self.command();
         command
             .arg("cluster")
@@ -115,7 +131,16 @@ impl Lab {
             .arg("0")
             .arg(format!("{a},{b},{c}"))
             .env("FORGE_MIRROR_ACKS", "3");
-        Ok(self.root.start_until(command, READY, self.deadline)?)
+        self.start_service(ROUTER, command, 0)
+    }
+
+    fn stop_owner(&mut self, slot: usize) -> Result<()> {
+        let mut service = self.nodes[slot].take().ok_or("scrub owner missing")?;
+        let exit = service.crash(STOP)?;
+        require(
+            exit.status.signal() == Some(9),
+            &format!("owner {slot} did not exit on SIGKILL: {exit:?}"),
+        )
     }
 
     async fn scrub(
@@ -280,14 +305,6 @@ async fn measure(
     }))
 }
 
-fn crash(service: &mut Service) -> Result<()> {
-    let exit = service.crash(STOP)?;
-    require(
-        exit.status.signal() == Some(9),
-        &format!("owner did not exit on SIGKILL: {exit:?}"),
-    )
-}
-
 async fn refused(lab: &Lab, cursor: &str) -> Result<()> {
     let (_, _, exit, stdout) = lab.scrub(Mode::Parallel, FAULT_ROWS, cursor).await?;
     require(
@@ -304,8 +321,7 @@ async fn refused(lab: &Lab, cursor: &str) -> Result<()> {
 }
 
 async fn faults(
-    lab: &Lab,
-    owners: &mut [Service; 3],
+    lab: &mut Lab,
     router: &mut traffic::Client,
     ports: [u16; 3],
     fixture: &Fixture,
@@ -326,8 +342,8 @@ async fn faults(
     require(head == parallel, "serial and parallel scrub head differs")?;
     require(lab.capture(3)? == before, "head check changed files")?;
 
-    crash(&mut owners[1])?;
-    crash(&mut owners[2])?;
+    lab.stop_owner(1)?;
+    lab.stop_owner(2)?;
     let survived = lab.capture(1)?;
     refused(lab, cursor).await?;
     traffic::audit(router, &[&fixture.seed[0]], |_| true).await?;
@@ -336,7 +352,7 @@ async fn faults(
         "simultaneous outage changed surviving files",
     )?;
 
-    owners[1] = lab.start_owner(1, ports[1])?;
+    lab.start_owner(1, ports[1])?;
     let two_live = lab.capture(2)?;
     refused(lab, cursor).await?;
     require(
@@ -344,7 +360,7 @@ async fn faults(
         "partial rejoin changed surviving files",
     )?;
 
-    owners[2] = lab.start_owner(2, ports[2])?;
+    lab.start_owner(2, ports[2])?;
     let recovered = lab.capture(3)?;
     let resumed = walk(
         lab,
@@ -390,17 +406,14 @@ async fn faults(
     }))
 }
 
-async fn replay(binary: PathBuf, modes: [Mode; 2], deadline: Instant) -> Result<Value> {
+async fn replay(lab: &mut Lab, modes: [Mode; 2]) -> Result<Value> {
     let fixture = Fixture::new().await?;
-    let lab = Lab::new(binary, deadline)?;
-    let mut owners = [
+    let ports = [
         lab.start_owner(0, 0)?,
         lab.start_owner(1, 0)?,
         lab.start_owner(2, 0)?,
     ];
-    let ports = owners.each_ref().map(|owner| owner.ready.address.port());
-    let mut router = lab.start_router(ports)?;
-    let mut client = traffic::client(router.ready.address.port());
+    let mut client = traffic::client(lab.start_router(ports)?);
     let seed: Vec<_> = fixture.seed.iter().collect();
     traffic::upload(&mut client, &seed).await?;
     let before = lab.capture(3)?;
@@ -408,18 +421,14 @@ async fn replay(binary: PathBuf, modes: [Mode; 2], deadline: Instant) -> Result<
     for mode in modes {
         cases.insert(
             mode.name().into(),
-            measure(&lab, mode, &client, &fixture, ports).await?,
+            measure(lab, mode, &client, &fixture, ports).await?,
         );
     }
     require(
         lab.capture(3)? == before,
         "timed paired sweeps changed files",
     )?;
-    let fault = faults(&lab, &mut owners, &mut client, ports, &fixture).await?;
-    crash(&mut router)?;
-    for owner in &mut owners {
-        crash(owner)?;
-    }
+    let fault = faults(lab, &mut client, ports, &fixture).await?;
     Ok(json!({
         "workload": "native-scrub-load-v2",
         "seedCount": SEED_COUNT, "objectBytes": OBJECT_BYTES, "throughputPageRows": PAGE_ROWS,
@@ -427,6 +436,58 @@ async fn replay(binary: PathBuf, modes: [Mode; 2], deadline: Instant) -> Result<
         "order": modes.map(Mode::name), "withinModeOrder": ["scrub", "baseline"],
         "cases": cases, "fault": fault,
     }))
+}
+
+async fn finish<T>(lab: Lab, result: Result<T>) -> Result<T> {
+    let root = lab.root.path().to_owned();
+    let deadline = Instant::now() + STOP;
+    let mut reapers = JoinSet::new();
+    for (slot, service) in lab.nodes.into_iter().enumerate() {
+        if let Some(mut service) = service {
+            reapers.spawn_blocking(move || {
+                (
+                    slot,
+                    service.crash(deadline.saturating_duration_since(Instant::now())),
+                )
+            });
+        }
+    }
+    drop(lab.root);
+
+    let mut errors = Vec::new();
+    while let Some(report) = reapers.join_next().await {
+        match report {
+            Ok((_, Ok(exit))) if exit.status.signal() == Some(9) => {}
+            Ok((slot, Ok(exit))) => {
+                errors.push(format!("node {slot} did not exit on SIGKILL: {exit:?}"))
+            }
+            Ok((slot, Err(error))) => errors.push(format!("node {slot} cleanup: {error}")),
+            Err(error) => errors.push(format!("scrub reaper: {error}")),
+        }
+    }
+    // Includes supervisors for an interrupted report command or partial startup.
+    let removed = timeout_at(deadline.into(), async {
+        while root.try_exists()? {
+            sleep(Duration::from_millis(5)).await;
+        }
+        Ok::<_, io::Error>(())
+    })
+    .await;
+    match removed {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => errors.push(format!("inspect scrub scratch directory: {error}")),
+        Err(_) => errors.push(format!(
+            "scrub scratch directory was retained: {}",
+            root.display()
+        )),
+    }
+    if errors.is_empty() {
+        return result;
+    }
+    if let Err(error) = result {
+        errors.insert(0, error.to_string());
+    }
+    Err(errors.join("\n").into())
 }
 
 pub async fn run() -> Result<()> {
@@ -445,12 +506,18 @@ pub async fn run() -> Result<()> {
     require(binary.is_file(), "service binary is not a regular file")?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
-    let deadline = Instant::now() + TOTAL;
-    let report = tokio::select! {
-        result = timeout(TOTAL, replay(binary, modes, deadline)) => result.map_err(|_| "scrub load exceeded 90 seconds")??,
-        _ = interrupt.recv() => return Err("interrupted by SIGINT".into()),
-        _ = terminate.recv() => return Err("interrupted by SIGTERM".into()),
+    let mut lab = Lab::new(binary, Instant::now() + TOTAL)?;
+    let outcome = tokio::select! {
+        result = timeout_at(lab.deadline.into(), replay(&mut lab, modes)) =>
+            result.unwrap_or_else(|_| Err("scrub load exceeded 90 seconds".into())),
+        _ = interrupt.recv() => Err("interrupted by SIGINT".into()),
+        _ = terminate.recv() => Err("interrupted by SIGTERM".into()),
     };
+    let report = finish(lab, outcome).await?;
     writeln!(io::stdout().lock(), "{report}")?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;
