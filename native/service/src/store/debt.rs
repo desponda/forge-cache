@@ -19,19 +19,32 @@ fn checksum(key: Key, size: u64) -> Key {
         .into()
 }
 
-fn valid(key: Key, size: u64) -> bool {
-    size <= OBJECT_LIMIT as u64 && (size != 0 || key == digest(b""))
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Policy {
+    Standard,
+    LargeAuthority,
 }
 
-fn checked(key: Key, (size, hash): (u64, &Key)) -> io::Result<u64> {
-    if !valid(key, size) || checksum(key, size) != *hash {
-        return Err(corrupt());
+impl Policy {
+    fn valid(self, key: Key, size: u64) -> bool {
+        let limit = match self {
+            Self::Standard => OBJECT_LIMIT,
+            Self::LargeAuthority => LARGE_OBJECT_LIMIT,
+        };
+        size <= limit as u64 && (size != 0 || key == digest(b""))
     }
-    Ok(size)
+
+    fn checked(self, key: Key, (size, hash): (u64, &Key)) -> io::Result<u64> {
+        if !self.valid(key, size) || checksum(key, size) != *hash {
+            return Err(corrupt());
+        }
+        Ok(size)
+    }
 }
 
 fn scan(
     tx: &redb::ReadTransaction,
+    policy: Policy,
     after: Option<Key>,
     limit: usize,
     deadline: Option<Instant>,
@@ -73,7 +86,7 @@ fn scan(
         }
         let (key, value) = row.map_err(Error::other)?;
         let id = *key.value();
-        visit(id, checked(id, value.value())?);
+        visit(id, policy.checked(id, value.value())?);
     }
     if after.is_none() && limit == FULL_SCAN && seen != count {
         return Err(corrupt());
@@ -81,21 +94,30 @@ fn scan(
     Ok(())
 }
 
-pub(super) fn audit(tx: &redb::ReadTransaction) -> io::Result<()> {
-    scan(tx, None, FULL_SCAN, None, |_, _| {})
+pub(super) fn audit(tx: &redb::ReadTransaction, policy: Policy) -> io::Result<()> {
+    scan(tx, policy, None, FULL_SCAN, None, |_, _| {})
 }
 
 /// Read access to the current database without holding the outer store lock.
-pub struct RepairReader(Arc<Database>);
+pub struct RepairReader {
+    db: Arc<Database>,
+    policy: Policy,
+}
 
 impl RepairReader {
     pub fn snapshot(&self) -> io::Result<RepairSnapshot> {
-        Ok(RepairSnapshot(self.0.begin_read().map_err(Error::other)?))
+        Ok(RepairSnapshot {
+            tx: self.db.begin_read().map_err(Error::other)?,
+            policy: self.policy,
+        })
     }
 }
 
 /// A single committed index revision. Drop promptly to let redb reuse pages.
-pub struct RepairSnapshot(redb::ReadTransaction);
+pub struct RepairSnapshot {
+    tx: redb::ReadTransaction,
+    policy: Policy,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RepairCount {
@@ -121,14 +143,22 @@ impl RepairSnapshot {
         }
         let mut counts = vec![RepairCount::default(); groups];
         let mut invalid_route = false;
-        scan(&self.0, None, FULL_SCAN, Some(deadline), |key, size| {
-            if let Some(group) = counts.get_mut(route(&key)) {
-                group.entries += 1;
-                group.logical_bytes += size;
-            } else {
-                invalid_route = true;
-            }
-        })?;
+        scan(
+            &self.tx,
+            self.policy,
+            None,
+            FULL_SCAN,
+            Some(deadline),
+            |key, size| {
+                if let Some(group) = counts.get_mut(route(&key)) {
+                    // At most 65,536 rows of 128 MiB each fit in this ledger.
+                    group.entries += 1;
+                    group.logical_bytes += size;
+                } else {
+                    invalid_route = true;
+                }
+            },
+        )?;
         if invalid_route {
             return Err(corrupt());
         }
@@ -139,14 +169,17 @@ impl RepairSnapshot {
 impl Store {
     pub fn repair_reader(&self) -> io::Result<RepairReader> {
         self.index()?;
-        Ok(RepairReader(self.db.clone()))
+        Ok(RepairReader {
+            db: self.db.clone(),
+            policy: self.repair_policy,
+        })
     }
 
     /// Recheck after creating the snapshot outside the store lock. A
     /// concurrent failed commit could have fenced the database in between.
     pub fn confirm_repair_reader(&self, reader: &RepairReader) -> io::Result<()> {
         self.index()?;
-        if !Arc::ptr_eq(&self.db, &reader.0) {
+        if !Arc::ptr_eq(&self.db, &reader.db) || self.repair_policy != reader.policy {
             return Err(Error::other("repair reader belongs to a different store"));
         }
         Ok(())
@@ -159,7 +192,8 @@ impl Store {
     }
 
     fn insert_repairs(&mut self, items: &[(Key, u64)]) -> io::Result<()> {
-        if items.len() > 4096 || items.iter().any(|&(key, size)| !valid(key, size)) {
+        let policy = self.repair_policy;
+        if items.len() > 4096 || items.iter().any(|&(key, size)| !policy.valid(key, size)) {
             return Err(Error::new(ErrorKind::InvalidInput, "invalid repair batch"));
         }
         let mut tx = self.index()?.begin_write().map_err(Error::other)?;
@@ -173,7 +207,7 @@ impl Store {
             let initial = count;
             for &(key, size) in items {
                 if let Some(existing) = table.get(&key).map_err(Error::other)? {
-                    if checked(key, existing.value())? != size {
+                    if policy.checked(key, existing.value())? != size {
                         return Err(Error::new(
                             ErrorKind::InvalidInput,
                             "conflicting repair size",
@@ -208,7 +242,7 @@ impl Store {
         let Some(row) = table.get(&key).map_err(Error::other)? else {
             return Ok(false);
         };
-        Ok(checked(key, row.value())? == size)
+        Ok(self.repair_policy.checked(key, row.value())? == size)
     }
 
     /// Fetch at most 16 entries strictly after the last attempted digest.
@@ -216,9 +250,14 @@ impl Store {
     pub fn pending_repairs(&self, after: Option<Key>) -> io::Result<Vec<(Key, u64)>> {
         let tx = self.index()?.begin_read().map_err(Error::other)?;
         let mut page = Vec::with_capacity(PAGE_SIZE);
-        scan(&tx, after, PAGE_SIZE, None, |key, size| {
-            page.push((key, size))
-        })?;
+        scan(
+            &tx,
+            self.repair_policy,
+            after,
+            PAGE_SIZE,
+            None,
+            |key, size| page.push((key, size)),
+        )?;
         Ok(page)
     }
 
@@ -238,8 +277,9 @@ impl Store {
         if items.len() > PAGE_SIZE {
             return Err(Error::new(ErrorKind::InvalidInput, "oversized repair page"));
         }
+        let policy = self.repair_policy;
         for (i, &(key, size)) in items.iter().enumerate() {
-            if !valid(key, size) || items[..i].iter().any(|&(k, n)| k == key && n != size) {
+            if !policy.valid(key, size) || items[..i].iter().any(|&(k, n)| k == key && n != size) {
                 return Err(Error::new(ErrorKind::InvalidInput, "invalid repair digest"));
             }
         }
@@ -256,7 +296,7 @@ impl Store {
                 let Some(row) = table.remove(&key).map_err(Error::other)? else {
                     continue;
                 };
-                if checked(key, row.value())? != size {
+                if policy.checked(key, row.value())? != size {
                     return Err(Error::new(
                         ErrorKind::InvalidInput,
                         "conflicting repair size",
@@ -289,7 +329,7 @@ mod tests {
     #[test]
     fn repair_snapshot_uses_one_revision_and_rejects_corruption() {
         let dir = Dir::new();
-        let mut store = Store::open(&dir.0, 1024, 4, 8).unwrap();
+        let mut store = Store::open_large_authority(&dir.0, 1024, 4, 8, false).unwrap();
         let route = |key: &Key| usize::from(key[0] & 1);
         let a = [4; 32];
         let b = [5; 32];
@@ -298,7 +338,8 @@ mod tests {
             snapshot(&store).counts(2, deadline(), route).unwrap(),
             [RepairCount::default(); 2]
         );
-        store.queue_repairs(&[(a, 13), (b, 7), (a, 13)]).unwrap();
+        let size = LARGE_OBJECT_LIMIT as u64;
+        store.queue_repairs(&[(a, 13), (b, size), (a, 13)]).unwrap();
         let previous = snapshot(&store);
         store.complete_repair(a, 13).unwrap();
         store.queue_repairs(&[(c, 3)]).unwrap();
@@ -308,48 +349,65 @@ mod tests {
         };
         assert_eq!(
             previous.counts(2, deadline(), route).unwrap(),
-            [expected(1, 13), expected(1, 7)]
+            [expected(1, 13), expected(1, size)]
         );
         assert_eq!(
             snapshot(&store).counts(2, deadline(), route).unwrap(),
-            [expected(1, 3), expected(1, 7)]
+            [expected(1, 3), expected(1, size)]
         );
         let tx = store.db.begin_write().unwrap();
         tx.open_table(REPAIRS)
             .unwrap()
-            .insert(&b, (8, &checksum(b, 7)))
+            .insert(&b, (size - 1, &checksum(b, size)))
             .unwrap();
         tx.commit().unwrap();
         let error = snapshot(&store).counts(2, deadline(), route).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(matches!(store.audit(None), Err(e) if e.kind() == ErrorKind::InvalidData));
+        drop(store);
+        let result = Store::open_large_authority(&dir.0, 1024, 4, 8, true);
+        assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InvalidData));
     }
 
     #[test]
-    fn repair_snapshot_counts_full_queue_and_rejects_over_capacity() {
+    fn large_repair_snapshot_counts_full_queue_and_rejects_over_capacity() {
         let dir = Dir::new();
-        let store = Store::open(&dir.0, 1024, 4, 8).unwrap();
-        let insert = |start: u32, end: u32| {
+        let mut store = Store::open_large_authority(&dir.0, 1024, 4, 8, false).unwrap();
+        let size = LARGE_OBJECT_LIMIT as u64;
+        let key = |i: u32| {
+            let mut key = [0; 32];
+            key[..4].copy_from_slice(&i.to_be_bytes());
+            key
+        };
+        let insert = |store: &Store, start: u32, end: u32| {
             let tx = store.db.begin_write().unwrap();
             {
                 let mut table = tx.open_table(REPAIRS).unwrap();
                 for i in start..end {
-                    let mut key = [0; 32];
-                    key[..4].copy_from_slice(&i.to_be_bytes());
-                    let size = OBJECT_LIMIT as u64;
+                    let key = key(i);
                     table.insert(&key, (size, &checksum(key, size))).unwrap();
                 }
             }
             tx.commit().unwrap();
         };
-        insert(0, 65_536);
+        insert(&store, 0, 65_535);
+        let last = (key(65_535), size);
+        let overflow = (key(65_536), size);
+        let error = store.queue_repairs(&[last, overflow]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::StorageFull);
+        assert!(!store.repair_pending(last.0, last.1).unwrap());
+        store.queue_repairs(&[last, last]).unwrap();
+        store.queue_repairs(&[last]).unwrap();
+        let error = store.queue_repairs(&[overflow]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::StorageFull);
         assert_eq!(
             snapshot(&store).counts(1, deadline(), |_| 0).unwrap(),
             [RepairCount {
                 entries: 65_536,
-                logical_bytes: 1 << 40
+                logical_bytes: 8 << 40
             }]
         );
-        insert(65_536, 65_537);
+        insert(&store, 65_536, 65_537);
         let error = snapshot(&store).counts(1, deadline(), |_| 0).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
     }

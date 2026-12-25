@@ -95,6 +95,9 @@ fn action_usage(usage: &impl ReadableTable<u8, (u64, u64)>) -> io::Result<(u64, 
 mod chunk_window;
 mod debt;
 #[cfg(test)]
+#[path = "store/tests/debt_fault.rs"]
+mod debt_fault;
+#[cfg(test)]
 #[path = "store/tests/failed_sync.rs"]
 mod failed_sync;
 #[cfg(test)]
@@ -175,6 +178,7 @@ pub struct Ownership {
 
 pub struct Store {
     format: StoreFormat,
+    repair_policy: debt::Policy,
     db: Arc<Database>,
     uncertain: bool,
     on_commit_failure: Option<Box<dyn FnOnce() + Send + Sync>>,
@@ -246,6 +250,7 @@ impl Store {
             max_parts,
             OpenMode::CreateOrOpen,
             StoreFormat::Standard,
+            debt::Policy::Standard,
         )
     }
 
@@ -263,6 +268,7 @@ impl Store {
             max_parts,
             OpenMode::Existing,
             StoreFormat::Standard,
+            debt::Policy::Standard,
         )
     }
 
@@ -283,6 +289,7 @@ impl Store {
             max_parts,
             OpenMode::Pinned(files),
             StoreFormat::Standard,
+            debt::Policy::Standard,
         )
     }
 
@@ -305,6 +312,31 @@ impl Store {
                 OpenMode::CreateOrOpen
             },
             StoreFormat::Large,
+            debt::Policy::Standard,
+        )
+    }
+
+    /// Open the standard-format action store for a validated local two-ack
+    /// large-object authority. Only its repair rows use the large size limit.
+    pub fn open_large_authority(
+        dir: &Path,
+        max_bytes: u64,
+        max_objects: u64,
+        max_parts: u64,
+        require_existing: bool,
+    ) -> io::Result<Self> {
+        Self::open_mode(
+            dir,
+            max_bytes,
+            max_objects,
+            max_parts,
+            if require_existing {
+                OpenMode::Existing
+            } else {
+                OpenMode::CreateOrOpen
+            },
+            StoreFormat::Standard,
+            debt::Policy::LargeAuthority,
         )
     }
 
@@ -332,6 +364,7 @@ impl Store {
         max_parts: u64,
         mode: OpenMode,
         format: StoreFormat,
+        repair_policy: debt::Policy,
     ) -> io::Result<Self> {
         for name in [
             "index.db",
@@ -423,8 +456,14 @@ impl Store {
                     ),
                 };
                 let tx = db.begin_read().map_err(Error::other)?;
-                member::read(&tx)?;
-                debt::audit(&tx)?;
+                let member = member::read(&tx)?;
+                if repair_policy == debt::Policy::LargeAuthority && member.is_some() {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "large repair authority cannot use an owner volume",
+                    ));
+                }
+                debt::audit(&tx, repair_policy)?;
                 let usage = tx.open_table(USAGE).map_err(Error::other)?;
                 let (actions, action_bytes) = action_usage(&usage)?;
                 let count = match tx.open_table(ACTIONS) {
@@ -467,6 +506,7 @@ impl Store {
         };
         Ok(Self {
             format,
+            repair_policy,
             db: Arc::new(db),
             uncertain: false,
             on_commit_failure: None,
