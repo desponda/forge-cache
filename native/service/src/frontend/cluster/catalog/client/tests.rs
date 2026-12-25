@@ -1,0 +1,500 @@
+use super::*;
+
+const CLUSTER: u64 = 0x101;
+const VOTERS: [u64; 3] = [0x203, 0x201, 0x202];
+const REVISION: i64 = 39;
+
+fn header(member: u64) -> Header {
+    Header {
+        cluster: CLUSTER,
+        member,
+        revision: REVISION,
+        term: 8,
+    }
+}
+
+fn txn() -> Txn {
+    Txn {
+        conditions: vec![Compare::missing(b"new")],
+        ops: vec![
+            Op::get(b"first"),
+            Op::put(b"new".to_vec(), b"payload".to_vec()),
+            Op::get(b"empty-value"),
+            Op::get(b"absent"),
+        ],
+    }
+}
+
+fn entry(key: &[u8], value: &[u8]) -> Entry {
+    Entry {
+        key: key.to_vec(),
+        created: 11,
+        revision: 29,
+        version: 2,
+        value: value.to_vec(),
+        lease: 0,
+    }
+}
+
+fn read(row: Option<Entry>) -> Reply {
+    Reply {
+        op: Some(ResponseOp::Read(Read {
+            count: i64::from(row.is_some()),
+            rows: row.into_iter().collect(),
+            more: false,
+        })),
+    }
+}
+
+fn written() -> Reply {
+    Reply {
+        op: Some(ResponseOp::Written(Written {})),
+    }
+}
+
+fn success() -> TxnReply {
+    TxnReply {
+        header: Some(header(VOTERS[0])),
+        applied: true,
+        responses: vec![
+            read(Some(entry(b"first", b"value"))),
+            written(),
+            read(Some(entry(b"empty-value", b""))),
+            read(None),
+        ],
+    }
+}
+
+fn first_read(reply: &mut TxnReply) -> &mut Read {
+    let Some(ResponseOp::Read(read)) = &mut reply.responses[0].op else {
+        panic!("expected a read fixture");
+    };
+    read
+}
+
+#[test]
+fn validate_preserves_position_and_distinguishes_empty_values_from_misses() {
+    let rows = validate(CLUSTER, VOTERS[0], &txn(), success())
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows.len(), 4);
+    let first = rows[0].as_ref().unwrap();
+    assert_eq!(
+        (first.key.as_slice(), first.value.as_slice()),
+        (b"first".as_slice(), b"value".as_slice())
+    );
+    assert_eq!(
+        (first.created, first.revision, first.version, first.lease),
+        (11, 29, 2, 0)
+    );
+    assert!(rows[1].is_none());
+    let empty = rows[2].as_ref().unwrap();
+    assert_eq!(empty.key, b"empty-value");
+    assert!(empty.value.is_empty());
+    assert!(rows[3].is_none());
+}
+
+#[test]
+fn validate_distinguishes_failed_conditions_from_malformed_replies() {
+    let request = txn();
+    let mut rejected = success();
+    rejected.applied = false;
+    rejected.responses.clear();
+    assert!(
+        validate(CLUSTER, VOTERS[0], &request, rejected.clone())
+            .unwrap()
+            .is_none()
+    );
+    rejected.responses.push(written());
+    assert_eq!(
+        validate(CLUSTER, VOTERS[0], &request, rejected)
+            .unwrap_err()
+            .code(),
+        Code::DataLoss
+    );
+}
+
+#[test]
+fn validate_checks_quorum_identity_revision_and_term_even_on_failed_conditions() {
+    let request = txn();
+    let expected = header(VOTERS[0]);
+    let bad_headers = [
+        Header {
+            cluster: CLUSTER + 1,
+            ..expected
+        },
+        Header {
+            member: VOTERS[1],
+            ..expected
+        },
+        Header {
+            revision: 0,
+            ..expected
+        },
+        Header {
+            revision: -1,
+            ..expected
+        },
+        Header {
+            term: 0,
+            ..expected
+        },
+    ];
+    for applied in [true, false] {
+        let mut missing = success();
+        missing.header = None;
+        missing.applied = applied;
+        if !applied {
+            missing.responses.clear();
+        }
+        assert_eq!(
+            validate(CLUSTER, VOTERS[0], &request, missing)
+                .unwrap_err()
+                .code(),
+            Code::DataLoss
+        );
+        for observed in &bad_headers {
+            let mut reply = success();
+            reply.header = Some(observed.clone());
+            reply.applied = applied;
+            if !applied {
+                reply.responses.clear();
+            }
+            assert_eq!(
+                validate(CLUSTER, VOTERS[0], &request, reply)
+                    .unwrap_err()
+                    .code(),
+                Code::FailedPrecondition
+            );
+        }
+    }
+}
+
+#[test]
+fn validate_rejects_reordered_truncated_and_wrong_kind_results() {
+    let request = txn();
+    let cases: [fn(&mut Vec<Reply>); 6] = [
+        |rows| {
+            rows.pop();
+        },
+        |rows| rows.push(read(None)),
+        |rows| rows.swap(0, 2),
+        |rows| rows.swap(0, 1),
+        |rows| rows[0].op = None,
+        |rows| rows[1] = read(None),
+    ];
+    for corrupt in cases {
+        let mut reply = success();
+        corrupt(&mut reply.responses);
+        assert_eq!(
+            validate(CLUSTER, VOTERS[0], &request, reply)
+                .unwrap_err()
+                .code(),
+            Code::DataLoss
+        );
+    }
+}
+
+#[test]
+fn validate_rejects_range_pagination_duplicates_and_missing_count() {
+    let request = txn();
+    let corruptions: [fn(&mut Read); 5] = [
+        |read| read.more = true,
+        |read| {
+            read.rows.push(read.rows[0].clone());
+            read.count = 2;
+        },
+        |read| read.count = -1,
+        |read| read.count = 0,
+        |read| read.rows.clear(),
+    ];
+    for corrupt in corruptions {
+        let mut reply = success();
+        corrupt(first_read(&mut reply));
+        assert_eq!(
+            validate(CLUSTER, VOTERS[0], &request, reply)
+                .unwrap_err()
+                .code(),
+            Code::DataLoss
+        );
+    }
+}
+
+#[test]
+fn validate_rejects_wrong_key_lease_and_impossible_entry_revisions() {
+    let request = txn();
+    let corruptions: [fn(&mut Entry); 7] = [
+        |row| row.key = b"other".to_vec(),
+        |row| row.created = 0,
+        |row| row.revision = row.created - 1,
+        |row| row.revision = REVISION + 1,
+        |row| row.version = 0,
+        |row| row.lease = 1,
+        |row| row.lease = -1,
+    ];
+    for corrupt in corruptions {
+        let mut reply = success();
+        corrupt(&mut first_read(&mut reply).rows[0]);
+        assert_eq!(
+            validate(CLUSTER, VOTERS[0], &request, reply)
+                .unwrap_err()
+                .code(),
+            Code::DataLoss
+        );
+    }
+}
+
+fn member_list() -> Members {
+    Members {
+        header: Some(header(VOTERS[0])),
+        members: VOTERS
+            .into_iter()
+            .map(|id| Member { id, learner: false })
+            .collect(),
+    }
+}
+
+#[test]
+fn membership_keeps_the_reporter_and_canonicalizes_the_voter_set() {
+    let expected = (CLUSTER, VOTERS[0], [0x201, 0x202, 0x203]);
+    let mut observed = member_list();
+    assert_eq!(membership(observed.clone()).unwrap(), expected);
+    observed.members.rotate_left(1);
+    assert_eq!(membership(observed).unwrap(), expected);
+}
+
+#[test]
+fn membership_rejects_learners_bad_identity_and_non_three_voter_sets() {
+    let corruptions: [fn(&mut Members); 9] = [
+        |members| members.header = None,
+        |members| members.header.as_mut().unwrap().cluster = 0,
+        |members| members.header.as_mut().unwrap().member = 0,
+        |members| members.header.as_mut().unwrap().member = 0xfff,
+        |members| members.members[1].learner = true,
+        |members| members.members[1].id = 0,
+        |members| members.members[1].id = VOTERS[2],
+        |members| {
+            members.members.pop();
+        },
+        |members| {
+            members.members.push(Member {
+                id: 0xfff,
+                learner: false,
+            })
+        },
+    ];
+    for corrupt in corruptions {
+        let mut reply = member_list();
+        corrupt(&mut reply);
+        assert_eq!(membership(reply).unwrap_err().code(), Code::DataLoss);
+    }
+}
+
+// Exercise the real Channel and unary codec over bounded in-memory HTTP/2.
+// There are no listening sockets, external services, or timing races.
+mod transport {
+    use super::*;
+    use hyper::{Request, Response};
+    use hyper_util::rt::TokioIo;
+    use std::{
+        convert::Infallible,
+        future::{Future, Ready, ready},
+        io,
+        pin::Pin,
+        sync::{Arc, Mutex},
+        task::{Context, Poll},
+    };
+    use tokio::{io::duplex, task::JoinSet};
+    use tokio_stream::StreamExt;
+    use tonic::{
+        body::Body,
+        server::{NamedService, UnaryService},
+        transport::{Endpoint, Server},
+    };
+    use tower::{Service, service_fn};
+
+    #[derive(Clone, Default)]
+    struct Observations(Arc<Mutex<Vec<Txn>>>);
+
+    impl Observations {
+        fn count(&self) -> usize {
+            self.0.lock().unwrap().len()
+        }
+
+        fn first_bytes(&self) -> Vec<u8> {
+            self.0.lock().unwrap()[0].encode_to_vec()
+        }
+    }
+
+    #[derive(Clone)]
+    struct Peer {
+        member: u64,
+        reject: Option<Code>,
+        observed: Observations,
+    }
+
+    impl NamedService for Peer {
+        const NAME: &'static str = "etcdserverpb.KV";
+    }
+
+    impl Service<Request<Body>> for Peer {
+        type Response = Response<Body>;
+        type Error = Infallible;
+        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Infallible>> + Send>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: Request<Body>) -> Self::Future {
+            let peer = self.clone();
+            Box::pin(async move {
+                assert_eq!(req.uri().path(), "/etcdserverpb.KV/Txn");
+                let mut grpc = tonic::server::Grpc::new(ProstCodec::default());
+                Ok(grpc.unary(peer, req).await)
+            })
+        }
+    }
+
+    impl UnaryService<Txn> for Peer {
+        type Response = TxnReply;
+        type Future = Ready<Result<tonic::Response<TxnReply>, Status>>;
+
+        fn call(&mut self, request: tonic::Request<Txn>) -> Self::Future {
+            assert_eq!(request.metadata().get("grpc-timeout").unwrap(), "1800000u");
+            let request = request.into_inner();
+            let mut observed = self.observed.0.lock().unwrap();
+            assert!(observed.len() < 4, "unexpected repeated transaction");
+            observed.push(request.clone());
+            if let Some(code) = self.reject {
+                return ready(Err(Status::new(code, "scripted response after receipt")));
+            }
+            let responses = request
+                .ops
+                .iter()
+                .map(|op| match &op.op {
+                    Some(RequestOp::Get(get)) => read(Some(entry(&get.key, b"verified response"))),
+                    Some(RequestOp::Put(_)) => written(),
+                    None => panic!("malformed fixture request"),
+                })
+                .collect();
+            ready(Ok(tonic::Response::new(TxnReply {
+                header: Some(header(self.member)),
+                applied: true,
+                responses,
+            })))
+        }
+    }
+
+    struct Fixture {
+        client: Client,
+        observed: [Observations; 3],
+        _servers: JoinSet<Result<(), tonic::transport::Error>>,
+    }
+
+    impl Fixture {
+        fn new(status: [Option<Code>; 3]) -> Self {
+            let mut servers = JoinSet::new();
+            let observed: [Observations; 3] = std::array::from_fn(|_| Observations::default());
+            let channels = std::array::from_fn(|index| {
+                let peer = Peer {
+                    member: VOTERS[index],
+                    reject: status[index],
+                    observed: observed[index].clone(),
+                };
+                let (client, server) = duplex(16 << 10);
+                let incoming =
+                    tokio_stream::once(Ok::<_, io::Error>(server)).chain(tokio_stream::pending());
+                servers.spawn(async move {
+                    Server::builder()
+                        .add_service(peer)
+                        .serve_with_incoming(incoming)
+                        .await
+                });
+
+                let stream = Mutex::new(Some(client));
+                Endpoint::from_static("http://metadata.test").connect_with_connector_lazy(
+                    service_fn(move |_| {
+                        ready(
+                            stream
+                                .lock()
+                                .unwrap()
+                                .take()
+                                .map(TokioIo::new)
+                                .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected)),
+                        )
+                    }),
+                )
+            });
+            Self {
+                client: Client {
+                    channels,
+                    active: AtomicUsize::new(0),
+                    slots: Semaphore::new(4),
+                    cluster: CLUSTER,
+                    voters: VOTERS,
+                },
+                observed,
+                _servers: servers,
+            }
+        }
+
+        fn counts(&self) -> [usize; 3] {
+            std::array::from_fn(|i| self.observed[i].count())
+        }
+    }
+
+    #[tokio::test]
+    async fn ambiguous_mutation_error_does_not_retry_another_voter() {
+        for code in [Code::Unavailable, Code::DeadlineExceeded] {
+            let fixture = Fixture::new([Some(code), None, None]);
+            let request = txn();
+            let expected = request.encode_to_vec();
+            assert_eq!(
+                fixture.client.transact(request).await.unwrap_err().code(),
+                Code::Unavailable
+            );
+            assert_eq!(fixture.counts(), [1, 0, 0]);
+            assert_eq!(fixture.observed[0].first_bytes(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn read_retries_only_unavailable_and_selects_the_successful_voter() {
+        let request = Txn {
+            conditions: vec![],
+            ops: vec![Op::get(b"first")],
+        };
+        let fixture = Fixture::new([Some(Code::Unavailable), None, None]);
+        let rows = fixture
+            .client
+            .transact(request.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows[0].as_ref().unwrap().value, b"verified response");
+        assert_eq!(fixture.counts(), [1, 1, 0]);
+        assert_eq!(fixture.observed[0].first_bytes(), request.encode_to_vec());
+        assert_eq!(fixture.observed[1].first_bytes(), request.encode_to_vec());
+        fixture.client.transact(txn()).await.unwrap().unwrap();
+        assert_eq!(fixture.counts(), [1, 2, 0]);
+
+        for (input, expected) in [
+            (Code::ResourceExhausted, Code::ResourceExhausted),
+            (Code::InvalidArgument, Code::DataLoss),
+            (Code::Unimplemented, Code::DataLoss),
+        ] {
+            let fixture = Fixture::new([Some(input), None, None]);
+            assert_eq!(
+                fixture
+                    .client
+                    .transact(request.clone())
+                    .await
+                    .unwrap_err()
+                    .code(),
+                expected
+            );
+            assert_eq!(fixture.counts(), [1, 0, 0]);
+        }
+    }
+}
