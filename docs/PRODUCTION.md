@@ -12,7 +12,7 @@ With [owner-local checks](decisions/0011-owner-verification.md#automatic-repair)
 
 Exercise [foreground repair](REJOIN_PRESSURE.md) with two and three occupied router slots. Record transfer deferrals, oldest pending age, write p99, verified throughput, outstanding bytes and physical device writes while owners rejoin. A finite run draining after traffic stops cannot establish a sustained recovery rate.
 
-For [repair completion](decisions/0013-repair-completion.md), test interrupted commits, queue saturation, stalled members and actual disk writes. Count completed obligations only after the index commit. Measure delay to recover usable backlog capacity under sustained churn.
+For [repair completion](decisions/0013-repair-completion.md), test interrupted commits, queue saturation, stalled members and actual disk writes. Count completed obligations only after the index commit. Measure delay to recover usable backlog capacity under sustained churn. For a connected stall, record active repair jobs, per-group debt age, foreground p99, refusals and process memory while continuously admitting new obligations. Check that a second repair leaves a foreground slot free at admission.
 
 [Edge repair](decisions/0012-edge-repair.md) demonstrates local crash recovery. Two local owner acknowledgements plus a durable local obligation cannot meet the three-host release contract. Require recovery from loss of the metadata host and measured repair throughput under contention.
 
@@ -90,7 +90,7 @@ A [live sweep](RECONCILE.md) observes independent owner revisions. Test concurre
 
 ## Stalled mirror limits
 
-[Connected-owner coverage](VERIFICATION.md#stalled-owner) uses process suspension on loopback. The first timeout and in-flight requests may still miss client deadlines. Measure false timeouts, queue capacity and traffic against slow disks before changing defaults.
+[Connected-owner coverage](VERIFICATION.md#stalled-owner) uses process suspension on loopback. The first timeout and in-flight requests may still miss client deadlines. The [connected repair stall](STALL_COST.md) uses a timed relay and one preseeded page on the same physical host. Qualify sustained repair and foreground availability with controlled storage delay on persistent volumes. Use independent hosts for fault-domain evidence and include router or authority loss, a network partition, and owner rejoin. Reconcile acknowledged bytes and pending obligations after restart. Record per-device bytes and flush latency, per-process memory, queue pressure and false timeouts so recovery speed can be compared with resource cost.
 
 ## Graceful termination
 

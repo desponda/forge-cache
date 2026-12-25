@@ -13,11 +13,11 @@ flowchart TD
 
 ## Static cluster mode
 
-[Repair scheduling](REJOIN_ISOLATION.md) keeps a retry deadline per group. Ready groups lead the next page, while the worker retains the same per-item pacing and one-job limit. A slow active transfer or a page consisting entirely of unavailable groups can still delay unrelated work.
+[Repair scheduling](decisions/0013-repair-completion.md#progress-past-a-connected-stall) uses one paced job in the normal path. After a job runs for 100 ms, the worker can also pace and process work from one ready group on the same page. At most two repairs run at once, in different groups. A page with no eligible second group or spare transfer capacity waits for the active job.
 
 [Repair admission](decisions/0013-repair-completion.md#foreground-transfer-admission) takes one of four shared transfer slots only when at least two are free. The worker never queues behind uploads. [Mirror counters](MIRROR_METRICS.md) distinguish capacity deferrals from failed attempts.
 
-[Repair recovery](decisions/0013-repair-completion.md) retains only the first verified payload. The worker completes verified obligations from a single page in one immediate transaction. Foreground writes still record obligations before acknowledging.
+[Repair recovery](decisions/0013-repair-completion.md) retains one verified payload per job. The worker retires verified obligations in an immediate transaction at page end. The stall path also commits verified work when it starts and finishes assisting another group. Foreground writes still record obligations before acknowledging.
 
 The authority can [ask trusted owners to verify action dependencies and secondary repair copies](decisions/0011-owner-verification.md) in place. Each successful check covers one exact digest and length for one operation. The authority still owns mutable action state. Data reads and the first healthy repair source continue to verify received bytes. Automatic repair uses a fresh owner check after each write. Explicit maintenance always streams.
 
@@ -118,7 +118,7 @@ The optional [frontend coalescer](RAM_COALESCING.md) shares one verified full re
 
 ## Repair progress and revision lifetime
 
-[Recovery](REPAIR_FAIRNESS.md) defers a transiently unavailable group within a page and rotates the first row on each sweep. This preserves one active job, the transfer budget and the original scan boundary. [Inventory pins](CAPACITY.md) expire at a fixed deadline even without a continuation. [Growth and replacement](MAINTENANCE_FENCES.md) release placement and store locks before writing reports.
+[Recovery](REPAIR_FAIRNESS.md) defers a transiently unavailable group within a page and rotates the first row on each sweep. The original scan boundary stays fixed when a stalled page runs work out of order. [Inventory pins](CAPACITY.md) expire at a fixed deadline even without a continuation. [Growth and replacement](MAINTENANCE_FENCES.md) release placement and store locks before writing reports.
 
 ## Native verification boundary
 

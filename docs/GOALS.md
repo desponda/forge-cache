@@ -10,7 +10,7 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 [Foreground repair](REJOIN_PRESSURE.md) cleared all 96 obligations during two paced uploads in each of six local runs. Median paired foreground p99 increased by 4.6 ms. Measure sustained backlog and per-device bandwidth on persistent volumes. Three or more continuously occupied slots can still prevent progress.
 
-[Repair isolation](REJOIN_ISOLATION.md) exercises two groups losing one member each and returning separately. Measure persistent-volume recovery under sustained foreground writes and delays during active transfers next.
+[Repair isolation](REJOIN_ISOLATION.md) covers separately returning groups. In the [connected-stall trials](STALL_COST.md#six-local-pairs-before-the-final-helper-refinement), the unrelated group showed a committed repair before release in all six development-candidate runs. Rerun on the final scheduler, then measure repair and foreground latency under sustained load on persistent storage. Establish independent-host recovery once membership fencing and remote routing support it.
 
 [Shared replica preparation](REPLICA_LOAD.md) reduced median full stopped growth time by about 28% on ARM64 tmpfs. Measure persistent disks and foreground latency during live prefill before increasing transfer concurrency.
 
@@ -44,7 +44,7 @@ Rust fixtures exercise the wire contract, process loss, inventory deadlines and 
 
 [Shared fills](RAM_LOAD.md) reduced duplicate owner calls and [early fallback](READ_FALLBACK.md) reduced the wait on a stopped primary in local trials. Next measure sustained foreground contention and concurrent cancellations on persistent volumes.
 
-[Overlapping restarts](STAGGER.md) preserved acknowledged data across four local groups. [Repair deferral](REPAIR_FAIRNESS.md) reduced cross-group delay. Next measure slow connected replicas, rejoin time with sustained arrivals and [startup cost](RESTART_COST.md) on persistent storage.
+[Overlapping restarts](STAGGER.md) preserved acknowledged data across four local groups. [Repair deferral](REPAIR_FAIRNESS.md) reduced cross-group delay. Next measure stalls and rejoin with sustained arrivals and [startup cost](RESTART_COST.md) on persistent storage.
 
 [Offline batching](RECLAIM_BATCH.md) reduced audit work in two Linux pairs per profile. [Pinned inventory](ALLOCATION_LOAD.md) increased observed index allocation during churn. Next measure restart cost and cursor lifetime during sustained growth, including clean shutdown, abrupt process loss and one unavailable owner. Verify every acknowledged digest after repair with [live scrub](SCRUB.md).
 

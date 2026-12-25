@@ -1,6 +1,6 @@
 # Repair fairness across shard groups
 
-Current workers commit verified completions at page end. Earlier measurements below used individual transactions. A slow job on the same page can delay visible completion. The ordering and deferral policy is unchanged.
+The offline-peer comparison below used individual completion transactions. The current worker normally retires verified work at page end. When a connected repair stalls, a ready second group on the same page can make and commit progress independently. See the [connected-stall workload](STALL_COST.md) for the separate timing evidence.
 
 Run from a clean checkout on Linux with Node 24 and the locked dependencies.
 
@@ -28,7 +28,7 @@ The first peer of group 0 is absent, so a failed job can make at most one owner 
 
 After a transient peer failure, the worker keeps the 100 ms backoff and defers the same group for the rest of the 16-row page. It advances to the original highest key and rotates the first candidate each sweep. Every row leads within 16 sweeps of a stable page. A rejoined member may wait an extra sweep. Changing page contents preclude a per-key deadline.
 
-This single-host workload uses stopped processes and quiesced clients. Connected stalls, continuously replenished debt, persistent device contention and independent host failures need separate trials.
+This single-host workload uses stopped processes and quiesced clients. The connected-stall comparison also uses a fixed backlog on one host. Continuously replenished debt, persistent device contention and independent host failures remain open.
 
 ## Linux comparison
 
