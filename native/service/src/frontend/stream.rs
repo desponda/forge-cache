@@ -109,9 +109,9 @@ impl Frontend {
         // Keep queued request bytes independent of the response transfer slot.
         let channel = self.request_channel(&self.read_bodies, "owner read queue full")?;
         let mut client = ByteStreamClient::new(channel).max_decoding_message_size(FRAME + 16);
-        Ok(forward_until(client.read(request), deadline)
-            .await?
-            .into_inner())
+        let open =
+            async { super::completion::body(client.read(request).await?).map(Response::new) };
+        Ok(forward_until(open, deadline).await?.into_inner())
     }
 }
 

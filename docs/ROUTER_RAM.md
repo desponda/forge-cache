@@ -28,12 +28,16 @@ A successful full ByteStream read or a verified item in BatchReadBlobs
 can supply later batch, full and ranged reads. Only the default instance,
 SHA-256 digest and matching length are eligible. A miss on a partial
 range follows the ordinary proof path. Incomplete data, bad digests and
-failed reads never count towards admission. Valid fallback replicas can
-supply a fill. Writes do not populate RAM.
+failed reads never count towards admission. An owner must return exactly
+one successful terminal gRPC status. A batch also requires exactly one
+response message. Valid fallback replicas can supply a fill. Writes do
+not populate RAM.
 
-The router checks the request and selects a routing view first. A quorum
-router must still confirm publication. Missing receipts and unavailable
-quorum remain visible even for warm data. A following edge that must
+The router validates the request and selects a routing view before
+looking in RAM. A quorum router must still confirm publication. Missing
+receipts and unavailable quorum remain visible even for warm data.
+A ByteStream read of the canonical empty object on a quorum router needs
+neither a catalog receipt nor a RAM entry. A following edge that must
 delegate to the authority uses the authority's normal read behavior.
 FindMissingBlobs, upload status, action validation, repair and migration
 still use the authoritative paths. A hit cannot prove that any replica

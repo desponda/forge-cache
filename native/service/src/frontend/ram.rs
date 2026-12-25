@@ -369,6 +369,7 @@ impl Cache {
                 return Err(Status::deadline_exceeded("read timed out"));
             }
         }
+        super::completion::finish(&mut input).await?;
         if bytes.len() != size || <[u8; 32]>::from(hash.finalize()) != range.key {
             return Err(Status::data_loss("owner blob failed verification"));
         }

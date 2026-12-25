@@ -1,6 +1,7 @@
 //! Trusted loopback transport for single-upstream frontends and cluster routers.
 mod batch;
 pub(super) mod cluster;
+mod completion;
 mod metrics_http;
 mod owner;
 mod ram;
