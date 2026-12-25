@@ -4,8 +4,9 @@
 //!
 //! Four policy/transport combinations preserve the deciding read before
 //! pressure. Mixed batches check every per-item reply and exact live counters.
-//! Separate fixtures cover action charges, two frontends, and a failed victim
-//! verification with independently observed segment bytes and process exit.
+//! Separate fixtures cover action charges, two frontends in each singleton
+//! read sharing mode, and a failed victim verification with independently
+//! observed segment bytes and process exit.
 
 #[path = "telemetry/http.rs"]
 #[allow(dead_code)]
@@ -73,11 +74,12 @@ async fn start(root: &TestRoot, command: Command, metrics: bool) -> (Service, Cl
     (service, client)
 }
 
-fn frontend(owner: &Service) -> Command {
+fn frontend(owner: &Service, share_reads: bool) -> Command {
     // Frontends take an upstream owner port and an ephemeral listen port.
     let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
     command
         .env_clear()
+        .env("FORGE_SHARE_READS", if share_reads { "1" } else { "0" })
         .args(["frontend", &owner.ready.address.port().to_string(), "0"]);
     command
 }

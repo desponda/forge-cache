@@ -190,7 +190,16 @@ async fn action_result_bytes_and_dependency_pins_survive_restart() {
 }
 
 #[tokio::test]
-async fn a_read_through_one_frontend_protects_the_blob_from_the_other() {
+async fn a_frontend_read_protects_a_blob_with_singleton_sharing() {
+    a_read_through_one_frontend_protects_the_blob_from_the_other(true).await;
+}
+
+#[tokio::test]
+async fn a_frontend_read_protects_a_blob_without_singleton_sharing() {
+    a_read_through_one_frontend_protects_the_blob_from_the_other(false).await;
+}
+
+async fn a_read_through_one_frontend_protects_the_blob_from_the_other(share_reads: bool) {
     let root = TestRoot::new().unwrap();
     let dir = root.store("frontend").unwrap();
     let [a, b, c, _, _] = blobs();
@@ -200,8 +209,8 @@ async fn a_read_through_one_frontend_protects_the_blob_from_the_other() {
         false,
     )
     .await;
-    let (left, left_client) = start(&root, frontend(&owner), false).await;
-    let (right, right_client) = start(&root, frontend(&owner), false).await;
+    let (left, left_client) = start(&root, frontend(&owner, share_reads), false).await;
+    let (right, right_client) = start(&root, frontend(&owner, share_reads), false).await;
     left_client.put(&[&a, &b]).await.unwrap();
     right_client.verify(&[&a], &[]).await.unwrap();
     left_client.put(&[&c]).await.unwrap();
