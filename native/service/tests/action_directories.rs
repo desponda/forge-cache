@@ -2,6 +2,8 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
+#[path = "action_directories/eviction.rs"]
+mod eviction;
 #[allow(dead_code)]
 #[path = "../examples/forge-verify/operator/rpc.rs"]
 mod rpc;
