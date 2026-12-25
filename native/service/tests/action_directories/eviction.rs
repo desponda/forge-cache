@@ -116,7 +116,17 @@ async fn evict(kind: Victim) {
     let action_bytes: usize = actions
         .iter()
         .filter(|a| a.invalidated)
-        .map(|a| a.result.encoded_len())
+        .map(|a| {
+            // Tree v1 adds a 20-byte header and six distinct 40-byte
+            // dependencies: descriptor, manifest, leaf, file and two logs.
+            // The second path to the same leaf adds no stored edge.
+            let metadata = if a.result.output_directories.is_empty() {
+                0
+            } else {
+                20 + 6 * 40
+            };
+            a.result.encoded_len() + metadata
+        })
         .sum();
     let blobs: Vec<_> = corpus
         .blobs()

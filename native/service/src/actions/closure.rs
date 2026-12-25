@@ -1,0 +1,182 @@
+//! An action is visible only with its entire transitive CAS closure. Resolve
+//! embedded directories once per distinct Tree, including logs and files at
+//! the top level. The caller owns the storage or routing guard throughout.
+use super::{ActionResult, dependencies, missing, validate_result};
+use crate::{
+    ITEMS,
+    action_record::{self, Edge},
+    parse, tree,
+};
+use prost::Message as _;
+use std::collections::{BTreeMap, HashSet};
+use tonic::Status;
+
+const MAX_TREE_BYTES: u64 = 1 << 20;
+const MAX_DESCRIPTORS: usize = 32;
+const LOGICAL_LIMIT: u64 = 64 << 20;
+
+#[derive(Debug, Default)]
+struct Descriptor {
+    occurrences: usize,
+    ordered: bool,
+    root: Option<Edge>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Closure {
+    trees: BTreeMap<Edge, Descriptor>,
+    edges: HashSet<Edge>,
+    bytes_left: u64,
+    entries_left: usize,
+}
+
+fn oversized() -> Status {
+    Status::resource_exhausted("directory result exceeds closure limits")
+}
+
+fn inconsistent() -> Status {
+    Status::data_loss("invalid stored action closure")
+}
+
+impl Closure {
+    pub(crate) fn new(result: &ActionResult) -> Result<Self, Status> {
+        let edges = dependencies(result)?;
+        let mut plan = Self {
+            trees: BTreeMap::new(),
+            bytes_left: LOGICAL_LIMIT - edges.iter().map(|&(_, size)| size).sum::<u64>(),
+            edges,
+            entries_left: ITEMS,
+        };
+        let mut remaining = MAX_TREE_BYTES;
+        for output in &result.output_directories {
+            let edge = parse(output.tree_digest.as_ref().ok_or_else(missing)?)?;
+            let item = plan.trees.entry(edge).or_default();
+            if item.occurrences == 0 {
+                remaining = remaining.checked_sub(edge.1).ok_or_else(oversized)?;
+            }
+            item.ordered |= output.is_topologically_sorted;
+            item.occurrences += 1;
+            if let Some(root) = &output.root_directory_digest {
+                let root = parse(root)?;
+                if item.root.replace(root).is_some_and(|old| old != root) {
+                    return Err(Status::invalid_argument("inconsistent Tree roots"));
+                }
+            }
+            if plan.trees.len() > MAX_DESCRIPTORS {
+                return Err(oversized());
+            }
+            plan.add(edge)?;
+        }
+        Ok(plan)
+    }
+
+    fn add(&mut self, edge: Edge) -> Result<(), Status> {
+        if self.edges.insert(edge) {
+            self.bytes_left = self.bytes_left.checked_sub(edge.1).ok_or_else(oversized)?;
+            if self.edges.len() > action_record::MAX_EDGES {
+                return Err(oversized());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn descriptors(&self) -> Vec<Edge> {
+        self.trees.keys().copied().collect()
+    }
+
+    // The caller fetched and authenticated these exact bytes from the
+    // current placement. Repeated outputs still count each expanded path.
+    pub(crate) fn expand(&mut self, edge: Edge, bytes: &[u8]) -> Result<(), Status> {
+        let descriptor = self.trees.get(&edge).ok_or_else(inconsistent)?;
+        let parsed = tree::parse_tree(bytes, descriptor.ordered)?;
+        if descriptor.root.is_some_and(|root| root != parsed.root) {
+            return Err(Status::invalid_argument("Tree root digest mismatch"));
+        }
+        let count = parsed
+            .entries
+            .checked_mul(descriptor.occurrences)
+            .ok_or_else(oversized)?;
+        self.entries_left = self.entries_left.checked_sub(count).ok_or_else(oversized)?;
+        for file in parsed.files {
+            self.add(file)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_descriptor(&self, edge: Edge) -> bool {
+        self.trees.contains_key(&edge)
+    }
+
+    pub(crate) fn payloads(&self) -> impl Iterator<Item = Edge> + '_ {
+        self.edges
+            .iter()
+            .copied()
+            .filter(|item| !self.trees.contains_key(item))
+    }
+
+    pub(crate) fn encode(&self, result: &ActionResult) -> Result<Vec<u8>, Status> {
+        let bytes = result.encode_to_vec();
+        if self.trees.is_empty() {
+            return Ok(bytes);
+        }
+        action_record::encode_tree(&bytes, &self.edges.iter().copied().collect::<Vec<_>>())
+            .map_err(|_| oversized())
+    }
+
+    pub(crate) fn check(&self, expected: Option<&[Edge]>) -> Result<(), Status> {
+        match expected {
+            None if self.trees.is_empty() => Ok(()),
+            Some(items)
+                if !self.trees.is_empty()
+                    && items.len() == self.edges.len()
+                    && items.iter().all(|item| self.edges.contains(item)) =>
+            {
+                Ok(())
+            }
+            _ => Err(inconsistent()),
+        }
+    }
+}
+
+pub(crate) struct Stored {
+    pub(crate) result: ActionResult,
+    pub(crate) edges: Option<Vec<Edge>>,
+}
+
+impl Stored {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Status> {
+        let (encoded, stored) = action_record::split(bytes).map_err(|_| inconsistent())?;
+        crate::codec::preflight::<ActionResult>(encoded).map_err(|_| inconsistent())?;
+        let result = ActionResult::decode(encoded).map_err(|_| inconsistent())?;
+        validate_result(&result).map_err(|_| inconsistent())?;
+        if result.output_directories.is_empty() != stored.is_none() {
+            return Err(inconsistent());
+        }
+        Ok(Self {
+            result,
+            edges: stored.map(Iterator::collect),
+        })
+    }
+
+    // The store or catalog checked the complete action checksum. Recovery
+    // and eviction use the transactionally bound edges, without unpinned
+    // owner I/O or an additional side index. Reads resolve the graph again.
+    pub(super) fn into_dependencies(self) -> Result<Vec<Edge>, Status> {
+        let Some(edges) = self.edges else {
+            return Ok(dependencies(&self.result)?.into_iter().collect());
+        };
+        let plan = Closure::new(&self.result)?;
+        if !plan
+            .edges
+            .iter()
+            .all(|edge| edges.binary_search(edge).is_ok())
+        {
+            return Err(inconsistent());
+        }
+        edges
+            .iter()
+            .try_fold(LOGICAL_LIMIT, |left, &(_, size)| left.checked_sub(size))
+            .ok_or_else(inconsistent)?;
+        Ok(edges)
+    }
+}

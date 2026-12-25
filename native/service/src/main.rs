@@ -11,6 +11,7 @@ mod actions;
 mod backend;
 mod tree;
 mod tree_budget;
+mod tree_paths;
 use backend::Backend;
 mod bytestream;
 mod codec;

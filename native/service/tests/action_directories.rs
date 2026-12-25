@@ -2,8 +2,12 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
+#[path = "action_directories/cluster.rs"]
+mod cluster;
 #[path = "action_directories/eviction.rs"]
 mod eviction;
+#[path = "action_directories/retention.rs"]
+mod retention;
 #[allow(dead_code)]
 #[path = "../examples/forge-verify/operator/rpc.rs"]
 mod rpc;

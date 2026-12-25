@@ -1,8 +1,10 @@
+mod closure;
 use crate::{Cache, ITEMS, api, parse, scope, storage_error};
 use api::{
     ActionResult, GetActionResultRequest, UpdateActionResultRequest,
     action_cache_server::ActionCache,
 };
+pub(crate) use closure::{Closure, Stored};
 use forge_service::store::{ACTION_LIMIT, OBJECT_LIMIT, Store};
 use prost::Message;
 use std::collections::HashSet;
@@ -18,7 +20,7 @@ fn missing() -> Status {
 
 // Bound the work of checking a hot action even when output references repeat.
 pub(crate) fn dependencies(result: &ActionResult) -> Result<HashSet<([u8; 32], u64)>, Status> {
-    if !result.output_directories.is_empty() || result.output_files.len() > ITEMS {
+    if result.output_files.len() > ITEMS {
         return Err(missing());
     }
     let mut seen = HashSet::new();
@@ -39,8 +41,16 @@ pub(crate) fn dependencies(result: &ActionResult) -> Result<HashSet<([u8; 32], u
     Ok(seen)
 }
 
-fn verify_outputs(store: &Store, result: &ActionResult) -> Result<(), Status> {
-    for (key, size) in dependencies(result)? {
+fn verify_outputs(store: &Store, result: &ActionResult) -> Result<Closure, Status> {
+    let mut plan = Closure::new(result)?;
+    for (key, size) in plan.descriptors() {
+        let bytes = store
+            .get(key, size)
+            .map_err(storage_error)?
+            .ok_or_else(missing)?;
+        plan.expand((key, size), &bytes)?;
+    }
+    for (key, size) in plan.payloads() {
         let present = if size > store.object_limit() as u64 {
             false
         } else if size > OBJECT_LIMIT as u64 {
@@ -53,23 +63,13 @@ fn verify_outputs(store: &Store, result: &ActionResult) -> Result<(), Status> {
             return Err(missing());
         }
     }
-    Ok(())
+    Ok(plan)
 }
 
 pub(crate) fn stored_dependencies(bytes: &[u8]) -> std::io::Result<Vec<([u8; 32], u64)>> {
-    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid stored action");
-    crate::codec::preflight::<ActionResult>(bytes).map_err(|_| invalid())?;
-    let result = ActionResult::decode(bytes).map_err(|_| invalid())?;
-    if !result.stdout_raw.is_empty()
-        || !result.stderr_raw.is_empty()
-        || result.output_files.iter().any(|f| !f.contents.is_empty())
-    {
-        return Err(invalid());
-    }
-    Ok(dependencies(&result)
-        .map_err(|_| invalid())?
-        .into_iter()
-        .collect())
+    Stored::decode(bytes)
+        .and_then(Stored::into_dependencies)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid stored action"))
 }
 
 #[tonic::async_trait]
@@ -89,11 +89,9 @@ impl ActionCache for Cache {
                 .get_action(key, size)
                 .map_err(storage_error)?
                 .ok_or_else(missing)?;
-            crate::codec::preflight::<ActionResult>(&bytes)?;
-            let result = ActionResult::decode(bytes.as_slice())
-                .map_err(|_| Status::data_loss("invalid action result"))?;
-            verify_outputs(&store, &result)?;
-            Ok(result)
+            let stored = Stored::decode(&bytes)?;
+            verify_outputs(&store, &stored.result)?.check(stored.edges.as_deref())?;
+            Ok(stored.result)
         })
         .await
     }
@@ -110,17 +108,17 @@ impl ActionCache for Cache {
             .ok_or_else(|| Status::invalid_argument("missing action result"))?;
         validate_result(&result)?;
         self.run(move |store| {
-            let bytes = result.encode_to_vec();
             let mut db = store
                 .write()
                 .map_err(|_| Status::internal("store unavailable"))?;
-            verify_outputs(&db, &result).map_err(|error| {
+            let closure = verify_outputs(&db, &result).map_err(|error| {
                 if error.code() == tonic::Code::NotFound {
                     Status::failed_precondition("missing or unsupported action output")
                 } else {
                     error
                 }
             })?;
+            let bytes = closure.encode(&result)?;
             db.put_action(key, size, &bytes).map_err(storage_error)?;
             Ok(result)
         })
@@ -129,11 +127,7 @@ impl ActionCache for Cache {
 }
 
 pub(crate) fn validate_result(result: &ActionResult) -> Result<(), Status> {
-    if !result.output_directories.is_empty() {
-        return Err(Status::unimplemented(
-            "directory output verification unavailable",
-        ));
-    }
+    crate::tree_paths::validate(result)?;
     if result.encoded_len() > ACTION_LIMIT || result.output_files.len() > ITEMS {
         return Err(Status::resource_exhausted("action result exceeds limits"));
     }
