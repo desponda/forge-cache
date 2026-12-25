@@ -12,6 +12,8 @@ On Linux run `cargo test --locked --offline --manifest-path native/Cargo.toml --
 
 Run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test edge_lifecycle --test edge_outage --test edge_pinning --example edge-load` on Linux. Verify the [startup and growth sequence](EDGE.md), then run [fixed-client comparisons](EDGE_LOAD.md) with equal client counts.
 
+Run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --test replica_admission` on Linux. Compare all three reopened stores with ordinary admissions, including partial capacity failure and retry. Measure [replica writes](REPLICA_LOAD.md) separately from end-to-end growth.
+
 Run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --test growth_dependencies --example growth-actions --bin forge-service` on Linux before the [paired cutover benchmark](GROWTH_ACTIONS.md). Exercise `--wide` to cross 4,096 dependencies and `--full` for larger payloads. Confirm all three destinations, action bytes and report totals.
 
 ## Parallel mirrors

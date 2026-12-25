@@ -37,3 +37,11 @@ An optional prefill mode lets the remaining owners supply verified data during a
 Flush the pending verified batch before continuing. A deferred page at the 1,024-page cap uses the maximum possible exclusive cursor to encode the end of this member. Resume at the start of the next member, including a possible all-zero first digest. Forget the cursor at the end of the last member. Rewinding a failed source at the cap could starve every later source. The checksummed cursor remains advisory. The per-invocation failure allowance resets when the next command starts.
 
 Logical copy counts include only successful reads. One failed read per deferred source may add up to 16 MiB of partial network input before the next source and consumes a rate slot. Prefill never publishes membership, promises a complete snapshot or deletes old data.
+
+### Replica preparation
+
+Both live prefill and stopped growth already have the complete immutable input in memory. Compute its digest, CDC boundaries and chunk hashes once per input position, then borrow these results across the three sequential admissions. Keep ordinary single-store writes lazy. Parallel writers would also overlap syncs but would retain three transactions and repeat the CPU work.
+
+The prepared list stores hashes and borrowed slices, never another payload copy. A 16 MiB singleton needs at most 1,024 descriptors given the 16 KiB minimum nonterminal chunk. For 128 objects totaling 3 MiB the bound is 192 full minimum chunks plus up to 128 tails. Vector capacity and allocator overhead are additional. Nothing is persisted for reuse on a later attempt.
+
+Reject malformed input before touching any destination. Existing objects and reused chunks still require each local store's own checks. Each destination commits independently. On a capacity or storage failure, leave membership unchanged. Reopen after an uncertain commit. Resume a bound prefill stage against the contents of all three stores. Ordinary stopped growth requires fresh destination directories. The final scan and membership publication rules are unchanged.
