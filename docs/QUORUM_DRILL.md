@@ -232,6 +232,30 @@ networks per phase describe this single-host correctness run. Qualify
 physical-device costs, independent host failures and power-loss behavior
 separately.
 
+### Retry ordering and metrics fixtures
+
+The [Linux test filters](VERIFICATION.md#quorum-router-metrics-and-repair-retries)
+exercise two real routers with scripted loopback catalog and owner peers.
+The repair meter uses one 64 KiB object and releases three sweeps per
+router. It holds the next page request from each router while counting
+the completed attempts. Each case allows at most four healthy owner
+payloads and 262,144 payload bytes across both routers. It requires an
+actual transport refusal, zero repair writes, and no ticket retirement.
+
+| `catalog_presence` test filter | Baseline `2d2c162` | Candidate `9de4a03` |
+| --- | --- | --- |
+| `repair_meter::unavailable_catalog_repair_bounds_duplicate_source_downloads` | 12 healthy payloads, 786,432 bytes | Passed the four-payload and byte limits |
+| `repair_meter::slots::unavailable_middle_preserves_the_ticket_without_wasted_reads` | 6 healthy payloads, 393,216 bytes | Passed the four-payload and byte limits |
+| `repair_meter::slots::unavailable_first_preserves_the_ticket_without_wasted_reads` | Passed | Passed |
+| `metrics::quorum_metrics_show_only_the_committed_group_prefix_without_catalog_rpc` | Router refused `FORGE_INVENTORY_PORT` at startup | Passed |
+
+The saved ARM64 Linux runs recorded 8 of 11 integration tests passing
+on the baseline and 11 of 11 on the candidate. The successful retry
+fixtures report a pass without printing exact payload counts. The
+results demonstrate bounded retry traffic for the single-ticket fixture.
+Sustained contention, recovery timing and physical network costs require
+separate trials.
+
 ## Limits and failure diagnosis
 
 The controller budgets 180 seconds for the normal run and 270 seconds
