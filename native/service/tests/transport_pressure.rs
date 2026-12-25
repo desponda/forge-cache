@@ -114,7 +114,11 @@ impl Seed {
 
         let (status, data) = complete(probe, BATCH, self.batch()).await;
         assert_eq!(status, Code::Ok);
-        let read = api::BatchReadBlobsResponse::decode(message(&data)).unwrap();
+        self.assert_readback(&data);
+    }
+
+    fn assert_readback(&self, data: &[u8]) {
+        let read = api::BatchReadBlobsResponse::decode(message(data)).unwrap();
         let [reply] = read.responses.as_slice() else {
             panic!("expected one exact readback");
         };
@@ -156,7 +160,10 @@ fn status(headers: &hyper::HeaderMap) -> Option<Code> {
 
 async fn complete(session: &mut Session, path: &str, data: Bytes) -> (Code, Vec<u8>) {
     let mut pending = session.request(path, data, false).await;
-    let reply = pending.headers(path).await;
+    collect(pending.headers(path).await).await
+}
+
+async fn collect(reply: Response<Incoming>) -> (Code, Vec<u8>) {
     timeout(EVENT, async {
         let mut code = status(reply.headers());
         let mut body = reply.into_body();
@@ -182,6 +189,61 @@ async fn complete(session: &mut Session, path: &str, data: Bytes) -> (Code, Vec<
     })
     .await
     .expect("probe body and trailers deadline")
+}
+
+async fn final_byte_recovery(service: &Running, seed: &Seed) {
+    let address = service.address();
+    let mut probe = Session::open(address, false).await;
+    // Measure the framed length from an independently validated read so the
+    // pressure window does not depend on optional protobuf field encodings.
+    let (code, expected) = complete(&mut probe, BATCH, seed.batch()).await;
+    assert_eq!(code, Code::Ok);
+    seed.assert_readback(&expected);
+    let prefix = expected.len() - 1;
+    recovered(&mut probe, MISSING, Code::Ok).await;
+
+    let mut blocked = Blocked::open(address).await;
+    for _ in 0..SLOTS - 1 {
+        blocked.enqueue(seed.batch()).await;
+    }
+    let mut sliced = Session::with_window(address, Some(prefix.try_into().unwrap())).await;
+    let reply = sliced
+        .request(BATCH, seed.batch(), false)
+        .await
+        .headers("one-byte-short response")
+        .await;
+    assert_eq!(status(reply.headers()), None);
+    sliced
+        .wait(EVENT, "all but the final DATA byte", |trace| {
+            trace.received.streams[0].data_bytes >= prefix
+        })
+        .await;
+    overloaded(&mut probe, MISSING).await;
+    blocked.assert_blocked();
+    let trace = sliced.trace();
+    let received = trace.received.streams[0];
+    assert_eq!(received.data_bytes, prefix);
+    assert!(received.data_frames > 1, "expected HTTP/2 DATA slicing");
+    assert_eq!(received.headers, 1, "premature trailers");
+    assert!(!received.end && received.reset.is_none() && !trace.disconnected);
+    assert_eq!(trace.sent.streams[0].window_updates, 0);
+
+    // Polling this response returns stream credit. Keep all seven other
+    // windows closed and recover the slot without a reset or disconnect.
+    let (code, actual) = collect(reply).await;
+    assert_eq!(code, Code::Ok);
+    assert_eq!(actual, expected);
+    let trace = sliced.trace();
+    let received = trace.received.streams[0];
+    assert_eq!(received.data_bytes, prefix + 1);
+    assert_eq!(received.headers, 2, "missing terminal HEADERS");
+    assert!(received.end && received.reset.is_none() && !trace.disconnected);
+    assert!(trace.sent.streams[0].window_updates > 0);
+
+    recovered(&mut probe, MISSING, Code::Ok).await;
+    blocked.enqueue(seed.batch()).await;
+    overloaded(&mut probe, MISSING).await;
+    blocked.assert_blocked();
 }
 
 async fn overloaded(probe: &mut Session, path: &str) {
@@ -507,4 +569,24 @@ async fn zero_window_connection_retires_without_losing_another_connection_or_a_s
         drain(&direct, &seed, "owner"),
         drain(&frontend, &seed, "frontend")
     );
+}
+
+#[tokio::test]
+async fn the_last_queued_data_byte_holds_the_admission_slot() {
+    let root = TestRoot::new().unwrap();
+    let seed = Seed::new();
+    let direct = owner(&root, "direct");
+    let backend = owner(&root, "backend");
+    seed.put(&direct.child).await;
+    seed.put(&backend.child).await;
+    let frontend = frontend(&root, &backend);
+    let (direct_result, frontend_result) = tokio::join!(
+        timeout(Duration::from_secs(35), final_byte_recovery(&direct, &seed)),
+        timeout(
+            Duration::from_secs(35),
+            final_byte_recovery(&frontend, &seed)
+        ),
+    );
+    direct_result.expect("owner final-byte fixture deadline");
+    frontend_result.expect("frontend final-byte fixture deadline");
 }

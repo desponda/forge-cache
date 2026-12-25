@@ -161,17 +161,21 @@ pub(super) struct Session {
 
 impl Session {
     pub(super) async fn open(address: SocketAddrV4, zero_window: bool) -> Self {
+        Self::with_window(address, zero_window.then_some(0)).await
+    }
+
+    pub(super) async fn with_window(address: SocketAddrV4, window: Option<u32>) -> Self {
         let socket = timeout(EVENT, TcpStream::connect(address))
             .await
             .expect("TCP connection deadline")
             .unwrap();
-        Self::handshake(address, socket, zero_window).await
+        Self::handshake(address, socket, window).await
     }
 
     async fn handshake(
         address: SocketAddrV4,
         socket: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
-        zero_window: bool,
+        window: Option<u32>,
     ) -> Self {
         timeout(EVENT, async {
             let (report, trace) = watch::channel(Trace::default());
@@ -182,8 +186,10 @@ impl Session {
                 report,
             };
             let mut builder = http2::Builder::new(TokioExecutor::new());
-            if zero_window {
-                builder.initial_stream_window_size(0).adaptive_window(false);
+            if let Some(window) = window {
+                builder
+                    .initial_stream_window_size(window)
+                    .adaptive_window(false);
             }
             let (sender, connection) = builder.handshake(TokioIo::new(observed)).await.unwrap();
             let mut session = Self {
@@ -267,7 +273,7 @@ mod tests {
                 Ok::<_, Infallible>(Response::new(Full::new(Bytes::new())))
             }),
         ));
-        let mut session = Session::handshake("127.0.0.1:1".parse().unwrap(), local, false).await;
+        let mut session = Session::handshake("127.0.0.1:1".parse().unwrap(), local, None).await;
         let size = 3 << 20;
         let partial = session
             .request("/partial", Bytes::from(vec![0; size]), true)
@@ -301,7 +307,7 @@ mod tests {
                 ))))
             }),
         ));
-        let mut session = Session::handshake("127.0.0.1:1".parse().unwrap(), local, true).await;
+        let mut session = Session::handshake("127.0.0.1:1".parse().unwrap(), local, Some(0)).await;
         let mut response = session.request("/blocked", Bytes::new(), false).await;
         let mut contents = response.headers("zero-window headers").await.into_body();
         assert!(
