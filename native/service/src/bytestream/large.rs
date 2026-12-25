@@ -118,3 +118,6 @@ impl Stream for Frames {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
