@@ -400,6 +400,28 @@ async fn live_growth_fences_edges_and_preserves_commits_through_owner_and_author
         old,
         "membership changed before the held copy"
     );
+    // This output sorts after the held copy. A successful concurrent
+    // action update must already have its dependencies on the new owners.
+    let staged_key = Digest {
+        hash: format!("{:x}", Sha256::digest(b"staged action")),
+        size_bytes: 13,
+    };
+    let staged_action = ActionResult {
+        stdout_digest: Some(seed[6].digest.clone()),
+        ..Default::default()
+    };
+    ActionCacheClient::new(foreground.clone())
+        .update_action_result(UpdateActionResultRequest {
+            action_digest: Some(staged_key.clone()),
+            action_result: Some(staged_action.clone()),
+            digest_function: 1,
+            ..Default::default()
+        })
+        .await
+        .expect("publish action during migration");
+    for target in [&first_target, &second_target, &third_target] {
+        read(&channel(target.ready.address), &[(&seed[6], true)]).await;
+    }
     release
         .send(())
         .expect("release target write after concurrent traffic");
@@ -453,6 +475,7 @@ async fn live_growth_fences_edges_and_preserves_commits_through_owner_and_author
     let reopened_channel = channel(reopened.ready.address);
     read(&reopened_channel, &expected).await;
     action_at(&reopened_channel, &action_key, &action).await;
+    action_at(&reopened_channel, &staged_key, &staged_action).await;
     for member in &targets {
         read(&channel(member.ready.address), &destination_rows).await;
     }
