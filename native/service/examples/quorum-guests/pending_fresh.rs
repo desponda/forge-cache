@@ -126,8 +126,9 @@ pub(super) fn exact(actual: &Value, expected: Value, label: &str) -> Result<()> 
 pub(super) fn elapsed(receipt: &Value) -> Result<u64> {
     receipt["elapsed_us"]
         .as_u64()
-        .filter(|&time| time > 0)
-        .ok_or("expected a positive receipt duration".into())
+        // The launcher caps each cold verification probe at 90 seconds.
+        .filter(|time| (1..=90_000_000).contains(time))
+        .ok_or("expected receipt duration within 90 seconds".into())
 }
 
 fn active(revision: i64, objects: usize, committed: bool) -> Value {
