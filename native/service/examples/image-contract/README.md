@@ -16,4 +16,6 @@ cargo run --offline --locked --manifest-path native/service/Cargo.toml --example
 
 The harness checks the supported `forge-service /data 9092` image command, nonroot process, read-only root filesystem, `--network=none`, a synthetic marker across restart, and a successful stop before its configured timeout. All Docker calls have deadlines and bounded captured output. Cleanup uses a full immutable container ID. If creation fails to return one, the harness inspects the generated name and verifies its unique ownership label before using the inspected ID. Cleanup also rechecks the volume label before deletion. A cleanup failure fails the contract and preserves any earlier runtime error. The tests inject the Docker interface and never invoke the Docker CLI.
 
-This check verifies one small marker and one image. It does not prove in-flight RPC draining, filesystem fault recovery, broad image compatibility, or production rollout safety. The existing Python check and its CI reference remain authoritative until parity is measured and separately integrated.
+This service-crate fixture verifies one small marker on one image. Use the
+[service-image guide](../../../../docs/IMAGE_SMOKE.md) for the standalone
+smoke entrypoint, its offline self-test, and the limits of this evidence.

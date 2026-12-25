@@ -18,5 +18,7 @@ cargo fetch --locked --manifest-path native/service/Cargo.toml
 Run the [Linux verification commands](../docs/VERIFICATION.md#operator-checks),
 [Bazel smoke](../docs/VERIFICATION.md#bazel-smoke), and
 [offline Helm checks](../docs/SIZING.md#offline-verification) inside the
-container. Docker image smoke and the persistent guest and catalog drills
-use the separate environments described in their guides.
+container. The [static Docker context check](../docs/BUILD_CONTEXT.md#tracked-input-allowlist)
+and [image self-test](../docs/IMAGE_SMOKE.md#commands) also run offline.
+Live image smoke and the persistent guest and catalog drills use the
+separate environments described in their guides.

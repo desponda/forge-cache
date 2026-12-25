@@ -1061,10 +1061,11 @@ See the [maintenance CLI fixture](CLI.md#executable-contract-check),
 [filesystem reserve](SPACE.md#verification), [shutdown check](#native-shutdown),
 [maintenance fences](MAINTENANCE_FENCES.md), and [inventory pins](CAPACITY.md#inventory-pin-lifetime)
 for exact assertions. The inventory pin fixture waits for the real 30-second lease.
-The [full build-context check](BUILD_CONTEXT.md) reconstructs the tracked COPY
-inputs and compiles the service in a temporary directory. Run
+The [build-context checks](BUILD_CONTEXT.md) cover the static Git allowlist
+with `service-context` and reconstruct the tracked COPY inputs with
+`forge-verify context` for an isolated service compile. Run
 `python3 scripts/check-chart.py` with Helm 3 and PyYAML for the chart checks.
-Build the service image separately to verify Docker behavior.
+Follow the [local service image check](IMAGE_SMOKE.md) for Docker behavior.
 
 The previous Node health and capacity fixtures passed in an ARM64 Linux VM alongside 198 Rust tests. Run the [Rust owner capacity and growth estimate tests](OWNER_CAPACITY_TESTS.md) for current coverage. See [probe interpretation](HEALTH.md) and [accounting](CAPACITY.md).
 
@@ -1133,7 +1134,19 @@ native/service/target/debug/examples/forge-verify native-shutdown native/service
 
 The fixture uses a disposable owner and IPv4 loopback. It holds back the final frame of a 1,048,611-byte upload until the owner reports draining and sends GOAWAY covering that stream. It sends SIGTERM again, requires a successful acknowledgement and clean exit, and reopens the store to verify every byte. It also checks idle frontend and router shutdown using three local owners.
 
-Run `python3 scripts/check-service-image.py --self-test` for offline image harness checks. Mocked Docker tests do not verify a built image.
+## Local service image
+
+Run the mocked Docker harness from the repository root with the storage
+crate's locked dependencies cached.
+
+```sh
+cargo run --offline --locked --manifest-path native/Cargo.toml \
+  --no-default-features --example service-image -- --self-test
+```
+
+Use the [live image smoke procedure](IMAGE_SMOKE.md) with a cached local
+image to verify container readiness, volume persistence through restart,
+and idle shutdown.
 
 ## Workload suite
 
@@ -1195,6 +1208,7 @@ Run from the repository root on Linux with the locked dependencies cached.
     cargo test --offline --locked --manifest-path native/service/Cargo.toml --test inventory_expiry -- --ignored
     cargo test --offline --locked --manifest-path native/service/Cargo.toml --test transport_pressure --test telemetry -- --test-threads=1
     cargo test --offline --locked --manifest-path native/service/Cargo.toml --example bazel-evidence --example ram-load --example forge-verify --example image-contract --example dependency-check
+    cargo test --offline --locked --manifest-path native/Cargo.toml --no-default-features --example service-context --example service-image
     cargo run --offline --locked --manifest-path native/service/Cargo.toml --example dependency-check -- native/service/Cargo.toml
 
 The [inventory](INVENTORY_EXPIRY.md) and [slow replica](RUST_SLOW_REPLICA.md) checks use real time. Follow the [wire contract](WIRE_CONTRACT.md), [child lifecycle](RUST_PROCESS_HARNESS.md), [RAM workload](RAM_LOAD_RUST.md), [build context](TOOLING.md) and [Bazel replay](../native/service/examples/bazel-evidence/README.md) guides for detailed results and external tool requirements.
