@@ -6,6 +6,8 @@ Forge Cache is a Linux content-addressed storage service for build infrastructur
 
 The [static cluster experiment](decisions/0007-sharded-mirrors.md) checks process loss on one host. The identity check detects accidental volume swaps on the same build. The [action database receipt](MEMBERSHIP_RECOVERY.md#action-database-receipt) rejects an older membership file when the current action index survives. It cannot distinguish a byte-for-byte clone, authenticate peers or fence a coordinated rollback of both files. Three local acknowledgements still share a failure domain. The [growth experiment](decisions/0008-weighted-growth.md) measures reassignment and checks offline transfer within one host. A prefill rate limits logical input per process. Measure aggregate disk and network costs, foreground p99 and shutdown duration on real volumes. The [restart trial](VERIFICATION.md#rolling-owner-restarts) exercises a single failed owner per triple on loopback. Qualify prolonged outages, queue exhaustion, network partitions and router loss separately. The production replication, scale and recovery gates below remain open.
 
+For [volume recovery](VOLUME_RECOVERY.md), verify the external mount identity and recheck the store on every start. Require an independently recorded acknowledgement ledger, tests for partial writes and uncertain index commits, fencing of the prior writer, and a recovery trial on the intended storage class. The local ext4 drill covers capacity exhaustion across clean reboots. Power loss and attachment on a different host remain open.
+
 ## Data contract
 
 Measure [successful refills](REFILL_COST.md), [capacity refusals](REFUSAL_COST.md) and [mixed churn](RETENTION_COST.md) separately. Require identical admission outcomes and exact surviving data after reopen. A committed eviction can survive an interrupted refill.
@@ -27,6 +29,8 @@ Treat [owner verification](decisions/0011-owner-verification.md) as a trusted lo
 Require [router range verification](ROUTER_MEMORY.md) to cover terminal errors, short final blocks and cancellation after the last data frame. An incomplete attempt must leave no proof or downstream output.
 
 Bound verification scratch and retained output independently. [Cold verification](COLD_RSS.md) must reject corrupt chunks outside a returned slice. An offline payload check must revalidate data after a warm proof.
+
+[Online expansion](LIVE_GROWTH.md) is a production requirement. Measure foreground availability, p99, disk and network load during the copy, publication and restart. Check new keys that sort behind the inventory cursor, every acknowledged moving key on all assigned replicas, interrupted publication and attempts to serve a stale layout. Qualify degraded-write and independent-frontend transitions before wider use. Strict loopback tests leave these gates open.
 
 Offline expansion must reject a missing, wrong-size or corrupt moved dependency on any destination before publishing membership. Reuse a verification result only under continuous exclusive ownership of the unchanged stores. Test references beyond the bounded memo and measure [cutover work](GROWTH_ACTIONS.md) separately from end-to-end interruption.
 

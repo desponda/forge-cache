@@ -1,4 +1,8 @@
-use super::{Cluster, WaveKind, ranges::Plan};
+use super::{
+    Cluster, WaveKind,
+    cas::{check_live_write_time, live_write},
+    ranges::Plan,
+};
 use crate::bytestream::{FRAME, resource, timed, transfer, upload, validate_read};
 use crate::frontend::{
     Frontend, OWNER_TIMEOUT, forward_until,
@@ -271,6 +275,31 @@ async fn collect(
 }
 
 impl Cluster {
+    async fn write_upload(
+        &self,
+        key: [u8; 32],
+        name: &str,
+        payload: &Arc<Upload>,
+        until: Option<Instant>,
+    ) -> Result<(), Status> {
+        check_live_write_time(until)?;
+        let group = self.shard(&key);
+        let name = name.to_owned();
+        let wave_payload = Arc::clone(payload);
+        let acknowledgements = self
+            .mirror_wave(group, WaveKind::Upload, async move |channel| {
+                write_channel(channel, name.clone(), &wave_payload).await
+            })
+            .await?;
+        if acknowledgements.iter().any(Option::is_none) {
+            self.record(vec![(key, payload.bytes.len() as u64)]).await?;
+            if let Some(metrics) = self.mirror_metrics(group) {
+                metrics.degraded_write_items.add(1);
+            }
+        }
+        Ok(())
+    }
+
     async fn read_candidate(
         &self,
         group: usize,
@@ -286,7 +315,7 @@ impl Cluster {
         read_attempt(peer, plan, bytes, first_budget).await
     }
 
-    async fn stream_permit(&self) -> Result<OwnedSemaphorePermit, Status> {
+    pub(super) async fn stream_permit(&self) -> Result<OwnedSemaphorePermit, Status> {
         let pool = self.transport();
         transfer(&pool.transfers, &pool.transfer_waiters).await
     }
@@ -417,20 +446,21 @@ impl ByteStream for Cluster {
             bytes,
             _transfer: permit,
         });
-        // A failed send may leave earlier copies committed. Never replay it.
-        let group = self.shard(&key);
-        // The handler retains its lease through repair recording.
-        let wave_payload = Arc::clone(&payload);
-        let acknowledgements = self
-            .mirror_wave(group, WaveKind::Upload, async move |channel| {
-                write_channel(channel, name.clone(), &wave_payload).await
+        // Both placements borrow the same upload and its transfer lease.
+        // A failure can leave earlier copies committed. Never replay it here.
+        if let Some(target) = self.write_staging()?
+            && target.shard(&key) != self.shard(&key)
+        {
+            let until = Instant::now() + PEER_TIMEOUT;
+            live_write(until, async {
+                target
+                    .write_upload(key, &name, &payload, Some(until))
+                    .await?;
+                self.write_upload(key, &name, &payload, Some(until)).await
             })
             .await?;
-        if acknowledgements.iter().any(Option::is_none) {
-            self.record(vec![(key, committed_size as u64)]).await?;
-            if let Some(metrics) = self.mirror_metrics(group) {
-                metrics.degraded_write_items.add(1);
-            }
+        } else {
+            self.write_upload(key, &name, &payload, None).await?;
         }
         Ok(Response::new(WriteResponse { committed_size }))
     }

@@ -4,7 +4,11 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+[Live capacity expansion](LIVE_GROWTH.md) keeps a strict authority serving through two consecutive weighted appends on loopback. The [Linux tests](VERIFICATION.md#live-capacity-expansion) also cover interrupted copying, late writes and reopening the latest generation. Next qualify repeated appends under foreground traffic on persistent volumes, including degraded writes, in-flight repair retirement and coordination across independently routing frontends.
+
 The [Bazel smoke checks](VERIFICATION.md#bazel-smoke) use a portable Rust HTTP fixture and the native Linux gRPC service. Keep the [historical SQLite results](BOUNDED.md) tied to their original revision. [Port the remaining verification clients](TOOLING.md) and check their results against the same inputs before removing their old entry points.
+
+[Strict reopen](VOLUME_RECOVERY.md) now checks initialized native volumes at each serving process start. A [four-boot ext4 drill](VOLUME_RECOVERY.md#full-disk-drill) recovered 16 existing blobs and an action after a short append and admitted the original retry. Next force an index sync failure on persistent media and validate recovery after unclean volume loss with an independent acknowledgement ledger.
 
 [Persistent guest recovery](GUEST_DISKS.md) restored 16 queued copies across a router reboot and an absent owner VM. All three reopened volumes returned all 64 blobs independently. A [longer outage](GUEST_OUTAGE.md#paired-slow-connection-replay) preserved 96 repairs and all 384 blobs on each owner. Later batches avoided the repeated slow connect. Next measure repeated loss during active writes, early rejoin cost, disk pressure and authority loss on separate physical machines.
 
@@ -44,7 +48,7 @@ The [Bazel smoke checks](VERIFICATION.md#bazel-smoke) use a portable Rust HTTP f
 
 [Placement experiments](AFFINITY.md) show that whole-object routing can separate related chunks across owners. The minimum-chunk policy saves payload in the edit trace but increases peak load. Preserve the current routing contract while evaluating catalog cost and bounded skew.
 
-[Growth during restarts](decisions/0008-weighted-growth.md#defer-a-temporarily-unavailable-source) can stage a new group while a source is unavailable. Final publication still requires stopping writers. Next validate concurrent ingress, transfer progress and recovered contents through repeated growth. Online cutover needs a durable writer fence and a verified handoff of writes behind the scan cursor.
+[Growth during restarts](decisions/0008-weighted-growth.md#defer-a-temporarily-unavailable-source) can stage a new group while a source is unavailable. That offline publication path still requires stopping writers. The separate [live protocol](decisions/0015-live-growth.md) uses a destination-first write barrier during the scan. Extending it to partial replica availability requires repair coordination.
 
 [Verified range reads](decisions/0010-verified-ranges.md) reduce warm payload work while retaining independent owner and router checks. Measure cold and warm reads during replica rotation, concurrent pressure, retries and sustained churn on persistent volumes.
 

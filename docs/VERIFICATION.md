@@ -73,6 +73,15 @@ data in memory for one run. It binds an ephemeral loopback port, serves
 one request at a time, caps retained bytes and entry counts, and uses
 absolute request deadlines. Persistent HTTP serving is outside its scope.
 
+The early rejection regression sends 16 KiB with duplicate lengths before
+reading the response. It requires a complete 400 reply, EOF and no cache
+entry. On macOS, closing the connection with unread input reset the
+client in 20 of 20 reproductions. The fixture now closes its write half
+after replying and discards at most 64 KiB of in-flight input within
+250 ms and the original request deadline. Both the original rejection
+case and this regression passed 500 consecutive local runs each. A
+larger or slower sender can still see a reset when the drain ends.
+
 The Linux launcher gives each build 120 seconds by default. Set
 `FORGE_SMOKE_BUILD_SECONDS` to an integer from 1 to 120 for a shorter
 budget. The launcher sends TERM and then KILL to its owned process groups
@@ -199,6 +208,20 @@ The test checks execution logs and output bytes for three bundles. Two share an 
 On Linux, run `node scripts/native-crash.mjs native/service/target/release/forge-service` with the same pinned client dependencies. Use a local filesystem with file notifications. Nine seeded trials kill a disposable server after a segment or index modification notification, or after the first response to competing singleton uploads. Each trial reopens the store, checks exact bytes and missing-blob responses, admits more objects, kills the server and verifies a second reopen.
 
 Every acknowledged upload must survive. The eight valid items in a single interrupted batch must be either all visible or all absent. Unacknowledged singletons may commit independently. File notifications can arrive after a commit. These tests cover process loss and cannot distinguish individual sync boundaries or establish power-loss safety.
+
+## Persistent volume recovery
+
+Run on Linux from the repository root.
+
+```sh
+cargo test --locked --manifest-path native/Cargo.toml --no-default-features --lib
+cargo test --locked --manifest-path native/service/Cargo.toml --lib --bin forge-service \
+  --test strict_reopen --test authority_volume_recovery --test volume_pressure
+cargo build --locked --manifest-path native/service/Cargo.toml --example pressure-reopen
+python3 scripts/check-chart.py
+```
+
+The chart check requires Helm and PyYAML. The tests distinguish an uninitialized path from a committed volume, verify identity and receipt preservation, exercise missing and mismatched metadata, and check gRPC reserve refusals across restarts with and without retention. Run the [full disk drill](VOLUME_RECOVERY.md#full-disk-drill) separately on a disposable filesystem. The ordinary test suite never fills the host filesystem.
 
 ## Index sync failures
 
@@ -677,6 +700,28 @@ To replace the first member of the second triple in the README example, stop the
     "$service" rebuild "$ACTION_DIR" 9201 "$DIR_9202" "$DIR_9203" "$NEW_DIR"
 
 After success start the new directory on 9201 and restart the survivors and router on their original ports. Confirm a complete write and FindMissingBlobs on the affected shard and read known outputs directly from the new owner. A failed rebuild can leave a partial destination. Preserve it and both source stores, especially after an uncertain directory sync. On restart the router accepts only the selected identity. Check a three-member presence query against the recovered configuration before resuming traffic. Do not edit the map or reuse a partially built directory for another attempt.
+
+### Live capacity expansion
+
+On Linux run the focused recovery and wire tests from the repository root.
+
+```sh
+cargo test --locked --manifest-path native/service/Cargo.toml --lib --bin forge-service \
+  --test live_growth --test strict_reopen --test membership_rollback \
+  --test authority_volume_recovery --test growth_dependencies
+```
+
+[Operator steps](LIVE_GROWTH.md) and the [protocol decision](decisions/0015-live-growth.md)
+describe a live append with three required acknowledgements. The test
+gates real owner writes and confirms foreground progress before releasing
+the copy. It exercises a held old-only upload, a lost destination, CLI
+cancellation, an authority kill, retry, action publication while copying
+and a low digest inserted after the scan passed it. A separate test keeps
+a single connection to a bounded RAM frontend across two appends, checks
+cache hits, queries fresh edges, reopens all nine owners, and reads the
+known bytes independently of frontend RAM. Store tests inject faults on
+both sides of the prepare, finalization and interrupted-prepare cleanup
+syncs. This evidence covers trusted loopback and process loss only.
 
 ### Weighted growth
 

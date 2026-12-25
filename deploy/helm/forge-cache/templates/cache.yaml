@@ -146,6 +146,10 @@ spec:
               value: {{ int64 .Values.cache.maxObjects | quote }}
             - name: FORGE_MAX_PARTS
               value: {{ int64 .Values.cache.maxParts | quote }}
+            {{- if $storage.requireExistingStore }}
+            - name: FORGE_REQUIRE_EXISTING_STORE
+              value: "1"
+            {{- end }}
             {{- if gt $minFreeMiB 0 }}
             - name: FORGE_MIN_FREE_BYTES
               value: {{ mul $minFreeMiB 1048576 | quote }}

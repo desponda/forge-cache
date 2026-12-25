@@ -15,25 +15,7 @@ const GUIDES: &[&str] = &[
     "docs/REPAIR_STATUS.md",
     "docs/ESTIMATE.md",
     DOC,
-];
-const BARE: &[&str] = &[
-    "maintenance",
-    "scrub",
-    "reconcile",
-    "reclaim",
-    "reclaim-batch",
-    "inspect-cluster",
-    "cluster-health",
-    "repair-status",
-    "plan-growth",
-    "estimate-growth",
-    "prefill",
-    "grow",
-    "finish-growth",
-    "enroll",
-    "repair",
-    "rebuild",
-    "check",
+    "docs/LIVE_GROWTH.md",
 ];
 static TOKENS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""([^"]*)"|'([^']*)'|([^\s]+)"#).unwrap());
@@ -67,28 +49,32 @@ fn matches(list: &Value, candidate: &str) -> bool {
         .is_some_and(|items| items.iter().any(|item| item == candidate))
 }
 
+fn named(form: &Value, name: &str) -> bool {
+    form["prefix"][0] == name || matches(&form["aliases"], name)
+}
+
 fn form<'a>(forms: &'a [Value], args: &[&str]) -> Result<&'a Value> {
     let first = args.first().copied().unwrap_or("(missing)");
     let second = args.get(1).copied().unwrap_or("(missing)");
-    if first == "maintenance" {
-        return forms
-            .iter()
-            .find(|form| form["prefix"][0] == first && form["prefix"][1] == second)
-            .ok_or_else(|| format!("stale maintenance subcommand {second}"));
+    let mut stale = None;
+    for form in forms.iter().filter(|form| named(form, first)) {
+        let prefix = list(form, "prefix")?;
+        if args.len() < prefix.len()
+            || prefix
+                .iter()
+                .skip(1)
+                .zip(args.iter().skip(1))
+                .any(|(token, arg)| token != *arg)
+        {
+            stale = Some("subcommand");
+        } else if !form["modes"].is_null() && !matches(&form["modes"], second) {
+            stale = Some("mode");
+        } else {
+            return Ok(form);
+        }
     }
-    if matches!(first, "reclaim" | "reclaim-batch") {
-        return forms
-            .iter()
-            .find(|form| form["prefix"][0] == first && matches(&form["modes"], second))
-            .ok_or_else(|| format!("stale {first} mode {second}"));
-    }
-    if let Some(form) = forms.iter().find(|form| {
-        form["prefix"]
-            .as_array()
-            .is_some_and(|prefix| prefix.len() == 1)
-            && (form["prefix"][0] == first || matches(&form["aliases"], first))
-    }) {
-        return Ok(form);
+    if let Some(kind) = stale {
+        return Err(format!("stale {first} {kind} {second}"));
     }
     if (first.starts_with('$') || first.starts_with('.') || first.contains('/'))
         && let Some(owner) = forms.iter().find(|form| form["default"] == true)
@@ -174,7 +160,10 @@ impl<'a> Scan<'a> {
             .then_some(i)
         }) {
             self.invocation(&tokens[i + 1..], file);
-        } else if tokens.first().is_some_and(|first| BARE.contains(first)) {
+        } else if tokens
+            .first()
+            .is_some_and(|first| self.forms.iter().any(|form| named(form, first)))
+        {
             self.invocation(&tokens, file);
         }
     }
@@ -256,10 +245,24 @@ impl<'a> Scan<'a> {
         for code in INLINE.captures_iter(&prose) {
             let line = code[1].trim();
             let tokens = tokenize(line);
-            if let Some(&first) = tokens.first()
-                && (first == "forge-service" || BARE.contains(&first))
-                && tokens.len() > if first == "maintenance" { 2 } else { 1 }
-            {
+            let Some(&first) = tokens.first() else {
+                continue;
+            };
+            let is_inline_invocation = if first == "forge-service" {
+                tokens.len() > 1
+            } else {
+                self.forms
+                    .iter()
+                    .filter(|form| named(form, first))
+                    .any(|form| {
+                        // A bare command name or subcommand mention in prose is
+                        // not an invocation. Fenced examples always check arity.
+                        form["prefix"]
+                            .as_array()
+                            .is_some_and(|prefix| tokens.len() > prefix.len())
+                    })
+            };
+            if is_inline_invocation {
                 self.line(line, file, &aliases);
             }
         }
@@ -358,6 +361,7 @@ mod tests {
         let forms = [
             json!({"id":"reclaim", "prefix":["reclaim"], "modes":["preview","apply"], "minArgs":13,"maxArgs":null}),
             json!({"id":"reconcile","prefix":["reconcile"],"minArgs":6,"maxArgs":6}),
+            json!({"id":"maintenance-preview","prefix":["maintenance","preview"],"minArgs":4,"maxArgs":4}),
         ];
         assert!(
             form(&forms, &["maintenance", "wrong"])
@@ -398,5 +402,37 @@ mod tests {
                 .any(|line| line.contains("broken repository path scripts/not-present.mjs"))
         );
         assert!(!GUIDES.contains(&"docs/VERIFICATION.md"));
+    }
+
+    #[test]
+    fn live_growth_and_current_restart_are_recognized_from_the_inventory() {
+        let forms = [
+            json!({"id":"grow-live","prefix":["grow-live"],"minArgs":5,"maxArgs":5}),
+            json!({"id":"cluster-current","prefix":["cluster-current"],"minArgs":3,"maxArgs":3}),
+        ];
+        let mut scan = Scan {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")),
+            forms: &forms,
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.guide(
+            "`cluster-current` restarts a committed layout.\n\n```sh\ngrow-live A 1 2 3,4,5\ncluster-current A 9092\n```\n",
+            "live guide",
+        );
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        assert_eq!(scan.documented, ["cluster-current", "grow-live"].into());
+
+        scan.guide(
+            "```sh\ngrow-live A 1 2\ncluster-current A 9092 3,4,5\n```\n",
+            "live guide",
+        );
+        assert_eq!(
+            scan.errors,
+            [
+                "live guide: missing arguments for grow-live: got 4, need 5",
+                "live guide: extra arguments for cluster-current: got 4, max 3",
+            ]
+        );
     }
 }

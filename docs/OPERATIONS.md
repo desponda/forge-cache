@@ -30,11 +30,15 @@ inventory:
 
 Treat the claim template and existing claim name as fixed for the lifetime of a release. Follow the CSI driver's PVC expansion procedure for an existing volume. Verify the realized capacity before increasing `cache.maxMiB`. The chart still checks the original generated template request. Plan a separate release and dedicated claim for a different StorageClass, claim template or existing claim name. Carry forward the complete known-good store only after stopping the old owner and verifying the volume handoff.
 
+## Adding a group while serving
+
+Use [the live expansion procedure](LIVE_GROWTH.md) for a local strict router with standard owners and inventory enabled. Verify the target volumes first and keep the existing listener and owners running. The single-owner Helm chart does not manage sharded placement or coordinate this operation.
+
 ## Reopening a volume
 
 1. Identify the intended claim and bound PV. Confirm the previous owner has stopped and the volume has detached where applicable. For release `build`, the generated claim is `data-forge-build-0`. The chart requests `Retain` on both StatefulSet deletion and scale-down. Reinstalling the same release can reopen the retained claim. A supplied claim is managed independently. Record claim identity, storage class, access mode and capacity before uninstall or reattachment.
 2. Keep `payload.v1.seg` and `index.v1.redb` together. Keep sufficient volume space, the last working quotas, and write access for UID/GID 1000. Use a fresh volume for an intentional cold cache or when moving from the Node format. Avoid copying a live store or mixing files from different revisions.
-3. Set `storage.requireExistingStore: true` when the rollout must reopen an already initialized volume. A read-only init container checks for two readable regular files and a nonempty index. A valid new store can have an empty segment. The same image must provide `/bin/sh`, as the repository image does. The native service still validates and locks the store when it opens it. Verify claim identity yourself because two different valid stores can have the same file names.
+3. Set `storage.requireExistingStore: true` when the rollout must reopen an initialized volume. A read-only init container checks for two readable regular files and a nonempty index. The segment may be empty. The chart also sets `FORGE_REQUIRE_EXISTING_STORE=1` on the owner for every process start, including restarts within the same pod. The image must supply `/bin/sh` and a binary with native strict-open support. An older image can ignore the variable and provide only the init check. A standard owner fails strict startup if its persisted member ID is missing. Confirm the intended claim independently, since a different valid volume or a coordinated rollback can satisfy local store checks. [Volume recovery](VOLUME_RECOVERY.md#verify-the-mount-before-opening-a-store)
 4. Verify a known action and its exact output bytes before resuming client traffic. Use the [synthetic restore check](#verify-restored-data) to exercise both parts of this contract.
 
 Keep the old owner stopped during maintenance. In particular, avoid force-deleting a pod whose node is unreachable. Establish that the writer is dead and the volume fenced before replacement. [Kubernetes StatefulSet pod identity and force deletion](https://kubernetes.io/docs/tasks/run-application/force-delete-stateful-set-pod/)
@@ -58,7 +62,7 @@ Schedule downtime for a single owner. Keep clients disconnected while making cha
 
 ### Preflight both revisions
 
-Prepare `owner.yaml` with the full intended settings and a pinned image. For upgrades from an older chart, carry forward the existing overrides you intend to preserve. Set `known_good_revision` to the recorded working Helm revision. Save the following outputs in a private, fresh directory.
+Prepare `owner.yaml` with the full intended settings and a pinned image that supports native strict reopen. For upgrades from an older chart, carry forward the existing overrides you intend to preserve. Set `known_good_revision` to the recorded working Helm revision. Save the following outputs in a private, fresh directory.
 
 ```bash
 set -euo pipefail
@@ -136,13 +140,14 @@ kubectl -n "$namespace" logs "$pod" -c cache --previous
 | Pending pod or claim | Check StorageClass, topology, free provisioning capacity, node selection and attachment events. For an existing claim, confirm it is bound to the intended PV and that no old writer still has the volume. |
 | Image pull failure | Confirm the intended image digest or preload on the selected node, the pull policy and any configured existing pull secret. |
 | `Init:CrashLoopBackOff` with store guard enabled | Read `kubectl -n "$namespace" logs "$pod" -c require-existing-store`. Inspect the expected file and volume binding. Keep both original files intact. |
+| Cache exits after a successful init with the store guard enabled | Read the current and previous `cache` logs for a native open or missing identity error. Verify the bound PV and the stopped store pair before retrying. Preserve the files while investigating a legacy owner or wrong volume. |
 | Cache exits or audit restarts | Compare the configured budgets and policy with the previous revision, check event and termination details for `OOMKilled`, and check logs for a store-open error. Restore the working template if the new configuration caused the failure. |
 | `uncertain index commit` or `retention state unavailable` | Preserve both files and inspect storage health and prior logs. The owner exits and the supervisor reopens the store. Check recovered presence and bytes before retrying writes. Escalate repeated failures before changing storage. |
 | Readiness passes but writes fail | Compare client errors and physical free space with logical byte, object and part limits. Capacity refusal can persist when outputs are pinned. After a segment I/O error, fix the device or free space outside the store, then restart the owner and audit any charged unpublished tail through [offline maintenance](decisions/0005-offline-eviction.md). |
 
 ### Roll back a failed revision
 
-Confirm that the known-good image can reopen the store format on disk. If an upgrade migrated its format or made its provenance unclear, keep the release stopped and validate a separate restore using the paired snapshot.
+Confirm that the known-good image can reopen the store format on disk. When strict reopening is required, check that the rollback manifest sets the owner environment variable and that its image supports it. Keep the release in maintenance while preparing a compatible revision if the saved revision lacks either part of the guard. If an upgrade migrated the disk format or made its provenance unclear, validate a separate restore using the paired snapshot.
 
 For a compatible rollback, set `failed_revision` from `helm history` and compare its recorded manifest against the saved rollback target. The rollback to a serving revision resumes the owner. Keep clients disconnected until the binding and content checks pass.
 

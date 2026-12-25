@@ -13,13 +13,36 @@ use prost::bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     time::Duration,
 };
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 use tonic::{Code, Request, Response, Status};
 
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(5)
+}
+
+fn live_write_expired() -> Status {
+    Status::deadline_exceeded("live growth CAS write timed out")
+}
+
+pub(super) fn check_live_write_time(until: Option<Instant>) -> Result<(), Status> {
+    if until.is_some_and(|until| Instant::now() >= until) {
+        return Err(live_write_expired());
+    }
+    Ok(())
+}
+
+// Scope both placements to the same owner-RPC budget. Expiring the outer
+// operation cancels its work without assigning a local timeout to a peer.
+pub(super) async fn live_write<T>(
+    until: Instant,
+    write: impl Future<Output = Result<T, Status>>,
+) -> Result<T, Status> {
+    timeout_at(until, write)
+        .await
+        .map_err(|_| live_write_expired())?
 }
 
 fn malformed() -> Status {
@@ -49,6 +72,35 @@ fn failure(code: Code) -> Option<crate::rpc::Status> {
 
 fn code(result: Option<&crate::rpc::Status>) -> Code {
     result.map_or(Code::Ok, |s| Code::from_i32(s.code))
+}
+
+fn apply_write_replies(
+    positions: &[usize],
+    responses: &mut [WriteItem],
+    replies: Vec<WriteItem>,
+    live: bool,
+) -> Result<(), Status> {
+    if replies.len() != positions.len() {
+        return Err(malformed());
+    }
+    for (&position, item) in positions.iter().zip(replies) {
+        if item.digest != responses[position].digest {
+            return Err(malformed());
+        }
+        let outcome = code(item.status.as_ref());
+        if live
+            && item
+                .status
+                .as_ref()
+                .is_some_and(|status| status.code != outcome as i32)
+        {
+            return Err(malformed());
+        }
+        if outcome != Code::Ok {
+            responses[position].status = failure(outcome);
+        }
+    }
+    Ok(())
 }
 
 fn verify_read(expected: &api::Digest, item: ReadItem) -> Result<Bytes, Code> {
@@ -190,6 +242,77 @@ impl Cluster {
     fn groups(&self) -> Vec<Vec<usize>> {
         vec![Vec::new(); self.shards.len()]
     }
+
+    pub(super) fn write_staging(&self) -> Result<Option<&Self>, Status> {
+        let staging = self.staging.as_deref();
+        if staging.is_some_and(|staging| self.tolerate_one || staging.tolerate_one) {
+            return Err(Status::failed_precondition(
+                "live growth requires strict CAS writes",
+            ));
+        }
+        Ok(staging)
+    }
+
+    async fn update_groups(
+        &self,
+        request: &api::BatchUpdateBlobsRequest,
+        groups: Vec<Vec<usize>>,
+        responses: &mut [WriteItem],
+        kind: WaveKind,
+        until: Option<Instant>,
+    ) -> Result<(), Status> {
+        // Keep one bounded sub-batch at a time, including on the staging
+        // placement. A failed RPC can leave earlier replicas committed.
+        let mut debt = Vec::new();
+        let mut degraded = [0; 8];
+        for (group, (peers, mut positions)) in self.shards.iter().zip(groups).enumerate() {
+            let mut skipped = false;
+            for (member, peer) in peers.iter().enumerate() {
+                if positions.is_empty() {
+                    break;
+                }
+                // Wait before cloning the request body. Local capacity
+                // and deadline failures must not consume an owner omission.
+                let permit = kind.reserve(&peer.unary, "owner unary queue full").await?;
+                check_live_write_time(until)?;
+                let mut client = peer.dispatch(permit)?.into_cas();
+                let query = api::BatchUpdateBlobsRequest {
+                    digest_function: 1,
+                    requests: positions
+                        .iter()
+                        .map(|&i| request.requests[i].clone())
+                        .collect(),
+                    ..Default::default()
+                };
+                let call = forward_until(client.batch_update_blobs(query), deadline());
+                let Some(reply) = self.mirror(group, member, &mut skipped, call).await? else {
+                    continue;
+                };
+                apply_write_replies(
+                    &positions,
+                    responses,
+                    reply.into_inner().responses,
+                    until.is_some(),
+                )?;
+                positions.retain(|&i| responses[i].status.is_none());
+            }
+            if skipped {
+                degraded[group] = positions.len() as u64;
+                for i in positions {
+                    debt.push(parse(responses[i].digest.as_ref().ok_or_else(malformed)?)?);
+                }
+            }
+        }
+        self.record(debt).await?;
+        for (group, count) in degraded.into_iter().enumerate() {
+            if count != 0
+                && let Some(metrics) = self.mirror_metrics(group)
+            {
+                metrics.degraded_write_items.add(count);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[tonic::async_trait]
@@ -256,6 +379,9 @@ impl ContentAddressableStorage for Cluster {
         scope(&r.instance_name, r.digest_function, r.requests.len())?;
         batch(r.requests.iter().filter_map(|item| item.digest.as_ref()))?;
         let mut groups = self.groups();
+        let mut staging = self
+            .write_staging()?
+            .map(|target| (target, target.groups()));
         let mut responses = Vec::with_capacity(r.requests.len());
         for (i, item) in r.requests.iter().enumerate() {
             let digest = item.digest.clone().unwrap_or_default();
@@ -265,7 +391,14 @@ impl ContentAddressableStorage for Cluster {
                         && item.compressor == 0
                         && <[u8; 32]>::from(Sha256::digest(&item.data)) == key =>
                 {
-                    groups[self.shard(&key)].push(i);
+                    let source = self.shard(&key);
+                    groups[source].push(i);
+                    if let Some((target, moving)) = &mut staging {
+                        let destination = target.shard(&key);
+                        if source != destination {
+                            moving[destination].push(i);
+                        }
+                    }
                     None
                 }
                 _ => failure(Code::InvalidArgument),
@@ -275,60 +408,25 @@ impl ContentAddressableStorage for Cluster {
                 status: outcome,
             });
         }
-        // One bounded sub-batch at a time. A failed RPC can leave earlier
-        // replicas committed. A tolerated outage still needs durable repair.
-        // Contending reads can occupy every shared body slot. Join the
-        // same bounded wait before cloning a sub-batch. Never reset the
-        // deadline between owners or count local pressure as an outage.
         let kind = self.unary_kind();
-        let mut debt = Vec::new();
-        let mut degraded = [0; 8];
-        for (group, (peers, mut positions)) in self.shards.iter().zip(groups).enumerate() {
-            let mut skipped = false;
-            for (member, peer) in peers.iter().enumerate() {
-                if positions.is_empty() {
-                    break;
+        if let Some((target, moving)) = staging
+            && moving.iter().any(|group| !group.is_empty())
+        {
+            let until = deadline();
+            live_write(until, async {
+                target
+                    .update_groups(&r, moving, &mut responses, kind, Some(until))
+                    .await?;
+                for group in &mut groups {
+                    group.retain(|&i| responses[i].status.is_none());
                 }
-                let permit = kind.reserve(&peer.unary, "owner unary queue full").await?;
-                let mut client = peer.dispatch(permit)?.into_cas();
-                let query = api::BatchUpdateBlobsRequest {
-                    digest_function: 1,
-                    requests: positions.iter().map(|&i| r.requests[i].clone()).collect(),
-                    ..Default::default()
-                };
-                let call = forward_until(client.batch_update_blobs(query), deadline());
-                let Some(reply) = self.mirror(group, member, &mut skipped, call).await? else {
-                    continue;
-                };
-                let result = reply.into_inner();
-                if result.responses.len() != positions.len() {
-                    return Err(malformed());
-                }
-                for (&i, item) in positions.iter().zip(result.responses) {
-                    if item.digest != responses[i].digest {
-                        return Err(malformed());
-                    }
-                    let c = code(item.status.as_ref());
-                    if c != Code::Ok {
-                        responses[i].status = failure(c);
-                    }
-                }
-                positions.retain(|&i| responses[i].status.is_none());
-            }
-            if skipped {
-                degraded[group] = positions.len() as u64;
-                for i in positions {
-                    debt.push(parse(responses[i].digest.as_ref().ok_or_else(malformed)?)?);
-                }
-            }
-        }
-        self.record(debt).await?;
-        for (group, count) in degraded.into_iter().enumerate() {
-            if count != 0
-                && let Some(metrics) = self.mirror_metrics(group)
-            {
-                metrics.degraded_write_items.add(count);
-            }
+                self.update_groups(&r, groups, &mut responses, kind, Some(until))
+                    .await
+            })
+            .await?;
+        } else {
+            self.update_groups(&r, groups, &mut responses, kind, None)
+                .await?;
         }
         Ok(Response::new(api::BatchUpdateBlobsResponse { responses }))
     }
@@ -415,6 +513,10 @@ impl ContentAddressableStorage for Cluster {
         Ok(Response::new(api::BatchReadBlobsResponse { responses }))
     }
 }
+
+#[cfg(test)]
+#[path = "cas/live_write_tests.rs"]
+mod live_write_tests;
 
 #[cfg(test)]
 mod tests {
