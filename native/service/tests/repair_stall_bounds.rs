@@ -281,7 +281,8 @@ async fn quiet(calls: &mut mpsc::Receiver<Gate>) {
     }
 }
 
-async fn seed(channel: &Channel, blobs: &[Blob]) {
+async fn seed<'a>(channel: &Channel, blobs: impl IntoIterator<Item = &'a Blob>) {
+    let blobs: Vec<_> = blobs.into_iter().collect();
     let reply = ContentAddressableStorageClient::new(channel.clone())
         .batch_update_blobs(BatchUpdateBlobsRequest {
             digest_function: 1,
@@ -408,6 +409,121 @@ async fn start_router(
         .unwrap()
 }
 
+struct Fixture {
+    path: std::path::PathBuf,
+    blobs: Arc<[Blob]>,
+    replicas: Vec<Arc<Mutex<Replica>>>,
+    calls: mpsc::Receiver<Gate>,
+    servers: JoinSet<()>,
+    router: Service,
+    channel: Channel,
+    _root: Arc<TestRoot>,
+}
+
+impl Fixture {
+    async fn start() -> Self {
+        let root = Arc::new(TestRoot::new().unwrap());
+        let path = root.store("actions").unwrap();
+        let blobs: Arc<[Blob]> = (0..DEBTS)
+            .map(|item| Blob::new(item / 2, item))
+            .chain((0..2).map(|item| Blob::new(FOREGROUND, item)))
+            .collect();
+        let mut ports = [[0; MEMBERS]; GROUPS];
+        let mut replicas = Vec::new();
+        let (events, calls) = mpsc::channel(16);
+        let mut servers = JoinSet::new();
+        for (group, triple) in ports.iter_mut().enumerate() {
+            for (member, port) in triple.iter_mut().enumerate() {
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                *port = listener.local_addr().unwrap().port();
+                let replica = Arc::new(Mutex::new(Replica::default()));
+                let peer = Peer {
+                    group,
+                    member,
+                    pin: format!("{:064x}", group * MEMBERS + member + 1)
+                        .parse()
+                        .unwrap(),
+                    blobs: Arc::clone(&blobs),
+                    replica: Arc::clone(&replica),
+                    events: events.clone(),
+                };
+                replicas.push(replica);
+                servers.spawn(async move {
+                    Server::builder()
+                        .add_service(CapabilitiesServer::new(peer.clone()))
+                        .add_service(ContentAddressableStorageServer::new(peer.clone()))
+                        .add_service(ByteStreamServer::new(peer))
+                        .serve_with_incoming(TcpListenerStream::new(listener))
+                        .await
+                        .unwrap();
+                });
+            }
+        }
+        drop(events);
+        let router = start_router(Arc::clone(&root), &path, ports).await;
+        let channel = Endpoint::from_shared(format!("http://{}", router.ready.address))
+            .unwrap()
+            .connect_timeout(EVENT)
+            .connect()
+            .await
+            .unwrap();
+        Self {
+            _root: root,
+            path,
+            blobs,
+            replicas,
+            calls,
+            servers,
+            router,
+            channel,
+        }
+    }
+
+    async fn verify_final(mut self, stored: impl IntoIterator<Item = usize>) {
+        let stored: BTreeSet<_> = stored.into_iter().collect();
+        let repairs = stored.iter().filter(|&&item| item < DEBTS).count() as u64;
+        let metrics = self.router.ready.inventory.unwrap();
+        wait_repairs(metrics, repairs).await;
+
+        for (slot, replica) in self.replicas.iter().enumerate() {
+            let group = slot / MEMBERS;
+            let replica = replica.lock().unwrap();
+            let expected: BTreeMap<_, _> = stored
+                .iter()
+                .copied()
+                .filter(|&item| self.blobs[item].group == group)
+                .map(|item| (item, self.blobs[item].bytes.clone()))
+                .collect();
+            assert_eq!(replica.objects, expected, "replica {slot}");
+            if slot % MEMBERS == 2 && group != FOREGROUND {
+                assert_eq!(replica.readbacks, expected.keys().copied().collect());
+            } else {
+                assert!(replica.readbacks.is_empty());
+            }
+        }
+        self.router.crash(EVENT).expect("stop and reap authority");
+        let store = Store::open(&self.path, 16 << 20, 1024, 4096).unwrap();
+        assert!(store.pending_repairs(None).unwrap().is_empty());
+        self.servers.shutdown().await;
+    }
+}
+
+async fn wait_repairs(metrics: SocketAddrV4, repairs: u64) {
+    timeout(RPC, async {
+        loop {
+            let completed = counter(metrics, "repair_completions").await;
+            assert!(completed <= repairs);
+            assert_eq!(counter(metrics, "repair_failures").await, 0);
+            if completed == repairs {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("verified repairs were not retired");
+}
+
 #[tokio::test]
 async fn stalled_repairs_respect_group_and_transfer_bounds_until_verified() {
     timeout(Duration::from_secs(40), exercise())
@@ -416,77 +532,40 @@ async fn stalled_repairs_respect_group_and_transfer_bounds_until_verified() {
 }
 
 async fn exercise() {
-    let root = Arc::new(TestRoot::new().unwrap());
-    let path = root.store("actions").unwrap();
-    let blobs: Arc<[Blob]> = (0..DEBTS)
-        .map(|item| Blob::new(item / 2, item))
-        .chain((0..2).map(|item| Blob::new(FOREGROUND, item)))
-        .collect();
-    let mut ports = [[0; MEMBERS]; GROUPS];
-    let mut replicas = Vec::new();
-    let (events, mut calls) = mpsc::channel(16);
-    let mut servers = JoinSet::new();
-    for (group, triple) in ports.iter_mut().enumerate() {
-        for (member, port) in triple.iter_mut().enumerate() {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-            *port = listener.local_addr().unwrap().port();
-            let replica = Arc::new(Mutex::new(Replica::default()));
-            let peer = Peer {
-                group,
-                member,
-                pin: format!("{:064x}", group * MEMBERS + member + 1)
-                    .parse()
-                    .unwrap(),
-                blobs: Arc::clone(&blobs),
-                replica: Arc::clone(&replica),
-                events: events.clone(),
-            };
-            replicas.push(replica);
-            servers.spawn(async move {
-                Server::builder()
-                    .add_service(CapabilitiesServer::new(peer.clone()))
-                    .add_service(ContentAddressableStorageServer::new(peer.clone()))
-                    .add_service(ByteStreamServer::new(peer))
-                    .serve_with_incoming(TcpListenerStream::new(listener))
-                    .await
-                    .unwrap();
-            });
-        }
-    }
-    drop(events);
-    let mut router = start_router(Arc::clone(&root), &path, ports).await;
-    let metrics = router.ready.inventory.unwrap();
-    let channel = Endpoint::from_shared(format!("http://{}", router.ready.address))
-        .unwrap()
-        .connect_timeout(EVENT)
-        .connect()
-        .await
-        .unwrap();
+    let mut fixture = Fixture::start().await;
+    let metrics = fixture.router.ready.inventory.unwrap();
+    let Fixture {
+        path,
+        blobs,
+        calls,
+        channel,
+        ..
+    } = &mut fixture;
 
     // The authority durably queues every two-ack response in one page.
-    timeout(EVENT, seed(&channel, &blobs[..DEBTS]))
+    timeout(EVENT, seed(channel, &blobs[..DEBTS]))
         .await
         .unwrap();
-    let first = event(&mut calls, "first admitted repair").await;
+    let first = event(calls, "first admitted repair").await;
     assert_eq!(first.stage, Stage::FirstRead);
-    let second = event(&mut calls, "second repair while the first read is stalled").await;
+    let second = event(calls, "second repair while the first read is stalled").await;
     assert_eq!(second.stage, Stage::FirstRead);
     assert_ne!(blobs[first.item].group, blobs[second.item].group);
     // Give a third repair a chance to dispatch before foreground traffic
     // consumes the spare permits. Both observed reads are still blocked.
-    quiet(&mut calls).await;
+    quiet(calls).await;
 
     // Require both remaining slots to admit real transfers before releasing
     // a repair. The peer gates prove admission without probing for a timeout.
     let mut uploads = JoinSet::new();
-    upload(&channel, &blobs, DEBTS, &mut uploads);
-    let first_upload = event(&mut calls, "foreground transfer using the third slot").await;
+    upload(channel, blobs, DEBTS, &mut uploads);
+    let first_upload = event(calls, "foreground transfer using the third slot").await;
     assert_eq!(
         (first_upload.stage, first_upload.item),
         (Stage::Upload, DEBTS)
     );
-    upload(&channel, &blobs, DEBTS + 1, &mut uploads);
-    let second_upload = event(&mut calls, "foreground transfer using the fourth slot").await;
+    upload(channel, blobs, DEBTS + 1, &mut uploads);
+    let second_upload = event(calls, "foreground transfer using the fourth slot").await;
     assert_eq!(
         (second_upload.stage, second_upload.item),
         (Stage::Upload, DEBTS + 1)
@@ -494,12 +573,12 @@ async fn exercise() {
 
     let first_item = first.item;
     first.release();
-    let readback = event(&mut calls, "post-copy verification").await;
+    let readback = event(calls, "post-copy verification").await;
     assert_eq!(
         (readback.stage, readback.item),
         (Stage::Readback, first_item)
     );
-    let debt = pending(&path).await;
+    let debt = pending(path).await;
     assert_eq!(debt["entries"], DEBTS);
     let groups = debt["groups"].as_array().unwrap();
     assert_eq!(groups.len(), GROUPS);
@@ -510,9 +589,9 @@ async fn exercise() {
     assert_eq!(counter(metrics, "repair_completions").await, 0);
 
     readback.release();
-    quiet(&mut calls).await; // Two uploads and the other repair still hold permits.
-    finish_upload(first_upload, &blobs, &mut uploads).await;
-    finish_upload(second_upload, &blobs, &mut uploads).await;
+    quiet(calls).await; // Two uploads and the other repair still hold permits.
+    finish_upload(first_upload, blobs, &mut uploads).await;
+    finish_upload(second_upload, blobs, &mut uploads).await;
     assert!(uploads.is_empty());
 
     // A staged repair remains active until its exact readback is released.
@@ -521,7 +600,7 @@ async fn exercise() {
     let mut verified = BTreeSet::from([first_item]);
     second.release();
     while verified.len() != DEBTS {
-        let call = event(&mut calls, "remaining repair or readback").await;
+        let call = event(calls, "remaining repair or readback").await;
         let item = call.item;
         assert!(item < DEBTS);
         match call.stage {
@@ -545,38 +624,82 @@ async fn exercise() {
         call.release();
     }
     assert!(active.is_empty());
-    timeout(RPC, async {
-        loop {
-            let completed = counter(metrics, "repair_completions").await;
-            assert!(completed <= DEBTS as u64);
-            assert_eq!(counter(metrics, "repair_failures").await, 0);
-            if completed == DEBTS as u64 {
-                break;
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("verified repairs were not retired");
+    fixture.verify_final(0..DEBTS + 2).await;
+}
 
-    for (slot, replica) in replicas.iter().enumerate() {
-        let group = slot / MEMBERS;
-        let replica = replica.lock().unwrap();
-        let expected: BTreeMap<_, _> = blobs
-            .iter()
-            .enumerate()
-            .filter(|(_, blob)| blob.group == group)
-            .map(|(item, blob)| (item, blob.bytes.clone()))
-            .collect();
-        assert_eq!(replica.objects, expected, "replica {slot}");
-        if slot % MEMBERS == 2 && group != FOREGROUND {
-            assert_eq!(replica.readbacks, expected.keys().copied().collect());
-        } else {
-            assert!(replica.readbacks.is_empty());
-        }
-    }
-    router.crash(EVENT).expect("stop and reap authority");
-    let store = Store::open(&path, 16 << 20, 1024, 4096).unwrap();
-    assert!(store.pending_repairs(None).unwrap().is_empty());
-    servers.shutdown().await;
+#[tokio::test]
+async fn stalled_repair_with_two_held_uploads_leaves_alternate_slot_unused() {
+    timeout(Duration::from_secs(30), exercise_foreground_headroom())
+        .await
+        .expect("foreground repair headroom fixture deadline");
+}
+
+async fn exercise_foreground_headroom() {
+    let mut fixture = Fixture::start().await;
+    let metrics = fixture.router.ready.inventory.unwrap();
+    let Fixture {
+        path,
+        blobs,
+        calls,
+        channel,
+        ..
+    } = &mut fixture;
+    let mut uploads = JoinSet::new();
+    upload(channel, blobs, DEBTS, &mut uploads);
+    let first_upload = event(calls, "first held upload before queuing repair").await;
+    assert_eq!(
+        (first_upload.stage, first_upload.item),
+        (Stage::Upload, DEBTS)
+    );
+    upload(channel, blobs, DEBTS + 1, &mut uploads);
+    let second_upload = event(calls, "second held upload before queuing repair").await;
+    assert_eq!(
+        (second_upload.stage, second_upload.item),
+        (Stage::Upload, DEBTS + 1)
+    );
+
+    // One page contains a group 0 primary and an otherwise healthy group 1
+    // candidate. A primary plus the two held uploads leaves only one slot.
+    const STALLED: usize = 0;
+    const HEALTHY: usize = 2;
+    timeout(EVENT, seed(channel, [&blobs[STALLED], &blobs[HEALTHY]]))
+        .await
+        .unwrap();
+    let primary = event(calls, "primary read with two foreground permits held").await;
+    assert_eq!((primary.stage, primary.item), (Stage::FirstRead, STALLED));
+    quiet(calls).await;
+    assert!(uploads.try_join_next().is_none(), "a held upload completed");
+    let debt = pending(path).await;
+    assert_eq!(debt["entries"], 2);
+    assert_eq!(debt["groups"][0]["entries"], 1);
+    assert_eq!(debt["groups"][1]["entries"], 1);
+    assert_eq!(counter(metrics, "repair_completions").await, 0);
+
+    primary.release();
+    let readback = event(calls, "primary readback with alternate still pending").await;
+    assert_eq!((readback.stage, readback.item), (Stage::Readback, STALLED));
+    assert_eq!(pending(path).await["entries"], 2);
+    assert_eq!(counter(metrics, "repair_completions").await, 0);
+    readback.release();
+
+    // The healthy repair must now use the serial slot while both upload
+    // gates remain closed. Its copied payload still needs readback.
+    let healthy = event(calls, "healthy repair after the primary releases its slot").await;
+    assert_eq!((healthy.stage, healthy.item), (Stage::FirstRead, HEALTHY));
+    healthy.release();
+    let readback = event(calls, "healthy repair readback").await;
+    assert_eq!((readback.stage, readback.item), (Stage::Readback, HEALTHY));
+    assert_eq!(pending(path).await["groups"][1]["entries"], 1);
+    assert!(uploads.try_join_next().is_none(), "a held upload completed");
+    readback.release();
+
+    wait_repairs(metrics, 2).await;
+    assert_eq!(pending(path).await["entries"], 0);
+    assert!(uploads.try_join_next().is_none(), "a held upload completed");
+    finish_upload(first_upload, blobs, &mut uploads).await;
+    finish_upload(second_upload, blobs, &mut uploads).await;
+    assert!(uploads.is_empty());
+    fixture
+        .verify_final([STALLED, HEALTHY, DEBTS, DEBTS + 1])
+        .await;
 }
