@@ -8,6 +8,12 @@ profiles enforce a 3 MiB aggregate limit for batch reads and updates.
 Transfer larger blobs using ByteStream with identity encoding, a
 SHA-256 digest and the default instance.
 
+The ActionCache limit remains **64 MiB total** across distinct file,
+stdout and stderr digests in a result. Repeated references count once.
+For example, a 128 MiB CAS artifact can use direct ByteStream transfer,
+but the owner refuses an action result that references it. Account for
+the combined output size when qualifying builds for remote cache hits.
+
 Initialize this profile in a fresh, dedicated directory on the intended
 filesystem. The filesystem must support anonymous temporary files
 (`O_TMPFILE`) and the serving process must be able to reopen them
