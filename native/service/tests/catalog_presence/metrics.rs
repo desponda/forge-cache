@@ -252,21 +252,93 @@ async fn metadata(
     (path, observation, tasks)
 }
 
-fn router(root: &TestRoot, config: &Path) -> Service {
+fn router_command(config: &Path, metrics_port: u16) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
     command
         .env_clear()
         .env("TOKIO_WORKER_THREADS", "2")
-        .env("FORGE_INVENTORY_PORT", "0")
+        .env("FORGE_INVENTORY_PORT", metrics_port.to_string())
         .arg("quorum-router")
         .arg(config)
         .arg("0");
-    let service = root.start(command, START).expect("metrics-enabled router");
+    command
+}
+
+fn router(root: &TestRoot, config: &Path) -> Service {
+    let service = root
+        .start(router_command(config, 0), START)
+        .expect("metrics-enabled router");
     assert!(
         service.ready.inventory.is_some(),
         "metrics endpoint missing"
     );
     service
+}
+
+fn refuse_metrics_port(root: &TestRoot, config: &Path, port: u16, diagnostic: &str) {
+    let error = match root.start(router_command(config, port), START) {
+        Ok(service) => panic!(
+            "metrics on reserved port {port} announced {:?}",
+            service.ready
+        ),
+        Err(error) => error,
+    };
+    assert!(error.cleanup_error.is_none(), "{error}");
+    let exit = error
+        .exit
+        .as_ref()
+        .expect("router must exit before readiness");
+    assert_eq!(exit.status.code(), Some(1), "{error}");
+    assert!(exit.stdout.is_empty(), "{error}");
+    assert!(exit.stderr.contains(diagnostic), "port {port}: {error}");
+}
+
+#[test]
+fn quorum_metrics_reject_offline_bootstrap_owner_and_voter_ports() {
+    let root = TestRoot::new().unwrap();
+    let listeners: [_; 6] =
+        std::array::from_fn(|_| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+    let [v1, v2, v3, a, b, c] = listeners
+        .each_ref()
+        .map(|socket| socket.local_addr().unwrap().port());
+    let mut listeners = listeners.map(Some);
+    let config = root.path().join("reserved-metrics.conf");
+    fs::write(
+        &config,
+        configuration([v1, v2, v3], [a, b, c], [[1; 32], [2; 32], [3; 32]]),
+    )
+    .unwrap();
+
+    for (slot, port, diagnostic) in [
+        (
+            5,
+            c,
+            "replica ports must be distinct, nonzero and external to the router",
+        ),
+        (
+            2,
+            v3,
+            "catalog ports must be distinct, nonzero and separate from owners and listener",
+        ),
+    ] {
+        // Release the chosen endpoint so the refusal has to come from the
+        // bootstrap policy rather than the operating system's bind check.
+        drop(listeners[slot].take());
+        refuse_metrics_port(&root, &config, port, diagnostic);
+    }
+}
+
+fn refuse_appended_metrics_port(root: &TestRoot, config: &Path, catalog: &Observation, port: u16) {
+    let before = catalog.calls.load(Relaxed);
+    refuse_metrics_port(
+        root,
+        config,
+        port,
+        "catalog placement does not match the pinned history",
+    );
+    // Startup must ask the catalog for the route: the bootstrap has no
+    // record of appended members. Membership and a KV read are both needed.
+    assert!(catalog.calls.load(Relaxed) >= before + 2);
 }
 
 fn operator(root: &TestRoot, config: &Path, verb: &str, arguments: &[&str]) -> String {
@@ -380,6 +452,14 @@ async fn quorum_metrics_show_only_the_committed_group_prefix_without_catalog_rpc
         observe_route(service).await;
         scrape(service, &catalog, 1).await;
     }
+    stop(&mut owners[3]);
+    refuse_appended_metrics_port(&root, &config, &catalog, d);
+    let mut reopened = root.owner(&root.path().join("metrics-owner-3"), d);
+    reopened
+        .env("TOKIO_WORKER_THREADS", "2")
+        .env("FORGE_REQUIRE_EXISTING_STORE", "1");
+    owners[3] = root.start(reopened, START).expect("reopen prepared owner");
+
     let abort = operator(
         &root,
         &config,
@@ -409,14 +489,21 @@ async fn quorum_metrics_show_only_the_committed_group_prefix_without_catalog_rpc
     observe_route(&right).await;
     scrape(&right, &catalog, 2).await;
 
-    for owner in &mut owners {
-        stop(owner);
-    }
     catalog.offline.store(true, Relaxed);
+    let before = catalog.calls.load(Relaxed);
     refused(
         "ordinary RPC must still require catalog",
         probe(&left).await,
     );
+    assert!(catalog.calls.load(Relaxed) > before);
+
+    catalog.offline.store(false, Relaxed);
+    stop(&mut owners[5]);
+    refuse_appended_metrics_port(&root, &config, &catalog, f);
+    for owner in &mut owners[..5] {
+        stop(owner);
+    }
+    catalog.offline.store(true, Relaxed);
     for service in [&left, &right] {
         scrape(service, &catalog, 2).await;
         scrape(service, &catalog, 2).await;
