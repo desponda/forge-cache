@@ -71,6 +71,9 @@ enum Fault {
     #[default]
     None,
     Concurrent(Vec<Put>),
+    RewriteConfig {
+        lease: i64,
+    },
     BumpUsage,
     LoseReads,
     LoseReply,
@@ -132,7 +135,7 @@ impl Ledger {
                 "duplicate mutation in a single txn"
             );
             assert!(
-                self.rows.len() < 16,
+                self.rows.contains_key(&key) || self.rows.len() < 67,
                 "fixture ledger exceeded its row bound"
             );
             let (created, version) = self
@@ -151,6 +154,12 @@ impl Ledger {
                 },
             );
         }
+    }
+
+    fn rewrite_config(&mut self, lease: i64) {
+        let value = self.rows[CONFIG].value.clone();
+        self.write([put(CONFIG, value)]);
+        self.rows.get_mut(CONFIG).unwrap().lease = lease;
     }
 
     fn transact(&mut self, index: usize, request: Txn) -> Result<TxnReply, Status> {
@@ -178,6 +187,10 @@ impl Ledger {
             match std::mem::take(&mut self.fault) {
                 Fault::Concurrent(replacement) => {
                     self.write(replacement);
+                    Fault::None
+                }
+                Fault::RewriteConfig { lease } => {
+                    self.rewrite_config(lease);
                     Fault::None
                 }
                 Fault::BumpUsage => {
@@ -395,6 +408,61 @@ async fn config_change_between_snapshot_and_commit_fences_the_mutation() {
     assert_eq!(ledger.rows[CONFIG].value, b"other configuration");
     assert!(!ledger.rows.contains_key(&object(FIRST)));
     ledger.assert_accounting([0; 3]);
+}
+
+#[tokio::test]
+async fn accounting_gates_refuse_rewritten_or_leased_config_on_initial_read() {
+    for lease in [0, 51] {
+        let fixture = Fixture::start([0; 3]).await;
+        if lease == 0 {
+            fixture.ledger().rewrite_config(0);
+        } else {
+            // Model a config created with a lease, with no later rewrite.
+            fixture.ledger().rows.get_mut(CONFIG).unwrap().lease = lease;
+        }
+
+        let ready = fixture.catalog.ready().await;
+        let publish = fixture.catalog.publish(&[FIRST]).await;
+        let ledger = fixture.ledger();
+        assert_eq!(ledger.rows[CONFIG].value, fixture.catalog.config);
+        assert_eq!(ledger.rows[CONFIG].lease, lease);
+        assert_eq!(ledger.rows[CONFIG].version, if lease == 0 { 2 } else { 1 });
+        for result in [ready, publish] {
+            let error = result.expect_err("matching config bytes alone must not pass");
+            assert!(matches!(
+                error.code(),
+                Code::DataLoss | Code::FailedPrecondition
+            ));
+        }
+        ledger.assert_read_only();
+        ledger.assert_accounting([0; 3]);
+    }
+}
+
+#[tokio::test]
+async fn accounting_gates_fence_same_value_config_rewrite_between_read_and_commit() {
+    for lease in [0, 51] {
+        let fixture = Fixture::start([0; 3]).await;
+        let revision = fixture.ledger().rows[CONFIG].revision;
+        fixture.fault(Fault::RewriteConfig { lease });
+        let result = fixture.catalog.publish(&[FIRST]).await;
+
+        let ledger = fixture.ledger();
+        let config = &ledger.rows[CONFIG];
+        assert_eq!(config.value, fixture.catalog.config);
+        assert_eq!(config.created, revision);
+        assert!(config.revision > revision);
+        assert_eq!(config.lease, lease);
+        let error = result.expect_err("the stale config revision must fence publication");
+        assert!(matches!(
+            error.code(),
+            Code::DataLoss | Code::FailedPrecondition
+        ));
+        assert_eq!(ledger.calls.writes, [1, 0, 0]);
+        assert_eq!(ledger.calls.committed, 0);
+        assert!(!ledger.rows.contains_key(&object(FIRST)));
+        ledger.assert_accounting([0; 3]);
+    }
 }
 
 #[tokio::test]
@@ -647,6 +715,74 @@ fn distinct_fixtures(count: usize) -> Vec<Blob> {
             (Sha256::digest(data.as_bytes()).into(), data.len() as u64)
         })
         .collect()
+}
+
+#[tokio::test]
+async fn accounting_gates_count_distinct_receipts_across_read_pages() {
+    let fixture = Fixture::start([0; 3]).await;
+    let items = distinct_fixtures(65);
+    let receipt = |item| {
+        let key = object(item);
+        put(&key, record::seal(&key, &fixture.catalog.fingerprint))
+    };
+    fixture.ledger().write(
+        items[..64]
+            .iter()
+            .copied()
+            .map(receipt)
+            .chain([put(USAGE_KEY, usage([64, 0, 0]))]),
+    );
+    fixture.ledger().assert_accounting([64, 0, 0]);
+    let mut requested = items[..64].to_vec();
+    requested.extend([items[0], items[63]]);
+    fixture.catalog.require(&requested).await.unwrap();
+    fixture.catalog.preflight(&requested).await.unwrap();
+
+    // Update usage at the same revision but undercount the new receipt.
+    fixture
+        .ledger()
+        .write([receipt(items[64]), put(USAGE_KEY, usage([64, 0, 0]))]);
+    requested.push(items[64]);
+    let read = fixture.catalog.require(&requested).await;
+    let preflight = fixture.catalog.preflight(&requested).await;
+    assert_eq!(read.unwrap_err().code(), Code::DataLoss);
+    assert_eq!(preflight.unwrap_err().code(), Code::DataLoss);
+    let ledger = fixture.ledger();
+    ledger.assert_read_only();
+    assert_eq!(ledger.rows.len(), 67);
+    assert_eq!(ledger.rows[USAGE_KEY].value, usage([64, 0, 0]));
+}
+
+#[tokio::test]
+async fn accounting_gates_refuse_an_action_with_unattributed_bytes() {
+    let fixture = Fixture::start([0; 3]).await;
+    let key = record::action_key(ACTION, 1);
+    let payload = crate::api::ActionResult {
+        exit_code: 7,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let row = record::seal(&key, &payload);
+    let correct_bytes = payload.len() as u64;
+    fixture.ledger().write([
+        put(&key, row.clone()),
+        put(USAGE_KEY, usage([0, 1, correct_bytes])),
+    ]);
+    assert_eq!(fixture.catalog.action(ACTION, 1).await.unwrap(), payload);
+    fixture.ledger().assert_accounting([0, 1, correct_bytes]);
+
+    let inconsistent_usage = usage([0, 1, correct_bytes + 1]);
+    fixture
+        .ledger()
+        .write([put(USAGE_KEY, inconsistent_usage.clone())]);
+    let read = fixture.catalog.action(ACTION, 1).await;
+    let duplicate = fixture.catalog.put_action(ACTION, 1, &payload).await;
+    assert_eq!(read.unwrap_err().code(), Code::DataLoss);
+    assert_eq!(duplicate.unwrap_err().code(), Code::DataLoss);
+    let ledger = fixture.ledger();
+    ledger.assert_read_only();
+    assert_eq!(ledger.rows[&key].value, row);
+    assert_eq!(ledger.rows[USAGE_KEY].value, inconsistent_usage);
 }
 
 #[tokio::test]
