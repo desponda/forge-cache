@@ -19,6 +19,9 @@ pub(super) struct Epoch {
     pub(super) revision: i64,
     pub(super) bytes: Vec<u8>,
     pub(super) routes: Routes,
+    // Only the prepare this router saw immediately before an exact abort.
+    // Never retain its channels or allow an older write to follow a chain.
+    pub(super) aborted_from: Option<i64>,
     views: OnceLock<Result<Views, Status>>,
 }
 
@@ -90,13 +93,14 @@ impl Catalog {
                 return Err(invalid());
             }
         }
-        let observed = Arc::new(Epoch {
+        let mut observed = Epoch {
             origin,
             revision: row.revision,
             bytes: row.value,
             routes,
             views: OnceLock::new(),
-        });
+            aborted_from: None,
+        };
         let mut cursor = self.installed.write().map_err(|_| invalid())?;
         if let Some(known) = &*cursor {
             match known.revision.cmp(&observed.revision) {
@@ -107,8 +111,22 @@ impl Catalog {
                 }
                 // A slow read may finish after another request installed the
                 // successor. Keep the reply's own fence for its transaction.
-                std::cmp::Ordering::Greater if known.includes(&observed) => return Ok(observed),
-                std::cmp::Ordering::Less if observed.includes(known) => (),
+                std::cmp::Ordering::Greater if known.includes(&observed) => {
+                    return Ok(Arc::new(observed));
+                }
+                std::cmp::Ordering::Less if observed.includes(known) => {
+                    if self.base.two_copy
+                        && known.routes.next.is_some()
+                        && observed.routes.next.is_none()
+                        && known
+                            .routes
+                            .abort()
+                            .and_then(|routes| routes.encode(&self.base))
+                            .is_ok_and(|bytes| bytes == observed.bytes)
+                    {
+                        observed.aborted_from = Some(known.revision);
+                    }
+                }
                 _ => return Err(invalid()),
             }
         }
@@ -116,6 +134,7 @@ impl Catalog {
             bank.show_committed(self.base.groups.len() + observed.routes.current.added.len())
                 .map_err(|_| invalid())?;
         }
+        let observed = Arc::new(observed);
         *cursor = Some(observed.clone());
         Ok(observed)
     }
@@ -226,6 +245,38 @@ impl Cluster {
         ))
     }
 
+    /// Resume on the original placement only after observing its exact
+    /// abort revision. A concurrent activation or new prepare needs a fresh
+    /// request. Local live authorities already resolved their own decision.
+    pub(in super::super) async fn after_destination<'a, T>(
+        &'a self,
+        source: &'a Self,
+        revision: i64,
+        result: Result<T, Status>,
+    ) -> Result<(Cow<'a, Self>, i64), Status> {
+        let Err(error) = result else {
+            return Ok((Cow::Borrowed(source), revision));
+        };
+        let Some(catalog) = self.catalog() else {
+            return Err(error);
+        };
+        if !crate::frontend::disconnected(&error) || source.destination().is_none() {
+            return Err(error);
+        }
+        let Some(aborted) = catalog.abandon_pending(revision).await? else {
+            return Err(error);
+        };
+        let (active, observed) = self.routed()?;
+        if observed != aborted
+            || !active.tolerate_one
+            || active.destination().is_some()
+            || active.shards.len() != source.shards.len()
+        {
+            return Err(Status::aborted("placement changed after abort"));
+        }
+        Ok((active, observed))
+    }
+
     /// Use only after admission by the catalog. A later installed epoch
     /// is safe because published blob receipts are immutable.
     pub(in super::super) fn routed(&self) -> Result<(Cow<'_, Self>, i64), Status> {
@@ -253,8 +304,8 @@ impl Cluster {
             target.metrics = None;
             current.staging = Some(Bridge::new(target));
         }
-        // A quorum append has no process-local rollback. A destination
-        // failure must never turn into a source-only acknowledgement.
+        // A quorum append has no process-local rollback. Restoring the
+        // two-copy policy requires a confirmed catalog transition.
         debug_assert!(current.staging.is_none() || !current.tolerate_one);
         Ok((Cow::Owned(current), epoch.revision))
     }

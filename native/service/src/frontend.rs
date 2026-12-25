@@ -223,6 +223,49 @@ impl Frontend {
     }
 }
 
+// Only a concrete socket refusal or reset on an owner RPC can justify
+// abandoning a prepared catalog placement. Never infer provenance from a
+// peer's status code, message, timeout or an admission error.
+#[derive(Debug)]
+struct OwnerDisconnected;
+
+impl std::fmt::Display for OwnerDisconnected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("owner connection lost")
+    }
+}
+
+impl Error for OwnerDisconnected {}
+
+fn disconnected(error: &Status) -> bool {
+    error.code() == Code::Unavailable
+        && error
+            .source()
+            .is_some_and(|cause| cause.is::<OwnerDisconnected>())
+}
+
+fn owner_unavailable(error: &Status) -> Status {
+    use std::io::{Error as IoError, ErrorKind};
+
+    let mut status = Status::unavailable("owner unavailable");
+    let mut cause = error.source();
+    while let Some(source) = cause {
+        if let Some(io) = source.downcast_ref::<IoError>()
+            && matches!(
+                io.kind(),
+                ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+            )
+        {
+            // Keep the classification in-process only, without forwarding
+            // the transport's details or relying on wire metadata.
+            status.set_source(Arc::new(OwnerDisconnected));
+            break;
+        }
+        cause = source.source();
+    }
+    status
+}
+
 async fn forward_until<T>(
     call: impl Future<Output = Result<Response<T>, Status>>,
     deadline: tokio::time::Instant,
@@ -236,7 +279,7 @@ async fn forward_until<T>(
                     Code::Unknown | Code::Cancelled | Code::Unavailable
                 ) =>
         {
-            Err(Status::unavailable("owner unavailable"))
+            Err(owner_unavailable(&e))
         }
         Ok(Err(e)) => Err(e),
         Ok(Ok(response)) => Ok(Response::new(response.into_inner())),

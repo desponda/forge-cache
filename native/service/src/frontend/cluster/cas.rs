@@ -545,17 +545,43 @@ impl ContentAddressableStorage for Cluster {
             }
         }
         let kind = route.unary_kind();
-        if let Some((target, moving)) = staging
+        let (writer, revision) = if let Some((target, moving)) = staging
             && moving.iter().any(|group| !group.is_empty())
         {
             let until = deadline();
             live_write(until, async {
-                route
+                let staged = route
                     .stage_write(
                         until,
                         target.update_groups(&r, moving, &mut responses, kind, Some(until)),
                     )
-                    .await?;
+                    .await;
+                // An earlier replica may already have refused some valid
+                // positions. Never use a later disconnect to erase that
+                // evidence. Invalid caller inputs were never grouped.
+                if let Err(error) = &staged
+                    && groups
+                        .iter()
+                        .flatten()
+                        .any(|&i| responses[i].status.is_some())
+                {
+                    if self.tolerate_one
+                        && self.catalog().is_some()
+                        && crate::frontend::disconnected(error)
+                    {
+                        // We have no source acknowledgements. Keep the
+                        // original item refusals, fail every other item and
+                        // send no writes or catalog publications.
+                        for item in &mut responses {
+                            if item.status.is_none() {
+                                item.status = failure(Code::Unavailable);
+                            }
+                        }
+                        return Ok((std::borrow::Cow::Borrowed(route), revision));
+                    }
+                    return Err(error.clone());
+                }
+                let (writer, revision) = self.after_destination(route, revision, staged).await?;
                 // Only valid requests appear in groups. A transient item
                 // rejection may use the old placement once publication is
                 // fenced. Never clear a malformed or integrity response.
@@ -572,23 +598,25 @@ impl ContentAddressableStorage for Cluster {
                         status.is_none()
                     });
                 }
-                route
+                writer
                     .update_groups(&r, groups, &mut responses, kind, Some(until))
-                    .await
+                    .await?;
+                Ok((writer, revision))
             })
-            .await?;
+            .await?
         } else {
             route
                 .update_groups(&r, groups, &mut responses, kind, None)
                 .await?;
-        }
+            (std::borrow::Cow::Borrowed(route), revision)
+        };
         if let Some((catalog, pending)) = publication
             && !pending.is_empty()
         {
             let mut accepted = successful_items(&responses)?;
             accepted.retain(|key| pending.contains(key));
             if let Err(error) = self
-                .publish_routed(catalog, route, revision, &accepted)
+                .publish_routed(catalog, &writer, revision, &accepted)
                 .await
             {
                 if !matches!(error.code(), Code::ResourceExhausted | Code::Aborted) {

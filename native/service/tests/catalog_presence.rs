@@ -13,6 +13,8 @@ mod owner_status;
 mod repair_meter;
 #[path = "catalog_presence/repeated.rs"]
 mod repeated;
+#[path = "catalog_presence/rollback_fixture.rs"]
+mod rollback_fixture;
 #[path = "catalog_presence/unpublished.rs"]
 mod unpublished;
 #[path = "catalog_presence/upload_lifetime.rs"]
