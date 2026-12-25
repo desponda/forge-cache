@@ -20,7 +20,7 @@ done
 [ "$control:$guests" = 1:1 ] || fail 'Requires the disposable four-guest control VM'
 config=/etc/rancher/k3s/k3s.yaml
 [ -r "$config" ] || fail 'Missing local K3s configuration'
-for command in k3s timeout guest-k3s pod-traffic awk; do
+for command in k3s timeout guest-k3s guest-load pod-traffic awk; do
     command -v "$command" >/dev/null || fail "Missing $command"
 done
 fixture=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -168,6 +168,7 @@ wait_health() (
     done
 )
 . "$fixture/status.sh"
+. "$fixture/direct.sh"
 load() {
     operation=$1 start=$2 count=$3 label=$4
     router_exec 8 /usr/local/bin/guest-load "$operation" 19000 "$start" "$count" >"$out/$label.load.json"
@@ -291,6 +292,8 @@ done
 event "repair-drained $new_owner"
 placement repaired
 verify_ledger repaired
+direct_recovery
+event "direct-recovery owners=3 copies=$((3 * (32 + acked)))"
 start_traffic resumed 2048 30
 witness 0 resumed
 finish_traffic 0
