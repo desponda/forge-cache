@@ -119,7 +119,7 @@ struct Source {
     identity: MetadataValue<Ascii>,
     rows: Arc<Vec<Blob>>,
     first_frame: Arc<AtomicU8>,
-    gate: Option<Gate>,
+    gate: Gate,
 }
 
 #[tonic::async_trait]
@@ -155,10 +155,9 @@ impl ByteStream for Source {
         let stream = tokio_stream::once((key, size)).then(move |(key, size)| {
             let source = source.clone();
             async move {
-                let gate = source
-                    .gate
-                    .filter(|gate| key == source.rows[0].item.0 && !*gate.release.borrow());
-                let first = if gate.is_some() {
+                let mut gate = source.gate;
+                let held = key == source.rows[0].item.0 && !*gate.release.borrow();
+                let first = if held {
                     HELD_FRAME_FIRST
                 } else {
                     ANOTHER_FRAME_FIRST
@@ -169,7 +168,7 @@ impl ByteStream for Source {
                     Ordering::Relaxed,
                     Ordering::Relaxed,
                 );
-                if let Some(mut gate) = gate {
+                if held {
                     let (live, watch_live) = oneshot::channel();
                     gate.held
                         .try_send(Held {
@@ -199,7 +198,7 @@ async fn start_source(
     path: &Path,
     rows: Arc<Vec<Blob>>,
     first_frame: Arc<AtomicU8>,
-    gate: Option<Gate>,
+    gate: Gate,
     scripted: &mut JoinSet<()>,
 ) -> u16 {
     let mut store = open(path);
@@ -294,66 +293,93 @@ async fn wait_for_completions(address: SocketAddrV4, expected: [usize; 2]) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn connected_source_stall_does_not_pin_another_groups_durable_repairs() {
-    let root = TestRoot::new().unwrap();
-    let actions = root.store("authority").unwrap();
-    let ledger = ledger().map(Arc::new);
-    let dirs: [[PathBuf; 3]; 2] = std::array::from_fn(|group| {
-        std::array::from_fn(|member| root.store(&format!("owner-{group}-{member}")).unwrap())
-    });
-    for (group, dirs) in dirs.iter().enumerate() {
-        for path in &dirs[..2] {
-            let mut store = open(path);
-            for row in ledger[group].iter() {
-                store.put(row.item.0, &row.data).unwrap();
+struct Fixture {
+    root: TestRoot,
+    actions: PathBuf,
+    ledger: [Arc<Vec<Blob>>; 2],
+    dirs: [[PathBuf; 3]; 2],
+    ports: [[u16; 3]; 2],
+    owners: Vec<Service>,
+    scripted: JoinSet<()>,
+    first_frame: Arc<AtomicU8>,
+    release: [watch::Sender<bool>; 2],
+    events: [mpsc::Receiver<Held>; 2],
+}
+
+impl Fixture {
+    async fn start(hold: [bool; 2]) -> Self {
+        let root = TestRoot::new().unwrap();
+        let actions = root.store("authority").unwrap();
+        let ledger = ledger().map(Arc::new);
+        let dirs: [[PathBuf; 3]; 2] = std::array::from_fn(|group| {
+            std::array::from_fn(|member| root.store(&format!("owner-{group}-{member}")).unwrap())
+        });
+        for (group, dirs) in dirs.iter().enumerate() {
+            for path in &dirs[..2] {
+                let mut store = open(path);
+                for row in ledger[group].iter() {
+                    store.put(row.item.0, &row.data).unwrap();
+                }
             }
         }
-    }
 
-    let (release, gate) = watch::channel(false);
-    let (send, mut events) = mpsc::channel(4);
-    let gate = Gate {
-        held: send,
-        release: gate,
-    };
-    let first_frame = Arc::new(AtomicU8::new(0));
-    let mut ports = [[0; 3]; 2];
-    let mut scripted = JoinSet::new();
-    let mut owners = Vec::with_capacity(4);
-    for (group, dirs) in dirs.iter().enumerate() {
-        let gate = (group == 0).then(|| gate.clone());
-        ports[group][0] = start_source(
-            &dirs[0],
-            ledger[group].clone(),
-            first_frame.clone(),
-            gate,
-            &mut scripted,
-        )
-        .await;
-        for (member, path) in dirs.iter().enumerate().skip(1) {
-            let owner = start(&root, root.owner(path, 0));
-            ports[group][member] = owner.ready.address.port();
-            owners.push(owner);
+        let [(release0, gate0), (release1, gate1)] = hold.map(|held| watch::channel(!held));
+        let [(send0, events0), (send1, events1)] = [mpsc::channel(4), mpsc::channel(4)];
+        let gates = [
+            Gate {
+                held: send0,
+                release: gate0,
+            },
+            Gate {
+                held: send1,
+                release: gate1,
+            },
+        ];
+        let first_frame = Arc::new(AtomicU8::new(0));
+        let mut ports = [[0; 3]; 2];
+        let mut scripted = JoinSet::new();
+        let mut owners = Vec::with_capacity(4);
+        for (group, (dirs, gate)) in dirs.iter().zip(gates).enumerate() {
+            ports[group][0] = start_source(
+                &dirs[0],
+                ledger[group].clone(),
+                first_frame.clone(),
+                gate,
+                &mut scripted,
+            )
+            .await;
+            for (member, path) in dirs.iter().enumerate().skip(1) {
+                let owner = start(&root, root.owner(path, 0));
+                ports[group][member] = owner.ready.address.port();
+                owners.push(owner);
+            }
+        }
+        Self {
+            root,
+            actions,
+            ledger,
+            dirs,
+            ports,
+            owners,
+            scripted,
+            first_frame,
+            release: [release0, release1],
+            events: [events0, events1],
         }
     }
 
-    let start_authority = |port| {
-        let mut command = root.router(&actions, port, &ports);
+    fn authority(&self, port: u16) -> Service {
+        let mut command = self.root.router(&self.actions, port, &self.ports);
         command.env("FORGE_INVENTORY_PORT", "0");
-        start(&root, command)
-    };
-    let mut router = start_authority(0);
-    let port = router.ready.address.port();
-    stop(&mut router);
-    let debt: Vec<_> = ledger
-        .iter()
-        .flat_map(|group| group.iter().map(|b| b.item))
-        .collect();
-    let slow = &debt[..PER_GROUP];
-    {
-        let mut store = open(&actions);
-        store.queue_repairs(&debt).unwrap();
+        start(&self.root, command)
+    }
+
+    fn seed(&self, debt: &[Item]) -> u16 {
+        let mut router = self.authority(0);
+        let port = router.ready.address.port();
+        stop(&mut router);
+        let mut store = open(&self.actions);
+        store.queue_repairs(debt).unwrap();
         assert_eq!(store.pending_repairs(None).unwrap(), debt);
         assert!(
             store
@@ -361,12 +387,54 @@ async fn connected_source_stall_does_not_pin_another_groups_durable_repairs() {
                 .unwrap()
                 .is_empty()
         );
+        port
     }
 
-    let mut router = start_authority(port);
-    let mut held = next_hold(&mut events).await;
+    async fn verify(mut self, counts: [usize; 2]) {
+        assert!(
+            open(&self.actions)
+                .pending_repairs(None)
+                .unwrap()
+                .is_empty()
+        );
+        for mut owner in self.owners {
+            stop(&mut owner);
+        }
+        timeout(STOP, self.scripted.shutdown()).await.unwrap();
+        for ((paths, blobs), count) in self.dirs.iter().zip(&self.ledger).zip(counts) {
+            for path in paths {
+                let store = open(path);
+                for row in &blobs[..count] {
+                    let (key, size) = row.item;
+                    assert_eq!(
+                        store.get(key, size).unwrap().as_deref(),
+                        Some(row.data.as_slice())
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn crash(router: &mut Service) {
+    let exit = tokio::task::block_in_place(|| router.crash(STOP)).unwrap();
+    assert_eq!(exit.status.signal(), Some(9), "{exit:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connected_source_stall_does_not_pin_another_groups_durable_repairs() {
+    let mut fixture = Fixture::start([true, false]).await;
+    let debt: Vec<_> = fixture
+        .ledger
+        .iter()
+        .flat_map(|group| group.iter().map(|b| b.item))
+        .collect();
+    let slow = &debt[..PER_GROUP];
+    let port = fixture.seed(&debt);
+    let mut router = fixture.authority(port);
+    let mut held = next_hold(&mut fixture.events[0]).await;
     assert_eq!(
-        first_frame.load(Ordering::Relaxed),
+        fixture.first_frame.load(Ordering::Relaxed),
         HELD_FRAME_FIRST,
         "another repair streamed before the first ordered digest stalled"
     );
@@ -380,14 +448,13 @@ async fn connected_source_stall_does_not_pin_another_groups_durable_repairs() {
         held.is_live(),
         "slow repair stopped waiting before healthy progress"
     );
-    let exit = tokio::task::block_in_place(|| router.crash(STOP)).unwrap();
-    assert_eq!(exit.status.signal(), Some(9), "{exit:?}");
-    assert_eq!(open(&actions).pending_repairs(None).unwrap(), slow);
+    crash(&mut router);
+    assert_eq!(open(&fixture.actions).pending_repairs(None).unwrap(), slow);
 
-    let mut router = start_authority(port);
-    let mut held = next_hold(&mut events).await;
+    let mut router = fixture.authority(port);
+    let mut held = next_hold(&mut fixture.events[0]).await;
     assert!(held.is_live());
-    release.send(true).unwrap();
+    fixture.release[0].send(true).unwrap();
     timeout(
         START,
         wait_for_completions(router.ready.inventory.unwrap(), [PER_GROUP, 0]),
@@ -395,22 +462,44 @@ async fn connected_source_stall_does_not_pin_another_groups_durable_repairs() {
     .await
     .expect("slow debt did not retire after releasing the first frame");
     stop(&mut router);
-    assert!(open(&actions).pending_repairs(None).unwrap().is_empty());
+    fixture.verify([PER_GROUP; 2]).await;
+}
 
-    for mut owner in owners {
-        stop(&mut owner);
-    }
-    timeout(STOP, scripted.shutdown()).await.unwrap();
-    for (paths, blobs) in dirs.iter().zip(&ledger) {
-        for path in paths {
-            let store = open(path);
-            for row in blobs.iter() {
-                let (key, size) = row.item;
-                assert_eq!(
-                    store.get(key, size).unwrap().as_deref(),
-                    Some(row.data.as_slice())
-                );
-            }
-        }
-    }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn primary_retires_while_its_admitted_helper_is_stalled() {
+    let mut fixture = Fixture::start([true, true]).await;
+    let debt = fixture.ledger.each_ref().map(|blobs| blobs[0].item);
+    let port = fixture.seed(&debt);
+    let mut router = fixture.authority(port);
+    let mut primary = next_hold(&mut fixture.events[0]).await;
+    let mut helper = timeout_at(primary.since + PROGRESS, next_hold(&mut fixture.events[1]))
+        .await
+        .expect("assistant did not start while the primary was held");
+    assert!(primary.since < helper.since && primary.is_live());
+    fixture.release[0].send(true).unwrap();
+    timeout_at(
+        helper.since + PROGRESS,
+        wait_for_completions(router.ready.inventory.unwrap(), [1, 0]),
+    )
+    .await
+    .expect("verified primary did not retire while the assistant was held");
+    assert!(helper.is_live(), "helper timed out or was cancelled");
+    crash(&mut router);
+    assert_eq!(
+        open(&fixture.actions).pending_repairs(None).unwrap(),
+        debt[1..]
+    );
+
+    let mut router = fixture.authority(port);
+    let mut helper = next_hold(&mut fixture.events[1]).await;
+    assert!(helper.is_live());
+    fixture.release[1].send(true).unwrap();
+    timeout(
+        START,
+        wait_for_completions(router.ready.inventory.unwrap(), [0, 1]),
+    )
+    .await
+    .expect("helper debt did not retire after reopening and releasing its frame");
+    stop(&mut router);
+    fixture.verify([1, 1]).await;
 }

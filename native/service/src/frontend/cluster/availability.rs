@@ -139,7 +139,8 @@ impl Cluster {
     async fn retire_page(&self, items: Vec<Item>) -> Result<(), Status> {
         // The same non-retaining, identity-pinned owners remain assigned
         // throughout our action-store lock. A concurrent put of this digest
-        // cannot invalidate the three verified immutable copies.
+        // cannot invalidate the three verified immutable copies. A stalled
+        // page can retire verified subsets in separate immediate transactions.
         self.local_actions()?
             .run(move |store| {
                 let mut db = store
