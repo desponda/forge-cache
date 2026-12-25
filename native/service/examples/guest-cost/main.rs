@@ -31,6 +31,7 @@
 //! its captured device guest `boot_id` to retain process counts separately.
 //! To produce a scale comparison input, include one `scaleEvidence` bundle
 //! on the matching single-load hits phase, with usage for every guest.
+//! The output retains each associated device boot ID beside its usage delta.
 //! Aggregate RX and TX are endpoint accounting, which includes both ends
 //! of internal links when both guests report. They are not host NIC counters.
 //!
@@ -43,8 +44,8 @@
 //! including no client work. Mixed verifies do not count as stable hits.
 //! All inputs refer to one router (port 19000) and one guest-load corpus.
 //! Each load report must include positive elapsed time and ordered RPC
-//! percentiles consistent with elapsed time and the batch count. The scaled
-//! report must also include the completed RPC sample count, rates, and
+//! percentiles consistent with elapsed time, batch count and client lanes.
+//! The scaled report must also include the completed RPC sample count, rates, and
 //! internally consistent initial-group projections. Those projections
 //! describe workload distribution under modulo placement.
 //! Reject repeat seed ranges: acknowledgements for a retried/replayed range
@@ -78,6 +79,7 @@ use std::{
     process::ExitCode,
 };
 
+use guest_evidence::{check_device_boot, check_linked_boots, positive_metric, rpc_timing};
 use input::{byte_sum, invalid, label, number, require, text};
 
 const USAGE: &str = "usage: guest-cost MANIFEST.json | guest-cost -";
@@ -107,29 +109,6 @@ struct Load {
     span: Span,
     count: u64,
     bytes: u64,
-}
-
-fn positive_metric(report: &Value, field: &str) -> io::Result<f64> {
-    report[field]
-        .as_f64()
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .ok_or_else(|| invalid(format!("expected a positive finite {field}")))
-}
-
-fn check_rpc_timing(report: &Value, batches: u64, elapsed_ms: f64) -> io::Result<()> {
-    let rpc = &report["rpcMs"];
-    let p50 = positive_metric(rpc, "p50")?;
-    let p95 = positive_metric(rpc, "p95")?;
-    let p99 = positive_metric(rpc, "p99")?;
-    let rank = |percentile: u64| (batches * percentile).div_ceil(100);
-    require(
-        p50 <= p95
-            && p95 <= p99
-            && p99 <= elapsed_ms
-            && (rank(50) != rank(95) || p50 == p95)
-            && (rank(95) != rank(99) || p95 == p99),
-        "RPC percentiles disagree with order, sample ranks or elapsed time",
-    )
 }
 
 fn check_scale_metrics(report: &Value, count: u64, elapsed_ms: f64) -> io::Result<()> {
@@ -196,8 +175,6 @@ fn parse_load(report: &Value) -> io::Result<Load> {
             && number(report, "rpcCalls")? == batches,
         "guest-load router, payload or RPC counts differ from the workload",
     )?;
-    let elapsed_ms = positive_metric(report, "elapsedMs")?;
-    check_rpc_timing(report, batches, elapsed_ms)?;
     match text(report, "workload")? {
         "guest-load-v1" => {
             require(
@@ -207,8 +184,10 @@ fn parse_load(report: &Value) -> io::Result<Load> {
                         .all(|field| report.get(field).is_none()),
                 "unexpected scale fields in a serial guest-load report",
             )?;
+            rpc_timing(report, batches, 1)?;
         }
         "guest-load-scale-v1" => {
+            let clients = number(report, "clients")?;
             require(
                 report.as_object().is_some_and(|fields| fields.len() == 20)
                     && report["rpcMs"]
@@ -220,9 +199,10 @@ fn parse_load(report: &Value) -> io::Result<Load> {
                     && number(report, "successfulRpcCalls")? == batches
                     && number(report, "failedRpcCalls")? == 0
                     && number(&report["rpcMs"], "samples")? == batches
-                    && (1..=4).contains(&number(report, "clients")?),
+                    && (1..=4).contains(&clients),
                 "incomplete or failed scaled guest-load report",
             )?;
+            let (elapsed_ms, _) = rpc_timing(report, batches, clients)?;
             check_scale_metrics(report, count, elapsed_ms)?;
         }
         _ => return Err(invalid("unknown guest-load workload")),
@@ -282,6 +262,7 @@ struct Device<'a> {
     writes: u64,
     flushes: Option<u64>,
     network: Option<Network>,
+    boot_id: Option<&'a str>,
     usage: Option<&'a Value>,
 }
 
@@ -319,12 +300,13 @@ fn parse_device(record: &Value) -> io::Result<Device<'_>> {
         }),
     };
     let process = record.get("usage").filter(|value| !value.is_null());
-    if let Some(process) = process {
-        require(
-            usage::boot_id(process)? == text(record, "boot_id")?,
-            "device boot ID differs from its guest-usage delta",
-        )?;
-    }
+    let boot_id = if let Some(process) = process {
+        let boot = usage::boot_id(process)?;
+        check_device_boot(record, boot)?;
+        Some(boot)
+    } else {
+        None
+    };
     Ok(Device {
         guest,
         role,
@@ -333,6 +315,7 @@ fn parse_device(record: &Value) -> io::Result<Device<'_>> {
         writes,
         flushes,
         network,
+        boot_id,
         usage: process,
     })
 }
@@ -373,6 +356,7 @@ fn device_report(device: &Device<'_>) -> Value {
     });
     if let Some(process) = device.usage {
         report["usage"] = process.clone();
+        report["boot_id"] = json!(device.boot_id);
     }
     report
 }
@@ -464,20 +448,14 @@ fn phase_report<'a>(
                 && scale["verify"]["workload"] == "guest-load-scale-v1",
             "scale evidence must match the topology and sole verified hits load",
         )?;
-        require(
-            devices[0].usage.and_then(|v| v["boot_id"].as_str()) == Some(evidence.boot_id.as_str()),
-            "router boot ID differs from scale evidence",
+        check_linked_boots(
+            &evidence.boot_id,
+            devices.iter().map(|device| {
+                device
+                    .boot_id
+                    .ok_or_else(|| invalid("scale evidence requires every guest's usage delta"))
+            }),
         )?;
-        let mut boots = BTreeSet::new();
-        for device in &devices {
-            let usage = device
-                .usage
-                .ok_or_else(|| invalid("scale evidence requires every guest's usage delta"))?;
-            require(
-                boots.insert(usage::boot_id(usage)?),
-                "guest boot ID reused within scale phase",
-            )?;
-        }
     }
     let three_copies = unique
         .checked_mul(REPLICAS)

@@ -9,7 +9,12 @@ mod evidence;
 #[path = "support/guest_evidence.rs"]
 mod guest_evidence;
 
-use guest_evidence::Evidence;
+#[path = "guest-cost/usage.rs"]
+mod usage;
+
+use guest_evidence::{
+    Evidence, check_device_boot, check_linked_boots, number, positive_metric, rpc_timing, text,
+};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -54,21 +59,8 @@ fn require(condition: bool, reason: &'static str) -> io::Result<()> {
     }
 }
 
-fn count(report: &Value, field: &str) -> io::Result<u64> {
-    report[field]
-        .as_u64()
-        .ok_or_else(|| invalid(format!("invalid {field}")))
-}
-
 fn positive(number: f64) -> bool {
     number.is_finite() && number > 0.0
-}
-
-fn number(report: &Value, field: &str) -> io::Result<f64> {
-    report[field]
-        .as_f64()
-        .filter(|&n| positive(n))
-        .ok_or_else(|| invalid(format!("invalid {field}")))
 }
 
 fn group_counts<const N: usize>(report: &Value, field: &str) -> io::Result<[u64; N]> {
@@ -100,51 +92,34 @@ fn parse_load(row: &Value) -> io::Result<Run> {
         "expected a completed guest-load-scale-v1 verify report",
     )?;
     require(
-        count(row, "port")? == 19000,
+        number(row, "port")? == 19000,
         "expected guest router port 19000",
     )?;
-    let first = count(row, "first")?;
-    let items = count(row, "requestedCount")?;
-    let clients = count(row, "clients")?;
+    let first = number(row, "first")?;
+    let items = number(row, "requestedCount")?;
+    let clients = number(row, "clients")?;
     require(
         (1..=MAX_ITEMS).contains(&items)
             && (1..=4).contains(&clients)
             && first.checked_add(items - 1).is_some()
-            && count(row, "count")? == items
-            && count(row, "blobBytes")? == BLOB_BYTES
-            && count(row, "batchItems")? == BATCH_ITEMS
-            && count(row, "totalBytes")? == items * BLOB_BYTES,
+            && number(row, "count")? == items
+            && number(row, "blobBytes")? == BLOB_BYTES
+            && number(row, "batchItems")? == BATCH_ITEMS
+            && number(row, "totalBytes")? == items * BLOB_BYTES,
         "invalid or incomplete workload totals",
     )?;
 
     let calls = items.div_ceil(BATCH_ITEMS);
     let latency = &row["rpcMs"];
     require(
-        count(row, "rpcCalls")? == calls
-            && count(row, "successfulRpcCalls")? == calls
-            && count(row, "failedRpcCalls")? == 0
+        number(row, "rpcCalls")? == calls
+            && number(row, "successfulRpcCalls")? == calls
+            && number(row, "failedRpcCalls")? == 0
             && latency.as_object().is_some_and(|fields| fields.len() == 4)
-            && count(latency, "samples")? == calls,
+            && number(latency, "samples")? == calls,
         "invalid or incomplete RPC totals",
     )?;
-    let elapsed_ms = number(row, "elapsedMs")?;
-    let percentiles = [
-        (50, number(latency, "p50")?),
-        (95, number(latency, "p95")?),
-        (99, number(latency, "p99")?),
-    ];
-    for pair in percentiles.windows(2) {
-        let [(lower_rank, lower), (upper_rank, upper)] = pair else {
-            unreachable!()
-        };
-        require(
-            lower <= upper
-                && *upper <= elapsed_ms
-                && ((calls * lower_rank).div_ceil(100) != (calls * upper_rank).div_ceil(100)
-                    || lower == upper),
-            "RPC percentiles disagree with ordering, sample count or elapsed time",
-        )?;
-    }
+    let (elapsed_ms, p99) = rpc_timing(row, calls, clients)?;
 
     let distribution = &row["completedItemsByInitialGroup"];
     let [a, b, c, d] = group_counts::<4>(distribution, "4")?;
@@ -161,8 +136,10 @@ fn parse_load(row: &Value) -> io::Result<Run> {
     let seconds = elapsed_ms / 1000.0;
     let bytes_per_second = (items * BLOB_BYTES) as f64 / seconds;
     require(
-        rate_agrees(number(row, "itemsPerSecond")?, items as f64 / seconds)
-            && rate_agrees(number(row, "bytesPerSecond")?, bytes_per_second),
+        rate_agrees(
+            positive_metric(row, "itemsPerSecond")?,
+            items as f64 / seconds,
+        ) && rate_agrees(positive_metric(row, "bytesPerSecond")?, bytes_per_second),
         "throughput disagrees with completed totals and elapsed time",
     )?;
     Ok(Run {
@@ -173,7 +150,7 @@ fn parse_load(row: &Value) -> io::Result<Run> {
             groups: [a, b, c, d],
         },
         bytes_per_second,
-        observed_p99_ms: percentiles[2].1,
+        observed_p99_ms: p99,
     })
 }
 
@@ -214,18 +191,34 @@ fn parse_sample(input: &str) -> io::Result<Sample> {
     let context = Evidence::read(row)?;
     let run = parse_load(&row["verify"])?;
     if let Some(phase) = phase {
+        let devices = phase["devices"]
+            .as_array()
+            .ok_or_else(|| invalid("expected devices for the linked cost phase"))?;
+        let workload = run.workload;
         require(
             phase["kind"] == "hits"
-                && count(phase, "groups")? == context.owners / 3
-                && count(phase, "verified_items")? == run.workload.count
-                && count(phase, "verified_bytes")? == run.workload.count * BLOB_BYTES
-                && count(phase, "unique_seed_bytes")? == 0
-                && phase["devices"].as_array().is_some_and(|devices| {
-                    devices.len() as u64 == context.owners + 1
-                        && devices[0]["guest"] == 1
-                        && devices[0]["usage"]["boot_id"].as_str() == Some(&context.boot_id)
-                }),
+                && number(phase, "groups")? == context.owners / 3
+                && number(phase, "verified_items")? == workload.count
+                && number(phase, "stable_hit_items")? == workload.count
+                && number(phase, "verified_bytes")? == workload.count * BLOB_BYTES
+                && number(phase, "unique_seed_bytes")? == 0
+                && phase["loads"]
+                    == json!([{"mode":"verify", "first":workload.first, "count":workload.count}])
+                && devices.len() as u64 == context.owners + 1,
             "cost phase disagrees with linked scale evidence",
+        )?;
+        check_linked_boots(
+            &context.boot_id,
+            devices.iter().enumerate().map(|(index, device)| {
+                let role = if index == 0 { "router" } else { "owner" };
+                require(
+                    number(device, "guest")? == index as u64 + 1 && device["role"] == role,
+                    "unexpected guest number or role in linked cost phase",
+                )?;
+                let boot = usage::boot_id(&device["usage"])?;
+                check_device_boot(device, boot)?;
+                Ok(boot)
+            }),
         )?;
     }
     Ok(Sample {
@@ -613,6 +606,25 @@ mod tests {
             bad[key] = value;
             assert!(parse(&bad.to_string()).is_err(), "{key}");
         }
+    }
+
+    #[test]
+    fn rejects_percentiles_that_require_more_worker_time_than_the_lanes_have() {
+        let mut row = sample(100.0, 100.0);
+        row["clients"] = json!(1);
+        row["rpcMs"]["p50"] = json!(34.0);
+        row["rpcMs"]["p95"] = json!(34.0);
+        row["rpcMs"]["p99"] = json!(34.0);
+        // Four calls and nearest-rank p50=34 require at least three calls
+        // of 34 ms each. One lane cannot finish those in 100 ms.
+        assert!(parse_load(&row).is_err());
+        row["clients"] = json!(2);
+        assert!(parse_load(&row).is_ok());
+        row["clients"] = json!(1);
+        row["elapsedMs"] = json!(102.0);
+        row["itemsPerSecond"] = json!(49.0 / 0.102);
+        row["bytesPerSecond"] = json!((49 * BLOB_BYTES) as f64 / 0.102);
+        assert!(parse_load(&row).is_ok());
     }
 
     #[test]

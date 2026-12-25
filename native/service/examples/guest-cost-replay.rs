@@ -244,6 +244,27 @@ fn replay_trial(scratch: &Scratch, tools: &Tools<'_>, groups: u64, trial: u64) -
     assert!(phase["all_guests"]["write_bytes_per_unique_seed_byte"].is_null());
     assert_eq!(phase["devices"][0]["usage"]["after_hwm_kib"], 42);
     if (groups, trial) == (1, 1) {
+        let mut impossible = manifest.clone();
+        let mut verify = load("verify", 400);
+        verify["count"] = json!(33);
+        verify["requestedCount"] = json!(33);
+        verify["clients"] = json!(1);
+        verify["totalBytes"] = json!(33 * 131072);
+        verify["itemsPerSecond"] = json!(33.0 / 0.4);
+        verify["bytesPerSecond"] = json!((33 * 131072) as f64 / 0.4);
+        verify["rpcCalls"] = json!(3);
+        verify["successfulRpcCalls"] = json!(3);
+        verify["rpcMs"] = json!({"samples":3, "p50":201, "p95":201, "p99":201});
+        verify["completedItemsByInitialGroup"] = json!({"1":[33], "2":[17,16], "4":[9,8,8,8]});
+        impossible["phases"][0]["loads"][0] = verify.clone();
+        impossible["phases"][0]["loads"][0]["mode"] = json!("seed");
+        let path = scratch.save("impossible-lane-timing", impossible.to_string())?;
+        refuse(
+            tools.cost,
+            &[&path],
+            "RPC percentiles exceed client lane time",
+        )?;
+
         manifest["phases"][1]["devices"][0]["usage"]["boot_id"] = json!(boot(groups, trial + 1, 1));
         let other_trial = scratch.save("wrong-process", manifest.to_string())?;
         refuse(tools.cost, &[&other_trial], "device boot ID differs")?;
@@ -283,7 +304,37 @@ fn main() -> Result<()> {
         evidence["results"][2]["medianEfficiencyVs3OwnerGuests"],
         1.0
     );
+    let cost: Value = serde_json::from_slice(&fs::read(&baseline)?)?;
+    let mut tampered = cost.clone();
+    tampered["phases"][1]["loads"][0]["first"] = json!(1);
+    let wrong_range = scratch.save("substituted-load-range", tampered.to_string())?;
+    refuse(
+        tools.summary,
+        &[&wrong_range, &middle, &widest],
+        "cost phase disagrees with linked scale evidence",
+    )?;
+    let mut tampered = cost.clone();
+    tampered["phases"][1]["devices"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("usage");
+    let missing_owner = scratch.save("missing-owner-usage", tampered.to_string())?;
+    refuse(
+        tools.summary,
+        &[&missing_owner, &middle, &widest],
+        "expected a complete guest-usage delta",
+    )?;
     let other_trial = replay_trial(&scratch, &tools, 1, 2)?;
+    let other_cost: Value = serde_json::from_slice(&fs::read(&other_trial)?)?;
+    let mut tampered = cost;
+    tampered["phases"][1]["devices"][1]["usage"] =
+        other_cost["phases"][1]["devices"][1]["usage"].clone();
+    let wrong_owner = scratch.save("substituted-owner-usage", tampered.to_string())?;
+    refuse(
+        tools.summary,
+        &[&wrong_owner, &middle, &widest],
+        "device boot ID differs",
+    )?;
     refuse(
         tools.summary,
         &[&other_trial, &middle, &widest],

@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::io;
+use std::{collections::BTreeSet, io};
 
 fn invalid(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.into())
@@ -13,10 +13,75 @@ fn require(condition: bool, reason: &'static str) -> io::Result<()> {
     }
 }
 
-fn count(row: &Value, field: &str) -> io::Result<u64> {
+pub(super) fn number(row: &Value, field: &str) -> io::Result<u64> {
     row[field]
         .as_u64()
         .ok_or_else(|| invalid(format!("invalid {field}")))
+}
+
+pub(super) fn text<'a>(row: &'a Value, field: &str) -> io::Result<&'a str> {
+    row[field]
+        .as_str()
+        .ok_or_else(|| invalid(format!("expected a string for {field}")))
+}
+
+pub(super) fn positive_metric(row: &Value, field: &str) -> io::Result<f64> {
+    row[field]
+        .as_f64()
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .ok_or_else(|| invalid(format!("expected a positive finite {field}")))
+}
+
+pub(super) fn rpc_timing(row: &Value, calls: u64, clients: u64) -> io::Result<(f64, f64)> {
+    let elapsed = positive_metric(row, "elapsedMs")?;
+    let rpc = &row["rpcMs"];
+    let mut previous_rank = 0;
+    let mut previous_value = 0.0;
+    let mut required_lane_time = 0.0;
+    for (percentile, field) in [(50, "p50"), (95, "p95"), (99, "p99")] {
+        let rank = (calls * percentile).div_ceil(100);
+        let value = positive_metric(rpc, field)?;
+        require(
+            previous_value <= value
+                && value <= elapsed
+                && (previous_rank != rank || previous_value == value),
+            "RPC percentiles disagree with ordering, sample count or elapsed time",
+        )?;
+        // Sorted samples from this rank onward spend at least the increment
+        // over the previous percentile. Measure in elapsed-time units so the
+        // bound is finite even for very large reported times.
+        required_lane_time += (value - previous_value) / elapsed * (calls - rank + 1) as f64;
+        previous_rank = rank;
+        previous_value = value;
+    }
+    require(
+        required_lane_time <= clients as f64 * (1.0 + 1e-12),
+        "RPC percentiles exceed client lane time",
+    )?;
+    Ok((elapsed, previous_value))
+}
+
+pub(super) fn check_device_boot(device: &Value, usage_boot: &str) -> io::Result<()> {
+    require(
+        usage_boot == text(device, "boot_id")?,
+        "device boot ID differs from its guest-usage delta",
+    )
+}
+
+pub(super) fn check_linked_boots<'a>(
+    router_boot: &str,
+    boots: impl IntoIterator<Item = io::Result<&'a str>>,
+) -> io::Result<()> {
+    let mut seen = BTreeSet::new();
+    for (index, boot) in boots.into_iter().enumerate() {
+        let boot = boot?;
+        require(
+            index != 0 || boot == router_boot,
+            "router boot ID differs from scale evidence",
+        )?;
+        require(seen.insert(boot), "guest boot ID reused within scale phase")?;
+    }
+    Ok(())
 }
 
 pub(super) fn valid_boot_id(id: &str) -> bool {
@@ -55,8 +120,8 @@ impl Evidence {
             matches!(source.as_str(), "capture" | "legacy-log"),
             "expected capture or legacy-log evidence",
         )?;
-        let trial = count(row, "trial")?;
-        let pass = count(row, "pass")?;
+        let trial = number(row, "trial")?;
+        let pass = number(row, "pass")?;
         require(
             trial != 0 && (1..=4).contains(&pass),
             "invalid trial or pass number",
@@ -108,7 +173,7 @@ fn topology(health: &Value) -> io::Result<u64> {
         .filter(|groups| matches!(groups.len(), 1 | 2 | 4))
         .ok_or_else(|| invalid("expected health for one, two or four groups"))?;
     require(
-        count(health, "generation")? == 1,
+        number(health, "generation")? == 1,
         "expected initial generation health",
     )?;
     for (index, group) in groups.iter().enumerate() {
@@ -116,10 +181,10 @@ fn topology(health: &Value) -> io::Result<u64> {
         let ports = [first, first + 1, first + 2];
         let is_expected_port = |(value, expected): (&Value, u64)| value.as_u64() == Some(expected);
         require(
-            count(group, "group")? == index as u64
-                && count(group, "weight")? == 1
-                && count(group, "buckets")? == 65_536 / groups.len() as u64
-                && count(group, "responding_members")? == 3
+            number(group, "group")? == index as u64
+                && number(group, "weight")? == 1
+                && number(group, "buckets")? == 65_536 / groups.len() as u64
+                && number(group, "responding_members")? == 3
                 && group["status"] == "full"
                 && group["ports"].as_array().is_some_and(|list| {
                     list.len() == ports.len() && list.iter().zip(ports).all(is_expected_port)
