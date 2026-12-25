@@ -6,6 +6,7 @@ mod query;
 
 use super::{Cluster, Frontend, capacity, live, placement::MAX_GROUPS, union};
 use crate::frontend::metrics_http::Rendered;
+use crate::migration::Profile;
 use hyper::StatusCode;
 use query::View;
 use serde_json::{Value, json};
@@ -71,6 +72,14 @@ impl Dashboard {
         }
     }
 
+    fn profile(cluster: &Cluster) -> Profile {
+        if cluster.spool.is_some() {
+            Profile::Large
+        } else {
+            Profile::Standard
+        }
+    }
+
     async fn observe(
         &self,
         cluster: &Cluster,
@@ -84,7 +93,7 @@ impl Dashboard {
             unary: self.requests.clone(),
             ..member.clone()
         });
-        union::observed(&peers, after, limit)
+        union::observed(&peers, after, limit, Self::profile(cluster))
             .await
             .map_err(|_| BUSY)
     }
@@ -124,7 +133,7 @@ impl Dashboard {
 
     async fn capacity(&self, cluster: &Cluster) -> Result<Value, StatusCode> {
         let _lease = self.observation()?;
-        capacity::observe(&cluster.shards, &self.requests)
+        capacity::observe(&cluster.shards, &self.requests, Self::profile(cluster))
             .await
             .map_err(|_| BUSY)
     }
@@ -238,6 +247,7 @@ mod tests {
         let dir = Dir::new();
         let cluster = Cluster {
             staging: None,
+            spool: None,
             shards: Arc::default(),
             actions: Authority::Local(Cache::new(Store::open(&dir.0, 4096, 8, 16).unwrap())),
             debt: None,

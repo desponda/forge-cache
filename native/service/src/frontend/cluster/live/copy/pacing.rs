@@ -138,6 +138,33 @@ mod tests {
     }
 
     #[test]
+    fn maximum_large_object_prepays_at_the_default_logical_rate() {
+        let mut pacer = Pacer::new();
+        let size = forge_service::store::LARGE_OBJECT_LIMIT as u64;
+        let cost = pacer.cost(size);
+        // 128 MiB at 32 MiB/s, plus one millisecond for the key.
+        assert_eq!(cost, Duration::from_millis(4001));
+
+        let start = pacer.full_at;
+        let first = pacer.ready_at(start, cost);
+        assert_eq!(first - start, Duration::from_millis(3997));
+
+        // Admission can wait after the pacing timer. That extra delay
+        // must not let the next maximum-size object dispatch early.
+        let admitted = first + Duration::from_secs(2);
+        pacer.spend(admitted, cost);
+        let second = pacer.ready_at(admitted, cost);
+        assert_eq!(second - admitted, Duration::from_millis(4001));
+
+        pacer.spend(second, cost);
+        let idle = second + Duration::from_secs(60);
+        assert_eq!(
+            pacer.ready_at(idle, cost) - idle,
+            Duration::from_millis(3997)
+        );
+    }
+
+    #[test]
     fn every_dispatch_window_stays_within_its_work_budget() {
         let mut now = Instant::now();
         let mut pacer = Pacer {

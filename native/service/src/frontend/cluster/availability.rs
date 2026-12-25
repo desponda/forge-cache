@@ -225,6 +225,7 @@ mod tests {
             tolerate_one: true,
             early_fallback: false,
             local_verify: false,
+            spool: None,
             ram: None,
             proofs: Arc::default(),
             waves: None,

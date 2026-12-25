@@ -27,6 +27,8 @@ use tonic::{
     transport::Endpoint,
 };
 
+use crate::migration::{LARGE_INVENTORY, LARGE_INVENTORY_VERSION, Profile};
+
 type Reading = Result<CapacityResponse, &'static str>;
 const METHOD: &str = "/forge.migration.v1.Migration/GetCapacity";
 const REPLY_LIMIT: usize = 512;
@@ -76,7 +78,12 @@ pub(crate) async fn capacity(config: &str) -> Result<(), Box<dyn Error>> {
 async fn probe(endpoint: Endpoint, identity: [u8; 32], deadline: Instant) -> Reading {
     timeout_at(deadline, async {
         let channel = endpoint.connect().await.map_err(|_| "transport_error")?;
-        request_capacity(channel, &incoming::member_header(&identity)).await
+        request_capacity(
+            channel,
+            &incoming::member_header(&identity),
+            Profile::Standard,
+        )
+        .await
     })
     .await
     .unwrap_or(Err("timeout"))
@@ -85,6 +92,7 @@ async fn probe(endpoint: Endpoint, identity: [u8; 32], deadline: Instant) -> Rea
 pub(super) async fn observe(
     shards: &[[Frontend; 3]],
     pool: &Arc<Semaphore>,
+    profile: Profile,
 ) -> Result<Value, tokio::task::JoinError> {
     let deadline = Instant::now() + health::PROBE_LIMIT;
     let mut pending = JoinSet::new();
@@ -98,7 +106,7 @@ pub(super) async fn observe(
                 let reply = timeout_at(deadline, async {
                     let pin = peer.replica.as_ref().ok_or("identity_mismatch")?;
                     let channel = peer.unary_channel().map_err(refusal)?;
-                    request_capacity(channel, pin).await
+                    request_capacity(channel, pin, profile).await
                 })
                 .await
                 .unwrap_or(Err("timeout"));
@@ -125,7 +133,7 @@ pub(super) async fn observe(
     Ok(json!({ "complete": complete, "groups": groups }))
 }
 
-async fn request_capacity<T>(channel: T, pin: &HeaderValue) -> Reading
+async fn request_capacity<T>(channel: T, pin: &HeaderValue, profile: Profile) -> Reading
 where
     T: GrpcService<Body>,
     T::ResponseBody: Send + 'static,
@@ -139,6 +147,12 @@ where
     request
         .metadata_mut()
         .insert(incoming::REPLICA, expected.clone());
+    if matches!(profile, Profile::Large) {
+        request.metadata_mut().insert(
+            LARGE_INVENTORY,
+            MetadataValue::from_static(LARGE_INVENTORY_VERSION),
+        );
+    }
     // Inspect one message and its clean terminal status separately. The
     // generated unary client merges initial headers and trailers.
     let reply = client
@@ -150,6 +164,9 @@ where
         .await
         .map_err(refusal)?;
     check_pin(reply.metadata(), &expected)?;
+    if !profile.accepts(reply.metadata()) {
+        return Err("invalid_response");
+    }
     let mut input = completion::body(reply).map_err(|_| "invalid_response")?;
     let capacity = input
         .message()
@@ -167,7 +184,10 @@ where
     let trailers = completion::finish(&mut input)
         .await
         .map_err(|_| "invalid_response")?;
-    if trailers.contains_key(incoming::REPLICA) || !valid(&capacity) {
+    if trailers.contains_key(incoming::REPLICA)
+        || trailers.contains_key(LARGE_INVENTORY)
+        || !valid(&capacity)
+    {
         return Err("invalid_response");
     }
     Ok(capacity)

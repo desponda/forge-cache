@@ -19,7 +19,9 @@ const UPDATE_ACTION: &str = "/build.bazel.remote.execution.v2.ActionCache/Update
 
 #[derive(Clone)]
 pub(crate) struct AdmissionLayer {
+    identity: Option<HeaderValue>,
     replica: Option<HeaderValue>,
+    advertise: &'static str,
     follower_pin: Option<HeaderValue>,
     action_pin: Option<tokio::sync::watch::Sender<HeaderValue>>,
     unary: Arc<Semaphore>,
@@ -35,12 +37,20 @@ impl Default for AdmissionLayer {
 impl AdmissionLayer {
     pub(crate) fn new(replica: Option<HeaderValue>) -> Self {
         Self {
+            identity: replica.clone(),
             replica,
+            advertise: super::REPLICA,
             action_pin: None,
             follower_pin: None,
             unary: Arc::new(Semaphore::new(8)),
             reads: Arc::new(Semaphore::new(8)),
         }
+    }
+
+    pub(crate) fn for_large_owner(mut self) -> Self {
+        self.advertise = super::LARGE_REPLICA;
+        self.replica = self.identity.as_ref().map(super::large_member_pin);
+        self
     }
 
     pub(crate) fn with_follower_pin(mut self, pin: Option<HeaderValue>) -> Self {
@@ -136,15 +146,18 @@ where
         let identity = if request.uri().path()
             == "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities"
         {
-            self.limits.replica.clone()
+            self.limits
+                .identity
+                .clone()
+                .map(|pin| (self.limits.advertise, pin))
         } else {
             None
         };
         let call = self.inner.call(request);
         Box::pin(async move {
             let mut response = call.await?;
-            if let Some(id) = identity {
-                response.headers_mut().insert(super::REPLICA, id);
+            if let Some((header, id)) = identity {
+                response.headers_mut().insert(header, id);
             }
             let permit = Arc::new(permit);
             if let Some(peer) = peer {
@@ -257,7 +270,7 @@ mod tests {
         pins: &[&'static str],
         expected_status: Option<&str>,
         advertised: Option<&str>,
-    ) {
+    ) -> Response<Body> {
         let called = Cell::new(false);
         let inner = service_fn(|_: Request<Body>| {
             called.set(true);
@@ -280,6 +293,7 @@ mod tests {
         };
         assert_eq!(header("grpc-status"), expected_status, "{path} {pins:?}");
         assert_eq!(header(REPLICA), advertised, "{path} {pins:?}");
+        response
     }
 
     #[tokio::test]
@@ -371,6 +385,38 @@ mod tests {
         check(&both, CAS, &[ACTION_PIN], Some("14"), None).await;
         check(&both, GET_ACTION, &[ACTION_PIN], None, None).await;
         check(&both, UPDATE_ACTION, &[REPLICA_PIN], Some("14"), None).await;
+    }
+
+    #[tokio::test]
+    async fn matching_identity_cannot_cross_storage_profiles() {
+        const LARGE_PIN: &str = "large-v1.storage-owner";
+        const WRONG_LARGE_PIN: &str = "large-v1.other-owner";
+        let standard = AdmissionLayer::new(Some(HeaderValue::from_static(REPLICA_PIN)));
+        let large = standard.clone().for_large_owner();
+        for path in [
+            CAS,
+            WRITE,
+            "/google.bytestream.ByteStream/Read",
+            "/google.bytestream.ByteStream/QueryWriteStatus",
+            CAPABILITIES,
+            "/forge.migration.v1.Migration/ListCas",
+        ] {
+            check(&large, path, &[REPLICA_PIN], Some("14"), None).await;
+            check(&large, path, &[WRONG_LARGE_PIN], Some("14"), None).await;
+            check(&large, path, &[LARGE_PIN, LARGE_PIN], Some("14"), None).await;
+            check(&standard, path, &[LARGE_PIN], Some("14"), None).await;
+            let response = check(&large, path, &[LARGE_PIN], None, None).await;
+            assert_eq!(
+                response.headers().get(crate::incoming::LARGE_REPLICA),
+                (path == CAPABILITIES).then_some(&HeaderValue::from_static(REPLICA_PIN))
+            );
+        }
+        let discovery = check(&large, CAPABILITIES, &[], None, None).await;
+        assert_eq!(
+            discovery.headers().get(crate::incoming::LARGE_REPLICA),
+            Some(&HeaderValue::from_static(REPLICA_PIN))
+        );
+        check(&large, WRITE, &[], None, None).await;
     }
 }
 

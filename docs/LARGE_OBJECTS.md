@@ -1,6 +1,7 @@
 # Large objects on a dedicated native owner
 
-The opt-in Linux profile serves trusted clients directly over loopback.
+The opt-in Linux profile serves trusted clients over loopback, directly or
+through a [large-object authority](LARGE_ROUTER.md).
 Set [`FORGE_LARGE_BLOBS=1`](NATIVE_CONFIG.md#owner-only-settings) on a
 direct standard owner to advertise a maximum CAS blob size of 128 MiB
 (134,217,728 bytes). The default profile advertises 16 MiB. Both
@@ -8,8 +9,9 @@ profiles enforce a 3 MiB aggregate limit for batch reads and updates.
 Transfer larger blobs using ByteStream with identity encoding, a
 SHA-256 digest and the default instance.
 
-The ActionCache limit remains **64 MiB total** across distinct file,
-stdout and stderr digests in a result. Repeated references count once.
+The direct owner and the large authority apply the same ActionCache limit
+of **64 MiB total** across distinct file, stdout and stderr dependencies
+in a result. Repeated references count once.
 For example, a 128 MiB CAS artifact can use direct ByteStream transfer,
 but the owner refuses an action result that references it. Account for
 the combined output size when qualifying builds for remote cache hits.
@@ -24,14 +26,19 @@ FORGE_LARGE_BLOBS=1 FORGE_REQUIRE_EXISTING_STORE=0 forge-service "$LARGE_STORE_D
 ```
 
 Keep retention, owner tracking, prefill source and local replica
-verification disabled. This append-only profile serves direct clients
-and checks large action dependencies locally. Optional loopback
-inventory exposes occupancy and manifest metadata. The owner's
-persisted member ID is for strict reopen. Large owners do not advertise
-it for cluster enrollment. Guest owners and the stock Helm chart use
-standard volumes. Keep the large volume out of offline maintenance,
-repair, scrub, reclaim and growth. A single-owner frontend caps its
-advertised upload size at 16 MiB. Connect directly for large transfers.
+verification disabled. This append-only profile checks direct action
+dependencies locally. Optional loopback inventory exposes occupancy and
+manifest metadata. The persisted member ID supports strict reopen and
+is advertised separately for pinned large-owner enrollment. Ordinary
+cluster enrollment uses the standard owner identity header. Guest owners
+and the stock Helm chart use standard volumes. Use the large volume with
+the direct-owner recovery procedure or the large-object authority.
+For online expansion with large owners, enable `FORGE_LARGE_INVENTORY=1`
+and follow the [large-cluster runbook](LARGE_CLUSTER.md#append-a-triple-while-serving).
+The standard offline maintenance, repair, scrub, reclaim and growth
+tools use standard volumes.
+Single-owner frontends advertise a 16 MiB ceiling. Use a direct connection
+or the large-object authority for larger transfers.
 
 ## Capacity and transfer cost
 
@@ -79,13 +86,69 @@ The 256 MiB scratch allowance is file space. Upload payload memory uses
 message and chunk buffers plus the bounded append group. Plans also
 retain per-chunk metadata, and filesystem cache and index memory count
 toward host memory use. Large reads authenticate the whole object
-before returning bytes, even for a short or empty range. They reread
-and check the intersecting chunks and send frames up to 64 KiB.
+before returning bytes, even for a short or empty range. The direct
+owner retains up to 128 KiB of requested bytes from that request's
+authentication pass. Four active transfers × 128 KiB caps the captured
+slice payload at 512 KiB. A scanning worker also has an extent of up
+to 256 KiB plus one CDC sentinel byte. Manifest metadata, protocol
+buffers, memory allocator overhead and filesystem cache are separate.
+The transfer stays charged while a response slice still owns the buffer.
+Larger requests stream through verified rereads of intersecting chunks.
+Both paths send frames up to 64 KiB.
 Whole-object verification affects first-byte latency. Use matched
 workloads to measure throughput, tails and resource costs. The
 [paired grouped-sync replay](STREAMED_OWNER_COST.md#staged-transaction-group-sync)
 covers serial 16 MiB + 37 byte and 128 MiB uploads, with separate range
 and process-reopen phases.
+
+### Measure the small-range path
+
+In a disposable Linux guest with cached dependencies, set `TMPDIR` to a
+private ext4 directory. Use the same driver for both trusted local owner
+binaries, the same unused loopback port and alternating matched runs. For
+example, set `FORGE_CONTROL` and `FORGE_CANDIDATE` to their absolute paths,
+then run the commands below. To isolate this prototype, use the owner at
+`9a619bbc` as the control and the owner at `5a6c16cd` as the candidate.
+Build both with the same release settings.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo build --release --locked --offline \
+  --manifest-path native/service/Cargo.toml --example large-range-cost
+driver=native/service/target/release/examples/large-range-cost
+"$driver" "$FORGE_CONTROL" 19341 head idle
+"$driver" "$FORGE_CANDIDATE" 19341 head idle
+"$driver" "$FORGE_CANDIDATE" 19341 tail idle
+"$driver" "$FORGE_CONTROL" 19341 tail idle
+```
+
+Repeat for `pair` and record the two overlapping calls separately.
+Use `head-over` to test 128 KiB plus one byte and `whole` for the
+full-download control. Both use the streamed path on both binaries.
+The `historical` shape requests 256 KiB plus 37 bytes and exercises the
+streamed path. Add `--duplicate-before-read` to both historical commands
+to reproduce the earlier upload prelude. Check matching object digest,
+offset, length and load in the receipts before comparing headers,
+first data, verified completion and process read counters. Strict reopen
+resets process state. OS page cache remains uncontrolled.
+
+The receipt's `predicted_direct_owner_work` uses CDC v1 lengths from
+the deterministic upload corpus and checks its digest against the upload
+fixture. For this unique-extent object each request authenticates exactly
+128 MiB of segment payload. The streamed path then rereads the **full
+length** of each intersecting extent. The buffered path rereads zero
+extent bytes through 128 KiB, including at the tail. Each prediction
+covers one read. Paired measurements report process-wide counters for
+both calls. Compare `rchar` and `syscr` deltas to the predicted work
+as diagnostics. Process `read_bytes` reports storage reads attributed
+to the process. Neither those counters nor the model measure guest
+device traffic, filesystem cache residency, or physical media writes.
+
+A routed large range still asks its selected owner for the full object
+and authenticates a whole scratch copy before serving the requested
+span. It therefore uses the owner's streamed path even when the client
+range is small. Router mirror attempt and selection counters count
+operations and selected items. Use the direct-owner experiment to
+measure the buffered path.
 
 ## Recover a stopped owner
 
@@ -159,7 +222,9 @@ the format.
 
 ## Verification
 
-On Linux, use the focused repository tests with cached dependencies.
+On Linux, use the focused direct-owner tests with cached dependencies.
+Use the separate [large-router suite](VERIFICATION.md#large-object-authorities)
+for fixed placement, triple verification, and authority scratch pressure.
 
 ```sh
 CARGO_BUILD_JOBS=1 cargo test --offline --locked \

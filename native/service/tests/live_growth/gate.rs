@@ -79,6 +79,10 @@ impl Gate {
         });
         let server = tokio::spawn(async move {
             Server::builder()
+                // Match the real owner. An unpolled stream must not consume
+                // the connection's entire credit and stall sibling writes.
+                .initial_stream_window_size(128 * 1024)
+                .initial_connection_window_size(1024 * 1024)
                 .concurrency_limit_per_connection(4)
                 .serve_with_incoming(proxy, TcpListenerStream::new(listener))
                 .await

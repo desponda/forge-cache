@@ -277,6 +277,25 @@ fn large_owner_rejects_each_incompatible_storage_feature_before_initializing() {
 }
 
 #[test]
+fn large_inventory_refuses_ineligible_startup_before_opening_storage() {
+    let root = TestRoot::new().unwrap();
+    for (name, large, value, diagnostic) in [
+        (
+            "ordinary",
+            false,
+            "1",
+            "FORGE_LARGE_INVENTORY=1 requires FORGE_LARGE_BLOBS=1",
+        ),
+        ("invalid", true, "2", "FORGE_LARGE_INVENTORY must be 0 or 1"),
+    ] {
+        let dir = root.store(name).unwrap();
+        let mut command = profile(&root, &dir, large, false);
+        command.env("FORGE_LARGE_INVENTORY", value);
+        refused(&root, &dir, command, name, diagnostic);
+    }
+}
+
+#[test]
 fn frontend_and_cluster_entry_points_reject_large_owner_mode() {
     let root = TestRoot::new().unwrap();
     let actions = root.store("actions").unwrap();

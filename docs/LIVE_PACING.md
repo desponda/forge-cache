@@ -61,16 +61,17 @@ cause a check to refuse. Only clean misses are eligible for a write.
 The first two missing replicas may run together when more than two
 check slots and all four shared upload-body slots appear free. The
 first call takes one shared slot. The second uses one extra body permit
-owned by the live coordinator. Both borrow the same payload, leaving
-the other three shared upload slots available to foreground transfers.
-Admission rechecks the pool after taking the shared slot and yields
-if fewer than two remain. An older cancelled request holding the extra
-permit forces serial work, even across growth attempts. The extra slot
-can keep one more framed HTTP/2 request in flight. Every serial
+owned by the live coordinator. Both borrow the same payload. The shared
+admission gate takes just one slot when at least three are free.
+Foreground requests can immediately take the remaining slots, so the
+initial sample of four is only a fanout hint. An older cancelled request
+holding the extra permit forces serial work, even across growth attempts.
+The extra slot can keep one more framed HTTP/2 request in flight. Every serial
 background write polls every 25 ms
 for up to two seconds to take one upload slot while leaving two free.
-At timeout it tries once to take one idle upload slot, even if it is the
-last one. If the final try fails, the copy fails with
+At timeout, the standard-object path tries once to take one idle upload
+slot, even if it is the last one. The large-object path keeps the reserve
+through timeout. If admission fails, the copy fails with
 `RESOURCE_EXHAUSTED`. When the pair runs, a third missing replica waits
 for successful write and readback on both members of the pair. HTTP/2
 body accounting keeps outstanding upload bytes charged independently

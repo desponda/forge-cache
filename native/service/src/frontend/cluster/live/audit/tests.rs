@@ -1,9 +1,13 @@
 use super::*;
 use crate::{
     Cache, api,
+    bytestream::FRAME,
     cas_dir::Dir,
-    frontend::cluster::{Authority, Placement, connect, rotation},
-    incoming::{REPLICA, member_header},
+    frontend::{
+        cluster::{Authority, Placement, connect, rotation},
+        spool_lease::SpoolLease,
+    },
+    incoming::{REPLICA, large_member_pin, member_header},
     wire::google::bytestream::{
         ReadRequest, ReadResponse,
         byte_stream_server::{ByteStream, ByteStreamServer},
@@ -22,6 +26,8 @@ use tonic::{Code, Request, Response, codegen::BoxStream, transport::Server};
 
 const LEFT: &[u8] = b"beta";
 const RIGHT: &[u8] = b"south";
+const LARGE_SIZE: usize = OBJECT_LIMIT + 1;
+static LARGE_FRAME: [u8; FRAME] = [0x5a; FRAME];
 type Visits = Arc<Mutex<Vec<(usize, String)>>>;
 type Rpc<T> = std::result::Result<T, Status>;
 
@@ -53,11 +59,43 @@ fn action() -> api::ActionResult {
     }
 }
 
+fn large_action(key: Key, size: usize) -> Vec<u8> {
+    let digest = api::Digest {
+        hash: format!("{:x}", sha2::digest::Output::<Sha256>::from(key)),
+        size_bytes: size as i64,
+    };
+    api::ActionResult {
+        output_files: vec![api::OutputFile {
+            path: "large.out".to_owned(),
+            digest: Some(digest.clone()),
+            ..Default::default()
+        }],
+        stdout_digest: Some(digest),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
+fn frame_lengths() -> impl Iterator<Item = usize> {
+    (0..LARGE_SIZE)
+        .step_by(FRAME)
+        .map(|offset| FRAME.min(LARGE_SIZE - offset))
+}
+
+fn large_key() -> Key {
+    let mut hash = Sha256::new();
+    for n in frame_lengths() {
+        hash.update(&LARGE_FRAME[..n]);
+    }
+    hash.finalize().into()
+}
+
 #[derive(Clone, Copy)]
 enum Fault {
     None,
     Missing,
     Corrupt,
+    BadPin,
 }
 
 #[derive(Clone)]
@@ -66,6 +104,12 @@ struct Peer {
     authority: Arc<RwLock<Backend>>,
     visits: Visits,
     fault: Fault,
+    large: Option<Key>,
+}
+
+fn pin(slot: usize, large: bool) -> hyper::header::HeaderValue {
+    let id = member_header(&[slot as u8 + 1; 32]);
+    if large { large_member_pin(&id) } else { id }
 }
 
 #[tonic::async_trait]
@@ -75,7 +119,7 @@ impl ByteStream for Peer {
             self.authority.try_write().is_ok(),
             "action read lock survived the owner RPC"
         );
-        let pin = member_header(&[self.slot as u8 + 1; 32]);
+        let pin = pin(self.slot, self.large.is_some());
         assert_eq!(
             request
                 .metadata()
@@ -85,6 +129,32 @@ impl ByteStream for Peer {
         );
         let request = request.into_inner();
         assert_eq!((request.read_offset, request.read_limit), (0, 0));
+        if let Some(key) = self.large {
+            assert_eq!(
+                request.resource_name,
+                stream::blob_name(key, LARGE_SIZE as u64)
+            );
+            let mut visits = self.visits.lock().unwrap();
+            assert!(visits.len() < 3);
+            visits.push((self.slot, request.resource_name));
+            let bad = self.slot % 3 == 2;
+            if bad && matches!(self.fault, Fault::Missing) {
+                return Err(Status::not_found("fixture missing large copy"));
+            }
+            if bad && matches!(self.fault, Fault::BadPin) {
+                return Err(Status::unavailable("fixture owner identity changed"));
+            }
+            let corrupt = bad && matches!(self.fault, Fault::Corrupt);
+            let frames = frame_lengths().enumerate().map(move |(i, len)| {
+                let data = if corrupt && i + 1 == LARGE_SIZE.div_ceil(FRAME) {
+                    Bytes::from_static(b"\x00")
+                } else {
+                    Bytes::from_static(&LARGE_FRAME[..len])
+                };
+                Ok(ReadResponse { data })
+            });
+            return Ok(Response::new(Box::pin(iter(frames))));
+        }
         let bytes = if self.slot < 3 { LEFT } else { RIGHT };
         assert_eq!(
             request.resource_name,
@@ -114,6 +184,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new(fault: Fault) -> Self {
+        Self::with_profile(fault, None).await
+    }
+
+    async fn with_profile(fault: Fault, large: Option<Key>) -> Self {
         let dir = Dir::new();
         let store = Store::open(&dir.0, 16 << 20, 128, 256).unwrap();
         let authority = Cache::new(store);
@@ -128,6 +202,7 @@ impl Fixture {
                 visits: visits.clone(),
                 authority: authority.store.clone(),
                 fault,
+                large,
             };
             servers.spawn(async move {
                 Server::builder()
@@ -139,11 +214,16 @@ impl Fixture {
         }
         let mut shards = connect(ports.into()).unwrap();
         for (slot, peer) in shards.iter_mut().flatten().enumerate() {
-            peer.replica = Some(member_header(&[slot as u8 + 1; 32]));
+            peer.replica = Some(pin(slot, large.is_some()));
         }
         let placement = Placement::initial(2).unwrap();
         assert_eq!(placement.route(&key(LEFT)), 0);
         assert_eq!(placement.route(&key(RIGHT)), 1);
+        let spool = large.map(|_| {
+            let path = dir.0.join("scratch");
+            std::fs::create_dir(&path).unwrap();
+            SpoolLease::open(&path, 1, LARGE_SIZE as u64).unwrap()
+        });
         Self {
             _dir: dir,
             _servers: servers,
@@ -153,9 +233,10 @@ impl Fixture {
                 shards: Arc::new(shards),
                 actions: Authority::Local(authority),
                 debt: None,
-                tolerate_one: true,
+                tolerate_one: large.is_none(),
                 early_fallback: false,
                 local_verify: false,
+                spool,
                 ram: None,
                 proofs: Arc::default(),
                 waves: None,
@@ -178,7 +259,8 @@ impl Fixture {
     }
 
     async fn verify(&self) -> Result<u64> {
-        timeout(Duration::from_secs(4), verify(&self.target))
+        let limit = if self.target.spool.is_some() { 20 } else { 4 };
+        timeout(Duration::from_secs(limit), verify(&self.target))
             .await
             .expect("audit fixture deadline")
     }
@@ -271,4 +353,90 @@ async fn repeated_outputs_use_one_triple_check_per_attempt() {
         assert_eq!(visits.len(), 6);
         visits.clear();
     }
+}
+
+#[tokio::test]
+async fn large_committed_actions_share_one_full_triple_check_without_spool() {
+    let key = large_key();
+    let fixture = Fixture::with_profile(Fault::None, Some(key)).await;
+    let bytes = large_action(key, LARGE_SIZE);
+    fixture.put(1, &bytes);
+    fixture.put(2, &bytes);
+    // Verification accepts a large stream even when no scratch slot is free.
+    let spool = fixture.target.spool.as_ref().unwrap();
+    let _occupied = spool.create(1).unwrap();
+    assert!(spool.create(1).is_err());
+    assert_eq!(fixture.verify().await.unwrap(), 2);
+    let first = fixture.target.shard(&key) * 3;
+    let slots: Vec<_> = fixture
+        .visits
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(slot, _)| *slot)
+        .collect();
+    assert_eq!(slots, [first, first + 1, first + 2]);
+    let store = fixture
+        .target
+        .local_actions()
+        .unwrap()
+        .store
+        .read()
+        .unwrap();
+    assert_eq!(
+        store.get_action([7; 32], 1).unwrap().as_deref(),
+        Some(bytes.as_slice())
+    );
+}
+
+#[tokio::test]
+async fn large_audit_rejects_missing_wrong_pin_and_damaged_final_frame() {
+    let key = large_key();
+    for (fault, expected) in [
+        (Fault::Missing, Code::NotFound),
+        (Fault::BadPin, Code::Unavailable),
+        (Fault::Corrupt, Code::DataLoss),
+    ] {
+        let fixture = Fixture::with_profile(fault, Some(key)).await;
+        fixture.put(1, &large_action(key, LARGE_SIZE));
+        let error = fixture.verify().await.unwrap_err();
+        assert_eq!(error.downcast_ref::<Status>().unwrap().code(), expected);
+        assert_eq!(fixture.visits.lock().unwrap().len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn profile_and_action_limits_refuse_before_owner_work() {
+    let key = [1; 32];
+    let standard = Fixture::new(Fault::None).await;
+    standard.put(1, &large_action(key, LARGE_SIZE));
+    let error = standard.verify().await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<Status>().unwrap().code(),
+        Code::DataLoss
+    );
+    assert!(standard.visits.lock().unwrap().is_empty());
+
+    let mut large = Fixture::with_profile(Fault::None, Some(key)).await;
+    large.put(1, &large_action(key, (64 << 20) + 1));
+    let error = large.verify().await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<Status>().unwrap().code(),
+        Code::DataLoss
+    );
+    large.put(1, &large_action(key, LARGE_SIZE));
+    let group = large.target.shard(&key);
+    Arc::get_mut(&mut large.target.shards).unwrap()[group][0].replica = Some(pin(group * 3, false));
+    let error = large.verify().await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<Status>().unwrap().code(),
+        Code::FailedPrecondition
+    );
+    large.target.tolerate_one = true;
+    let error = large.verify().await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<Status>().unwrap().message(),
+        "large live action audit requires strict streaming verification"
+    );
+    assert!(large.visits.lock().unwrap().is_empty());
 }

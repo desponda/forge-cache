@@ -374,6 +374,7 @@ mod tests {
         {
             let _placement = lock(root, false).unwrap();
             Members {
+                large: false,
                 ids,
                 generation: 2,
                 added: vec![([9201, 9202, 9203], 1)],

@@ -130,6 +130,7 @@ fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
         "FORGE_EDGE_REPAIR",
         "FORGE_REQUIRE_EXISTING_STORE",
         "FORGE_LARGE_BLOBS",
+        "FORGE_LARGE_INVENTORY",
         "FORGE_CLUSTER_PARALLEL",
         "FORGE_CLUSTER_READ_FALLBACK",
     ] {
@@ -241,6 +242,7 @@ fn base_router(catalog: Arc<Catalog>) -> Result<Cluster, Box<dyn Error>> {
         tolerate_one: config.two_copy,
         early_fallback: false,
         local_verify: catalog.local_verify,
+        spool: None,
         ram: None,
         proofs: Arc::default(),
         waves: None,

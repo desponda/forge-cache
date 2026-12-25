@@ -373,6 +373,112 @@ Historical. In the [reference checkout](BOUNDED.md) on Linux with Node 24, Pytho
 
 Each 64 MiB store gets 16 warmup PUT/GET pairs, then 128 distinct 60 KiB PUTs each followed by an immediate GET. This tests low occupancy and warm reads. The client includes TCP connection setup in latency. GET validation falls outside request latency but inside elapsed time. Server CPU covers the measured loop. Peak process RSS includes startup. Node also starts an idle gRPC listener. Both use SQLite WAL/FULL. Rust separately syncs segments and limits physical segment length. Node limits live unique payload. Do not extrapolate to eviction, concurrent load or equal device writes.
 
+## Large-object authorities
+
+Use the [large-cluster setup and recovery guide](LARGE_CLUSTER.md) for the
+strict loopback profile. Run these focused Linux checks from the repository
+root with the locked dependencies cached.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_router_policy --test large_cluster --test large_cluster_action
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service spool
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service frontend::cluster::stream::replay_
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service scratch_cancel_skips_queued_replay_before_its_deadline
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --lib store::large_read::tests::interrupts_verification_within_repeated_extents -- --exact
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service bytestream::large::tests::cancelled_verification_waiting_on_store_lock_skips_payload_scan -- --exact
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_router_interruption interrupted_final_large_replica_cannot_ack_and_retry_restores_all_copies -- --exact
+```
+
+Require startup refusal for incompatible roles, profiles, scratch leases and
+owner identities. Check exact 16 MiB plus 37 byte readback through the router
+and on all three owners after strict restart. Exercise scratch exhaustion
+before owner I/O, cancellation and response framing, and reject action
+publication when a required large replica fails verification.
+
+The scan regression cancels during hashing after manifest validation and
+requires `Interrupted` without a reader. With cancellation disabled, its
+range read must still detect damage outside the range. The worker
+regression cancels after the worker enters but before it takes the store
+lock. It requires the worker to skip payload verification after the lock
+is released and return both permits. The interrupted-write fixture also
+checks scratch reuse, a strict missing status, and exact copies after
+retrying the original upload from offset zero.
+
+With router RAM enabled, the large-cluster fixture warms a small object,
+then verifies exact bytes above the 4 MiB RAM ceiling and above the
+16 MiB buffered limit. Both sizes must reach the assigned nonzero group
+without publishing a RAM entry. The full and ranged scratch replays
+must also leave RAM lookup counters unchanged.
+
+The large-cluster outage test holds a real owner's response after a
+partial transfer. It kills and reaps that owner before cutting the
+reply, then checks that the same request completes from a verified
+survivor. With all owners down, the large read must fail before
+exposing a stream while the small RAM hit still succeeds. Reopening
+the original owner store must restore verified large reads.
+
+For the two ignored exact-limit cases, use a private `TMPDIR` on an
+isolated ext4 test volume with space for three copies, indexes and scratch.
+Run one at a time using the [serial ceiling procedure](LARGE_CLUSTER.md#run-the-serial-ceiling-tests).
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster large_cluster_accepts_exactly_128_mib -- --ignored --exact --test-threads=1
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster outage::exact_128_mib_read_recovers_from_owner_loss -- --ignored --exact --test-threads=1
+```
+
+These checks cover a single physical failure domain. Follow the
+[production requirements](PRODUCTION.md) for independent hosts, disk
+failure, and sustained resource qualification.
+
+### Large-cluster live append
+
+Use a private `TMPDIR` on a disposable Linux filesystem that supports
+`O_TMPFILE`, with room for six or nine owner stores and their staging files
+plus the authority spool. Run the ignored drills individually from the
+repository root. See the [setup and capacity guide](LARGE_CLUSTER.md#capacity-and-failure-behavior).
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster growth::large_live_append_moves_exact_objects_and_reopens \
+  -- --ignored --exact --test-threads=1
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster overlap::large_append_bridges_late_key_while_copy_is_held \
+  -- --ignored --exact --test-threads=1
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster two_to_three::large_live_two_to_three_requires_committed_cli_order \
+  -- --ignored --exact --test-threads=1
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test large_cluster tree_move::nested_large_tree_leaf_uses_new_placement_after_live_growth_and_reopen \
+  -- --ignored --exact --test-threads=1
+```
+
+- The one-to-two drill checks moved and stationary objects, action
+  dependencies, strict write refusal with one target owner offline, and
+  exact copies after strict reopen and retry.
+- The overlap drill holds a migration write while the original connection
+  serves a stationary read and dispatches a sealed moving write that
+  sorts behind the scan. It checks the exact acknowledgement and requires
+  `moved=1`. After stopping the original owners, it checks both moving
+  objects through the same connection and directly on all three destinations.
+- The two-to-three drill preserves the original base manifest, refuses a
+  reordered explicit startup list, and checks the published receipt,
+  exact bytes and action dependencies after strict reopen in committed order.
+- The Tree drill keeps the descriptor on the original owners and moves
+  a large nested file. It checks the missing-file refusal, exact restored
+  action and separate placement of descriptor and leaf after strict reopen.
+
+The drills exercise a single action authority on loopback. Capacity and
+latency under sustained load require separate measurement.
+
 ## Rust REAPI service
 
 For a dedicated owner, run the [large upload tests](LARGE_OBJECTS.md#verification)

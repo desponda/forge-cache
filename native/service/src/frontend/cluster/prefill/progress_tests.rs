@@ -91,6 +91,7 @@ fn stage_admission_stops_at_twenty_four_total_members() {
     });
     let base = &triples[..4];
     let mut members = Members {
+        large: false,
         ids: (1..=21).map(|slot| [slot; 32]).collect(),
         generation: 4,
         added: triples[4..7].iter().map(|&ports| (ports, 1)).collect(),

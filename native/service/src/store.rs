@@ -114,7 +114,7 @@ mod retention_metrics;
 #[path = "store/tests/tree_marker.rs"]
 mod tree_marker;
 pub use debt::{RepairCount, RepairReader, RepairSnapshot};
-pub use large_read::LargeRead;
+pub use large_read::{LARGE_READ_BUFFER_LIMIT, LargeRead};
 pub use presence::PresenceIndex;
 mod space;
 pub use retention::{RetainingStore, RetentionPolicy, RetentionResult};

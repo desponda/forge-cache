@@ -258,6 +258,7 @@ mod tests {
             fs::create_dir(dir).unwrap();
             super::super::bind_layout(dir, &base).unwrap();
             Members {
+                large: false,
                 ids,
                 generation: 1,
                 added: vec![],

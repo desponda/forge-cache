@@ -27,11 +27,18 @@ ticket is renewed. Measure client-visible interruptions during router
 replacement. The short drill pauses traffic while both routers are down.
 
 The [128 MiB dedicated owner](LARGE_OBJECTS.md) isolates scratch space,
-append recovery and verified range reads on one filesystem. Before extending
-the envelope to a cluster, test concurrent transfers against a hard memory
-budget and nearly full devices. Interrupt each replica during admission and
-verify acknowledgement, repair and retry behavior after cold reopen. Include
-scratch, page cache, index growth, network and device writes in the cost record.
+append recovery and verified range reads on one filesystem. The
+[large-object cluster](LARGE_CLUSTER.md) uses one local action authority,
+profile-bound owner pins and strict three-copy acknowledgements during
+live appends. Its absolute scratch directory supports two files of up to
+128 MiB each across foreground reads, writes and copying. Account for
+owner staging and durable copies separately. Qualify concurrent transfers
+against a hard memory budget and nearly full devices. Interrupt each
+replica during admission and verify acknowledgements and retries after
+cold reopen. Measure foreground refusals and p99 through append and
+reopen. Include scratch, page cache, index growth, network and device
+writes in the cost record. Independent failure-domain and authority-loss
+qualification remains open.
 
 [Guest kernels on one machine](GUEST_DISKS.md) exercise separate page caches, block queues and network timeouts. They share a physical failure domain. Require independent hosts, durable metadata quorum, physical storage counters and sustained churn before drawing deployment conclusions.
 

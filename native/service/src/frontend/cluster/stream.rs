@@ -1,6 +1,6 @@
 mod tree;
 use super::{
-    Cluster, WaveKind,
+    Authority, Cluster, WaveKind,
     cas::{check_live_write_time, live_lookup, live_write},
     ranges::Plan,
 };
@@ -9,13 +9,14 @@ use crate::frontend::{
     Frontend, OWNER_TIMEOUT,
     completion::{self, after_evidence},
     forward_until, ram,
-    stream::{Upload, frames},
+    spool_lease::SpoolFile,
+    stream::{Upload, frames, owner_write_status},
 };
 use crate::wire::google::bytestream::{
     QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse, WriteRequest,
     WriteResponse, byte_stream_client::ByteStreamClient, byte_stream_server::ByteStream,
 };
-use forge_service::store::OBJECT_LIMIT;
+use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT};
 use prost::bytes::Bytes;
 use sha2::{Digest, Sha256};
 use std::{future::Future, sync::Arc, time::Duration};
@@ -26,6 +27,45 @@ use tonic::{Code, Request, Response, Status, Streaming, codegen::BoxStream};
 // Leave time for fallback and downstream delivery even if a peer stalls.
 pub(super) const PEER_TIMEOUT: Duration = Duration::from_secs(5);
 const FIRST_FRAME_BUDGET: Duration = Duration::from_millis(200);
+
+/// Bound an entire peer payload transfer, including terminal status and
+/// verification. Large fetches, uploads and verify-only readbacks share
+/// one cap. Progress must never restart a peer's deadline.
+pub(super) const fn payload_peer_timeout(size: u64) -> Duration {
+    if size > OBJECT_LIMIT as u64 {
+        Duration::from_secs(8)
+    } else {
+        PEER_TIMEOUT
+    }
+}
+
+#[cfg(test)]
+mod ack_tests;
+pub(super) mod replay_fetch;
+mod replay_response;
+pub(super) mod replay_upload;
+#[cfg(test)]
+mod spool_pressure;
+#[cfg(test)]
+mod status_tests;
+
+#[derive(Clone)]
+enum VerifiedUpload {
+    Buffered(Arc<Upload>),
+    Sealed {
+        spool: Arc<SpoolFile>,
+        transfer: Arc<OwnedSemaphorePermit>,
+    },
+}
+
+impl VerifiedUpload {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Buffered(payload) => payload.bytes.len() as u64,
+            Self::Sealed { spool, .. } => spool.len(),
+        }
+    }
+}
 
 enum ReadAttempt {
     Verified,
@@ -136,8 +176,9 @@ async fn read_attempt(
     }
     let now = Instant::now();
     let cutoff = first_budget.map(|budget| now + budget);
+    let until = now + payload_peer_timeout(plan.size as u64);
     let call = fetch(peer, plan, bytes, cutoff);
-    Ok(forward_until(call, now + PEER_TIMEOUT).await?.into_inner())
+    Ok(forward_until(call, until).await?.into_inner())
 }
 
 pub(super) async fn write_peer(
@@ -145,7 +186,7 @@ pub(super) async fn write_peer(
     name: String,
     payload: &Arc<Upload>,
 ) -> Result<(), Status> {
-    let channel = peer.request_channel(&peer.upload_bodies, "owner upload queue full")?;
+    let channel = peer.dispatch(peer.upload_slot()?)?;
     write_channel(channel, name, payload, Instant::now() + PEER_TIMEOUT).await
 }
 
@@ -155,9 +196,8 @@ pub(super) async fn write_channel(
     payload: &Arc<Upload>,
     until: Instant,
 ) -> Result<(), Status> {
-    let mut client = ByteStreamClient::new(channel).max_decoding_message_size(128);
     let body = tokio_stream::iter(frames(name, payload));
-    let reply = forward_until(client.write(body), until).await?;
+    let reply = forward_until(completion::write(channel, body), until).await?;
     if reply.get_ref().committed_size != payload.bytes.len() as i64 {
         return Err(Status::data_loss("unexpected replica acknowledgement"));
     }
@@ -291,8 +331,7 @@ impl Cluster {
         serial: bool,
     ) -> Result<bool, Status> {
         let query = async move |channel: crate::frontend::RequestChannel| {
-            let mut client = ByteStreamClient::new(channel).max_decoding_message_size(128);
-            let call = client.query_write_status(request.clone());
+            let call = owner_write_status(channel, request.clone());
             let reply = forward_until(call, Instant::now() + PEER_TIMEOUT)
                 .await?
                 .into_inner();
@@ -319,12 +358,24 @@ impl Cluster {
         &self,
         key: [u8; 32],
         name: &str,
-        payload: Arc<Upload>,
+        payload: VerifiedUpload,
         until: Option<Instant>,
     ) -> Result<bool, Status> {
         check_live_write_time(until)?;
         let group = self.shard(&key);
         let name = name.to_owned();
+        let payload = match payload {
+            VerifiedUpload::Buffered(payload) => payload,
+            VerifiedUpload::Sealed { spool, transfer } => {
+                let until = until.ok_or_else(|| Status::internal("missing replay deadline"))?;
+                self.mirror_wave(group, WaveKind::Upload, async move |channel| {
+                    replay_upload::send(channel, &name, spool.clone(), transfer.clone(), until)
+                        .await
+                })
+                .await?;
+                return Ok(false);
+            }
+        };
         let size = payload.bytes.len() as u64;
         let acknowledgements = self
             .mirror_wave(group, WaveKind::Upload, async move |channel| {
@@ -347,6 +398,67 @@ impl Cluster {
         Ok(false)
     }
 
+    async fn write_verified(
+        &self,
+        key: [u8; 32],
+        name: &str,
+        payload: VerifiedUpload,
+    ) -> Result<Response<WriteResponse>, Status> {
+        let sealed = matches!(&payload, VerifiedUpload::Sealed { .. });
+        if sealed && (self.tolerate_one || !matches!(&self.actions, Authority::Local(_))) {
+            return Err(Status::failed_precondition(
+                "sealed uploads require a strict local authority",
+            ));
+        }
+        let size = payload.len();
+        let receipt = [(key, size)];
+        let publication = if let Some(catalog) = self.catalog()
+            && !catalog.preflight(&receipt).await?.is_empty()
+        {
+            Some(catalog)
+        } else {
+            None
+        };
+        // Select placement after verification. The live authority's outer
+        // handler holds its route and writer guard through both waves.
+        let (view, revision) = self.routed()?;
+        let route = view.as_ref();
+        let replay_deadline = sealed.then(|| Instant::now() + OWNER_TIMEOUT);
+        let (recorded, writer, revision) = if let Some(target) = route.destination()
+            && target.shard(&key) != route.shard(&key)
+        {
+            let until = replay_deadline.unwrap_or_else(|| Instant::now() + PEER_TIMEOUT);
+            live_write(until, async {
+                // Per-peer deadlines retain observed failures from a wave
+                // while leaving the source enough time after a permitted abort.
+                let end = route.destination_deadline(until);
+                let staged = route.resolve_destination(
+                    target
+                        .write_upload(key, name, payload.clone(), Some(end))
+                        .await,
+                );
+                let (writer, revision) = self.after_destination(route, revision, staged).await?;
+                let recorded = writer.write_upload(key, name, payload, Some(until)).await?;
+                Ok((recorded, writer, revision))
+            })
+            .await?
+        } else {
+            let recorded = route
+                .write_upload(key, name, payload, replay_deadline)
+                .await?;
+            (recorded, std::borrow::Cow::Borrowed(route), revision)
+        };
+        // The degraded path already published the receipt atomically
+        // with the ticket. Do not repeat that metadata operation.
+        if !recorded && let Some(catalog) = publication {
+            self.publish_routed(catalog, &writer, revision, &receipt)
+                .await?;
+        }
+        Ok(Response::new(WriteResponse {
+            committed_size: size as i64,
+        }))
+    }
+
     async fn read_candidate(
         &self,
         group: usize,
@@ -367,6 +479,71 @@ impl Cluster {
         transfer(&pool.transfers, &pool.transfer_waiters).await
     }
 
+    async fn replay_read(
+        &self,
+        range: crate::bytestream::ReadRange,
+        permit: OwnedSemaphorePermit,
+        until: Instant,
+    ) -> Result<Response<BoxStream<ReadResponse>>, Status> {
+        let lease = self
+            .spool
+            .as_ref()
+            .filter(|_| range.size <= LARGE_OBJECT_LIMIT as u64)
+            .ok_or_else(|| Status::not_found("blob exceeds owner limit"))?;
+        let transfer = Arc::new(permit);
+        let group = self.shard(&range.key);
+        let mut failure = Status::not_found("missing blob");
+        for member in self.rotation.order(group) {
+            let peer = &self.shards[group][member];
+            if let Some(metrics) = self.mirror_metrics(group) {
+                metrics.peers[member].read_attempts.add(1);
+            }
+            let deadline = until.min(Instant::now() + payload_peer_timeout(range.size));
+            match replay_fetch::foreground(
+                peer,
+                range.key,
+                range.size,
+                lease,
+                transfer.clone(),
+                deadline,
+                range.start..range.end,
+            )
+            .await
+            {
+                Ok(payload) => {
+                    if let Some(metrics) = self.mirror_metrics(group) {
+                        metrics.peers[member].read_selected_items.add(1);
+                    }
+                    let output = match payload {
+                        replay_fetch::ReadPayload::Spooled(spool) => {
+                            replay_response::stream(spool, range.start..range.end, transfer, until)
+                        }
+                        replay_fetch::ReadPayload::Buffered(bytes) => {
+                            replay_response::buffered(bytes, range.start, transfer, until)
+                        }
+                    };
+                    return Ok(Response::new(output));
+                }
+                Err(error) if replay_fetch::is_local_failure(&error) => return Err(error),
+                Err(error) => {
+                    self.observe_failure(group, member, &error);
+                    if error.code() != Code::NotFound && failure.code() != Code::DataLoss {
+                        failure = error;
+                    }
+                }
+            }
+        }
+        Err(failure)
+    }
+
+    fn verification_limit(&self) -> usize {
+        if self.spool.is_some() {
+            LARGE_OBJECT_LIMIT
+        } else {
+            OBJECT_LIMIT
+        }
+    }
+
     pub(super) async fn verify_dependency(
         &self,
         key: [u8; 32],
@@ -374,7 +551,7 @@ impl Cluster {
         publish: bool,
     ) -> Result<bool, Status> {
         let _permit = self.stream_permit().await?;
-        if size > OBJECT_LIMIT as u64 {
+        if size > self.verification_limit() as u64 {
             return Err(Status::not_found("blob exceeds owner limit"));
         }
         let plan = Plan::verify_only(key, size, self.local_verify);
@@ -405,7 +582,9 @@ impl Cluster {
         plan: &Plan,
         first_budget: Option<Duration>,
     ) -> Result<Vec<u8>, Status> {
-        if plan.size > OBJECT_LIMIT {
+        // Only an action dependency that retains no payload may traverse
+        // the ordinary verification path above the in-memory limit.
+        if plan.size > self.verification_limit() || plan.retain.len() > OBJECT_LIMIT {
             return Err(Status::not_found("blob exceeds owner limit"));
         }
         let mut bytes = Vec::with_capacity(plan.retain.len());
@@ -522,7 +701,7 @@ impl ByteStream for Cluster {
         let permit = route.stream_permit().await?;
         let deadline = Instant::now() + OWNER_TIMEOUT;
         if range.size > OBJECT_LIMIT as u64 {
-            return Err(Status::not_found("blob exceeds owner limit"));
+            return route.replay_read(range, permit, deadline).await;
         }
         let stream = route.read_frames(&range, deadline).await?;
         Ok(Response::new(timed(stream, permit, deadline)))
@@ -533,7 +712,29 @@ impl ByteStream for Cluster {
         request: Request<Streaming<WriteRequest>>,
     ) -> Result<Response<WriteResponse>, Status> {
         let permit = self.stream_permit().await?;
-        let (key, name, bytes) = upload(request.into_inner()).await?;
+        let ((key, name, bytes), permit) = if let Some(lease) = &self.spool {
+            use crate::bytestream::{RouterUpload, router_upload};
+            let mut permit = Some(permit);
+            let input = router_upload(request.into_inner(), lease, &mut permit).await?;
+            let permit = permit.ok_or_else(|| Status::internal("missing upload slot"))?;
+            match input {
+                RouterUpload::Buffered(key, name, bytes) => ((key, name, bytes), permit),
+                RouterUpload::Sealed(key, name, spool) => {
+                    return self
+                        .write_verified(
+                            key,
+                            &name,
+                            VerifiedUpload::Sealed {
+                                spool,
+                                transfer: Arc::new(permit),
+                            },
+                        )
+                        .await;
+                }
+            }
+        } else {
+            (upload(request.into_inner()).await?, permit)
+        };
         // Keep a large digest check cancellable without detaching the buffer
         // from its permit or queuing work on the blocking pool.
         let mut hash = Sha256::new();
@@ -544,55 +745,15 @@ impl ByteStream for Cluster {
         if <[u8; 32]>::from(hash.finalize()) != key {
             return Err(Status::invalid_argument("upload digest mismatch"));
         }
-        let committed_size = bytes.len() as i64;
-        let receipt = [(key, committed_size as u64)];
-        let publication = if let Some(catalog) = self.catalog()
-            && !catalog.preflight(&receipt).await?.is_empty()
-        {
-            Some(catalog)
-        } else {
-            None
-        };
-        let payload = Arc::new(Upload {
-            bytes,
-            _transfer: permit,
-        });
-        let (view, revision) = self.routed()?;
-        let route = view.as_ref();
-        // Both placements share the same upload and its transfer lease.
-        // A target failure may use the original quorum only after rollback wins.
-        let (recorded, writer, revision) = if let Some(target) = route.destination()
-            && target.shard(&key) != route.shard(&key)
-        {
-            let until = Instant::now() + PEER_TIMEOUT;
-            live_write(until, async {
-                // Time each peer against one midpoint. Timing out the
-                // whole wave can discard a completed integrity failure
-                // while a different destination is still silent.
-                let end = route.destination_deadline(until);
-                let staged = route.resolve_destination(
-                    target
-                        .write_upload(key, &name, Arc::clone(&payload), Some(end))
-                        .await,
-                );
-                let (writer, revision) = self.after_destination(route, revision, staged).await?;
-                let recorded = writer
-                    .write_upload(key, &name, payload, Some(until))
-                    .await?;
-                Ok((recorded, writer, revision))
-            })
-            .await?
-        } else {
-            let recorded = route.write_upload(key, &name, payload, None).await?;
-            (recorded, std::borrow::Cow::Borrowed(route), revision)
-        };
-        // The degraded path already published the receipt atomically
-        // with the ticket. Do not repeat that metadata operation.
-        if !recorded && let Some(catalog) = publication {
-            self.publish_routed(catalog, &writer, revision, &receipt)
-                .await?;
-        }
-        Ok(Response::new(WriteResponse { committed_size }))
+        self.write_verified(
+            key,
+            &name,
+            VerifiedUpload::Buffered(Arc::new(Upload {
+                bytes,
+                _transfer: permit,
+            })),
+        )
+        .await
     }
 
     async fn query_write_status(
@@ -661,6 +822,28 @@ mod tests {
     use super::*;
     use std::future::ready;
     use tokio_stream::wrappers::UnboundedReceiverStream;
+
+    #[test]
+    fn peer_payload_budget_increases_only_above_the_standard_limit() {
+        for size in [0, 1, (OBJECT_LIMIT - 1) as u64, OBJECT_LIMIT as u64] {
+            assert_eq!(payload_peer_timeout(size), Duration::from_secs(5));
+        }
+        for size in [OBJECT_LIMIT as u64 + 1, LARGE_OBJECT_LIMIT as u64] {
+            assert_eq!(payload_peer_timeout(size), Duration::from_secs(8));
+        }
+    }
+
+    #[test]
+    fn large_readback_uses_wire_work_even_when_it_retains_no_payload() {
+        let size = LARGE_OBJECT_LIMIT as u64;
+        let plan = Plan::verify_only([0; 32], size, false);
+        assert!(plan.retain.is_empty());
+        assert_eq!(plan.length as u64, size);
+        assert_eq!(
+            payload_peer_timeout(plan.size as u64),
+            Duration::from_secs(8)
+        );
+    }
 
     #[tokio::test]
     async fn a_silent_body_defers_without_hiding_an_owner_error() {
