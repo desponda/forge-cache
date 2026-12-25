@@ -72,6 +72,7 @@ mod failed_sync;
 mod large_open;
 mod large_put;
 mod large_read;
+mod large_recovery;
 mod member;
 mod placement;
 mod presence;
@@ -318,7 +319,7 @@ impl Store {
                 if segment_metadata.is_some_and(|metadata| metadata.len() > max_bytes) {
                     return Err(full());
                 }
-                let payload = Segment::open(&seg, max_bytes)?;
+                let mut payload = Segment::open(&seg, max_bytes)?;
                 let db = builder.open(&index).map_err(Error::other)?;
                 let tx = db.begin_read().map_err(Error::other)?;
                 member::read(&tx)?;
@@ -357,6 +358,9 @@ impl Store {
                 if end > payload.len() || chunks > parts || objects > parts {
                     return Err(corrupt());
                 }
+                if format == StoreFormat::Large && payload.len() > end {
+                    large_recovery::recover(&mut payload, &tx, parts, end)?;
+                }
                 (payload, db)
             }
         };
@@ -384,6 +388,18 @@ impl Store {
 
     pub fn put(&mut self, key: Key, data: &[u8]) -> io::Result<()> {
         self.admit(&[(key, data)], None)?.remove(0)
+    }
+
+    fn require_clean_large_tail(&self, committed_end: u64) -> io::Result<()> {
+        if self.format == StoreFormat::Large && self.payload.len() != committed_end {
+            if self.payload.len() < committed_end {
+                return Err(corrupt());
+            }
+            return Err(Error::other(
+                "unpublished large store tail, reopen the store",
+            ));
+        }
+        Ok(())
     }
 
     /// Item errors reject that item only. Storage errors fail the whole batch.
@@ -476,6 +492,7 @@ impl Store {
                 .map_err(Error::other)?
                 .ok_or_else(corrupt)?
                 .value();
+            self.require_clean_large_tail(committed_end)?;
             if let Some(owners) = &self.owners
                 && (owners.parts != parts
                     || chunks.len().map_err(Error::other)? != owners.refs.len() as u64)

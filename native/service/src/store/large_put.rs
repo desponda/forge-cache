@@ -59,9 +59,7 @@ impl Store {
                 .map_err(Error::other)?
                 .ok_or_else(corrupt)?
                 .value();
-            if committed_end > start {
-                return Err(corrupt());
-            }
+            self.require_clean_large_tail(committed_end)?;
             let plan = self.plan_large(key, size, &mut reader, &chunks, committed_end)?;
             self.check_space(|| (plan.missing_bytes, 0))?;
             if let Some(existing) = objects.get(&key).map_err(Error::other)? {
@@ -91,15 +89,7 @@ impl Store {
             objects
                 .insert(&key, (size as u32, plan.manifest.as_flattened()))
                 .map_err(Error::other)?;
-            // A fully deduplicated object must not publish an unrelated tail.
-            let committed_end = if plan.missing.is_empty() {
-                committed_end
-            } else {
-                end
-            };
-            usage
-                .insert(0, (next_parts, committed_end))
-                .map_err(Error::other)?;
+            usage.insert(0, (next_parts, end)).map_err(Error::other)?;
         }
         let inserted = self.payload.len() - start;
         let indexed = self.indexed_bytes.take();
@@ -403,7 +393,7 @@ mod tests {
     }
 
     #[test]
-    fn fully_shared_object_keeps_unrelated_tail_unpublished() {
+    fn fully_shared_object_waits_for_tail_recovery() {
         let dir = Dir::new();
         let data = vec![7; SIZE];
         let key = digest(&data);
@@ -413,11 +403,25 @@ mod tests {
         }
         let committed = CHUNK as u64 + 1;
         store.payload.append(b"tail").unwrap();
+        for error in [
+            store.put(digest(b"x"), b"x").unwrap_err(),
+            store
+                .put_large(key, SIZE as u64, Cursor::new(&data))
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), ErrorKind::Other);
+            assert!(error.to_string().contains("reopen"));
+        }
+        assert_eq!(inventory(&store, key), (None, 2, (2, committed)));
+        assert_eq!(store.payload.len(), committed + 4);
+        drop(store);
+        let mut store = Store::open_large(&dir.0, CHUNK as u64 + 8, 3, 67, true).unwrap();
+        assert_eq!(store.payload.len(), committed);
         store.indexed_bytes = Some(committed);
         store
             .put_large(key, SIZE as u64, Cursor::new(&data))
             .unwrap();
-        assert_eq!(store.payload.len(), committed + 4);
+        assert_eq!(store.payload.len(), committed);
         assert_eq!(store.indexed_bytes, Some(committed));
         let (manifest, chunks, usage) = inventory(&store, key);
         assert_eq!(manifest.unwrap().len(), 65 * 32);
@@ -462,7 +466,8 @@ mod tests {
         );
         let key = digest(&data);
         let dir = Dir::new();
-        let mut store = Store::open_large(&dir.0, 32 << 20, 2, 66, false).unwrap();
+        let capacity = SIZE as u64 + 5;
+        let mut store = Store::open_large(&dir.0, capacity, 2, 66, false).unwrap();
         let prior = digest(b"prior");
         store.put(prior, b"prior").unwrap();
         store.indexed_bytes = Some(5);
@@ -481,17 +486,17 @@ mod tests {
         assert_eq!(store.payload.len(), charged);
         assert_eq!(store.indexed_bytes, Some(5));
         assert_eq!(inventory(&store, key), (None, 1, (1, 5)));
+        assert_eq!(store.get(prior, 5).unwrap(), Some(b"prior".to_vec()));
         drop(store);
 
-        let mut reopened = Store::open_large(&dir.0, 32 << 20, 2, 66, true).unwrap();
-        assert_eq!(reopened.payload.len(), charged);
+        let mut reopened = Store::open_large(&dir.0, capacity, 2, 66, true).unwrap();
         assert_eq!(inventory(&reopened, key), (None, 1, (1, 5)));
         assert_eq!(reopened.get(prior, 5).unwrap(), Some(b"prior".to_vec()));
         reopened
             .put_large(key, SIZE as u64, Cursor::new(&data))
             .unwrap();
         let (manifest, count, (parts, end)) = inventory(&reopened, key);
-        assert_eq!((count, parts, end), (66, 66, charged + SIZE as u64));
+        assert_eq!((count, parts, end), (66, 66, capacity));
         let txn = reopened.db.begin_read().unwrap();
         let chunks = txn.open_table(CHUNKS).unwrap();
         let mut reconstructed = Sha256::new();
