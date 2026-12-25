@@ -1,5 +1,7 @@
 # Production requirements
 
+[Four guest kernels on one machine](GUEST_DISKS.md) exercise separate page caches, block queues and network timeouts. They share a physical failure domain. Require independent hosts, durable metadata quorum, physical storage counters and sustained churn before drawing deployment conclusions.
+
 Forge Cache is a Linux content-addressed storage service for build infrastructure. Its target is sustained operation with at least one decimal petabyte of unique live payload across independent failure domains. This document defines release gates. The current implementation is **pre-production, single-host and restricted to trusted local use**.
 
 The [static cluster experiment](decisions/0007-sharded-mirrors.md) checks process loss on one host. The identity check detects accidental volume swaps on the same build. The [action database receipt](MEMBERSHIP_RECOVERY.md#action-database-receipt) rejects an older membership file when the current action index survives. It cannot distinguish a byte-for-byte clone, authenticate peers or fence a coordinated rollback of both files. Three local acknowledgements still share a failure domain. The [growth experiment](decisions/0008-weighted-growth.md) measures reassignment and checks offline transfer within one host. A prefill rate limits logical input per process. Measure aggregate disk and network costs, foreground p99 and shutdown duration on real volumes. The [restart trial](VERIFICATION.md#rolling-owner-restarts) exercises a single failed owner per triple on loopback. Qualify prolonged outages, queue exhaustion, network partitions and router loss separately. The production replication, scale and recovery gates below remain open.
@@ -16,7 +18,7 @@ With [owner-local checks](decisions/0011-owner-verification.md#automatic-repair)
 
 Exercise [foreground repair](REJOIN_PRESSURE.md) with two and three occupied router slots. Record transfer deferrals, oldest pending age, write p99, verified throughput, outstanding bytes and physical device writes while owners rejoin. A finite run draining after traffic stops cannot establish a sustained recovery rate.
 
-For [repair completion](decisions/0013-repair-completion.md), test interrupted commits, queue saturation, stalled members and actual disk writes. Count completed obligations only after the index commit. Measure delay to recover usable backlog capacity under sustained churn.
+For [repair completion](decisions/0013-repair-completion.md), test interrupted commits, queue saturation, stalled members and actual disk writes. Count completed obligations only after the index commit. Measure delay to recover usable backlog capacity under sustained churn. For a connected stall, record active repair jobs, per-group debt age, foreground p99, refusals and process memory while continuously admitting new obligations. Check that a second repair leaves a foreground slot free at admission.
 
 [Edge repair](decisions/0012-edge-repair.md) demonstrates local crash recovery. Two local owner acknowledgements plus a durable local obligation cannot meet the three-host release contract. Require recovery from loss of the metadata host and measured repair throughput under contention.
 
@@ -94,7 +96,7 @@ A [live sweep](RECONCILE.md) observes independent owner revisions. Test concurre
 
 ## Stalled mirror limits
 
-[Connected-owner coverage](VERIFICATION.md#stalled-owner) uses process suspension on loopback. The first timeout and in-flight requests may still miss client deadlines. Measure false timeouts, queue capacity and traffic against slow disks before changing defaults.
+[Connected-owner coverage](VERIFICATION.md#stalled-owner) uses process suspension on loopback. The first timeout and in-flight requests may still miss client deadlines. [Slow connection trials](GUEST_OUTAGE.md#paired-slow-connection-replay) cover a single absent guest. Measure client tails across cooldown expiry, stale hints after early recovery and the resulting repair traffic. The [connected repair stall](STALL_COST.md) uses a timed relay and one preseeded page on the same physical host. Qualify sustained repair and foreground availability with controlled storage delay on persistent volumes. Use independent hosts for fault-domain evidence and include router or authority loss, a network partition, and owner rejoin. Reconcile acknowledged bytes and pending obligations after restart. Record per-device bytes and flush latency, per-process memory, queue pressure and false timeouts so recovery speed can be compared with resource cost.
 
 ## Graceful termination
 

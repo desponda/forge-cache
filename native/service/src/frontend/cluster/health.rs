@@ -23,6 +23,8 @@ pub(crate) async fn health(dir: &str) -> Result<(), Box<dyn Error>> {
     let base = read_layout(dir)?;
     let members = members::Members::snapshot(root, &base)?;
     let ports = members.ports(&base)?;
+    #[cfg(feature = "guest-lab")]
+    crate::guest::validate(&ports)?;
     let placement = members
         .placements(&base)?
         .pop()
@@ -37,7 +39,11 @@ pub(crate) async fn health(dir: &str) -> Result<(), Box<dyn Error>> {
     let deadline = Instant::now() + PROBE_LIMIT;
     let mut pending = JoinSet::new();
     for (&port, id) in ports.iter().flatten().zip(members.ids) {
-        let endpoint = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))?
+        #[cfg(not(feature = "guest-lab"))]
+        let ip = std::net::Ipv4Addr::LOCALHOST;
+        #[cfg(feature = "guest-lab")]
+        let ip = crate::guest::destination(port)?;
+        let endpoint = Endpoint::from_shared(format!("http://{ip}:{port}"))?
             .buffer_size(1)
             .http2_max_header_list_size(4096);
         pending.spawn(async move {

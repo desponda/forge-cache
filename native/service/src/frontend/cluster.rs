@@ -266,6 +266,8 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
                 Placement::initial(requested.len())?;
                 requested.clone()
             };
+            #[cfg(feature = "guest-lab")]
+            crate::guest::validate(&ports)?;
             bind_layout(root, &ports)?;
             let (membership, guard) = members::open_authority(root, &ports, &requested).await?;
             if membership.ports(&ports)? != requested {

@@ -32,7 +32,7 @@ use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot},
     task::{JoinHandle, JoinSet, spawn_blocking},
-    time::timeout,
+    time::{Instant, sleep, sleep_until, timeout},
 };
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{
@@ -86,9 +86,11 @@ impl Call {
     }
 
     fn finish(self, missing: Vec<Digest>) {
-        self.release
-            .send(Ok(missing))
-            .expect("reply to live lookup");
+        self.reply(Ok(missing));
+    }
+
+    fn reply(self, result: Reply) {
+        self.release.send(result).expect("reply to live lookup");
     }
 }
 
@@ -253,6 +255,38 @@ async fn quiet(calls: &mut mpsc::Receiver<Call>) {
     );
 }
 
+async fn scripted_lookup(
+    fixture: &Fixture,
+    calls: &mut mpsc::Receiver<Call>,
+    query: &[Digest],
+    mut replies: [Option<Reply>; 3],
+    slow_member: Option<usize>,
+) -> Lookup {
+    let mut lookup = fixture.lookup(query);
+    for _ in 0..replies.iter().flatten().count() {
+        let call = next(calls).await;
+        call.check(query);
+        let member = call.member;
+        let reply = replies[member]
+            .take()
+            .unwrap_or_else(|| panic!("unexpected lookup at member {member}"));
+        if Some(member) == slow_member {
+            // The owner has received the request. Hold its explicit gRPC
+            // error past the one-second threshold, below the RPC deadline.
+            sleep(Duration::from_millis(1100)).await;
+        }
+        call.reply(reply);
+    }
+    tokio::select! {
+        biased;
+        call = calls.recv() => {
+            let member = call.expect("fixture peers exited").member;
+            panic!("extra lookup at member {member}");
+        }
+        result = &mut lookup => result.unwrap(),
+    }
+}
+
 #[tokio::test]
 async fn serial_default_preserves_duplicate_order_and_replica_union() {
     let (send, mut calls) = mpsc::channel(12);
@@ -397,6 +431,130 @@ async fn strict_and_two_ack_distinguish_one_outage_from_two() {
                 fixture.finish().await;
             }
         }
+    }
+}
+
+async fn check_slow_unavailable_cooldown(parallel: bool) {
+    let (send, mut calls) = mpsc::channel(12);
+    let fixture = Fixture::start(
+        parallel,
+        true,
+        std::array::from_fn(|_| Script::Held(send.clone())),
+    )
+    .await;
+    let a = digest(b"missing at the first survivor");
+    let b = digest(b"missing at the second survivor");
+    let query = [b.clone(), a.clone(), b.clone()];
+    let survivors = || [None, Some(Ok(vec![a.clone()])), Some(Ok(vec![b.clone()]))];
+    let unavailable = || {
+        let mut replies = survivors();
+        replies[0] = Some(Err(Code::Unavailable));
+        replies
+    };
+
+    // An immediate transport error still allows the next wave to call
+    // the same owner. Only a sustained failure should consume an omission.
+    assert_eq!(
+        scripted_lookup(&fixture, &mut calls, &query, unavailable(), None)
+            .await
+            .unwrap(),
+        query
+    );
+    assert_eq!(fixture.visits(), [1, 1, 1]);
+    assert_eq!(
+        scripted_lookup(&fixture, &mut calls, &query, unavailable(), Some(0))
+            .await
+            .unwrap(),
+        query
+    );
+    let cooled = Instant::now();
+    assert_eq!(fixture.visits(), [2, 2, 2]);
+
+    // Each survivor supplies a different digest. Verify the exact result
+    // and visits to detect either an extra omission or a retry of member 0.
+    assert_eq!(
+        scripted_lookup(&fixture, &mut calls, &query, survivors(), None)
+            .await
+            .unwrap(),
+        query
+    );
+    assert_eq!(fixture.visits(), [2, 3, 3]);
+
+    // Sample the window well beyond the ordinary one-second failure hint,
+    // leaving scheduling margin before the ten-second expiry.
+    sleep_until(cooled + Duration::from_secs(8)).await;
+    let mut second_failure = survivors();
+    second_failure[2] = Some(Err(Code::Unavailable));
+    let error = scripted_lookup(&fixture, &mut calls, &query, second_failure, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable);
+    assert_eq!(error.message(), "scripted peer code");
+    assert_eq!(fixture.visits(), [2, 4, 4]);
+
+    sleep_until(cooled + Duration::from_millis(10_250)).await;
+    let mut recovered = survivors();
+    recovered[0] = Some(Ok(vec![]));
+    assert_eq!(
+        scripted_lookup(&fixture, &mut calls, &query, recovered, None)
+            .await
+            .unwrap(),
+        query
+    );
+    assert_eq!(fixture.visits(), [3, 5, 5]);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn slow_unavailable_consumes_one_omission_until_cooldown_expires() {
+    tokio::join!(
+        check_slow_unavailable_cooldown(false),
+        check_slow_unavailable_cooldown(true),
+    );
+}
+
+#[tokio::test]
+async fn strict_mode_still_contacts_a_member_after_slow_unavailable() {
+    let query = [digest(b"strict mode always requires the last member")];
+    for parallel in [false, true] {
+        let (send, mut calls) = mpsc::channel(12);
+        let fixture = Fixture::start(
+            parallel,
+            false,
+            std::array::from_fn(|_| Script::Held(send.clone())),
+        )
+        .await;
+        let error = scripted_lookup(
+            &fixture,
+            &mut calls,
+            &query,
+            [
+                Some(Ok(vec![])),
+                Some(Ok(vec![])),
+                Some(Err(Code::Unavailable)),
+            ],
+            Some(2),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), Code::Unavailable);
+        assert_eq!(error.message(), "scripted peer code");
+        assert_eq!(fixture.visits(), [1, 1, 1]);
+
+        assert_eq!(
+            scripted_lookup(
+                &fixture,
+                &mut calls,
+                &query,
+                [Some(Ok(vec![])), Some(Ok(vec![])), Some(Ok(query.to_vec()))],
+                None,
+            )
+            .await
+            .unwrap(),
+            query
+        );
+        assert_eq!(fixture.visits(), [2, 2, 2]);
+        fixture.finish().await;
     }
 }
 

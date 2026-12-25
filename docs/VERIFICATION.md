@@ -1,5 +1,7 @@
 # Verification and benchmark protocol
 
+Run the [isolated guest protocol](GUEST_DISKS.md) for persistent disk, unavailable owner and independent replica checks. On Linux include `cargo test --locked --offline --manifest-path native/service/Cargo.toml --features guest-lab --tests --example guest-load --example disk-deltas --example disk-reopen --example disk-receipts` to cover guest dispatch and the evidence readers.
+
 On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --lib --test retained_replay --test retention --test retention_batch --test replica_admission --example refusal-cost --example retention-cost`. Compare [successful replacement](REFILL_COST.md) against [rejected replacement](REFUSAL_COST.md) and retain the [mixed workload](RETENTION_COST.md) as a separate latency check.
 
 Run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --lib --bin forge-service --example growth-load --example growth-index-cost --test growth_outage --test growth_dependencies --test prefill_policy` on Linux. Check [stopped growth](GROWTH_INDEX_COST.md) and [live resumption](GROWTH_RESUME.md) with separate measurements.
@@ -7,6 +9,8 @@ Run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --l
 Run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test batch_fairness --test mixed_foreground --example readwidth-load` on Linux. Compare [owner restart traffic](READWIDTH_RESTART.md) under the same read fanout and record failed trials.
 
 Run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test repair_verification --example repair-cost --example pressure-summary --example rejoin-load` on Linux. Compare [isolated repair](REPAIR_COST.md) and [paced writes](REJOIN_PRESSURE.md#verification-mode-under-load) separately. Check [paired trial summaries](PRESSURE_SUMMARY.md) against the original logs.
+
+On Linux run `CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml --test repair_stall --test repair_stall_bounds --example stall-cost`. Require a healthy group's repair to commit during a held peer response. Check that two repair reads overlap only across groups, a third repair stays queued, and held foreground uploads use the remaining slots. Hold both uploads before admitting a primary repair to check that assistance leaves the last slot free. Keep queued rows through destination readback and verify exact bytes and an empty reopened ledger. Use the [paired benchmark](STALL_COST.md) to measure observed completion and cost separately from those correctness checks.
 
 On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test recovery_transfers --example rejoin-load --bin forge-service` and the [foreground repair workload](REJOIN_PRESSURE.md). Verify progress while two uploads hold slots, deferral with three held, and every copy after completion.
 
@@ -740,6 +744,8 @@ Run `node scripts/native-ram.mjs native/service/target/debug/forge-service` afte
 Run `node scripts/native-reconcile.mjs native/service/target/debug/forge-service` from the root on Linux. The [live recovery procedure](RECONCILE.md) covers disjoint inventories, direct replica checks, partial page replay and conflicting or corrupt owners.
 
 ## Stalled owner
+
+Run `cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service --test wave_missing --test slow_upload` on Linux. Check fast and slow failures, cooldown expiry, strict mode, refusal of a second outage and durable repair for a degraded upload. Repeat the [guest outage replay](GUEST_OUTAGE.md#paired-slow-connection-replay) for elapsed time and independent disk audits.
 
 Run `node scripts/native-stall.mjs native/service/target/debug/forge-service` on Linux with Node 24. The fixture pauses a connected owner, acknowledges a batch after its deadline and checks a second batch, ByteStream upload, action publication, presence and upload status within four seconds total. It then pauses a second owner, requires refusal and verifies automatic recovery after resumption.
 
