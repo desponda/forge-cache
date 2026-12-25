@@ -52,11 +52,14 @@ impl Store {
         };
         let reader = self.payload.reader()?;
         let mut whole = Sha256::new();
-        for (i, location) in locations.iter().enumerate() {
-            let mut data = read_part(&reader, location)?;
-            whole.update(&data);
+        let mut runs = locations.chunk_by(|left, right| left == right).peekable();
+        while let Some(run) = runs.next() {
+            // The large store is append-only under the segment lease. A run
+            // refers to one stored extent, but every occurrence contributes
+            // its bytes to the ordered whole-object digest.
+            let mut data = read_part(&reader, &run[0])?;
             let len = data.len();
-            if i + 1 != locations.len() && len < MAX_CHUNK {
+            if (run.len() > 1 || runs.peek().is_some()) && len < MAX_CHUNK {
                 // On an isolated chunk split() accepts EOF as a boundary.
                 // Give it one extra byte so a nonfinal end must be a real
                 // boundary. The byte's value cannot affect an earlier cut.
@@ -65,6 +68,9 @@ impl Store {
             }
             if split(&data).next().map(<[u8]>::len) != Some(len) {
                 return Err(corrupt());
+            }
+            for _ in run {
+                whole.update(&data[..len]);
             }
         }
         if Key::from(whole.finalize()) != key {
@@ -160,6 +166,8 @@ impl LargeRead {
 }
 
 fn read_part(reader: &SegmentReader, location: &Location) -> io::Result<Vec<u8>> {
+    #[cfg(test)]
+    read_cost::record_extent(location.len as usize);
     reader.read(location).map_err(|error| {
         if error.kind() == ErrorKind::UnexpectedEof {
             corrupt()
@@ -168,6 +176,9 @@ fn read_part(reader: &SegmentReader, location: &Location) -> io::Result<Vec<u8>>
         }
     })
 }
+
+#[cfg(test)]
+mod read_cost;
 
 #[cfg(test)]
 mod tests {
