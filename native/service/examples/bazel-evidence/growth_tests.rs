@@ -186,6 +186,7 @@ fn six_growth_builds_use_literal_hit_and_miss_expectations() {
             &[][..],
         ),
         (Phase::RestartedWarm, "growth-restarted-warm", true, &[][..]),
+        (Phase::ReopenedWarm, "growth-reopened-warm", true, &[][..]),
     ] {
         assert_eq!(phase.name(), name);
         fixture.build(name, edited, misses);
@@ -200,6 +201,11 @@ fn six_growth_builds_use_literal_hit_and_miss_expectations() {
 #[test]
 fn growth_refuses_miss_corrupt_bytes_and_stale_output_tree() {
     let fixture = Fixture::new();
+    fixture.build("growth-reopened-warm", true, &["admin.sources"]);
+    reject(
+        Phase::ReopenedWarm.verify(&fixture.0),
+        "admin.sources: expected remote cache hit",
+    );
     let warm = fixture.build("growth-warm", false, &[]);
     let degraded = fixture.build("growth-degraded-warm", false, &["admin.bundle"]);
     reject(
@@ -253,6 +259,106 @@ fn layout_and_moved_object_count_are_independent() {
         );
     }
     reject(Layout::new(PORTS, 41008), "nonzero and distinct");
+}
+
+const LIVE: &str = "generation=2 scanned=6 moved=2 bytes=67 writes=6 actions=6\n";
+
+#[test]
+fn live_growth_accepts_exact_fixture_and_bounds_additional_cas_rows() {
+    let (cold, _) = reports();
+    let known_bytes =
+        cold.artifacts["admin.bundle"].bytes + cold.artifacts["isolated.bundle"].bytes;
+    assert_eq!((cold.artifacts.len(), known_bytes), (6, 67));
+    let layout = layout();
+    for summary in [
+        LIVE,
+        // Two additional scanned CAS rows and one additional moved object.
+        "generation=2 scanned=8 moved=3 bytes=68 writes=9 actions=6",
+        "generation=2 scanned=8 moved=3 bytes=16777283 writes=9 actions=6",
+        "actions=6 writes=6 bytes=67 moved=2 scanned=393216 generation=2",
+    ] {
+        layout.verify_live_growth(summary, INSPECT).unwrap();
+    }
+}
+
+#[test]
+fn live_growth_rejects_contradictory_counters_and_placement() {
+    let layout = layout();
+    for (field, changed, reason) in [
+        ("generation=2", "generation=1", "generation 2"),
+        ("actions=6", "actions=5", "six actions"),
+        ("actions=6", "actions=7", "six actions"),
+        ("scanned=6", "scanned=5", "scanned or moved"),
+        ("scanned=6", "scanned=393217", "scanned or moved"),
+        ("moved=2", "moved=1", "scanned or moved"),
+        ("moved=2", "moved=3", "scanned or moved"),
+        ("writes=6", "writes=5", "three copies"),
+        ("writes=6", "writes=7", "three copies"),
+        ("bytes=67", "bytes=66", "logical byte"),
+        ("bytes=67", "bytes=68", "logical byte"),
+    ] {
+        reject(
+            layout.verify_live_growth(&LIVE.replace(field, changed), INSPECT),
+            reason,
+        );
+    }
+    reject(
+        layout.verify_live_growth(
+            "generation=2 scanned=65541 moved=65537 bytes=65602 writes=196611 actions=6",
+            INSPECT,
+        ),
+        "scanned or moved",
+    );
+    for bytes in [67, 16_777_284] {
+        let summary = format!("generation=2 scanned=7 moved=3 bytes={bytes} writes=9 actions=6");
+        reject(layout.verify_live_growth(&summary, INSPECT), "logical byte");
+    }
+    for inspection in [
+        INSPECT.replace("generation=2", "generation=1"),
+        INSPECT.replace("41006,41007,41008", "41008,41007,41006"),
+        INSPECT.replace("weight=2 buckets=32768", "weight=1 buckets=16384"),
+    ] {
+        reject(
+            layout.verify_live_growth(LIVE, &inspection),
+            "ordered triples",
+        );
+    }
+}
+
+#[test]
+fn live_growth_requires_one_complete_numeric_summary() {
+    let layout = layout();
+    for (summary, reason) in [
+        (String::new(), "one live growth summary line"),
+        (format!("{LIVE}{LIVE}"), "one live growth summary line"),
+        (
+            format!("{} actions=6", LIVE.trim_end()),
+            "duplicate live growth field actions",
+        ),
+        (
+            format!("{} copies=3", LIVE.trim_end()),
+            "unknown live growth field copies",
+        ),
+        (
+            LIVE.replace(" actions=6", ""),
+            "missing live growth summary field",
+        ),
+        (
+            LIVE.replace("moved=2", "moved"),
+            "malformed live growth summary field",
+        ),
+        (
+            LIVE.replace("moved=2", "moved=+2"),
+            "invalid live growth count moved",
+        ),
+        (
+            LIVE.replace("moved=2", "moved=18446744073709551616"),
+            "invalid live growth count moved",
+        ),
+        (" ".repeat(65_537), "exceeds 64 KiB"),
+    ] {
+        reject(layout.verify_live_growth(&summary, INSPECT), reason);
+    }
 }
 
 fn local(port: u16) -> Option<SocketAddrV4> {

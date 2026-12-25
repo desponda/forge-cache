@@ -154,6 +154,14 @@ The transport drain deadline excludes blocking storage work and runtime teardown
 
 ## Workload validation
 
+Run [real Bazel actions across membership changes](BAZEL_GROWTH.md).
+Keep a client connection open through activation, check actual destination
+reads and verify repaired output bytes on the returning owner. A sequence
+of builds between transitions cannot establish the error budget during
+the transition. Also measure foreground traffic while copies are in flight.
+Use the [fixed-output replay](../native/service/examples/bazel-evidence/COST.md)
+to separate wall time, remote reuse and disk writes by phase.
+
 [Local load measurements](CLUSTER_LOAD.md) cover memory-backed storage on one host. Repeat the [reclamation comparison](RECLAIM_COST.md), [growth workload](PREFILL_IMPACT.md), [repair benchmark](REPAIR_LOAD.md) and [RAM comparison](RAM_LOAD.md) on dedicated devices before capacity planning.
 
 ## Space pressure and diagnostics
