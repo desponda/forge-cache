@@ -48,6 +48,7 @@ service=native/service/target/debug/forge-service
 "$replay" run "$service" "$BAZEL" --cluster
 "$replay" run "$service" "$BAZEL" --rolling-restart
 "$replay" run "$service" "$BAZEL" --weighted-growth
+"$replay" run "$service" "$BAZEL" --live-growth
 "$replay" run "$service" "$BAZEL" --rebuild
 ```
 
@@ -60,7 +61,8 @@ Select at most one mode in addition to the optional jobs flag.
 | Default | A single owner serves all builds. |
 | `--cluster` | Two triples serve builds through a strict three-ack router. |
 | `--rolling-restart` | A two-ack router serves warm builds and an edit while one owner in each triple is stopped. The fixture reopens both owners on their original ports. |
-| `--weighted-growth` | An offline append adds a weight-two triple. Builds exercise the moved outputs during an owner outage, then check the returning owner's inventory. [Weighted growth guide](../../../../docs/BAZEL_GROWTH.md) |
+| `--weighted-growth` | Stops the original fleet to append a weight-two triple, then exercises moved outputs through an owner outage and repair. [Growth guide](GROWTH.md) |
+| `--live-growth` | Appends a triple while the original fleet stays up. A direct ByteStream canary checks a moved bundle on one router connection before and after activation and during a new-owner outage. The mode ends with a strict reopen. [Growth guide](GROWTH.md) |
 | `--rebuild` | A strict cluster replaces a failed mirror. The fixture checks the old and new owner pins and materializes cached outputs with the replacement as the affected group's only live owner. [Rebuild guide](../../../../docs/BAZEL_REBUILD.md) |
 
 The runner checks the Bazel version before starting Forge services on
@@ -92,10 +94,15 @@ between polls. The runner checks service shutdown and removes its scratch tree o
 success or a reported failure. Forced termination of the runner itself can
 leave scratch files behind.
 
-These synthetic scenarios share a single physical host and small corpus. The
-weighted-growth inventory witness covers committed metadata for the edited
-outputs on the returning replica. Independent host loss, power loss and
-sustained recovery costs require separate trials.
+These synthetic scenarios share a single physical host and small
+corpus. Both growth modes require inventory evidence and direct reads
+of the edited outputs from the pinned returning owner. The live append
+runs between Bazel builds. The canary samples the same connection at
+distinct checkpoints. Independent host loss, power loss and sustained
+foreground traffic during cutover require separate trials.
+
+Use the [Bazel storage cost replay](COST.md) for phase-bounded
+single-owner measurements.
 
 The Rust runner embeds `test/bazel/BUILD.bazel` and `test/bazel/bundle.bzl`
 from the current checkout. The retired Python drivers and unit fixtures

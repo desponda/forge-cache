@@ -19,6 +19,13 @@ const STARTUP: Duration = Duration::from_secs(10);
 const MAINTENANCE: Duration = Duration::from_secs(30);
 const STDOUT_LIMIT: u64 = 64 * 1024;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Launch {
+    Default,
+    PrefillSource,
+    RequireExisting,
+}
+
 pub(crate) struct Fleet<'a> {
     root: &'a Path,
     owner: &'a Path,
@@ -88,6 +95,38 @@ impl<'a> Fleet<'a> {
         shards: &[String],
         two: bool,
     ) -> Result<SocketAddrV4> {
+        self.launch(name, port, inventory, shards, two, Launch::Default)
+    }
+
+    pub(crate) fn start_source(
+        &mut self,
+        name: &str,
+        port: u16,
+        inventory: Option<u16>,
+    ) -> Result<SocketAddrV4> {
+        self.launch(name, port, inventory, &[], false, Launch::PrefillSource)
+    }
+
+    pub(crate) fn restart_existing(
+        &mut self,
+        name: &str,
+        port: u16,
+        inventory: Option<u16>,
+        shards: &[String],
+        two: bool,
+    ) -> Result<SocketAddrV4> {
+        self.launch(name, port, inventory, shards, two, Launch::RequireExisting)
+    }
+
+    fn launch(
+        &mut self,
+        name: &str,
+        port: u16,
+        inventory: Option<u16>,
+        shards: &[String],
+        two: bool,
+        mode: Launch,
+    ) -> Result<SocketAddrV4> {
         if name.is_empty()
             || name.len() > 64
             || !name
@@ -99,6 +138,9 @@ impl<'a> Fleet<'a> {
         let router = !shards.is_empty();
         if router != (name == "actions") || (two && !router) {
             return Err("expected a storage owner or the actions router with shard triples".into());
+        }
+        if mode == Launch::RequireExisting && port == 0 {
+            return Err("strict reopen requires the existing nonzero RPC port".into());
         }
         if self.running.contains_key(name) {
             return Err(format!("{name} already registered in the fleet"));
@@ -131,6 +173,14 @@ impl<'a> Fleet<'a> {
         }
         if two {
             child.env("FORGE_MIRROR_ACKS", "2");
+        }
+        if mode == Launch::RequireExisting {
+            // The service checks the persisted owner ID or, for a router,
+            // loads committed member pins and verifies the action receipt.
+            child.env("FORGE_REQUIRE_EXISTING_STORE", "1");
+        }
+        if !router && mode != Launch::Default {
+            child.env("FORGE_PREFILL_SOURCE", "1");
         }
         let logs = Logs::new(self.root, name);
         let mut child = Process::start(child, name, &logs.stdout, Some(&logs.stderr))?;
@@ -340,9 +390,14 @@ case "$1" in
         exit "$2"
         ;;
     cluster)
-        test "$#" -eq 4
         test "$FORGE_MIRROR_ACKS" = 2
         test "$4" = 18181,18184,18185
+        if [ -f "$2/strict-router" ]; then
+            test "$#" -eq 5
+            test "$5" = 18186,18187,18188
+        else
+            test "$#" -eq 4
+        fi
         shift
         ;;
     *)
@@ -351,12 +406,30 @@ case "$1" in
         ;;
 esac
 test -d "$1"
+case "${1##*/}" in
+    source-0) test "$FORGE_PREFILL_SOURCE" = 1 ;;
+    strict-owner)
+        test "$FORGE_PREFILL_SOURCE" = 1
+        test "$FORGE_REQUIRE_EXISTING_STORE" = 1
+        test -f "$1/member-pinned"
+        ;;
+    *)
+        test -z "${FORGE_PREFILL_SOURCE-}"
+        ;;
+esac
+if [ -f "$1/strict-router" ]; then
+    test "$FORGE_REQUIRE_EXISTING_STORE" = 1
+    test -f "$1/member-pinned"
+elif [ "${1##*/}" != strict-owner ]; then
+    test -z "${FORGE_REQUIRE_EXISTING_STORE-}"
+fi
 port=$2
 if [ "$port" = 0 ]; then
     case "${1##*/}" in
         owner-0) port=18181 ;;
         actions) port=18182 ;;
         owner-1) port=18184 ;;
+        source-0) port=18185 ;;
         *) exit 12 ;;
     esac
 fi
@@ -467,6 +540,66 @@ exec sleep 60
                 "127.0.0.1:18181\n",
                 "127.0.0.1:18181 inventory=127.0.0.1:18183\n"
             ]
+        );
+        fleet.stop_all().unwrap();
+        assert!(fleet.snapshot().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dedicated_sources_and_strict_reopen_keep_role_flags_separate() {
+        let (root, binary) = fixture();
+        let mut fleet = Fleet::new(root.path(), &binary);
+        let source = fleet.start_source("source-0", 0, Some(0)).unwrap();
+        assert_eq!(source.port(), 18185);
+        fleet.stop("source-0").unwrap();
+
+        let owner = root.path().join("strict-owner");
+        assert!(
+            fleet
+                .restart_existing("strict-owner", 18181, None, &[], false)
+                .unwrap_err()
+                .contains("reopen store")
+        );
+        assert!(!owner.exists());
+        assert!(
+            fleet
+                .restart_existing("strict-owner", 0, None, &[], false)
+                .is_err()
+        );
+        assert!(!owner.exists());
+
+        fs::create_dir(&owner).unwrap();
+        assert!(
+            fleet
+                .restart_existing("strict-owner", 18181, None, &[], false)
+                .is_err()
+        );
+        assert!(fleet.snapshot().unwrap().is_empty());
+        fs::write(owner.join("member-pinned"), []).unwrap();
+        let reopened = fleet
+            .restart_existing("strict-owner", 18181, Some(18183), &[], false)
+            .unwrap();
+        assert_eq!(reopened.port(), 18181);
+
+        let router = root.path().join("actions");
+        fs::create_dir(&router).unwrap();
+        fs::write(router.join("strict-router"), []).unwrap();
+        fs::write(router.join("member-pinned"), []).unwrap();
+        let router = fleet
+            .restart_existing(
+                "actions",
+                18182,
+                None,
+                &["18181,18184,18185".into(), "18186,18187,18188".into()],
+                true,
+            )
+            .unwrap();
+        assert_eq!(
+            fleet.snapshot().unwrap(),
+            BTreeMap::from([
+                ("actions".into(), Some(router)),
+                ("strict-owner".into(), Some(reopened)),
+            ])
         );
         fleet.stop_all().unwrap();
         assert!(fleet.snapshot().unwrap().is_empty());

@@ -9,8 +9,8 @@ pub(crate) type Result<T> = std::result::Result<T, String>;
 
 const APPS: [&str; 3] = ["admin", "shop", "isolated"];
 const SOURCES: [&str; 4] = ["admin", "shop", "isolated", "shared"];
-const LOG_LIMIT: usize = 4 * 1024 * 1024;
-const RECORD_LIMIT: usize = 1024;
+pub(super) const LOG_LIMIT: usize = 4 * 1024 * 1024;
+pub(super) const RECORD_LIMIT: usize = 1024;
 const SOURCE_LIMIT: usize = 64 * 1024;
 
 pub(crate) struct Artifact {
@@ -200,7 +200,7 @@ fn verify_log(
     Ok(())
 }
 
-fn verify_file(path: &Path, expected: &[u8]) -> Result<Artifact> {
+pub(super) fn verify_file(path: &Path, expected: &[u8]) -> Result<Artifact> {
     // Bazel's bin-directory symlink is expected. Individual fixture outputs are regular files.
     let actual = read_file(path, expected.len())?;
     if actual != expected {
@@ -215,7 +215,7 @@ fn verify_file(path: &Path, expected: &[u8]) -> Result<Artifact> {
     })
 }
 
-fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
+pub(super) fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let metadata = fs::symlink_metadata(path).map_err(|e| file_error(path, e))?;
     if !metadata.is_file() {
         return Err(file_error(path, "expected a regular file"));
@@ -233,7 +233,7 @@ fn read_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn canonicalize(path: &Path) -> Result<std::path::PathBuf> {
+pub(super) fn canonicalize(path: &Path) -> Result<std::path::PathBuf> {
     path.canonicalize().map_err(|e| file_error(path, e))
 }
 

@@ -102,6 +102,7 @@ fn run_options_accept_each_mode_and_either_flag_order() {
         ("--cluster", Mode::Cluster),
         ("--rolling-restart", Mode::RollingRestart),
         ("--weighted-growth", Mode::WeightedGrowth),
+        ("--live-growth", Mode::LiveGrowth),
         ("--rebuild", Mode::Rebuild),
     ] {
         assert_eq!(options(&[flag]), Ok((3, mode)));
@@ -123,11 +124,41 @@ fn run_options_reject_duplicate_conflicting_and_unsupported_flags() {
         &["--jobs=2"],
         &["--jobs", "1"],
         &["--cluster=1"],
+        &["--live-growth=1"],
         &["--unknown"],
         &["extra-path"],
     ] {
         assert!(options(flags).is_err(), "{flags:?}");
     }
+}
+
+#[test]
+fn live_growth_is_exclusive_with_every_other_scenario() {
+    for other in [
+        "--cluster",
+        "--rolling-restart",
+        "--weighted-growth",
+        "--live-growth",
+        "--rebuild",
+    ] {
+        for flags in [
+            [other, "--jobs=3", "--live-growth"],
+            ["--live-growth", "--jobs=1", other],
+        ] {
+            assert_eq!(
+                options(&flags).unwrap_err(),
+                "specify at most one replay mode"
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn live_growth_requires_linux_before_resolving_binaries() {
+    let absent = Path::new("missing-bazel-evidence-executable");
+    let error = run(absent, absent, 3, Mode::LiveGrowth).unwrap_err();
+    assert!(error.contains("require Linux"), "{error}");
 }
 
 #[test]
@@ -181,6 +212,7 @@ fn wrong_version_stops_before_owner_and_mode_requires_executable() {
         Mode::Cluster,
         Mode::RollingRestart,
         Mode::WeightedGrowth,
+        Mode::LiveGrowth,
         Mode::Rebuild,
     ] {
         let root = Scratch::new(temp.path()).unwrap();
