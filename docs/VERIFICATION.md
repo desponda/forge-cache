@@ -929,18 +929,22 @@ Use the [planning report](GROWTH_PLANNING.md) before starting a transfer. Check 
 
 The static cluster contract distinguishes bytes on two surviving owners from a completed upload with durable repair debt. It checks degraded CAS and ByteStream writes, action publication, status and presence, refusal after a second outage, and verified reads from the single survivor. It kills the router before the missing member rejoins and verifies all acknowledged bytes directly on that owner before issuing another routed request. The rotation test checks two complete cycles of owner selections for both unary and stream reads, with exactly one owner serving each healthy request. The broader repair tests cover 65,536 repair entries, atomic overflow refusal, deduplication, checksums, failed sync and reopen. [Run the static cluster tests](#sharded-mirrors) [Two-ack recovery](decisions/0009-rolling-restarts.md)
 
-Run the separate replays from the repository root on Linux. The rolling load uses the Node prerequisites. The Bazel replay uses Bazel and Python. Build the Rust mirror driver with cached Cargo dependencies.
+Run the separate replays from the repository root on Linux. Build the Rust rolling and mirror drivers with cached Cargo dependencies. The Bazel replay uses Bazel and Python.
 
     cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
-      --bin forge-service --example replica-reads
+      --bin forge-service --example rolling-replay --example replica-reads
     service=native/service/target/release/forge-service
-    node scripts/native-rolling-load.mjs "$service" "$service"
+    native/service/target/release/examples/rolling-replay rolling "$service" "$service"
     native/service/target/release/examples/replica-reads mirror "$service" > mirror.jsonl
     python3 test/bazel/check.py "$service" --rolling-restart
 
+The two service paths select the strict and two-ack binaries in that order. For strict mode alone, run `native/service/target/release/examples/rolling-replay rolling --strict-only "$service"`. The Rust tonic client emits `forge-rolling-load-v1` rows with `driver: "rust"` and `node: null`. Use matching drivers when comparing timing samples.
+
 The Bazel replay checks clean builds during a simultaneous outage of one owner in each of two groups, edits spanning both groups, warm reuse and restart. The separate Rust [staggered restart](STAGGER.md) workload covers overlapping outages in four groups. [Read fallback](READ_FALLBACK.md#reproduce) covers a connected owner that stops responding.
 
-Rolling load v1 runs each policy with three successive owner stops. Each phase issues 40 waves with a hot read, a distinct 4096-byte write and an action lookup. Recheck every acknowledged payload on every owner before exiting. With only 40 samples the per-phase p99 is a maximum. In three paired release runs on a four-vCPU ARM64 Linux VM with tmpfs, each policy served all 360 outage reads and all 360 action lookups. Strict mode accepted 0/360 fresh writes during outages and 350/360 during the returning phases. Two-ack mode accepted 360/360 in each phase. The returning owners held the entire pre-restart ledger at observations 1581–1882 ms after starting recovery. Polling every 150 ms gives upper bounds. These results do not measure independent disks or sustained repair capacity.
+Rolling load v1 runs each policy with three successive owner stops. Each phase issues 40 waves with a hot read, a distinct 4096-byte write and an action lookup. The driver rechecks every acknowledged payload on every owner before exiting. With only 40 samples the per-phase p99 is a maximum.
+
+In three historical paired Node release runs on a four-vCPU ARM64 Linux VM with tmpfs, each policy served all 360 outage reads and all 360 action lookups. Strict mode accepted 0/360 fresh writes during outages and 350/360 during the returning phases. Two-ack mode accepted 360/360 in each phase. The returning owners held the entire pre-restart ledger at observations 1581–1882 ms after starting recovery. Polling every 150 ms gives upper bounds. The runs used one host and a finite recovery window.
 
 The Rust mirror driver emits one v1 JSON row with four cases. Inspect each
 case's error counts and owner hit deltas. A report can include measured RPC
