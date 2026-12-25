@@ -303,19 +303,33 @@ fn validate_trial(trial: &Trial) -> Result<()> {
     let reasons = field(writes, "refusalReasons")?
         .as_object()
         .ok_or("write refusal reasons must be an object")?;
-    let refusal_items = reasons.iter().try_fold(0_u64, |sum, (reason, value)| {
+    let mut rpc_refusals = 0_u64;
+    let mut item_refusals = 0_u64;
+    for (reason, value) in reasons {
         let mut words = reason.split_whitespace();
-        let explicit = matches!(words.next(), Some("rpc" | "item"))
-            && words.next() == Some("ResourceExhausted");
+        let total = match (words.next(), words.next()) {
+            (Some("rpc"), Some("ResourceExhausted")) => &mut rpc_refusals,
+            (Some("item"), Some("ResourceExhausted")) => &mut item_refusals,
+            _ => return Err("expected explicit ResourceExhausted refusal reasons".into()),
+        };
         let count = integer(value, "refusal reason count")?;
-        if !explicit || count == 0 {
-            return Err("expected explicit ResourceExhausted refusal reasons".to_owned());
+        if count == 0 {
+            return Err("refusal reason count must be positive".into());
         }
-        sum.checked_add(count)
-            .ok_or_else(|| "refusal reason count overflow".to_owned())
-    })?;
-    if !(refused..=refused * 4).contains(&refusal_items) {
-        return Err("refusal reasons do not match refused write calls".into());
+        *total = total
+            .checked_add(count)
+            .ok_or("refusal reason count overflow")?;
+    }
+    // A whole-RPC refusal has no item acknowledgments. An item refusal covers one item.
+    let accounted = rpc_refusals
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(item_refusals))
+        .and_then(|n| n.checked_add(acked_items));
+    if rpc_refusals > refused
+        || item_refusals < refused - rpc_refusals
+        || accounted != Some(expected_candidates)
+    {
+        return Err("refusal reasons do not reconcile refused calls and attempted items".into());
     }
 
     let seconds = nonnegative(mixed, "seconds")?;
@@ -668,6 +682,42 @@ mod tests {
             validate_trial(&bad)
                 .unwrap_err()
                 .contains("RSS total overflow")
+        );
+    }
+
+    #[test]
+    fn reconciles_rpc_and_item_refusals_with_acknowledged_items() {
+        let mut baseline = trial(BASELINE, false);
+        let mixed = &mut baseline.mixed["result"];
+        mixed["postWriteVerifiedItems"] = json!(3);
+        let writes = &mut mixed["writes"];
+        writes["acknowledgedItems"] = json!(3);
+        writes["acknowledgedItemsPerSecond"] = json!(3);
+        writes["postWriteVerifiedItems"] = json!(3);
+        writes["refusalReasons"] = json!({
+            "rpc ResourceExhausted owner unary queue full": 127,
+            "item ResourceExhausted owner capacity": 1
+        });
+        baseline.storage["acknowledgedWrites"] = json!(3);
+        baseline.restart["acknowledgedWriteIdentities"] = json!(3);
+        validate_trial(&baseline).unwrap();
+
+        let mut bad = baseline.clone();
+        bad.mixed["result"]["writes"]["refusalReasons"]["item ResourceExhausted owner capacity"] =
+            json!(2);
+        assert!(
+            validate_trial(&bad)
+                .unwrap_err()
+                .contains("refusal reasons")
+        );
+
+        baseline.mixed["result"]["writes"]["refusalReasons"] = json!({
+            "rpc ResourceExhausted owner unary queue full": 129
+        });
+        assert!(
+            validate_trial(&baseline)
+                .unwrap_err()
+                .contains("refusal reasons")
         );
     }
 
