@@ -63,20 +63,77 @@ fn batch_reads_require_exact_content_or_definitive_empty_misses() {
             })
             .collect(),
     };
-    assert!(read_items(rows(true), &blobs, true).is_ok());
-    assert!(read_items(rows(false), &blobs, false).is_ok());
+    let present = blobs.map(|blob| (blob, true));
+    let absent = blobs.map(|blob| (blob, false));
+    assert!(read_items(rows(true), present).is_ok());
+    assert!(read_items(rows(false), absent).is_ok());
     let mut corrupted = rows(true);
     corrupted.responses[0].data = vec![3; record.stderr.data.len()].into();
-    assert!(read_items(corrupted, &blobs, true).is_err());
+    assert!(read_items(corrupted, present).is_err());
     let mut partial = rows(true);
     partial.responses[1].status = Some(status(Code::Unavailable));
-    assert!(read_items(partial, &blobs, true).is_err());
+    assert!(read_items(partial, present).is_err());
     let mut ambiguous = rows(false);
     ambiguous.responses[1].status = Some(status(Code::Unavailable));
-    assert!(read_items(ambiguous, &blobs, false).is_err());
+    assert!(read_items(ambiguous, absent).is_err());
     let mut leaked = rows(false);
     leaked.responses[2].data = vec![1].into();
-    assert!(read_items(leaked, &blobs, false).is_err());
+    assert!(read_items(leaked, absent).is_err());
+}
+
+#[test]
+fn singleton_contention_reply_must_bind_the_exact_digest() {
+    let record = Record::new(5);
+    let blob = &record.output;
+    let mut item = api::batch_update_blobs_response::Response {
+        digest: Some(blob.digest.clone()),
+        status: Some(rpc::Status {
+            code: Code::Aborted as i32,
+            message: "catalog contention".into(),
+            ..Default::default()
+        }),
+    };
+    let response = |item| api::BatchUpdateBlobsResponse {
+        responses: vec![item],
+    };
+    let refusal = single_update_item(response(item.clone()), blob)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refusal.code(), Code::Aborted);
+    assert_eq!(refusal.message(), "catalog contention");
+    item.digest.as_mut().unwrap().size_bytes += 1;
+    assert!(single_update_item(response(item), blob).is_err());
+}
+
+#[test]
+fn mixed_read_keeps_equal_hashes_with_distinct_lengths_separate() {
+    let record = Record::new(6);
+    let exact = &record.output;
+    let mut digest = exact.digest.clone();
+    digest.size_bytes += 1;
+    let wrong = Blob {
+        digest,
+        data: Vec::new(),
+    };
+    let hit = api::batch_read_blobs_response::Response {
+        digest: Some(exact.digest.clone()),
+        data: exact.data.clone().into(),
+        ..Default::default()
+    };
+    let miss = api::batch_read_blobs_response::Response {
+        digest: Some(wrong.digest.clone()),
+        status: Some(status(Code::NotFound)),
+        ..Default::default()
+    };
+    let wanted = [(exact, true), (&wrong, false)];
+    let reply = |a, b| api::BatchReadBlobsResponse {
+        responses: vec![a, b],
+    };
+    assert!(read_items(reply(miss, hit.clone()), wanted).is_ok());
+    assert!(read_items(reply(hit.clone(), hit.clone()), wanted).is_err());
+    let mut aliased = hit.clone();
+    aliased.digest = Some(wrong.digest.clone());
+    assert!(read_items(reply(hit, aliased), wanted).is_err());
 }
 
 #[test]
