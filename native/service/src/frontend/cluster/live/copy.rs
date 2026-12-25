@@ -294,7 +294,13 @@ async fn copy_object(
                     .await?
                 }
             };
-            stream::write_channel(peer.dispatch(slot)?, name, &payload).await?;
+            stream::write_channel(
+                peer.dispatch(slot)?,
+                name,
+                &payload,
+                tokio::time::Instant::now() + stream::PEER_TIMEOUT,
+            )
+            .await?;
         } else {
             stream::write_peer(peer, name, &payload).await?;
         }
