@@ -257,7 +257,7 @@ fn report(trials: Vec<Trial>) -> Result<Value> {
     let identity = |t: &Trial| (t.binary.clone(), t.local_verify);
     let variants = [identity(first), identity(second)];
     let valid_mode = match (first.local_verify, second.local_verify) {
-        (None, None) => first.binary != second.binary,
+        (None, None) | (Some(false), Some(false)) => first.binary != second.binary,
         (Some(a), Some(b)) => first.binary == second.binary && a != b,
         _ => false,
     };
@@ -402,6 +402,15 @@ mod tests {
                 trial(values).unwrap()
             })
             .collect()
+    }
+
+    #[test]
+    fn accepts_streamed_comparisons_with_explicit_mode() {
+        let mut pair = trials(false);
+        for trial in &mut pair {
+            trial.local_verify = Some(false);
+        }
+        assert!(report(pair).is_ok());
     }
 
     #[test]

@@ -7,9 +7,8 @@ guide](REJOIN_PRESSURE.md) for the traffic schedule and storage limits.
 
 ## Build the Rust tools
 
-From the checkout containing this guide, build the summary and the
-original binary comparison driver. The original driver at `71753fd`
-emits workload records without `localVerify`.
+From the checkout containing this guide, build the summary and a single
+driver for both comparisons.
 
 ```sh
 export CARGO_BUILD_JOBS=1
@@ -18,26 +17,24 @@ cargo build --offline --locked --release --manifest-path "$manifest" \
   --example pressure-summary --example rejoin-load
 summary="$PWD/native/service/target/release/examples/pressure-summary"
 binary_driver="$PWD/native/service/target/release/examples/rejoin-load"
+local_driver="$binary_driver"
 ```
 
 For the original comparison, build `forge-service` at `8492a63` and
 `3cdcc49` in separate checkouts. For the owner local verification
-comparison, build `forge-service` at `a81b563` and build the driver from
-the companion checkout that supports `--pressure-local`. Run these
-commands from the corresponding checkout roots.
+comparison, build `forge-service` at `a81b563` for both modes. Run this
+command from the corresponding checkout roots.
 
 ```sh
 cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
   --bin forge-service
-cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
-  --example rejoin-load
 ```
 
 ## Collect six pairs per comparison
 
 Set `baseline` and `candidate` to the absolute paths to the two original
 service binaries, `local_service` to the absolute path to the `a81b563`
-binary, and `local_driver` to the companion driver's executable. Set
+binary. Set
 `TMPDIR` to a private directory on the trial tmpfs before collecting
 any runs. Run the following in a fresh directory for the logs.
 
@@ -75,10 +72,11 @@ run_pairs "$local_driver" "$local_service" --pressure "$local_service" --pressur
 
 Each file contains three adjacent pairs in execution order. The first file
 starts with A then B, and the second starts with B then A. The binary
-comparison requires two distinct binary fingerprints and omitted
-`localVerify` fields. The local comparison keeps a single binary
+comparison requires two distinct binary fingerprints and either
+`localVerify: false` throughout or omitted fields throughout (historical
+driver at `71753fd`). The local comparison keeps a single binary
 fingerprint and alternates `localVerify: false` and `localVerify: true`.
-The companion driver writes the flag in both modes.
+The current driver writes the flag in both modes.
 
 ## Read the JSON summary
 
