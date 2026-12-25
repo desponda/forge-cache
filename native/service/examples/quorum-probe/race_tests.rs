@@ -35,14 +35,14 @@ fn either_whole_candidate_can_win_but_stale_split_and_hybrid_results_fail() {
     let a = left.result(false);
     let b = right.result(false);
     let candidates = [&a, &b];
-    assert_eq!(agreed_winner(&a, &a, candidates).unwrap(), 0);
-    assert_eq!(agreed_winner(&b, &b, candidates).unwrap(), 1);
-    assert!(agreed_winner(&a, &b, candidates).is_err());
+    assert_eq!(agreed_winners(&a, &a, candidates).unwrap(), [1, 1]);
+    assert_eq!(agreed_winners(&b, &b, candidates).unwrap(), [2, 2]);
+    assert!(agreed_winners(&a, &b, candidates).is_err());
     let stale = shared.result(true);
-    assert!(agreed_winner(&stale, &stale, candidates).is_err());
+    assert!(agreed_winners(&stale, &stale, candidates).is_err());
     let mut hybrid = a.clone();
     hybrid.stdout_digest.clone_from(&b.stdout_digest);
-    assert!(agreed_winner(&hybrid, &hybrid, candidates).is_err());
+    assert!(agreed_winners(&hybrid, &hybrid, candidates).is_err());
 }
 
 #[tokio::test]

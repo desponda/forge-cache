@@ -109,8 +109,11 @@ Fresh client connections preserve the running routers and owner processes.
 Each mutating RPC can retry at most two explicitly refused `ABORTED`
 replies with a recognized catalog or metadata contention reason. Batch writes are singletons in race
 mode. A timeout, transport failure or cancelled-body `ABORTED` fails
-the probe. `contention_retries` counts replays and the two winner counters
-report which submitted action was observed after quiescence.
+the probe. `contention_retries` counts replays. `router_winners` contains
+the two observers' ordered sequences, first for `port` and then for
+`second_port`. Each entry is `1` or `2` according to which router
+submitted the exact winning result in that round. The two winner
+counters report the same outcomes as totals across rounds.
 
 The probe keeps at most one round of fixture payloads in memory. Each record
 holds at most 211 KiB. A read-only round has two records and a race round has

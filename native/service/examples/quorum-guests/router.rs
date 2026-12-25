@@ -7,6 +7,7 @@ const COMPANION: u64 = 1 << 31;
 pub(super) const RACE_STARTS: [u64; 3] = [10_000, 20_000, 30_000];
 pub(super) const RACE_ROUNDS: u64 = 8;
 const RACE_WRITES_PER_ROUND: u64 = 12;
+const ROUTER_PORTS: [u64; 2] = [A, B];
 
 pub(super) struct Audit {
     pub config: String,
@@ -162,7 +163,12 @@ fn audit_after_race(
         winner_rows.len() == RACE_ROUNDS as usize,
         "wrong number of catalog race winners",
     )?;
-    let mut winners = [0u64; 2];
+    for (index, port) in ROUTER_PORTS.into_iter().enumerate() {
+        require(
+            race["router_winners"][index].as_array() == Some(winner_rows),
+            &format!("router {port} winners disagree with catalog round order"),
+        )?;
+    }
     let mut action_bytes = 5620;
     for (round, winner) in winner_rows.iter().enumerate() {
         let index = match winner.as_u64() {
@@ -170,18 +176,12 @@ fn audit_after_race(
             Some(2) => 1,
             _ => return Err("catalog race winner must be router 1 or 2".into()),
         };
-        winners[index] += 1;
         let id = RACE_STARTS[index] + round as u64;
         // All other protobuf fields and lengths contribute a fixed 230 bytes.
         let varint_bytes = |n: u64| u64::from(n.ilog2() / 7) + 1;
         action_bytes +=
             230 + varint_bytes(64 + (id % 9) * 4093) + varint_bytes(73 + (id % 5) * 131);
     }
-    require(
-        race["first_router_action_wins"].as_u64() == Some(winners[0])
-            && race["second_router_action_wins"].as_u64() == Some(winners[1]),
-        "catalog winners disagree with routed race totals",
-    )?;
     // Each round adds nine unique blob publications and three action mutations.
     let revision = previous
         .checked_add(RACE_ROUNDS * RACE_WRITES_PER_ROUND)
@@ -202,21 +202,41 @@ fn audit_after_race(
     Ok(row)
 }
 
+fn winner_totals(sequence: &Value) -> Result<[u64; 2]> {
+    let winners = sequence
+        .as_array()
+        .ok_or("expected an ordered winner sequence")?;
+    require(
+        winners.len() == RACE_ROUNDS as usize,
+        "wrong number of routed race winners",
+    )?;
+    let mut counts = [0; 2];
+    for value in winners {
+        match value.as_u64() {
+            Some(1) => counts[0] += 1,
+            Some(2) => counts[1] += 1,
+            _ => return Err("routed race winner must be router 1 or 2".into()),
+        }
+    }
+    Ok(counts)
+}
+
 fn race(remaining: &mut std::slice::Iter<'_, &str>) -> Result<Value> {
     let row = json_row(take(remaining)?)?;
-    let first = row["first_router_action_wins"]
-        .as_u64()
-        .ok_or("missing first router wins")?;
-    let second = row["second_router_action_wins"]
-        .as_u64()
-        .ok_or("missing second router wins")?;
+    let observed = row["router_winners"]
+        .as_array()
+        .ok_or("missing ordered router winners")?;
+    let [first, second] = observed.as_slice() else {
+        return Err("expected winner sequences for two routers".into());
+    };
+    let totals = winner_totals(first)?;
     let retries = row["contention_retries"]
         .as_u64()
         .ok_or("missing race retry count")?;
     // Four three-RPC publications, one initial overwrite and two final
     // overwrites allow at most two contention retries per RPC per round.
     require(
-        first.checked_add(second) == Some(RACE_ROUNDS) && retries <= RACE_ROUNDS * 15 * 2,
+        totals == winner_totals(second)? && retries <= RACE_ROUNDS * 15 * 2,
         "invalid race totals",
     )?;
     require(
@@ -229,8 +249,9 @@ fn race(remaining: &mut std::slice::Iter<'_, &str>) -> Result<Value> {
             "record_starts": RACE_STARTS,
             "verified_records": 3 * RACE_ROUNDS,
             "agreed_actions": RACE_ROUNDS,
-            "first_router_action_wins": first,
-            "second_router_action_wins": second,
+            "first_router_action_wins": totals[0],
+            "second_router_action_wins": totals[1],
+            "router_winners": observed,
             "contention_retries": retries,
         }),
         "incorrect reopened router race receipt",
@@ -279,7 +300,7 @@ pub(super) fn check(events: &[&str], phase: Phase) -> Result<Audit> {
         probe(&mut evidence, "read-only", A, 0, 24)?;
         marker(&mut evidence, "REQUEST_OWNER_RESTORE")?;
     }
-    for port in [A, B] {
+    for port in ROUTER_PORTS {
         probe(&mut evidence, "verify", port, 0, 24)?;
         probe(&mut evidence, "missing", port, 24, 4)?;
         probe(&mut evidence, "missing", port, COMPANION, 24)?;

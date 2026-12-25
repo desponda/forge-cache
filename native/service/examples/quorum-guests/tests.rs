@@ -24,11 +24,15 @@ fn report(mode: &str, port: u64, first: u64, count: u64) -> String {
     }).to_string()
 }
 
+const WINNERS: [u8; 8] = [1, 2, 1, 1, 1, 1, 1, 1];
+
 fn race() -> String {
+    let router_winners = [WINNERS; 2];
     json!({
         "schema": "forge-quorum-probe-v1", "mode": "race", "port": 19000, "second_port": 19001,
         "count": 8, "record_starts": [10_000, 20_000, 30_000], "verified_records": 24,
-        "agreed_actions": 8, "first_router_action_wins": 8, "second_router_action_wins": 0,
+        "agreed_actions": 8, "first_router_action_wins": 7, "second_router_action_wins": 1,
+        "router_winners": router_winners,
         "contention_retries": 11,
     })
     .to_string()
@@ -68,7 +72,7 @@ fn audit(post_race: bool) -> String {
         "owner_pins": pins,
     });
     if post_race {
-        receipt["race_winners"] = json!([1, 1, 1, 1, 1, 1, 1, 1]);
+        receipt["race_winners"] = json!(WINNERS);
     }
     receipt.to_string()
 }
@@ -239,7 +243,11 @@ fn reports_complete_two_phase_receipts_including_postflight_and_lan_rows() {
     assert_eq!(receipt["reopen"]["catalog_after_race"]["revision"], 246);
     assert_eq!(receipt["fresh"]["lan"][1]["dropped"], 1);
     assert_eq!(receipt["kernel"], UNAME);
-    assert_eq!(receipt["reopen"]["race"]["first_router_action_wins"], 8);
+    assert_eq!(receipt["reopen"]["race"]["first_router_action_wins"], 7);
+    assert_eq!(
+        receipt["reopen"]["race"]["router_winners"][1],
+        json!(WINNERS)
+    );
     assert_eq!(receipt["fresh"]["voter_exits"].as_array().unwrap().len(), 5);
     assert_eq!(
         receipt["reopen"]["voter_exits"].as_array().unwrap().len(),
@@ -512,9 +520,9 @@ fn rejects_unbound_pins_missing_direct_race_bytes_and_bad_post_race_catalog() {
     );
     fixture.rejects(
         "reopen/node1.log",
-        "\"race_winners\":[1,1,1,1,1,1,1,1]",
-        "\"race_winners\":[2,1,1,1,1,1,1,1]",
-        "catalog winners disagree with routed race totals",
+        "\"race_winners\":[1,2,1,1,1,1,1,1]",
+        "\"race_winners\":[2,2,1,1,1,1,1,1]",
+        "router 19000 winners disagree with catalog round order",
     );
     for (from, to) in [
         ("\"blob_keys\":144", "\"blob_keys\":143"),
@@ -528,6 +536,84 @@ fn rejects_unbound_pins_missing_direct_race_bytes_and_bad_post_race_catalog() {
             "incorrect post-race catalog audit",
         );
     }
+}
+
+#[test]
+fn race_winner_swap_fails_with_identical_totals_and_action_bytes() {
+    let fixture = Fixture::new();
+    let original = race();
+    let mut swapped = WINNERS;
+    // Both candidates have the same encoded length in each of rounds 0 and 1.
+    swapped.swap(0, 1);
+    let mut routed: Value = serde_json::from_str(&original).unwrap();
+    routed["router_winners"] = json!([WINNERS, swapped]);
+    fixture.rejects(
+        "reopen/node1.log",
+        &original,
+        &routed.to_string(),
+        "router 19001 winners disagree with catalog round order",
+    );
+    routed["router_winners"] = json!([swapped, swapped]);
+    fixture.rejects(
+        "reopen/node1.log",
+        &original,
+        &routed.to_string(),
+        "router 19000 winners disagree with catalog round order",
+    );
+    let original_catalog = audit(true);
+    let mut catalog: Value = serde_json::from_str(&original_catalog).unwrap();
+    catalog["race_winners"] = json!(swapped);
+    fixture.rejects(
+        "reopen/node1.log",
+        &original_catalog,
+        &catalog.to_string(),
+        "router 19000 winners disagree with catalog round order",
+    );
+}
+
+#[test]
+fn race_requires_two_complete_sequences_and_exact_aggregates() {
+    let fixture = Fixture::new();
+    let original = race();
+    let mut routed: Value = serde_json::from_str(&original).unwrap();
+    routed.as_object_mut().unwrap().remove("router_winners");
+    fixture.rejects(
+        "reopen/node1.log",
+        &original,
+        &routed.to_string(),
+        "missing ordered router winners",
+    );
+    routed["router_winners"] = json!([WINNERS]);
+    fixture.rejects(
+        "reopen/node1.log",
+        &original,
+        &routed.to_string(),
+        "winner sequences for two routers",
+    );
+    routed["router_winners"] = json!([WINNERS, &WINNERS[..7]]);
+    fixture.rejects(
+        "reopen/node1.log",
+        &original,
+        &routed.to_string(),
+        "wrong number of routed race winners",
+    );
+    routed["router_winners"] = json!([WINNERS, WINNERS]);
+    routed["router_winners"][1][0] = json!(0);
+    fixture.rejects(
+        "reopen/node1.log",
+        &original,
+        &routed.to_string(),
+        "winner must be router 1 or 2",
+    );
+    routed["router_winners"] = json!([WINNERS, WINNERS]);
+    routed["first_router_action_wins"] = json!(8);
+    routed["second_router_action_wins"] = json!(0);
+    fixture.rejects(
+        "reopen/node1.log",
+        &original,
+        &routed.to_string(),
+        "incorrect reopened router race receipt",
+    );
 }
 
 #[test]
