@@ -85,7 +85,7 @@ pub(super) fn check_read(
     let code = item.status.as_ref().map_or(0, |status| status.code);
     if code == 0 {
         check!(
-            item.data.as_slice() == blob.data.as_ref(),
+            &item.data[..] == blob.data.as_ref(),
             "incorrect successful mirror read"
         );
         Ok(None)

@@ -66,8 +66,8 @@ fn shake256(input: &[u8], output: &mut [u8]) {
     block[input.len()] = 0x1f;
     block[RATE - 1] |= 0x80;
     let mut state = [0; 25];
-    for (lane, bytes) in state.iter_mut().zip(block.chunks_exact(8)) {
-        *lane = u64::from_le_bytes(bytes.try_into().unwrap());
+    for (lane, bytes) in state.iter_mut().zip(block.as_chunks::<8>().0) {
+        *lane = u64::from_le_bytes(*bytes);
     }
     for block in output.chunks_mut(RATE) {
         permute(&mut state);

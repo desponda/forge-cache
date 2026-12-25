@@ -15,6 +15,10 @@ pub(crate) mod codec {
 mod fallback;
 #[path = "fixture.rs"]
 mod fixture;
+#[path = "mirror.rs"]
+mod mirror;
+#[path = "ram.rs"]
+mod ram;
 #[path = "shake.rs"]
 mod shake;
 #[path = "stagger.rs"]
@@ -42,19 +46,25 @@ pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + S
 
 macro_rules! check {
     ($cond:expr, $($msg:tt)*) => {
-        if !$cond {
+        let passed: bool = $cond;
+        if !passed {
             return Err(format!($($msg)*).into());
         }
     };
 }
 use check;
 
-const USAGE: &str = "Usage: replica-reads stagger FORGE_SERVICE [WAVES (4–24)]\n       replica-reads fallback FORGE_SERVICE [PAIRS (1–6)]";
+const USAGE: &str = "Usage: replica-reads stagger FORGE_SERVICE [WAVES (4–24)]
+       replica-reads fallback FORGE_SERVICE [PAIRS (1–6)]
+       replica-reads mirror FORGE_SERVICE
+       replica-reads ram FORGE_SERVICE [PAIRS (1–8)]";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Mode {
     Stagger(usize),
     Fallback(usize),
+    Mirror,
+    Ram(u8),
 }
 
 fn options(args: impl IntoIterator<Item = OsString>) -> Result<(Mode, PathBuf)> {
@@ -68,6 +78,13 @@ fn options(args: impl IntoIterator<Item = OsString>) -> Result<(Mode, PathBuf)> 
         .map(|value| value.to_str().ok_or(USAGE))
         .transpose()?;
     let mode = match mode.to_str() {
+        Some("mirror") if count.is_none() => Mode::Mirror,
+        Some("ram") => {
+            let [n @ b'1'..=b'8'] = count.unwrap_or("1").as_bytes() else {
+                return Err(USAGE.into());
+            };
+            Mode::Ram(*n - b'0')
+        }
         Some("stagger") => {
             let count = count.unwrap_or("8");
             check!(
@@ -170,12 +187,12 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let (report, result) = runtime.block_on(async {
-        match mode {
-            Mode::Stagger(waves) => stagger::run(&binary, &path, waves).await,
-            Mode::Fallback(pairs) => fallback::run(&binary, &path, pairs).await,
-        }
-    });
+    let (report, result) = match mode {
+        Mode::Ram(pairs) => return runtime.block_on(ram::run(&binary, pairs)),
+        Mode::Mirror => (runtime.block_on(mirror::run(&binary))?, Ok(())),
+        Mode::Stagger(waves) => runtime.block_on(stagger::run(&binary, &path, waves)),
+        Mode::Fallback(pairs) => runtime.block_on(fallback::run(&binary, &path, pairs)),
+    };
     let mut stdout = io::stdout().lock();
     serde_json::to_writer(&mut stdout, &report)?;
     writeln!(stdout)?;
@@ -193,6 +210,9 @@ mod tests {
 
     #[test]
     fn validates_counts_and_preserves_defaults() {
+        assert_eq!(parse(&["mirror", "service"]).unwrap().0, Mode::Mirror);
+        assert_eq!(parse(&["ram", "service"]).unwrap().0, Mode::Ram(1));
+        assert_eq!(parse(&["ram", "service", "8"]).unwrap().0, Mode::Ram(8));
         assert_eq!(parse(&["stagger", "service"]).unwrap().0, Mode::Stagger(8));
         assert_eq!(
             parse(&["stagger", "service", "024"]).unwrap().0,
@@ -203,6 +223,10 @@ mod tests {
             Mode::Fallback(4)
         );
         for args in [
+            &["mirror", "service", "1"][..],
+            &["ram", "service", "01"],
+            &["ram", "service", "9"],
+            &["ram", "service", "0"],
             &["stagger", "service", "3"][..],
             &["stagger", "service", "25"],
             &["stagger", "service", "+8"],

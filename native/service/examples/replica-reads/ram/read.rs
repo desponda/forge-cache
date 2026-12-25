@@ -1,5 +1,5 @@
 use super::{
-    Result, millis,
+    Result, check, millis,
     wire::{
         build::bazel::remote::execution::v2::{
             self as api, content_addressable_storage_client::ContentAddressableStorageClient,

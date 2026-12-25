@@ -84,7 +84,11 @@ fn statistics(samples: &[&Sample]) -> Value {
                 .or_insert(0usize) += 1;
         }
     }
-    let success_rate = (!samples.is_empty()).then(|| hits.len() as f64 / samples.len() as f64);
+    let success_rate = if samples.is_empty() {
+        None
+    } else {
+        Some(hits.len() as f64 / samples.len() as f64)
+    };
     json!({
         "attempted": samples.len(), "succeeded": hits.len(), "failures": failures, "successRate": success_rate,
         "latencyMs": {"all": latency(samples), "successful": latency(&hits)}
