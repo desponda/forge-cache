@@ -1,0 +1,173 @@
+//! Check foreground abandonment at the catalog transaction boundary.
+use super::*;
+use crate::frontend::cluster::catalog::routing::Epoch;
+
+const TARGET: [u16; 3] = [4, 5, 6];
+const PINS: [[u8; 32]; 3] = [[4; 32], [5; 32], [6; 32]];
+
+async fn prepare(catalog: &Catalog, active: &Epoch) -> Arc<Epoch> {
+    let next = active.routes.begin(&catalog.base, TARGET, PINS, 2).unwrap();
+    catalog.advance(active, &next, None).await.unwrap()
+}
+
+fn mutations(ledger: &Ledger) -> (usize, usize) {
+    (ledger.calls.writes.iter().sum(), ledger.calls.committed)
+}
+
+#[tokio::test]
+async fn foreground_abandon_loses_to_worker_activation_at_the_compare() {
+    let fixture = Fixture::start_two_copy([0; 3]).await;
+    let writer = &fixture.catalog;
+    let active = writer.snapshot(&[]).await.unwrap().epoch;
+    let pending = prepare(writer, &active).await;
+    let worker = writer.claim(&pending, None).await.unwrap();
+    let finished = pending
+        .routes
+        .finish()
+        .unwrap()
+        .encode(&writer.base)
+        .unwrap();
+    let (attempted, committed) = mutations(&fixture.ledger());
+
+    // The worker wins after the writer's last placement read but before
+    // the abandonment transaction compares CONFIG.
+    fixture.fault(Fault::Concurrent(vec![put(CONFIG, finished.clone())]));
+    assert!(!writer.abandon_pending(pending.revision).await.unwrap());
+    let activated = writer.installed().unwrap().unwrap();
+    assert_eq!(activated.routes.current.generation, 2);
+    assert_eq!(activated.routes.current.added, [(TARGET, 2)]);
+    assert!(activated.routes.next.is_none());
+    assert_eq!(activated.routes.aborts, 0);
+
+    // An old-route receipt or repair ticket cannot acknowledge these
+    // source-only bytes once the active membership has advanced.
+    assert!(
+        !writer
+            .publish_at(&[FIRST], Some(pending.revision))
+            .await
+            .unwrap()
+    );
+    let failure = writer.enqueue_repairs(1, &[FIRST]).await.unwrap_err();
+    assert_eq!(failure.code(), Code::Aborted);
+    let ledger = fixture.ledger();
+    assert_eq!(mutations(&ledger), (attempted + 1, committed));
+    assert_eq!(ledger.rows[CONFIG].revision, worker.0 + 1);
+    assert_eq!(ledger.rows[CONFIG].value, finished);
+    assert_eq!(ledger.rows[FIXTURE_DEBT_KEY].revision, active.origin);
+    assert!(!ledger.rows.contains_key(&object(FIRST)));
+    ledger.assert_accounting([0; 3]);
+}
+
+#[tokio::test]
+async fn delayed_foreground_abandon_cannot_clear_an_identical_new_prepare() {
+    let fixture = Fixture::start_two_copy([0; 3]).await;
+    let writer = &fixture.catalog;
+    let active = writer.snapshot(&[]).await.unwrap().epoch;
+    let old = prepare(writer, &active).await;
+
+    let controller = Catalog::new(&writer.base).unwrap();
+    controller.ready().await.unwrap();
+    let stopped = controller
+        .advance(&old, &old.routes.abort().unwrap(), None)
+        .await
+        .unwrap();
+    let new = prepare(&controller, &stopped).await;
+    assert_eq!(writer.installed().unwrap().unwrap().revision, old.revision);
+    assert_ne!(old.bytes, new.bytes);
+    let (attempted, committed) = mutations(&fixture.ledger());
+
+    assert!(!writer.abandon_pending(old.revision).await.unwrap());
+    let observed = writer.installed().unwrap().unwrap();
+    assert_eq!(observed.revision, new.revision);
+    assert_eq!(observed.routes.aborts, 1);
+    assert_eq!(observed.routes.next.as_ref().unwrap().added, [(TARGET, 2)]);
+    let reads = fixture.ledger().calls.reads;
+    assert!(!writer.abandon_pending(old.revision).await.unwrap());
+    assert_eq!(fixture.ledger().calls.reads, reads);
+    assert!(
+        !writer
+            .publish_at(&[FIRST], Some(stopped.revision))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        writer
+            .enqueue_repairs(1, &[FIRST])
+            .await
+            .unwrap_err()
+            .code(),
+        Code::Aborted
+    );
+    {
+        let ledger = fixture.ledger();
+        assert_eq!(mutations(&ledger), (attempted + 1, committed));
+        assert_eq!(ledger.rows[CONFIG].revision, new.revision);
+        assert_eq!(ledger.rows[CONFIG].value, new.bytes);
+        assert!(!ledger.rows.contains_key(&object(FIRST)));
+        ledger.assert_accounting([0; 3]);
+    }
+
+    // A caller admitted on the replacement revision can abandon it.
+    assert!(writer.abandon_pending(new.revision).await.unwrap());
+    let ledger = fixture.ledger();
+    assert_eq!(mutations(&ledger), (attempted + 2, committed + 1));
+    assert_eq!(ledger.rows[CONFIG].version, 5);
+}
+
+#[tokio::test]
+async fn lost_foreground_abort_reply_is_confirmed_without_mutation_replay() {
+    let fixture = Fixture::start_two_copy([0; 3]).await;
+    let writer = &fixture.catalog;
+    let active = writer.snapshot(&[]).await.unwrap().epoch;
+    let pending = prepare(writer, &active).await;
+    let worker = writer.claim(&pending, None).await.unwrap();
+    let (attempted, committed) = mutations(&fixture.ledger());
+
+    fixture.fault(Fault::LoseReply);
+    assert!(writer.abandon_pending(pending.revision).await.unwrap());
+    let stopped = writer.installed().unwrap().unwrap();
+    assert_eq!(stopped.revision, worker.0 + 1);
+    assert_eq!(stopped.routes.current.ids, active.routes.current.ids);
+    assert!(stopped.routes.current.added.is_empty());
+    assert!(stopped.routes.next.is_none());
+    assert_eq!(stopped.routes.aborts, 1);
+    {
+        let ledger = fixture.ledger();
+        assert_eq!(mutations(&ledger), (attempted + 1, committed + 1));
+        assert_eq!(ledger.rows[CONFIG].revision, stopped.revision);
+        assert_eq!(ledger.rows[CONFIG].version, 3);
+        assert_eq!(ledger.rows[CONFIG].value, stopped.bytes);
+        assert_eq!(ledger.rows[FIXTURE_DEBT_KEY].revision, active.origin);
+        ledger.assert_accounting([0; 3]);
+    }
+
+    assert!(
+        !writer
+            .publish_at(&[FIRST], Some(pending.revision))
+            .await
+            .unwrap()
+    );
+    assert!(
+        writer
+            .advance(&pending, &pending.routes.finish().unwrap(), Some(worker))
+            .await
+            .is_err()
+    );
+    {
+        let ledger = fixture.ledger();
+        assert_eq!(mutations(&ledger), (attempted + 2, committed + 1));
+        assert!(!ledger.rows.contains_key(&object(FIRST)));
+    }
+
+    // Model two freshly acknowledged copies on the restored active route.
+    // The retry creates exactly one receipt and one ticket in one commit.
+    writer.enqueue_repairs(1, &[FIRST]).await.unwrap();
+    let ticket = [FIXTURE_DEBT_PREFIX, &FIRST.0, &FIRST.1.to_be_bytes()].concat();
+    let ledger = fixture.ledger();
+    assert_eq!(mutations(&ledger), (attempted + 3, committed + 2));
+    let receipt = &ledger.rows[&object(FIRST)];
+    assert_eq!(receipt.revision, ledger.rows[&ticket].revision);
+    assert_eq!(receipt.revision, ledger.rows[FIXTURE_DEBT_KEY].revision);
+    assert_eq!(ledger.rows[CONFIG].revision, stopped.revision);
+    ledger.assert_accounting([1, 0, 0]);
+}
