@@ -290,8 +290,7 @@ fn membership_rejects_learners_bad_identity_and_non_three_voter_sets() {
     }
 }
 
-// Exercise the real Channel and unary codec over bounded in-memory HTTP/2.
-// There are no listening sockets, external services, or timing races.
+// Exercise real HTTP/2 over bounded in-memory connections and loopback.
 mod transport {
     use super::*;
     use hyper::{Request, Response};
@@ -304,11 +303,11 @@ mod transport {
         sync::{Arc, Mutex},
         task::{Context, Poll},
     };
-    use tokio::{io::duplex, task::JoinSet};
-    use tokio_stream::StreamExt;
+    use tokio::{io::duplex, net::TcpListener, task::JoinSet};
+    use tokio_stream::{StreamExt, wrappers::TcpListenerStream};
     use tonic::{
         body::Body,
-        server::{NamedService, UnaryService},
+        server::{NamedService, ServerStreamingService},
         transport::{Endpoint, Server},
     };
     use tower::{Service, service_fn};
@@ -326,10 +325,18 @@ mod transport {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum Answer {
+        Success,
+        Refusal(Code),
+        ExtraReply { contradictory: bool },
+        ErrorTrailers,
+    }
+
     #[derive(Clone)]
     struct Peer {
         member: u64,
-        reject: Option<Code>,
+        answer: Answer,
         observed: Observations,
     }
 
@@ -350,15 +357,18 @@ mod transport {
             let peer = self.clone();
             Box::pin(async move {
                 assert_eq!(req.uri().path(), "/etcdserverpb.KV/Txn");
-                let mut grpc = tonic::server::Grpc::new(ProstCodec::default());
-                Ok(grpc.unary(peer, req).await)
+                let mut grpc = tonic::server::Grpc::new(ProstCodec::default())
+                    .max_decoding_message_size(4096)
+                    .max_encoding_message_size(4096);
+                Ok(grpc.server_streaming(peer, req).await)
             })
         }
     }
 
-    impl UnaryService<Txn> for Peer {
+    impl ServerStreamingService<Txn> for Peer {
         type Response = TxnReply;
-        type Future = Ready<Result<tonic::Response<TxnReply>, Status>>;
+        type ResponseStream = tokio_stream::Iter<std::vec::IntoIter<Result<TxnReply, Status>>>;
+        type Future = Ready<Result<tonic::Response<Self::ResponseStream>, Status>>;
 
         fn call(&mut self, request: tonic::Request<Txn>) -> Self::Future {
             assert_eq!(request.metadata().get("grpc-timeout").unwrap(), "1800000u");
@@ -366,7 +376,7 @@ mod transport {
             let mut observed = self.observed.0.lock().unwrap();
             assert!(observed.len() < 4, "unexpected repeated transaction");
             observed.push(request.clone());
-            if let Some(code) = self.reject {
+            if let Answer::Refusal(code) = self.answer {
                 return ready(Err(Status::new(code, "scripted response after receipt")));
             }
             let responses = request
@@ -378,11 +388,32 @@ mod transport {
                     None => panic!("malformed fixture request"),
                 })
                 .collect();
-            ready(Ok(tonic::Response::new(TxnReply {
+            let reply = TxnReply {
                 header: Some(header(self.member)),
                 applied: true,
                 responses,
-            })))
+            };
+            let messages = match self.answer {
+                Answer::Success => vec![Ok(reply)],
+                Answer::ExtraReply { contradictory } => {
+                    let second = if contradictory {
+                        TxnReply {
+                            header: Some(header(self.member)),
+                            applied: false,
+                            responses: vec![],
+                        }
+                    } else {
+                        reply.clone()
+                    };
+                    vec![Ok(reply), Ok(second)]
+                }
+                // Tonic sends the message as data, then the error as trailers.
+                Answer::ErrorTrailers => {
+                    vec![Ok(reply), Err(Status::unavailable("terminal failure"))]
+                }
+                Answer::Refusal(_) => unreachable!(),
+            };
+            ready(Ok(tonic::Response::new(tokio_stream::iter(messages))))
         }
     }
 
@@ -399,7 +430,7 @@ mod transport {
             let channels = std::array::from_fn(|index| {
                 let peer = Peer {
                     member: VOTERS[index],
-                    reject: status[index],
+                    answer: status[index].map_or(Answer::Success, Answer::Refusal),
                     observed: observed[index].clone(),
                 };
                 let (client, server) = duplex(16 << 10);
@@ -439,8 +470,91 @@ mod transport {
             }
         }
 
+        async fn loopback(answer: Answer) -> Self {
+            let mut servers = JoinSet::new();
+            let observed: [Observations; 3] = std::array::from_fn(|_| Observations::default());
+            let mut ports = [0; 3];
+            for index in 0..ports.len() {
+                let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .unwrap();
+                ports[index] = listener.local_addr().unwrap().port();
+                let peer = Peer {
+                    member: VOTERS[index],
+                    answer: if index == 0 { answer } else { Answer::Success },
+                    observed: observed[index].clone(),
+                };
+                servers.spawn(async move {
+                    Server::builder()
+                        .add_service(peer)
+                        .serve_with_incoming(TcpListenerStream::new(listener))
+                        .await
+                });
+            }
+            Self {
+                client: Client::pinned(ports, CLUSTER, VOTERS),
+                observed,
+                _servers: servers,
+            }
+        }
+
         fn counts(&self) -> [usize; 3] {
             std::array::from_fn(|i| self.observed[i].count())
+        }
+    }
+
+    async fn mutation_reply(answer: Answer) -> Result<Option<Vec<Option<Entry>>>, Status> {
+        let fixture = Fixture::loopback(answer).await;
+        let request = Txn {
+            conditions: vec![Compare::missing(b"new")],
+            ops: vec![
+                Op::put(b"new".to_vec(), b"payload".to_vec()),
+                Op::put(b"usage".to_vec(), b"updated".to_vec()),
+            ],
+        };
+        let expected = request.encode_to_vec();
+        let reply = fixture.client.transact(request).await;
+        assert_eq!(fixture.counts(), [1, 0, 0]);
+        assert_eq!(fixture.observed[0].first_bytes(), expected);
+        reply
+    }
+
+    #[tokio::test]
+    async fn mutation_accepts_one_reply_with_terminal_ok() {
+        let rows = mutation_reply(Answer::Success).await.unwrap().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(Option::is_none));
+    }
+
+    #[tokio::test]
+    async fn mutation_rejects_contradictory_second_reply_without_replay() {
+        match mutation_reply(Answer::ExtraReply {
+            contradictory: true,
+        })
+        .await
+        {
+            Err(error) => assert_eq!(error.code(), Code::DataLoss),
+            Ok(_) => panic!("accepted a mutation with two contradictory replies"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mutation_rejects_identical_second_reply_without_replay() {
+        match mutation_reply(Answer::ExtraReply {
+            contradictory: false,
+        })
+        .await
+        {
+            Err(error) => assert_eq!(error.code(), Code::DataLoss),
+            Ok(_) => panic!("accepted a mutation with two identical replies"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mutation_rejects_error_trailers_after_valid_reply_without_replay() {
+        match mutation_reply(Answer::ErrorTrailers).await {
+            Err(error) => assert_eq!(error.code(), Code::Unavailable),
+            Ok(_) => panic!("accepted a mutation without terminal OK"),
         }
     }
 
