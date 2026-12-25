@@ -73,6 +73,14 @@ control() {
         fi
         sha256sum /data/catalog.conf
         cat /data/evidence/grow.out
+        if [ "$mode" = guest-repair ]; then
+            # Bind the cold checks to the actual generation and ordered
+            # owner identities that completed the fresh repair.
+            printf 'OUTAGE_CATALOG '
+            cat /data/evidence/active.out
+            printf 'OUTAGE_COPIES '
+            cat /data/evidence/direct-all.jsonl
+        fi
     else
         sh /host/reopen.sh
     fi

@@ -130,6 +130,9 @@ prepare() {
             [ "$completed" = state=complete ] || fail 'wrong slot or incomplete prior phase'
         case "$previous" in boot=*) previous=${previous#boot=} ;; *) fail 'missing prior boot ID' ;; esac
         boot_id "$previous" && [ "$previous" != "$boot" ] || fail 'reopen requires a new boot'
+        if regular "$shared/outage-mode"; then
+            printf 'OUTAGE_DISK role=%s slot=%s previous=%s\n' "$role" "$slot" "$previous"
+        fi
     fi
     mkdir "$guard" || fail 'volume already has an active or unresolved run'
     trap cleanup EXIT
