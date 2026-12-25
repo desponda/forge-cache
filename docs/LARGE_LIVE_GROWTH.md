@@ -89,8 +89,10 @@ The walker leaves the last free scratch slot for foreground requests
 during the first 50 ms, then may take it. It holds no owner read channel
 while waiting for scratch. Large destination uploads are serial, using
 the shared upload-body pool. Each admission waits up to two seconds
-while leaving two shared upload slots free. A prior cancelled upload
-may still hold its transport charge.
+and takes one slot only when at least three are free, leaving two for
+foreground requests at the time of admission. There is no last-slot
+fallback for large-object uploads. A prior cancelled upload may still
+hold its transport charge.
 
 The walker scans pinned source inventories in pages of 128 and processes
 one moving key at a time. It charges 1 ms per moving key plus logical

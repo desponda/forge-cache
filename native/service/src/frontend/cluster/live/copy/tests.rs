@@ -510,7 +510,7 @@ async fn a_destination_timeout_preserves_the_completed_sibling_for_retry() {
     let observe = async {
         until(|| fixture.writes() == [1, 1, 0] && fixture.reads() == [1, 2, 1]).await;
         let uploads = &fixture.source[0].upload_bodies;
-        let _foreground = uploads.clone().try_acquire_many_owned(2).unwrap();
+        let _foreground = uploads.try_acquire_many(2).unwrap();
     };
     let (result, ()) = tokio::join!(
         timeout(Duration::from_secs(10), fixture.copy(true)),
@@ -554,7 +554,7 @@ async fn scarce_upload_slots_select_serial_dispatch_before_any_write() {
     ])
     .await;
     let pool = &fixture.source[0].upload_bodies;
-    let _foreground = pool.clone().try_acquire_owned().unwrap();
+    let _foreground = pool.try_acquire().unwrap();
     let observe = async {
         until(|| fixture.writes()[0] == 1).await;
         assert_eq!(fixture.writes(), [1, 0, 0]);
@@ -607,7 +607,7 @@ async fn retry_waits_for_the_previous_shared_body_without_displacing_foreground(
     let shared = &owner.upload_bodies;
     // Model cancellation after HTTP/2 takes ownership of queued DATA. Only
     // the old body retains this shared charge. Its transfer slot is free.
-    let prior_copy = Arc::new(shared.clone().try_acquire_owned().unwrap());
+    let prior_copy = Arc::new(shared.try_acquire().unwrap());
     let draining_body = Arc::clone(&prior_copy);
     *fixture.budget.last.lock().unwrap() = Arc::downgrade(&prior_copy);
     drop(prior_copy);
@@ -623,8 +623,7 @@ async fn retry_waits_for_the_previous_shared_body_without_displacing_foreground(
                 "retry dispatched before the old body drained"
             );
             let foreground = shared
-                .clone()
-                .try_acquire_many_owned(3)
+                .try_acquire_many(3)
                 .expect("the old shared body must leave three foreground slots");
             drop(foreground);
             sleep(PERMIT_POLL).await;
@@ -647,8 +646,7 @@ async fn retry_waits_for_the_previous_shared_body_without_displacing_foreground(
     let release_current = async {
         until(|| fixture.writes()[0] == 1).await;
         let _foreground = shared
-            .clone()
-            .try_acquire_many_owned(3)
+            .try_acquire_many(3)
             .expect("the new shared body must leave three foreground slots");
         fixture.peers[0].write.as_ref().unwrap().add_permits(1);
     };
@@ -672,18 +670,16 @@ async fn stalled_growth_pair_leaves_room_for_every_remaining_foreground_transfer
     let observe = async {
         until(|| fixture.writes()[0..2] == [1, 1]).await;
         let foreground = &fixture.source[0].upload_bodies;
-        let _first = foreground.clone().try_acquire_owned().unwrap();
+        let _first = foreground.try_acquire().unwrap();
         let _second = foreground
-            .clone()
-            .try_acquire_owned()
+            .try_acquire()
             .expect("two upload slots must remain available during a growth wave");
         let _third = foreground
-            .clone()
-            .try_acquire_owned()
+            .try_acquire()
             .expect("fanout may not displace the third foreground upload");
         assert_eq!(fixture.budget.sibling.available_permits(), 0);
         assert!(fixture.budget.last.lock().unwrap().upgrade().is_some());
-        assert!(foreground.clone().try_acquire_owned().is_err());
+        assert!(foreground.try_acquire().is_none());
         assert_eq!(fixture.writes(), [1, 1, 0]);
         for peer in &fixture.peers {
             peer.write.as_ref().unwrap().add_permits(1);
@@ -710,11 +706,8 @@ async fn cancelled_wave_returns_the_one_shared_payload_permit() {
             _ = until(|| fixture.writes() == [1, 1, 0]) => {}
         }
         assert_eq!(slots.available_permits(), capacity - 1);
-        let foreground = fixture.source[0]
-            .upload_bodies
-            .clone()
-            .try_acquire_many_owned(3);
-        assert!(foreground.is_ok());
+        let foreground = fixture.source[0].upload_bodies.try_acquire_many(3);
+        assert!(foreground.is_some());
     }
     assert_eq!(slots.available_permits(), capacity);
     until(|| fixture.budget.sibling.available_permits() == 1).await;
@@ -730,7 +723,7 @@ async fn upload_pressure_grants_one_serial_slot_and_cancellation_returns_it() {
     .await;
     let owner = &fixture.source[0];
     let pool = &owner.upload_bodies;
-    let held = pool.clone().try_acquire_many_owned(3).unwrap();
+    let held = pool.try_acquire_many(3).unwrap();
     {
         let mut copy = std::pin::pin!(fixture.copy(true));
         let first_write = async {
@@ -751,7 +744,7 @@ async fn upload_pressure_grants_one_serial_slot_and_cancellation_returns_it() {
             }
         }
         assert_eq!(fixture.writes(), [1, 0, 0]);
-        assert!(pool.clone().try_acquire_owned().is_err());
+        assert!(pool.try_acquire().is_none());
         assert_eq!(owner.transfers.available_permits(), 3);
     }
     for peer in &fixture.peers {
@@ -764,100 +757,49 @@ async fn upload_pressure_grants_one_serial_slot_and_cancellation_returns_it() {
 }
 
 #[tokio::test]
-async fn upload_pressure_refuses_full_pool_and_respects_queued_foreground() {
-    for queued in [false, true] {
-        let fixture = Fixture::new(std::array::from_fn(|_| Peer::default())).await;
-        let owner = &fixture.source[0];
-        let pool = &owner.upload_bodies;
-        let mut held = pool.clone().try_acquire_many_owned(4).unwrap();
-        let mut foreground = std::pin::pin!(pool.clone().acquire_many_owned(2));
-        if queued {
-            tokio::select! {
-                biased;
-                result = &mut foreground => panic!("foreground bypassed the full pool: {result:?}"),
-                _ = std::future::ready(()) => {}
-            }
-            // The queued foreground acquisition has first claim on this slot.
-            drop(held.split(1).unwrap());
-        }
+async fn upload_pressure_refuses_full_pool_without_dispatch() {
+    let fixture = Fixture::new(std::array::from_fn(|_| Peer::default())).await;
+    let owner = &fixture.source[0];
+    let pool = &owner.upload_bodies;
+    let held = pool.try_acquire_many(4).unwrap();
 
-        let error = timeout(PERMIT_WAIT + LIMIT + LIMIT, fixture.copy(true))
-            .await
-            .expect("upload pressure must have a bounded wait")
-            .unwrap_err();
-        assert_eq!(error.code(), Code::ResourceExhausted);
-        assert_eq!(fixture.writes(), [0; 3]);
-        assert_eq!(owner.transfers.available_permits(), 4);
-        assert_eq!(pool.available_permits(), 0);
-
-        if queued {
-            drop(held.split(1).unwrap());
-            let granted = timeout(LIMIT, &mut foreground).await.unwrap().unwrap();
-            assert_eq!(pool.available_permits(), 0);
-            drop(granted);
-        }
-        drop(held);
-        assert_eq!(pool.available_permits(), 4);
-    }
-}
-
-#[test]
-fn background_upload_admission_preserves_two_shared_slots() {
-    for held in 0..=4 {
-        let pool = Arc::new(Semaphore::new(4));
-        let _foreground = pool.try_acquire_many(held).unwrap();
-        let reservation = reserve_upload(&pool, || pool.clone().try_acquire_owned().ok());
-        let available = 4 - held;
-        assert_eq!(reservation.is_some(), available >= 3);
-        assert_eq!(
-            pool.available_permits(),
-            (available - u32::from(reservation.is_some())) as usize
-        );
-        drop(reservation);
-        assert_eq!(pool.available_permits(), available as usize);
-    }
-}
-
-#[test]
-fn background_upload_postcheck_returns_the_last_slot_under_continuing_pressure() {
-    let pool = Arc::new(Semaphore::new(4));
-    let _first_foreground = pool.try_acquire().unwrap();
-    let mut arriving = None;
-    let reservation = reserve_upload(&pool, || {
-        // This arrival occurs after the initial room check and before copy
-        // takes its slot. Keep its permits until after the second sample.
-        arriving = Some(pool.try_acquire_many(2).unwrap());
-        let copy = pool.clone().try_acquire_owned().unwrap();
-        assert!(pool.try_acquire().is_err());
-        Some(copy)
-    });
-    assert!(
-        arriving.is_some(),
-        "the first sample must allow the attempt"
-    );
-    assert!(reservation.is_none());
-    let last_foreground = pool.try_acquire().unwrap();
+    let error = timeout(PERMIT_WAIT + LIMIT + LIMIT, fixture.copy(true))
+        .await
+        .expect("upload pressure must have a bounded wait")
+        .unwrap_err();
+    assert_eq!(error.code(), Code::ResourceExhausted);
+    assert_eq!(fixture.writes(), [0; 3]);
+    assert_eq!(owner.transfers.available_permits(), 4);
     assert_eq!(pool.available_permits(), 0);
-    drop((last_foreground, arriving));
-    assert_eq!(pool.available_permits(), 3);
+    drop(held);
+    assert_eq!(pool.available_permits(), 4);
 }
 
-#[test]
-fn background_upload_postcheck_only_observes_pressure_still_present() {
-    let pool = Arc::new(Semaphore::new(4));
-    let _first_foreground = pool.try_acquire().unwrap();
-    let reservation = reserve_upload(&pool, || {
-        let arriving = pool.try_acquire_many(2).unwrap();
-        let copy = pool.clone().try_acquire_owned().unwrap();
-        assert!(pool.try_acquire().is_err(), "copy took the last slot");
-        drop(arriving);
-        Some(copy)
-    })
-    .expect("the second sample sees two slots again");
-    assert_eq!(reservation.num_permits(), 1);
-    assert_eq!(pool.available_permits(), 2);
-    drop(reservation);
-    assert_eq!(pool.available_permits(), 3);
+#[tokio::test]
+async fn appended_peers_share_the_foreground_upload_reserve() {
+    let fixture = Fixture::new(std::array::from_fn(|_| Peer::default())).await;
+    let current = &fixture.source[0];
+    let candidate = &fixture.targets[0];
+    assert!(shared_pools(current, candidate));
+
+    let first = current.upload_slot().unwrap();
+    let second = current.upload_slot().unwrap();
+    assert!(
+        fixture
+            .budget
+            .common(&candidate.upload_bodies, false)
+            .is_none()
+    );
+    drop(second);
+    let copy = fixture
+        .budget
+        .common(&candidate.upload_bodies, false)
+        .unwrap();
+    let remaining = current.upload_bodies.try_acquire_many(2).unwrap();
+    let error = candidate.upload_slot().unwrap_err();
+    assert_eq!(error.code(), Code::ResourceExhausted);
+    drop((first, copy, remaining));
+    assert_eq!(current.upload_bodies.available_permits(), 4);
 }
 
 #[tokio::test]

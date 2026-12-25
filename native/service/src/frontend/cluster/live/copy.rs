@@ -4,7 +4,10 @@ mod pacing;
 use super::super::{Cluster, Frontend, Placement, members, repair, stream, union};
 use crate::{
     api,
-    frontend::{CapabilitiesClient, RequestChannel, spool_lease::SpoolLease, stream::Upload},
+    frontend::{
+        CapabilitiesClient, RequestChannel, spool_lease::SpoolLease, stream::Upload,
+        upload_bodies::UploadBodies,
+    },
     incoming::REPLICA,
     migration::Profile,
 };
@@ -39,14 +42,14 @@ impl CopyBudget {
     // request and one sibling. Its cancelled requests can leave DATA
     // frames in HTTP/2 after the source payload has gone away. Follow
     // the same permit as those frames without extending its lifetime.
-    fn common(&self, pool: &Arc<Semaphore>, last_try: bool) -> Option<OwnedSemaphorePermit> {
+    fn common(&self, pool: &UploadBodies, last_try: bool) -> Option<OwnedSemaphorePermit> {
         if self.last.lock().ok()?.strong_count() != 0 {
             return None;
         }
         if last_try {
-            pool.clone().try_acquire_owned().ok()
+            pool.try_acquire()
         } else {
-            reserve_upload(pool, || pool.clone().try_acquire_owned().ok())
+            pool.try_reserve(2)
         }
     }
 
@@ -74,7 +77,7 @@ impl CopyBudget {
                 .await?
             }
         };
-        let shared = Arc::ptr_eq(slot.semaphore(), pool);
+        let shared = pool.owns(&slot);
         let channel = peer.dispatch(slot)?;
         if shared {
             *self
@@ -456,7 +459,7 @@ async fn copy_large(
         let channel = if let Some(budget) = copy_budget {
             budget.upload_channel(peer, None, false).await?
         } else {
-            peer.request_channel(&peer.upload_bodies, "owner upload queue full")?
+            peer.dispatch(peer.upload_slot()?)?
         };
         stream::replay_upload::send(
             channel,
@@ -547,7 +550,7 @@ async fn copy_object(
     if let Some(budget) = copy_budget
         && count > 1
         && has_room(checks, 2)
-        && has_room(uploads, 3)
+        && uploads.available_permits() >= 4
         && let Ok(second_slot) = budget.sibling.clone().try_acquire_owned()
         && let Some(first_slot) = budget.common(uploads, false)
     {
@@ -581,21 +584,6 @@ async fn destination_misses(
         }
     })
     .await
-}
-
-fn reserve_upload(
-    pool: &Semaphore,
-    try_one: impl FnOnce() -> Option<OwnedSemaphorePermit>,
-) -> Option<OwnedSemaphorePermit> {
-    // These snapshots yield to observed foreground use. A concurrent
-    // foreground acquisition can still race the single-permit attempt.
-    // Taking three permits atomically would also borrow the foreground
-    // slots until two were returned.
-    if !has_room(pool, 2) {
-        return None;
-    }
-    let slot = try_one()?;
-    (pool.available_permits() >= 2).then_some(slot)
 }
 
 fn has_room(pool: &Semaphore, calls: usize) -> bool {

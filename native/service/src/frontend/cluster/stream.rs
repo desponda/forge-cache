@@ -186,7 +186,7 @@ pub(super) async fn write_peer(
     name: String,
     payload: &Arc<Upload>,
 ) -> Result<(), Status> {
-    let channel = peer.request_channel(&peer.upload_bodies, "owner upload queue full")?;
+    let channel = peer.dispatch(peer.upload_slot()?)?;
     write_channel(channel, name, payload, Instant::now() + PEER_TIMEOUT).await
 }
 

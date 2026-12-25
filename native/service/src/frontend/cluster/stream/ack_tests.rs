@@ -9,6 +9,7 @@ use crate::{
         cluster::{Authority, Placement, live::Bridge, rotation},
         owner::Owner,
         spool_lease::SpoolLease,
+        upload_bodies::UploadBodies,
     },
     incoming::{REPLICA, member_header},
     wire::google::bytestream::{WriteRequest, WriteResponse},
@@ -237,7 +238,7 @@ impl Peer {
         let mut frontend = Frontend::new(Owner::new(endpoint, addr.port()), false);
         frontend.replica = Some(member_header(&PIN));
         frontend.transfers = Arc::new(Semaphore::new(1));
-        frontend.upload_bodies = Arc::new(Semaphore::new(1));
+        frontend.upload_bodies = Arc::new(UploadBodies::new(1));
         Self {
             frontend,
             visits,
@@ -253,17 +254,16 @@ impl Peer {
             "owner did not verify the full upload"
         );
         // Await release instead of racing the HTTP/2 body destructor.
-        for (pool, name) in [
-            (&self.frontend.transfers, "transfer"),
-            (&self.frontend.upload_bodies, "outbound body"),
-        ] {
-            let permit = timeout(WAIT, pool.acquire())
-                .await
-                .unwrap_or_else(|_| panic!("{name} credit leaked"))
-                .unwrap();
-            drop(permit);
-            assert_eq!(pool.available_permits(), 1, "{name} credit");
-        }
+        let transfer = timeout(WAIT, self.frontend.transfers.acquire())
+            .await
+            .expect("transfer credit leaked")
+            .unwrap();
+        drop(transfer);
+        assert_eq!(self.frontend.transfers.available_permits(), 1);
+        timeout(WAIT, self.frontend.upload_bodies.wait_for_available(1))
+            .await
+            .expect("outbound body credit leaked");
+        assert_eq!(self.frontend.upload_bodies.available_permits(), 1);
         assert_eq!(
             self.visits.calls.load(Relaxed),
             1,
@@ -291,10 +291,8 @@ async fn exercise(sender: Sender) {
     let mut mismatches = Vec::new();
     for (wire, expected) in CASES {
         let peer = Peer::start(fixture.clone(), wire).await;
-        let channel = peer
-            .frontend
-            .request_channel(&peer.frontend.upload_bodies, "fixture upload busy")
-            .unwrap();
+        let slot = peer.frontend.upload_slot().unwrap();
+        let channel = peer.frontend.dispatch(slot).unwrap();
         let permit = peer.frontend.transfers.clone().try_acquire_owned().unwrap();
         let deadline = Instant::now() + WAIT;
         let reply = match sender {

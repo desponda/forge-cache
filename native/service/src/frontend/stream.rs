@@ -152,11 +152,7 @@ impl ByteStream for Frontend {
         request: Request<Streaming<WriteRequest>>,
     ) -> Result<Response<WriteResponse>, Status> {
         let permit = transfer(&self.transfers, &self.transfer_waiters).await?;
-        let slot = self
-            .upload_bodies
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("owner upload queue full"))?;
+        let slot = self.upload_slot()?;
         // A generated client stream cannot express decode errors. Validate
         // through clean EOF before forwarding a potentially committing frame.
         let (_, name, bytes) = upload(request.into_inner()).await?;

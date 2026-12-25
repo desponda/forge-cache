@@ -2,7 +2,7 @@
 //! primary uses its normal body budget. Extra permits stay attached to
 //! outbound requests even if the client cancels before HTTP/2 finishes.
 use super::{Cluster, availability::transient};
-use crate::frontend::RequestChannel;
+use crate::frontend::{Frontend, RequestChannel};
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::Status;
@@ -35,6 +35,15 @@ impl WaveKind {
             .await
             .map_err(|_| Status::resource_exhausted(busy))?
             .map_err(|_| Status::unavailable("owner unary queue closed"))
+    }
+
+    async fn reserve_member(self, peer: &Frontend) -> Result<OwnedSemaphorePermit, Status> {
+        match self {
+            Self::Upload => peer.upload_slot(),
+            Self::Lookup | Self::AdmittedUnary(_) => {
+                self.reserve(&peer.unary, "owner unary queue full").await
+            }
+        }
     }
 }
 
@@ -152,12 +161,6 @@ impl Cluster {
         call: impl AsyncFn(RequestChannel) -> Result<T, Status>,
     ) -> Result<[Option<T>; 3], Status> {
         let peers = &self.shards[group];
-        let (common, busy) = match kind {
-            WaveKind::Lookup | WaveKind::AdmittedUnary(_) => {
-                (&peers[0].unary, "owner unary queue full")
-            }
-            WaveKind::Upload => (&peers[0].upload_bodies, "owner upload queue full"),
-        };
         let parallel = self.waves.as_ref().and_then(|pools| {
             let budget = match kind {
                 WaveKind::Lookup | WaveKind::AdmittedUnary(_) => &pools.lookup,
@@ -174,12 +177,13 @@ impl Cluster {
             let mut skipped = false;
             let mut result = [None, None, None];
             for (member, peer) in peers.iter().enumerate() {
-                let send = async { call(peer.dispatch(kind.reserve(common, busy).await?)?).await };
+                let send =
+                    async { call(peer.dispatch(kind.reserve_member(&peers[0]).await?)?).await };
                 result[member] = self.mirror(group, member, &mut skipped, send).await?;
             }
             return Ok(result);
         };
-        let first = kind.reserve(common, busy).await?;
+        let first = kind.reserve_member(&peers[0]).await?;
         self.parallel_group(group, [first, second, third], call)
             .await
     }
