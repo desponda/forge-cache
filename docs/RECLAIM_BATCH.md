@@ -29,13 +29,14 @@ Both commands report only after releasing the placement, action and owner locks.
 
 ## Verify the fixture
 
-Run from the repository root on Linux with Node 24 and Rust 1.89 or newer.
+Run from the repository root on Linux.
 
-    npm ci --ignore-scripts
-    cargo test --locked --manifest-path native/service/Cargo.toml reclaim
-    cargo build --locked --manifest-path native/service/Cargo.toml
-    node scripts/native-reclaim-batch.mjs native/service/target/debug/forge-service
-    node scripts/native-reclaim.mjs native/service/target/debug/forge-service
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --bin=forge-service reclaim
+    cargo test --offline --locked --manifest-path native/service/Cargo.toml --test reclaim_lifecycle batch::
+
+Run the [one-page fixture](RECLAIM.md#verify-the-fixture) for its separate
+process-loss and corruption checks. The previous batch driver is available in
+Git at `cb86176:scripts/native-reclaim-batch.mjs`.
 
 The batch fixture grows a 130-object source into a weighted six-owner cluster. It puts ten moving objects on the first 128-row page and two on the next page. It checks page and victim budgets, cursor compatibility, held locks and the audit count. It removes the last victim's third current copy to force an error after earlier deletions on both pages, restores the missing copy and retries from the original cursor. It verifies exact bytes at each owner, an action spanning both placements, stable membership and unchanged source segments. The fixture closes stdout for both apply commands and verifies that retry guidance is emitted and both commits survive. The Rust test reopens every cluster lock while output is blocked. The one-page debug fixture checks process loss by using a test-only checkpoint file and pausing after a durable removal. These single-host checks leave Linux storage-class timing, power-loss recovery and other [production gates](PRODUCTION.md) open.
 
