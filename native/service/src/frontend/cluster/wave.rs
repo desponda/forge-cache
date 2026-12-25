@@ -11,11 +11,11 @@ use tonic::Status;
 pub(super) enum WaveKind {
     Upload,
     Lookup,
-    Presence(tokio::time::Instant),
+    AdmittedLookup(tokio::time::Instant),
 }
 
 impl WaveKind {
-    async fn reserve(
+    pub(super) async fn reserve(
         self,
         pool: &Arc<Semaphore>,
         busy: &'static str,
@@ -23,9 +23,9 @@ impl WaveKind {
         if let Ok(slot) = pool.clone().try_acquire_owned() {
             return Ok(slot);
         }
-        // Only already-admitted presence requests wait. All groups and
+        // Only already-admitted lookup requests wait. All groups and
         // members share one deadline, including the serial fallback.
-        let Self::Presence(deadline) = self else {
+        let Self::AdmittedLookup(deadline) = self else {
             return Err(Status::resource_exhausted(busy));
         };
         tokio::time::timeout_at(deadline, pool.clone().acquire_owned())
@@ -74,6 +74,10 @@ pub(super) struct Pair<'a> {
 }
 
 impl Waves {
+    pub(super) fn read_pair(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        self.lookup.wave.try_acquire().ok()
+    }
+
     // All or nothing. If a cancelled call still holds any dedicated body
     // permits, the caller can use the original single-group scheduler.
     fn pair(&self, common: &Arc<Semaphore>) -> Option<Pair<'_>> {
@@ -133,12 +137,14 @@ impl Cluster {
     ) -> Result<[Option<T>; 3], Status> {
         let peers = &self.shards[group];
         let (common, busy) = match kind {
-            WaveKind::Lookup | WaveKind::Presence(_) => (&peers[0].unary, "owner unary queue full"),
+            WaveKind::Lookup | WaveKind::AdmittedLookup(_) => {
+                (&peers[0].unary, "owner unary queue full")
+            }
             WaveKind::Upload => (&peers[0].upload_bodies, "owner upload queue full"),
         };
         let parallel = self.waves.as_ref().and_then(|pools| {
             let budget = match kind {
-                WaveKind::Lookup | WaveKind::Presence(_) => &pools.lookup,
+                WaveKind::Lookup | WaveKind::AdmittedLookup(_) => &pools.lookup,
                 WaveKind::Upload => &pools.upload,
             };
             // Reserve before dispatch. Cancellation can leave older HTTP/2
