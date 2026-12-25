@@ -1,4 +1,5 @@
 //! Deterministic write and readback workload for an existing loopback REAPI endpoint.
+//! Audit targets one direct owner in the initial equal-weight placement.
 #![forbid(unsafe_code)]
 
 mod codec {
@@ -30,7 +31,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Client =
     content_addressable_storage_client::ContentAddressableStorageClient<tonic::transport::Channel>;
 
-const USAGE: &str = "guest-load seed|verify PORT FIRST COUNT (PORT 1..=65535, COUNT 1..=1048576)";
+const USAGE: &str = "guest-load seed|verify PORT FIRST COUNT (PORT 1..=65535, COUNT 1..=1048576)\n       guest-load audit PORT FIRST COUNT GROUP GROUPS (zero-based GROUP, GROUPS 1, 2 or 4)";
 const BLOB_BYTES: usize = 128 * 1024;
 const BATCH_ITEMS: usize = 16;
 const MAX_COUNT: u64 = 1 << 20;
@@ -39,11 +40,19 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const PHASE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const SHA256: i32 = digest_function::Value::Sha256 as i32;
 const IDENTITY: i32 = compressor::Value::Identity as i32;
+const MAX_GROUPS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Seed,
     Verify,
+    Audit(Shard),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Shard {
+    group: usize,
+    groups: usize,
 }
 
 struct Options {
@@ -55,12 +64,20 @@ struct Options {
 
 impl Options {
     fn parse(args: &[&str]) -> Result<Self> {
-        let [mode, port, first, count] = args else {
+        let [mode, port, first, count, placement @ ..] = args else {
             return Err(USAGE.into());
         };
-        let mode = match *mode {
-            "seed" => Mode::Seed,
-            "verify" => Mode::Verify,
+        let mode = match (*mode, placement) {
+            ("seed", []) => Mode::Seed,
+            ("verify", []) => Mode::Verify,
+            ("audit", [group, groups]) => {
+                let group = group.parse()?;
+                let groups = groups.parse()?;
+                if !matches!(groups, 1 | 2 | MAX_GROUPS) || group >= groups {
+                    return Err(USAGE.into());
+                }
+                Mode::Audit(Shard { group, groups })
+            }
             _ => return Err(USAGE.into()),
         };
         let port = port.parse()?;
@@ -81,6 +98,7 @@ impl Options {
 
 struct Blob {
     index: u64,
+    first_digest_byte: u8,
     digest: Digest,
     data: Vec<u8>,
 }
@@ -104,12 +122,14 @@ impl Blob {
             state = state.wrapping_add(0x9e3779b97f4a7c15);
             *word = mix(state).to_le_bytes();
         }
+        let hash = Sha256::digest(&data);
         let digest = Digest {
-            hash: format!("{:x}", Sha256::digest(&data)),
+            hash: format!("{hash:x}"),
             size_bytes: BLOB_BYTES as i64,
         };
         Self {
             index,
+            first_digest_byte: hash[0],
             digest,
             data,
         }
@@ -135,7 +155,7 @@ impl<'a> Replies<'a> {
         Ok(Self { remaining })
     }
 
-    fn item(&mut self, digest: Option<Digest>, status: Option<rpc::Status>) -> Result<&'a Blob> {
+    fn item(&mut self, digest: Option<Digest>) -> Result<&'a Blob> {
         let digest = digest.ok_or("reply has no digest")?;
         let blob = self
             .remaining
@@ -144,37 +164,85 @@ impl<'a> Replies<'a> {
         if digest != blob.digest {
             return Err(format!("blob {} returned the wrong digest size", blob.index).into());
         }
-        // Forge emits an absent google.rpc.Status for successful items.
-        if let Some(status) = status
-            && status.code != Code::Ok as i32
-        {
-            return Err(format!(
-                "blob {} failed with status {} ({})",
-                blob.index, status.code, status.message
-            )
-            .into());
-        }
         Ok(blob)
     }
+}
+
+fn check_ok(blob: &Blob, status: Option<rpc::Status>) -> Result<()> {
+    // Forge emits an absent google.rpc.Status for successful items.
+    if let Some(status) = status
+        && status.code != Code::Ok as i32
+    {
+        return Err(format!(
+            "blob {} failed with status {} ({})",
+            blob.index, status.code, status.message
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn check_seed(expected: &[Blob], reply: BatchUpdateBlobsResponse) -> Result<()> {
     let mut replies = Replies::new(expected, reply.responses.len())?;
     for item in reply.responses {
-        replies.item(item.digest, item.status)?;
+        check_ok(replies.item(item.digest)?, item.status)?;
     }
     Ok(())
 }
 
-fn check_read(expected: &[Blob], reply: BatchReadBlobsResponse) -> Result<()> {
-    let mut replies = Replies::new(expected, reply.responses.len())?;
-    for item in reply.responses {
-        let blob = replies.item(item.digest, item.status)?;
-        if item.compressor != IDENTITY || item.data.as_ref() != blob.data {
-            return Err(format!("blob {} returned incorrect bytes or encoding", blob.index).into());
+#[derive(Default, Debug, PartialEq, Eq)]
+struct ReadCounts {
+    present: u64,
+    not_found: u64,
+    placement: [u64; MAX_GROUPS],
+}
+
+impl ReadCounts {
+    fn add(&mut self, batch: Self) {
+        self.present += batch.present;
+        self.not_found += batch.not_found;
+        for (total, count) in self.placement.iter_mut().zip(batch.placement) {
+            *total += count;
         }
     }
-    Ok(())
+}
+
+fn check_read(
+    expected: &[Blob],
+    reply: BatchReadBlobsResponse,
+    shard: Option<Shard>,
+) -> Result<ReadCounts> {
+    let mut replies = Replies::new(expected, reply.responses.len())?;
+    let mut counts = ReadCounts::default();
+    for item in reply.responses {
+        let blob = replies.item(item.digest)?;
+        if item.compressor != IDENTITY {
+            return Err(format!("blob {} returned non-identity encoding", blob.index).into());
+        }
+        if let Some(shard) = shard {
+            // Independent oracle for the equal-weight initial topology.
+            let group = usize::from(blob.first_digest_byte) % shard.groups;
+            counts.placement[group] += 1;
+            if group != shard.group {
+                let status = item.status.map(|s| s.code);
+                if status != Some(Code::NotFound as i32) || !item.data.is_empty() {
+                    return Err(format!(
+                        "blob {} belongs to group {group}, but owner in group {} returned status {status:?} and {} bytes (expected empty NOT_FOUND)",
+                        blob.index, shard.group, item.data.len()
+                    )
+                    .into());
+                }
+                counts.not_found += 1;
+                continue;
+            }
+        }
+        check_ok(blob, item.status)?;
+        if item.data.as_ref() != blob.data {
+            return Err(format!("blob {} returned incorrect bytes", blob.index).into());
+        }
+        counts.present += 1;
+    }
+    Ok(counts)
 }
 
 async fn run_batch(
@@ -182,7 +250,7 @@ async fn run_batch(
     mode: Mode,
     expected: &mut [Blob],
     deadline: Deadline,
-) -> Result<Duration> {
+) -> Result<(Duration, ReadCounts)> {
     let limit = deadline.min(Deadline::now() + RPC_TIMEOUT);
     match mode {
         Mode::Seed => {
@@ -203,9 +271,13 @@ async fn run_batch(
             let reply = timeout_at(limit, client.batch_update_blobs(request)).await??;
             let elapsed = start.elapsed();
             check_seed(expected, reply.into_inner())?;
-            Ok(elapsed)
+            Ok((elapsed, ReadCounts::default()))
         }
-        Mode::Verify => {
+        Mode::Verify | Mode::Audit(_) => {
+            let shard = match mode {
+                Mode::Audit(shard) => Some(shard),
+                _ => None,
+            };
             let mut request = Request::new(BatchReadBlobsRequest {
                 digest_function: SHA256,
                 digests: expected.iter().map(|blob| blob.digest.clone()).collect(),
@@ -215,8 +287,8 @@ async fn run_batch(
             let start = Instant::now();
             let reply = timeout_at(limit, client.batch_read_blobs(request)).await??;
             let elapsed = start.elapsed();
-            check_read(expected, reply.into_inner())?;
-            Ok(elapsed)
+            let counts = check_read(expected, reply.into_inner(), shard)?;
+            Ok((elapsed, counts))
         }
     }
 }
@@ -237,6 +309,7 @@ async fn run(options: Options) -> Result<()> {
     let deadline = Deadline::now() + PHASE_TIMEOUT;
     let mut samples = Vec::with_capacity(options.count.div_ceil(BATCH_ITEMS as u64) as usize);
     let mut completed = 0;
+    let mut reads = ReadCounts::default();
     while completed < options.count {
         let first = options.first + completed;
         let count = (options.count - completed).min(BATCH_ITEMS as u64);
@@ -246,7 +319,7 @@ async fn run(options: Options) -> Result<()> {
         } else {
             run_batch(&mut client, options.mode, &mut expected, deadline).await
         };
-        let sample = result.map_err(|error| {
+        let (sample, batch_reads) = result.map_err(|error| {
             format!(
                 "{:?} failed in batch {}..={} after {completed}/{} verified item replies: {error}",
                 options.mode,
@@ -256,15 +329,19 @@ async fn run(options: Options) -> Result<()> {
             )
         })?;
         samples.push(sample);
+        reads.add(batch_reads);
         completed += count;
     }
     let elapsed = start.elapsed();
     samples.sort_unstable();
-    println!(
-        "{}",
-        json!({
+    let mode = match options.mode {
+        Mode::Seed => "seed",
+        Mode::Verify => "verify",
+        Mode::Audit(_) => "audit",
+    };
+    let mut report = json!({
             "workload": "guest-load-v1",
-            "mode": if options.mode == Mode::Seed { "seed" } else { "verify" },
+            "mode": mode,
             "port": options.port,
             "first": options.first,
             "count": completed,
@@ -278,14 +355,25 @@ async fn run(options: Options) -> Result<()> {
                 "p95": percentile_ms(&samples, 95),
                 "p99": percentile_ms(&samples, 99),
             }
-        })
-    );
+    });
+    if let Mode::Audit(shard) = options.mode {
+        let placement = &reads.placement[..shard.groups];
+        let skew = placement.iter().max().unwrap() - placement.iter().min().unwrap();
+        report["group"] = json!(shard.group);
+        report["groups"] = json!(shard.groups);
+        report["present"] = json!(reads.present);
+        report["notFound"] = json!(reads.not_found);
+        report["verifiedBytes"] = json!(reads.present * BLOB_BYTES as u64);
+        report["expectedGroupCounts"] = json!(placement);
+        report["expectedPlacementSkewItems"] = json!(skew);
+    }
+    println!("{report}");
     Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
-    let args: Vec<_> = env::args().skip(1).take(5).collect();
+    let args: Vec<_> = env::args().skip(1).take(7).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let result = match Options::parse(&args) {
         Ok(options) => run(options).await,
@@ -325,6 +413,25 @@ mod tests {
             assert!(Options::parse(&args).is_err());
         }
         assert!(Options::parse(&["seed", "1", "0", "1", "extra"]).is_err());
+    }
+
+    #[test]
+    fn audit_accepts_only_valid_initial_group_arguments() {
+        for (group, groups, expected) in [("0", "1", 0), ("1", "2", 1), ("3", "4", 3)] {
+            let options = Options::parse(&["audit", "1234", "42", "8", group, groups]).unwrap();
+            assert_eq!(
+                options.mode,
+                Mode::Audit(Shard {
+                    group: expected,
+                    groups: groups.parse().unwrap(),
+                })
+            );
+        }
+        for (group, groups) in [("0", "0"), ("0", "3"), ("0", "8"), ("-1", "2"), ("4", "4")] {
+            assert!(Options::parse(&["audit", "1234", "42", "8", group, groups]).is_err());
+        }
+        assert!(Options::parse(&["audit", "1234", "42", "8", "0"]).is_err());
+        assert!(Options::parse(&["audit", "1234", "42", "8", "0", "1", "extra"]).is_err());
     }
 
     #[test]
@@ -386,6 +493,7 @@ mod tests {
                 BatchReadBlobsResponse {
                     responses: vec![response],
                 },
+                None,
             )
         };
         assert!(check(item()).is_ok());
@@ -416,6 +524,120 @@ mod tests {
         ] {
             assert!(check(bad).is_err());
         }
+    }
+
+    fn read_item(blob: &Blob, found: bool) -> ReadItem {
+        ReadItem {
+            digest: Some(blob.digest.clone()),
+            data: if found {
+                blob.data.clone().into()
+            } else {
+                Default::default()
+            },
+            status: (!found).then(|| rpc::Status {
+                code: Code::NotFound as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn audit_checks_independent_known_placement_and_aggregates_batch_counts() {
+        let blobs: Vec<_> = (42..48).map(Blob::at).collect();
+        // Independently computed first-byte residues for fixture indices 42–47.
+        let known_groups = [2, 1, 2, 0, 3, 1];
+        for (groups, placement) in [(1, [6, 0, 0, 0]), (2, [3, 3, 0, 0]), (4, [1, 2, 2, 1])] {
+            for (group, &present) in placement[..groups].iter().enumerate() {
+                let mut counts = ReadCounts::default();
+                for (batch, group_ids) in blobs.chunks(3).zip(known_groups.chunks(3)) {
+                    let responses = batch
+                        .iter()
+                        .zip(group_ids)
+                        .rev()
+                        .map(|(blob, assigned)| read_item(blob, assigned % groups == group))
+                        .collect();
+                    counts.add(
+                        check_read(
+                            batch,
+                            BatchReadBlobsResponse { responses },
+                            Some(Shard { group, groups }),
+                        )
+                        .unwrap(),
+                    );
+                }
+                assert_eq!(
+                    counts,
+                    ReadCounts {
+                        present,
+                        not_found: 6 - present,
+                        placement,
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn audit_rejects_unexpected_hits_and_malformed_or_duplicate_misses() {
+        let blobs = [Blob::at(42), Blob::at(43), Blob::at(45)];
+        let hit = || read_item(&blobs[0], true);
+        let miss = || read_item(&blobs[1], false);
+        let other_miss = || read_item(&blobs[2], false);
+        let check = |responses| {
+            check_read(
+                &blobs,
+                BatchReadBlobsResponse { responses },
+                Some(Shard {
+                    group: 2,
+                    groups: 4,
+                }),
+            )
+        };
+        assert!(check(vec![hit(), miss(), other_miss()]).is_ok());
+        for bad in [
+            read_item(&blobs[1], true),
+            ReadItem {
+                status: None,
+                ..miss()
+            },
+            ReadItem {
+                status: Some(rpc::Status {
+                    code: Code::Unavailable as i32,
+                    ..Default::default()
+                }),
+                ..miss()
+            },
+            ReadItem {
+                data: hit().data,
+                ..miss()
+            },
+            ReadItem {
+                compressor: 1,
+                ..miss()
+            },
+            ReadItem {
+                digest: None,
+                ..miss()
+            },
+            ReadItem {
+                digest: read_item(&Blob::at(46), false).digest,
+                ..miss()
+            },
+        ] {
+            assert!(check(vec![hit(), bad, other_miss()]).is_err());
+        }
+        let mut wrong_size = miss();
+        wrong_size.digest.as_mut().unwrap().size_bytes -= 1;
+        assert!(check(vec![hit(), wrong_size, other_miss()]).is_err());
+        assert!(check(vec![hit(), miss(), miss()]).is_err());
+        assert!(check(vec![hit(), miss()]).is_err());
+        assert!(check(vec![read_item(&blobs[0], false), miss(), other_miss()]).is_err());
+        let wrong_bytes = ReadItem {
+            data: blobs[1].data.clone().into(),
+            ..hit()
+        };
+        assert!(check(vec![wrong_bytes, miss(), other_miss()]).is_err());
     }
 
     #[test]
