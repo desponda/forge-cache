@@ -40,6 +40,122 @@ fn store(dir: &Dir) -> Store {
 }
 
 #[test]
+fn cancelled_queued_verification_returns_slots_before_the_store_unlocks() {
+    let dir = Dir::new();
+    let cache = Cache::new(store(&dir));
+    let runtime = runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let store_lock = cache.store.write().unwrap();
+    let recovered = runtime.block_on(async {
+        let (started, ready) = oneshot::channel();
+        let (release, gate) = mpsc::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            gate.recv_timeout(DEADLINE).unwrap();
+        });
+        timeout(DEADLINE, ready).await.unwrap().unwrap();
+
+        let transfers = cache.transfers.available_permits() as u32;
+        let storage = cache.slots.available_permits() as u32;
+        let permit = cache.transfers.clone().try_acquire_owned().unwrap();
+        let mut call = Box::pin(read(&cache, [1; 32], SIZE as u64, 0..1, permit));
+        poll_fn(|cx| {
+            assert!(call.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(cache.transfers.available_permits() as u32, transfers - 1);
+        assert_eq!(cache.slots.available_permits() as u32, storage - 1);
+        drop(call);
+        release.send(()).unwrap();
+        timeout(DEADLINE, blocker).await.unwrap().unwrap();
+
+        // A verification job that runs must wait for the store lock. Both
+        // admissions must recover while it is still exclusively held.
+        timeout(Duration::from_secs(3), async {
+            let _transfers = cache.transfers.acquire_many(transfers).await.unwrap();
+            let _storage = cache.slots.acquire_many(storage).await.unwrap();
+        })
+        .await
+        .is_ok()
+    });
+    drop(store_lock);
+    assert!(
+        recovered,
+        "cancelled verification waited for the store lock"
+    );
+}
+
+#[test]
+fn expired_chunk_skips_queued_work_and_dropped_running_chunk_stays_charged() {
+    runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let running_pool = Arc::new(tokio::sync::Semaphore::new(1));
+            let queued_pool = Arc::new(tokio::sync::Semaphore::new(1));
+            let running = Arc::new(running_pool.clone().try_acquire_owned().unwrap());
+            let queued = Arc::new(queued_pool.clone().try_acquire_owned().unwrap());
+            let (started, ready) = oneshot::channel();
+            let (release, gate) = mpsc::channel();
+            let running_charge = Arc::clone(&running);
+            let worker = tokio::task::spawn_blocking(move || {
+                let _transfer = running_charge;
+                started.send(()).unwrap();
+                gate.recv_timeout(DEADLINE).unwrap();
+                Err(io::Error::other("running fixture finished"))
+            });
+            let running_frames = Frames {
+                state: State::Pending(worker),
+                data: Bytes::new(),
+                permit: running,
+            };
+            timeout(DEADLINE, ready).await.unwrap().unwrap();
+
+            let (started, late_start) = oneshot::channel();
+            let queued_charge = Arc::clone(&queued);
+            let worker = tokio::task::spawn_blocking(move || {
+                let _transfer = queued_charge;
+                started.send(()).unwrap();
+                Err(io::Error::other("queued fixture ran"))
+            });
+            let queued_frames = Frames {
+                state: State::Pending(worker),
+                data: Bytes::new(),
+                permit: Arc::clone(&queued),
+            };
+            let mut body = timed(Box::pin(queued_frames), queued, tokio::time::Instant::now());
+            let error = timeout(DEADLINE, body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.code(), Code::DeadlineExceeded);
+            drop(running_frames);
+            assert_eq!(running_pool.available_permits(), 0);
+
+            release.send(()).unwrap();
+            let _running = timeout(DEADLINE, running_pool.acquire())
+                .await
+                .unwrap()
+                .unwrap();
+            let _queued = timeout(DEADLINE, queued_pool.acquire())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                timeout(DEADLINE, late_start).await.unwrap().is_err(),
+                "queued chunk started after its response expired"
+            );
+        });
+}
+
+#[test]
 fn cancelled_read_body_holds_transfer_permit_while_a_chunk_job_is_pending() {
     let dir = Dir::new();
     let key = zero_digest().into();
