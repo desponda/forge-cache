@@ -226,6 +226,80 @@ fn assert_copies(job: &CopyJob, present: &[&Blob], missing: &[&Blob]) {
     }
 }
 
+#[test]
+fn page_plan_copies_partial_targets_and_stops_at_each_budget() {
+    let dirs = targets();
+    let mut job = job(&dirs, 0);
+    let [complete, partial, _] = moving(&job);
+    for (index, target) in job.targets.iter_mut().enumerate() {
+        target.put(complete.key, &complete.data).unwrap();
+        if index < 2 {
+            target.put(partial.key, &partial.data).unwrap();
+        }
+    }
+    let size = partial.data.len() as u64;
+    let malformed = Entry {
+        size: 0,
+        ..partial.entry()
+    };
+    let entries = [complete.entry(), partial.entry(), malformed];
+    for (remaining, bytes) in [(1, 0), (8, COPY_BYTE_LIMIT - size + 1)] {
+        job.remaining = remaining;
+        job.bytes = bytes;
+        let plan = job.plan_page(0, None, &entries);
+        assert_eq!(plan.copies, [(partial.key, size)]);
+        assert_eq!(plan.end.unwrap(), Some(partial.key));
+    }
+
+    // Presence has to match the length even when every target has the key.
+    let wrong_size = Entry {
+        size: complete.data.len() as u64 + 1,
+        ..complete.entry()
+    };
+    let plan = job.plan_page(0, None, std::slice::from_ref(&wrong_size));
+    assert_eq!(plan.copies, [(complete.key, wrong_size.size)]);
+    assert_eq!(plan.end.unwrap(), Some(complete.key));
+}
+
+#[tokio::test]
+async fn earlier_remote_failure_takes_precedence_over_later_invalid_entry() {
+    let dirs = targets();
+    let mut job = job(&dirs, 0);
+    let [copied, unavailable, later] = moving(&job);
+    let peer = Peer::start(
+        ListResponse {
+            entries: vec![
+                copied.entry(),
+                unavailable.entry(),
+                Entry {
+                    size: 0,
+                    ..later.entry()
+                },
+            ],
+            more: false,
+        },
+        [
+            (copied.name(), Ok(copied.data.clone())),
+            (
+                unavailable.name(),
+                Err(Status::unavailable("source read unavailable")),
+            ),
+        ],
+        MEMBER,
+    )
+    .await;
+    assert!(matches!(
+        copy(&mut job, &peer, None, true).await.unwrap(),
+        Source::Deferred
+    ));
+    assert_copies(&job, &[&copied], &[&unavailable, &later]);
+    assert_eq!(
+        (job.pages, job.remaining, job.bytes),
+        (1, 7, copied.data.len() as u64)
+    );
+    peer.assert_trace(vec![vec![]], vec![copied.name(), unavailable.name()]);
+}
+
 #[tokio::test]
 async fn deferred_read_on_page_1024_flushes_and_restarts_at_the_next_member() {
     let dirs = targets();

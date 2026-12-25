@@ -182,11 +182,7 @@ pub async fn lane(
     let mut samples = Vec::new();
     let mut clock = interval(Duration::from_millis(if writes { 80 } else { 10 }));
     clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let limit = if writes {
-        fixture.fresh[group].len()
-    } else {
-        6144
-    };
+    let limit = if writes { fixture.write_limit } else { 6144 };
     loop {
         tokio::select! {
             biased;

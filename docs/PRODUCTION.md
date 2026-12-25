@@ -6,6 +6,12 @@ The [static cluster experiment](decisions/0007-sharded-mirrors.md) checks proces
 
 ## Data contract
 
+Measure [successful refills](REFILL_COST.md), [capacity refusals](REFUSAL_COST.md) and [mixed churn](RETENTION_COST.md) separately. Require identical admission outcomes and exact surviving data after reopen. A committed eviction can survive an interrupted refill.
+
+For a [resumed growth pass](GROWTH_RESUME.md), verify saved cursor use and foreground progress during actual copy windows. Audit every destination before publication. Measure the full interruption through the first verified routed read. Test fresh writes to moving and stationary buckets.
+
+During [mixed restart trials](READWIDTH_RESTART.md), require verified read and write progress during startup, reconcile durable copies after drain and report refusals alongside latency. Keep parallel mode opt-in pending persistent-volume and multi-host evidence.
+
 With [owner-local checks](decisions/0011-owner-verification.md#automatic-repair), enable owners before the authority and reverse the order for rollback. Monitor pending age during the transition. A missing verifier can delay completion even after a successful write. Compare owner CPU, device reads and foreground latency alongside [repair traffic](REPAIR_COST.md).
 
 Exercise [foreground repair](REJOIN_PRESSURE.md) with two and three occupied router slots. Record transfer deferrals, oldest pending age, write p99, verified throughput, outstanding bytes and physical device writes while owners rejoin. A finite run draining after traffic stops cannot establish a sustained recovery rate.

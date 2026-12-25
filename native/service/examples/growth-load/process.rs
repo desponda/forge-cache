@@ -20,6 +20,11 @@ pub struct Process {
 }
 
 impl Process {
+    #[allow(dead_code)] // Used by the prefill window observer.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn start(command: &mut Command, root: &Path) -> io::Result<Self> {
         let mut child = command
             .current_dir(root)
@@ -45,9 +50,13 @@ impl Process {
 
     pub fn poll(&mut self) -> io::Result<Option<ExitStatus>> {
         let status = self.child.try_wait()?;
-        drain(&mut self.stdout, &mut self.out)?;
-        drain(&mut self.stderr, &mut self.err)?;
+        self.drain_output()?;
         Ok(status)
+    }
+
+    pub fn drain_output(&mut self) -> io::Result<()> {
+        drain(&mut self.stdout, &mut self.out)?;
+        drain(&mut self.stderr, &mut self.err)
     }
 
     pub async fn ready(&mut self, requested: u16) -> io::Result<u16> {
@@ -72,6 +81,13 @@ impl Process {
             }
             tokio::time::sleep(POLL).await;
         }
+    }
+
+    #[allow(dead_code)] // Used by the prefill window observer.
+    pub fn resumed(&self) -> bool {
+        self.err
+            .split(|b| *b == b'\n')
+            .any(|line| line == b"prefill resumed from checkpoint")
     }
 
     pub fn report(&self, status: ExitStatus) -> io::Result<&str> {

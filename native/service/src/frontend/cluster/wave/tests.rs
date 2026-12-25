@@ -174,7 +174,7 @@ async fn presence_wait_is_bounded_and_cancellation_leaves_no_slot_reserved() {
     use tokio::time::{Duration, Instant};
     let pool = Arc::new(Semaphore::new(1));
     let held = pool.clone().try_acquire_owned().unwrap();
-    let kind = WaveKind::AdmittedLookup(Instant::now() + Duration::from_secs(5));
+    let kind = WaveKind::AdmittedUnary(Instant::now() + Duration::from_secs(5));
     {
         let pending = kind.reserve(&pool, "busy");
         tokio::pin!(pending);
@@ -184,7 +184,7 @@ async fn presence_wait_is_bounded_and_cancellation_leaves_no_slot_reserved() {
             () = tokio::task::yield_now() => {}
         }
     }
-    let expired = WaveKind::AdmittedLookup(Instant::now());
+    let expired = WaveKind::AdmittedUnary(Instant::now());
     let error = expired.reserve(&pool, "busy").await.unwrap_err();
     assert_eq!(error.code(), Code::ResourceExhausted);
     drop(held);
