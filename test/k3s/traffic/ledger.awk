@@ -185,7 +185,7 @@ END {
     }
     if (mode != "final" || !summary || next_event)
         bad("missing successful final summary")
-    print begins "," acknowledged "," down_ack "," uncertain
+    printf "%d,%d,%d,%d\n", begins, acknowledged, down_ack, uncertain
     for (item = first; item < first + begins; item++)
         if (item in ack)
             print item "," ack[item]

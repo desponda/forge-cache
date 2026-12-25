@@ -73,6 +73,45 @@ line() { awk -v event="$1" -v item="$2" '$0 ~ event && $0 ~ ("\"index\":" item "
 check final "$fence" "$scratch/full" >"$scratch/actual"
 cmp "$scratch/expected" "$scratch/actual"
 
+# A clean run still needs a numeric fourth column. With 17 receipts the
+# final audit must cover both batches, including the last single receipt.
+time=0
+{
+    event ready ',"first_write":1024,"max_writes":128,"port":19000,"seed_objects":32'
+    write_and_read 1024 ok
+    all_ack_fence=$time
+    item=1025
+    while [ "$item" -le 1040 ]; do
+        write_and_read "$item" ok
+        item=$((item + 1))
+    done
+    event traffic_stopped ',"reason":"marker"'
+    attempt connect null ok audit
+    attempt audit_seed 0 ok audit
+    attempt audit_seed 16 ok audit
+    attempt audit_ack 1024 ok audit
+    final_audit_line=$((time + 1))
+    attempt audit_ack 1040 ok audit
+    event summary ',"passed":true,"stop":"marker","writes_acknowledged":17,"writes_attempted":17,"writes_read_back_in_traffic":17,"writes_unacknowledged":0,"writes_verified_in_final_audit":17'
+} >"$scratch/all-ack"
+{
+    printf '17,17,16,0\n'
+    item=1024
+    while [ "$item" -le 1040 ]; do
+        printf '%s,%064d\n' "$item" "$item"
+        item=$((item + 1))
+    done
+} >"$scratch/all-ack.expected"
+check final "$all_ack_fence" "$scratch/all-ack" >"$scratch/actual"
+cmp "$scratch/all-ack.expected" "$scratch/actual"
+
+sed "${final_audit_line}d" "$scratch/all-ack" >"$scratch/no-final-audit-batch"
+reject final "$all_ack_fence" "$scratch/no-final-audit-batch"
+sed "${final_audit_line}s/1040/1039/" "$scratch/all-ack" >"$scratch/wrong-final-audit-index"
+reject final "$all_ack_fence" "$scratch/wrong-final-audit-index"
+sed 's/"writes_unacknowledged":0/"writes_unacknowledged":1/' "$scratch/all-ack" >"$scratch/wrong-zero-count"
+reject final "$all_ack_fence" "$scratch/wrong-zero-count"
+
 readback_rpc=$(line '"op":"readback"' 1026)
 readback_event=$(line '"event":"readback"' 1026)
 write_rpc=$(line '"op":"write"' 1026)
