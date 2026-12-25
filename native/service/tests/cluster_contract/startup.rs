@@ -13,7 +13,10 @@ fn reject(root: &TestRoot, actions: &Path, groups: &[[u16; 3]], case: &str) -> S
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn first_enrollment_and_recovery_preserve_the_original_layout() {
-    let _case = CASE.lock().await;
+    run_case(enrollment()).await;
+}
+
+async fn enrollment() {
     let root = TestRoot::new().unwrap();
     let paths: [_; 6] = dirs(&root, "owner");
     let mut owners = paths

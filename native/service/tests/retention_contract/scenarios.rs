@@ -226,6 +226,19 @@ async fn a_read_through_one_frontend_protects_the_blob_from_the_other(share_read
 fn fenced_status(status: &Status) -> bool {
     match status.code() {
         Code::Unavailable | Code::DataLoss | Code::Cancelled => true,
+        // A fenced process can close the connection before the client
+        // finishes writing its HTTP/2 request. Require the actual I/O
+        // cause. A server-authored status with the same text is insufficient.
+        Code::Unknown if status.message() == "transport error" => {
+            let mut source = status.source();
+            while let Some(cause) = source {
+                if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+                    return io.kind() == std::io::ErrorKind::BrokenPipe;
+                }
+                source = cause.source();
+            }
+            false
+        }
         // tonic maps a remote RST_STREAM(NO_ERROR) to INTERNAL. Require its
         // transport cause rather than accepting an application INTERNAL.
         Code::Internal => {
@@ -244,6 +257,14 @@ fn fenced_status(status: &Status) -> bool {
 
 #[test]
 fn a_generic_internal_error_cannot_satisfy_the_fence_probe() {
+    let mut broken = Status::unknown("transport error");
+    assert!(!fenced_status(&broken));
+    broken.set_source(std::sync::Arc::new(std::io::Error::other("broken pipe")));
+    assert!(!fenced_status(&broken));
+    broken.set_source(std::sync::Arc::new(std::io::Error::from(
+        std::io::ErrorKind::BrokenPipe,
+    )));
+    assert!(fenced_status(&broken));
     assert!(!fenced_status(&Status::internal("storage failure")));
     assert!(!fenced_status(&Status::internal(
         "h2 protocol error: stream error received: not a result of an error"

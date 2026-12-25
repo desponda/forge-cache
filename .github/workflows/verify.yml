@@ -84,8 +84,6 @@ jobs:
           target/debug/examples/forge-verify native-health target/debug/forge-service
           target/debug/examples/forge-verify native-space target/debug/forge-service
           target/debug/examples/forge-verify native-cli target/debug/forge-service
-          node ../../scripts/native-cluster.mjs target/debug/forge-service
-          node ../../scripts/native-cluster.mjs target/debug/forge-service --closed-output
           cargo build --locked --example retention_bench
           node ../../scripts/retention-model.mjs target/debug/examples/retention_bench
           cargo build --locked --example writer_wait

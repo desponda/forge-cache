@@ -28,6 +28,7 @@ use std::{
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 use support::{Service, TestRoot};
@@ -40,6 +41,30 @@ const CLI: Duration = Duration::from_secs(30);
 const LOG: usize = 4096;
 // Limit the target to one process topology even with concurrent libtest workers.
 static CASE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static STOPPED: AtomicBool = AtomicBool::new(false);
+
+// libtest normally exits immediately on a signal, skipping child guards.
+// Keep the interrupt listeners active while queued as well as while serving.
+// The current case owns its children and reaps them on unwind.
+async fn run_case(scenario: impl Future<Output = ()>) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt()).unwrap();
+    let mut terminate = signal(SignalKind::terminate()).unwrap();
+    let work = async {
+        let _guard = CASE.lock().await;
+        assert!(!STOPPED.load(Ordering::SeqCst), "fixture interrupted");
+        scenario.await;
+        tokio::task::yield_now().await;
+    };
+    tokio::select! {
+        biased;
+        _ = interrupt.recv() => (),
+        _ = terminate.recv() => (),
+        () = work => return,
+    }
+    STOPPED.store(true, Ordering::SeqCst);
+    panic!("cluster fixture interrupted");
+}
 
 fn command(root: &TestRoot) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge-service"));

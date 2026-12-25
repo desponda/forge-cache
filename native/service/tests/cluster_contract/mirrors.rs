@@ -83,7 +83,10 @@ async fn assert_placement(owners: &[Option<Service>; 6], items: &[(&Blob, usize)
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn strict_clusters_distinguish_readable_from_fully_replicated() {
-    let _case = CASE.lock().await;
+    run_case(strict_cluster()).await;
+}
+
+async fn strict_cluster() {
     let root = TestRoot::new().unwrap();
     let paths: [_; 6] = dirs(&root, "owner");
     let mut owners = paths
@@ -394,7 +397,10 @@ async fn strict_clusters_distinguish_readable_from_fully_replicated() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_stream_status_requires_repair_debt_even_with_two_acks() {
-    let _case = CASE.lock().await;
+    run_case(two_ack_recovery()).await;
+}
+
+async fn two_ack_recovery() {
     let root = TestRoot::new().unwrap();
     let paths: [_; 3] = dirs(&root, "owner");
     let mut owners = paths
@@ -507,7 +513,10 @@ async fn counts(owners: &[Option<Service>; 3], name: &str) -> [u64; 3] {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mirror_reads_rotate_one_owner_per_request_and_preserve_corruption() {
-    let _case = CASE.lock().await;
+    run_case(rotation()).await;
+}
+
+async fn rotation() {
     let root = TestRoot::new().unwrap();
     let paths: [_; 3] = dirs(&root, "owner");
     let mut owners = paths.each_ref().map(|path| {

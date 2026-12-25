@@ -1,8 +1,8 @@
 use super::*;
 use crate::wire::build::bazel::remote::execution::v2::{ActionResult, Digest};
+use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use std::{
-    io::{ErrorKind, Read, Write},
-    os::{fd::OwnedFd, unix::net::UnixStream},
+    io::{ErrorKind, PipeWriter, Read, Write, pipe},
     process::{Child, Stdio},
     thread,
     time::Instant,
@@ -84,13 +84,24 @@ fn report_fields(report: &str) -> (usize, usize) {
 async fn prefill_with_reads(
     growth: &Growth<'_>,
     budget: u32,
+    resumed: bool,
     client: &Client,
     stable: &[&Blob],
     key: &Digest,
     expected: &ActionResult,
 ) -> (usize, usize) {
     let mut cmd = growth.prefill(budget, &growth.targets);
-    let mutation = tokio::task::spawn_blocking(move || success(output(&mut cmd)));
+    let mutation = tokio::task::spawn_blocking(move || {
+        let report = output(&mut cmd);
+        assert!(report.status.success(), "{report:?}");
+        let diagnostic = if resumed {
+            "prefill resumed from checkpoint\n"
+        } else {
+            ""
+        };
+        assert_eq!(report.stderr, diagnostic.as_bytes(), "{report:?}");
+        String::from_utf8(report.stdout).unwrap()
+    });
     client.read(stable, &[Code::Ok; 4]).await;
     assert_eq!(&client.action(key).await.unwrap(), expected);
     report_fields(&mutation.await.unwrap())
@@ -180,14 +191,15 @@ async fn exercise(prefilled: bool, closed_report: bool) {
     client.missing(seeded, absent).await;
 
     if prefilled {
-        let (copied, bytes) = prefill_with_reads(&growth, 1, &client, stable, &key, &result).await;
+        let (copied, bytes) =
+            prefill_with_reads(&growth, 1, false, &client, stable, &key, &result).await;
         assert_eq!(copied, 1);
         assert!([3, 4, 5, 7].contains(&bytes));
         let (copied, remaining) =
-            prefill_with_reads(&growth, 8, &client, stable, &key, &result).await;
+            prefill_with_reads(&growth, 8, true, &client, stable, &key, &result).await;
         assert_eq!((copied, bytes + remaining), (3, 19));
         assert_eq!(
-            prefill_with_reads(&growth, 8, &client, stable, &key, &result).await,
+            prefill_with_reads(&growth, 8, false, &client, stable, &key, &result).await,
             (0, 0)
         );
         client.put(&[&late]).await;
@@ -268,7 +280,7 @@ async fn exercise(prefilled: bool, closed_report: bool) {
         .cloned()
         .collect();
     if closed_report {
-        blocked_report(transfer, &growth, &owner_paths, ports[0][0], 2, operation);
+        blocked_report(transfer, &growth, &owner_paths, ports[0][0], 2, operation).await;
         broken_report(growth.inspect());
         broken_report(growth.plan());
     } else {
@@ -371,7 +383,8 @@ async fn exercise(prefilled: bool, closed_report: bool) {
                     owner_ports[index],
                     generation,
                     "rebuild",
-                );
+                )
+                .await;
             } else {
                 let count = if index == 0 { 2 } else { 6 };
                 assert_eq!(
@@ -416,9 +429,9 @@ impl Drop for ChildGuard {
     }
 }
 
-fn spawn_report(mut cmd: Command, writer: UnixStream) -> ChildGuard {
+fn spawn_report(mut cmd: Command, writer: PipeWriter) -> ChildGuard {
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::from(OwnedFd::from(writer)))
+        .stdout(Stdio::from(writer))
         .stderr(Stdio::piped());
     ChildGuard(cmd.spawn().expect("start isolated report producer"))
 }
@@ -458,7 +471,7 @@ fn assert_report_failure(mut child: ChildGuard, expected: Option<(&str, u64)>) {
 }
 
 fn broken_report(cmd: Command) {
-    let (mut writer, reader) = UnixStream::pair().unwrap();
+    let (reader, mut writer) = pipe().unwrap();
     drop(reader);
     // Verify that the inherited descriptor really is disconnected.
     assert_eq!(
@@ -468,8 +481,9 @@ fn broken_report(cmd: Command) {
     assert_report_failure(spawn_report(cmd, writer), None);
 }
 
-fn fill(writer: &mut UnixStream) {
-    writer.set_nonblocking(true).unwrap();
+fn fill(writer: &mut PipeWriter) {
+    let flags = fcntl_getfl(&*writer).unwrap();
+    fcntl_setfl(&*writer, flags | OFlags::NONBLOCK).unwrap();
     let block = [0; 4096];
     for bytes in [block.as_slice(), &block[..1]] {
         let mut filled = 0;
@@ -481,10 +495,10 @@ fn fill(writer: &mut UnixStream) {
             assert!(filled < 4 << 20, "report socket did not fill");
         }
     }
-    writer.set_nonblocking(false).unwrap();
+    fcntl_setfl(&*writer, flags).unwrap();
 }
 
-fn blocked_report(
+async fn blocked_report(
     cmd: Command,
     growth: &Growth<'_>,
     paths: &[PathBuf],
@@ -492,15 +506,34 @@ fn blocked_report(
     generation: u64,
     operation: &str,
 ) {
-    let (mut writer, reader) = UnixStream::pair().unwrap();
+    let (reader, mut writer) = pipe().unwrap();
     fill(&mut writer);
+    let receipt = growth.actions.join("members.v1");
+    let previous = std::fs::read(&receipt).unwrap();
     let mut child = spawn_report(cmd, writer);
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
-        assert!(
-            child.0.try_wait().unwrap().is_none(),
-            "{operation} exited before the lock probe"
-        );
+        if let Some(status) = child.0.try_wait().unwrap() {
+            let mut errors = String::new();
+            child
+                .0
+                .stderr
+                .take()
+                .unwrap()
+                .take(LOG as u64)
+                .read_to_string(&mut errors)
+                .unwrap();
+            panic!("{operation} exited before the lock probe: {status}, {errors}");
+        }
+        // Preview takes the same exclusive locks. Starting it before the
+        // maintenance process has acquired them can abort the real command.
+        // Observe the atomic rename first, then demand an exact generation
+        // and every lock while the report pipe is still blocked.
+        if std::fs::read(&receipt).unwrap() == previous {
+            assert!(Instant::now() < deadline, "{operation} did not publish");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            continue;
+        }
         let mut probe = command(growth.root);
         probe
             .args(["reclaim", "preview"])
@@ -536,7 +569,7 @@ fn blocked_report(
             Instant::now() < deadline,
             "lock probe failed during report: {stderr}"
         );
-        thread::sleep(Duration::from_millis(20));
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
         child.0.try_wait().unwrap().is_none(),
@@ -548,14 +581,18 @@ fn blocked_report(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopped_growth_and_prefill_keep_the_fixed_placement_contract() {
-    let _case = CASE.lock().await;
-    exercise(false, false).await;
-    exercise(true, false).await;
+    run_case(async {
+        exercise(false, false).await;
+        exercise(true, false).await;
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closed_reports_release_locks_and_keep_published_generations() {
-    let _case = CASE.lock().await;
-    exercise(false, true).await;
-    exercise(true, true).await;
+    run_case(async {
+        exercise(false, true).await;
+        exercise(true, true).await;
+    })
+    .await;
 }
