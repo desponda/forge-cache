@@ -42,7 +42,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Client =
     content_addressable_storage_client::ContentAddressableStorageClient<tonic::transport::Channel>;
 
-const USAGE: &str = "guest-load seed|verify PORT FIRST COUNT (PORT 1..=65535, COUNT 1..=1048576)\n       guest-load audit PORT FIRST COUNT GROUP GROUPS (zero-based GROUP, GROUPS 1, 2 or 4)\n       guest-load audit-append PORT FIRST COUNT GROUP WEIGHT (GROUP 0 or 1, WEIGHT 1..=256)\n       guest-load scale seed|verify PORT FIRST COUNT CLIENTS (1..=4)\n       guest-load headroom --help\n       guest-load route --help";
+const USAGE: &str = "guest-load seed|verify PORT FIRST COUNT (PORT 1..=65535, COUNT 1..=1048576)\n       guest-load audit PORT FIRST COUNT GROUP GROUPS (zero-based GROUP, GROUPS 1, 2 or 4)\n       guest-load audit-append PORT FIRST COUNT GROUP WEIGHT (GROUP 0 or 1, WEIGHT 1..=256)\n       guest-load verify-moved PORT\n       guest-load scale seed|verify PORT FIRST COUNT CLIENTS (1..=4)\n       guest-load headroom --help\n       guest-load route --help";
 const BLOB_BYTES: usize = 128 * 1024;
 const BATCH_ITEMS: usize = 16;
 const MAX_COUNT: u64 = 1 << 20;
@@ -461,6 +461,8 @@ async fn main() -> std::process::ExitCode {
         scale::run(tail).await
     } else if let ["headroom", tail @ ..] = args.as_slice() {
         scale::run_headroom(tail, source.next().is_some()).await
+    } else if let ["verify-moved", tail @ ..] = args.as_slice() {
+        audit_append::run_moved(tail).await
     } else if let ["route", tail @ ..] = args.as_slice() {
         routing::run(tail, source.next().is_some()).await
     } else {
