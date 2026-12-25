@@ -31,13 +31,32 @@ pub(super) async fn persistent_outage(order: [usize; 3]) {
     assert_ne!(first.ready.address, second.ready.address);
     let refused_before = calls[2].refusals.load(Relaxed);
     ledger.revision.store(2, Relaxed);
-    for _ in 0..SWEEPS {
-        for gate in pair(&mut gates).await {
+    let mut held = pair(&mut gates).await;
+    let mut first_pass = None;
+    for sweep in 1..=SWEEPS {
+        for gate in held {
             gate.send(()).expect("live repair worker");
         }
+        // Neither router can start the next pass until both counters have
+        // been sampled. A late healthy read cannot hide under the total cap.
+        held = pair(&mut gates).await;
+        assert_eq!(calls[2].refusals.load(Relaxed) - refused_before, 2 * sweep);
+        let healthy = [0, 1].map(|i| {
+            let owner = &calls[i];
+            [
+                owner.reads.load(Relaxed),
+                owner.completed_reads.load(Relaxed),
+                owner.bytes.load(Relaxed),
+                owner.probes.load(Relaxed),
+            ]
+        });
+        assert_eq!(
+            *first_pass.get_or_insert(healthy),
+            healthy,
+            "order {order:?}, sweep {sweep} repeated healthy owner work"
+        );
+        assert!(held.iter().all(|gate| !gate.is_closed()));
     }
-    // A new scan from each router witnesses completion of the prior pass.
-    let next = pair(&mut gates).await;
     let cutoff = order.iter().position(|&owner| owner == 2).unwrap();
     for (slot, owner) in order.into_iter().enumerate() {
         let call = &calls[owner];
@@ -69,7 +88,7 @@ pub(super) async fn persistent_outage(order: [usize; 3]) {
         0,
         "unexpected retirement or metadata I/O"
     );
-    drop(next);
+    drop(held);
     stop(&mut first);
     stop(&mut second);
     tasks.shutdown().await;

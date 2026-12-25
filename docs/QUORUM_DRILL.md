@@ -34,7 +34,7 @@ forge=native/service/target/debug/forge-service
 probe=native/service/target/debug/examples/quorum-probe
 ```
 
-Set `ETCD` and `ETCDCTL` to the supplied executable paths. For the
+Set `ETCD` and `ETCDCTL` to absolute paths for the supplied executables. For the
 router replacement, metadata majority and minority, and single-owner
 outage checks, use the default invocation.
 
@@ -312,9 +312,12 @@ The [Linux test filters](VERIFICATION.md#quorum-router-metrics-and-repair-retrie
 exercise two real routers with scripted loopback catalog and owner peers.
 The repair meter uses one 64 KiB object and releases three sweeps per
 router. It holds the next page request from each router while counting
-the completed attempts. Each case allows at most four healthy owner
-payloads and 262,144 payload bytes across both routers. It requires an
-actual transport refusal, zero repair writes, and no ticket retirement.
+the completed attempts. The current fixture records reads, complete
+payloads, bytes and probes on both healthy owners after every sweep and
+requires no increase after the first. It also requires two scripted gRPC
+`Unavailable` replies per sweep over live connections, zero repair writes
+and no ticket retirement. A disconnect partway through streaming is a
+separate failure case.
 
 | `catalog_presence` test filter | Baseline `2d2c162` | Candidate `9de4a03` |
 | --- | --- | --- |

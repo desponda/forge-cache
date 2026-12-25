@@ -206,7 +206,12 @@ Prometheus counters. Use the loopback address after `inventory=` on the
 startup line for `GET /metrics`. The default leaves the listener and
 counter bank disabled and prints just the gRPC address. The endpoint uses
 the same [HTTP limits and loopback request checks](MIRROR_METRICS.md) as
-the local mirror listener. It allows four simultaneous connections,
+the local mirror listener. Keep the variable scoped to the serving
+process. Commands such as `quorum-status` reject it even at zero. Plan a
+port disjoint from current and future owner and voter ports. A later route
+that overlaps the local listener will be rejected by that router.
+
+The listener allows four simultaneous connections,
 an 8 KiB HTTP buffer, a 16 KiB report and five seconds per connection.
 The router serves no inventory APIs on this listener.
 

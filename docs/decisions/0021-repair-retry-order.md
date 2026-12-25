@@ -66,6 +66,12 @@ All three candidate slot cases passed. The positive run prints pass
 results without exact byte deltas for the middle and last slots.
 [Repeated outage assertions](../../native/service/tests/catalog_presence/repair_meter_slots.rs)
 
+A follow-up run held the next scan on both routers after *each* sweep.
+All three positions had exactly two scripted `Unavailable` responses per
+sweep. Healthy read attempts, completed reads, payload bytes and probes
+did not increase after the first sweep. This measures retry behavior
+with live gRPC connections. It leaves partial connection loss open.
+
 The same run passed the middle- and last-slot rejoin cases. Each uses
 one router, three transient refusals and the original endpoint and pin
 returning with a definite miss. An independent ledger accepts
