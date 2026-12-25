@@ -76,7 +76,7 @@ The [guest scale sweep](GUEST_SCALE.md#read-results-and-bridge-drops) recorded 2
 
 [Verified range reads](decisions/0010-verified-ranges.md) reduce warm payload work while retaining independent owner and router checks. Measure cold and warm reads during replica rotation, concurrent pressure, retries and sustained churn on persistent volumes.
 
-Rust fixtures exercise process loss, inventory deadlines, stalled replicas and the direct-owner and frontend wire contracts. [Native protocol fixture parity](WIRE_CONTRACT.md#native-protocol-fixture-parity) Linux CI also runs the weighted-growth evidence tests, image contract mocks and service dependency guard. The [tooling inventory](TOOLING.md) tracks remaining external clients. Establish matching Bazel replay evidence for single-owner and clustered scenarios before retiring existing checks.
+Rust fixtures exercise process loss, inventory deadlines, stalled replicas and the [direct-owner and frontend wire contracts](WIRE_CONTRACT.md#native-protocol-fixture-parity). The [Rust Bazel replay](VERIFICATION.md#parallel-bazel-action-reuse) passed all five scenarios with real Bazel on a single ARM64 Linux guest. The [tooling inventory](TOOLING.md) tracks the active verification commands and their dependencies.
 
 [Shared fills](RAM_LOAD.md) reduced duplicate owner calls and [early fallback](READ_FALLBACK.md) reduced the wait on a stopped primary in local trials. Next measure sustained foreground contention and concurrent cancellations on persistent volumes.
 
@@ -88,7 +88,7 @@ The [outage matrix](MATRIX.md) now covers multiple simultaneous failures across 
 
 SIGTERM initiates bounded gRPC draining. Next verify actual image startup and pod termination during persistent-volume recovery. The [operations guide](OPERATIONS.md) includes maintenance and rollback checks.
 
-[Workload measurements](CLUSTER_LOAD.md) expose cold-scan pollution. Test [second-hit admission](RAM_ADMISSION.md) with larger working sets and persistent media. Exercise [weighted Bazel growth](BAZEL_GROWTH.md) through a storage restart.
+[Workload measurements](CLUSTER_LOAD.md) expose cold-scan pollution. Test [second-hit admission](RAM_ADMISSION.md) with larger working sets and persistent media. The [weighted Bazel growth replay](BAZEL_GROWTH.md) observes the two repaired CAS entries after the owner restarts. Full payload verification directly on the returning owner requires a separate check.
 
 The [stall fixture](VERIFICATION.md#stalled-owner) exercises a connected but paused owner. Measure the initial five-second timeout and repair queue growth under sustained degraded traffic before shortening deadlines.
 

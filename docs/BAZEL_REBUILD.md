@@ -35,8 +35,6 @@ cargo test --offline --locked --manifest-path native/service/Cargo.toml --exampl
 ```
 
 The offline suite uses disposable child processes and synthetic build,
-placement and health evidence. The historical Python replay
-(`test/bazel/rebuild.py` in checkout `7372f1d`) and the Rust replay both
-cover single-host recovery of a small, known corpus. Rebuild duration and
-recovery after power loss, multi-host loss or loss of the action store
-require separate trials.
+placement and health evidence. The live replay covers single-host recovery
+of a small, known corpus. Rebuild duration and recovery after power loss,
+multi-host loss or loss of the action store require separate trials.

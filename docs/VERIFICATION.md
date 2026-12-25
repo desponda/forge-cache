@@ -285,10 +285,15 @@ native/service/target/release/examples/bazel-evidence run \
 Pass `--jobs=1` for the serialized control. The default uses three jobs.
 The fixture starts a fresh server, ignores Bazel configuration files, uses
 a new output base for every build, and requests all output bytes through
-the remote cache. The historical Python replay remains in checkout
-`7372f1d`.
+the remote cache.
 
 The test checks execution logs and output bytes for three bundles. Two share an input. A separate output group adds three byte-count files. Expect zero of three remote hits cold, three of three warm, three of six on first requesting the group and six of six on repetition. Editing a leaf permits four of six hits. Editing the shared input permits two of six. A successful Bazel exit alone can hide failed uploads. Check the per-action results.
+
+An ARM64 Linux guest run with Bazel 7.6.1 passed the single-owner, strict
+cluster, rolling restart, weighted growth and mirror replacement scenarios.
+The restarted and replacement-only warm builds each returned six exact
+remote hits per build. This run used synthetic inputs and loopback services
+on one physical host. Repeat all five with the [live replay commands](../native/service/examples/bazel-evidence/README.md#live-replay).
 
 ## Native process loss
 
@@ -1198,7 +1203,7 @@ Linux CI includes the [transport pressure](TRANSPORT_PRESSURE.md) and
 [telemetry](TELEMETRY_TESTS.md) targets in the default service tests.
 The earlier Node clients remain available in Git history.
 
-Linux CI runs the [weighted-growth evidence tests](../native/service/examples/bazel-evidence/GROWTH.md), the [image contract mocks](../native/service/examples/image-contract/README.md), and the [dependency graph guard](../native/service/examples/dependency-check/README.md). The live Bazel growth replay and existing image checks continue to run. The Ubuntu job allows 25 minutes after the 10-minute limit cut off the Bazel replay. The Windows job retains 10 minutes.
+Linux CI runs the [Bazel evidence tests](../native/service/examples/bazel-evidence/README.md#offline-tests), the [image contract mocks](../native/service/examples/image-contract/README.md), and the [dependency graph guard](../native/service/examples/dependency-check/README.md).
 
 ## Retention fence transport race
 

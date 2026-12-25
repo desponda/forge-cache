@@ -42,8 +42,13 @@ from the repository root. Pass the path to the pinned Bazel binary as
 
 ```sh
 cargo build --offline --locked --manifest-path native/service/Cargo.toml --bin forge-service --example bazel-evidence
-native/service/target/debug/examples/bazel-evidence run \
-  native/service/target/debug/forge-service "$BAZEL"
+replay=native/service/target/debug/examples/bazel-evidence
+service=native/service/target/debug/forge-service
+"$replay" run "$service" "$BAZEL"
+"$replay" run "$service" "$BAZEL" --cluster
+"$replay" run "$service" "$BAZEL" --rolling-restart
+"$replay" run "$service" "$BAZEL" --weighted-growth
+"$replay" run "$service" "$BAZEL" --rebuild
 ```
 
 Pass `--jobs=1` for the serialized control. Pass `--jobs=3` to select the
@@ -90,5 +95,9 @@ leave scratch files behind.
 These synthetic scenarios share a single physical host and small corpus. The
 weighted-growth inventory witness covers committed metadata for the edited
 outputs on the returning replica. Independent host loss, power loss and
-sustained recovery costs require separate trials. The earlier Python check,
-rebuild and unit fixtures are available in checkout `7372f1d`.
+sustained recovery costs require separate trials.
+
+The Rust runner embeds `test/bazel/BUILD.bazel` and `test/bazel/bundle.bzl`
+from the current checkout. The retired Python drivers and unit fixtures
+are preserved under `test/bazel` in checkout
+`7372f1daaf78336f9e97981c8e434ed71236370b`.
