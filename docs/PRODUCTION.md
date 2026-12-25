@@ -6,6 +6,8 @@ The [static cluster experiment](decisions/0007-sharded-mirrors.md) checks proces
 
 ## Data contract
 
+For a [resumed growth pass](GROWTH_RESUME.md), verify saved cursor use and foreground progress during actual copy windows. Audit every destination before publication. Measure the full interruption through the first verified routed read. Test fresh writes to moving and stationary buckets.
+
 During [mixed restart trials](READWIDTH_RESTART.md), require verified read and write progress during startup, reconcile durable copies after drain and report refusals alongside latency. Keep parallel mode opt-in pending persistent-volume and multi-host evidence.
 
 With [owner-local checks](decisions/0011-owner-verification.md#automatic-repair), enable owners before the authority and reverse the order for rollback. Monitor pending age during the transition. A missing verifier can delay completion even after a successful write. Compare owner CPU, device reads and foreground latency alongside [repair traffic](REPAIR_COST.md).

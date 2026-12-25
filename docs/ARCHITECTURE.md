@@ -25,6 +25,8 @@ A [streaming router](ROUTER_MEMORY.md) hashes the full cold response while retai
 
 [Cluster edges](EDGE.md) share the placement lock through shutdown. A same-UID local status socket confirms an enrolled authority at startup. Action RPCs carry a pin binding directory device and inode, port, base placement, generation and ordered membership. Edges default to three CAS acknowledgements. [Opt-in degraded edges](decisions/0012-edge-repair.md) synchronously record missing copies at the existing authority. No edge keeps its own ledger. A stopped authority prevents action service, degraded confirmations and new edge starts.
 
+Growth reuses [immutable presence views](decisions/0008-weighted-growth.md#reuse-immutable-metadata-views-during-growth) for the lifetime of stopped source scans and within individual live prefill pages. The destination verification pass still reads and verifies the payload.
+
 Live prefill and stopped growth share [CDC preparation](decisions/0008-weighted-growth.md#replica-preparation) across the three incoming stores. The input bytes stay immutable until all three writes finish. Every destination independently checks its existing payloads, capacity and durable commit.
 
 During stopped growth the [mandatory target scan](GROWTH_ACTIONS.md) verifies every destination payload once. The resulting immutable store references support exact size and digest lookups for moved dependencies without a second payload pass. All three indexes must agree. The result cannot survive a store reopen or another growth command.

@@ -1,5 +1,7 @@
 # Verification and benchmark protocol
 
+Run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --lib --bin forge-service --example growth-load --example growth-index-cost --test growth_outage --test growth_dependencies --test prefill_policy` on Linux. Check [stopped growth](GROWTH_INDEX_COST.md) and [live resumption](GROWTH_RESUME.md) with separate measurements.
+
 Run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test batch_fairness --test mixed_foreground --example readwidth-load` on Linux. Compare [owner restart traffic](READWIDTH_RESTART.md) under the same read fanout and record failed trials.
 
 Run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --test repair_verification --example repair-cost --example pressure-summary --example rejoin-load` on Linux. Compare [isolated repair](REPAIR_COST.md) and [paced writes](REJOIN_PRESSURE.md#verification-mode-under-load) separately. Check [paired trial summaries](PRESSURE_SUMMARY.md) against the original logs.
