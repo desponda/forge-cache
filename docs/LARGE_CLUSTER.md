@@ -133,13 +133,16 @@ writers on the data mount.
 The router has eight seconds per owner fetch within a 25-second read
 deadline. Its three serial upload replays share one 25-second
 post-staging deadline. Record timeout failures separately from
-out-of-space failures.
+out-of-space failures. Run each command from its pinned checkout with a
+fresh test image.
 
 ```sh
+# Healthy ceiling check at 06df6b88
 CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
-  --test large_cluster large_cluster_accepts_exactly_128_mib -- --ignored --exact
+  --test large_cluster large_cluster_accepts_exactly_128_mib -- --ignored --exact --test-threads=1
+# Owner-loss ceiling check at 21e2527c
 CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
-  --test large_cluster outage::exact_128_mib_read_recovers_from_owner_loss -- --ignored --exact
+  --test large_cluster outage::exact_128_mib_read_recovers_from_owner_loss -- --ignored --exact --test-threads=1
 ```
 
 The second command interrupts a real owner after the relay forwarded
@@ -163,6 +166,24 @@ four processes, scratch allowances alone total 1 GiB. Adding the
 ceiling fixture's three configured 256 MiB owner segment quotas
 gives 1,792 MiB before action storage, indexes and filesystem headroom.
 Use separate volumes or a larger data image for that experiment.
+
+### Observed ceiling checks
+
+Both exact 128 MiB checks passed and the guests exited zero. Each run
+used one ARM64 Linux 7.3.9-0-virt guest on the same physical host, with
+four vCPUs, 3 GiB configured RAM and a fresh 768 MiB ext4 data image
+mounted `noatime`. The kernel reported 2,979,816 KiB of memory and
+`df -h` showed `722.9M` available before each test. Both runs used the
+same service binary.
+
+The healthy check at `06df6b88` verified all three copies after strict
+restart. At `21e2527c` the test killed the selected owner after a partial
+relay response. The same request verified all 128 MiB from a survivor.
+With every owner down, a new large read failed before opening a stream
+while the 37-byte RAM hit succeeded. Strict reopen of the original
+selected owner restored a full verified 128 MiB read. These runs
+exercise process loss on one host and leave peak resource use, physical
+disk writes and power-loss recovery unmeasured.
 
 ### Isolate space pressure
 
