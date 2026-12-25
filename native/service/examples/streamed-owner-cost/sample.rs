@@ -10,7 +10,7 @@ use std::{
 };
 
 const FILE_LIMIT: u64 = 64 << 10;
-const IO: [&str; 7] = [
+pub(super) const IO: [&str; 7] = [
     "rchar",
     "wchar",
     "syscr",
@@ -75,7 +75,7 @@ impl Sample {
     }
 }
 
-fn bounded(path: &str) -> io::Result<String> {
+pub(super) fn bounded(path: &str) -> io::Result<String> {
     let mut text = String::new();
     File::open(path)?
         .take(FILE_LIMIT + 1)
@@ -110,7 +110,7 @@ fn kib(text: &str, name: &str) -> Result<u64> {
     Ok(value)
 }
 
-fn counters(text: &str) -> Result<[u64; IO.len()]> {
+pub(super) fn counters(text: &str) -> Result<[u64; IO.len()]> {
     let mut counters = [0; IO.len()];
     for (slot, key) in counters.iter_mut().zip(IO) {
         *slot = field(text, key)?.parse()?;
@@ -118,7 +118,10 @@ fn counters(text: &str) -> Result<[u64; IO.len()]> {
     Ok(counters)
 }
 
-fn delta(before: [u64; IO.len()], after: [u64; IO.len()]) -> Result<BTreeMap<&'static str, u64>> {
+pub(super) fn delta(
+    before: [u64; IO.len()],
+    after: [u64; IO.len()],
+) -> Result<BTreeMap<&'static str, u64>> {
     IO.into_iter()
         .zip(before.into_iter().zip(after))
         .map(|(name, (start, end))| {
