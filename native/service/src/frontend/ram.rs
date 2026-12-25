@@ -16,6 +16,8 @@ use tokio::{
 };
 use tonic::{Status, Streaming, codegen::BoxStream};
 
+mod inventory;
+
 const MAX_CAPACITY: u64 = 256 << 20;
 const MAX_OBJECT: u64 = 4 << 20;
 const SLOTS: usize = 4096;
@@ -102,6 +104,14 @@ struct Clock {
 }
 
 pub(super) struct Cache(Mutex<Clock>, bool);
+
+pub(super) struct ResidentPage {
+    pub rows: Vec<Key>,
+    pub more: bool,
+    pub resident_keys: usize,
+    pub resident_bytes: usize,
+    pub capacity: usize,
+}
 
 struct FillAttempt<'a>(Option<&'a Cache>);
 
