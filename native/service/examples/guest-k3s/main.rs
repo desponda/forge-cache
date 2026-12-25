@@ -15,7 +15,6 @@ mod json;
 mod traffic;
 mod verdict;
 
-#[cfg(test)]
 use json::MAX_JSON;
 const BLOB_BYTES: u64 = 128 << 10;
 const REPAIR_CAPACITY: u64 = 65_536;
