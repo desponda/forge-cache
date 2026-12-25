@@ -1,15 +1,23 @@
-//! Additional catalog repair meter cases for transport failure before the
-//! first or second source read. The parent fixture covers the last slot.
+//! Owner order, retry accounting and exact ticket retirement on rejoin.
 
 use super::*;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
 
-async fn unavailable_in_slot(order: [usize; 3]) {
+pub(super) async fn persistent_outage(order: [usize; 3]) {
     let root = TestRoot::new().unwrap();
     let mut tasks = JoinSet::new();
     let blob = Arc::new(Blob::new());
     let (ports, pins, calls) = owners(&blob, &mut tasks).await;
-    // Keep endpoint and pin paired. Only change the ordering stored in
-    // the bootstrap. Owner index 2 is the fixture's unavailable endpoint.
+    for owner in 0..2 {
+        verify_source(ports[owner], pins[owner], &blob).await;
+        assert_eq!(calls[owner].reads.load(Relaxed), 1);
+        assert_eq!(calls[owner].completed_reads.load(Relaxed), 1);
+        assert_eq!(calls[owner].bytes.load(Relaxed), SIZE);
+    }
+    // Move the pinned endpoint and its identity together.
     let (path, ledger, mut gates) = metadata(
         &root,
         &blob,
@@ -22,32 +30,44 @@ async fn unavailable_in_slot(order: [usize; 3]) {
     let mut second = start_router_with_policy(&root, &path, 2);
     assert_ne!(first.ready.address, second.ready.address);
     let refused_before = calls[2].refusals.load(Relaxed);
-    ledger.active.store(true, Relaxed);
+    ledger.revision.store(2, Relaxed);
     for _ in 0..SWEEPS {
         for gate in pair(&mut gates).await {
             gate.send(()).expect("live repair worker");
         }
     }
-    // A new scan from each router is a completion witness for its prior
-    // attempt, including any unexpected write or retirement.
+    // A new scan from each router witnesses completion of the prior pass.
     let next = pair(&mut gates).await;
-    let reads = calls.each_ref().map(|owner| owner.reads.load(Relaxed));
-    let bytes = calls.each_ref().map(|owner| owner.bytes.load(Relaxed));
-    let writes = calls.each_ref().map(|owner| owner.writes.load(Relaxed));
-    assert!(
-        calls[2].refusals.load(Relaxed) > refused_before,
-        "no destination refusal for placement order {order:?}"
-    );
-    assert_eq!(bytes[2], 0, "unavailable slot emitted payload");
-    assert_eq!(writes, [0; 3], "transport refusal was treated as absence");
+    let cutoff = order.iter().position(|&owner| owner == 2).unwrap();
+    for (slot, owner) in order.into_iter().enumerate() {
+        let call = &calls[owner];
+        assert_eq!(
+            call.writes.load(Relaxed),
+            0,
+            "unexpected upload to slot {slot}"
+        );
+        assert_eq!(call.write_bytes.load(Relaxed), 0);
+        if owner == 2 {
+            assert_eq!(call.refusals.load(Relaxed) - refused_before, 2 * SWEEPS);
+            assert_eq!(call.completed_reads.load(Relaxed), 0);
+            assert_eq!(call.bytes.load(Relaxed), 0);
+            continue;
+        }
+        let completed = call.completed_reads.load(Relaxed) - 1;
+        // Only the first pass from each router can reach an earlier
+        // healthy member. Later passes must go to the failed member first.
+        let cap = if slot < cutoff { 2 } else { 0 };
+        assert!(
+            completed <= cap,
+            "order {order:?}, slot {slot}: {completed} complete reads, expected at most {cap}"
+        );
+        assert_eq!(call.bytes.load(Relaxed) - SIZE, completed * SIZE);
+    }
+    assert_eq!(ledger.revision.load(Relaxed), 2);
     assert_eq!(
         ledger.unexpected.load(Relaxed),
         0,
-        "repair attempted retirement or unexpected metadata I/O"
-    );
-    assert!(
-        reads[0] + reads[1] <= MAX_READS && bytes[0] + bytes[1] <= MAX_READS * SIZE,
-        "placement order {order:?} exceeded healthy read budget: {reads:?}, {bytes:?}"
+        "unexpected retirement or metadata I/O"
     );
     drop(next);
     stop(&mut first);
@@ -57,10 +77,135 @@ async fn unavailable_in_slot(order: [usize; 3]) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unavailable_first_preserves_the_ticket_without_wasted_reads() {
-    unavailable_in_slot([2, 0, 1]).await;
+    persistent_outage([2, 0, 1]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unavailable_middle_preserves_the_ticket_without_wasted_reads() {
-    unavailable_in_slot([0, 2, 1]).await;
+    persistent_outage([0, 2, 1]).await;
+}
+
+async fn next(gates: &mut mpsc::Receiver<oneshot::Sender<()>>) -> oneshot::Sender<()> {
+    let gate = timeout(CALL, gates.recv())
+        .await
+        .expect("next repair scan deadline")
+        .expect("next repair scan");
+    assert!(!gate.is_closed(), "repair scan already timed out");
+    gate
+}
+
+async fn verify_credits(router: &Service) {
+    let address = router.ready.inventory.expect("repair metrics endpoint");
+    let response = timeout(CALL, async {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream
+            .write_all(
+                format!("GET /metrics HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = String::new();
+        stream
+            .take(16 << 10)
+            .read_to_string(&mut response)
+            .await
+            .unwrap();
+        response
+    })
+    .await
+    .expect("bounded repair metrics scrape");
+    assert!(response.len() < (16 << 10) && response.starts_with("HTTP/1.1 200 "));
+    for (metric, expected) in [("repair_failures", SWEEPS), ("repair_completions", 1)] {
+        let prefix = format!("forge_mirror_{metric}_total{{group=\"0\"}} ");
+        let actual: Vec<_> = response
+            .lines()
+            .filter_map(|line| line.strip_prefix(&prefix))
+            .collect();
+        assert_eq!(actual, [expected.to_string().as_str()], "{metric}");
+    }
+}
+
+async fn returns_in_slot(order: [usize; 3]) {
+    let root = TestRoot::new().unwrap();
+    let mut tasks = JoinSet::new();
+    let blob = Arc::new(Blob::new());
+    let (ports, pins, calls) = owners(&blob, &mut tasks).await;
+    let (path, ledger, mut gates) = metadata(
+        &root,
+        &blob,
+        order.map(|owner| ports[owner]),
+        order.map(|owner| pins[owner]),
+        &mut tasks,
+    )
+    .await;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
+    command
+        .env_clear()
+        .env("FORGE_MIRROR_ACKS", "2")
+        .env("FORGE_INVENTORY_PORT", "0")
+        .arg("quorum-router")
+        .arg(&path)
+        .arg("0");
+    let mut router = root
+        .start(command, START)
+        .expect("metrics-enabled repair router");
+    let refused_before = calls[2].refusals.load(Relaxed);
+    ledger.revision.store(2, Relaxed);
+    for _ in 0..SWEEPS {
+        next(&mut gates).await.send(()).expect("live repair worker");
+    }
+    let resume = next(&mut gates).await;
+    assert_eq!(calls[2].refusals.load(Relaxed) - refused_before, SWEEPS);
+    assert_eq!(ledger.revision.load(Relaxed), 2);
+    assert_eq!(ledger.unexpected.load(Relaxed), 0);
+    assert_eq!(
+        calls.each_ref().map(|owner| owner.writes.load(Relaxed)),
+        [0; 3]
+    );
+
+    let completed_before = calls
+        .each_ref()
+        .map(|owner| owner.completed_reads.load(Relaxed));
+    let bytes_before = calls.each_ref().map(|owner| owner.bytes.load(Relaxed));
+    assert!(
+        ledger
+            .recovery
+            .set(RecoveryWitness {
+                owners: calls.clone(),
+                completed_before
+            })
+            .is_ok()
+    );
+    calls[2].returned.store(true, Relaxed);
+    resume
+        .send(())
+        .expect("worker still waiting when owner returns");
+    timeout(CALL, ledger.polled_empty.notified())
+        .await
+        .expect("empty repair scan after exact retirement");
+    assert_eq!(ledger.revision.load(Relaxed), 3);
+    assert_eq!(ledger.unexpected.load(Relaxed), 0);
+    assert_eq!(
+        calls.each_ref().map(|owner| owner.writes.load(Relaxed)),
+        [0, 0, 1]
+    );
+    verify_credits(&router).await;
+    for (((call, before), port), pin) in calls.iter().zip(bytes_before).zip(ports).zip(pins) {
+        assert_eq!(call.bytes.load(Relaxed) - before, SIZE);
+        verify_source(port, pin, &blob).await;
+    }
+    stop(&mut router);
+    assert_eq!(ledger.unexpected.load(Relaxed), 0);
+    tasks.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returning_last_owner_is_revalidated_before_exact_retirement() {
+    returns_in_slot([0, 1, 2]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returning_middle_owner_is_revalidated_before_exact_retirement() {
+    returns_in_slot([0, 2, 1]).await;
 }

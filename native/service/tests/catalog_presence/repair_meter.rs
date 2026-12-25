@@ -1,11 +1,14 @@
-//! Bound the bytes read from healthy replicas while both routers see the same
-//! repair ticket and the last member keeps returning Unavailable.
+//! Meter payloads during repeated outages and verify the exact retirement
+//! transaction after a returning owner has been repaired.
 #[path = "repair_meter_slots.rs"]
 mod slots;
 
 use super::*;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-use tokio::sync::{mpsc, oneshot};
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed},
+};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tonic::{
     Streaming,
     metadata::{Ascii, MetadataValue},
@@ -31,9 +34,6 @@ const DEBT: &[u8] = b"/forge/v1/debt";
 const SIZE: usize = 64 << 10;
 const FRAME: usize = 16 << 10;
 const SWEEPS: usize = 3;
-// Allow one speculative two-source pass per router. No further payload is
-// justified while the same pinned destination continues refusing requests.
-const MAX_READS: usize = 4;
 
 struct Blob {
     bytes: Vec<u8>,
@@ -66,10 +66,15 @@ impl Blob {
 #[derive(Default)]
 struct Calls {
     reads: AtomicUsize,
+    completed_reads: AtomicUsize,
     bytes: AtomicUsize,
     probes: AtomicUsize,
     refusals: AtomicUsize,
+    misses: AtomicUsize,
     writes: AtomicUsize,
+    write_bytes: AtomicUsize,
+    returned: AtomicBool,
+    stored: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -89,11 +94,15 @@ impl Owner {
     }
 
     fn online(&self) -> Result<(), Status> {
-        if self.member == 2 {
+        if self.member == 2 && !self.calls.returned.load(Relaxed) {
             self.calls.refusals.fetch_add(1, Relaxed);
             return Err(Status::unavailable("third fixture owner is offline"));
         }
         Ok(())
+    }
+
+    fn has_blob(&self) -> bool {
+        self.member != 2 || self.calls.stored.load(Relaxed)
     }
 }
 
@@ -129,7 +138,9 @@ impl ContentAddressableStorage for Owner {
                 "unexpected fixture presence probe",
             ));
         }
-        Ok(Response::new(FindMissingBlobsResponse::default()))
+        Ok(Response::new(FindMissingBlobsResponse {
+            missing_blob_digests: if self.has_blob() { vec![] } else { digests },
+        }))
     }
 }
 
@@ -148,13 +159,21 @@ impl ByteStream for Owner {
         {
             return Err(Status::invalid_argument("expected whole fixture blob"));
         }
+        if !self.has_blob() {
+            self.calls.misses.fetch_add(1, Relaxed);
+            return Err(Status::not_found("returning fixture owner needs the blob"));
+        }
         let owner = self.clone();
-        let frames = (0..SIZE).step_by(FRAME).map(move |start| {
+        let frames = (0..=SIZE).step_by(FRAME).filter_map(move |start| {
+            if start == SIZE {
+                owner.calls.completed_reads.fetch_add(1, Relaxed);
+                return None;
+            }
             let data = &owner.blob.bytes[start..start + FRAME];
             owner.calls.bytes.fetch_add(data.len(), Relaxed);
-            Ok(ReadResponse {
+            Some(Ok(ReadResponse {
                 data: data.to_vec().into(),
-            })
+            }))
         });
         Ok(Response::new(Box::pin(tokio_stream::iter(frames))))
     }
@@ -173,6 +192,9 @@ impl ByteStream for Owner {
         if suffix != self.blob.name {
             return Err(Status::invalid_argument("unexpected fixture status probe"));
         }
+        if !self.has_blob() {
+            return Err(Status::not_found("returning fixture owner needs the blob"));
+        }
         Ok(Response::new(QueryWriteStatusResponse {
             committed_size: SIZE as i64,
             complete: true,
@@ -181,12 +203,42 @@ impl ByteStream for Owner {
 
     async fn write(
         &self,
-        _: Request<Streaming<WriteRequest>>,
+        request: Request<Streaming<WriteRequest>>,
     ) -> Result<Response<WriteResponse>, Status> {
         self.calls.writes.fetch_add(1, Relaxed);
-        Err(Status::failed_precondition(
-            "no fixture owner may receive a write",
-        ))
+        self.available(&request)?;
+        if self.has_blob() {
+            return Err(Status::failed_precondition(
+                "fixture owner already has the blob",
+            ));
+        }
+        let name = format!("uploads/repair/{}", self.blob.name);
+        let mut body = request.into_inner();
+        let mut received = 0;
+        let mut finished = false;
+        while let Some(frame) = body.message().await? {
+            let expected = &self.blob.bytes[received..];
+            if finished
+                || frame.write_offset != received as i64
+                || (frame.resource_name != name
+                    && (received == 0 || !frame.resource_name.is_empty()))
+                || frame.data.is_empty()
+                || !expected.starts_with(&frame.data)
+            {
+                return Err(Status::invalid_argument("unexpected repair upload frame"));
+            }
+            received += frame.data.len();
+            finished = frame.finish_write;
+        }
+        if !finished || received != SIZE || self.calls.stored.swap(true, Relaxed) {
+            return Err(Status::failed_precondition(
+                "incomplete or duplicate repair upload",
+            ));
+        }
+        self.calls.write_bytes.fetch_add(received, Relaxed);
+        Ok(Response::new(WriteResponse {
+            committed_size: received as i64,
+        }))
     }
 }
 
@@ -208,8 +260,50 @@ struct KeyRange {
     order: i32,
 }
 
-fn row(key: &[u8], value: Vec<u8>, created: i64, revision: i64) -> ReadReply {
-    ReadReply {
+#[derive(Clone, PartialEq, Message)]
+struct RepairReply {
+    #[prost(message, optional, tag = "1")]
+    range: Option<RangeReply>,
+    #[prost(message, optional, tag = "2")]
+    written: Option<Empty>,
+    #[prost(message, optional, tag = "3")]
+    deleted: Option<Deleted>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Deleted {
+    #[prost(int64, tag = "2")]
+    count: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Mutation {
+    #[prost(message, optional, tag = "2")]
+    put: Option<Put>,
+    #[prost(message, optional, tag = "3")]
+    delete: Option<ExactKey>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Put {
+    #[prost(bytes, tag = "1")]
+    key: Vec<u8>,
+    #[prost(bytes, tag = "2")]
+    value: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct RepairTransactionReply {
+    #[prost(message, optional, tag = "1")]
+    header: Option<Header>,
+    #[prost(bool, tag = "2")]
+    applied: bool,
+    #[prost(message, repeated, tag = "3")]
+    responses: Vec<RepairReply>,
+}
+
+fn row(key: &[u8], value: Vec<u8>, created: i64, revision: i64) -> RepairReply {
+    RepairReply {
         range: Some(RangeReply {
             count: 1,
             rows: vec![Row {
@@ -220,18 +314,79 @@ fn row(key: &[u8], value: Vec<u8>, created: i64, revision: i64) -> ReadReply {
                 value,
             }],
         }),
-        written: None,
+        ..RepairReply::default()
+    }
+}
+
+struct RecoveryWitness {
+    owners: [Arc<Calls>; 3],
+    completed_before: [usize; 3],
+}
+
+impl RecoveryWitness {
+    fn verified(&self) -> bool {
+        let returning = &self.owners[2];
+        self.owners
+            .iter()
+            .zip(self.completed_before)
+            .all(|(owner, count)| owner.completed_reads.load(Relaxed) == count + 1)
+            && returning.misses.load(Relaxed) == 1
+            && returning.writes.load(Relaxed) == 1
+            && returning.write_bytes.load(Relaxed) == SIZE
+            && returning.stored.load(Relaxed)
     }
 }
 
 struct Ledger {
     fixture: MetadataFixture,
-    active: AtomicBool,
+    // Bootstrap at revision 1, add one receipt and ticket at revision 2,
+    // and retire only that ticket and decrement debt at revision 3.
+    revision: AtomicI64,
     unexpected: AtomicUsize,
     fingerprint: [u8; 32],
     object: Vec<u8>,
     ticket: Vec<u8>,
     gates: mpsc::Sender<oneshot::Sender<()>>,
+    recovery: OnceLock<RecoveryWitness>,
+    polled_empty: Notify,
+}
+
+fn retirement(ledger: &Ledger) -> Transaction {
+    let modified = |key: &[u8], rev| {
+        Revision {
+            target: 2,
+            key: key.to_vec(),
+            version: None,
+            modified: Some(rev),
+        }
+        .encode_to_vec()
+    };
+    Transaction {
+        comparisons: vec![
+            ledger.fixture.bootstrap.comparisons[0].clone(),
+            modified(CONFIG, 1),
+            modified(DEBT, 2),
+            modified(&ledger.ticket, 2),
+        ],
+        success: vec![
+            Mutation {
+                put: None,
+                delete: Some(ExactKey {
+                    key: ledger.ticket.clone(),
+                }),
+            }
+            .encode_to_vec(),
+            Mutation {
+                put: Some(Put {
+                    key: DEBT.to_vec(),
+                    value: seal(DEBT, &0u64.to_be_bytes()),
+                }),
+                delete: None,
+            }
+            .encode_to_vec(),
+        ],
+        failure: vec![],
+    }
 }
 
 #[derive(Clone)]
@@ -240,20 +395,22 @@ struct RepairCatalog(u64, Arc<Ledger>);
 #[tonic::async_trait]
 impl Endpoint for RepairCatalog {
     type Input = Transaction;
-    type Output = TransactionReply;
+    type Output = RepairTransactionReply;
     const SERVICE: &'static str = <Catalog as Endpoint>::SERVICE;
     const PATH: &'static str = TXN;
 
-    async fn reply(&self, request: Transaction) -> Result<TransactionReply, Status> {
+    async fn reply(&self, request: Transaction) -> Result<RepairTransactionReply, Status> {
         let ledger = &self.1;
         let fixture = &ledger.fixture;
-        let active = ledger.active.load(Relaxed);
-        let revision = if active { 2 } else { 1 };
-        let count = u64::from(active);
-        let debt = || row(DEBT, seal(DEBT, &count.to_be_bytes()), 1, revision);
+        let mut revision = ledger.revision.load(Relaxed);
+        let present = revision >= 2;
+        let pending = revision == 2;
+        let count = u64::from(pending);
+        let snapshot = revision;
+        let debt = || row(DEBT, seal(DEBT, &count.to_be_bytes()), 1, snapshot);
         let mut usage = [0; 24];
-        usage[7] = count as u8;
-        let usage = || row(USAGE, seal(USAGE, &usage), 1, revision);
+        usage[7] = u8::from(present);
+        let usage = || row(USAGE, seal(USAGE, &usage), 1, snapshot.min(2));
         let bad = || {
             ledger.unexpected.fetch_add(1, Relaxed);
             Status::failed_precondition("unexpected fixture repair transaction")
@@ -265,13 +422,44 @@ impl Endpoint for RepairCatalog {
             && request.success == [get(DEBT), get(CONFIG), get(USAGE)]
         {
             vec![debt(), row(CONFIG, fixture.config.clone(), 1, 1), usage()]
+        } else if pending && request.comparisons.len() == 4 && request == retirement(ledger) {
+            if !ledger.recovery.get().is_some_and(RecoveryWitness::verified) {
+                return Err(bad());
+            }
+            ledger
+                .revision
+                .compare_exchange(2, 3, Relaxed, Relaxed)
+                .map_err(|_| bad())?;
+            revision = 3;
+            vec![
+                RepairReply {
+                    deleted: Some(Deleted { count: 1 }),
+                    ..RepairReply::default()
+                },
+                RepairReply {
+                    written: Some(Empty {}),
+                    ..RepairReply::default()
+                },
+            ]
         } else if request.comparisons != fixture.ready.comparisons {
-            // In particular, any attempted retirement must fail the fixture
-            // even if the router ignores the rejected compare/write.
             return Err(bad());
         } else if request.success == [get(DEBT), get(USAGE)] {
+            if snapshot == 3 {
+                ledger.polled_empty.notify_one();
+            }
             vec![debt(), usage()]
-        } else if active && request.success == [get(&ledger.object), get(USAGE)] {
+        } else if pending && request.success == [get(DEBT), get(&ledger.ticket), get(USAGE)] {
+            vec![
+                debt(),
+                row(
+                    &ledger.ticket,
+                    seal(&ledger.ticket, &ledger.fingerprint),
+                    2,
+                    2,
+                ),
+                usage(),
+            ]
+        } else if present && request.success == [get(&ledger.object), get(USAGE)] {
             vec![
                 row(
                     &ledger.object,
@@ -281,7 +469,7 @@ impl Endpoint for RepairCatalog {
                 ),
                 usage(),
             ]
-        } else if active && request.success.len() == 1 {
+        } else if pending && request.success.len() == 1 {
             let page = Page::decode(request.success[0].as_slice()).map_err(|_| bad())?;
             let range = page.range.ok_or_else(bad)?;
             if range.start != b"/forge/v1/d/"
@@ -306,7 +494,7 @@ impl Endpoint for RepairCatalog {
         } else {
             return Err(bad());
         };
-        Ok(TransactionReply {
+        Ok(RepairTransactionReply {
             header: Some(Header {
                 revision,
                 ..header(self.0)
@@ -406,11 +594,13 @@ async fn metadata(
     let ledger = Arc::new(Ledger {
         fingerprint: Sha256::digest(&bytes).into(),
         fixture: catalog_fixture(bytes),
-        active: AtomicBool::new(false),
+        revision: AtomicI64::new(1),
         unexpected: AtomicUsize::new(0),
         object: blob.key(b"/forge/v1/b/"),
         ticket: blob.key(b"/forge/v1/d/"),
         gates: send,
+        recovery: OnceLock::new(),
+        polled_empty: Notify::new(),
     });
     for (member, listener) in VOTERS.into_iter().zip(listeners) {
         let catalog = RepairCatalog(member, ledger.clone());
@@ -444,56 +634,5 @@ async fn pair(gates: &mut mpsc::Receiver<oneshot::Sender<()>>) -> [oneshot::Send
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unavailable_catalog_repair_bounds_duplicate_source_downloads() {
-    let root = TestRoot::new().unwrap();
-    let mut tasks = JoinSet::new();
-    let blob = Arc::new(Blob::new());
-    let (ports, pins, calls) = owners(&blob, &mut tasks).await;
-    for source in 0..2 {
-        verify_source(ports[source], pins[source], &blob).await;
-        assert_eq!(calls[source].reads.load(Relaxed), 1);
-        assert_eq!(calls[source].bytes.load(Relaxed), SIZE);
-    }
-    let (path, ledger, mut gates) = metadata(&root, &blob, ports, pins, &mut tasks).await;
-    let mut first = start_router_with_policy(&root, &path, 2);
-    let mut second = start_router_with_policy(&root, &path, 2);
-    assert_ne!(first.ready.address, second.ready.address);
-    let before_reads = calls.each_ref().map(|c| c.reads.load(Relaxed));
-    let before_bytes = calls.each_ref().map(|c| c.bytes.load(Relaxed));
-    let before_probes = calls.each_ref().map(|c| c.probes.load(Relaxed));
-    let before_refusals = calls[2].refusals.load(Relaxed);
-    ledger.active.store(true, Relaxed);
-    for _ in 0..SWEEPS {
-        for gate in pair(&mut gates).await {
-            gate.send(()).expect("repair worker still waiting");
-        }
-    }
-    // Both preceding attempts are finished when the next pair arrives.
-    // Hold these requests during measurement so no further pass can start.
-    let final_gates = pair(&mut gates).await;
-    let reads: [usize; 3] = std::array::from_fn(|i| calls[i].reads.load(Relaxed) - before_reads[i]);
-    let bytes: [usize; 3] = std::array::from_fn(|i| calls[i].bytes.load(Relaxed) - before_bytes[i]);
-    let probes: [usize; 3] =
-        std::array::from_fn(|i| calls[i].probes.load(Relaxed) - before_probes[i]);
-    let writes = calls.each_ref().map(|c| c.writes.load(Relaxed));
-    assert_eq!(
-        ledger.unexpected.load(Relaxed),
-        0,
-        "unexpected metadata operations"
-    );
-    assert_eq!(
-        writes, [0; 3],
-        "attempted repair while the target was unavailable"
-    );
-    assert!(
-        calls[2].refusals.load(Relaxed) > before_refusals,
-        "no real destination refusal was exercised"
-    );
-    assert_eq!(bytes[2], 0);
-    assert!(
-        reads[0] + reads[1] <= MAX_READS && bytes[0] + bytes[1] <= MAX_READS * SIZE,
-        "{SWEEPS} sweeps per router exceeded the healthy-source budget: reads={reads:?}, bytes={bytes:?}, probes={probes:?}",
-    );
-    drop(final_gates);
-    stop(&mut first);
-    stop(&mut second);
+    slots::persistent_outage([0, 1, 2]).await;
 }
