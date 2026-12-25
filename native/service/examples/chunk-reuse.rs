@@ -17,12 +17,13 @@ use sha2::{Digest as _, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     env,
+    future::Future,
     io::{self, Write},
     ops::Range,
     process::ExitCode,
     time::Duration,
 };
-use tokio::time::timeout;
+use tokio::{task::JoinSet, time::timeout};
 use tonic::{
     Request, Response, Status, Streaming,
     client::Grpc,
@@ -40,12 +41,12 @@ use wire::{
     },
 };
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const SIZE: usize = 8 << 20;
 const AT: usize = 4093;
 const INSERT: &[u8] = b"independent-edit-before-the-old-suffix";
 const SPARSE: [usize; 4] = [65_537, (1 << 20) + 333, (3 << 20) + 555, (6 << 20) + 777];
-const USAGE: &str = "usage: chunk-reuse PORT [sparse-edit|inserted-prefix]";
+const USAGE: &str = "usage: chunk-reuse PORT [sparse-edit|inserted-prefix] [--serial|--parallel]";
 const FRAME: usize = 64 << 10;
 const MAX_MESSAGE: usize = 1 << 20;
 const MAX_CHUNKS: usize = 1024;
@@ -103,6 +104,48 @@ impl Variant {
             Self::InsertedPrefix => 0,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FetchMode {
+    Serial,
+    Parallel,
+}
+
+impl FetchMode {
+    fn limit(self) -> usize {
+        match self {
+            Self::Serial => 1,
+            Self::Parallel => 4,
+        }
+    }
+}
+
+fn options(args: impl IntoIterator<Item = String>) -> Result<(u16, Variant, FetchMode)> {
+    let mut args = args.into_iter();
+    let port = args.next().ok_or(USAGE)?.parse::<u16>()?;
+    require(port != 0, USAGE)?;
+    let (mut variant, mut fetch) = (None, None);
+    for arg in args {
+        match arg.as_str() {
+            "--serial" | "--parallel" if fetch.is_none() => {
+                fetch = Some(if arg == "--parallel" {
+                    FetchMode::Parallel
+                } else {
+                    FetchMode::Serial
+                });
+            }
+            "sparse-edit" | "inserted-prefix" if variant.is_none() => {
+                variant = Some(Variant::parse(Some(&arg))?);
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
+    Ok((
+        port,
+        variant.unwrap_or(Variant::InteriorInsert),
+        fetch.unwrap_or(FetchMode::Serial),
+    ))
 }
 
 fn corpus(variant: Variant) -> (Vec<u8>, Vec<u8>) {
@@ -432,10 +475,14 @@ async fn read_chunk(channel: &Channel, chunk: &Chunk) -> Result<Vec<u8>> {
     .await?
 }
 
+struct Transfer {
+    chunk: Chunk,
+    offsets: Vec<usize>,
+}
+
 struct Assembly {
     bytes: Vec<u8>,
     locations: HashMap<Chunk, Range<usize>>,
-    capacity: usize,
     read_calls: usize,
     requested_bytes: usize,
     received_payload_bytes: usize,
@@ -445,61 +492,65 @@ struct Assembly {
 }
 
 impl Assembly {
-    fn new(capacity: usize) -> Self {
-        Self {
-            bytes: Vec::with_capacity(capacity),
+    fn plan(mapping: &Mapping, previous: Option<&Self>) -> Result<(Self, Vec<Transfer>)> {
+        require(!mapping.chunks.is_empty(), "empty assembly plan")?;
+        let mut output = Self {
+            bytes: vec![0; mapping.size],
             locations: HashMap::new(),
-            capacity,
             read_calls: 0,
             requested_bytes: 0,
             received_payload_bytes: 0,
             from_a_chunks: 0,
             from_a: 0,
             repeated: 0,
+        };
+        let mut jobs: Vec<Transfer> = Vec::new();
+        let mut pending: HashMap<&Chunk, usize> = HashMap::new();
+        let mut offset = 0;
+        for chunk in &mapping.chunks {
+            require(
+                chunk.size <= mapping.size - offset,
+                "chunk exceeds assembly size",
+            )?;
+            let end = offset + chunk.size;
+            if let Some((source, range)) =
+                previous.and_then(|a| a.locations.get(chunk).map(|r| (a, r)))
+            {
+                output.bytes[offset..end].copy_from_slice(&source.bytes[range.clone()]);
+                output.locations.entry(chunk.clone()).or_insert(offset..end);
+                output.from_a_chunks += 1;
+                output.from_a += chunk.size;
+            } else if let Some(&index) = pending.get(chunk) {
+                jobs[index].offsets.push(offset);
+                output.repeated += chunk.size;
+            } else {
+                pending.insert(chunk, jobs.len());
+                jobs.push(Transfer {
+                    chunk: chunk.clone(),
+                    offsets: vec![offset],
+                });
+            }
+            offset = end;
         }
+        require(offset == mapping.size, "incomplete assembly plan")?;
+        Ok((output, jobs))
     }
 
-    fn remember(&mut self, chunk: &Chunk, start: usize) {
-        self.locations
-            .entry(chunk.clone())
-            .or_insert(start..self.bytes.len());
-    }
-
-    fn reuse(&mut self, chunk: &Chunk, previous: Option<&Self>) -> Result<bool> {
-        let start = self.bytes.len();
-        require(
-            chunk.size <= self.capacity - start,
-            "chunk exceeds assembly size",
-        )?;
-        if let Some((source, range)) = previous.and_then(|a| a.locations.get(chunk).map(|r| (a, r)))
-        {
-            self.bytes.extend_from_slice(&source.bytes[range.clone()]);
-            self.from_a_chunks += 1;
-            self.from_a += chunk.size;
-        } else if let Some(range) = self.locations.get(chunk) {
-            self.bytes.extend_from_within(range.clone());
-            self.repeated += chunk.size;
-        } else {
-            return Ok(false);
-        }
-        self.remember(chunk, start);
-        Ok(true)
-    }
-
-    fn append(&mut self, chunk: &Chunk, bytes: &[u8]) -> Result<()> {
-        let start = self.bytes.len();
-        require(
-            chunk.size <= self.capacity - start,
-            "chunk exceeds assembly size",
-        )?;
+    fn place(&mut self, transfer: Transfer, bytes: &[u8]) -> Result<()> {
+        let Transfer { chunk, offsets } = transfer;
         require(
             bytes.len() == chunk.size && hash(bytes) == chunk.hash,
             "chunk length or digest mismatch",
         )?;
-        self.bytes.extend_from_slice(bytes);
-        self.remember(chunk, start);
-        self.read_calls += 1;
+        // Assign every occurrence to its original position, independent of
+        // the order in which distinct reads arrive.
+        for &offset in &offsets {
+            self.bytes[offset..offset + chunk.size].copy_from_slice(bytes);
+        }
+        let first = offsets[0];
         self.requested_bytes += chunk.size;
+        self.locations.insert(chunk, first..first + bytes.len());
+        self.read_calls += 1;
         self.received_payload_bytes += bytes.len();
         Ok(())
     }
@@ -521,18 +572,62 @@ impl Assembly {
     }
 }
 
+async fn assemble_from<F, Read>(
+    mapping: &Mapping,
+    previous: Option<&Assembly>,
+    mode: FetchMode,
+    mut fetch: F,
+) -> Result<Assembly>
+where
+    F: FnMut(&Chunk) -> Read,
+    Read: Future<Output = Result<Vec<u8>>> + Send + 'static,
+{
+    let (mut output, jobs) = Assembly::plan(mapping, previous)?;
+    if mode == FetchMode::Serial {
+        for job in jobs {
+            let bytes = fetch(&job.chunk).await?;
+            output.place(job, &bytes)?;
+        }
+        return Ok(output);
+    }
+    let mut jobs = jobs.into_iter();
+    let mut pending = JoinSet::new();
+    let status: Result<()> = async {
+        loop {
+            while pending.len() < mode.limit() {
+                let Some(job) = jobs.next() else { break };
+                let read = fetch(&job.chunk);
+                pending.spawn(async move {
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((job, read.await?))
+                });
+            }
+            let Some(result) = pending.join_next().await else {
+                return Ok(());
+            };
+            let (job, bytes) = result??;
+            output.place(job, &bytes)?;
+        }
+    }
+    .await;
+    if status.is_err() {
+        // Reap outstanding reads before the caller can advance or report.
+        pending.shutdown().await;
+    }
+    status?;
+    Ok(output)
+}
+
 async fn assemble(
     channel: &Channel,
     mapping: &Mapping,
     previous: Option<&Assembly>,
+    mode: FetchMode,
 ) -> Result<Assembly> {
-    let mut output = Assembly::new(mapping.size);
-    for chunk in &mapping.chunks {
-        if !output.reuse(chunk, previous)? {
-            output.append(chunk, &read_chunk(channel, chunk).await?)?;
-        }
-    }
-    Ok(output)
+    assemble_from(mapping, previous, mode, |chunk| {
+        let (channel, chunk) = (channel.clone(), chunk.clone());
+        async move { read_chunk(&channel, &chunk).await }
+    })
+    .await
 }
 
 fn missing_chunks(mapping: &Mapping, previous: &Assembly) -> (usize, usize) {
@@ -573,7 +668,7 @@ fn check_reuse_plan(
     Ok((missing, bytes, aligned))
 }
 
-async fn run(port: u16, variant: Variant) -> Result<Value> {
+async fn run(port: u16, variant: Variant, mode: FetchMode) -> Result<Value> {
     let channel = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))?
         .connect_timeout(CALL)
         .connect()
@@ -583,7 +678,7 @@ async fn run(port: u16, variant: Variant) -> Result<Value> {
     let (a_id, b_id) = (digest(&a), digest(&b));
     upload(&channel, &a_id, &a, "a").await?;
     let (map_a, wire_a) = map(&channel, &a_id).await?;
-    let cached = assemble(&channel, &map_a, None).await?;
+    let cached = assemble(&channel, &map_a, None, mode).await?;
     cached.verify(&a, &a_id)?;
 
     upload(&channel, &b_id, &b, "b").await?;
@@ -592,7 +687,7 @@ async fn run(port: u16, variant: Variant) -> Result<Value> {
     // An endpoint offering only the whole B blob as one chunk cannot pass.
     let (missing, missing_bytes, aligned) =
         check_reuse_plan(&map_a, &map_b, &cached, variant.unchanged_suffix())?;
-    let rebuilt = assemble(&channel, &map_b, Some(&cached)).await?;
+    let rebuilt = assemble(&channel, &map_b, Some(&cached), mode).await?;
     rebuilt.verify(&b, &b_id)?;
     require(
         rebuilt.from_a >= aligned
@@ -604,6 +699,7 @@ async fn run(port: u16, variant: Variant) -> Result<Value> {
     Ok(json!({
         "schema": "forge-chunk-reuse-v1",
         "variant": variant.name(),
+        "chunk_transfer_limit": mode.limit(),
         "port": port,
         "logical_a_bytes": a.len(),
         "logical_b_bytes": b.len(),
@@ -630,11 +726,8 @@ async fn run(port: u16, variant: Variant) -> Result<Value> {
 }
 
 async fn cli() -> Result<()> {
-    let mut args = env::args().skip(1);
-    let port = args.next().ok_or(USAGE)?.parse::<u16>()?;
-    let variant = Variant::parse(args.next().as_deref())?;
-    require(port != 0 && args.next().is_none(), USAGE)?;
-    let receipt = timeout(OVERALL, run(port, variant)).await??;
+    let (port, variant, mode) = options(env::args().skip(1))?;
+    let receipt = timeout(OVERALL, run(port, variant, mode)).await??;
     writeln!(io::stdout().lock(), "{receipt}")?;
     Ok(())
 }
@@ -673,9 +766,10 @@ mod tests {
         push(&mut a, page(&[]), 8).unwrap();
         push(&mut a, page(&[b"tail"]), 8).unwrap();
         a.check_size(8).unwrap();
-        let mut old = Assembly::new(8);
-        old.append(&a.chunks[0], b"head").unwrap();
-        old.append(&a.chunks[1], b"tail").unwrap();
+        let (mut old, jobs) = Assembly::plan(&a, None).unwrap();
+        for (job, bytes) in jobs.into_iter().zip([b"head", b"tail"]) {
+            old.place(job, bytes).unwrap();
+        }
         old.verify(b"headtail", &digest(b"headtail")).unwrap();
 
         let mut b = Mapping::default();
@@ -692,13 +786,14 @@ mod tests {
             2 * single + tail + 5,
             "one gRPC record for all three positions",
         );
-        let mut rebuilt = Assembly::new(16);
-        assert!(!rebuilt.reuse(&b.chunks[0], Some(&old)).unwrap());
-        assert!(rebuilt.append(&b.chunks[0], b"bad!!!").is_err());
-        assert!(rebuilt.bytes.is_empty());
-        rebuilt.append(&b.chunks[0], b"edited").unwrap();
-        assert!(rebuilt.reuse(&b.chunks[1], Some(&old)).unwrap());
-        assert!(rebuilt.reuse(&b.chunks[2], Some(&old)).unwrap());
+        let (mut rebuilt, mut jobs) = Assembly::plan(&b, Some(&old)).unwrap();
+        assert_eq!(jobs.len(), 1);
+        let job = jobs.pop().unwrap();
+        assert_eq!(job.offsets, [0, 6]);
+        assert!(rebuilt.place(job, b"bad!!!").is_err());
+        assert_eq!(&rebuilt.bytes[..12], &[0; 12]);
+        let (mut rebuilt, mut jobs) = Assembly::plan(&b, Some(&old)).unwrap();
+        rebuilt.place(jobs.pop().unwrap(), b"edited").unwrap();
         rebuilt
             .verify(b"editededitedtail", &digest(b"editededitedtail"))
             .unwrap();
@@ -725,6 +820,168 @@ mod tests {
         push(&mut whole_blob, page(&[b"editededitedtail"]), 16).unwrap();
         assert!(check_reuse_plan(&a, &whole_blob, &old, 8).is_err());
         assert_eq!(aligned_suffix(&a, &b), 4);
+    }
+
+    #[test]
+    fn fetch_modes_preserve_existing_invocations() {
+        let parse = |args: &[&str]| options(args.iter().map(|arg| (*arg).to_owned()));
+        assert_eq!(
+            parse(&["19000"]).unwrap(),
+            (19000, Variant::InteriorInsert, FetchMode::Serial)
+        );
+        assert_eq!(
+            parse(&["19000", "sparse-edit", "--parallel"]).unwrap(),
+            (19000, Variant::SparseEdit, FetchMode::Parallel),
+        );
+        assert_eq!(
+            parse(&["19000", "--serial", "inserted-prefix"]).unwrap(),
+            (19000, Variant::InsertedPrefix, FetchMode::Serial),
+        );
+        assert!(parse(&["19000", "--serial", "--parallel"]).is_err());
+        assert!(parse(&["19000", "sparse-edit", "inserted-prefix"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn parallel_reads_refill_one_slot_and_place_out_of_order_without_duplicates() {
+        use tokio::sync::{mpsc, oneshot};
+
+        let data = b"abacdede";
+        let mut mapping = Mapping::default();
+        push(
+            &mut mapping,
+            page(&[b"a", b"b", b"a", b"c", b"d", b"e", b"d", b"e"]),
+            data.len(),
+        )
+        .unwrap();
+        let (started, mut events) = mpsc::channel(5);
+        let (mut release, mut waits) = (HashMap::new(), HashMap::new());
+        for &byte in b"abcde" {
+            let (go, wait) = oneshot::channel();
+            release.insert(byte, go);
+            waits.insert(hash(&[byte]), (byte, wait));
+        }
+        let fetch = |chunk: &Chunk| {
+            let (byte, wait) = waits.remove(&chunk.hash).expect("only one read per digest");
+            let started = started.clone();
+            async move {
+                started.send(byte).await?;
+                wait.await?;
+                Ok(vec![byte])
+            }
+        };
+        let control = async {
+            let mut batch = [0; 4];
+            for byte in &mut batch {
+                *byte = events.recv().await.unwrap();
+            }
+            batch.sort_unstable();
+            assert_eq!(&batch, b"abcd");
+            assert!(events.try_recv().is_err());
+
+            // Leave a, b and c blocked. The fifth read must use d's slot.
+            release.remove(&b'd').unwrap().send(()).unwrap();
+            assert_eq!(events.recv().await, Some(b'e'));
+            for &byte in b"ecba" {
+                release.remove(&byte).unwrap().send(()).unwrap();
+            }
+        };
+        let (rebuilt, ()) = timeout(CALL, async {
+            tokio::join!(
+                assemble_from(&mapping, None, FetchMode::Parallel, fetch),
+                control
+            )
+        })
+        .await
+        .expect("controlled reads did not converge");
+        let rebuilt = rebuilt.unwrap();
+        rebuilt.verify(data, &digest(data)).unwrap();
+        assert_eq!(
+            (
+                rebuilt.read_calls,
+                rebuilt.received_payload_bytes,
+                rebuilt.repeated
+            ),
+            (5, 5, 3)
+        );
+        assert!(events.try_recv().is_err());
+
+        let mut serial_order = Vec::new();
+        let mut serial_inputs: HashMap<_, _> =
+            b"abcde".iter().map(|&byte| (hash(&[byte]), byte)).collect();
+        let serial = assemble_from(&mapping, None, FetchMode::Serial, |chunk| {
+            let byte = serial_inputs
+                .remove(&chunk.hash)
+                .expect("only one serial read per digest");
+            serial_order.push(byte);
+            async move { Ok(vec![byte]) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(serial_order, b"abcde");
+        assert_eq!(serial.bytes, rebuilt.bytes);
+        assert_eq!(serial.requested_bytes, rebuilt.requested_bytes);
+        assert_eq!(serial.read_calls, rebuilt.read_calls);
+    }
+
+    #[tokio::test]
+    async fn failed_or_short_read_reaps_blocked_siblings_without_starting_more_work() {
+        use tokio::sync::{mpsc, oneshot};
+
+        for incomplete in [false, true] {
+            let mut mapping = Mapping::default();
+            push(&mut mapping, page(&[b"aa", b"bb", b"cc", b"dd", b"ee"]), 10).unwrap();
+            let (started, mut events) = mpsc::channel(5);
+            let (mut release, mut waits) = (HashMap::new(), HashMap::new());
+            for &byte in b"abcde" {
+                let (go, wait) = oneshot::channel::<()>();
+                release.insert(byte, go);
+                waits.insert(hash(&[byte; 2]), (byte, wait));
+            }
+            let fetch = |chunk: &Chunk| {
+                let (byte, wait) = waits.remove(&chunk.hash).expect("only one read per digest");
+                let started = started.clone();
+                async move {
+                    started.send(byte).await?;
+                    wait.await?;
+                    if incomplete {
+                        Ok(vec![byte])
+                    } else {
+                        Err("simulated owner read refusal".into())
+                    }
+                }
+            };
+            let control = async {
+                let mut batch = [0; 4];
+                for byte in &mut batch {
+                    *byte = events.recv().await.unwrap();
+                }
+                batch.sort_unstable();
+                assert_eq!(&batch, b"abcd");
+                release.remove(&b'b').unwrap().send(()).unwrap();
+            };
+            let (result, ()) = timeout(CALL, async {
+                tokio::join!(
+                    assemble_from(&mapping, None, FetchMode::Parallel, fetch),
+                    control
+                )
+            })
+            .await
+            .expect("failed read did not cancel its siblings");
+            let error = result.err().expect("failed assembly returned bytes");
+            assert_eq!(
+                error.to_string(),
+                if incomplete {
+                    "chunk length or digest mismatch"
+                } else {
+                    "simulated owner read refusal"
+                },
+            );
+            assert!(b"acd".iter().all(|byte| release[byte].is_closed()));
+            assert!(
+                events.try_recv().is_err(),
+                "started a fifth read after failure"
+            );
+        }
     }
 
     #[test]

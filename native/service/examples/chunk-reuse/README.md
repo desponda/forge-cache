@@ -6,8 +6,9 @@ or repeat to avoid carrying over materialized chunks.
 
 ```sh
 cargo run --locked --offline --manifest-path native/service/Cargo.toml --example chunk-reuse -- 19000
-cargo run --locked --offline --manifest-path native/service/Cargo.toml --example chunk-reuse -- 19000 sparse-edit
-cargo run --locked --offline --manifest-path native/service/Cargo.toml --example chunk-reuse -- 19000 inserted-prefix
+cargo run --locked --offline --manifest-path native/service/Cargo.toml --example chunk-reuse -- 19000 sparse-edit --serial
+cargo run --locked --offline --manifest-path native/service/Cargo.toml --example chunk-reuse -- 19000 sparse-edit --parallel
+cargo run --locked --offline --manifest-path native/service/Cargo.toml --example chunk-reuse -- 19000 inserted-prefix --parallel
 ```
 
 Each variant uses a distinct deterministic 8 MiB base object. The default
@@ -28,6 +29,19 @@ requires exact bytes and SHA-256 for both reconstructed blobs, at least
 one matching tail chunk, and a positive partial B download. The driver
 checks the B mapping before requesting chunks and has no whole-blob
 fallback.
+
+The default and `--serial` keep one outstanding chunk read. Select
+`--parallel` to allow at most four on the same gRPC channel. Both modes
+lay out the verified chunks in mapping order. Successful read counts
+and byte totals are identical for matching mappings. A failed or short
+chunk cancels pending reads and produces no success receipt. The receipt
+records the configured `chunk_transfer_limit`.
+
+Each object has one sized reconstruction buffer. The combined chunk data
+held by outstanding reads is capped by the distinct missing bytes of the
+object being reconstructed. The total does not include the input fixtures,
+retained A reconstruction, mapping metadata, or transport and decoder
+buffers.
 
 The success receipt separates encoded mapping request and response
 protobuf bytes from ByteStream response payload. Mapping response totals
