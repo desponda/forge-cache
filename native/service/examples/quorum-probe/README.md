@@ -9,6 +9,8 @@ CARGO_BUILD_JOBS=1 cargo build --offline --locked \
 probe=native/service/target/debug/examples/quorum-probe
 "$probe" seed 9092 0 2
 "$probe" verify 9093 0 2
+# With both routers and the owner triple healthy, use a fresh race range.
+"$probe" race 9092 9093 8
 # With metadata quorum unavailable, use fresh IDs.
 "$probe" unavailable 9093 1000 2
 # After metadata quorum recovery, inspect all externally visible state.
@@ -44,9 +46,35 @@ upload-status calls may return those retryable statuses during owner loss.
 New writes must be refused, and the new action must fail with a retryable
 status or `FAILED_PRECONDITION` for its unpublished output closure.
 
-The probe runs one record at a time. Each holds at most 211 KiB of fixture
-payload. The read-only test also constructs one companion record. Upload
-frames are at most 32 KiB, unary CAS decoding is capped at 512 KiB, and RPCs
+## Two-router races
+
+`race ROUTER_PORT SECOND_PORT COUNT` requires two distinct loopback ports.
+Use a fresh catalog for the race IDs. The probe checks that ranges starting
+at 10000, 20000 and 30000 contain no published race blobs or shared actions
+before writing. In each round the two routers concurrently publish their
+disjoint records, then concurrently publish the same third record. They
+use distinct ByteStream upload sessions. The third record supplies the
+shared action key and its initial result. Both routers then overwrite that
+key concurrently with different, fully published output closures.
+
+Fresh observer connections on both routers check the final state after all
+mutations have returned. Either overwrite can win, and both routers must
+agree on the exact winning result. The probe validates the bytes, ranges,
+presence and completed upload status of all acknowledged blobs, including
+both candidate closures. A mixed batch with the same hash at two sizes
+must return the exact object and the wrong-size miss independently.
+Wrong-size action, stream and upload-status lookups must also miss.
+Fresh client connections preserve the running routers and owner processes.
+
+Each mutating RPC can retry at most two explicitly refused `ABORTED`
+replies with a recognized catalog or metadata contention reason. Batch writes are singletons in race
+mode. A timeout, transport failure or cancelled-body `ABORTED` fails
+the probe. `contention_retries` counts replays and the two winner counters
+report which submitted action was observed after quiescence.
+
+The probe keeps at most one round of fixture payloads in memory. Each record
+holds at most 211 KiB. A read-only round has two records and a race round has
+three. Upload frames are at most 32 KiB, unary CAS decoding is capped at 512 KiB, and RPCs
 and the full phase have explicit deadlines. A client-side timeout fails
 the probe. Successful runs emit one `forge-quorum-probe-v1` JSON line.
 `verified_bytes` counts distinct logical payload bytes per verified record.

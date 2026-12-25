@@ -1,6 +1,7 @@
 //! Black-box REAPI oracle for a loopback quorum lab.
 //!
 //! quorum-probe seed|verify|unavailable|missing|read-only PORT FIRST COUNT
+//! quorum-probe race ROUTER_PORT SECOND_PORT COUNT
 //!
 //! Use the same primary ID range for seed, verify and read-only. Give
 //! unavailable a fresh, disjoint primary range. After recovery run missing
@@ -13,6 +14,8 @@
 mod client;
 #[path = "quorum-probe/corpus.rs"]
 mod corpus;
+#[path = "quorum-probe/race.rs"]
+mod race;
 
 mod codec {
     pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
@@ -39,8 +42,7 @@ use wire::build::bazel::remote::execution::v2 as api;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const USAGE: &str =
-    "usage: quorum-probe seed|verify|unavailable|missing|read-only PORT FIRST COUNT";
+const USAGE: &str = "usage: quorum-probe seed|verify|unavailable|missing|read-only PORT FIRST COUNT\n       quorum-probe race ROUTER_PORT SECOND_PORT COUNT";
 const PHASE: Duration = Duration::from_secs(240);
 
 fn failure(message: impl Into<String>) -> io::Error {
@@ -86,15 +88,10 @@ impl Options {
             "read-only" => Mode::ReadOnly,
             _ => return Err(USAGE.into()),
         };
-        let port = number(port)
-            .and_then(|value| u16::try_from(value).ok())
-            .filter(|&value| value != 0)
-            .ok_or_else(|| failure("PORT must be in 1..=65535"))?;
+        let port = port_number(port)?;
         let first =
             number(first).ok_or_else(|| failure("FIRST must be a nonnegative decimal integer"))?;
-        let count = number(count)
-            .filter(|value| (1..=MAX_COUNT).contains(value))
-            .ok_or_else(|| failure(format!("COUNT must be in 1..={MAX_COUNT}")))?;
+        let count = count_number(count)?;
         let last = first
             .checked_add(count - 1)
             .ok_or_else(|| failure("record range overflow"))?;
@@ -112,6 +109,21 @@ impl Options {
             first,
             count,
         })
+    }
+}
+
+enum Command {
+    Range(Options),
+    Race(race::Options),
+}
+
+impl Command {
+    fn parse(args: [&str; 4]) -> Result<Self> {
+        if let ["race", first, second, count] = args {
+            Ok(Self::Race(race::Options::parse(first, second, count)?))
+        } else {
+            Ok(Self::Range(Options::parse(args)?))
+        }
     }
 
     fn from_env() -> Result<Self> {
@@ -140,6 +152,19 @@ fn number(text: &str) -> Option<u64> {
         return None;
     }
     text.parse().ok()
+}
+
+fn port_number(text: &str) -> Result<u16> {
+    number(text)
+        .and_then(|value| u16::try_from(value).ok())
+        .filter(|&value| value != 0)
+        .ok_or_else(|| failure("router ports must be in 1..=65535").into())
+}
+
+fn count_number(text: &str) -> Result<u64> {
+    number(text)
+        .filter(|value| (1..=MAX_COUNT).contains(value))
+        .ok_or_else(|| failure(format!("COUNT must be in 1..={MAX_COUNT}")).into())
 }
 
 #[derive(Default)]
@@ -298,10 +323,15 @@ async fn run(options: Options) -> Result<Value> {
 }
 
 async fn execute() -> Result<()> {
-    let options = Options::from_env()?;
-    let report = timeout(PHASE, run(options))
-        .await
-        .map_err(|_| failure("probe phase exceeded its deadline"))??;
+    let command = Command::from_env()?;
+    let report = timeout(PHASE, async {
+        match command {
+            Command::Range(options) => run(options).await,
+            Command::Race(options) => race::run(options).await,
+        }
+    })
+    .await
+    .map_err(|_| failure("probe phase exceeded its deadline"))??;
     writeln!(io::stdout().lock(), "{report}")?;
     Ok(())
 }

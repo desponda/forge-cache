@@ -103,20 +103,43 @@ fn update_items(
     Ok(())
 }
 
-fn read_items(
+fn single_update_item(
+    response: api::BatchUpdateBlobsResponse,
+    blob: &Blob,
+) -> Result<std::result::Result<(), Status>> {
+    let [row]: [_; 1] = response
+        .responses
+        .try_into()
+        .map_err(|_| failure("singleton BatchUpdateBlobs returned the wrong item count"))?;
+    if row.digest.as_ref() != Some(&blob.digest) {
+        return Err(
+            failure("singleton BatchUpdateBlobs acknowledgement changed digest or size").into(),
+        );
+    }
+    if let Some(status) = row.status {
+        let code = Code::from_i32(status.code);
+        if code != Code::Ok {
+            return Ok(Err(Status::new(code, status.message)));
+        }
+    }
+    Ok(Ok(()))
+}
+
+fn read_items<const N: usize>(
     response: api::BatchReadBlobsResponse,
-    expected: &[&Blob; 3],
-    present: bool,
+    expected: [(&Blob, bool); N],
 ) -> Result<()> {
     if response.responses.len() != expected.len() {
         return Err(failure("BatchReadBlobs returned the wrong item count").into());
     }
-    let mut seen = [false; 3];
+    let mut seen = [false; N];
+    let blobs = expected.map(|(blob, _)| blob);
     for row in response.responses {
-        let index = match_item(expected, &mut seen, row.digest.as_ref())?;
+        let index = match_item(&blobs, &mut seen, row.digest.as_ref())?;
         let code = item_code(row.status);
+        let (blob, present) = expected[index];
         let (want_code, want_bytes): (_, &[u8]) = if present {
-            (Code::Ok, &expected[index].data)
+            (Code::Ok, &blob.data)
         } else {
             (Code::NotFound, &[])
         };
@@ -209,11 +232,13 @@ impl Client {
         )
     }
 
-    pub(super) async fn write_blobs(&mut self, record: &Record, refuse: bool) -> Result<()> {
-        let batch = [&record.output, &record.stderr];
+    async fn batch_update(
+        &mut self,
+        blobs: &[&Blob],
+    ) -> Result<std::result::Result<api::BatchUpdateBlobsResponse, Status>> {
         let request = api::BatchUpdateBlobsRequest {
             digest_function: SHA256,
-            requests: batch
+            requests: blobs
                 .iter()
                 .map(|blob| api::batch_update_blobs_request::Request {
                     digest: Some(blob.digest.clone()),
@@ -223,15 +248,31 @@ impl Client {
                 .collect(),
             ..Default::default()
         };
-        let reply = within("BatchUpdateBlobs", self.cas.batch_update_blobs(request)).await?;
-        match reply {
-            Ok(reply) => update_items(reply.into_inner(), &batch, refuse)?,
-            Err(error) if refuse && retryable(error.code()) => (),
-            Err(error) => return Err(error.into()),
-        }
+        Ok(
+            within("BatchUpdateBlobs", self.cas.batch_update_blobs(request))
+                .await?
+                .map(tonic::Response::into_inner),
+        )
+    }
 
-        let data = record.stdout.data.clone();
-        let mut name = record.stdout.upload();
+    /// Retrying a singleton cannot resubmit other items that already committed.
+    pub(super) async fn write_single_batch(
+        &mut self,
+        blob: &Blob,
+    ) -> Result<std::result::Result<(), Status>> {
+        let reply = match self.batch_update(&[blob]).await? {
+            Ok(reply) => reply,
+            Err(error) => return Ok(Err(error)),
+        };
+        single_update_item(reply, blob)
+    }
+
+    pub(super) async fn write_stream(
+        &mut self,
+        blob: &Blob,
+        mut name: String,
+    ) -> Result<std::result::Result<(), Status>> {
+        let data = blob.data.clone();
         let frames = (0..data.len()).step_by(FRAME).map(move |offset| {
             let end = (offset + FRAME).min(data.len());
             WriteRequest {
@@ -246,16 +287,99 @@ impl Client {
             self.streams.write(tokio_stream::iter(frames)),
         )
         .await?;
+        match reply {
+            Ok(reply) if reply.get_ref().committed_size == blob.digest.size_bytes => Ok(Ok(())),
+            Ok(_) => Err(failure("ByteStream.Write acknowledged the wrong committed size").into()),
+            Err(error) => Ok(Err(error)),
+        }
+    }
+
+    pub(super) async fn write_blobs(&mut self, record: &Record, refuse: bool) -> Result<()> {
+        let batch = [&record.output, &record.stderr];
+        match self.batch_update(&batch).await? {
+            Ok(reply) => update_items(reply, &batch, refuse)?,
+            Err(error) if refuse && retryable(error.code()) => (),
+            Err(error) => return Err(error.into()),
+        }
+        let reply = self
+            .write_stream(&record.stdout, record.stdout.upload())
+            .await?;
         if refuse {
             expect_error(
                 "ByteStream.Write",
                 reply,
                 &[Code::Unavailable, Code::DeadlineExceeded],
             )?;
-        } else if reply?.into_inner().committed_size != record.stdout.digest.size_bytes {
-            return Err(failure("ByteStream.Write acknowledged the wrong committed size").into());
+        } else {
+            reply?;
         }
         Ok(())
+    }
+
+    async fn find_missing(
+        &mut self,
+        digests: Vec<api::Digest>,
+    ) -> Result<std::result::Result<api::FindMissingBlobsResponse, Status>> {
+        let request = api::FindMissingBlobsRequest {
+            blob_digests: digests,
+            digest_function: SHA256,
+            ..Default::default()
+        };
+        Ok(
+            within("FindMissingBlobs", self.cas.find_missing_blobs(request))
+                .await?
+                .map(tonic::Response::into_inner),
+        )
+    }
+
+    pub(super) async fn require_missing(&mut self, expected: Vec<api::Digest>) -> Result<()> {
+        let reply = self.find_missing(expected.clone()).await??;
+        missing_items(&reply.missing_blob_digests, &expected)
+    }
+
+    async fn batch_read<const N: usize>(&mut self, expected: [(&Blob, bool); N]) -> Result<()> {
+        let request = api::BatchReadBlobsRequest {
+            digests: expected
+                .iter()
+                .map(|(blob, _)| blob.digest.clone())
+                .collect(),
+            digest_function: SHA256,
+            ..Default::default()
+        };
+        let reply = within("BatchReadBlobs", self.cas.batch_read_blobs(request)).await??;
+        read_items(reply.into_inner(), expected)
+    }
+
+    async fn query(
+        &mut self,
+        name: String,
+    ) -> Result<std::result::Result<wire::google::bytestream::QueryWriteStatusResponse, Status>>
+    {
+        let request = QueryWriteStatusRequest {
+            resource_name: name,
+        };
+        Ok(
+            within("QueryWriteStatus", self.streams.query_write_status(request))
+                .await?
+                .map(tonic::Response::into_inner),
+        )
+    }
+
+    pub(super) async fn check_wrong_size(&mut self, exact: &Blob) -> Result<()> {
+        let mut digest = exact.digest.clone();
+        digest.size_bytes += 1;
+        let wrong = Blob {
+            digest,
+            data: Vec::new(),
+        };
+        // The same hash appears twice in one request. Only the exact length can hit.
+        self.batch_read([(exact, true), (&wrong, false)]).await?;
+        expect_error(
+            "mis-sized QueryWriteStatus",
+            self.query(wrong.upload()).await?,
+            &[Code::NotFound],
+        )?;
+        self.read(&wrong, 0, 1, None).await
     }
 
     /// A degraded read must still return exact payload bytes. Presence and
@@ -274,35 +398,20 @@ impl Client {
         } else {
             expected.clone_from(&find);
         }
-        let request = api::FindMissingBlobsRequest {
-            blob_digests: find,
-            digest_function: SHA256,
-            ..Default::default()
-        };
         let mut refused = 0;
-        let reply = within("FindMissingBlobs", self.cas.find_missing_blobs(request)).await?;
+        let reply = self.find_missing(find).await?;
         match reply {
-            Ok(reply) => missing_items(&reply.into_inner().missing_blob_digests, &expected)?,
+            Ok(reply) => missing_items(&reply.missing_blob_digests, &expected)?,
             Err(error) if mode == Visibility::Degraded && retryable(error.code()) => refused += 1,
             Err(error) => return Err(error.into()),
         }
 
-        let request = api::BatchReadBlobsRequest {
-            digests: Vec::from(digests),
-            digest_function: SHA256,
-            ..Default::default()
-        };
-        let reply = within("BatchReadBlobs", self.cas.batch_read_blobs(request)).await??;
-        read_items(reply.into_inner(), &blobs, present)?;
+        self.batch_read(blobs.map(|blob| (blob, present))).await?;
         for blob in blobs {
-            let query = QueryWriteStatusRequest {
-                resource_name: blob.upload(),
-            };
-            let reply = within("QueryWriteStatus", self.streams.query_write_status(query)).await?;
+            let reply = self.query(blob.upload()).await?;
             if present {
                 match reply {
                     Ok(reply) => {
-                        let reply = reply.into_inner();
                         if !reply.complete || reply.committed_size != blob.digest.size_bytes {
                             return Err(failure(
                                 "QueryWriteStatus returned an incomplete or mis-sized object",
