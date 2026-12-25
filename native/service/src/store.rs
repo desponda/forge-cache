@@ -109,6 +109,7 @@ mod placement;
 mod presence;
 #[cfg(test)]
 mod range_tests;
+mod register_mapping;
 mod retention;
 mod retention_metrics;
 pub use debt::{RepairCount, RepairReader, RepairSnapshot};
