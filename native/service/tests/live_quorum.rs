@@ -3,6 +3,8 @@
 
 //! Two-ack online growth and repair on the newly published placement.
 
+#[path = "live_quorum/edge.rs"]
+mod edge;
 #[allow(dead_code)]
 #[path = "../examples/prefill-load/oracle.rs"]
 mod oracle;

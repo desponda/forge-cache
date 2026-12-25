@@ -38,6 +38,7 @@ use api::content_addressable_storage_server::{
 use wire::build::bazel::{remote::execution::v2 as api, semver::SemVer};
 use wire::google::rpc;
 
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const BATCH: u64 = 3 * 1024 * 1024;
 const ITEMS: usize = 4096;
 
@@ -770,7 +771,7 @@ where
         .initial_stream_window_size(128 * 1024)
         .initial_connection_window_size(1024 * 1024)
         .concurrency_limit_per_connection(8)
-        .timeout(Duration::from_secs(30))
+        .timeout(RPC_TIMEOUT)
         .add_service(
             wire::google::bytestream::byte_stream_server::ByteStreamServer::new(cache.clone()),
         )

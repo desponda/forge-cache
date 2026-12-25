@@ -396,6 +396,13 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
             }
             // Share the router's unary/body budget, including cancelled action RPCs.
             let authority = Frontend {
+                // The daemon bounds the entire inbound request. A delegate
+                // may visit several groups, so allow its full RPC budget.
+                upstream_timeout: if following {
+                    crate::RPC_TIMEOUT
+                } else {
+                    super::OWNER_TIMEOUT
+                },
                 owner: connect_owner(authority_port)?,
                 replica: Some(follower_pin.as_deref().unwrap_or(&pin).parse()?),
                 ..peers[0][0].clone()

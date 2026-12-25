@@ -713,10 +713,12 @@ cargo test --locked --manifest-path native/service/Cargo.toml --lib --bin forge-
 ```
 
 [Live edge fixtures](decisions/0016-live-edges.md) use real owner processes.
-They check two appends over an existing connection, an idle edge's first
-request after authority loss, cancellation and a replacement edge during
+They check two appends over an existing connection, an idle edge's concurrent
+first reads after authority loss, cancellation and a replacement edge during
 copy, a re-bound authority port, replaced directories, mixed policies and
-offline owner replacement. The lease tests drive 24 concurrent readers
+offline owner replacement with an upload in flight. The two-copy live
+edge test checks acknowledgements with one owner down, refusal with
+two down, and exact recovery on all owners after repair. The lease tests drive 24 concurrent readers
 past a waiting publisher. The [RAM restart tests](RAM_RESTART.md) check
 per-frontend read counts, cancellation and recovery across real restarts.
 

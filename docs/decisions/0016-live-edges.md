@@ -41,8 +41,8 @@ read service on authority failure.
 4. Atomic replacement of the membership file triggers validation under
    the shared lock. Only a verified append prefix with the original
    member identities can extend a running edge. Share old channels and
-   transfer pools. One caller refreshes the map while other calls can
-   use the authority. An offline replacement requires a new edge.
+   transfer pools. One caller refreshes the map. Other callers wait up to two seconds
+   for it and then recheck the lease. An offline replacement requires a new edge.
 5. After the action database commits the placement receipt, publish a
    32-byte local confirmation in `members.serving` by rename under
    the exclusive placement lock. It binds both pins and the exact
@@ -57,7 +57,8 @@ read service on authority failure.
 
 Each request checks filesystem identity. Publication can shift all
 traffic to one authority. Forwarded uploads pass through two bounded
-transport stages. A live edge cannot provide writes, action results
+transport stages. Delegates use the router RPC budget of 30 seconds.
+The original inbound deadline still applies. A live edge cannot provide writes, action results
 or presence confirmation during authority loss. It can serve previously
 confirmed immutable reads under shared placement. The filesystem,
 all processes and the database still share one failure domain.

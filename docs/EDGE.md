@@ -20,6 +20,11 @@ directly while the placement is stable. It forwards writes, actions,
 presence and upload status to the authority. During a placement switch
 the authority can also handle reads. Plan for that temporary load.
 Existing clients can keep their connections across repeated appends.
+If an edge missed an append and its local confirmation is absent, it
+can hold a placement lease for a live check of up to two seconds.
+That can outlast the next append's one-second lock budget. Inspect
+the generation and retry after the check completes. Cold readers
+waiting for the same refresh can also time out and retry.
 The [handoff decision](decisions/0016-live-edges.md) explains the
 locks and the confirmation stored beside membership.
 

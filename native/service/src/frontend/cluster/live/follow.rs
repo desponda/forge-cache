@@ -185,72 +185,88 @@ pub(super) enum Access {
 
 impl Router {
     pub(super) async fn access(&self, direct_read: bool) -> std::result::Result<Access, Status> {
-        let current = self.snapshot();
-        let Some(follower) = &current.follower else {
-            return Ok(Access::Direct(current, None));
-        };
-        let Authority::Remote(authority) = &current.cluster.actions else {
-            return Err(Status::internal("live edge missing authority"));
-        };
-        let delegate = || Ok(Access::Delegate(authority.clone()));
-        let permit = follower
-            .config
-            .lookups
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Status::resource_exhausted("placement lookup busy"))?;
-        let lookup = follower.clone();
-        let lease = tokio::task::spawn_blocking(move || {
-            // Keep the permit through cancellation of the waiting client.
-            let _permit = permit;
-            lookup.index.try_read()
-        })
-        .await
-        .map_err(|_| Status::unavailable("placement lookup failed"))?
-        .map_err(|_| Status::unavailable("edge namespace unavailable"))?;
-        match lease {
-            Read::Busy => delegate(),
-            Read::Current(_) if !direct_read => delegate(),
-            Read::Current(file) => Ok(Access::Direct(current, Some(file))),
-            Read::Changed(file) => {
-                let Ok(exclusive) = follower.config.refresh.clone().try_lock_owned() else {
-                    return delegate();
-                };
-                if !Arc::ptr_eq(&current, &self.snapshot()) {
-                    return delegate();
-                }
-                let refresh = follower.clone();
-                let old = current.clone();
-                let next = tokio::task::spawn_blocking(move || {
-                    let next = refresh
-                        .reload(&old)
-                        .map_err(|e| io::Error::other(e.to_string()))?;
-                    let confirmed = next.follower_pin.as_deref().is_some_and(|pin| {
-                        super::confirmation::matches(refresh.index.root(), &next.action_pin, pin)
-                    });
-                    Ok::<_, io::Error>((next, file, exclusive, confirmed))
-                })
-                .await
-                .map_err(|_| Status::unavailable("edge reload failed"))?
-                .map_err(|_| Status::unavailable("edge membership changed unexpectedly"))?;
-                let (next, file, _refresh, confirmed) = next;
-                if !confirmed {
-                    repair_status::confirm_route(
-                        follower.index.root(),
-                        &next.action_pin,
-                        next.follower_pin.as_deref(),
+        // A competing request may install a newer map while we wait.
+        // Bound retries by the maximum number of appendable groups.
+        for _ in 0..8 {
+            let current = self.snapshot();
+            let Some(follower) = &current.follower else {
+                return Ok(Access::Direct(current, None));
+            };
+            let Authority::Remote(authority) = &current.cluster.actions else {
+                return Err(Status::internal("live edge missing authority"));
+            };
+            let delegate = || Ok(Access::Delegate(authority.clone()));
+            let permit = follower
+                .config
+                .lookups
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Status::resource_exhausted("placement lookup busy"))?;
+            let lookup = follower.clone();
+            let (lease, _slot) = tokio::task::spawn_blocking(move || {
+                // Keep the permit through cancellation of the waiting client.
+                lookup.index.try_read().map(|lease| (lease, permit))
+            })
+            .await
+            .map_err(|_| Status::unavailable("placement lookup failed"))?
+            .map_err(|_| Status::unavailable("edge namespace unavailable"))?;
+            return match lease {
+                Read::Busy => delegate(),
+                Read::Current(_) if !direct_read => delegate(),
+                Read::Current(file) => Ok(Access::Direct(current, Some(file))),
+                Read::Changed(file) => {
+                    // Joining the refresher keeps an idle edge readable even
+                    // when its authority has just stopped. Lookup slots also
+                    // cap callers parked here before an upload starts.
+                    let exclusive = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        follower.config.refresh.clone().lock_owned(),
                     )
                     .await
-                    .map_err(|_| Status::unavailable("authority has not confirmed membership"))?;
+                    .map_err(|_| Status::unavailable("edge refresh busy"))?;
+                    if !Arc::ptr_eq(&current, &self.snapshot()) {
+                        continue;
+                    }
+                    let refresh = follower.clone();
+                    let old = current.clone();
+                    let next = tokio::task::spawn_blocking(move || {
+                        let next = refresh
+                            .reload(&old)
+                            .map_err(|e| io::Error::other(e.to_string()))?;
+                        let confirmed = next.follower_pin.as_deref().is_some_and(|pin| {
+                            super::confirmation::matches(
+                                refresh.index.root(),
+                                &next.action_pin,
+                                pin,
+                            )
+                        });
+                        Ok::<_, io::Error>((next, file, exclusive, confirmed))
+                    })
+                    .await
+                    .map_err(|_| Status::unavailable("edge reload failed"))?
+                    .map_err(|_| Status::unavailable("edge membership changed unexpectedly"))?;
+                    let (next, file, _refresh, confirmed) = next;
+                    if !confirmed {
+                        repair_status::confirm_route(
+                            follower.index.root(),
+                            &next.action_pin,
+                            next.follower_pin.as_deref(),
+                        )
+                        .await
+                        .map_err(|_| {
+                            Status::unavailable("authority has not confirmed membership")
+                        })?;
+                    }
+                    let next = Arc::new(next);
+                    self.swap(next.clone());
+                    if direct_read {
+                        Ok(Access::Direct(next, Some(file)))
+                    } else {
+                        delegate()
+                    }
                 }
-                let next = Arc::new(next);
-                self.swap(next.clone());
-                if direct_read {
-                    Ok(Access::Direct(next, Some(file)))
-                } else {
-                    delegate()
-                }
-            }
+            };
         }
+        Err(Status::unavailable("placement changed repeatedly"))
     }
 }

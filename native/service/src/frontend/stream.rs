@@ -1,4 +1,4 @@
-use super::{Frontend, OWNER_TIMEOUT, forward, forward_until, ram};
+use super::{Frontend, forward_until, ram};
 use crate::bytestream::{FRAME, ReadRange, timed, transfer, upload, validate_read};
 use crate::wire::google::bytestream::{
     QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse, WriteRequest,
@@ -124,7 +124,7 @@ impl ByteStream for Frontend {
         let r = request.into_inner();
         let range = validate_read(&r)?;
         let permit = transfer(&self.transfers, &self.transfer_waiters).await?;
-        let deadline = Instant::now() + OWNER_TIMEOUT;
+        let deadline = Instant::now() + self.upstream_timeout;
         let stream = self.read_frames(r, &range, deadline).await?;
         Ok(Response::new(timed(stream, permit, deadline)))
     }
@@ -151,7 +151,7 @@ impl ByteStream for Frontend {
         let channel = self.dispatch(slot)?;
         let body = tokio_stream::iter(frames(name, &payload));
         let mut client = ByteStreamClient::new(channel);
-        let response = forward(client.write(body)).await?;
+        let response = self.forward(client.write(body)).await?;
         if response.get_ref().committed_size != payload.bytes.len() as i64 {
             return Err(Status::data_loss("unexpected owner acknowledgement"));
         }
@@ -163,7 +163,8 @@ impl ByteStream for Frontend {
         request: Request<QueryWriteStatusRequest>,
     ) -> Result<Response<QueryWriteStatusResponse>, Status> {
         let mut client = ByteStreamClient::new(self.unary_channel()?);
-        forward(client.query_write_status(request.into_inner())).await
+        self.forward(client.query_write_status(request.into_inner()))
+            .await
     }
 }
 

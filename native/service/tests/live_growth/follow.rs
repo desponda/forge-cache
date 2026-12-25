@@ -360,11 +360,16 @@ async fn live_edge_follows_two_appends_on_one_connection_and_reads_without_autho
     // The second edge has served no RPCs since starting in generation 1.
     // Both appended groups have exclusive copies in this first batch.
     let idle_client = single_connection(idle_edge.ready.address).await;
-    read(
-        &idle_client,
-        &[(&outage, true), (stay, true), (&outage_middle, true)],
-    )
-    .await;
+    // A second or third caller racing the first refresh cannot rely on
+    // the authority either. Use one owner group per RPC to stay below
+    // outbound admission while exercising concurrent cold readers.
+    let rows = [(&outage, true), (stay, true), (&outage_middle, true)];
+    tokio::join!(
+        read(&idle_client, &rows[..1]),
+        read(&idle_client, &rows[1..2]),
+        read(&idle_client, &rows[2..]),
+    );
+    read(&idle_client, &rows).await;
 
     drop(idle_client);
     drop(client);

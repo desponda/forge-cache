@@ -1,4 +1,4 @@
-use super::{Frontend, forward};
+use super::Frontend;
 use crate::api::{BatchReadBlobsRequest as Request, BatchReadBlobsResponse as Reply};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex, Weak};
@@ -38,13 +38,13 @@ impl Frontend {
     pub(super) async fn read_batch(&self, r: Request) -> Result<Response<Reply>, Status> {
         let mut client = self.cas()?;
         let (Some(pending), Some(key)) = (&self.pending, eligible(&r)) else {
-            return forward(client.batch_read_blobs(r)).await;
+            return self.forward(client.batch_read_blobs(r)).await;
         };
         let fill = pending.join(key);
         fill.get_or_init(|| async {
             tokio::task::yield_now().await;
             pending.seal(&fill);
-            let reply = forward(client.batch_read_blobs(r)).await?.into_inner();
+            let reply = self.forward(client.batch_read_blobs(r)).await?.into_inner();
             verify(key, &reply)?;
             Ok(reply)
         })
