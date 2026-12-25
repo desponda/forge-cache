@@ -66,6 +66,8 @@ the capture. The runner stages inputs under the new root, rotates the
 trials in order `u1 p1 p2 u2 u3 p3`, and stops at the first failed phase.
 It retains the partial capture and launcher diagnostics. Run the offline
 reader above to validate the phase contents and produce the comparison.
+Run `sh test/guest/growth-trials/test-run-pairs.sh` for offline launcher
+contract and malformed transcript checks.
 
 | Profile | Initial seed | Foreground reads | Foreground writes | Post-publication writes | Total verified |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -83,35 +85,39 @@ The host calls `LAUNCHER PHASE_DIR PREVIOUS_PHASE_DIR` with a 600-second
 timeout and a 10-second kill grace. Phase paths are absolute and the
 working directory is `PHASE_DIR`. The launcher must supervise and reap
 all its guests on completion, signal or failure. Use a disposable
-seven-guest Linux ARM64 lab with two vCPUs per guest, procfs and sysfs,
-a loopback interface, standard shell utilities including `ip -4 -o` and
-`timeout -k`, and a writable temporary directory. Use fixed CPU,
-memory and disk settings throughout. A starting configuration is 1.5 GiB
-RAM for the router, 640 MiB per owner and a separate 2 GiB virtual volume
-per guest. These resource settings specify this fixture and are not
-verified settings for the saved captures.
+seven-guest Linux ARM64 lab, three vCPUs and 1.5 GiB RAM for the
+router, and one vCPU and at least 640 MiB RAM for each owner. Keep CPU,
+memory and disk settings fixed across all boots. The initrd needs procfs,
+sysfs, virtio block and network drivers, ext4, standard shell utilities
+including BusyBox `ip` and `timeout -k`, and a writable temporary directory.
+The adapter may impose a shorter phase deadline and must terminate and
+reap the lab on timeout.
 
 - **Volumes and boots.** For the expansion phase (`exp`), the previous
   path is `-`. Start all seven guests with fresh disposable volumes.
   For `re` (cold reopen) and `au` (direct audit), boot all seven again
   using the preceding phase's cleanly stopped volume set in slot order.
   Place any new images, clones and artifacts under the new capture root.
-  Mount each guest's private `/dev/vda` ext4 volume at `/data` with
-  `rw,noatime` and retain sync semantics. The guest script writes and
-  checks a capture, trial and slot marker on that volume before opening
-  any Forge store. The launcher owns mounting, clean unmount and VM
-  shutdown. Use fresh boot IDs for every phase and trial.
+  Attach a private 768 MiB, ext4-formatted virtio block volume as
+  `/dev/vda` for each guest, with uncached I/O and full synchronization.
+  The guest script mounts it at `/data` with `rw,noatime`, writes or
+  checks a capture, trial and slot marker before opening a store, and
+  unmounts the volume before a successful exit. Use fresh boot IDs for
+  every phase and trial.
 - **Network.** Put `forgeid=1` through `forgeid=7` and
   `forgegroups=2` on the respective guest kernel command lines. Keep
   the guests off external networks. Arrange six isolated IPv4 paths on
-  two private bridges, one bridge for each group of three. For path
-  index `n = 0..5`, configure the router with
-  `192.0.2.(1+4n)/30` and guest `n+2` with `192.0.2.(2+4n)/30`.
+  two private bridges, one bridge for each group of three. Use virtio
+  NIC MACs `02:46:43:00:ID:INDEX` where both suffix bytes are hexadecimal.
+  The router has NIC indices 0 and 1. Guest `n+2` has one NIC with index
+  `n = 0..5`. The guest script configures `192.0.2.(1+4n)/30` on the
+  router and `192.0.2.(2+4n)/30` on the owner for that path.
   The serving router listens on `127.0.0.1:19000`, the original owners
   use ports 19101–19103 and the incoming owners use 19104–19106. The
   audit binds each owner's `127.0.0.1:19090` and leaves the router idle.
-- **Signals.** Share `PHASE_DIR/bin` read-write as `/host` and run
-  `/bin/sh /host/run.sh` in each configured guest. For `exp` and
+- **Signals.** Expose `PHASE_DIR/bin` read-only to each guest as `/host` and
+  run `/bin/sh /host/run.sh` in the initrd. The adapter writes flags on
+  the host side of the share. For `exp` and
   `re`, atomically create `bin/go` after all six owners emit
   `OWNER_READY`. During `exp` only, create `bin/copying` after node 7
   emits `FIRST_DESTINATION_BYTES`. After the router emits
@@ -120,10 +126,14 @@ verified settings for the saved captures.
   Consume live output so forwarding delays do not change the measured
   overlap window.
 - **Receipts.** Save complete stdout and stderr from each guest workload
-  in `node1.log` through `node7.log` under the phase directory. Append
-  one final `FORGE_VM_EXIT=0` per guest only after the workload, unmount
-  and shutdown have all succeeded. Keep each transcript within 64 KiB
-  and fail if the limit is exceeded. Emit exactly two
+  in `node1.log` through `node7.log` under the phase directory. Capture
+  the single terminal `FORGE_VM_EXIT` emitted by the initrd supervisor
+  after the guest script returns. Require successful VM shutdown as
+  well. Keep each transcript within 64 KiB and fail if the limit is
+  exceeded. The host strips one terminal carriage return per serial
+  line and rejects duplicate, missing or nonzero exit records. Failed
+  guest commands print bounded stdout and stderr tails before deleting
+  scratch files. The host retains available logs on adapter failure. Emit exactly two
   `LAN sent=N dropped=N retries=N` records on adapter stdout, one per
   bridge, with actual unsigned decimal counters. Send launcher
   diagnostics to stderr. Finish the adapter successfully only once the

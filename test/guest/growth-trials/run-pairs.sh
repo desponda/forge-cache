@@ -60,6 +60,15 @@ bounded_log() {
     [ -f "$1" ] && [ ! -L "$1" ] && [ "$(wc -c <"$1")" -le 65536 ]
 }
 
+# Serial output can carry one terminal CR. Keep all other bytes and let
+# the exit-marker check reject any earlier marker, including CRLF markers.
+normalize_guest_log() {
+    bounded_log "$1" || return 1
+    cr=$(printf '\r')
+    sed "s/${cr}\$//" "$1" >"$1.normalized" || return 1
+    mv "$1.normalized" "$1"
+}
+
 for trial in u1 p1 p2 u2 u3 p3; do
     case "$trial" in
         u*) service=$unpaced expected=$unpaced_sha ;;
@@ -75,16 +84,23 @@ for trial in u1 p1 p2 u2 u3 p3; do
         [ "$(digest "$out/bin/forge-service")" = "$expected" ] || fail 'Service binary changed during capture'
         printf '%s\n' "$phase" "$profile" "$trial" "$identity" >"$out/bin/settings"
         echo "Running $trial$phase"
+        launcher_status=0
         (
             cd "$out"
             "$watchdog" -k 10s 600s "$launcher" "$out" "$previous"
-        ) >"$out/host.log" 2>"$out/launcher.stderr" || fail "Launcher failed in $out"
+        ) >"$out/host.log" 2>"$out/launcher.stderr" || launcher_status=$?
+        invalid_log=
+        for node in 1 2 3 4 5 6 7; do
+            log=$out/node$node.log
+            normalize_guest_log "$log" || invalid_log=$log
+        done
+        [ "$launcher_status" = 0 ] || fail "Launcher failed ($launcher_status) in $out"
+        [ -z "$invalid_log" ] || fail "Missing, oversized or invalid guest log: $invalid_log"
         bounded_log "$out/host.log" || fail "Invalid host log in $out"
         [ "$(awk '/^LAN sent=[0-9]+ dropped=[0-9]+ retries=[0-9]+$/ {n++} END {if (NR == 2) print n+0}' "$out/host.log")" = 2 ] ||
             fail "Expected two LAN counters in $out/host.log"
         for node in 1 2 3 4 5 6 7; do
             log=$out/node$node.log
-            bounded_log "$log" || fail "Invalid guest log: $log"
             [ "$(tail -n 1 "$log")" = FORGE_VM_EXIT=0 ] &&
                 [ "$(awk '/^FORGE_VM_EXIT=/ {n++} END {print n+0}' "$log")" = 1 ] ||
                 fail "Guest failed or failed to exit: $log"
