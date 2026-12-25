@@ -27,14 +27,15 @@ The kernel releases the router's abstract listener after process exit, including
 
 ## Verification
 
-From a clean checkout on Linux with Rust and Node 24, run:
+From a clean checkout on Linux with the locked Rust dependencies cached, run
+the internal checks and the process fixture.
 
 ```sh
-cargo test --locked --manifest-path native/service/Cargo.toml repair_snapshot
-cargo test --locked --manifest-path native/service/Cargo.toml repair_status_rejects_replaced_directory
-cargo build --locked --manifest-path native/service/Cargo.toml
-npm ci --ignore-scripts
-node scripts/native-repair-status.mjs native/service/target/debug/forge-service
+cargo test --offline --locked --manifest-path native/service/Cargo.toml repair_snapshot
+cargo test --offline --locked --manifest-path native/service/Cargo.toml repair_status_rejects_replaced_directory
+cargo test --offline --locked --manifest-path native/service/Cargo.toml --test repair_contracts status::
 ```
+
+The previous driver is available in Git at `cb86176:scripts/native-repair-status.mjs`.
 
 The Rust fixtures check an empty queue, duplicate admission, snapshot isolation, independent group totals, a damaged queue row and occupancy at and beyond capacity. A scan paused between records must let an action-store write proceed. The membership fixture replaces a disposable action directory after validation with a different directory at the same generation. It requires rejection of the old snapshot and checks that a fresh snapshot yields the unchanged public report without the fingerprint. The process fixture creates two groups, queues distinct known sizes during paired owner outages, checks duplicate accounting and reads acknowledged bytes through the active router. It kills and restarts the router with a nonreading client attached and verifies that an identically named ordinary file survives. It holds the diagnostic address open across startup, pauses a diagnostic client and checks action writes before and after the address becomes available. Eight concurrent polls run alongside additional action writes. The fixture then restores owners one group at a time and verifies the repaired bytes directly. It also checks an inactive router and damaged membership in the disposable directory.
