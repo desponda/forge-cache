@@ -73,7 +73,7 @@ jobs:
             --example quorum-growth-probe
           sh ../../test/guest/quorum/test-restart.sh
           sh ../../test/guest/quorum/test-voter.sh
-          for fixture in run.sh abort.sh vm/owner.sh vm/voter.sh vm/reopen.sh; do
+          for fixture in run.sh abort.sh vm/boot.sh vm/owner.sh vm/voter.sh vm/reopen.sh; do
             sh -n "../../test/guest/quorum-growth/$fixture"
           done
           cargo test --locked --offline --example growth-trials

@@ -109,3 +109,63 @@ impl Catalog {
         Ok(Worker(claimed.revision))
     }
 }
+
+/// Stop an old page from feeding a long chain of writes after cancellation.
+/// Page acquisition and activation always have their own atomic fences.
+/// This additional check caps speculative work between them. An individual
+/// object may exceed the byte window, but cannot share its window.
+#[derive(Debug)]
+pub(in crate::frontend::cluster::catalog) struct CopyWindow {
+    checked: tokio::time::Instant,
+    bytes: u64,
+}
+
+impl CopyWindow {
+    pub(in crate::frontend::cluster::catalog) fn new(checked: tokio::time::Instant) -> Self {
+        Self { checked, bytes: 0 }
+    }
+
+    fn needs_read(&self, now: tokio::time::Instant, size: u64) -> bool {
+        now.duration_since(self.checked) >= std::time::Duration::from_millis(250)
+            || (self.bytes != 0 && self.bytes.saturating_add(size) > 8 << 20)
+    }
+
+    pub(in crate::frontend::cluster::catalog) async fn admit(
+        &mut self,
+        catalog: &Catalog,
+        epoch: &Epoch,
+        worker: Worker,
+        size: u64,
+    ) -> Result<()> {
+        let now = tokio::time::Instant::now();
+        if self.needs_read(now, size) {
+            if catalog.worker_revision(epoch).await? != Some(worker.0) {
+                return Err("worker claim changed during copy".into());
+            }
+            *self = Self::new(now);
+        }
+        self.bytes += size;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CopyWindow;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    #[test]
+    fn checks_after_pacing_and_before_another_large_copy() {
+        let at = Instant::now();
+        let mut window = CopyWindow::new(at);
+        assert!(!window.needs_read(at, 16 << 20));
+        assert!(!window.needs_read(at + Duration::from_millis(249), 1));
+        assert!(window.needs_read(at + Duration::from_millis(250), 1));
+        window.bytes = 1 << 20;
+        assert!(!window.needs_read(at, 7 << 20));
+        assert!(window.needs_read(at, (7 << 20) + 1));
+        window.bytes = 16 << 20;
+        assert!(window.needs_read(at, 1));
+    }
+}

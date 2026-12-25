@@ -181,6 +181,15 @@ already require the appropriate destination copies. The copy rate is
 charges logical bytes to the copy worker. Foreground I/O and physical device
 costs need separate measurement.
 
+The worker rechecks its claim after pacing when 250 ms have elapsed or
+adding the next object would exceed 8 MiB since the last check. A single
+larger object can occupy a window by itself, up to 16 MiB. These checks
+bound additional logical work. They are neither a wall-clock cancellation
+deadline nor a bound on physical I/O across the replicas. A transfer already
+admitted can still issue writes after abort or takeover. Stop and reap the
+old coordinator before starting a replacement to enforce an aggregate rate
+limit. The catalog fences prevent a stale worker from publishing the route.
+
 The [catalog limits](QUORUM.md#publication-and-limits) and per-owner quotas
 still apply. Budget space for destination copies, retained source data,
 unfinished writes, and both tiers' indexes and logs. A voter outage that
@@ -188,6 +197,33 @@ leaves a majority can still interrupt one request. Loss of the majority
 prevents safe route changes and publication. Owner and router ports are
 fixed for their pinned identities in this loopback profile.
 
-This guide describes the implementation and its lab verification procedure.
+## Observed recovery
+
+The [ten-guest exercise](../test/guest/quorum-growth/README.md) used six
+owners, three etcd 3.7.5 voters and one control guest with two routers.
+All guests ran on one physical machine. A first run stopped at a launcher
+error. A later trial failed the original combined log budget during voter
+shutdown. The harness now measures serving and shutdown output separately.
+After a complete warm and cold pass, we strengthened the foreground
+progress assertion and repeated both phases.
+
+On the repeat, the first worker placed ID 44 on all three targets. After
+its forced stop, the successor took over at worker revision 325 from 324.
+The observed foreground operation for ID 160 finished through both routers
+while CONFIG was pending. At least one target then reported ID 105 missing.
+All three targets subsequently returned its exact bytes before cutover.
+The worker covered 160 barrier receipts and scanned 170 including ten
+later publications. Of the 160 seeds, 84 moved (11,010,048 logical bytes).
+
+Generation 2 survived a cold boot of every guest with the same bootstrap,
+CONFIG revision 418, 256 objects and 256 actions. Both fresh routers
+verified every item (512 routes). Direct verification checked 768 active
+copies including 128 items placed on the incoming group. The three
+guest networks recorded 1,262,004 sends across both phases with no drops
+or retries in the host bridge. The loopback drill separately verified
+cancellation with an unavailable destination and stale abort rejection.
+These measures establish ordering and recovery in this fixture. Bridge
+sends do not measure device writes or independent network loss.
+
 Sustained growth under contention, independent host loss, storage costs,
 and recovery at scale remain open [production gates](PRODUCTION.md).

@@ -15,6 +15,8 @@ use tokio::time::{Instant, sleep_until};
 use tonic::{Code, Status};
 
 mod worker;
+#[cfg(test)]
+pub(super) use worker::CopyWindow;
 use worker::Worker;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -325,6 +327,7 @@ pub(crate) async fn grow(
     let mut moving = 0u64;
     let mut bytes = 0u64;
     loop {
+        let mut window = worker::CopyWindow::new(Instant::now());
         let (page, more) = catalog
             .client
             .receipt_page(revision, worker.guard(), coverage.last.as_deref())
@@ -337,6 +340,7 @@ pub(crate) async fn grow(
                 continue;
             }
             sleep_until(pace.schedule(Instant::now(), size)).await;
+            window.admit(&catalog, epoch, worker, size).await?;
             live::stage_output(&current, target, key, size).await?;
             moving += 1;
             bytes += size;

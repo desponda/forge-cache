@@ -421,28 +421,32 @@ require_pending() {
         fail "expected the original pending placement at $1"
 }
 
+require_absent() {
+    [ "$collected" -eq 1 ] && [ ! -s "$out/$1.out" ] &&
+        grep -Eq "^direct ID $2 group 1: owner 1910[456] BatchReadBlobs item status 5: " "$out/$1.err" ||
+        fail "expected an incomplete target triple at $1"
+}
+
 observe_copy() {
-    # ID 44 is the first moving seed by digest order in the fixed corpus.
+    # IDs 44 and 105 are the first and 41st moving seeds in digest order.
     copy_end=$(seconds)
     copy_end=$((copy_end + 25))
     copy_attempt=0
     while running "$1"; do
         copy_attempt=$((copy_attempt + 1))
         copy_job=$1-copy-start-$copy_attempt
-        launch_direct "$copy_job" 44 1
+        launch_direct "$copy_job" "$2" 1
         collect "$copy_job" 6 4096
         if [ "$collected" -eq 0 ]; then
-            direct_receipt "$copy_job" 44 1 1 route-pending
+            direct_receipt "$copy_job" "$2" 1 1 route-pending
             mv "$out/$copy_job.out" "$out/$1-copy-start.jsonl"
             snapshot_config "$1-route-copying"
             require_pending "$1-route-copying"
-            mark 'growth_copy_verified id=44 copies=3'
+            mark "growth_copy_verified id=$2 copies=3 worker=$1"
             return
         fi
-        [ "$collected" -eq 1 ] && [ ! -s "$out/$copy_job.out" ] &&
-            grep -Eq '^direct ID 44 group 1: owner 1910[456] BatchReadBlobs item status 5: ' "$out/$copy_job.err" ||
-            fail "unexpected copy probe failure for $copy_job"
-        [ "$(seconds)" -lt "$copy_end" ] && [ "$copy_attempt" -lt 40 ] ||
+        require_absent "$copy_job" "$2"
+        [ "$(seconds)" -lt "$copy_end" ] && [ "$copy_attempt" -lt 120 ] ||
             fail 'moving seed did not reach the target before the copy-start deadline'
         sleep .1
     done
@@ -455,8 +459,8 @@ line_count() {
 }
 
 # The trusted probe flushes begin before dispatch and verified after both
-# acknowledgements and exact opposite-router reads. The offline Rust audit
-# checks the full JSONL. This gate selects one causal witness for the runner.
+# acknowledgements and exact opposite-router reads. Select a complete
+# request using the pair of matching records, independent of wall clocks.
 witness_after() {
     awk -v fence="$2" -v first="$3" -v last="$4" -v a="$router_a" -v b="$router_b" '
         function number(key, pattern, token) {
@@ -552,7 +556,7 @@ launch first-worker 16384 env FORGE_PREFILL_MIB_PER_SECOND=1 /host/forge-service
     "${prefix}"quorum-grow "$config" 1 1 "$target_triple"
 # The first worker is paced. Wait for a verified moving key on the
 # destination before interrupting it, including on separate machines.
-observe_copy first-worker
+observe_copy first-worker 44
 worker_status first-worker-status
 first_worker=$live_worker
 worker_refusal duplicate-worker "${prefix}"quorum-grow "$config" 1 1 "$target_triple"
@@ -565,8 +569,16 @@ launch grow 16384 env FORGE_PREFILL_MIB_PER_SECOND=4 /host/forge-service \
     "${prefix}"quorum-resume "$config" 1 1 "$target_triple" "$first_worker"
 grow_fence=0
 mark "growth_started traffic_fence=$grow_fence"
-observe_copy grow
-worker_status resumed-worker
+# Do not reuse a key that the stopped worker already copied as evidence
+# of progress by the new worker. Wait for the fenced claim, then observe
+# a different moving seed going from incomplete to verified.
+attempt=0
+while [ "$live_worker" = "$first_worker" ]; do
+    attempt=$((attempt + 1))
+    [ "$attempt" -le 50 ] && running grow || fail 'takeover was not observed'
+    sleep .05
+    worker_status "resumed-worker-$attempt"
+done
 [ "$live_worker" -gt "$first_worker" ] || fail 'takeover did not fence prior worker'
 worker_refusal stale-worker "${prefix}"quorum-resume "$config" 1 1 "$target_triple" "$first_worker"
 mark "worker_resumed previous=$first_worker current=$live_worker"
@@ -590,6 +602,14 @@ while running grow; do
 done
 [ -n "${overlap:-}" ] && grep -q ' growth_overlap id=' "$out/timeline" ||
     fail 'no complete foreground operation observed while growth was running'
+# A client operation has completed under the pinned prepare. No client
+# modifies seed 105. A missing target copy now and a verified triple under
+# the same CONFIG later prove that the resumed scan made new progress.
+launch_direct pending-seed 105 1
+collect pending-seed 6 4096
+require_absent pending-seed 105
+mark 'growth_copy_incomplete id=105'
+observe_copy grow 105
 complete grow 120 16384
 snapshot_config route-committed
 route_pins route-committed committed

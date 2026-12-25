@@ -244,3 +244,60 @@ async fn invalid_worker_rows_cannot_be_reclaimed_or_used_as_takeover_evidence() 
         ledger.assert_read_only();
     }
 }
+
+#[tokio::test]
+async fn copy_window_refuses_later_objects_after_takeover_or_replanning() {
+    use crate::frontend::cluster::catalog::growth::CopyWindow;
+    use tokio::time::Instant;
+
+    for abort in [false, true] {
+        let fixture = Fixture::start([0; 3]).await;
+        let catalog = &fixture.catalog;
+        let epoch = prepare(&fixture).await;
+        let worker = catalog.claim(&epoch, None).await.unwrap();
+        let mut window = CopyWindow::new(Instant::now());
+        window
+            .admit(catalog, &epoch, worker, 8 << 20)
+            .await
+            .unwrap();
+
+        // Cancellation does not retract an admitted transfer. A subsequent
+        // object crossing the byte budget must observe the new authority,
+        // even if the group is identical and the old page has more rows.
+        let other = Catalog::new(&catalog.base).unwrap();
+        other.ready().await.unwrap();
+        let (new_epoch, successor) = if abort {
+            let cleared = other
+                .advance(&epoch, &epoch.routes.abort().unwrap(), None)
+                .await
+                .unwrap();
+            let next = cleared.routes.begin(&other.base, PORTS, PINS, 2).unwrap();
+            let next = other.advance(&cleared, &next, None).await.unwrap();
+            let claim = other.claim(&next, None).await.unwrap();
+            (next, claim)
+        } else {
+            (
+                epoch.clone(),
+                other.claim(&epoch, Some(worker.0)).await.unwrap(),
+            )
+        };
+        let writes = fixture.ledger().calls.committed;
+        assert!(window.admit(catalog, &epoch, worker, 1).await.is_err());
+        assert!(
+            catalog
+                .advance(&epoch, &epoch.routes.finish().unwrap(), Some(worker))
+                .await
+                .is_err()
+        );
+        assert_eq!(fixture.ledger().calls.committed, writes);
+        let committed = other
+            .advance(
+                &new_epoch,
+                &new_epoch.routes.finish().unwrap(),
+                Some(successor),
+            )
+            .await
+            .unwrap();
+        assert_eq!(committed.routes.current.generation, 2);
+    }
+}

@@ -1,12 +1,17 @@
 # Architecture
 
-The [shared catalog](QUORUM.md) is an alternative authority for fixed triples.
+The [shared catalog](QUORUM.md) coordinates independent routers.
 Routers share CAS publication receipts, encoded action results and accounting
 in a dedicated three-voter etcd cluster. Owners still hold the bytes. New
 receipts require all three owners and a conditional catalog transaction.
 Metadata read pages and publication pages are individually consistent.
 [Decision 0018](decisions/0018-shared-catalog.md) explains concurrent writers,
-ambiguous commits and the limits on combining this with live growth.
+ambiguous commits and usage accounting. During an
+[online append](decisions/0019-online-catalog-growth.md) the original
+bootstrap remains unchanged. A prepared route requires moving uploads to
+reach the next triple first and the current triple second. A worker verifies
+the receipts through a fixed count and revision, then conditionally commits
+the new placement. The shared catalog still requires strict replication.
 
 For large artifacts a [dedicated Linux owner](decisions/0017-large-owner.md)
 can stage uploads to a private scratch file, verify content before publication

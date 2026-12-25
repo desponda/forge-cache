@@ -55,12 +55,16 @@ async fn delayed_action_loses_to_abort_and_old_evidence_cannot_cross_two_appends
     );
     assert!(stopped.routes.next.is_none());
     {
-        let ledger = fixture.ledger();
+        let mut ledger = fixture.ledger();
         assert_eq!(ledger.rows[&action].revision, original.revision);
         assert_eq!(ledger.rows[&action].value, original.value);
         assert_eq!(ledger.calls.writes.iter().sum::<usize>(), 3);
         assert_eq!(ledger.calls.committed, 2);
         ledger.assert_accounting([0, 1, 8]);
+        // Each experiment retains the fixture's 32-call loop guard. The
+        // next phase deliberately performs two full three-mutation appends.
+        assert_eq!(ledger.calls.reads, 9);
+        ledger.calls = Calls::default();
     }
 
     // Reuse the exact retired triple, activate it, then activate another
@@ -80,6 +84,8 @@ async fn delayed_action_loses_to_abort_and_old_evidence_cannot_cross_two_appends
     );
 
     let attempted = fixture.ledger().calls.writes;
+    assert_eq!(attempted.iter().sum::<usize>(), 6);
+    assert_eq!(fixture.ledger().calls.committed, 6);
     for stale in [pending.revision, second.revision] {
         assert!(!idle.publish_at(&[FIRST], Some(stale)).await.unwrap());
         assert!(

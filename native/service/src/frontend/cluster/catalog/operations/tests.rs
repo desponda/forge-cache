@@ -985,6 +985,7 @@ async fn publication_rechecks_quota_when_a_concurrent_mutation_wins_after_prefli
 
 mod abort;
 mod boundary;
+mod expansion_race;
 mod growth;
 mod scan;
 mod status;

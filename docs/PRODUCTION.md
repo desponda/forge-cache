@@ -9,6 +9,13 @@ network, log, database and stranded owner bytes in amplification results.
 Test a client endpoint failover. Two running router processes alone do not
 establish client availability.
 
+The [online catalog expansion](QUORUM_GROWTH.md) drill covers interrupted
+copying and cold restart in ten guests. Still require independent disks and
+hosts, p99 latency and refusals through cutover, concurrent client retries,
+capacity pressure on a destination and a safe policy to reclaim retained
+copies. Test concurrent loss of a voter and a storage owner before claiming
+degraded writes with this topology.
+
 The [128 MiB dedicated owner](LARGE_OBJECTS.md) isolates scratch space,
 append recovery and verified range reads on one filesystem. Before extending
 the envelope to a cluster, test concurrent transfers against a hard memory

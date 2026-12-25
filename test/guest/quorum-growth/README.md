@@ -123,7 +123,10 @@ the initrd supervisor for every guest. The role lines precede final sync
 and unmount. Owner shutdown requires status 0. Voters accept wait status 0
 or 143 from requested SIGTERM and validate the persisted backend and their
 saved voter identity on reopen. The owner and voter receipts also bind each
-role to its slot and require a new boot ID.
+role to its slot and require a new boot ID. While serving, the daemon log
+budget is 8 KiB. Each voter has a separate 16 KiB shutdown allowance for
+messages such as unsuccessful leader transfers as peers stop. Owners have
+one 8 KiB limit including shutdown.
 
 ## Read the receipts
 
@@ -131,16 +134,17 @@ In both modes the warm phase seeds IDs 0–159, starts the copier, and
 checks ID 44 on all three new owners while the same prepared CONFIG
 revision remains pending. It then kills the claimed worker and confirms
 its durable claim remains. The successor must claim a newer worker
-revision; duplicate growth and stale takeover requests must fail. Reading
-ID 44 again after takeover checks that the first worker's copy survived.
+revision. Duplicate growth and stale takeover requests must fail.
 
 For traffic IDs 160–254, the probe emits `traffic_begin` before each
 operation and `traffic_verified` after CAS and action acknowledgements
 and exact readback through the opposite router. The runner requires a
 complete pair after its fence and reads the still-identical prepared
-CONFIG revision after observing that pair. This proves at least one
-foreground operation completed before publication while a prepared copy
-had already been witnessed. It gives no timestamp for simultaneous
+CONFIG revision after observing that pair. It then requires an explicit
+missing item for ID 105 on at least one new owner. No client writes that
+seed again. The runner next verifies it on all three new owners and checks
+the same pending revision. This orders a client acknowledgement before
+new copy progress and activation. It gives no timestamp for simultaneous
 device I/O. A separate ID 255 operation starts after the committed-route
 fence. The complete cohort is checked again after both router processes
 restart.
