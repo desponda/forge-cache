@@ -1084,6 +1084,9 @@ mod chunk_alias_maintenance;
 #[path = "tests/chunk_mapping_failure.rs"]
 mod chunk_mapping_failure;
 
+#[path = "tests/register_interruption.rs"]
+mod register_interruption;
+
 #[path = "tests/identity.rs"]
 mod identity;
 
