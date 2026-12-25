@@ -11,6 +11,8 @@ mod cas_dir;
 mod edge_cancel;
 #[path = "live_growth/edge_identity.rs"]
 mod edge_identity;
+#[path = "live_growth/edge_policy.rs"]
+mod edge_policy;
 #[path = "live_growth/follow.rs"]
 mod follow;
 #[path = "live_growth/frontend.rs"]
