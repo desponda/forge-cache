@@ -14,6 +14,8 @@ use std::{
 use tokio::{io::duplex, sync::Semaphore, task::JoinSet, time::timeout};
 use tonic::{Code, transport::Endpoint};
 
+mod write_progress;
+
 const VERIFY: &str = "/forge.migration.v1.ContentVerifier/Verify";
 const WAIT: Duration = Duration::from_secs(3);
 

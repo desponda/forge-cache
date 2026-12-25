@@ -8,7 +8,17 @@ use crate::{
 };
 use http_body_util::BodyExt;
 use hyper::body::{Body as _, Frame};
+use std::{
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+};
+use tokio_stream::StreamExt as _;
 use tonic::{Request, Response, Status, Streaming, body::Body, metadata::MetadataMap};
+use tower::ServiceExt as _;
 
 #[cfg(test)]
 mod tests;
@@ -121,6 +131,23 @@ pub(super) async fn write(
     channel: RequestChannel,
     frames: impl tokio_stream::Stream<Item = WriteRequest> + Send + 'static,
 ) -> Result<Response<WriteResponse>, Status> {
+    let progress = Arc::new(WriteProgress::default());
+    let frame_progress = progress.clone();
+    let frames = frames.map(move |frame| {
+        if frame.finish_write {
+            frame_progress.finish_frame.store(true, Ordering::Release);
+        }
+        frame
+    });
+    let body_progress = progress.clone();
+    let channel = channel.map_request(move |request: hyper::Request<Body>| {
+        request.map(|body| {
+            Body::new(WriteBody {
+                body,
+                progress: body_progress.clone(),
+            })
+        })
+    });
     let mut client = tonic::client::Grpc::new(channel).max_decoding_message_size(128);
     client
         .ready()
@@ -133,9 +160,63 @@ pub(super) async fn write(
             tonic_prost::ProstCodec::default(),
         )
         .await?;
-    // A pre-reply refusal may be a normal owner failure. An error after
-    // the claimed commit contradicts it and must never count toward quorum.
-    single(reply, |_| malformed()).await.map(Response::new)
+    let mut input = body(reply)?;
+    let response = input.message().await?.ok_or_else(malformed)?;
+    // Sample at the first acknowledgement. Later upload progress cannot
+    // authorize it retroactively while we drain the reply's trailers.
+    if !progress.request_end.load(Ordering::Acquire) {
+        return Err(Status::data_loss(
+            "owner acknowledged before upload request completion",
+        ));
+    }
+    if input.message().await.map_err(|_| malformed())?.is_some() {
+        return Err(malformed());
+    }
+    finish(&mut input).await.map_err(|_| malformed())?;
+    Ok(Response::new(response))
+}
+
+#[derive(Default)]
+struct WriteProgress {
+    finish_frame: AtomicBool,
+    request_end: AtomicBool,
+}
+
+struct WriteBody {
+    body: Body,
+    progress: Arc<WriteProgress>,
+}
+
+impl hyper::body::Body for WriteBody {
+    type Data = prost::bytes::Bytes;
+    type Error = Status;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let frame = Pin::new(&mut this.body).poll_frame(cx);
+        let ended = match &frame {
+            Poll::Ready(None) => true,
+            Poll::Ready(Some(Ok(_))) => this.body.is_end_stream(),
+            _ => false,
+        };
+        // Tonic can poll the source ahead of the HTTP/2 writer. Only the
+        // encoded body's final poll counts. DATA can still be locally queued.
+        if ended && this.progress.finish_frame.load(Ordering::Acquire) {
+            this.progress.request_end.store(true, Ordering::Release);
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
 }
 
 async fn single<T>(
