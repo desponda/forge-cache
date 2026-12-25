@@ -18,6 +18,18 @@ Prepare and the insertion of the first outstanding ticket are mutually
 exclusive. The pending placement requires all three owners in each
 participating group until activation or abort.
 
+A [moving upload](decisions/0022-catalog-foreground-abort.md) in a
+two-copy catalog may abandon a prepare on a
+confirmed socket refusal or reset at the pending destination. The
+router compares the exact CONFIG bytes and revision, then verifies the
+canonical aborted route with a fresh catalog read. If another upload
+already observed this transition, one revision number on the installed
+route allows a second writer to confirm the same outcome without
+replaying the mutation. A different transition invalidates this evidence.
+Only the restored active route may then admit two acknowledgements
+with durable repair debt. [Failure boundaries](QUORUM_GROWTH.md#foreground-writes-during-owner-loss)
+describe the cases that still require a retry.
+
 The [repair worker](decisions/0021-repair-retry-order.md) remembers one
 transiently unavailable member per group and checks it first on retry.
 A hint changes the order of reads. Each successful pass still verifies

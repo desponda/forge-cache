@@ -68,6 +68,26 @@ with the third voter still offline and identical catalog and replica
 identities after a full restart. The host checker assumes a trusted log
 collector. Preserve the source revision and disk map with the logs.
 
+### Interrupted expansion on a shared catalog
+
+On Linux run the transaction, transport and probe fixtures from the root.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --features guest-lab --bin forge-service --test catalog_presence \
+  --example quorum-growth-probe
+```
+
+Require the batch and ByteStream callers to finish the triggering upload
+on the original route after a pending owner disconnects. Verify both
+one-time rollback and the cases where activation or a newer prepare
+wins. A quota refusal, a generic unavailable response or a mismatched
+pin must leave the prepare intact. Check that a missing original copy
+requires an atomic receipt and repair ticket. The
+[guest procedure](QUORUM_DRILL.md#pending-destination-loss-and-retry)
+runs each protocol first, reopens the stores before retrying the append,
+and independently verifies physical replicas and catalog visibility.
+
 ### Quorum router metrics and repair retries
 
 Run these focused Linux tests from the repository root with locked

@@ -565,6 +565,20 @@ impl ContentAddressableStorage for Cluster {
                         .flatten()
                         .any(|&i| responses[i].status.is_some())
                 {
+                    if self.tolerate_one
+                        && self.catalog().is_some()
+                        && crate::frontend::disconnected(error)
+                    {
+                        // We have no source acknowledgements. Keep the
+                        // original item refusals, fail every other item and
+                        // send no writes or catalog publications.
+                        for item in &mut responses {
+                            if item.status.is_none() {
+                                item.status = failure(Code::Unavailable);
+                            }
+                        }
+                        return Ok((std::borrow::Cow::Borrowed(route), revision));
+                    }
                     return Err(error.clone());
                 }
                 let (writer, revision) = self.after_destination(route, revision, staged).await?;

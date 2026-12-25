@@ -103,7 +103,8 @@ check](../test/guest/quorum-growth/vm/reopen.sh) requires 256 items verified
 on both routes and 768 copies verified on their active owners, including
 128 items assigned to the new triple. Use its receipts together with the
 retained bootstrap and catalog revision. The fixed-placement drill's
-`PASS quorum-drill` line covers the failure scenarios above.
+`PASS quorum-drill` line covers only the fixed-placement scenarios.
+Check the append receipts separately.
 [Growth probe receipt contract](../native/service/examples/quorum-growth-probe/README.md)
 
 ### Owner-local destination checks
@@ -191,7 +192,7 @@ catalogs. The runner owns the fault and recovery sequence. Keep
 | Trigger | The first new write is CAS batch ID 256 in `batch-first` or ByteStream ID 257 in `stream-first`. `loss-trigger.out` records exactly one acknowledgement. Before any other write, `loss-trigger-status.out` records generation 1 active on the original triple, two objects, one action, one abort, and zero repairs. The CONFIG revision advanced. The runner issues no operator abort and starts no copy worker in this phase. |
 | Continue | The remaining five blobs publish on the active placement. IDs 256–261 are split by protocol, even IDs through CAS batch and odd IDs through ByteStream. `loss-written.out` records seven objects, one action, one abort, and zero repairs. |
 | Process reopen | The runner kills both routers and all three original owners, then reopens the same original stores and ports with pending owner 5 still down. The bootstrap hash, active CONFIG bytes and revision, and catalog status match the pre-reopen evidence. `loss-audit.out` checks 21 exact original copies for IDs 255–261 against the enrolled pins, all seven ByteStream reads through router B, and correct complete status and size for the three ByteStream uploads. The probe also rechecks the seed through both routers. |
-| Retry and cutover | The runner reopens owner 5 on its original store and retries growth with both routers running. Generation 2 activates with the original prepared pins. `direct-all.jsonl` checks all seven items on their assigned destination triple, 21 exact destination copies. `verify-seed.jsonl` rechecks the seed blob and action through the routers. `loss-final.out` records `acks=2`, seven objects, one action, one abort, and zero repairs. |
+| Retry and cutover | The runner reopens owner 5 on its original store and retries growth with both routers running. Generation 2 activates with the original prepared pins. `direct-all.jsonl` checks all seven items on their assigned destination triple, 21 exact destination copies. `verify-seed.jsonl` rechecks the seed blob and action through the routers. `loss-final.out` records both triples, `acks=2`, seven objects, one action, one abort, and zero repairs. `loss-final-probe.out` checks the full status against the committed CONFIG revision. Both routers must return the correct bytes and complete upload status for all seven objects, totaling 14 reads and 14 status checks. |
 
 Require exit zero and the terminal `pending_loss_complete` marker in the
 console and timeline. Its suffix is

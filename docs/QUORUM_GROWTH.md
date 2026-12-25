@@ -56,8 +56,10 @@ transport error with a typed socket connection refusal or reset. A gRPC
 `Unavailable` reply, a timeout, a wrong pin, a bad acknowledgement, and
 local or owner `ResourceExhausted` all leave this automatic abort path
 ineligible. If an earlier destination reply refused a valid batch item,
-the router returns the later disconnect as an RPC error and skips the
-abort. The three-copy policy requires an operator to abort.
+a later destination disconnect leaves the prepare intact. In two-copy
+mode, the batch preserves earlier item errors and reports `Unavailable`
+for the other valid items. No item receives an acknowledgement in that
+case. The three-copy policy requires an operator to abort.
 
 The router compares the exact prepared CONFIG bytes and revision and
 confirms the abort by reading the resulting CONFIG. The confirmed abort
@@ -68,7 +70,11 @@ already admitted transfer can still finish copying bytes.
 
 The same request can then attempt the write on the original placement
 under the active two-copy policy, provided the router still observes
-that exact aborted revision. The abort itself supplies no write
+that exact aborted revision. Overlapping writers can confirm the same
+abort. A router that already observed the exact successor of the
+admitted prepare makes a fresh catalog read without proposing another
+mutation. A subsequent prepare or abort invalidates that evidence.
+The abort itself supplies no write
 acknowledgement. If activation wins or a newer prepare supersedes the
 abort before fallback starts, inspect the current route and submit a
 fresh write for any object that still needs publication. A stale writer
@@ -195,7 +201,10 @@ An unconfirmed result calls for a status read before retrying.
 
 3. If the exact append remains `copying` and `worker_revision` is null, rerun
    the identical `quorum-grow` after checking the current and destination
-   owners. If it has a worker revision, first confirm the previous
+   owners. Run this command only if preparing the same append again is
+   acceptable. A foreground abort can win after the status read and
+   before `quorum-grow`, which can create another prepare at the same
+   generation. If it has a worker revision, first confirm the previous
    coordinator has stopped and disable any supervisor that could restart
    it. Read status again, then pass its exact **worker revision** to the
    takeover command. The new claim fences the old worker. Copying starts

@@ -193,9 +193,10 @@ one 8 KiB limit including shutdown.
 
 ## Read the receipts
 
-In both modes the warm phase seeds IDs 0–159, starts the copier, and
-checks ID 44 on all three new owners while the same prepared CONFIG
-revision remains pending. It then kills the claimed worker and confirms
+The default warm loopback drill and the fresh ten-guest run each seed
+IDs 0–159, start the copier, and
+check ID 44 on all three new owners while the same prepared CONFIG
+revision remains pending. Each then kills the claimed worker and confirms
 its durable claim remains. The successor must claim a newer worker
 revision. Duplicate growth and stale takeover requests must fail.
 

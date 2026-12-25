@@ -265,7 +265,9 @@ configuration and the router's known history.
 In a two-copy catalog, a typed socket connection refusal or reset from a
 pending destination can trigger an abort during a moving CAS or ByteStream
 write. The router can continue on the original placement after observing
-the exact aborted revision. A source-owner failure, gRPC refusal, timeout,
+the exact aborted revision. Overlapping uploads on the same router can
+share that outcome only while a fresh catalog read still confirms the
+same rollback. A source-owner failure, gRPC refusal, timeout,
 integrity or identity error, or quota or admission refusal does not
 authorize this automatic abort. If activation or a newer prepare wins the
 race, confirm the current route before retrying unpublished objects.

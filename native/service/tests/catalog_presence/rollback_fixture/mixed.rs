@@ -114,7 +114,7 @@ async fn require_pending_after_refusal(refusal: Refusal) {
         fixture.stop_target(1);
     }
 
-    let error = unary::<_, api::BatchUpdateBlobsResponse>(
+    let result = unary::<_, api::BatchUpdateBlobsResponse>(
         fixture.routers[0].ready.address,
         WRITE,
         api::BatchUpdateBlobsRequest {
@@ -129,10 +129,31 @@ async fn require_pending_after_refusal(refusal: Refusal) {
             ..Default::default()
         },
     )
-    .await
-    .expect_err("the pending batch must refuse");
-    assert_eq!(error.code(), Code::Unavailable, "{error}");
-    assert_eq!(error.message(), UNAVAILABLE);
+    .await;
+    match refusal {
+        Refusal::GrpcUnavailable => {
+            let error = result.expect_err("the pending batch must refuse");
+            assert_eq!(error.code(), Code::Unavailable, "{error}");
+            assert_eq!(error.message(), UNAVAILABLE);
+        }
+        Refusal::ItemThenDisconnect => {
+            let items = result
+                .expect("retain per-item errors across a disconnect")
+                .into_inner()
+                .responses;
+            assert_eq!(items.len(), PAYLOADS.len());
+            for ((item, bytes), expected) in items
+                .iter()
+                .zip(PAYLOADS)
+                .zip([Code::DataLoss, Code::Unavailable])
+            {
+                assert_eq!(item.digest.as_ref(), Some(&api_digest(bytes)));
+                let failure = item.status.as_ref().expect("no unwritten item can succeed");
+                assert_eq!(failure.code, expected as i32);
+                assert_ne!(failure.message, "fixture item corruption");
+            }
+        }
+    }
     assert_eq!(observed.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.status(), pending);
 

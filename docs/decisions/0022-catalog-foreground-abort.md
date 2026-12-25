@@ -24,7 +24,9 @@ source chain for a `std::io::Error` of kind `ConnectionRefused` or
 or message, elapsed deadline, identity or integrity failure, quota or
 local admission refusal never qualifies by itself. If a destination
 already refused a valid batch item, a later disconnect does not trigger
-the abort for that request. Current-triple failures remain outside
+the abort for that request. Return the observed per-item refusals and
+mark all remaining valid items unavailable. No original-owner operation
+or publication follows that failed batch. Current-triple failures remain outside
 foreground abort. The strict three-copy policy retains operator-only
 abort.
 
