@@ -103,15 +103,11 @@ impl Repeated {
         (state.revision, state.rows)
     }
 
-    pub(super) fn reply(
+    pub(super) fn transact(
         &self,
         voter: u64,
         request: &Transaction,
-    ) -> Option<Result<TransactionReply, Status>> {
-        Some(self.transact(voter, request))
-    }
-
-    fn transact(&self, voter: u64, request: &Transaction) -> Result<TransactionReply, Status> {
+    ) -> Result<TransactionReply, Status> {
         let mut state = self.state.lock().unwrap();
         let rows = if *request == self.bootstrap {
             state.record(Event::Bootstrap)?;
@@ -323,6 +319,30 @@ async fn owner_bytes(owner: &Service, index: usize, present: bool) {
     assert_eq!(row.data.as_ref(), if present { data } else { &[] });
 }
 
+async fn repeat_stream(router: &Service, data: &[u8]) {
+    use wire::google::bytestream::{WriteRequest, byte_stream_client::ByteStreamClient};
+
+    let channel = Channel::from_shared(format!("http://{}", router.ready.address))
+        .unwrap()
+        .connect_lazy();
+    let key = digest(data);
+    let request = WriteRequest {
+        resource_name: format!("uploads/repeat/blobs/{}/{}", key.hash, key.size_bytes),
+        data: data.to_vec(),
+        finish_write: true,
+        ..Default::default()
+    };
+    let response = timeout(
+        CALL,
+        ByteStreamClient::new(channel).write(tokio_stream::once(request)),
+    )
+    .await
+    .expect("duplicate upload deadline")
+    .expect("duplicate upload")
+    .into_inner();
+    assert_eq!(response.committed_size, key.size_bytes);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn duplicate_recreates_owner_copy_without_an_extra_catalog_lookup() {
     let root = TestRoot::new().unwrap();
@@ -384,6 +404,8 @@ async fn duplicate_recreates_owner_copy_without_an_extra_catalog_lookup() {
     assert_eq!(catalog.take_events(), [Event::Bootstrap]);
     write_batch(&router, &[0]).await;
     let duplicate = catalog.take_events();
+    repeat_stream(&router, BODIES[0]).await;
+    assert_eq!(catalog.take_events(), [Event::Lookup(vec![0])]);
     for owner in &owners {
         owner_bytes(owner, 0, true).await;
     }
@@ -391,12 +413,13 @@ async fn duplicate_recreates_owner_copy_without_an_extra_catalog_lookup() {
 
     write_batch(&router, &[0, 1, 0]).await;
     let mixed = catalog.take_events();
-    assert_eq!(mixed.first(), Some(&Event::Lookup(vec![0, 1])));
-    assert_eq!(mixed.last(), Some(&Event::Publish(1)));
-    assert!(
-        mixed.len() == 2
-            || matches!(mixed.as_slice(), [_, Event::Lookup(keys), _] if matches!(keys.as_slice(), [1] | [0, 1])),
-        "unexpected mixed publication sequence: {mixed:?}",
+    assert_eq!(
+        mixed,
+        [
+            Event::Lookup(vec![0, 1]),
+            Event::Lookup(vec![1]),
+            Event::Publish(1)
+        ]
     );
     assert_eq!(catalog.committed(), (3, [Some(2), Some(3)]));
     for owner in &owners {

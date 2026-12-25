@@ -7,6 +7,10 @@ mod support;
 
 #[path = "catalog_presence/owner_status.rs"]
 mod owner_status;
+#[path = "catalog_presence/repeated.rs"]
+mod repeated;
+#[path = "catalog_presence/unpublished.rs"]
+mod unpublished;
 #[path = "catalog_presence/upload_lifetime.rs"]
 mod upload_lifetime;
 
@@ -189,6 +193,8 @@ struct RangeReply {
 struct ReadReply {
     #[prost(message, optional, tag = "1")]
     range: Option<RangeReply>,
+    #[prost(message, optional, tag = "2")]
+    written: Option<Empty>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -285,6 +291,7 @@ struct MetadataFixture {
     usage: Vec<u8>,
     published_probe: Option<Row>,
     uploads: Option<upload_lifetime::Publications>,
+    repeated: Option<repeated::Repeated>,
 }
 
 #[derive(Clone)]
@@ -298,6 +305,9 @@ impl Endpoint for Catalog {
     const PATH: &'static str = TXN;
 
     async fn reply(&self, request: Transaction) -> Result<TransactionReply, Status> {
+        if let Some(repeated) = &self.1.repeated {
+            return repeated.transact(self.0, &request);
+        }
         if let Some(uploads) = &self.1.uploads
             && let Some(error) = uploads.hold(&request).await
         {
@@ -311,6 +321,7 @@ impl Endpoint for Catalog {
             .map_or(1, |row| row.revision);
         if request == self.1.bootstrap {
             responses.push(ReadReply {
+                written: None,
                 range: Some(RangeReply {
                     rows: vec![Row {
                         key: CONFIG.to_vec(),
@@ -335,6 +346,7 @@ impl Endpoint for Catalog {
                 .as_ref()
                 .filter(|_| request == self.1.probe);
             responses.push(ReadReply {
+                written: None,
                 range: Some(RangeReply {
                     rows: receipt.cloned().into_iter().collect(),
                     count: i64::from(receipt.is_some()),
@@ -346,6 +358,7 @@ impl Endpoint for Catalog {
             ));
         }
         responses.push(ReadReply {
+            written: None,
             range: Some(RangeReply {
                 rows: vec![Row {
                     key: USAGE.to_vec(),
@@ -415,6 +428,7 @@ fn catalog_fixture(config: Vec<u8>) -> MetadataFixture {
         usage: seal(USAGE, &[0; 24]),
         published_probe: None,
         uploads: None,
+        repeated: None,
     }
 }
 

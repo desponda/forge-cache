@@ -177,7 +177,12 @@ impl Catalog {
     /// Receipts are immutable. A concurrent publication of an earlier key
     /// can make this estimate conservative. This is not a reservation, so
     /// each commit still checks the latest counters and their revision.
-    pub(in super::super) async fn preflight(&self, items: &[Blob]) -> Result<(), Status> {
+    /// Return only keys whose receipts may still need publication. Always
+    /// resend the payload to the owners, even for an immutable receipt.
+    pub(in super::super) async fn preflight(
+        &self,
+        items: &[Blob],
+    ) -> Result<HashSet<Blob>, Status> {
         if items.len() > crate::ITEMS {
             return Err(Status::resource_exhausted("too many entries"));
         }
@@ -193,10 +198,11 @@ impl Catalog {
         drop(sizes);
         let (missing, usage) = self.inspect(items).await?;
         let Some(usage) = usage else {
-            return self.ready().await;
+            self.ready().await?;
+            return Ok(missing);
         };
         usage.add_blobs(missing.len() as u64)?;
-        Ok(())
+        Ok(missing)
     }
 
     pub(in super::super) async fn require(&self, items: &[Blob]) -> Result<(), Status> {

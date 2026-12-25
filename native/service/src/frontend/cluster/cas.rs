@@ -526,9 +526,12 @@ impl ContentAddressableStorage for Cluster {
                 status: outcome,
             });
         }
-        if let Some(catalog) = self.catalog() {
-            catalog.preflight(&successful_items(&responses)?).await?;
-        }
+        let publication = if let Some(catalog) = self.catalog() {
+            let pending = catalog.preflight(&successful_items(&responses)?).await?;
+            Some((catalog, pending))
+        } else {
+            None
+        };
         let kind = self.unary_kind();
         if let Some((target, moving)) = staging
             && moving.iter().any(|group| !group.is_empty())
@@ -564,8 +567,11 @@ impl ContentAddressableStorage for Cluster {
             self.update_groups(&r, groups, &mut responses, kind, None)
                 .await?;
         }
-        if let Some(catalog) = self.catalog() {
-            let accepted = successful_items(&responses)?;
+        if let Some((catalog, pending)) = publication
+            && !pending.is_empty()
+        {
+            let mut accepted = successful_items(&responses)?;
+            accepted.retain(|key| pending.contains(key));
             if let Err(error) = catalog.publish(&accepted).await {
                 if !matches!(error.code(), Code::ResourceExhausted | Code::Aborted) {
                     return Err(error);

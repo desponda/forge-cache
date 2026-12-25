@@ -481,9 +481,14 @@ impl ByteStream for Cluster {
             return Err(Status::invalid_argument("upload digest mismatch"));
         }
         let committed_size = bytes.len() as i64;
-        if let Some(catalog) = self.catalog() {
-            catalog.preflight(&[(key, committed_size as u64)]).await?;
-        }
+        let receipt = [(key, committed_size as u64)];
+        let publication = if let Some(catalog) = self.catalog()
+            && !catalog.preflight(&receipt).await?.is_empty()
+        {
+            Some(catalog)
+        } else {
+            None
+        };
         let payload = Arc::new(Upload {
             bytes,
             _transfer: permit,
@@ -511,8 +516,8 @@ impl ByteStream for Cluster {
         // Each HTTP/2 body retains its own reference until drained. Once
         // the owners replied, metadata I/O needs only the digest and size.
         drop(payload);
-        if let Some(catalog) = self.catalog() {
-            catalog.publish(&[(key, committed_size as u64)]).await?;
+        if let Some(catalog) = publication {
+            catalog.publish(&receipt).await?;
         }
         Ok(Response::new(WriteResponse { committed_size }))
     }

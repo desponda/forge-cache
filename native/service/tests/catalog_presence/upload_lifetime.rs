@@ -312,6 +312,20 @@ async fn blocked_catalog_publications_leave_the_transfer_pool_available() {
     drop(gates);
     expect_unpublished(&mut routed, &objects).await;
 
+    // A second router has no local publication history. Physical copies
+    // alone must never satisfy a read, completion or action dependency.
+    let mut reader = start_router(&root, &metadata.config);
+    let object = &objects[0];
+    super::unpublished::verify(
+        &reader,
+        &owners,
+        &object.upload,
+        &object.resource,
+        &object.body,
+    )
+    .await;
+    stop(&mut reader);
+
     // Every owner persisted the four uploads before the fake saw a mutation.
     // Verify exact bytes directly while the router still reports no receipts.
     for owner in &owners {

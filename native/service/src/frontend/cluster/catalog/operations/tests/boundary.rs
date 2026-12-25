@@ -174,7 +174,9 @@ async fn last_page_conflicts_stop_at_the_retry_limit_and_retry_charges_only_the_
         assert_eq!(
             ledger.calls,
             Calls {
-                reads: 12,
+                // Seed, preflight, eight tail attempts and conflict recovery.
+                // The immutable prefix needs no second publication lookup.
+                reads: 11,
                 writes: [9, 0, 0],
                 committed: 1
             }
@@ -189,7 +191,8 @@ async fn last_page_conflicts_stop_at_the_retry_limit_and_retry_charges_only_the_
     assert_eq!(
         ledger.calls,
         Calls {
-            reads: 15,
+            // One retry preflight and one tail publication lookup.
+            reads: 13,
             writes: [10, 0, 0],
             committed: 2
         }
