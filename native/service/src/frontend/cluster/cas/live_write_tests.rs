@@ -1,5 +1,5 @@
 use super::{
-    super::{Authority, Placement, connect, rotation},
+    super::{Authority, Placement, connect, rotation, wave::Waves},
     *,
 };
 use crate::{
@@ -18,7 +18,7 @@ use std::{
     net::Ipv4Addr,
     sync::{Arc, Mutex},
 };
-use tokio::{net::TcpListener, task::JoinSet};
+use tokio::{net::TcpListener, sync::Notify, task::JoinSet, time::sleep};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{
     Streaming,
@@ -43,6 +43,9 @@ enum Fault {
     WrongItemMember,
     TransientItems(Code),
     StallUpload,
+    UploadWrongMember,
+    UploadResourceExhausted,
+    SlowLookup,
 }
 
 #[derive(Clone, Copy)]
@@ -69,6 +72,7 @@ struct Owner {
     visits: Arc<Mutex<Vec<Visit>>>,
     fault: Fault,
     proof: Arc<Mutex<[Proof; 2]>>,
+    upload_gate: Option<Arc<Notify>>,
 }
 
 impl Owner {
@@ -96,6 +100,12 @@ impl Owner {
             Proof::Complete
         }
     }
+
+    async fn delay_lookup(&self) {
+        if matches!(self.fault, Fault::SlowLookup) {
+            sleep(Duration::from_millis(2700)).await;
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -111,6 +121,7 @@ impl ContentAddressableStorage for Owner {
         let moving = put(MOVES).digest.unwrap();
         let requested_moving = request.blob_digests.contains(&moving);
         self.record(Visit::Lookup(self.member, request.blob_digests))?;
+        self.delay_lookup().await;
         let missing_blob_digests = match self.proof() {
             Proof::Missing if requested_moving => vec![moving],
             Proof::WrongSize if requested_moving => vec![api::Digest {
@@ -185,6 +196,7 @@ impl ByteStream for Owner {
         let name = request.into_inner().resource_name;
         let (key, size) = crate::bytestream::resource(&name, true)?;
         self.record(Visit::Status(self.member, name))?;
+        self.delay_lookup().await;
         let mut reply = QueryWriteStatusResponse {
             complete: true,
             committed_size: size as i64,
@@ -214,9 +226,22 @@ impl ByteStream for Owner {
         assert!(frames.message().await?.is_none());
         let size = frame.data.len() as i64;
         self.record(Visit::Upload(self.member, frame))?;
+        if let Some(gate) = &self.upload_gate {
+            // Only return the hard response when the first target has entered
+            // its stalled or capacity-refused upload.
+            match self.member {
+                3 => gate.notify_one(),
+                4 => gate.notified().await,
+                _ => {}
+            }
+        }
         match self.fault {
             Fault::FailRpc => Err(Status::unavailable("destination unavailable")),
             Fault::StallUpload => std::future::pending().await,
+            Fault::UploadWrongMember => Err(Status::unavailable(crate::incoming::WRONG_MEMBER)),
+            Fault::UploadResourceExhausted => {
+                Err(Status::resource_exhausted("fixture target upload capacity"))
+            }
             Fault::WrongSize => Ok(Response::new(WriteResponse {
                 committed_size: size - 1,
             })),
@@ -241,6 +266,28 @@ impl Fixture {
     }
 
     async fn start_with(two_ack: bool, source_fault: Fault, target: (usize, Fault)) -> Self {
+        let mut faults = [Fault::None; 6];
+        faults[2] = source_fault;
+        faults[target.0] = target.1;
+        Self::start_layout(two_ack, faults, None, None).await
+    }
+
+    async fn parallel(faults: [Fault; 6], synchronize_uploads: bool) -> Self {
+        Self::start_layout(
+            true,
+            faults,
+            Some(Arc::new(Waves::default())),
+            synchronize_uploads.then(|| Arc::new(Notify::new())),
+        )
+        .await
+    }
+
+    async fn start_layout(
+        two_ack: bool,
+        faults: [Fault; 6],
+        waves: Option<Arc<Waves>>,
+        upload_gate: Option<Arc<Notify>>,
+    ) -> Self {
         let visits = Arc::new(Mutex::new(Vec::new()));
         let proof = Arc::new(Mutex::new([Proof::Complete; 2]));
         let mut servers = JoinSet::new();
@@ -248,13 +295,7 @@ impl Fixture {
         for (member, port) in ports.iter_mut().flatten().enumerate() {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             *port = listener.local_addr().unwrap().port();
-            let fault = if member == target.0 {
-                target.1
-            } else if member == 2 {
-                source_fault
-            } else {
-                Fault::None
-            };
+            let fault = faults[member];
             let id = if matches!(fault, Fault::WrongMember) {
                 77
             } else {
@@ -267,6 +308,7 @@ impl Fixture {
                 visits: Arc::clone(&visits),
                 fault,
                 proof: Arc::clone(&proof),
+                upload_gate: upload_gate.clone(),
             };
             servers.spawn(async move {
                 Server::builder()
@@ -305,7 +347,7 @@ impl Fixture {
             early_fallback: false,
             local_verify: false,
             proofs: Arc::default(),
-            waves: None,
+            waves,
             rotation: Arc::new(rotation::Rotation::new(2)),
             placement: Arc::new(expanded),
             metrics: None,
@@ -378,7 +420,19 @@ impl Fixture {
     }
 
     fn check_visits(&self, expected: Vec<Visit>) {
-        assert_eq!(std::mem::take(&mut *self.visits.lock().unwrap()), expected);
+        assert_eq!(self.take_visits(), expected);
+    }
+
+    fn take_visits(&self) -> Vec<Visit> {
+        std::mem::take(&mut *self.visits.lock().unwrap())
+    }
+
+    fn check_unordered_visits(&self, expected: impl Fn(usize) -> Visit) {
+        let visits = self.take_visits();
+        assert_eq!(visits.len(), 6, "{visits:?}");
+        for member in 0..6 {
+            assert!(visits.contains(&expected(member)), "{visits:?}");
+        }
     }
 
     fn check_debt(&self, blobs: &[&[u8]]) {
@@ -817,6 +871,140 @@ async fn quorum_bytestream_rejects_wrong_member_and_bad_ack_without_touching_sou
             .finish((3..end).map(|i| Visit::Upload(i, frame.clone())).collect())
             .await;
     }
+}
+
+async fn mixed_upload_fails_without_source_writes(first: Fault, hard: Fault, expected: Status) {
+    let mut fixture = Fixture::parallel(
+        [
+            Fault::None,
+            Fault::None,
+            Fault::None,
+            first,
+            hard,
+            Fault::None,
+        ],
+        true,
+    )
+    .await;
+    let frame = upload_frame(MOVES);
+    let mut client = fixture.bytestream().await;
+    let reply = timeout_at(
+        Instant::now() + Duration::from_secs(5),
+        client.write(tokio_stream::iter([frame.clone()])),
+    )
+    .await
+    .expect("mixed upload finishes within the foreground budget");
+    let visits = fixture.take_visits();
+    assert!(
+        visits.contains(&Visit::Upload(3, frame.clone())),
+        "{visits:?}"
+    );
+    assert!(visits.contains(&Visit::Upload(4, frame)), "{visits:?}");
+    assert!(
+        visits
+            .iter()
+            .all(|visit| matches!(visit, Visit::Upload(member, _) if *member >= 3)),
+        "the original group received writes after a hard destination response: {visits:?}"
+    );
+    let error = reply.expect_err("the hard destination response must fail the upload");
+    assert_eq!(error.code(), expected.code());
+    assert_eq!(error.message(), expected.message());
+    fixture.check_debt(&[]);
+    fixture.finish(vec![]).await;
+}
+
+#[tokio::test]
+async fn quorum_parallel_upload_preserves_wrong_member_while_another_peer_stalls() {
+    mixed_upload_fails_without_source_writes(
+        Fault::StallUpload,
+        Fault::UploadWrongMember,
+        Status::unavailable(crate::incoming::WRONG_MEMBER),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn quorum_parallel_upload_preserves_bad_ack_while_another_peer_stalls() {
+    mixed_upload_fails_without_source_writes(
+        Fault::StallUpload,
+        Fault::WrongSize,
+        Status::data_loss("unexpected replica acknowledgement"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn quorum_parallel_upload_prioritizes_hard_response_over_capacity_refusal() {
+    mixed_upload_fails_without_source_writes(
+        Fault::UploadResourceExhausted,
+        Fault::WrongSize,
+        Status::data_loss("unexpected replica acknowledgement"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn quorum_parallel_upload_with_only_a_stall_can_still_fall_back() {
+    let mut faults = [Fault::None; 6];
+    faults[2] = Fault::FailRpc;
+    faults[3] = Fault::StallUpload;
+    let mut fixture = Fixture::parallel(faults, false).await;
+    let mut client = fixture.bytestream().await;
+    let frame = upload_frame(MOVES);
+    let reply = timeout_at(
+        Instant::now() + Duration::from_secs(5),
+        client.write(tokio_stream::iter([frame.clone()])),
+    )
+    .await
+    .expect("the destination stall leaves time for original quorum")
+    .expect("an otherwise healthy wave permits fallback")
+    .into_inner();
+    assert_eq!(reply.committed_size, frame.data.len() as i64);
+    fixture.check_debt(&[MOVES]);
+    fixture.check_unordered_visits(|member| Visit::Upload(member, frame.clone()));
+    fixture.finish(vec![]).await;
+}
+
+#[tokio::test]
+async fn quorum_presence_uses_remaining_lookup_budget_after_a_slow_source() {
+    let mut faults = [Fault::None; 6];
+    faults[2] = Fault::SlowLookup;
+    let fixture = Fixture::parallel(faults, false).await;
+    let digest = put(MOVES).digest.unwrap();
+    let missing = timeout_at(
+        Instant::now() + Duration::from_secs(5),
+        fixture.missing(std::slice::from_ref(&digest)),
+    )
+    .await
+    .expect("both placements fit in the lookup budget")
+    .unwrap();
+    assert!(missing.is_empty());
+    fixture.check_unordered_visits(|member| Visit::Lookup(member, vec![digest.clone()]));
+    fixture.finish(vec![]).await;
+}
+
+#[tokio::test]
+async fn quorum_write_status_uses_remaining_lookup_budget_after_a_slow_source() {
+    let mut faults = [Fault::None; 6];
+    faults[2] = Fault::SlowLookup;
+    let mut fixture = Fixture::parallel(faults, false).await;
+    let mut client = fixture.bytestream().await;
+    let frame = upload_frame(MOVES);
+    let status = QueryWriteStatusRequest {
+        resource_name: frame.resource_name,
+    };
+    let reply = timeout_at(
+        Instant::now() + Duration::from_secs(5),
+        client.query_write_status(status.clone()),
+    )
+    .await
+    .expect("both placements fit in the write status budget")
+    .unwrap()
+    .into_inner();
+    assert!(reply.complete);
+    assert_eq!(reply.committed_size, frame.data.len() as i64);
+    fixture.check_unordered_visits(|member| Visit::Status(member, status.resource_name.clone()));
+    fixture.finish(vec![]).await;
 }
 
 #[tokio::test]
