@@ -179,6 +179,8 @@ mod tests {
             (2, "pending_revision", json!(8)),
             (2, "router_ports", json!([19000, 19001])),
             (3, "elapsed_us", json!(0)),
+            (3, "elapsed_us", json!(90_000_001)),
+            (4, "elapsed_us", json!(90_000_001)),
             (4, "verified_copies", json!(20)),
             (4, "extra", json!(true)),
         ] {
