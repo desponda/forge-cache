@@ -25,7 +25,7 @@ use std::{
 };
 use tokio::{runtime, sync::oneshot, time::timeout};
 use tokio_stream::{StreamExt, iter};
-use tonic::{Code, body::Body, service::Routes};
+use tonic::{Code, Request, body::Body, service::Routes};
 use tower::ServiceExt;
 
 const SIZE: usize = OBJECT_LIMIT + 1;
@@ -287,7 +287,7 @@ async fn four_buffered_large_ranges_return_one_slot_after_the_last_slice_drops()
     let dir = Dir::new();
     let (store, key) = seeded_store(&dir);
     let mut cache = Cache::new(store);
-    cache.staging = Some(Budget::open(&dir.0).unwrap());
+    cache.staging = Some(Budget::open_with_floor(&dir.0, 0).unwrap());
     let transfers = &cache.transfers;
     let waiters = &cache.transfer_waiters;
     let wait_capacity = waiters.available_permits();
@@ -329,7 +329,7 @@ async fn four_buffered_large_ranges_return_one_slot_after_the_last_slice_drops()
     assert_eq!(transfers.available_permits(), 0);
     assert_eq!(&slice[..], &[0]);
 
-    let mut waiting = std::pin::pin!(start(tail));
+    let mut waiting = std::pin::pin!(start(tail + 1));
     poll_fn(|cx| {
         assert!(waiting.as_mut().poll(cx).is_pending());
         Poll::Ready(())
@@ -353,16 +353,27 @@ async fn four_buffered_large_ranges_return_one_slot_after_the_last_slice_drops()
     timeout(DEADLINE, async {
         while let Some(frame) = recovered.next().await {
             let frame = frame.unwrap();
-            assert_eq!(frame.data.len(), FRAME);
+            assert!(!frame.data.is_empty());
+            assert_eq!(
+                frame.data.len(),
+                FRAME.min(LARGE_READ_BUFFER_LIMIT - 1 - verified)
+            );
             assert!(frame.data.iter().all(|&byte| byte == 0));
             verified += frame.data.len();
         }
     })
     .await
     .unwrap();
-    assert_eq!(verified, LARGE_READ_BUFFER_LIMIT);
+    assert_eq!(verified, LARGE_READ_BUFFER_LIMIT - 1);
     assert_eq!(transfers.available_permits(), 1);
     drop((two, three, four));
+    assert_eq!(transfers.available_permits(), 4);
+    let mut empty = timeout(DEADLINE, start(SIZE))
+        .await
+        .unwrap()
+        .unwrap()
+        .into_inner();
+    assert!(timeout(DEADLINE, empty.next()).await.unwrap().is_none());
     assert_eq!(transfers.available_permits(), 4);
 }
 
