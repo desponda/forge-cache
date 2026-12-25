@@ -1,5 +1,9 @@
-use super::{Authority, Cluster};
+use super::{
+    Authority, Cluster,
+    live::{ReplacementWrite, Router},
+};
 use crate::{
+    Backend,
     actions::{action_key, dependencies, validate_result},
     api::{
         ActionResult, GetActionResultRequest, UpdateActionResultRequest,
@@ -8,6 +12,8 @@ use crate::{
     scope, storage_error,
 };
 use prost::Message;
+use std::sync::Arc;
+use tokio::time::{Instant, timeout_at};
 use tonic::{Code, Request, Response, Status};
 
 fn publication_error(error: Status) -> Status {
@@ -19,7 +25,11 @@ fn publication_error(error: Status) -> Status {
 }
 
 impl Cluster {
-    async fn verify_outputs(&self, result: &ActionResult, publish: bool) -> Result<i64, Status> {
+    async fn verify_outputs(
+        &self,
+        result: &ActionResult,
+        publish: bool,
+    ) -> Result<(i64, Option<Arc<ReplacementWrite>>), Status> {
         // Keep one verified output at a time. Shared action validation caps
         // total distinct logical bytes and checks stdout and stderr too.
         let mut pending = Vec::new();
@@ -31,19 +41,41 @@ impl Cluster {
         }
         let (view, revision) = self.routed()?;
         let route = view.as_ref();
-        for (key, size) in outputs {
-            if route.verify_dependency(key, size, publish).await? {
-                pending.push((key, size));
+        let group = route
+            .replacement_group()
+            .filter(|&group| publish && outputs.iter().any(|(key, _)| route.shard(key) == group));
+        let replacement = group.map(|_| route.admit_replacement_write()).transpose()?;
+        let verify = async {
+            for (key, size) in outputs {
+                if let Some(replacement) = &replacement
+                    && group == Some(route.shard(&key))
+                {
+                    replacement.verify_output(key, size).await?;
+                    pending.push((key, size));
+                    continue;
+                }
+                if route.verify_dependency(key, size, publish).await? {
+                    pending.push((key, size));
+                }
+                if publish && let Some(target) = route.destination() {
+                    let until = Instant::now() + super::stream::PEER_TIMEOUT;
+                    route
+                        .stage_write(until, super::live::stage_output(route, target, key, size))
+                        .await?;
+                }
             }
-            if publish && let Some(target) = route.destination() {
-                let until = tokio::time::Instant::now() + super::stream::PEER_TIMEOUT;
-                route
-                    .stage_write(until, super::live::stage_output(route, target, key, size))
-                    .await?;
-            }
+            route.record_mutation(pending, replacement.clone()).await
+        };
+        if replacement.is_some() {
+            timeout_at(Instant::now() + crate::frontend::OWNER_TIMEOUT, verify)
+                .await
+                .map_err(|_| {
+                    Status::deadline_exceeded("replacement action verification timed out")
+                })??;
+        } else {
+            verify.await?;
         }
-        route.record(pending).await?;
-        Ok(revision)
+        Ok((revision, replacement))
     }
 }
 
@@ -101,7 +133,7 @@ impl ActionCache for Cluster {
             // A confirmed placement mismatch invalidates the owner proofs.
             // Re-check the outputs. A lost transaction reply is never retried.
             for _ in 0..3 {
-                let revision = self
+                let (revision, _) = self
                     .verify_outputs(&result, true)
                     .await
                     .map_err(publication_error)?;
@@ -116,17 +148,27 @@ impl ActionCache for Cluster {
                 "placement changed repeatedly during action publication",
             ));
         }
-        self.verify_outputs(&result, true)
+        let (_, replacement) = self
+            .verify_outputs(&result, true)
             .await
             .map_err(publication_error)?;
+        let snapshot = Router::mutation_snapshot();
         self.local_actions()?
             .run(move |store| {
+                let _snapshot = snapshot;
                 let bytes = result.encode_to_vec();
-                store
+                let mut store = store
                     .write()
-                    .map_err(|_| Status::internal("action store unavailable"))?
-                    .put_action(key, size, &bytes)
-                    .map_err(storage_error)?;
+                    .map_err(|_| Status::internal("action store unavailable"))?;
+                if let Some(replacement) = &replacement {
+                    let Backend::Standard(db) = &*store else {
+                        return Err(Status::failed_precondition(
+                            "replacement requires standard storage",
+                        ));
+                    };
+                    replacement.check_commit(db)?;
+                }
+                store.put_action(key, size, &bytes).map_err(storage_error)?;
                 Ok(result)
             })
             .await

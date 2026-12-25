@@ -1,7 +1,12 @@
 //! An immutable write may tolerate one unavailable transport only after
 //! both other members acknowledge and repair work is durable.
-use super::{Cluster, repair};
+use super::{
+    Cluster,
+    live::{ReplacementWrite, Router},
+    repair,
+};
 use crate::{Backend, storage_error};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tonic::{Code, Status};
 
@@ -148,6 +153,14 @@ impl Cluster {
     }
 
     pub(super) async fn record(&self, items: Vec<Item>) -> Result<(), Status> {
+        self.record_mutation(items, None).await
+    }
+
+    pub(super) async fn record_mutation(
+        &self,
+        items: Vec<Item>,
+        replacement: Option<Arc<ReplacementWrite>>,
+    ) -> Result<(), Status> {
         if items.len() > crate::ITEMS {
             return Err(Status::resource_exhausted("too many degraded dependencies"));
         }
@@ -163,14 +176,19 @@ impl Cluster {
                 .await?;
             return Ok(());
         }
+        let snapshot = Router::mutation_snapshot();
         self.local_actions()?
             .run(move |store| {
+                let _snapshot = snapshot;
                 let mut db = store
                     .write()
                     .map_err(|_| Status::internal("action store unavailable"))?;
                 let Backend::Standard(db) = &mut *db else {
                     return Err(Status::internal("unexpected retaining authority"));
                 };
+                if let Some(replacement) = &replacement {
+                    replacement.check_commit(db)?;
+                }
                 db.queue_repairs(&items).map_err(storage_error)
             })
             .await?;

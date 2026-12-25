@@ -3,7 +3,7 @@
 //! inventory walk cover every key that will move.
 pub(super) mod audit;
 mod bridge;
-pub(super) use bridge::Bridge;
+pub(super) use bridge::{Bridge, ReplacementWrite};
 mod confirmation;
 mod control;
 mod copy;

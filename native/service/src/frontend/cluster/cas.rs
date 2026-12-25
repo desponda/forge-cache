@@ -1,4 +1,4 @@
-use super::{Cluster, WaveKind};
+use super::{Cluster, Frontend, WaveKind, live::ReplacementWrite};
 use crate::{
     ContentAddressableStorage,
     api::{
@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     future::Future,
+    sync::Arc,
     time::Duration,
 };
 use tokio::time::{Instant, timeout_at};
@@ -21,6 +22,28 @@ use tonic::{Code, Request, Response, Status};
 
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(5)
+}
+
+async fn batch_writer(
+    peer: &Frontend,
+    request: &api::BatchUpdateBlobsRequest,
+    positions: &[usize],
+    kind: WaveKind,
+    until: Option<Instant>,
+) -> Result<(RequestChannel, api::BatchUpdateBlobsRequest), Status> {
+    let permit = kind.reserve(&peer.unary, "owner unary queue full").await?;
+    check_live_write_time(until)?;
+    Ok((
+        peer.dispatch(permit)?,
+        api::BatchUpdateBlobsRequest {
+            digest_function: 1,
+            requests: positions
+                .iter()
+                .map(|&i| request.requests[i].clone())
+                .collect(),
+            ..Default::default()
+        },
+    ))
 }
 
 fn live_write_expired() -> Status {
@@ -369,6 +392,7 @@ impl Cluster {
         responses: &mut [WriteItem],
         kind: WaveKind,
         until: Option<Instant>,
+        replacement: Option<Arc<ReplacementWrite>>,
     ) -> Result<(), Status> {
         // Keep one bounded sub-batch at a time, including on the staging
         // placement. A failed RPC can leave earlier replicas committed.
@@ -389,17 +413,8 @@ impl Cluster {
                 }
                 // Wait before cloning the request body. Local capacity
                 // and deadline failures must not consume an owner omission.
-                let permit = kind.reserve(&peer.unary, "owner unary queue full").await?;
-                check_live_write_time(until)?;
-                let mut client = peer.dispatch(permit)?.into_cas();
-                let query = api::BatchUpdateBlobsRequest {
-                    digest_function: 1,
-                    requests: positions
-                        .iter()
-                        .map(|&i| request.requests[i].clone())
-                        .collect(),
-                    ..Default::default()
-                };
+                let (channel, query) = batch_writer(peer, request, &positions, kind, until).await?;
+                let mut client = channel.into_cas();
                 let call = forward_until(client.batch_update_blobs(query), deadline());
                 let Some(reply) = self.mirror(group, member, &mut skipped, call).await? else {
                     continue;
@@ -419,7 +434,7 @@ impl Cluster {
                 }
             }
         }
-        self.record(debt).await?;
+        self.record_mutation(debt, replacement).await?;
         for (group, count) in degraded.into_iter().enumerate() {
             if count != 0
                 && let Some(metrics) = self.mirror_metrics(group)
@@ -560,7 +575,38 @@ impl ContentAddressableStorage for Cluster {
             }
         }
         let kind = route.unary_kind();
-        let (writer, revision) = if let Some((target, moving)) = staging
+        let (writer, revision) = if let Some(group) = route.replacement_group()
+            && !groups[group].is_empty()
+        {
+            let replacement = route.admit_replacement_write()?;
+            let until = deadline();
+            live_write(until, async {
+                let positions = &mut groups[group];
+                let (channel, query) =
+                    batch_writer(replacement.candidate(), &r, positions, kind, Some(until)).await?;
+                let mut client = channel.into_cas();
+                let reply = forward_until(client.batch_update_blobs(query), until).await?;
+                apply_write_replies(
+                    positions,
+                    &mut responses,
+                    reply.into_inner().responses,
+                    true,
+                )?;
+                positions.retain(|&i| responses[i].status.is_none());
+                route
+                    .update_groups(
+                        &r,
+                        groups,
+                        &mut responses,
+                        kind,
+                        Some(until),
+                        Some(replacement),
+                    )
+                    .await
+            })
+            .await?;
+            (std::borrow::Cow::Borrowed(route), revision)
+        } else if let Some((target, moving)) = staging
             && moving.iter().any(|group| !group.is_empty())
         {
             let until = deadline();
@@ -568,7 +614,7 @@ impl ContentAddressableStorage for Cluster {
                 let staged = route
                     .stage_write(
                         until,
-                        target.update_groups(&r, moving, &mut responses, kind, Some(until)),
+                        target.update_groups(&r, moving, &mut responses, kind, Some(until), None),
                     )
                     .await;
                 // An earlier replica may already have refused some valid
@@ -614,14 +660,14 @@ impl ContentAddressableStorage for Cluster {
                     });
                 }
                 writer
-                    .update_groups(&r, groups, &mut responses, kind, Some(until))
+                    .update_groups(&r, groups, &mut responses, kind, Some(until), None)
                     .await?;
                 Ok((writer, revision))
             })
             .await?
         } else {
             route
-                .update_groups(&r, groups, &mut responses, kind, None)
+                .update_groups(&r, groups, &mut responses, kind, None, None)
                 .await?;
             (std::borrow::Cow::Borrowed(route), revision)
         };

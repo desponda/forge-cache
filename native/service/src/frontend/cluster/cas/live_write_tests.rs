@@ -5,7 +5,8 @@ use super::{
 use crate::{
     incoming::REPLICA,
     wire::google::bytestream::{
-        QueryWriteStatusRequest, QueryWriteStatusResponse, WriteRequest, WriteResponse,
+        QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse, WriteRequest,
+        WriteResponse,
         byte_stream_client::ByteStreamClient,
         byte_stream_server::{ByteStream, ByteStreamServer},
     },
@@ -25,6 +26,9 @@ use tonic::{
     metadata::{Ascii, MetadataValue},
     transport::{Channel, Endpoint, Server},
 };
+
+#[path = "live_write_tests/replacement.rs"]
+mod replacement;
 
 const STAYS: &[u8] = b"bridge-d";
 const MOVES: &[u8] = b"bridge-a";
@@ -46,6 +50,7 @@ enum Fault {
     UploadWrongMember,
     UploadResourceExhausted,
     SlowLookup,
+    ReadMissing,
 }
 
 #[derive(Clone, Copy)]
@@ -63,6 +68,7 @@ enum Visit {
     Upload(usize, WriteRequest),
     Lookup(usize, Vec<api::Digest>),
     Status(usize, String),
+    Read(usize, String),
 }
 
 #[derive(Clone)]
@@ -188,6 +194,28 @@ impl ContentAddressableStorage for Owner {
 
 #[tonic::async_trait]
 impl ByteStream for Owner {
+    async fn read(
+        &self,
+        request: Request<ReadRequest>,
+    ) -> Result<Response<tonic::codegen::BoxStream<ReadResponse>>, Status> {
+        self.check_pin(&request)?;
+        let request = request.into_inner();
+        let (key, size) = crate::bytestream::resource(&request.resource_name, false)?;
+        assert_eq!((request.read_offset, request.read_limit), (0, 0));
+        self.record(Visit::Read(self.member, request.resource_name))?;
+        if matches!(self.fault, Fault::ReadMissing)
+            || key != <[u8; 32]>::from(Sha256::digest(MOVES))
+            || size != MOVES.len() as u64
+        {
+            return Err(Status::not_found("fixture missing action dependency"));
+        }
+        Ok(Response::new(Box::pin(tokio_stream::iter([Ok(
+            ReadResponse {
+                data: Bytes::from_static(MOVES),
+            },
+        )]))))
+    }
+
     async fn query_write_status(
         &self,
         request: Request<QueryWriteStatusRequest>,

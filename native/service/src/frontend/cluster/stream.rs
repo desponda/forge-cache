@@ -1,6 +1,7 @@
 use super::{
     Cluster, WaveKind,
     cas::{check_live_write_time, live_lookup, live_write},
+    live::ReplacementWrite,
     ranges::Plan,
 };
 use crate::bytestream::{FRAME, ReadRange, resource, timed, transfer, upload, validate_read};
@@ -320,6 +321,7 @@ impl Cluster {
         name: &str,
         payload: Arc<Upload>,
         until: Option<Instant>,
+        replacement: Option<Arc<ReplacementWrite>>,
     ) -> Result<bool, Status> {
         check_live_write_time(until)?;
         let group = self.shard(&key);
@@ -337,7 +339,7 @@ impl Cluster {
             })
             .await?;
         if acknowledgements.iter().any(Option::is_none) {
-            self.record(vec![(key, size)]).await?;
+            self.record_mutation(vec![(key, size)], replacement).await?;
             if let Some(metrics) = self.mirror_metrics(group) {
                 metrics.degraded_write_items.add(1);
             }
@@ -575,7 +577,21 @@ impl ByteStream for Cluster {
         let route = view.as_ref();
         // Both placements share the same upload and its transfer lease.
         // A target failure may use the original quorum only after rollback wins.
-        let (recorded, writer, revision) = if let Some(target) = route.destination()
+        let (recorded, writer, revision) = if route.replacement_group() == Some(route.shard(&key)) {
+            let replacement = route.admit_replacement_write()?;
+            let until = Instant::now() + PEER_TIMEOUT;
+            let recorded = live_write(until, async {
+                let peer = replacement.candidate();
+                let channel =
+                    peer.request_channel(&peer.upload_bodies, "owner upload queue full")?;
+                write_channel(channel, name.clone(), &payload, until).await?;
+                route
+                    .write_upload(key, &name, payload, Some(until), Some(replacement))
+                    .await
+            })
+            .await?;
+            (recorded, std::borrow::Cow::Borrowed(route), revision)
+        } else if let Some(target) = route.destination()
             && target.shard(&key) != route.shard(&key)
         {
             let until = Instant::now() + PEER_TIMEOUT;
@@ -586,18 +602,18 @@ impl ByteStream for Cluster {
                 let end = route.destination_deadline(until);
                 let staged = route.resolve_destination(
                     target
-                        .write_upload(key, &name, Arc::clone(&payload), Some(end))
+                        .write_upload(key, &name, Arc::clone(&payload), Some(end), None)
                         .await,
                 );
                 let (writer, revision) = self.after_destination(route, revision, staged).await?;
                 let recorded = writer
-                    .write_upload(key, &name, payload, Some(until))
+                    .write_upload(key, &name, payload, Some(until), None)
                     .await?;
                 Ok((recorded, writer, revision))
             })
             .await?
         } else {
-            let recorded = route.write_upload(key, &name, payload, None).await?;
+            let recorded = route.write_upload(key, &name, payload, None, None).await?;
             (recorded, std::borrow::Cow::Borrowed(route), revision)
         };
         // The degraded path already published the receipt atomically
