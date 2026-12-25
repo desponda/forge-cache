@@ -141,15 +141,23 @@ alive() {
 
 stop_etcd() {
     alive
+    # Stop all three concurrently during the cold transition. A serving
+    # member can outlast both of its peers while it drains. Keep both
+    # timings so a slow clean exit is visible independently of the limit.
+    read -r stop_started _ </proc/uptime
+    case "$1" in KILL) attempts=50 ;; TERM) attempts=180 ;; *) fail 'unknown stop mode' ;; esac
     kill "-$1" "$pid" || fail "could not send $1 to etcd"
     tries=0
     while kill -0 "$pid" 2>/dev/null; do
-        [ "$tries" -lt 5 ] || fail "etcd did not exit after $1"
+        [ "$tries" -lt "$attempts" ] || fail "etcd did not exit after $1"
         tries=$((tries + 1))
-        sleep 1
+        sleep .1
     done
     status=0
     wait "$pid" || status=$?
+    read -r stop_finished _ </proc/uptime
+    printf 'VOTER_EXIT slot=%s signal=%s status=%s start=%s end=%s\n' \
+        "$slot" "$1" "$status" "$stop_started" "$stop_finished"
     pid=
     wait "$logger" || fail 'etcd log reader failed'
     logger=
