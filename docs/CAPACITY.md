@@ -54,6 +54,11 @@ The report contains `generation`, `complete` and `groups`. Each group contains i
 
 `quota_headroom` is the minimum of each remaining quota across the three owners. It is `null` if an owner failed the probe or any sample reports a write fence, even when the other owners have spare quota. Each owner samples independently. Per-path filesystem readings can refer to the same pool, and logical headroom cannot predict free disk space or guarantee admission of a future write. The generation identifies the observed manifest, which can differ from the running router after a manual restore.
 
+For [large clusters](LARGE_CLUSTER.md#inspect-large-cas-metadata), use the
+authority dashboard with `FORGE_LARGE_INVENTORY=1` on all three members per
+group. The dashboard binds capacity probes to the large profile. The CLI
+requires a standard placement.
+
 ## Inventory pin lifetime
 
 One pageable revision can be pinned per owner. Its fixed 30-second deadline starts when the owner begins opening the revision. Continue with the returned single-use cursor before the deadline. A fresh inventory snapshot replaces the previous pin. Completing the final page releases it. An expired, replaced, already used, or pre-restart cursor returns HTTP 410 when processed. A fresh request opens the current revision after restart.

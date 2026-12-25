@@ -181,7 +181,11 @@ connection closes. A lost reply leaves the outcome unknown. See the
 With large inventory already enabled on every owner, add
 `FORGE_CLUSTER_DASHBOARD=1` and `FORGE_INVENTORY_PORT=18080` to the
 authority command, using a free port distinct from the gRPC ports.
-Request `/api/cluster?group=0` on that HTTP listener.
+Request `/api/cluster?group=0` on that HTTP listener. Use `/capacity` or
+`/api/capacity` on the same listener for [quota and disk usage](CAPACITY.md).
+Each probe checks the large inventory profile and the pinned owner. A lost
+owner makes the sample incomplete and leaves its group's headroom unknown.
+The local `cluster-capacity` command reads standard layouts only.
 
 The dashboard accepts objects through 128 MiB from profile-confirmed,
 pinned owner pages. An unreachable owner supplies unknown copy status.

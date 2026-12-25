@@ -305,7 +305,7 @@ async fn exercise() {
     let exact = get(address, &lookup).await;
     assert_eq!(exact["size"], parent.size_bytes);
     assert_eq!(exact["available"], json!([true, true, false]));
-    assert_eq!(exact["copies"], json!([Some(true), Some(true), None]));
+    assert_eq!(exact["copies"], json!([true, true, null]));
     check_capacity(
         &get(address, "/api/capacity").await,
         &dirs,
