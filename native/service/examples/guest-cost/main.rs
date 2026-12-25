@@ -27,6 +27,10 @@
 //! `network` is optional or null. When present, supply phase byte deltas for
 //! the guest's isolated experiment links, excluding loopback. Unknown network
 //! or flush data makes the aggregate for that scope null. Zero remains zero.
+//! Add the complete `guest-usage BEFORE AFTER` delta under `usage` with
+//! its captured device guest `boot_id` to retain process counts separately.
+//! To produce a scale comparison input, include one `scaleEvidence` bundle
+//! on the matching single-load hits phase, with usage for every guest.
 //! Aggregate RX and TX are endpoint accounting, which includes both ends
 //! of internal links when both guests report. They are not host NIC counters.
 //!
@@ -57,9 +61,13 @@
 //! This guest lab shares a single physical host.
 #![forbid(unsafe_code)]
 
+#[allow(dead_code)]
+#[path = "../support/guest_evidence.rs"]
+mod guest_evidence;
 mod input;
 #[cfg(test)]
 mod tests;
+mod usage;
 
 use serde_json::{Value, json};
 use std::{
@@ -156,7 +164,10 @@ fn check_scale_metrics(report: &Value, count: u64, elapsed_ms: f64) -> io::Resul
         group_count(d)?,
     );
     require(
-        a + b + c + d == count
+        distribution
+            .as_object()
+            .is_some_and(|fields| fields.len() == 3)
+            && a + b + c + d == count
             && distribution["1"] == json!([count])
             && distribution["2"] == json!([a + c, b + d]),
         "scaled workload initial-group projections disagree",
@@ -199,7 +210,11 @@ fn parse_load(report: &Value) -> io::Result<Load> {
         }
         "guest-load-scale-v1" => {
             require(
-                report["passed"] == true
+                report.as_object().is_some_and(|fields| fields.len() == 20)
+                    && report["rpcMs"]
+                        .as_object()
+                        .is_some_and(|fields| fields.len() == 4)
+                    && report["passed"] == true
                     && report["failures"].as_array().is_some_and(Vec::is_empty)
                     && number(report, "requestedCount")? == count
                     && number(report, "successfulRpcCalls")? == batches
@@ -267,6 +282,7 @@ struct Device<'a> {
     writes: u64,
     flushes: Option<u64>,
     network: Option<Network>,
+    usage: Option<&'a Value>,
 }
 
 fn parse_device(record: &Value) -> io::Result<Device<'_>> {
@@ -302,6 +318,13 @@ fn parse_device(record: &Value) -> io::Result<Device<'_>> {
             tx_bytes: number(net, "tx_bytes")?,
         }),
     };
+    let process = record.get("usage").filter(|value| !value.is_null());
+    if let Some(process) = process {
+        require(
+            usage::boot_id(process)? == text(record, "boot_id")?,
+            "device boot ID differs from its guest-usage delta",
+        )?;
+    }
     Ok(Device {
         guest,
         role,
@@ -310,6 +333,7 @@ fn parse_device(record: &Value) -> io::Result<Device<'_>> {
         writes,
         flushes,
         network,
+        usage: process,
     })
 }
 
@@ -338,7 +362,7 @@ fn summarize_devices(devices: &[Device<'_>], unique: u64) -> io::Result<Value> {
 }
 
 fn device_report(device: &Device<'_>) -> Value {
-    json!({
+    let mut report = json!({
         "guest": device.guest,
         "role": device.role,
         "device": device.device,
@@ -346,7 +370,11 @@ fn device_report(device: &Device<'_>) -> Value {
         "write_bytes": device.writes,
         "flushes": device.flushes,
         "network": device.network.map(|net| json!({"rx_bytes": net.rx_bytes, "tx_bytes": net.tx_bytes})),
-    })
+    });
+    if let Some(process) = device.usage {
+        report["usage"] = process.clone();
+    }
+    report
 }
 
 fn parse_loads(record: &Value, key: &str) -> io::Result<Vec<Load>> {
@@ -424,6 +452,33 @@ fn phase_report<'a>(
             )));
         }
     }
+    let scale = phase.get("scaleEvidence");
+    if let Some(scale) = scale {
+        let evidence = guest_evidence::Evidence::read(scale)?;
+        require(
+            kind == "hits"
+                && evidence.owners == REPLICAS * groups
+                && phase["loads"].as_array().is_some_and(
+                    |rows| matches!(rows.as_slice(), [load] if load == &scale["verify"]),
+                )
+                && scale["verify"]["workload"] == "guest-load-scale-v1",
+            "scale evidence must match the topology and sole verified hits load",
+        )?;
+        require(
+            devices[0].usage.and_then(|v| v["boot_id"].as_str()) == Some(evidence.boot_id.as_str()),
+            "router boot ID differs from scale evidence",
+        )?;
+        let mut boots = BTreeSet::new();
+        for device in &devices {
+            let usage = device
+                .usage
+                .ok_or_else(|| invalid("scale evidence requires every guest's usage delta"))?;
+            require(
+                boots.insert(usage::boot_id(usage)?),
+                "guest boot ID reused within scale phase",
+            )?;
+        }
+    }
     let three_copies = unique
         .checked_mul(REPLICAS)
         .ok_or_else(|| invalid("replica reference overflows u64"))?;
@@ -438,7 +493,7 @@ fn phase_report<'a>(
         })
         .collect();
 
-    Ok(json!({
+    let mut report = json!({
         "phase": name,
         "kind": kind,
         "groups": groups,
@@ -452,7 +507,11 @@ fn phase_report<'a>(
         "router": summarize_devices(&devices[..1], unique)?,
         "all_guests": summarize_devices(&devices, unique)?,
         "devices": devices.iter().map(device_report).collect::<Vec<_>>(),
-    }))
+    });
+    if let Some(scale) = scale {
+        report["scaleEvidence"] = scale.clone();
+    }
+    Ok(report)
 }
 
 fn summarize(manifest: &Value) -> io::Result<Value> {
@@ -478,6 +537,14 @@ fn summarize(manifest: &Value) -> io::Result<Value> {
             .map_err(|error| invalid(format!("phase {name}: {error}")))?;
         reports.push(report);
     }
+    require(
+        reports
+            .iter()
+            .filter(|phase| phase.get("scaleEvidence").is_some())
+            .count()
+            <= 1,
+        "expected at most one linked scale phase per manifest",
+    )?;
     Ok(json!({"schema": "forge-guest-cost-v1", "phases": reports}))
 }
 

@@ -2,6 +2,23 @@
 
 Run the [isolated guest protocol](GUEST_DISKS.md) for persistent disk, unavailable owner and independent replica checks. On Linux include `cargo test --locked --offline --manifest-path native/service/Cargo.toml --features guest-lab --tests --example guest-load --example disk-deltas --example disk-reopen --example disk-receipts --example guest-summary --example guest-usage --example guest-cost` to cover guest dispatch and the evidence readers.
 
+The [guest scale cost verifier](GUEST_SCALE.md#phase-cost-verifier) has
+a CLI replay using deterministic snapshots. Run it on Linux from the
+repository root. It exercises synthetic seed and hit phases and compares
+one 3/6/12-owner triplet. It also checks rejection of a decreasing block
+counter, a process snapshot across boots, a cost record linked to the
+wrong router boot, and a valid cost document substituted from another
+trial.
+
+```sh
+cargo build --offline --locked --manifest-path native/service/Cargo.toml \
+  --example disk-deltas --example guest-usage --example guest-cost \
+  --example guest-summary --example guest-cost-replay
+examples=native/service/target/debug/examples
+"$examples/guest-cost-replay" "$examples/disk-deltas" "$examples/guest-usage" \
+  "$examples/guest-cost" "$examples/guest-summary"
+```
+
 On Linux run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --lib --test retained_replay --test retention --test retention_batch --test replica_admission --example refusal-cost --example retention-cost`. Compare [successful replacement](REFILL_COST.md) against [rejected replacement](REFUSAL_COST.md) and retain the [mixed workload](RETENTION_COST.md) as a separate latency check.
 
 Run `cargo test --offline --locked --manifest-path native/service/Cargo.toml --lib --bin forge-service --example growth-load --example growth-index-cost --test growth_outage --test growth_dependencies --test prefill_policy` on Linux. Check [stopped growth](GROWTH_INDEX_COST.md) and [live resumption](GROWTH_RESUME.md) with separate measurements.

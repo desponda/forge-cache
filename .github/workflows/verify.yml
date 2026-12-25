@@ -62,6 +62,8 @@ jobs:
           cargo test --locked --manifest-path ../Cargo.toml --no-default-features
           cargo test --locked
           cargo test --locked --offline --features guest-lab --bin forge-service --test guest_cli --example guest-load --example disk-reopen --example disk-deltas --example disk-receipts --example pressure-reopen --example guest-usage --example guest-summary --example guest-cost
+          cargo build --locked --offline --example disk-deltas --example guest-usage --example guest-cost --example guest-summary --example guest-cost-replay
+          timeout 30 target/debug/examples/guest-cost-replay target/debug/examples/disk-deltas target/debug/examples/guest-usage target/debug/examples/guest-cost target/debug/examples/guest-summary
           cargo build --locked
           cargo test --locked --offline --example bazel-evidence --example ram-load --example forge-verify --example image-contract --example dependency-check
           cargo run --locked --offline --example dependency-check -- Cargo.toml

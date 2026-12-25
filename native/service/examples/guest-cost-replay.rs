@@ -1,0 +1,294 @@
+//! Deterministic CLI replay for the offline guest evidence tools.
+#![forbid(unsafe_code)]
+
+use serde_json::{Value, json};
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn create() -> io::Result<Self> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?;
+        let dir = env::temp_dir().join(format!(
+            "forge-cost-replay-{}-{}",
+            std::process::id(),
+            now.as_nanos()
+        ));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn save(&self, name: &str, value: impl AsRef<[u8]>) -> io::Result<PathBuf> {
+        let file = self.0.join(name);
+        fs::write(&file, value)?;
+        Ok(file)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run(program: &Path, args: &[&Path]) -> io::Result<Output> {
+    Command::new(program).args(args).output()
+}
+
+fn read(program: &Path, args: &[&Path]) -> Result<Value> {
+    let output = run(program, args)?;
+    if !output.status.success() {
+        return Err(format!(
+            "{}: {}",
+            program.display(),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn refuse(program: &Path, args: &[&Path], reason: &str) -> Result<()> {
+    let output = run(program, args)?;
+    if output.status.success()
+        || !output.stdout.is_empty()
+        || !String::from_utf8_lossy(&output.stderr).contains(reason)
+    {
+        return Err(format!(
+            "{}: expected refusal for {reason}: {output:?}",
+            program.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn disk_row(read: u64, write: u64, flush: u64) -> String {
+    format!("1 0 {read} 0 1 0 {write} 0 0 0 0 0 0 0 0 {flush} 0\n")
+}
+
+fn boot(groups: u64, trial: u64, guest: u64) -> String {
+    format!("12345678-abcd-4abc-8abc-{groups:04x}{trial:04x}{guest:04x}")
+}
+
+fn process_snapshot(boot_id: &str, step: u64, guest: u64) -> Value {
+    json!({
+        "schema":"forge-guest-usage-v1", "pid":100+guest, "start_ticks":12, "boot_id":boot_id,
+        "user_ticks":10+step, "system_ticks":3+step, "read_bytes":1024+step*guest,
+        "write_bytes":2048+step*guest*2, "hwm_kib":40+step, "rss_kib":35-step
+    })
+}
+
+fn health(groups: u64) -> Value {
+    let layout: Vec<_> = (0..groups)
+        .map(|group| {
+            let first = 19101 + 3 * group;
+            let ports = [first, first + 1, first + 2];
+            json!({
+                "group":group, "ports":ports, "weight":1, "buckets":65536/groups,
+                "status":"full", "responding_members":3,
+                "owners":ports.map(|port| json!({"port":port, "status":"ok"})),
+            })
+        })
+        .collect();
+    json!({"generation":1,"groups":layout})
+}
+
+fn load(mode: &str, elapsed: u64) -> Value {
+    json!({
+        "workload":"guest-load-scale-v1", "mode":mode, "port":19000, "first":0,
+        "count":16, "requestedCount":16, "clients":2, "batchItems":16, "blobBytes":131072,
+        "totalBytes":2097152, "elapsedMs":elapsed,
+        "itemsPerSecond":16000.0/elapsed as f64, "bytesPerSecond":2097152000.0/elapsed as f64,
+        "rpcCalls":1, "successfulRpcCalls":1, "failedRpcCalls":0,
+        "rpcMs":{"samples":1, "p50":2, "p95":2, "p99":2},
+        "completedItemsByInitialGroup":{"1":[16], "2":[8,8], "4":[4,4,4,4]},
+        "passed":true, "failures":[],
+    })
+}
+
+struct Tools<'a> {
+    disk: &'a Path,
+    usage: &'a Path,
+    cost: &'a Path,
+    summary: &'a Path,
+}
+
+fn device(
+    scratch: &Scratch,
+    tools: &Tools<'_>,
+    groups: u64,
+    trial: u64,
+    guest: u64,
+    measured: u64,
+) -> Result<Value> {
+    let read_start = 100 + measured * guest;
+    let write_start = 100 + measured * 512 * guest;
+    let written = if measured == 0 {
+        512 * guest
+    } else {
+        2 * guest
+    };
+    let before = scratch.save(
+        "disk-before",
+        disk_row(read_start, write_start, 5 + measured),
+    )?;
+    let after = scratch.save(
+        "disk-after",
+        disk_row(read_start + guest, write_start + written, 6 + measured),
+    )?;
+    let zero = Path::new("0");
+    let disk = read(tools.disk, &[&before, &after, zero])?;
+    assert_eq!(
+        disk,
+        json!({
+            "read_bytes":guest*512, "write_bytes":written*512, "flushes":1,
+            "logical_bytes":0, "write_amplification":null
+        })
+    );
+    let id = boot(groups, trial, guest);
+    let before_usage = scratch.save(
+        "usage-before",
+        process_snapshot(&id, measured, guest).to_string(),
+    )?;
+    let after_usage = scratch.save(
+        "usage-after",
+        process_snapshot(&id, measured + 1, guest).to_string(),
+    )?;
+    let usage = read(tools.usage, &[&before_usage, &after_usage])?;
+    assert_eq!(usage["read_bytes"], guest);
+    assert_eq!(usage["write_bytes"], guest * 2);
+    assert_eq!(usage["rss_delta_kib"], -1);
+    assert_eq!(usage["hwm_growth_kib"], 1);
+    if (groups, trial, guest, measured) == (1, 1, 1, 0) {
+        let reset = scratch.save("disk-reset", disk_row(99, 101, 6))?;
+        refuse(
+            tools.disk,
+            &[&before, &reset, zero],
+            "sectors_read decreased",
+        )?;
+        let other_boot = scratch.save(
+            "usage-reboot",
+            process_snapshot(&boot(groups, trial + 1, guest), 1, guest).to_string(),
+        )?;
+        refuse(
+            tools.usage,
+            &[&before_usage, &other_boot],
+            "different guest boots",
+        )?;
+    }
+    Ok(json!({
+        "guest":guest, "role":if guest == 1 {"router"} else {"owner"}, "device":"vda",
+        "boot_id":id, "disk":disk, "usage":usage,
+    }))
+}
+
+fn replay_trial(scratch: &Scratch, tools: &Tools<'_>, groups: u64, trial: u64) -> Result<PathBuf> {
+    let guests = 1 + 3 * groups;
+    let devices = |measured| {
+        (1..=guests)
+            .map(|guest| device(scratch, tools, groups, trial, guest, measured))
+            .collect::<Result<Vec<_>>>()
+    };
+    let seed_devices = devices(0)?;
+    let hit_devices = devices(1)?;
+    let verify = load("verify", 400 / groups);
+    let mut manifest = json!({
+        "schema":"forge-guest-cost-input-v1", "baseline":[],
+        "phases":[{
+            "phase":"seed", "kind":"seed", "groups":groups, "loads":[load("seed", 400)],
+            "devices":seed_devices
+        },{
+            "phase":"verify", "kind":"hits", "groups":groups, "loads":[verify],
+            "devices":hit_devices, "scaleEvidence":{
+                "schema":"guest-scale-evidence-v1", "series":"synthetic-cli-replay",
+                "source":"capture", "serviceBuild":"a".repeat(64), "clientBuild":"b".repeat(64),
+                "trial":trial, "pass":1, "routerBootId":boot(groups, trial, 1),
+                "health":health(groups), "verify":verify
+            },
+        }],
+    });
+    let raw = scratch.save("manifest", manifest.to_string())?;
+    let cost = read(tools.cost, &[&raw])?;
+    let seed = &cost["phases"][0];
+    let phase = &cost["phases"][1];
+    let sum = guests * (guests + 1) / 2;
+    assert_eq!(seed["nominal_three_copy_payload_bytes"], 6_291_456);
+    assert_eq!(seed["unique_seed_bytes"], 2_097_152);
+    assert_eq!(seed["owners"]["write_bytes"], (sum - 1) * 262_144);
+    assert_eq!(
+        seed["all_guests"]["write_bytes_per_unique_seed_byte"],
+        sum as f64 / 8.0
+    );
+    assert_eq!(phase["all_guests"]["read_bytes"], sum * 512);
+    assert_eq!(phase["owners"]["write_bytes"], (sum - 1) * 1024);
+    assert_eq!(phase["router"]["write_bytes"], 1024);
+    assert_eq!(phase["owners"]["flushes"], guests - 1);
+    assert_eq!(phase["verified_bytes"], 2097152);
+    assert_eq!(phase["stable_hit_items"], 16);
+    assert!(phase["all_guests"]["write_bytes_per_unique_seed_byte"].is_null());
+    assert_eq!(phase["devices"][0]["usage"]["after_hwm_kib"], 42);
+    if (groups, trial) == (1, 1) {
+        manifest["phases"][1]["devices"][0]["usage"]["boot_id"] = json!(boot(groups, trial + 1, 1));
+        let other_trial = scratch.save("wrong-process", manifest.to_string())?;
+        refuse(tools.cost, &[&other_trial], "device boot ID differs")?;
+        manifest["phases"][1]["devices"][0]["boot_id"] = json!(boot(groups, trial + 1, 1));
+        let relabeled = scratch.save("wrong-router", manifest.to_string())?;
+        refuse(
+            tools.cost,
+            &[&relabeled],
+            "router boot ID differs from scale evidence",
+        )?;
+    }
+    Ok(scratch.save(&format!("cost-{groups}-{trial}"), cost.to_string())?)
+}
+
+fn main() -> Result<()> {
+    let args: Vec<_> = env::args_os().skip(1).take(5).map(PathBuf::from).collect();
+    let [disk, usage, cost, summary] = args.as_slice() else {
+        return Err(
+            "usage: guest-cost-replay DISK_DELTAS GUEST_USAGE GUEST_COST GUEST_SUMMARY".into(),
+        );
+    };
+    let tools = Tools {
+        disk,
+        usage,
+        cost,
+        summary,
+    };
+    let scratch = Scratch::create()?;
+    let baseline = replay_trial(&scratch, &tools, 1, 1)?;
+    let middle = replay_trial(&scratch, &tools, 2, 1)?;
+    let widest = replay_trial(&scratch, &tools, 4, 1)?;
+    let evidence = read(tools.summary, &[&widest, &baseline, &middle])?;
+    assert_eq!(evidence["pairedPasses"], 1);
+    assert_eq!(evidence["evidence"]["costLinked"], true);
+    assert_eq!(evidence["results"][2]["medianSpeedupVs3OwnerGuests"], 4.0);
+    assert_eq!(
+        evidence["results"][2]["medianEfficiencyVs3OwnerGuests"],
+        1.0
+    );
+    let other_trial = replay_trial(&scratch, &tools, 1, 2)?;
+    refuse(
+        tools.summary,
+        &[&other_trial, &middle, &widest],
+        "each trial and pass requires exactly one",
+    )?;
+    println!("Verified disk, process, phase cost and paired scale CLI fixtures");
+    Ok(())
+}

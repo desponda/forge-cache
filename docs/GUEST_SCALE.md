@@ -87,7 +87,9 @@ Supply additional evidence for more matched pairs in any order. Run
 pass 1 in a separate summary from passes 2 through 4. The
 `guest-summary-v2` result lists matched trial and pass numbers, build
 fingerprints, paired throughput ratios and observed RPC p99. Bare
-`guest-load-scale-v1` reports lack trial and topology evidence.
+`guest-load-scale-v1` reports lack trial and topology evidence. To include matching cost
+evidence, pass three `guest-cost` outputs as described below. Summarize
+cost-linked outputs separately from standalone scale records.
 
 ## Guest protocol
 
@@ -298,9 +300,12 @@ in the measured seed intervals.
 Use `guest-cost` for new phase-resolved measurements. Establish phase
 boundaries in the runner and synchronize them across guests. Keep the
 per-guest raw snapshots and boot IDs. For each device, run
-`disk-deltas BEFORE AFTER 0` on same-device, same-boot snapshots and
-embed its entire JSON result under `disk`. The zero divisor leaves
-logical input accounting to the verifier.
+`disk-deltas BEFORE AFTER 0` on same-device, same-boot block-stat
+snapshots and put its entire JSON result under `disk`. The zero divisor
+leaves logical input accounting to the verifier. Capture process
+snapshots with `guest-usage PID` before and after, then run
+`guest-usage BEFORE AFTER` to compute the process delta. This rejects a
+changed PID, process start time or boot ID.
 
 The `forge-guest-cost-input-v1` JSON manifest contains a `baseline`
 array of any unmeasured successful seed reports and an ordered `phases`
@@ -312,11 +317,33 @@ verify-only phases with stable placement and no maintenance, and
 per guest, each with `guest`, `role`, `device` and `disk`.
 Guest 1 is the router, and guests 2 through `1+3*groups` are owners.
 Optional `network` objects carry isolated-link `rx_bytes` and
-`tx_bytes` deltas. These are guest endpoint counters.
+`tx_bytes` deltas. These are guest endpoint counters. A guest device
+label must remain stable across measured phases. To include process
+accounting, add the guest's captured `boot_id` alongside that device's
+`usage` JSON delta. Process and block counts are reported separately.
+
+To link a cost document to the scale summary, add the complete
+`guest-scale-evidence-v1` object under `scaleEvidence` on one `hits`
+phase. That phase must contain the exact embedded `verify` as its only
+load report and a process delta for every guest. The topology must match
+the health record, each process delta must match the associated boot
+ID, and the router boot must match the scale evidence. Use one linked
+phase per cost manifest. Other phases in the same manifest can account
+for seed or mixed work. A block-stat row contains counters only. Scope
+identifiers come from the capture runner, so keep the raw source
+snapshots and interval metadata with the report.
 
 ```sh
 guest-cost trial-manifest.json > trial-cost.json
+guest-summary reports/pair1-3owners-cost.json reports/pair1-6owners-cost.json \
+  reports/pair1-12owners-cost.json
 ```
+
+The summary compares throughput and RPC latency from the linked pass.
+Use the cost report itself for per-phase block, network and process
+accounting. A structurally valid report cannot establish provenance on
+its own if the capture runner substitutes both a counter record and its
+declared identity.
 
 The verifier rejects overlapping seed ranges and verifies that reads
 cover previously acknowledged ranges. In a mixed phase include a

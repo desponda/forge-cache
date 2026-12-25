@@ -1,11 +1,15 @@
 //! Compare matched guest scale verification records with topology evidence.
+//! Accept standalone evidence or cost documents with one linked hits phase.
 //! See `docs/GUEST_SCALE.md` for the capture protocol and evidence limits.
 #![forbid(unsafe_code)]
 
 #[path = "guest-summary/evidence.rs"]
 mod evidence;
 
-use evidence::Evidence;
+#[path = "support/guest_evidence.rs"]
+mod guest_evidence;
+
+use guest_evidence::Evidence;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -17,6 +21,7 @@ use std::{
 const OWNERS: [u64; 3] = [3, 6, 12];
 const MAX_TRIALS: usize = 32;
 const MAX_REPORT_BYTES: usize = 8192;
+const MAX_FILE_BYTES: usize = 1 << 20;
 const MAX_ITEMS: u64 = 1 << 20;
 const BLOB_BYTES: u64 = 128 << 10;
 const BATCH_ITEMS: u64 = 16;
@@ -175,29 +180,70 @@ fn parse_load(row: &Value) -> io::Result<Run> {
 struct Sample {
     evidence: Evidence,
     run: Run,
+    cost_linked: bool,
 }
 
 fn parse_sample(input: &str) -> io::Result<Sample> {
-    require(
-        input.len() <= MAX_REPORT_BYTES,
-        "evidence exceeds 8192 bytes",
-    )?;
-    let row = evidence::document(input)?;
+    require(input.len() <= MAX_FILE_BYTES, "evidence file exceeds 1 MiB")?;
+    let document = evidence::document(input)?;
+    let cost_linked = document["schema"] == "forge-guest-cost-v1";
+    let phase = if cost_linked {
+        let phases = document["phases"]
+            .as_array()
+            .filter(|phases| !phases.is_empty() && phases.len() <= 32)
+            .ok_or_else(|| invalid("invalid cost phases"))?;
+        let mut linked = phases
+            .iter()
+            .filter(|phase| phase.get("scaleEvidence").is_some());
+        let phase = linked
+            .next()
+            .ok_or_else(|| invalid("cost report has no linked scale phase"))?;
+        require(
+            linked.next().is_none(),
+            "cost report has multiple linked scale phases",
+        )?;
+        Some(phase)
+    } else {
+        require(
+            input.len() <= MAX_REPORT_BYTES,
+            "scale evidence exceeds 8192 bytes",
+        )?;
+        None
+    };
+    let row = phase.map_or(&document, |phase| &phase["scaleEvidence"]);
+    let context = Evidence::read(row)?;
+    let run = parse_load(&row["verify"])?;
+    if let Some(phase) = phase {
+        require(
+            phase["kind"] == "hits"
+                && count(phase, "groups")? == context.owners / 3
+                && count(phase, "verified_items")? == run.workload.count
+                && count(phase, "verified_bytes")? == run.workload.count * BLOB_BYTES
+                && count(phase, "unique_seed_bytes")? == 0
+                && phase["devices"].as_array().is_some_and(|devices| {
+                    devices.len() as u64 == context.owners + 1
+                        && devices[0]["guest"] == 1
+                        && devices[0]["usage"]["boot_id"].as_str() == Some(&context.boot_id)
+                }),
+            "cost phase disagrees with linked scale evidence",
+        )?;
+    }
     Ok(Sample {
-        evidence: Evidence::read(&row)?,
-        run: parse_load(&row["verify"])?,
+        evidence: context,
+        run,
+        cost_linked,
     })
 }
 
 fn read_report(path: &Path) -> io::Result<Sample> {
     let metadata = fs::metadata(path)?;
     require(
-        metadata.is_file() && metadata.len() <= MAX_REPORT_BYTES as u64,
-        "expected a regular scale evidence file of at most 8192 bytes",
+        metadata.is_file() && metadata.len() <= MAX_FILE_BYTES as u64,
+        "expected a regular scale evidence file of at most 1 MiB",
     )?;
     let mut input = String::new();
     fs::File::open(path)?
-        .take(MAX_REPORT_BYTES as u64 + 1)
+        .take(MAX_FILE_BYTES as u64 + 1)
         .read_to_string(&mut input)?;
     parse_sample(&input)
 }
@@ -262,7 +308,9 @@ fn compare(mut samples: Vec<Sample>) -> io::Result<Value> {
         let e = &sample.evidence;
         (e.trial, e.pass, e.owners)
     });
-    let context = &samples.first().ok_or_else(|| invalid(USAGE))?.evidence;
+    let first = samples.first().ok_or_else(|| invalid(USAGE))?;
+    let context = &first.evidence;
+    let cost_linked = first.cost_linked;
     let cohort = |e: &Evidence| {
         e.series == context.series
             && e.service_build == context.service_build
@@ -272,7 +320,12 @@ fn compare(mut samples: Vec<Sample>) -> io::Result<Value> {
     };
     let mut boot_layout = BTreeMap::new();
     let mut layout_boot = BTreeMap::new();
-    for Sample { evidence: e, .. } in &samples {
+    for sample in &samples {
+        let e = &sample.evidence;
+        require(
+            sample.cost_linked == cost_linked,
+            "cannot mix cost-linked and standalone evidence",
+        )?;
         require(cohort(e), "series, build, source or pass class differs")?;
         let layout = (e.trial, e.owners);
         let boot = e.boot_id.as_str();
@@ -305,6 +358,7 @@ fn compare(mut samples: Vec<Sample>) -> io::Result<Value> {
         "serviceBuild": context.service_build,
         "clientBuild": context.client_build,
         "source": context.source,
+        "costLinked": cost_linked,
         "passClass": if context.pass == 1 { "first" } else { "repeated" },
         "pairs": pairs,
     });
