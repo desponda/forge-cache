@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     io::{self, Read, Write},
-    net::TcpStream,
+    net::{Shutdown, TcpStream},
     time::{Duration, Instant},
 };
 
@@ -257,6 +257,27 @@ impl Connection {
         Ok(())
     }
 
+    fn reject(&mut self, status: Status) -> io::Result<()> {
+        self.send(status, &[], false)?;
+        // A close with unread request bytes can turn the sent response
+        // into a reset. Deliver EOF first, then discard a bounded prefix of
+        // any upload already in flight. Never parse a second request here.
+        self.stream.shutdown(Shutdown::Write)?;
+        self.deadline = self
+            .deadline
+            .min(Instant::now() + Duration::from_millis(250));
+        let mut discard = [0; 4096];
+        let mut remaining: usize = 64 * 1024;
+        while remaining != 0 {
+            let len = discard.len().min(remaining);
+            match self.read(&mut discard[..len]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => remaining -= n,
+            }
+        }
+        Ok(())
+    }
+
     fn request(&mut self, port: u16, cache: &mut Cache) -> io::Result<()> {
         let mut buf = [0; HEADER_LIMIT];
         let mut used = 0;
@@ -266,14 +287,14 @@ impl Connection {
             match parsed.parse(&buf[..used]) {
                 Ok(httparse::Status::Complete(end)) => match parse(&parsed, port) {
                     Ok(request) => break (request, end),
-                    Err(status) => return self.send(status, &[], false),
+                    Err(status) => return self.reject(status),
                 },
                 Err(httparse::Error::TooManyHeaders) => {
-                    return self.send(Status::HeadersTooLarge, &[], false);
+                    return self.reject(Status::HeadersTooLarge);
                 }
-                Err(_) => return self.send(Status::BadRequest, &[], false),
+                Err(_) => return self.reject(Status::BadRequest),
                 Ok(httparse::Status::Partial) if used == buf.len() => {
-                    return self.send(Status::HeadersTooLarge, &[], false);
+                    return self.reject(Status::HeadersTooLarge);
                 }
                 Ok(httparse::Status::Partial) => {}
             }
@@ -286,7 +307,7 @@ impl Connection {
 
         let prefix = &buf[end..used];
         if prefix.len() > request.length {
-            return self.send(Status::BadRequest, &[], false);
+            return self.reject(Status::BadRequest);
         }
         let head = request.method == Method::Head;
         if request.method != Method::Put {
@@ -332,7 +353,7 @@ pub(super) fn handle(stream: TcpStream, port: u16, cache: &mut Cache, deadline: 
 mod tests {
     use super::*;
     use std::{
-        net::{Ipv4Addr, Shutdown, TcpListener},
+        net::{Ipv4Addr, TcpListener},
         thread,
     };
 
@@ -428,6 +449,21 @@ mod tests {
             assert!(exchange(&mut cache, "PUT", &cas, headers, body).starts_with(status));
         }
         assert!(cache.objects.is_empty());
+    }
+
+    #[test]
+    fn early_rejection_delivers_complete_reply_with_an_in_flight_body() {
+        // More than one header buffer is already on the way when the
+        // duplicate length is rejected. Closing with unread bytes can
+        // reset the connection before the client receives the status.
+        let mut cache = Cache::default();
+        let path = format!("/cas/{ABC}");
+        let body = [7; HEADER_LIMIT * 2];
+        let headers = format!("Content-Length: {0}\r\nContent-Length: {0}\r\n", body.len());
+        let reply = exchange(&mut cache, "PUT", &path, &headers, &body);
+        assert_eq!(reply, b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\nContent-Type: application/octet-stream\r\n\r\n");
+        assert!(cache.objects.is_empty());
+        assert_eq!(cache.bytes, 0);
     }
 
     #[test]
