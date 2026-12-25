@@ -4,6 +4,12 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+In six [Linux ARM64 owner trials](ARM_OWNER.md), runtime CPU selection
+raised four-lane throughput from 5,475 to 9,431 warm reads/s and from
+2,021 to 5,672 duplicate uploads/s. Both builds verified each other's
+stored bytes and action results. The workload fits in page cache. Next
+measure a larger working set and isolate sync time on fresh uploads.
+
 The [shared catalog](QUORUM.md) supports independent routers during
 [online expansion](QUORUM_GROWTH.md). The seven-guest run recovered 24
 records after reboot and agreed on eight conflicting updates. A separate

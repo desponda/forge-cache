@@ -136,6 +136,11 @@ Stop the service before [offline maintenance](decisions/0005-offline-eviction.md
 
 ## Linux segment contract
 
+[Linux ARM64 builds](ARM_OWNER.md) enable runtime CPU selection in the
+existing digest library. The storage crate and service make the same choice
+even when built separately. The CPU path changes neither the segment format
+nor the obligation to verify the bytes on every full owner read.
+
 The Rust [segment](../native/src/segment.rs) has a byte cap and an exclusive advisory file lock. Protect the file and its parent from replacement. Creation and reopening recover the length under lock and sync the file and parent directory. A single append syncs immediately. `append_slices` validates up to 64 chunks and 4 MiB, writes them in order and returns the starting offset only after successful [data synchronization](https://man7.org/linux/man-pages/man2/fsync.2.html). The Rust service pairs those bytes with the digests verified during admission. Callers without digests can use `append_batch` to compute locations and hashes.
 
 A segment reader holds the lock and captures the end at creation. Its public read verifies ranges within that boundary. The SQLite fixture can also resolve later extents through committed manifests and a fresh file-length check. Reclamation refuses to run while readers exist.
