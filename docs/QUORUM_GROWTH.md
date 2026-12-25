@@ -7,11 +7,40 @@ Keep the same three pinned etcd voters and one dedicated catalog namespace
 throughout the operation.
 
 The local bootstrap file from `quorum-init` is immutable. It identifies the
-catalog cluster, voters, and initial owner pins. The catalog's
-`/forge/v1/config` row is authoritative for the current placement, its
-revision, and any prepared destination. Routers and coordinators keep using
+catalog cluster, voters, initial owner pins and acknowledgement policy.
+The catalog's `/forge/v1/config` row is authoritative for the current
+placement, its revision, and any prepared destination. Routers and coordinators keep using
 the original file after growth and restart. Preserve it together with the
 catalog. A router restart does not clear a prepared append or its worker claim.
+
+## Two-copy admission before an append
+
+The examples below use the default three-copy catalog. To exercise growth
+with a separately [enrolled two-copy catalog](QUORUM.md#enroll-a-two-copy-catalog),
+set `FORGE_MIRROR_ACKS=2` on every Forge quorum command shown, including
+each router start and every status or recovery invocation. Keep this
+setting throughout prepare, copying, activation and restart. The catalog
+enforces strict writes during copying even with this setting.
+
+```sh
+FORGE_MIRROR_ACKS=2 "$FORGE" quorum-status "$CONFIG"
+```
+
+Require `acks: 2`, `state: active` and `repairs: 0` before attempting a
+new prepare. If debt remains, restore the original pinned owners and
+allow a matching router to [drain and verify repairs](QUORUM.md#observe-and-recover-the-shared-repair-backlog).
+Prepare checks the zero counter atomically with the CONFIG mutation. A
+degraded publication that wins the race leaves debt and blocks prepare.
+If prepare wins, a stale degraded writer cannot publish under the old
+route. After an unconfirmed transition, read status before retrying.
+
+Plan capacity and maintenance windows for full-replica writes throughout
+the prepared interval. If an owner goes away, writes needing that owner
+can fail while reads still use current verified copies. Restore the same
+owner to continue, or use the fenced abort below if the append must stop.
+Capacity added by the destination becomes active only after cutover.
+Keep space for the copies and for a retry that reuses partially staged
+data. Never clear the queue or edit CONFIG as a workaround.
 
 ## Prepare and grow
 
@@ -94,7 +123,7 @@ catalog. A router restart does not clear a prepared append or its worker claim.
 
    While copying, reads use the current placement. A moving write must
    get all three destination acknowledgements first, then all three current
-   acknowledgements. Stationary writes use their current triple. A
+   acknowledgements. Stationary writes require all three current owners. A
    destination failure can refuse a moving write while preparation is
    pending. There is no automatic abort or source-only acknowledgement in
    the quorum profile. `QueryWriteStatus` checks the current triple for
@@ -103,11 +132,14 @@ catalog. A router restart does not clear a prepared append or its worker claim.
 
 5. Confirm completion on the catalog, then audit both routes and the
    physical active copies. A successful cutover advances the generation
-   to 2 and clears the prepared destination. The bootstrap file stays the
-   same. The direct probe records all six owner pins and checks each
-   record's three active copies. Compare the pins with the committed
-   catalog placement. Restart both routers under supervision using the
-   original file and repeat the routed verification.
+   to 2 and clears the prepared destination. Activation requires the
+   worker to finish its fenced copy scan, verify the moving destinations
+   and confirm the owner identities for the pending placement. The router
+   then uses the enrolled acknowledgement policy on the new placement.
+   Keep the original bootstrap file. The direct probe records all six
+   owner pins and checks each record's three active copies. Compare the
+   pins with the committed catalog placement. Restart both routers under
+   supervision using the original file and repeat the routed verification.
 
    ```sh
    "$FORGE" quorum-status "$CONFIG"
@@ -120,8 +152,8 @@ catalog. A router restart does not clear a prepared append or its worker claim.
 1. Read `quorum-status` from the intended catalog after any timeout, lost
    response, process exit, or owner loss. It reports `state`, `generation`,
    current `groups`, `destination`, `weight`, the CONFIG modification
-   `revision`, and `worker_revision`. A status result describes placement and
-   accounting. Use the owners and routed probes to check actual data. A
+   `revision`, `worker_revision`, `acks`, and `repairs`. Use the owners
+   and routed probes to check actual data separately from the status. A
    failed status read leaves the outcome unconfirmed. Restore a reachable
    voter majority and try the status read again.
 
@@ -199,7 +231,7 @@ fixed for their pinned identities in this loopback profile.
 
 ## Observed recovery
 
-The [ten-guest exercise](../test/guest/quorum-growth/README.md) used six
+The three-copy [ten-guest exercise](../test/guest/quorum-growth/README.md) used six
 owners, three etcd 3.7.5 voters and one control guest with two routers.
 All guests ran on one physical machine. A first run stopped at a launcher
 error. A later trial failed the original combined log budget during voter

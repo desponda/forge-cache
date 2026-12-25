@@ -6,7 +6,7 @@ use super::*;
 use crate::frontend::cluster::{
     catalog::{
         config::Config,
-        wire::{Header, Put, Read, Reply, RequestOp, ResponseOp, TxnReply, Written},
+        wire::{Deleted, Header, Put, Read, Reply, RequestOp, ResponseOp, TxnReply, Written},
     },
     members::Members,
 };
@@ -35,6 +35,13 @@ const CLUSTER: u64 = 101;
 const OBJECT_LIMIT: u64 = 65_536;
 const ACTION_LIMIT: u64 = 16_384;
 const BYTE_LIMIT: u64 = 64 << 20;
+const FIXTURE_DEBT_KEY: &[u8] = b"/forge/v1/debt";
+const FIXTURE_DEBT_PREFIX: &[u8] = b"/forge/v1/d/";
+
+fn queue_key(key: &[u8]) -> bool {
+    key.strip_prefix(FIXTURE_DEBT_PREFIX)
+        .is_some_and(|suffix| suffix.len() == 32 + size_of::<u64>())
+}
 
 // Decode the compare fields independently of the client constructors. An
 // optional scalar distinguishes an omitted operand from a predicate on zero.
@@ -99,6 +106,8 @@ struct Ledger {
     rows: BTreeMap<Vec<u8>, Entry>,
     revision: i64,
     baseline: [u64; 3],
+    two_copy: bool,
+    fingerprint: Key,
     fault: Fault,
     calls: Calls,
 }
@@ -121,48 +130,101 @@ fn usage([blobs, actions, action_bytes]: [u64; 3]) -> Vec<u8> {
 
 impl Ledger {
     fn new(config: &[u8], baseline: [u64; 3]) -> Self {
+        Self::bootstrap(config, baseline, false)
+    }
+
+    fn bootstrap(config: &[u8], baseline: [u64; 3], two_copy: bool) -> Self {
         let mut ledger = Self {
             rows: BTreeMap::new(),
             revision: 0,
             baseline,
+            two_copy,
+            fingerprint: Sha256::digest(config).into(),
             fault: Fault::None,
             calls: Calls::default(),
         };
-        ledger.write([
-            put(CONFIG, config.to_vec()),
-            put(USAGE_KEY, usage(baseline)),
-        ]);
+        let debt = two_copy.then(|| {
+            put(
+                FIXTURE_DEBT_KEY,
+                record::seal(FIXTURE_DEBT_KEY, &0u64.to_be_bytes()),
+            )
+        });
+        ledger.write(
+            [
+                put(CONFIG, config.to_vec()),
+                put(USAGE_KEY, usage(baseline)),
+            ]
+            .into_iter()
+            .chain(debt),
+        );
         ledger
     }
 
     fn write(&mut self, puts: impl IntoIterator<Item = Put>) {
-        self.revision += 1;
+        drop(self.apply_mutations(puts.into_iter().map(RequestOp::Put)));
+    }
+
+    fn apply_mutations(&mut self, ops: impl IntoIterator<Item = RequestOp>) -> Vec<Reply> {
+        let ops: Vec<_> = ops.into_iter().collect();
         let mut keys = BTreeSet::new();
-        for Put { key, value } in puts {
-            assert!(
-                keys.insert(key.clone()),
-                "duplicate mutation in a single txn"
-            );
-            assert!(
-                self.rows.contains_key(&key) || self.rows.len() < 67,
-                "fixture ledger exceeded its row bound"
-            );
-            let (created, version) = self
-                .rows
-                .get(&key)
-                .map_or((self.revision, 1), |row| (row.created, row.version + 1));
-            self.rows.insert(
-                key.clone(),
-                Entry {
-                    key,
-                    created,
-                    revision: self.revision,
-                    version,
-                    value,
-                    lease: 0,
-                },
-            );
+        let mut added = 0;
+        let mut removed = 0;
+        let mut has_put = false;
+        for op in &ops {
+            let key = match op {
+                RequestOp::Put(put) => {
+                    has_put = true;
+                    added += usize::from(!self.rows.contains_key(&put.key));
+                    &put.key
+                }
+                RequestOp::Delete(delete) => {
+                    removed += usize::from(self.rows.contains_key(&delete.key));
+                    &delete.key
+                }
+                RequestOp::Get(_) => panic!("operations must use a separate snapshot"),
+            };
+            assert!(keys.insert(key), "duplicate mutation in a single txn");
         }
+        // The strict fixture admits up to 65 payload receipts. Two-copy
+        // fixtures can also have one debt row per receipt and the counter.
+        let limit = if self.two_copy { 133 } else { 67 };
+        assert!(
+            self.rows.len() - removed + added <= limit,
+            "fixture ledger exceeded its row bound"
+        );
+
+        if has_put || removed != 0 {
+            self.revision += 1;
+        }
+        ops.into_iter()
+            .map(|op| {
+                let response = match op {
+                    RequestOp::Put(Put { key, value }) => {
+                        let (created, version) = self
+                            .rows
+                            .get(&key)
+                            .map_or((self.revision, 1), |row| (row.created, row.version + 1));
+                        self.rows.insert(
+                            key.clone(),
+                            Entry {
+                                key,
+                                created,
+                                revision: self.revision,
+                                version,
+                                value,
+                                lease: 0,
+                            },
+                        );
+                        ResponseOp::Written(Written {})
+                    }
+                    RequestOp::Delete(delete) => ResponseOp::Deleted(Deleted {
+                        deleted: i64::from(self.rows.remove(&delete.key).is_some()),
+                    }),
+                    RequestOp::Get(_) => unreachable!("validated mutation set"),
+                };
+                Reply { op: Some(response) }
+            })
+            .collect()
     }
 
     fn rewrite_config(&mut self, lease: i64) {
@@ -172,14 +234,46 @@ impl Ledger {
     }
 
     fn transact(&mut self, index: usize, request: Txn) -> Result<TxnReply, Status> {
-        let mut puts = Vec::new();
-        for op in &request.ops {
-            match op.op.as_ref().expect("fixture operation") {
+        let predicates: Vec<_> = request
+            .conditions
+            .iter()
+            .map(|compare| Predicate::decode(compare.encode_to_vec().as_slice()).unwrap())
+            .collect();
+        assert!(!predicates.is_empty(), "unfenced catalog operation");
+        let ops: Vec<_> = request
+            .ops
+            .into_iter()
+            .map(|op| op.op.expect("fixture operation"))
+            .collect();
+        let mut write = false;
+        for op in &ops {
+            match op {
                 RequestOp::Get(_) => (),
-                RequestOp::Put(put) => puts.push(put.clone()),
+                RequestOp::Put(_) => write = true,
+                RequestOp::Delete(delete) => {
+                    write = true;
+                    assert!(
+                        self.two_copy && queue_key(&delete.key),
+                        "deletion outside the repair queue"
+                    );
+                    assert!(
+                        predicates.iter().any(|predicate| {
+                            predicate.key == delete.key
+                                && predicate.comparison == 0
+                                && predicate.target == 2
+                                && predicate.modified.is_some_and(|revision| revision > 0)
+                                && predicate.version.is_none()
+                                && predicate.value.is_none()
+                        }),
+                        "unfenced repair queue deletion"
+                    );
+                }
             }
         }
-        let write = !puts.is_empty();
+        assert!(
+            !write || ops.iter().all(|op| !matches!(op, RequestOp::Get(_))),
+            "operations must use a separate snapshot"
+        );
         assert!(
             self.calls.reads + self.calls.writes.iter().sum::<usize>() < 32,
             "unexpected transaction loop"
@@ -219,36 +313,52 @@ impl Ledger {
         } else {
             Fault::None
         };
-        let applied = request.conditions.iter().all(|compare| {
-            let compare = Predicate::decode(compare.encode_to_vec().as_slice()).unwrap();
-            compare.matches(self.rows.get(&compare.key))
-        });
-        assert!(!request.conditions.is_empty(), "unfenced catalog operation");
-        if applied && write {
-            self.write(puts);
+        let applied = predicates
+            .iter()
+            .all(|compare| compare.matches(self.rows.get(&compare.key)));
+        let responses = if !applied {
+            Vec::new()
+        } else if write {
+            let responses = self.apply_mutations(ops);
             self.calls.committed += 1;
             if matches!(fault, Fault::LoseReply) {
                 return Err(Status::unavailable("fixture lost reply after committing"));
             }
-        }
-        let mut responses = Vec::new();
-        if applied {
-            for op in request.ops {
-                let response = match op.op.unwrap() {
-                    RequestOp::Get(get) => {
-                        assert!(!write, "operations must use a separate snapshot");
+            responses
+        } else {
+            ops.into_iter()
+                .map(|op| {
+                    let RequestOp::Get(get) = op else {
+                        unreachable!("validated read-only operation");
+                    };
+                    let result = if get.end.is_empty() {
                         let row = self.rows.get(&get.key).cloned();
-                        ResponseOp::Read(Read {
+                        Read {
                             count: i64::from(row.is_some()),
                             rows: row.into_iter().collect(),
                             more: false,
-                        })
+                        }
+                    } else {
+                        // Model etcd's ascending half-open range. Count includes
+                        // the whole suffix, even though at most 64 rows are sent.
+                        assert!(self.two_copy && get.key.starts_with(FIXTURE_DEBT_PREFIX));
+                        assert_eq!(get.end, b"/forge/v1/d0");
+                        assert_eq!((get.limit, get.order), (64, 1));
+                        let suffix = self.rows.range(get.key..get.end);
+                        let count = suffix.clone().count() as i64;
+                        let rows = suffix.take(64).map(|(_, entry)| entry.clone()).collect();
+                        Read {
+                            count,
+                            rows,
+                            more: count > 64,
+                        }
+                    };
+                    Reply {
+                        op: Some(ResponseOp::Read(result)),
                     }
-                    RequestOp::Put(_) => ResponseOp::Written(Written {}),
-                };
-                responses.push(Reply { op: Some(response) });
-            }
-        }
+                })
+                .collect()
+        };
         Ok(TxnReply {
             header: Some(Header {
                 cluster: if matches!(fault, Fault::OtherCluster) {
@@ -269,6 +379,7 @@ impl Ledger {
     // baseline. Count every actual test row independently of Usage updates.
     fn assert_accounting(&self, expected: [u64; 3]) {
         let mut model = self.baseline;
+        let mut debt = 0u64;
         for (key, row) in &self.rows {
             if key.starts_with(b"/forge/v1/b/") {
                 model[0] += 1;
@@ -276,9 +387,27 @@ impl Ledger {
             } else if key.starts_with(b"/forge/v1/a/") {
                 model[1] += 1;
                 model[2] += (row.value.len() - 33) as u64;
+            } else if self.two_copy && queue_key(key) {
+                debt += 1;
+                assert_eq!(row.lease, 0, "repair obligation has a lease");
+                assert_eq!(
+                    record::open(key, &row.value).unwrap(),
+                    self.fingerprint,
+                    "repair obligation does not bind the bootstrap"
+                );
             } else {
-                assert!(key == CONFIG || key == USAGE_KEY, "unexpected catalog key");
+                assert!(
+                    key == CONFIG || key == USAGE_KEY || (self.two_copy && key == FIXTURE_DEBT_KEY),
+                    "unexpected catalog key"
+                );
             }
+        }
+        if self.two_copy {
+            assert_eq!(
+                record::open(FIXTURE_DEBT_KEY, &self.rows[FIXTURE_DEBT_KEY].value).unwrap(),
+                debt.to_be_bytes(),
+                "repair counter disagrees with the independent queue inventory"
+            );
         }
         assert_eq!(model, expected, "independent fixture row count");
         let reported = Usage::decode(&self.rows[USAGE_KEY].value).unwrap();
@@ -346,6 +475,14 @@ struct Fixture {
 
 impl Fixture {
     async fn start(baseline: [u64; 3]) -> Self {
+        Self::start_profile(baseline, false).await
+    }
+
+    async fn start_two_copy(baseline: [u64; 3]) -> Self {
+        Self::start_profile(baseline, true).await
+    }
+
+    async fn start_profile(baseline: [u64; 3], two_copy: bool) -> Self {
         let mut listeners = Vec::new();
         for _ in 0..3 {
             listeners.push(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
@@ -356,6 +493,7 @@ impl Fixture {
             member_ids: VOTERS,
             endpoints,
             groups: vec![[1, 2, 3]],
+            two_copy,
             members: Members {
                 ids: vec![[1; 32], [2; 32], [3; 32]],
                 generation: 1,
@@ -363,7 +501,11 @@ impl Fixture {
             },
         })
         .unwrap();
-        let ledger = Arc::new(Mutex::new(Ledger::new(&catalog.config, baseline)));
+        let ledger = Arc::new(Mutex::new(if two_copy {
+            Ledger::bootstrap(&catalog.config, baseline, true)
+        } else {
+            Ledger::new(&catalog.config, baseline)
+        }));
         let mut peers = JoinSet::new();
         for (index, listener) in listeners.into_iter().enumerate() {
             let peer = Peer {
@@ -987,6 +1129,8 @@ mod abort;
 mod boundary;
 mod expansion_race;
 mod growth;
+mod repair;
+mod repair_pages;
 mod scan;
 mod status;
 mod worker;

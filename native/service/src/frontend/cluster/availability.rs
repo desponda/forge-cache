@@ -1,5 +1,5 @@
 //! An immutable write may tolerate one unavailable transport only after
-//! both other members acknowledge and local repair work is durable.
+//! both other members acknowledge and repair work is durable.
 use super::{Cluster, repair};
 use crate::{Backend, storage_error};
 use std::time::{Duration, Instant};
@@ -126,6 +126,9 @@ impl Cluster {
         if items.is_empty() {
             return Ok(());
         }
+        if let Some(catalog) = self.catalog() {
+            return catalog.enqueue_repairs(self.shards.len(), &items).await;
+        }
         if let Some(endpoint) = &self.debt {
             endpoint
                 .send(super::debt_wire::Request::Record(items))
@@ -185,6 +188,10 @@ impl Cluster {
             })
             .await?;
         Ok(())
+    }
+
+    pub(super) async fn recover_catalog(&self) {
+        worker::run_catalog(self).await;
     }
 
     pub(super) async fn recover(&self, generation: u64) {

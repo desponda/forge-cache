@@ -527,9 +527,14 @@ async fn probe(service: &Service) -> Result<Digests, Status> {
 }
 
 fn start_router(root: &TestRoot, config: &Path) -> Service {
+    start_router_with_policy(root, config, 3)
+}
+
+fn start_router_with_policy(root: &TestRoot, config: &Path, acknowledgements: u8) -> Service {
     let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
     command
         .env_clear()
+        .env("FORGE_MIRROR_ACKS", acknowledgements.to_string())
         .arg("quorum-router")
         .arg(config)
         .arg("0");

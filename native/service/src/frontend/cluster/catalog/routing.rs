@@ -230,13 +230,17 @@ impl Cluster {
             .as_ref()
             .map_err(Clone::clone)?;
         let mut current = views.current.attach(self);
-        current.staging = views
-            .next
-            .as_ref()
-            .map(|next| Bridge::new(next.attach(self)));
+        if let Some(next) = &views.next {
+            // Drain previous obligations before prepare and require strict
+            // writes throughout the transition. Abort restores normal policy.
+            current.tolerate_one = false;
+            let mut target = next.attach(self);
+            target.tolerate_one = false;
+            current.staging = Some(Bridge::new(target));
+        }
         // A quorum append has no process-local rollback. A destination
         // failure must never turn into a source-only acknowledgement.
-        debug_assert!(!current.tolerate_one);
+        debug_assert!(current.staging.is_none() || !current.tolerate_one);
         Ok((Cow::Owned(current), epoch.revision))
     }
 }

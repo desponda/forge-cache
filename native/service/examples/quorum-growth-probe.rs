@@ -9,6 +9,8 @@ mod direct;
 #[allow(dead_code)]
 #[path = "../src/guest.rs"]
 mod guest;
+#[path = "quorum-growth-probe/outage.rs"]
+mod outage;
 #[path = "quorum-growth-probe/placement.rs"]
 mod placement;
 #[path = "quorum-growth-probe/rpc.rs"]
@@ -42,6 +44,7 @@ const MAX_COUNT: u64 = 4096;
 const PREFLIGHT_ITEMS: u64 = 32;
 const RUN_LIMIT: Duration = Duration::from_secs(600);
 const USAGE: &str = "usage: quorum-growth-probe seed|verify|traffic ROUTER_A_PORT ROUTER_B_PORT FIRST COUNT\n\
+    quorum-growth-probe outage ROUTER_A_PORT ROUTER_B_PORT\n\
     quorum-growth-probe direct OLD_PORTS NEW_PORTS WEIGHT FIRST COUNT\n\
     quorum-growth-probe guest-direct WEIGHT FIRST COUNT (guest-lab only)\n\
     Direct takes two comma-separated triples of distinct owner ports. It\n\
@@ -54,7 +57,8 @@ const USAGE: &str = "usage: quorum-growth-probe seed|verify|traffic ROUTER_A_POR
     writes each blob and action through the router selected by ID parity and\n\
     verifies both routers. Verify only reads both routers. Traffic verifies\n\
     each write on the opposite router and flushes per-ID JSONL. Use disjoint\n\
-    ranges for seed and traffic.\n\
+    ranges for seed and traffic. Outage uses fresh IDs 256 through 263 after\n\
+    one equal-weight append, with a 90-second workload deadline.\n\
     Deadlines are 4 seconds per connection, 10 seconds per RPC and 600 seconds\n\
     for the workload. The collector must drain stdout. Confirm catalog identity\n\
     separately.";
@@ -94,13 +98,10 @@ impl Options {
             "traffic" => Mode::Traffic,
             _ => return Err(failure(USAGE).into()),
         };
-        let ports = [
-            u16::try_from(decimal(port_a)?)?,
-            u16::try_from(decimal(port_b)?)?,
-        ];
+        let ports = router_ports(port_a, port_b)?;
         let first = decimal(first)?;
         let count = decimal(count)?;
-        if ports.contains(&0) || ports[0] == ports[1] || !valid_range(first, count) {
+        if !valid_range(first, count) {
             return Err(failure(USAGE).into());
         }
         Ok(Self {
@@ -115,12 +116,14 @@ impl Options {
 enum Command {
     Routed(Options),
     Direct(direct::Options),
+    Outage([u16; 2]),
 }
 
 impl Command {
     fn parse(args: &[&str]) -> Result<Self> {
         match args {
             ["direct", rest @ ..] => Ok(Self::Direct(direct::Options::parse(rest)?)),
+            ["outage", a, b] => Ok(Self::Outage(router_ports(a, b)?)),
             #[cfg(feature = "guest-lab")]
             ["guest-direct", rest @ ..] => Ok(Self::Direct(direct::Options::parse_guest(rest)?)),
             #[cfg(not(feature = "guest-lab"))]
@@ -142,8 +145,17 @@ impl Command {
         match self {
             Self::Routed(options) => run(options).await,
             Self::Direct(options) => direct::run(options).await,
+            Self::Outage(ports) => outage::run(ports).await,
         }
     }
+}
+
+fn router_ports(a: &str, b: &str) -> Result<[u16; 2]> {
+    let ports = [u16::try_from(decimal(a)?)?, u16::try_from(decimal(b)?)?];
+    if ports.contains(&0) || ports[0] == ports[1] {
+        return Err(failure(USAGE).into());
+    }
+    Ok(ports)
 }
 
 fn valid_range(first: u64, count: u64) -> bool {
@@ -353,6 +365,24 @@ mod tests {
         {
             let error = Command::parse(&args).err().unwrap();
             assert_eq!(error.to_string(), "guest-direct requires a guest-lab build");
+        }
+    }
+
+    #[test]
+    fn outage_accepts_only_two_distinct_numeric_router_ports() {
+        assert!(matches!(
+            Command::parse(&["outage", "18101", "18102"]).unwrap(),
+            Command::Outage([18101, 18102])
+        ));
+        for args in [
+            &["outage", "18101"][..],
+            &["outage", "18101", "18102", "256"],
+            &["outage", "18101", "018101"],
+            &["outage", "0", "18102"],
+            &["outage", "18101", "65536"],
+            &["outage", "localhost:18101", "18102"],
+        ] {
+            assert!(Command::parse(args).is_err(), "{args:?}");
         }
     }
 

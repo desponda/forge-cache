@@ -8,6 +8,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use tonic::Status;
 
+mod debt;
+
 type Blob = (Key, u64);
 const RETRIES: usize = 8;
 
@@ -89,10 +91,16 @@ impl Catalog {
         };
         let usage = Usage::decode(&row.value)?;
         if epoch.origin != row.created
-            || rows
-                .iter()
-                .flatten()
-                .any(|v| v.created <= row.created || v.revision > row.revision)
+            || rows.iter().flatten().any(|v| {
+                // The separate queue counter shares the bootstrap's
+                // creation revision. Retirement updates only the counter
+                // and matching tickets, without rewriting usage.
+                if self.base.two_copy && v.key == record::DEBT_COUNT {
+                    v.created != row.created
+                } else {
+                    v.created <= row.created || v.revision > row.revision
+                }
+            })
         {
             return Err(invalid());
         }
@@ -105,7 +113,7 @@ impl Catalog {
     }
 
     pub(in super::super) async fn ready(&self) -> Result<(), Status> {
-        self.snapshot(&[]).await.map(|_| ())
+        self.repair_snapshot().await.map(|_| ())
     }
 
     async fn commit(

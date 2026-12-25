@@ -17,6 +17,9 @@ const START: Duration = Duration::from_secs(5);
 const VOTERS: [u16; 3] = [19201, 19202, 19203];
 const OWNERS: [u16; 3] = [19101, 19102, 19103];
 const SECOND_GROUP: [u16; 3] = [19104, 19105, 19106];
+const ACKS: &str = "FORGE_MIRROR_ACKS";
+const ACK_RANGE: &str = "quorum routers require two or three mirror acknowledgements";
+const ACK_MISMATCH: &str = "FORGE_MIRROR_ACKS must match the immutable catalog configuration";
 const OPERATORS: [(&str, usize); 5] = [
     ("status", 0),
     ("prepare", 3),
@@ -40,6 +43,13 @@ fn init(path: &Path) -> Command {
 fn router(path: &Path, port: &str) -> Command {
     let mut command = service("guest-quorum-router");
     command.arg(path).arg(port);
+    command
+}
+
+fn with_acks(mut command: Command, acks: Option<&str>) -> Command {
+    if let Some(acks) = acks {
+        command.env(ACKS, acks);
+    }
     command
 }
 
@@ -87,6 +97,23 @@ fn sealed(mut bytes: Vec<u8>) -> Vec<u8> {
     let checksum = Sha256::digest(&bytes);
     bytes.extend(checksum);
     bytes
+}
+
+fn profile(voters: [u16; 3], two_copy: bool) -> Vec<u8> {
+    let mut bytes = body(voters, &[OWNERS]);
+    if two_copy {
+        let magic = b"forge-catalog-config-2a\0";
+        bytes[..magic.len()].copy_from_slice(magic);
+    }
+    sealed(bytes)
+}
+
+fn operator_command(path: &Path, operator: &str, tail: usize) -> Command {
+    let mut command = service(&format!("guest-quorum-{operator}"));
+    command
+        .arg(path)
+        .args(&["1", "1", "19104,19105,19106", "42"][..tail]);
+    command
 }
 
 fn absent(path: &Path) {
@@ -283,16 +310,8 @@ fn inherited_policy_is_validated_by_both_guest_quorum_commands() {
     let root = TestRoot::new().unwrap();
     let path = root.path().join("catalog.conf");
     for (name, value, reason) in [
-        (
-            "FORGE_MIRROR_ACKS",
-            "2",
-            "quorum routers require three mirror acknowledgements",
-        ),
-        (
-            "FORGE_MIRROR_ACKS",
-            "4",
-            "quorum routers require three mirror acknowledgements",
-        ),
+        ("FORGE_MIRROR_ACKS", "1", ACK_RANGE),
+        ("FORGE_MIRROR_ACKS", "4", ACK_RANGE),
         ("FORGE_MIRROR_ACKS", "bad", "InvalidDigit"),
         (
             "FORGE_CLUSTER_PARALLEL",
@@ -349,6 +368,69 @@ fn inherited_policy_is_validated_by_both_guest_quorum_commands() {
         child,
         "catalog configuration already exists",
     );
+}
+
+#[test]
+fn guest_router_and_operators_enforce_the_stored_ack_profile() {
+    let root = TestRoot::new().unwrap();
+    let path = root.path().join("catalog.conf");
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let port = socket.local_addr().unwrap().port().to_string();
+    for two_copy in [false, true] {
+        let bytes = profile(VOTERS, two_copy);
+        let mismatches: &[_] = if two_copy {
+            &[None, Some("3")]
+        } else {
+            &[Some("2")]
+        };
+        for (acks, reason) in mismatches
+            .iter()
+            .copied()
+            .map(|acks| (acks, ACK_MISMATCH))
+            .chain([(Some("1"), ACK_RANGE), (Some("4"), ACK_RANGE)])
+        {
+            let operators =
+                OPERATORS.map(|(operator, tail)| operator_command(&path, operator, tail));
+            for child in [router(&path, &port)].into_iter().chain(operators) {
+                reject_with_file(&root, &path, &bytes, with_acks(child, acks), reason);
+                assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+            }
+        }
+        let matching: &[_] = if two_copy {
+            &[Some("2")]
+        } else {
+            &[None, Some("3")]
+        };
+        for &acks in matching {
+            // The bound socket stops the router after local admission.
+            // Operators use a non-guest voter order to stop before discovery.
+            reject_with_file(
+                &root,
+                &path,
+                &bytes,
+                with_acks(router(&path, &port), acks),
+                "AddrInUse",
+            );
+            reject_with_file(
+                &root,
+                &path,
+                &bytes,
+                with_acks(init(&path), acks),
+                "catalog configuration already exists",
+            );
+            let wrong_topology = profile([VOTERS[1], VOTERS[0], VOTERS[2]], two_copy);
+            for (operator, tail) in OPERATORS {
+                reject_with_file(
+                    &root,
+                    &path,
+                    &wrong_topology,
+                    with_acks(operator_command(&path, operator, tail), acks),
+                    "expected one guest owner triple and three fixed guest voters",
+                );
+            }
+        }
+    }
 }
 
 #[test]

@@ -18,6 +18,29 @@ and exact route, action and replica agreement after a second boot. Also
 exercise cancellation when a prepared destination goes offline. Keep
 strict catalog results separate from the local two-copy profile.
 
+For the [opt-in shared two-copy policy](decisions/0020-catalog-repair.md)
+use both the [process exercise](QUORUM_DRILL.md#combined-owner-and-voter-outage-after-an-append)
+and the [ten-guest recovery procedure](../test/guest/quorum-growth/vm/OUTAGE.md).
+Retain both sets of serial logs. On a Linux build host run these checks
+from the repository root. Set `OUTAGE_ROOT` to the parent of the two
+phase directories `fresh` and `reopen`.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service --test quorum_contract --test catalog_presence --example quorum-guests
+sh test/guest/quorum-growth/test-outage-evidence.sh
+sh test/guest/quorum-growth/vm/outage-test.sh
+cargo run --locked --offline --manifest-path native/service/Cargo.toml \
+  --example quorum-guests -- outage "$OUTAGE_ROOT"
+```
+
+Require matching cold volume receipts on all nine owner and voter disks.
+The first paired run predated these receipts. A replay of those earlier
+logs must fail. The repeat verifies all 20 boots, the eight paired writes,
+six outstanding tickets on both sides of the router restart, a zero queue
+with the third voter still offline and identical catalog and replica
+identities after a full restart. The host checker assumes a trusted log
+collector. Preserve the source revision and disk map with the logs.
 
 Run the [isolated guest protocol](GUEST_DISKS.md) for persistent disk, unavailable owner and independent replica checks. On Linux from the repository root, run the guest-lab CI command:
 

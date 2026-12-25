@@ -190,3 +190,7 @@ The cold phase verifies survival across orderly guest shutdown and a
 new kernel boot on retained volumes. The lab shares one physical host.
 Power loss, independent host failure, and sustained production traffic
 remain separate [production gates](../../../docs/PRODUCTION.md).
+
+For the opt-in combined owner and voter outage profile, use the
+[ten-guest recovery procedure](vm/OUTAGE.md). It keeps this default drill
+unchanged and requires an explicit host marker in both boot phases.
