@@ -697,6 +697,8 @@ mod failed_sync;
 mod gap;
 #[path = "tests/gap_group.rs"]
 mod gap_group;
+#[path = "tests/retained_refill.rs"]
+mod retained_refill;
 #[path = "tests/tracked_gap_fault.rs"]
 mod tracked_gap_fault;
 
