@@ -59,7 +59,7 @@ emit() {
     action=$1
     name=$2
     case "$phase/$name" in
-        cold/*|extended/*.sources|leaf/admin.*|shared/admin.*|shared/shop.*)
+        cold/*|extended/*.sources|leaf/admin.*|shared/admin.*|shared/shop.*|admin-edit/admin.*|fallback/admin.bundle)
             runner=linux-sandbox; hit=false;;
         *) runner='remote cache hit'; hit=true;;
     esac
@@ -78,6 +78,30 @@ for app in admin shop isolated; do
         emit SourceIndex "$app.sources"
     fi
 done
+"#;
+
+#[cfg(target_os = "linux")]
+const RECOVERY_BAZEL: &str = r#"
+upload_on=0
+upload_off=0
+compression_off=0
+remote=0
+for arg; do
+    case "$arg" in
+        --remote_upload_local_results) upload_on=$((upload_on + 1));;
+        --noremote_upload_local_results) upload_off=$((upload_off + 1));;
+        --noremote_cache_compression) compression_off=$((compression_off + 1));;
+        --remote_cache=grpc://127.0.0.1:18181) remote=$((remote + 1));;
+    esac
+done
+test "$compression_off$remote" = 11
+case "$phase" in
+    admin-edit) test "$upload_off" = 0 && test "$upload_on" -le 1 || exit 11;;
+    *) test "$upload_off$upload_on" = 10 || exit 12;;
+esac
+case "$phase" in
+    warned) printf 'WARNING: Remote Cache: upload failed after RPC deadline\n' >&2;;
+esac
 "#;
 
 const OWNER: &str = r#"
@@ -244,6 +268,84 @@ fn tree_commands_isolate_control_and_disable_writes_on_hit_phases() {
         "{error}"
     );
     assert!(!root.path().join("cold.log").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recovery_build_allows_the_edit_to_upload_and_keeps_hit_phases_read_only() {
+    let root = Scratch::new(&env::temp_dir()).unwrap();
+    let bazel = script(root.path(), "bazel", &format!("{BAZEL}\n{RECOVERY_BAZEL}"));
+    evidence::create_fixture(root.path()).unwrap();
+    let replay = Replay::new(root.path(), &bazel, "127.0.0.1:18181".parse().unwrap(), 1);
+
+    let baseline = replay.recovery_build("owner-down", &[], || Ok(())).unwrap();
+    assert_eq!((baseline.hits, baseline.misses), (6, 0));
+    replay
+        .edit("admin", "// edited admin source is longer\n")
+        .unwrap();
+    let edited = replay
+        .recovery_build("admin-edit", &["admin.bundle", "admin.sources"], || Ok(()))
+        .unwrap();
+    assert_eq!((edited.hits, edited.misses), (4, 2));
+    for (name, artifact) in &baseline.artifacts {
+        let changed = matches!(name.as_str(), "admin.bundle" | "admin.sources");
+        assert_eq!(
+            artifact.sha256 != edited.artifacts[name].sha256,
+            changed,
+            "{name}"
+        );
+    }
+
+    for phase in ["edited-warm", "expanded", "reopened"] {
+        let warm = replay.recovery_build(phase, &[], || Ok(())).unwrap();
+        assert_eq!((warm.hits, warm.misses), (6, 0), "{phase}");
+        for (name, artifact) in &edited.artifacts {
+            assert_eq!(
+                warm.artifacts[name].sha256, artifact.sha256,
+                "{phase}: {name}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recovery_build_rejects_remote_warnings_and_local_fallback_after_bazel_success() {
+    let root = Scratch::new(&env::temp_dir()).unwrap();
+    let bazel = script(root.path(), "bazel", &format!("{BAZEL}\n{RECOVERY_BAZEL}"));
+    evidence::create_fixture(root.path()).unwrap();
+    let replay = Replay::new(root.path(), &bazel, "127.0.0.1:18181".parse().unwrap(), 1);
+
+    let warning = replay
+        .recovery_build("warned", &[], || Ok(()))
+        .err()
+        .unwrap();
+    assert!(
+        warning.contains("warned")
+            && warning.contains("Bazel reported a remote cache problem")
+            && warning.contains("upload failed after RPC deadline"),
+        "{warning}"
+    );
+    assert_eq!(
+        evidence::verify(root.path(), "warned", true, &[])
+            .unwrap()
+            .hits,
+        6
+    );
+
+    let fallback = replay
+        .recovery_build("fallback", &[], || Ok(()))
+        .err()
+        .unwrap();
+    assert!(
+        fallback.contains("fallback")
+            && fallback.contains("admin.bundle")
+            && fallback.contains("remote cache hit"),
+        "{fallback}"
+    );
+    let witnessed =
+        evidence::verify(root.path(), "fallback", true, &["admin.bundle".into()]).unwrap();
+    assert_eq!((witnessed.hits, witnessed.misses), (5, 1));
 }
 
 #[test]
