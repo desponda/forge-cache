@@ -35,8 +35,7 @@ const SHA256: i32 = digest_function::Value::Sha256 as i32;
 const SIZE: usize = 8 << 20;
 const INSERT: &[u8] = b"independent-edit-before-the-old-suffix";
 const SPARSE: [usize; 4] = [65_537, (1 << 20) + 333, (3 << 20) + 555, (6 << 20) + 777];
-const USAGE: &str =
-    "usage: chunk_upload CONTROL_PORT MAPPING_PORT [interior-insert|sparse-edit|inserted-prefix]";
+const USAGE: &str = "usage: chunk_upload [--verify-only] CONTROL_PORT MAPPING_PORT [interior-insert|sparse-edit|inserted-prefix]";
 const OVERALL: Duration = Duration::from_secs(120);
 
 fn require(ok: bool, reason: &'static str) -> Result<()> {
@@ -144,6 +143,28 @@ fn by_hash<'a>(chunks: &'a [Chunk<'_>]) -> BTreeMap<&'a str, &'a Chunk<'a>> {
         .iter()
         .map(|chunk| (chunk.id.hash.as_str(), chunk))
         .collect()
+}
+
+// After losing both processes, perform only capability checks and reads.
+// A second upload could conceal a failed or partially recovered registration.
+async fn verify_only(control: u16, mapping: u16, variant: Variant) -> Result<Value> {
+    let (base, edit) = variant.corpus();
+    let base_id = digest(&base);
+    let edit_id = digest(&edit);
+    for (port, enabled) in [(control, false), (mapping, true)] {
+        let owner = Owner::new(port)?;
+        let mut traffic = Traffic::default();
+        owner.capabilities(enabled, &mut traffic).await?;
+        owner.check_read(&base_id, &base, &mut traffic).await?;
+        owner.check_read(&edit_id, &edit, &mut traffic).await?;
+        require(
+            traffic.payload_sent == 0 && traffic.payload_received == base.len() + edit.len(),
+            "reopen read totals differ",
+        )?;
+    }
+    Ok(
+        json!({"workload":"chunk-upload-reopen-v1","variant":variant.name(),"base":base_id.hash,"edit":edit_id.hash,"verified_parent_copies":4}),
+    )
 }
 
 async fn run(control: u16, mapping: u16, variant: Variant) -> Result<Value> {
@@ -267,8 +288,17 @@ async fn run(control: u16, mapping: u16, variant: Variant) -> Result<Value> {
 }
 
 async fn command() -> Result<()> {
-    let (control, mapping, variant) = options(env::args().skip(1))?;
-    let receipt = tokio::time::timeout(OVERALL, run(control, mapping, variant)).await??;
+    let mut args = env::args().skip(1).peekable();
+    let verify = args.next_if(|a| a == "--verify-only").is_some();
+    let (control, mapping, variant) = options(args)?;
+    let receipt = tokio::time::timeout(OVERALL, async move {
+        if verify {
+            verify_only(control, mapping, variant).await
+        } else {
+            run(control, mapping, variant).await
+        }
+    })
+    .await??;
     let mut output = io::stdout().lock();
     serde_json::to_writer(&mut output, &receipt)?;
     writeln!(output)?;
