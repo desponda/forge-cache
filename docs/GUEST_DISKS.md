@@ -26,9 +26,7 @@ CARGO_BUILD_JOBS=1 cargo build --offline --locked --release \
 ```
 
 Make the binaries available to the relevant guests. Commands below
-assume they are on `PATH`. The explicit `guest-owner`, `guest-router`
-and `guest-health` commands supersede the earlier guest role environment
-flags. Start each service as a supervised process and wait for its
+assume they are on `PATH`. Only the explicit guest commands select these links. Start each service as a supervised process and wait for its
 readiness address before proceeding. Stop owned processes with SIGTERM
 and wait for exit at phase boundaries. Bound phase and recovery waits
 and retain each guest's exit status, boot ID and logs.
@@ -112,8 +110,37 @@ and 0 for recovery and audit. A zero denominator yields no amplification
 ratio. Compare guest reads, writes and flush counts separately by role.
 For example, owner 3 reported 4,763,648 guest write bytes and 62 flushes
 in the recovery interval. The interval also includes filesystem and
-service activity. These are virtual block counters, not physical device
-writes or proof of power-loss durability.
+service activity. These virtual block counters cannot establish physical device writes or power-loss durability.
+
+### Separating initialization from foreground writes
+
+One additional run used four Linux ARM64 guests (two vCPUs and 2 GiB each),
+debug musl builds, kernel 7.3.9, one uncached 1 GiB virtual disk per guest
+with full synchronization, and ext4 mounted with noatime. Run the build
+above without `--release` for this profile. Use a separate fresh set of
+store directories and strict three-copy acknowledgements.
+
+1. Snapshot before directory creation and service startup. Enroll the
+   triple. Run `guest-load seed 19000 0 64`, then
+   `guest-load verify 19000 0 64`. Stop services before the second
+   snapshot. Use 8,388,608 logical bytes.
+2. Reboot with those volumes. Start the same services and wait for full
+   health. Take the first synchronized snapshots with all services live.
+   Run `guest-load seed 19000 64 128`, then
+   `guest-load verify 19000 64 128`. Take the second synchronized
+   snapshots before stopping services. Use 16,777,216 logical bytes.
+   Require every owner's interval to cover both calls.
+
+| Interval | Router writes (bytes) | Writes per owner (bytes) | Flushes per owner | Total writes / input |
+| --- | ---: | ---: | ---: | ---: |
+| Fresh directories, 64 blobs | 2,465,792 | 11,067,392 | 33 | 4.252 |
+| Live services, 128 more | 0 | 17,653,760 | 32 | 3.157 |
+
+The total includes all three replicas and the router. Each live owner
+wrote 1.052 times the payload. These single intervals differ in size,
+initial state and startup costs. They do not isolate a causal improvement
+or predict sustained write amplification. After another reboot, direct verification matched all 192 blobs on each
+reopened owner using the direct audit above.
 
 ## Independent disk reopen oracle
 
