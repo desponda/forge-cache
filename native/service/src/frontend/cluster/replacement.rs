@@ -1,6 +1,7 @@
 //! Bounded index evidence for replacing one unavailable local CAS owner.
 
 mod authority;
+pub(super) mod copy;
 pub(super) use authority::reopen_authority;
 mod envelope;
 pub(super) use envelope::{AuthorityMembership, PlacementLease};
