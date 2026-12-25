@@ -517,6 +517,14 @@ impl Store {
     }
 
     fn stage_eviction(
+        &mut self,
+        key: Key,
+        plan: EvictionPlan,
+    ) -> io::Result<(redb::WriteTransaction, u64)> {
+        self.index_mutation(|store| store.write_eviction_rows(key, plan))
+    }
+
+    fn write_eviction_rows(
         &self,
         key: Key,
         plan: EvictionPlan,
@@ -635,31 +643,34 @@ impl Store {
             return Ok((0, 0));
         }
         let moved = moves.iter().map(|(src, _)| u64::from(src.len)).sum();
-        let mut tx = self.index()?.begin_write().map_err(Error::other)?;
-        tx.set_durability(Durability::Immediate);
-        tx.set_two_phase_commit(true);
-        {
-            let mut chunks = tx.open_table(CHUNKS).map_err(Error::other)?;
-            for (src, dest) in &moves {
-                let old = chunks
-                    .insert(&src.digest, (*dest, src.len))
+        let tx = self.index_mutation(|store| {
+            let mut tx = store.index()?.begin_write().map_err(Error::other)?;
+            tx.set_durability(Durability::Immediate);
+            tx.set_two_phase_commit(true);
+            {
+                let mut chunks = tx.open_table(CHUNKS).map_err(Error::other)?;
+                for (src, dest) in &moves {
+                    let old = chunks
+                        .insert(&src.digest, (*dest, src.len))
+                        .map_err(Error::other)?
+                        .ok_or_else(corrupt)?;
+                    if old.value() != (src.offset, src.len) {
+                        return Err(corrupt());
+                    }
+                }
+                let mut usage = tx.open_table(USAGE).map_err(Error::other)?;
+                if usage
+                    .insert(0, (report.parts, end))
                     .map_err(Error::other)?
-                    .ok_or_else(corrupt)?;
-                if old.value() != (src.offset, src.len) {
+                    .ok_or_else(corrupt)?
+                    .value()
+                    != (report.parts, report.end)
+                {
                     return Err(corrupt());
                 }
             }
-            let mut usage = tx.open_table(USAGE).map_err(Error::other)?;
-            if usage
-                .insert(0, (report.parts, end))
-                .map_err(Error::other)?
-                .ok_or_else(corrupt)?
-                .value()
-                != (report.parts, report.end)
-            {
-                return Err(corrupt());
-            }
-        }
+            Ok(tx)
+        })?;
         self.payload.copy_to_verified_gaps(&moves)?;
         checkpoint(false)?;
         self.commit(tx)?;

@@ -76,12 +76,15 @@ settings on reopen. [Native settings](NATIVE_CONFIG.md#storage-owner-and-router-
   until reopen. Restore headroom through the supported volume expansion
   procedure or cleanup of unrelated files under their own retention
   policy. Raising a Forge quota does not create filesystem space.
-- **Uncertain index commit.** Preserve the diagnostic and the complete
-  stopped volume. The owner or authority fences the index and requests
-  restart. A request that returned an error or disconnected may still
-  have committed. After correcting the storage problem, reopen the
-  same volume and check the authoritative state before retrying
-  interrupted uploads, action updates or maintenance.
+- **Index I/O failure during a mutation.** Preserve the diagnostic and
+  the complete stopped volume. redb can fail while writing pages before
+  commit or while flushing a commit. Both failures fence the index and
+  request a restart on a serving owner or authority. A failed or
+  disconnected request may have committed if it reached commit.
+  After correcting the storage problem, reopen the same volume and
+  check the authoritative state before retrying interrupted uploads,
+  action updates or maintenance. Ordinary quota and input refusals do
+  not request a restart.
 
 Save logs, the mount record and any known digest and action ledger before
 touching the store. Keep the two native files together. Leave manual

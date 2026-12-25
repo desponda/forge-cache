@@ -168,18 +168,18 @@ impl Store {
         Ok(())
     }
 
-    fn post_payload_index_error(&mut self, start: u64, error: redb::StorageError) -> Error {
-        // redb can write dirty pages while staging the chunk or usage rows.
-        // An I/O error there can disable the index before commit is called.
-        if self.payload.len() > start
-            && matches!(
-                error,
-                redb::StorageError::Io(_) | redb::StorageError::PreviousIo
-            )
-        {
+    fn index_mutation<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let result = operation(self);
+        // redb quarantines its backing file on I/O error, including a
+        // dirty-page write before commit. Ordinary Store errors must not
+        // be mistaken for redb failures just because both use io::Error.
+        if result.as_ref().is_err_and(index_io_error) {
             self.fence_index();
         }
-        Error::other(error)
+        result
     }
 
     pub fn open(dir: &Path, max_bytes: u64, max_objects: u64, max_parts: u64) -> io::Result<Self> {
@@ -400,6 +400,14 @@ impl Store {
         items: &[impl Input],
         gap: Option<(u64, u64)>,
     ) -> io::Result<Vec<io::Result<()>>> {
+        self.index_mutation(|store| store.stage_and_admit(items, gap))
+    }
+
+    fn stage_and_admit(
+        &mut self,
+        items: &[impl Input],
+        gap: Option<(u64, u64)>,
+    ) -> io::Result<Vec<io::Result<()>>> {
         self.payload.ensure_writable()?;
         let start_end = self.payload.len();
         let mut reused = None;
@@ -539,9 +547,9 @@ impl Store {
                 start_end
             };
             for &(hash, part) in &missing {
-                if let Err(error) = chunks.insert(&hash, (offset, part.len() as u32)) {
-                    return Err(self.post_payload_index_error(start_end, error));
-                }
+                chunks
+                    .insert(&hash, (offset, part.len() as u32))
+                    .map_err(Error::other)?;
                 offset += part.len() as u64;
             }
             // Only new accepted manifests count. Repeated references matter,
@@ -578,7 +586,7 @@ impl Store {
             };
             usage
                 .insert(0, (parts, committed_end))
-                .map_err(|error| self.post_payload_index_error(start_end, error))?;
+                .map_err(Error::other)?;
         }
         // Existing unpublished bytes are already below start_end. An uncertain
         // commit must leave the count unavailable until another scan.
@@ -614,6 +622,10 @@ impl Store {
     /// Stores the encoded result inline. Each entry costs one object and one
     /// reference, including empty results. The adapter verifies the output closure.
     pub fn put_action(&mut self, key: Key, size: u64, data: &[u8]) -> io::Result<()> {
+        self.index_mutation(|store| store.admit_action(key, size, data))
+    }
+
+    fn admit_action(&mut self, key: Key, size: u64, data: &[u8]) -> io::Result<()> {
         self.payload.ensure_writable()?;
         if data.len() > ACTION_LIMIT {
             return Err(Error::new(ErrorKind::InvalidInput, "action exceeds 1 MiB"));
@@ -833,6 +845,25 @@ impl Store {
         }
         Ok(Some(trim_range(data, range)))
     }
+}
+
+fn index_io_error(error: &Error) -> bool {
+    use redb::{StorageError, TableError, TransactionError};
+    let Some(source) = error.get_ref() else {
+        return false;
+    };
+    let storage = if let Some(TableError::Storage(error)) = source.downcast_ref::<TableError>() {
+        Some(error)
+    } else if let Some(TransactionError::Storage(error)) = source.downcast_ref::<TransactionError>()
+    {
+        Some(error)
+    } else {
+        source.downcast_ref::<StorageError>()
+    };
+    matches!(
+        storage,
+        Some(StorageError::Io(_) | StorageError::PreviousIo)
+    )
 }
 
 // Keep the original allocation under the transfer permit, even on cold reads.

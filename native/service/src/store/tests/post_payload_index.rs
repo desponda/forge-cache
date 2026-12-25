@@ -119,3 +119,70 @@ fn post_payload_index_write_error_fences_standard_owner_before_commit() {
     );
     assert_eq!(fs::read(&payload).unwrap(), staged);
 }
+
+#[test]
+fn precommit_action_page_failure_preserves_previous_action_and_payload() {
+    let dir = Dir::new();
+    let payload = dir.0.join("payload.v1.seg");
+    let prior = PRIOR.map(digest);
+    let action = digest(b"action key");
+    let replacement = b"replacement action";
+    let physical = PRIOR.concat();
+    let capacity = (physical.len() + ACTION.len().max(replacement.len())) as u64;
+    let mut store = Store::open(&dir.0, capacity, 3, 3).unwrap();
+    for (key, data) in prior.into_iter().zip(PRIOR) {
+        store.put(key, data).unwrap();
+    }
+    store.put_action(action, 1, ACTION).unwrap();
+    store.enable_ownership().unwrap();
+    let fault = inject_with_cache_size(&mut store, &dir.0, 0);
+    let notices = Arc::new(AtomicUsize::new(0));
+    let signal = notices.clone();
+    store.on_commit_failure(move || {
+        signal.fetch_add(1, SeqCst);
+    });
+
+    assert_eq!(
+        store.put(digest(b"wrong"), b"input").unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        store
+            .put_action(digest(b"another action"), 2, b"full")
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StorageFull
+    );
+    assert_eq!(notices.load(SeqCst), 0);
+    exact_objects(&store, prior, PRIOR, true);
+
+    let (_, syncs) = fault.io_counts();
+    fault.arm_post_payload_write(&payload, physical.len() as u64);
+    let error = store.put_action(action, 1, replacement).unwrap_err();
+    assert!(error.to_string().contains("injected redb write"), "{error}");
+    assert!(fault.write_failed());
+    assert_eq!(fault.io_counts().1, syncs);
+    assert!(store.owners.is_some(), "error reached Store::commit");
+    assert_eq!(notices.load(SeqCst), 1);
+    assert!(store.get_action(action, 1).is_err());
+    assert!(store.put_action(action, 1, replacement).is_err());
+    assert_eq!(notices.load(SeqCst), 1);
+    drop(store);
+
+    let mut store = Store::open_existing(&dir.0, capacity, 3, 3).unwrap();
+    exact_objects(&store, prior, PRIOR, true);
+    assert_eq!(
+        store.get_action(action, 1).unwrap().as_deref(),
+        Some(ACTION)
+    );
+    assert_eq!(store.trim().unwrap(), 0);
+    store.put_action(action, 1, replacement).unwrap();
+    drop(store);
+    let store = Store::open_existing(&dir.0, capacity, 3, 3).unwrap();
+    exact_objects(&store, prior, PRIOR, true);
+    assert_eq!(
+        store.get_action(action, 1).unwrap().as_deref(),
+        Some(replacement.as_slice())
+    );
+    assert_eq!(fs::read(&payload).unwrap(), physical);
+}
