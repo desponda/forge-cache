@@ -27,6 +27,17 @@ use tonic::{Code, Request, Response, Status, Streaming, codegen::BoxStream};
 pub(super) const PEER_TIMEOUT: Duration = Duration::from_secs(5);
 const FIRST_FRAME_BUDGET: Duration = Duration::from_millis(200);
 
+/// Bound an entire peer payload transfer, including terminal status and
+/// verification. Large fetches, uploads and verify-only readbacks share
+/// one cap. Progress must never restart a peer's deadline.
+pub(super) const fn payload_peer_timeout(size: u64) -> Duration {
+    if size > OBJECT_LIMIT as u64 {
+        Duration::from_secs(8)
+    } else {
+        PEER_TIMEOUT
+    }
+}
+
 #[cfg(test)]
 mod ack_tests;
 pub(super) mod replay_fetch;
@@ -164,8 +175,9 @@ async fn read_attempt(
     }
     let now = Instant::now();
     let cutoff = first_budget.map(|budget| now + budget);
+    let until = now + payload_peer_timeout(plan.size as u64);
     let call = fetch(peer, plan, bytes, cutoff);
-    Ok(forward_until(call, now + PEER_TIMEOUT).await?.into_inner())
+    Ok(forward_until(call, until).await?.into_inner())
 }
 
 pub(super) async fn write_peer(
@@ -485,7 +497,7 @@ impl Cluster {
             if let Some(metrics) = self.mirror_metrics(group) {
                 metrics.peers[member].read_attempts.add(1);
             }
-            let deadline = until.min(Instant::now() + Duration::from_secs(8));
+            let deadline = until.min(Instant::now() + payload_peer_timeout(range.size));
             match replay_fetch::fetch(
                 peer,
                 range.key,
@@ -802,6 +814,28 @@ mod tests {
     use super::*;
     use std::future::ready;
     use tokio_stream::wrappers::UnboundedReceiverStream;
+
+    #[test]
+    fn peer_payload_budget_increases_only_above_the_standard_limit() {
+        for size in [0, 1, (OBJECT_LIMIT - 1) as u64, OBJECT_LIMIT as u64] {
+            assert_eq!(payload_peer_timeout(size), Duration::from_secs(5));
+        }
+        for size in [OBJECT_LIMIT as u64 + 1, LARGE_OBJECT_LIMIT as u64] {
+            assert_eq!(payload_peer_timeout(size), Duration::from_secs(8));
+        }
+    }
+
+    #[test]
+    fn large_readback_uses_wire_work_even_when_it_retains_no_payload() {
+        let size = LARGE_OBJECT_LIMIT as u64;
+        let plan = Plan::verify_only([0; 32], size, false);
+        assert!(plan.retain.is_empty());
+        assert_eq!(plan.length as u64, size);
+        assert_eq!(
+            payload_peer_timeout(plan.size as u64),
+            Duration::from_secs(8)
+        );
+    }
 
     #[tokio::test]
     async fn a_silent_body_defers_without_hiding_an_owner_error() {

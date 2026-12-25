@@ -21,7 +21,6 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const PAGE_ROWS: usize = 128;
 const PERMIT_WAIT: Duration = Duration::from_secs(2);
 const PERMIT_POLL: Duration = Duration::from_millis(25);
-const SPOOL_PEER_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub(super) struct CopyBudget {
     sibling: Arc<Semaphore>,
@@ -433,7 +432,7 @@ async fn copy_large(
             size,
             lease,
             transfer.clone(),
-            Instant::now() + SPOOL_PEER_TIMEOUT,
+            Instant::now() + stream::payload_peer_timeout(size),
         )
         .await
         {
@@ -463,7 +462,7 @@ async fn copy_large(
             &name,
             spool.clone(),
             transfer.clone(),
-            Instant::now() + SPOOL_PEER_TIMEOUT,
+            Instant::now() + stream::payload_peer_timeout(size),
         )
         .await?;
         stream::check_peer(peer, key, size, false).await?;
