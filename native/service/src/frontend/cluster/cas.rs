@@ -429,18 +429,6 @@ impl ContentAddressableStorage for Cluster {
             .iter()
             .map(parse)
             .collect::<Result<Vec<_>, _>>()?;
-        if let Some(catalog) = self.catalog() {
-            let missing = catalog.missing(&keys).await?;
-            let missing_blob_digests = r
-                .blob_digests
-                .into_iter()
-                .zip(keys)
-                .filter_map(|(d, k)| missing.contains(&k).then_some(d))
-                .collect();
-            return Ok(Response::new(api::FindMissingBlobsResponse {
-                missing_blob_digests,
-            }));
-        }
         let mut groups = self.groups();
         let target = self.destination();
         let mut moving = None;
@@ -457,7 +445,18 @@ impl ContentAddressableStorage for Cluster {
         // A partial write must remain visible as missing, so that a client
         // can safely resubmit the immutable bytes to the complete set.
         let kind = self.unary_kind();
-        let missing = if let Some((target, moving)) = target.zip(moving) {
+        let missing = if let Some(catalog) = self.catalog() {
+            // A receipt proves publication, not present-day owner availability.
+            // Even an absent readiness digest must reach two pinned owners.
+            // This read-only view leaves the three-ack write policy unchanged.
+            let mut missing = catalog.missing(&keys).await?;
+            let presence = Self {
+                tolerate_one: true,
+                ..self.clone()
+            };
+            missing.extend(presence.missing_groups(groups, &r, &keys, kind).await?);
+            missing
+        } else if let Some((target, moving)) = target.zip(moving) {
             let until = deadline();
             live_lookup(until, async {
                 let mut missing = self.missing_groups(groups, &r, &keys, kind).await?;
