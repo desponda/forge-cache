@@ -57,7 +57,11 @@ impl Fixture {
             placement: Arc::new(Placement::initial(1).unwrap()),
             metrics: None,
         };
-        Self { old, cache, _dir: dir }
+        Self {
+            old,
+            cache,
+            _dir: dir,
+        }
     }
 
     fn with_store<T>(&self, f: impl FnOnce(&mut Store) -> T) -> T {
@@ -180,7 +184,9 @@ mod cancellation {
     use tonic::{Request, Response, Status, metadata::MetadataValue, transport::Server};
 
     #[derive(Clone)]
-    struct Candidate;
+    struct Candidate {
+        inventory: bool,
+    }
 
     #[tonic::async_trait]
     impl Capabilities for Candidate {
@@ -205,6 +211,9 @@ mod cancellation {
             &self,
             request: Request<ListRequest>,
         ) -> Result<Response<ListResponse>, Status> {
+            if !self.inventory {
+                return Err(Status::unavailable("original inventory offline"));
+            }
             assert!(request.metadata().contains_key(crate::incoming::REPLICA));
             assert!(Profile::Large.accepts(request.metadata()));
             assert!(request.into_inner().after.is_empty());
@@ -232,8 +241,15 @@ mod cancellation {
 
     #[tokio::test]
     async fn control_close_while_freezing_never_installs_the_candidate_bridge() {
-        // Reserve the advertised ports for this fixture. Only the incoming owners
-        // need services because the predecessor must never reach its first page.
+        before_bridge(true).await;
+    }
+
+    #[tokio::test]
+    async fn unavailable_source_cannot_suspend_degraded_writes_with_an_empty_ledger() {
+        before_bridge(false).await;
+    }
+
+    async fn before_bridge(available: bool) {
         let original = [listener().await, listener().await, listener().await];
         let authority = listener().await;
         let authority_port = authority.local_addr().unwrap().port();
@@ -242,16 +258,21 @@ mod cancellation {
             .map(|owner| owner.local_addr().unwrap().port())];
         let mut proposed = [0; 3];
         let mut servers = JoinSet::new();
-        for (slot, port) in proposed.iter_mut().enumerate() {
-            let socket = listener().await;
-            *port = socket.local_addr().unwrap().port();
+        let incoming = [listener().await, listener().await, listener().await];
+        for (slot, socket) in original.into_iter().chain(incoming).enumerate() {
+            if slot >= 3 {
+                proposed[slot - 3] = socket.local_addr().unwrap().port();
+            }
+            let owner = Candidate {
+                inventory: available || slot != 1,
+            };
             let admission =
-                AdmissionLayer::new(Some(member_header(&[slot as u8 + 4; 32]))).for_large_owner();
+                AdmissionLayer::new(Some(member_header(&[slot as u8 + 1; 32]))).for_large_owner();
             servers.spawn(async move {
                 Server::builder()
                     .layer(admission)
-                    .add_service(CapabilitiesServer::new(Candidate))
-                    .add_service(MigrationServer::new(Candidate))
+                    .add_service(CapabilitiesServer::new(owner.clone()))
+                    .add_service(MigrationServer::new(owner))
                     .serve_with_incoming(TcpListenerStream::new(socket))
                     .await
                     .unwrap();
@@ -290,7 +311,7 @@ mod cancellation {
             follower_pin: None,
             follower: None,
         });
-        let predecessor = router.snapshot();
+        let predecessor = Arc::downgrade(&router.snapshot());
         let mut coordinator =
             Coordinator::bind(root, &base, authority_port, None, &router, &admission).unwrap();
         let request = control::Request {
@@ -303,50 +324,72 @@ mod cancellation {
         let eof = UnixStream::from_std(server.try_clone().unwrap()).unwrap();
         let mut server = UnixStream::from_std(server).unwrap();
 
-        // Gate freeze acquisition with the real store lock. A consumed authority
-        // worker slot proves the RPC reached the freeze after planning completed.
-        let db = f.cache.store.clone();
-        let (locked, entered) = oneshot::channel();
-        let (release, blocked) = mpsc::channel();
-        let gate = tokio::task::spawn_blocking(move || {
-            let _guard = db.write().unwrap();
-            locked.send(()).unwrap();
-            blocked.recv_timeout(DEADLINE * 2).unwrap();
-        });
-        timeout(DEADLINE, async {
-            entered.await.unwrap();
-            let available = f.cache.slots.available_permits();
-            let mut growth = pin!(coordinator.state.execute(request, &mut server));
-            poll_fn(|cx| {
-                assert!(
-                    growth.as_mut().poll(cx).is_pending(),
-                    "growth stopped before freezing"
-                );
-                if f.cache.slots.available_permits() == available - 1 {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
+        if !available {
+            let error = timeout(DEADLINE, coordinator.state.execute(request, &mut server))
+                .await
+                .expect("original inventory deadline")
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("original inventory offline"),
+                "{error}"
+            );
+        } else {
+            let plan = timeout(DEADLINE, coordinator.state.plan(request, &mut server))
+                .await
+                .expect("planning deadline")
+                .unwrap();
+            // Gate freeze acquisition with the real store lock. A consumed authority
+            // worker slot proves the RPC reached the freeze after planning completed.
+            let db = f.cache.store.clone();
+            let (locked, entered) = oneshot::channel();
+            let (release, blocked) = mpsc::channel();
+            let gate = tokio::task::spawn_blocking(move || {
+                let _guard = db.write().unwrap();
+                locked.send(()).unwrap();
+                blocked.recv_timeout(DEADLINE * 2).unwrap();
+            });
+            timeout(DEADLINE, async {
+                entered.await.unwrap();
+                let available = f.cache.slots.available_permits();
+                let mut growth = pin!(coordinator.state.execute_plan(plan, &mut server));
+                poll_fn(|cx| {
+                    assert!(
+                        growth.as_mut().poll(cx).is_pending(),
+                        "growth stopped before freezing"
+                    );
+                    if f.cache.slots.available_permits() == available - 1 {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+                assert!(Weak::ptr_eq(
+                    &Arc::downgrade(&router.snapshot()),
+                    &predecessor
+                ));
+
+                drop(caller);
+                eof.readable().await.unwrap();
+                assert_eq!(eof.try_read(&mut [0]).unwrap(), 0);
+                release.send(()).unwrap();
+                gate.await.unwrap();
+                assert_eq!(growth.await.unwrap().unwrap_err().to_string(), CONTROL_END);
             })
-            .await;
-            assert!(Arc::ptr_eq(&router.snapshot(), &predecessor));
+            .await
+            .expect("freeze cancellation deadline");
+        }
 
-            drop(caller);
-            eof.readable().await.unwrap();
-            assert_eq!(eof.try_read(&mut [0]).unwrap(), 0);
-            release.send(()).unwrap();
-            gate.await.unwrap();
-            assert_eq!(growth.await.unwrap().unwrap_err().to_string(), CONTROL_END);
-        })
-        .await
-        .expect("freeze cancellation deadline");
-
-        assert!(Arc::ptr_eq(&router.snapshot(), &predecessor));
+        assert!(Weak::ptr_eq(
+            &Arc::downgrade(&router.snapshot()),
+            &predecessor
+        ));
         // A swap followed by an immediate rollback restores the same Arc but
         // leaves a weak pointer to the retired bridge, even after it is dropped.
         assert!(
             Weak::ptr_eq(&coordinator.state.retired, &Weak::new()),
-            "cancelled freeze briefly installed a candidate bridge"
+            "failed growth briefly installed a candidate bridge"
         );
         assert_eq!(fs::read(root.join("members.v1")).unwrap(), membership);
         assert!(!root.join("members.pending").exists());

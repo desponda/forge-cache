@@ -491,7 +491,13 @@ for six owner volumes, the action index, retained source copies and scratch.
 ```sh
 CARGO_BUILD_JOBS=1 cargo test --locked --offline --release --manifest-path native/service/Cargo.toml \
   --test large_router_policy --test large_two_ack --test large_ack_fences \
-  --test large_rejoin --test large_healthy_append -- --test-threads=1
+  --test large_rejoin --test large_healthy_append --test large_ledger_reopen -- --test-threads=1
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service frontend::cluster::live::growth_fence_tests::
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service frontend::cluster::stream::buffered_budget_tests::
+CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --lib store::repair_presence::
 CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --bin forge-service frontend::cluster::cas::large_unary_tests::
 CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
@@ -504,6 +510,16 @@ CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/
   absent. Restore the original owner and verify all copies directly after
   strict reopen. Require three-ack startup to refuse while debt exists and
   to succeed after a drain and audit.
+- Fill the ledger to 65,536 entries with one acknowledged object and
+  synthetic rows. Retrying that object must preserve its obligation.
+  A new degraded write must fail at capacity even if both reachable
+  owners stored the bytes. A restart cannot turn that refusal into
+  completed status while the third owner is absent.
+- End a grow request while the authority is waiting for the ledger lock.
+  Require the original route to stay installed throughout. Repeat with
+  an empty ledger and an unavailable original inventory. Even a brief
+  switch to the three-ack bridge fails these checks. An expired buffered
+  upload must never reach a peer or start a repair.
 - Reject a wrong pin, an owner quota refusal or loss of a second owner
   without creating new debt for the failed write. Preserve existing debt
   when repair or rollback is refused. Exercise a small batch and buffered

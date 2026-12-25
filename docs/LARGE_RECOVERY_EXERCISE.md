@@ -21,6 +21,8 @@ SCRATCH=$LAB/scratch
 mkdir "$ACTIONS" "$SCRATCH" "$LAB"/owner-{1,2,3,4,5,6} || exit 1
 df -Pk "$LAB"
 df -Pi "$LAB"
+declare -a owner_pid=()
+authority_attempt=0
 
 start_owner() {
   local slot=$1 port=$2 strict=$3
@@ -31,10 +33,12 @@ start_owner() {
 start_authority() {
   local strict=$1
   shift
+  authority_attempt=$((authority_attempt + 1))
+  authority_log="$LAB/authority.$authority_attempt.log"
   FORGE_CLUSTER_SPOOL_DIR="$SCRATCH" FORGE_MIRROR_ACKS=2 \
     FORGE_CLUSTER_DASHBOARD=1 FORGE_INVENTORY_PORT=18080 \
     FORGE_REQUIRE_EXISTING_STORE="$strict" \
-    forge-service cluster "$ACTIONS" 19000 "$@" >"$LAB/authority.$strict.log" 2>&1 &
+    forge-service cluster "$ACTIONS" 19000 "$@" >"$authority_log" 2>&1 &
   authority_pid=$!
 }
 repair_status() { forge-service repair-status "$ACTIONS"; }
@@ -58,8 +62,9 @@ repair_status
 capacity
 ```
 
-Require generation 1, group 0 with zero entries and zero logical bytes,
+Require `"generation":"1"`, group 0 with zero entries and zero logical bytes,
 and a complete capacity sample with all three owners reporting `ok`.
+Space repair status samples by at least one second throughout the exercise.
 The authority needs exclusive use of the absolute scratch directory on a
 filesystem that supports `O_TMPFILE` and read-only reopen via
 `/proc/self/fd`. Budget for two shared 128 MiB scratch reservations, plus
@@ -113,9 +118,9 @@ start_owner 6 19203 0
 forge-service grow-live "$ACTIONS" 1 2 19201,19202,19203
 ```
 
-For this deliberate refusal, require a nonzero exit with a repair-backlog
-diagnostic. Run `repair_status` at least a second after the previous
-sample and verify generation 1 still has the exact obligation. The
+For this deliberate refusal, require a nonzero exit with the diagnostic
+`repair backlog is not empty`. Run `repair_status` at least a second after
+the previous sample and verify generation 1 still has the exact obligation. The
 acknowledged blob must still read through port 19000. Preserve the
 diagnostic if the command exits for another reason.
 
@@ -130,11 +135,14 @@ repair_status
 capacity
 ```
 
-Allow up to 45 seconds in this small exercise to see a successful
-generation-1 sample with zero entries and zero logical bytes. A failed
-sample leaves the queue state unknown. If it stays nonzero, check the
-authority log, the original owner pin, free space, quota and scratch
-pressure. Keep the debt intact. After drain, require clean full reads
+After owner readiness, allow up to 60 seconds for a successful
+generation-1 sample with zero entries and zero logical bytes in this
+exercise. This is a test deadline. Repair can take longer because its
+probes, payload transfers, retries and durable retirement have separate
+bounds. A failed sample leaves the queue state unknown. If the deadline
+expires, preserve the result and check the authority log, original owner
+pin, free space, quota and scratch pressure before attempting growth.
+Keep the debt intact. After drain, require clean full reads
 of the recorded object directly from ports 19101, 19102 and 19103.
 Check byte equality, length and SHA-256. Drain and inventory establish
 metadata state. Exact payload reads establish the repaired copies.
@@ -149,17 +157,16 @@ committed members. The append itself checks the proposed pins and inventory.
 
 ```bash
 forge-service grow-live "$ACTIONS" 1 2 19201,19202,19203
-repair_status
-capacity
 ```
 
 During the bridge, the authority fences repair admission and requires
 all three source acknowledgements. Moving writes must first reach
 all three destination owners. Foreground requests can be refused during
 the copy or audit. A successful command must report `generation=2`.
-Confirm generation 2 and both groups with a fresh status sample. Two-ack
-service resumes on the committed placement. For each known digest,
-use `/api/lookup?hash=HEX` on the same loopback dashboard to identify its
+After success, run `repair_status` and `capacity` and confirm generation
+2 and both groups. Two-ack service resumes on the committed placement.
+For each known digest, use the `group` field from
+`/api/lookup?hash=HEX` on the same loopback dashboard to identify its
 assigned group. Read its exact bytes through port 19000 and every owner
 in that group. Keep both port lists and leave old copies intact.
 
@@ -174,15 +181,24 @@ in that group. Keep both port lists and leave old copies intact.
   writes, preserve the action volume and both sets of owners, then stop
   and reap the authority. Restore the recorded owners strictly and try
   `start_authority 1 19101,19102,19103 19201,19202,19203`.
-  Retry with `start_authority 1 19101,19102,19103` only if the first process
-  exited with a committed-group mismatch. For other errors investigate
-  the pin, volume or placement receipt. Keep `placement.v1`, `members.v1`
-  and any `members.pending` intact.
+  If startup fails, reap that process and check `$authority_log`.
+  Retry with `start_authority 1 19101,19102,19103` only if the log says
+  `large cluster groups differ from committed membership`. For other
+  errors investigate the pin, volume or placement receipt. Each start
+  uses a fresh log. Keep `placement.v1`, `members.v1` and any
+  `members.pending` intact.
 
 For a planned strict reopen after success, stop and reap the authority
-before using the full generation-2 list above. Check readiness, generation
-and the same acknowledged blobs. At exercise end, stop and reap only
-the processes started here and retain the logs, volumes and client ledger.
+before using the full generation-2 list.
+
+```bash
+kill -TERM "$authority_pid" && wait "$authority_pid" &&
+  start_authority 1 19101,19102,19103 19201,19202,19203
+```
+
+Check readiness, generation and the same acknowledged blobs. At exercise
+end, stop and reap only the processes started here and retain the logs,
+volumes and client ledger.
 
 ## Reproduce with the checked-in client
 
@@ -198,6 +214,18 @@ CARGO_BUILD_JOBS=1 cargo test --offline --locked \
   --manifest-path native/service/Cargo.toml --test large_growth_loss \
   large_two_ack_aborted_append_keeps_old_debt_and_retries_on_the_same_authority \
   -- --exact --ignored --nocapture --test-threads=1
+```
+
+To exercise a full ledger, use the separate restart fixture below. It
+uses synthetic metadata to fill the row budget around actual acknowledged
+work. It checks the refusal of a new degraded write and recovery of the
+earlier obligation, even when the refused bytes reached both survivors.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --offline --locked \
+  --manifest-path native/service/Cargo.toml --test large_ledger_reopen \
+  full_large_ledger_preserves_acknowledged_work_across_refused_restart \
+  -- --exact --nocapture --test-threads=1
 ```
 
 See [repair status](REPAIR_STATUS.md), [large recovery](LARGE_REPAIR.md)

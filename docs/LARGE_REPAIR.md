@@ -2,10 +2,9 @@
 
 This opt-in profile uses one explicit `cluster` authority with dedicated
 large owners on trusted Linux loopback. Three acknowledgements remain the
-default. The implementation at `75c01dcf` supports a [live append](#append-a-triple-while-serving)
-with stricter acknowledgements during the transition. Use a build with
-that support for the append procedure. Owner replacement, edges and
-quorum routing are outside this profile.
+default. Use a build with [live append support](#append-a-triple-while-serving)
+for the append procedure. Owner replacement, edges and quorum routing
+are outside this profile.
 
 ## Start and record the layout
 
@@ -30,8 +29,8 @@ identities, paths and feature settings. Keep early read fallback, local
 replica verification and edge repair disabled. Keep the owners append-only.
 
 Budget up to two 128 MiB scratch files on the authority, shared by
-large reads, uploads and repair. At most one file is for background
-repair. Foreground requests can be refused under pressure. Allow for
+large reads, uploads, repair and growth. At most one file is for background
+work. Foreground requests can be refused under pressure. Allow for
 [separate owner staging, durable copies, index and headroom](LARGE_OBJECTS.md#capacity-and-transfer-cost).
 Scratch limits describe logical file space. Check free blocks and inodes
 on the intended mounts.
@@ -63,7 +62,11 @@ needs no repair row.
 
 A failed or interrupted write can leave physical copies. Query the same
 upload resource, and retry the same immutable bytes from offset zero
-when completion cannot be confirmed. A verified `Read` can still serve
+when completion cannot be confirmed. Buffered and sealed writes spend
+ingress and replica replay time from the same request budget, including
+time reserved for committing a repair row. A deadline can expire while
+a storage commit is running. Check the outcome before treating a timed-out
+request as absent. A verified `Read` can still serve
 from a surviving owner when a status or presence check cannot confirm
 the write. Status and presence check metadata. Use a full read to
 validate the bytes.
@@ -85,9 +88,16 @@ forge-service repair-status "$ACTIONS"
 
 Confirm the generation and track `entries` and `logical_bytes` by group.
 The queue can hold 65,536 distinct digests with up to 8 TiB of logical
-obligations. A new obligation at capacity is refused. An exact retry can
-reuse an existing row. Logical bytes sum the object lengths once per
-digest. Check owner quota, free space and transport errors separately.
+obligations. A new degraded write that needs another row at capacity
+returns `RESOURCE_EXHAUSTED` when it reaches the ledger limit. Both
+surviving owners may already hold the bytes. With one eligible omission
+and both survivors confirming the object, `QueryWriteStatus` returns
+`NOT_FOUND` if the matching ticket is absent. An exact retry can reuse
+an existing row if the owner proofs still pass. Healthy
+three-copy writes need no new row. Restore the original owner and let
+repair retire work before retrying new degraded writes.
+Logical bytes sum the object lengths once per digest. Check ledger
+occupancy, owner quota, free space and transport errors separately.
 A status error leaves the queue state unknown. Retry a busy sample at
 a slower interval and investigate persistent errors.
 [Status fields and deadlines](REPAIR_STATUS.md)
@@ -129,6 +139,13 @@ Keep the existing authority, listener, action volume, scratch lease
 and two-ack configuration in service throughout the append. The
 [local recovery exercise](LARGE_RECOVERY_EXERCISE.md) walks through
 refusal with debt, repair, retry on the same authority and strict reopen.
+
+Before changing the serving route, the authority checks for pending repair
+and asks every committed and incoming owner for a pinned inventory page.
+A failed check leaves the steady two-ack policy in effect. The authority
+checks the ledger again while excluding new tickets and checks the control
+connection after that wait. An owner can still fail after the probes. Once
+the bridge starts, writes need all three owners until publication or abort.
 
 1. Restore every committed owner. Require a successful
    `repair-status "$ACTIONS"` for the current generation with zero

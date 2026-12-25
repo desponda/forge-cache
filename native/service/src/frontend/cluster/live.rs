@@ -141,6 +141,35 @@ impl State {
         await_inventory_plan(client, self.inventory_plan(request, current, guard, next)).await
     }
 
+    // Check committed inventory before installing a route that needs all
+    // three owners. A failed probe must not interrupt a healthy degraded
+    // writer. The ledger can change during these RPCs, so the authoritative
+    // empty check remains part of freezing admission in execute_plan.
+    async fn check_large_sources(cluster: &Cluster) -> Result<()> {
+        cluster
+            .local_actions()?
+            .run(|store| {
+                let db = store
+                    .read()
+                    .map_err(|_| tonic::Status::internal("action store unavailable"))?;
+                if !db
+                    .pending_repairs(None)
+                    .map_err(crate::storage_error)?
+                    .is_empty()
+                {
+                    return Err(tonic::Status::failed_precondition(
+                        "repair backlog is not empty",
+                    ));
+                }
+                Ok(())
+            })
+            .await?;
+        for triple in cluster.shards.iter() {
+            union::live_profile_page(triple, None, 1, crate::migration::Profile::Large).await?;
+        }
+        Ok(())
+    }
+
     async fn inventory_plan(
         &self,
         request: control::Request,
@@ -163,6 +192,9 @@ impl State {
         let groups = next.ports(&self.base)?;
         #[cfg(feature = "guest-lab")]
         crate::guest::validate(&groups)?;
+        if current.cluster.ledger_generation.is_some() {
+            Self::check_large_sources(&current.cluster).await?;
+        }
         let ids = Members::discover_profile(&[request.ports], large)
             .await?
             .ids;
@@ -234,6 +266,14 @@ impl State {
             Ok(plan) => plan,
             Err(error) => return Ok(Err(error)),
         };
+        self.execute_plan(plan, client).await
+    }
+
+    async fn execute_plan(
+        &mut self,
+        plan: Plan,
+        client: &mut UnixStream,
+    ) -> Result<Result<String>> {
         let mut transition = self.router.snapshot().as_ref().clone();
         // Serialize the zero-backlog test with repair insertion, including
         // blocking jobs left behind by cancelled handlers. No transaction or

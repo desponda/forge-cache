@@ -312,7 +312,7 @@ The cache lives at the two public read handlers, after request validation, place
 
 ## Stalled storage owners
 
-A deadline failure creates a ten-second hint for a single pinned member. In two-ack mode a transient [mirror connection failure](GUEST_OUTAGE.md#paired-slow-connection-replay) reported as `Unavailable` after at least one second creates the same hint. The [restart policy](decisions/0009-rolling-restarts.md) consumes the one permitted omission before dispatch in two-ack mode. Strict publication and background repair still contact every required member.
+A deadline failure creates a ten-second hint for a single pinned member. In two-ack mode a transient [mirror connection failure](GUEST_OUTAGE.md#paired-slow-connection-replay) reported as `Unavailable` after at least one second creates the same hint. On a standard two-ack cluster the [restart policy](decisions/0009-rolling-restarts.md) consumes the one permitted omission before dispatch. A large two-ack authority attempts each pin again and needs a fresh locally observed disconnect before omitting it. Strict publication and background repair still contact every required member.
 
 ## Process termination
 
