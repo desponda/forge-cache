@@ -966,6 +966,8 @@ fn failed_compaction_sync_recovers_one_complete_layout() {
 
 #[path = "tests/admission_fault.rs"]
 mod admission_fault;
+#[path = "tests/append_commit.rs"]
+mod append_commit;
 
 #[path = "tests/post_payload_index.rs"]
 mod post_payload_index;
