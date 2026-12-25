@@ -5,7 +5,7 @@ use super::{
     corpus::{Blob, Record},
     failure, wire,
 };
-use std::{future::Future, time::Duration};
+use std::{error::Error as _, fmt, future::Future, time::Duration};
 use tokio::time::timeout;
 use tonic::{
     Code, Request, Status,
@@ -49,8 +49,40 @@ async fn within<T>(op: &str, call: impl Future<Output = T>) -> Result<T> {
         .map_err(|_| failure(format!("{op} exceeded the probe deadline")).into())
 }
 
-fn retryable(code: Code) -> bool {
-    RETRYABLE.contains(&code)
+fn owner_refusal(status: &Status) -> bool {
+    status.source().is_none()
+        && matches!(
+            (status.code(), status.message()),
+            (Code::Unavailable, "owner unavailable") | (Code::DeadlineExceeded, "owner timed out")
+        )
+}
+
+fn retryable_refusal(status: &Status) -> bool {
+    // The router normalizes owner transport failures and catalog failures
+    // into explicit refusals. Tonic can also produce these codes locally,
+    // including a source-less Unavailable mapped from HTTP 503.
+    owner_refusal(status)
+        || (status.source().is_none()
+            && status.code() == Code::Unavailable
+            && status.message() == "metadata quorum unavailable")
+}
+
+fn expect_status<T>(
+    op: &str,
+    reply: std::result::Result<T, Status>,
+    expected: impl fmt::Display,
+    accepts: impl FnOnce(&Status) -> bool,
+) -> Result<()> {
+    match reply {
+        Err(error) if accepts(&error) => Ok(()),
+        Err(error) => Err(failure(format!(
+            "{op} returned {:?} ({:?}), expected {expected}",
+            error.code(),
+            error.message()
+        ))
+        .into()),
+        Ok(_) => Err(failure(format!("{op} succeeded, expected {expected}")).into()),
+    }
 }
 
 pub(super) fn expect_error<T>(
@@ -58,15 +90,34 @@ pub(super) fn expect_error<T>(
     reply: std::result::Result<T, Status>,
     codes: &[Code],
 ) -> Result<()> {
-    match reply {
-        Err(error) if codes.contains(&error.code()) => Ok(()),
-        Err(error) => Err(failure(format!(
-            "{op} returned {:?}, expected {codes:?}",
-            error.code()
-        ))
-        .into()),
-        Ok(_) => Err(failure(format!("{op} succeeded, expected {codes:?}")).into()),
-    }
+    expect_status(
+        op,
+        reply,
+        format_args!("server refusal {codes:?}"),
+        |error| {
+            codes.contains(&error.code())
+                && match error.code() {
+                    Code::Unavailable | Code::DeadlineExceeded => retryable_refusal(error),
+                    Code::FailedPrecondition => {
+                        error.source().is_none()
+                            && error.message() == "missing or unsupported action output"
+                    }
+                    _ => error.source().is_none(),
+                }
+        },
+    )
+}
+
+fn expect_owner_refusal<T>(op: &str, reply: std::result::Result<T, Status>) -> Result<()> {
+    expect_status(op, reply, "router owner refusal", owner_refusal)
+}
+
+fn refused_replica_item(status: Option<&rpc::Status>) -> bool {
+    // Batch item failures are sanitized by cluster::cas::failure.
+    status.is_some_and(|status| {
+        RETRYABLE.contains(&Code::from_i32(status.code))
+            && status.message == "replica operation failed"
+    })
 }
 
 fn item_code(status: Option<rpc::Status>) -> Code {
@@ -99,9 +150,20 @@ fn update_items(
     let mut seen = [false; 2];
     for row in response.responses {
         let index = match_item(expected, &mut seen, row.digest.as_ref())?;
-        let code = item_code(row.status);
-        if (refuse && !retryable(code)) || (!refuse && code != Code::Ok) {
-            return Err(failure(format!("BatchUpdateBlobs item {index} returned {code:?}")).into());
+        if refuse {
+            if !refused_replica_item(row.status.as_ref()) {
+                return Err(failure(format!(
+                    "BatchUpdateBlobs item {index} lacked a replica refusal"
+                ))
+                .into());
+            }
+        } else {
+            let code = item_code(row.status);
+            if code != Code::Ok {
+                return Err(
+                    failure(format!("BatchUpdateBlobs item {index} returned {code:?}")).into(),
+                );
+            }
         }
     }
     Ok(())
@@ -175,8 +237,8 @@ fn refused_read_items(response: api::BatchReadBlobsResponse, expected: [&Blob; 3
     let mut seen = [false; 3];
     for row in response.responses {
         let index = match_item(&expected, &mut seen, row.digest.as_ref())?;
-        let code = item_code(row.status);
-        if !retryable(code) || row.compressor != 0 || !row.data.is_empty() {
+        if !refused_replica_item(row.status.as_ref()) || row.compressor != 0 || !row.data.is_empty()
+        {
             return Err(failure(format!(
                 "BatchReadBlobs item {index} did not refuse cleanly"
             ))
@@ -359,18 +421,14 @@ impl Client {
         let batch = [&record.output, &record.stderr];
         match self.batch_update(&batch).await? {
             Ok(reply) => update_items(reply, &batch, refuse)?,
-            Err(error) if refuse && retryable(error.code()) => (),
+            Err(error) if refuse => expect_error::<()>("BatchUpdateBlobs", Err(error), RETRYABLE)?,
             Err(error) => return Err(error.into()),
         }
         let reply = self
             .write_stream(&record.stdout, record.stdout.upload())
             .await?;
         if refuse {
-            expect_error(
-                "ByteStream.Write",
-                reply,
-                &[Code::Unavailable, Code::DeadlineExceeded],
-            )?;
+            expect_error("ByteStream.Write", reply, RETRYABLE)?;
         } else {
             reply?;
         }
@@ -450,7 +508,7 @@ impl Client {
     }
 
     /// A degraded read must still return exact payload bytes. Presence and
-    /// write-status probes may return a retryable refusal if an owner is down.
+    /// write-status probes may return a router owner refusal during replica loss.
     pub(super) async fn check_blobs(&mut self, record: &Record, mode: Visibility) -> Result<u64> {
         let present = mode != Visibility::Absent;
         let blobs = record.blobs();
@@ -469,7 +527,7 @@ impl Client {
         let reply = self.find_missing(find).await?;
         match reply {
             Ok(reply) => missing_items(&reply.missing_blob_digests, &expected)?,
-            Err(error) if mode == Visibility::Degraded && retryable(error.code()) => refused += 1,
+            Err(error) if mode == Visibility::Degraded && owner_refusal(&error) => refused += 1,
             Err(error) => return Err(error.into()),
         }
 
@@ -486,7 +544,7 @@ impl Client {
                             .into());
                         }
                     }
-                    Err(error) if mode == Visibility::Degraded && retryable(error.code()) => {
+                    Err(error) if mode == Visibility::Degraded && owner_refusal(&error) => {
                         refused += 1
                     }
                     Err(error) => return Err(error.into()),
@@ -518,16 +576,14 @@ impl Client {
         unpublished: &Blob,
     ) -> Result<()> {
         let blobs = record.blobs();
-        expect_error(
+        expect_owner_refusal(
             "FindMissingBlobs",
             self.find_missing(blobs.map(|blob| blob.digest.clone()).into())
                 .await?,
-            RETRYABLE,
         )?;
-        match self.batch_read_reply(&blobs).await? {
-            Ok(response) => refused_read_items(response, blobs)?,
-            Err(error) => expect_error::<()>("BatchReadBlobs", Err(error), RETRYABLE)?,
-        }
+        // With metadata live, the router reports owner failures as per-item
+        // statuses. A top-level RPC error cannot witness this read path.
+        refused_read_items(self.batch_read_reply(&blobs).await??, blobs)?;
         for blob in blobs {
             // This is a historical publication receipt, independent of the
             // current reachability of the payload owners.
@@ -535,11 +591,7 @@ impl Client {
             if !status.complete || status.committed_size != blob.digest.size_bytes {
                 return Err(failure("committed upload lost its exact receipt").into());
             }
-            expect_error(
-                "ByteStream.Read",
-                self.read_reply(blob, 0, 0, &[]).await?,
-                RETRYABLE,
-            )?;
+            expect_owner_refusal("ByteStream.Read", self.read_reply(blob, 0, 0, &[]).await?)?;
         }
         expect_error(
             "unpublished QueryWriteStatus",

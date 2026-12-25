@@ -7,6 +7,83 @@ fn status(code: Code) -> rpc::Status {
     }
 }
 
+fn replica_refusal(code: Code) -> rpc::Status {
+    rpc::Status {
+        message: "replica operation failed".into(),
+        ..status(code)
+    }
+}
+
+fn wire_status(code: &'static str, reason: &'static str) -> Status {
+    use tonic::codegen::http::{HeaderMap, HeaderValue};
+    let mut headers = HeaderMap::new();
+    headers.insert("grpc-status", HeaderValue::from_static(code));
+    headers.insert("grpc-message", HeaderValue::from_static(reason));
+    Status::from_header_map(&headers).unwrap()
+}
+
+fn attach_transport_source(mut status: Status) -> Status {
+    status.set_source(std::sync::Arc::new(std::io::Error::from(
+        std::io::ErrorKind::ConnectionRefused,
+    )));
+    status
+}
+
+#[test]
+fn retryable_rpc_refusals_require_server_reason_and_no_transport_source() {
+    let metadata = wire_status("14", "metadata%20quorum%20unavailable");
+    let owner = wire_status("14", "owner%20unavailable");
+    let owner_timeout = wire_status("4", "owner%20timed%20out");
+    for op in [
+        "BatchUpdateBlobs",
+        "ByteStream.Write",
+        "GetActionResult",
+        "UpdateActionResult",
+    ] {
+        for explicit in [&metadata, &owner, &owner_timeout] {
+            assert!(expect_error::<()>(op, Err(explicit.clone()), RETRYABLE).is_ok());
+            let local = attach_transport_source(explicit.clone());
+            assert!(expect_error::<()>(op, Err(local), RETRYABLE).is_err());
+        }
+        for incidental in [
+            Status::unavailable("grpc-status header missing, mapped from HTTP status code 503"),
+            Status::unavailable("owner channel retiring"),
+            Status::unavailable("wrong storage member"),
+            Status::deadline_exceeded("metadata quorum unavailable"),
+            Status::deadline_exceeded("Timeout expired"),
+        ] {
+            assert!(expect_error::<()>(op, Err(incidental), RETRYABLE).is_err());
+        }
+        assert!(expect_error(op, Ok(()), RETRYABLE).is_err());
+    }
+}
+
+#[test]
+fn owner_outage_requires_an_owner_refusal_instead_of_metadata_or_disconnect() {
+    for op in ["FindMissingBlobs", "ByteStream.Read"] {
+        for explicit in [
+            wire_status("14", "owner%20unavailable"),
+            wire_status("4", "owner%20timed%20out"),
+        ] {
+            assert!(expect_owner_refusal::<()>(op, Err(explicit.clone())).is_ok());
+            assert!(
+                expect_owner_refusal::<()>(op, Err(attach_transport_source(explicit))).is_err()
+            );
+        }
+        let metadata = wire_status("14", "metadata%20quorum%20unavailable");
+        assert!(expect_owner_refusal::<()>(op, Err(metadata)).is_err());
+    }
+}
+
+#[test]
+fn unpublished_action_requires_the_dependency_refusal() {
+    let expected = &[Code::FailedPrecondition];
+    let unpublished = wire_status("9", "missing%20or%20unsupported%20action%20output");
+    assert!(expect_error::<()>("UpdateActionResult", Err(unpublished), expected).is_ok());
+    let startup = wire_status("9", "catalog%20configuration%20mismatch");
+    assert!(expect_error::<()>("UpdateActionResult", Err(startup), expected).is_err());
+}
+
 #[test]
 fn owner_outage_requires_empty_retryable_batch_items() {
     let record = Record::new(0);
@@ -15,7 +92,7 @@ fn owner_outage_requires_empty_retryable_batch_items() {
         responses: blobs
             .map(|blob| api::batch_read_blobs_response::Response {
                 digest: Some(blob.digest.clone()),
-                status: Some(status(Code::Unavailable)),
+                status: Some(replica_refusal(Code::Unavailable)),
                 ..Default::default()
             })
             .into(),
@@ -25,6 +102,9 @@ fn owner_outage_requires_empty_retryable_batch_items() {
     let mut staged = response.clone();
     staged.responses[1].data = vec![1].into();
     assert!(refused_read_items(staged, blobs).is_err());
+    let mut incidental = response.clone();
+    incidental.responses[1].status = Some(status(Code::Unavailable));
+    assert!(refused_read_items(incidental, blobs).is_err());
     let mut missing = response.clone();
     missing.responses[1].status = Some(status(Code::NotFound));
     assert!(refused_read_items(missing, blobs).is_err());
@@ -61,12 +141,23 @@ fn batch_acknowledgements_bind_every_digest_and_status() {
     };
     let output = item(batch[0], None);
     let stderr = item(batch[1], Some(status(Code::Ok)));
-    let temporary = item(batch[1], Some(status(Code::Unavailable)));
+    let temporary = item(batch[1], Some(replica_refusal(Code::Unavailable)));
     assert!(update_items(response(stderr.clone(), output.clone()), &batch, false).is_ok());
     assert!(update_items(response(output.clone(), output.clone()), &batch, false).is_err());
     assert!(update_items(response(output.clone(), temporary.clone()), &batch, false).is_err());
     assert!(update_items(response(output.clone(), temporary.clone()), &batch, true).is_err());
-    let other_temporary = item(batch[0], Some(status(Code::DeadlineExceeded)));
+    let other_temporary = item(batch[0], Some(replica_refusal(Code::DeadlineExceeded)));
+    assert!(
+        update_items(
+            response(
+                other_temporary.clone(),
+                item(batch[1], Some(status(Code::Unavailable)))
+            ),
+            &batch,
+            true
+        )
+        .is_err()
+    );
     assert!(update_items(response(other_temporary.clone(), temporary), &batch, true).is_ok());
     assert!(
         update_items(
