@@ -170,9 +170,25 @@ impl StorageCost {
         Ok(sample)
     }
 
+    pub(super) fn summary(&self, before: &Self) -> Result<String> {
+        let report = self.report(before)?;
+        let kib = |v: &Value| {
+            v.as_u64()
+                .map(|n| n.div_ceil(1024))
+                .ok_or("missing allocation")
+        };
+        Ok(format!(
+            "Space allocated to cache files  {} KiB across 11 stores ({} KiB of indexes, {} KiB on the retired volume). At startup  {} KiB.",
+            kib(&report["after"]["total_allocated_bytes"])?,
+            kib(&report["after"]["index_allocated_bytes"])?,
+            kib(&report["retired_volume"]["total_allocated_bytes"])?,
+            kib(&report["before"]["total_allocated_bytes"])?
+        ))
+    }
+
     /// Report the final footprint against an earlier sample of this trial.
     /// The final roster must include the retired owner and the new triple.
-    pub(super) fn physical_delta(&self, before: &Self) -> Result<String> {
+    fn report(&self, before: &Self) -> Result<Value> {
         if self.total.volumes != VOLUMES as u64 {
             return Err("expected all 11 cache volumes at the end of the recovery trial".into());
         }
@@ -193,8 +209,7 @@ impl StorageCost {
             "after": self.total.json()?,
             "delta": self.total.delta(before.total)?,
             "retired_volume": self.retired.json()?,
-        })
-        .to_string())
+        }))
     }
 }
 

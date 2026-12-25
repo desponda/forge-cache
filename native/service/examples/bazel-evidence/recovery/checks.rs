@@ -121,7 +121,7 @@ pub(super) fn debt(out: &str, generation: u64, groups: usize) -> Result<u64> {
         serde_json::from_str(out).map_err(|err| format!("invalid repair status: {err}"))?;
     // The CLI emits compact JSON. Require that representation so a repeated
     // key cannot disappear while decoding into a Value.
-    if report.to_string() != out {
+    if serde_json::to_string(&report).map_err(|e| e.to_string())? != out {
         return Err("expected canonical repair status JSON with unique fields".into());
     }
     let entries = report["entries"]

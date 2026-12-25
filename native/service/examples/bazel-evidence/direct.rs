@@ -85,12 +85,13 @@ impl Owner {
             .map_err(|e| e.to_string())
     }
 
-    /// Retain the original owner identity when changing its loopback port.
-    /// Verification confirms that identity before issuing any payload requests.
-    pub(super) fn at(&self, port: u16) -> Result<Self> {
+    /// Use the durable identity returned before binding the new volume.
+    pub(super) fn pinned(port: u16, pin: &str) -> Result<Self> {
+        let mut fields = MetadataMap::new();
+        fields.insert(MEMBER, pin.parse().map_err(|_| "invalid owner identity")?);
         Ok(Self {
             endpoint: loopback(port)?,
-            pin: self.pin.clone(),
+            pin: identity(&fields)?,
         })
     }
 

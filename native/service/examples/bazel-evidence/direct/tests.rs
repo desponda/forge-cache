@@ -176,8 +176,8 @@ async fn changed_port_retains_pin_and_refuses_replacement_before_payload() {
     spawn_blocking(move || {
         let file = artifact(OUTPUTS[0]);
         let owner = Owner::capture(original).unwrap();
-        assert!(owner.at(0).is_err());
-        let returned = owner.at(returned).unwrap();
+        assert!(Owner::pinned(0, &owner.pin().unwrap()).is_err());
+        let returned = Owner::pinned(returned, &owner.pin().unwrap()).unwrap();
         assert_eq!(owner.pin().unwrap(), "1".repeat(64));
         assert_eq!(returned.pin().unwrap(), owner.pin().unwrap());
         let oversized = Artifact {
@@ -199,7 +199,7 @@ async fn changed_port_retains_pin_and_refuses_replacement_before_payload() {
         );
         returned.verify(&[&file; 16]).unwrap();
 
-        let replacement = owner.at(replacement).unwrap();
+        let replacement = Owner::pinned(replacement, &owner.pin().unwrap()).unwrap();
         assert_eq!(
             replacement.verify(&[&file]).unwrap_err(),
             "owner changed identity"
@@ -227,9 +227,9 @@ async fn group_reads_both_outputs_from_each_distinct_pinned_owner() {
 
         let [owner, peer, last] = owners;
         let faulty = [
-            owner.at(first).unwrap(),
-            peer.at(second).unwrap(),
-            last.at(damaged).unwrap(),
+            Owner::pinned(first, &owner.pin().unwrap()).unwrap(),
+            Owner::pinned(second, &peer.pin().unwrap()).unwrap(),
+            Owner::pinned(damaged, &last.pin().unwrap()).unwrap(),
         ];
         let error = verify_group(&faulty, &[&a, &b]).unwrap_err();
         assert!(error.contains("late fixture failure"), "{error}");

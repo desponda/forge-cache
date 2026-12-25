@@ -61,7 +61,7 @@ fn recovery_cost_samples_only_owned_files_and_keeps_retired_allocation() {
         .map(|name| exact_blocks(&root.join(name), INDEX))
         .sum();
     let after = StorageCost::sample(root).unwrap();
-    let report: Value = serde_json::from_str(&after.physical_delta(&before).unwrap()).unwrap();
+    let report: Value = after.report(&before).unwrap();
     assert_eq!(report["schema"], "forge-bazel-recovery-footprint-v1");
     assert!(report.get("device_write_bytes").unwrap().is_null());
     assert_eq!(report["before"]["volumes"], 0);
@@ -87,7 +87,7 @@ fn recovery_cost_samples_only_owned_files_and_keeps_retired_allocation() {
         .set_len(0)
         .unwrap();
     let trimmed = StorageCost::sample(root).unwrap();
-    let shrink: Value = serde_json::from_str(&trimmed.physical_delta(&after).unwrap()).unwrap();
+    let shrink: Value = trimmed.report(&after).unwrap();
     assert_eq!(shrink["delta"]["segment_apparent_bytes"], -8192);
 }
 
@@ -100,7 +100,7 @@ fn recovery_cost_refuses_missing_and_substituted_volumes() {
         volume(root, name, 0);
     }
     let incomplete = StorageCost::sample(root).unwrap();
-    assert!(incomplete.physical_delta(&initial).is_err());
+    assert!(incomplete.report(&initial).is_err());
     volume(root, "i", 0);
     let complete = StorageCost::sample(root).unwrap();
 
@@ -117,7 +117,7 @@ fn recovery_cost_refuses_missing_and_substituted_volumes() {
     assert!(
         StorageCost::sample(root)
             .unwrap()
-            .physical_delta(&complete)
+            .report(&complete)
             .is_err()
     );
 }

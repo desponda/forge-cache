@@ -1,6 +1,7 @@
 //! An isolated build, storage outage, live replacement and online expansion.
 //! No caller-owned data directories, fixed ports or existing servers.
 mod checks;
+mod cost;
 mod hot;
 mod placement;
 
@@ -122,18 +123,26 @@ fn serving(fleet: &mut Fleet<'_>, canary: &Canary<'_>, args: &[String]) -> Resul
 }
 
 fn replace(
+    root: &Path,
     fleet: &mut Fleet<'_>,
     canary: &Canary<'_>,
     lost: u16,
     original: &mut [Owner; 3],
 ) -> Result<()> {
-    let provisioned = fleet.start_source(NEW, 0, None)?;
-    let spare = Owner::capture(provisioned.port())?;
-    let pin = spare.pin()?;
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(root.join(NEW))
+        .map_err(|e| format!("create spare volume: {e}"))?;
+    let receipt = fleet.maintenance(&["prepare-member".into(), NEW.into()], 0)?;
+    let pin = receipt
+        .strip_suffix('\n')
+        .ok_or("incomplete owner identity receipt")?
+        .to_owned();
+    let spare = Owner::pinned(lost, &pin)?;
     if original[0].pin()? == pin {
         return Err("candidate still has the failed owner's identity".into());
     }
-    fleet.stop(NEW)?;
     let operation = |phase: &str| {
         [
             "replace-live".into(),
@@ -154,7 +163,7 @@ fn replace(
     fleet.restart_existing(NEW, lost, None, &[], false)?;
     let report = serving(fleet, canary, &operation("resume"))?;
     checks::committed(&report, &op)?;
-    original[0] = spare.at(lost)?;
+    original[0] = spare;
     wait_for_repairs(fleet)?;
     Ok(())
 }
@@ -189,6 +198,7 @@ fn trial(root: &Path, service: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<
     let router = fleet.start(ACTIONS, 0, None, &shards, true)?;
     let replay = Replay::new(root, bazel, router, jobs);
     health(fleet, ACTIONS, [first, second], 1, &[])?;
+    let empty = cost::StorageCost::sample(root)?;
     let cold = build(&replay, fleet, "cold", &ALL)?;
     verify_cold(&cold)?;
     build(&replay, fleet, "warm", &[])?;
@@ -215,7 +225,7 @@ fn trial(root: &Path, service: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<
         return Err("expected repair records for both changed outputs".into());
     }
     println!("  {pending} pending repairs on shard 0. Replacing the missing volume.");
-    replace(fleet, &canary, first[0], &mut original)?;
+    replace(root, fleet, &canary, first[0], &mut original)?;
     health(fleet, ACTIONS, [first, second], 2, &[])?;
     outputs.replaced(&original, &other)?;
     println!("Replacement verified. No pending repairs. Adding three empty owners.");
@@ -245,5 +255,7 @@ fn trial(root: &Path, service: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<
         [outputs.stationary[0], outputs.other[0], outputs.moving[2]],
     )?;
     fleet.snapshot()?;
+    let total = cost::StorageCost::sample(root)?;
+    println!("{}", total.summary(&empty)?);
     Ok(())
 }
