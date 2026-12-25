@@ -21,7 +21,7 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status, Streaming, codegen::BoxStream};
 
 // Leave time for fallback and downstream delivery even if a peer stalls.
-const PEER_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const PEER_TIMEOUT: Duration = Duration::from_secs(5);
 const FIRST_FRAME_BUDGET: Duration = Duration::from_millis(200);
 
 enum ReadAttempt {
@@ -161,17 +161,18 @@ pub(super) async fn write_peer(
     payload: &Arc<Upload>,
 ) -> Result<(), Status> {
     let channel = peer.request_channel(&peer.upload_bodies, "owner upload queue full")?;
-    write_channel(channel, name, payload).await
+    write_channel(channel, name, payload, Instant::now() + PEER_TIMEOUT).await
 }
 
 async fn write_channel(
     channel: crate::frontend::RequestChannel,
     name: String,
     payload: &Arc<Upload>,
+    until: Instant,
 ) -> Result<(), Status> {
     let mut client = ByteStreamClient::new(channel).max_decoding_message_size(128);
     let body = tokio_stream::iter(frames(name, payload));
-    let reply = forward_until(client.write(body), Instant::now() + PEER_TIMEOUT).await?;
+    let reply = forward_until(client.write(body), until).await?;
     if reply.get_ref().committed_size != payload.bytes.len() as i64 {
         return Err(Status::data_loss("unexpected replica acknowledgement"));
     }
@@ -317,7 +318,13 @@ impl Cluster {
         let wave_payload = Arc::clone(payload);
         let acknowledgements = self
             .mirror_wave(group, WaveKind::Upload, async move |channel| {
-                write_channel(channel, name.clone(), &wave_payload).await
+                write_channel(
+                    channel,
+                    name.clone(),
+                    &wave_payload,
+                    until.unwrap_or_else(|| Instant::now() + PEER_TIMEOUT),
+                )
+                .await
             })
             .await?;
         if acknowledgements.iter().any(Option::is_none) {
@@ -476,15 +483,19 @@ impl ByteStream for Cluster {
             _transfer: permit,
         });
         // Both placements borrow the same upload and its transfer lease.
-        // A failure can leave earlier copies committed. Never replay it here.
-        if let Some(target) = self.write_staging()?
+        // A target failure may use the original quorum only after rollback wins.
+        if let Some(target) = self.destination()
             && target.shard(&key) != self.shard(&key)
         {
             let until = Instant::now() + PEER_TIMEOUT;
             live_write(until, async {
-                target
-                    .write_upload(key, &name, &payload, Some(until))
-                    .await?;
+                // Time each peer against one midpoint. Timing out the
+                // whole wave can discard a completed integrity failure
+                // while a different destination is still silent.
+                let end = self.destination_deadline(until);
+                self.resolve_destination(
+                    target.write_upload(key, &name, &payload, Some(end)).await,
+                )?;
                 self.write_upload(key, &name, &payload, Some(until)).await
             })
             .await?;
@@ -501,18 +512,22 @@ impl ByteStream for Cluster {
         let request = request.into_inner();
         let (key, size) = resource(&request.resource_name, true)?;
         let group = self.shard(&key);
-        if let Some(target) = self.staging.as_deref()
+        if let Some(target) = self.destination()
             && target.shard(&key) != group
         {
             // A cancelled pre-transition upload can finish on the old
             // owners after the growth inventory has passed its digest.
-            live_lookup(Instant::now() + PEER_TIMEOUT, async {
-                if self
+            let until = Instant::now() + PEER_TIMEOUT;
+            live_lookup(until, async {
+                let omitted = self
                     .upload_status_omitted(group, request.clone(), size, false)
-                    .await?
-                    || target
-                        .upload_status_omitted(target.shard(&key), request, size, true)
-                        .await?
+                    .await?;
+                if (omitted && !self.repair_pending(key, size).await?)
+                    || self.resolve_destination(
+                        target
+                            .upload_status_omitted(target.shard(&key), request, size, true)
+                            .await,
+                    )? == Some(true)
                 {
                     return Err(Status::not_found("retry upload to confirm both placements"));
                 }

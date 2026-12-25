@@ -10,6 +10,10 @@ use tonic::transport::server::{Connected, TcpIncoming};
 
 pub(crate) mod drain;
 
+// A pin mismatch must remain distinguishable from a transient refusal
+// through transport, health reporting and live placement checks.
+pub(crate) const WRONG_MEMBER: &str = "wrong storage member";
+
 pub(crate) type Connection = Transport<Inbound>;
 
 pub(crate) struct Transport<T> {

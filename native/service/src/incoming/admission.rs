@@ -101,7 +101,7 @@ where
             };
             if Some(id) != expected || requested.next().is_some() {
                 return Box::pin(async {
-                    Ok(Status::unavailable("wrong storage member").into_http())
+                    Ok(Status::unavailable(crate::incoming::WRONG_MEMBER).into_http())
                 });
             }
         }

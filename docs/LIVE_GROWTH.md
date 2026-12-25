@@ -8,9 +8,9 @@ single process. Losing that process interrupts service until restart.
 
 ## Before starting
 
-- Run the same compatible binary on the authority and owners. Use the
-  default three acknowledgements and an authority that started without
-  pending repairs. Use the ordinary routing endpoint for clients.
+- Use the same binary on the authority and owners. Keep the current
+  acknowledgement policy and leave `FORGE_EDGE_REPAIR` unset. Send
+  requests to the authority directly or through ordinary frontends.
   A static `cluster-edge` holds a shared placement lock. An attached
   edge prevents live growth. Avoid starting these edges for this mode.
 - Set `FORGE_PREFILL_SOURCE=1` on each standard owner at provisioning,
@@ -51,12 +51,13 @@ Allow one operation at a time. During migration, other maintenance
 commands that take the placement lock can refuse. The router continues
 to serve traffic on the old map. It writes moving keys to the destination
 triple first, then to the existing owners. Stationary keys keep their
-normal write path. A target outage can fail moving writes until the copy
-aborts. Clients must check per-item status and retry failed uploads.
+normal write path. In the default three-copy mode, a target outage
+can fail moving writes until the copy aborts. Clients must check per-item
+status and retry failed uploads.
 During this window, a moving blob is missing for upload purposes if
 either placement reports it missing. A successful write status query
-requires an exact completed upload on both triples. This may prompt
-an extra upload while existing bytes are still being copied.
+requires exact completion under each placement's policy. This can
+prompt an extra upload while existing bytes are still being copied.
 
 Success reports the committed generation, source inventory rows scanned,
 moving objects and logical bytes examined, missing replica writes and
@@ -65,6 +66,31 @@ replication for action publication. They do not measure disk traffic.
 Check the group order, generation and health, verify known objects and
 actions, then [scrub](SCRUB.md) the new group. Old copies remain on disk.
 [Reclaim](RECLAIM.md) is a separate offline operation.
+
+## Expansion with two acknowledgements
+
+With `FORGE_MIRROR_ACKS=2`, the current group can still omit one
+unavailable member and record durable repair work before replying.
+While copying, a moving write must reach **all three** new owners first.
+If a foreground operation encounters a transient destination failure,
+the router can cancel the append and finish the request on the old
+placement alone. Confirm that the generation did not advance, restore
+all owners and retry expansion. The copy itself requires readable
+inventories on all participating owners.
+
+Cancellation cannot win after the authority has reserved publication.
+At that point a failed destination operation can require a client retry.
+An identity mismatch, corrupted response or invalid request remains an
+error. Slow destinations can consume part of the foreground deadline.
+The router reserves the final half of the five-second CAS write budget
+for the original group in this mode. A stalled original group can still
+cause a timeout.
+
+After publication, the same two-copy setting applies to the new group.
+Check [repair status](REPAIR_STATUS.md) on the committed generation.
+Allow old repair work to be rechecked against the new owners. The router
+can restart with a pending queue. Keep the same acknowledgement policy
+when restarting and verify that the queue drains once every owner returns.
 
 ## Restart without changing the command
 

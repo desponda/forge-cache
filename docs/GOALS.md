@@ -4,7 +4,7 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
-[Live capacity expansion](LIVE_GROWTH.md) keeps a strict authority serving through two consecutive weighted appends on loopback. The [Linux tests](VERIFICATION.md#live-capacity-expansion) also cover interrupted copying, late writes and reopening the latest generation. Next qualify repeated appends under foreground traffic on persistent volumes, including degraded writes, in-flight repair retirement and coordination across independently routing frontends.
+[Live capacity expansion](LIVE_GROWTH.md) keeps a strict authority serving through two consecutive weighted appends on loopback. The [Linux tests](VERIFICATION.md#live-capacity-expansion) also cover interrupted copying, late writes and reopening the latest generation. Two-copy mode now covers rollback on destination loss, generation-fenced retirement and new-group repair across a router restart. Next qualify repeated appends and simultaneous failure during foreground traffic on persistent volumes. Remove the static edge stop requirement for independently routing frontends.
 
 The [Bazel smoke checks](VERIFICATION.md#bazel-smoke) use a portable Rust HTTP fixture and the native Linux gRPC service. Keep the [historical SQLite results](BOUNDED.md) tied to their original revision. [Rust operator fixtures](VERIFICATION.md#operator-checks) cover configuration, health, maintenance fences, inventory pins, filesystem reserve and SIGTERM. Require integrated Linux runs for the migrated fixtures, then port [transport admission](VERIFICATION.md#rust-reapi-service) while preserving its zero-window saturation, recovery deadlines and exact-byte checks.
 
