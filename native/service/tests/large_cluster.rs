@@ -8,6 +8,8 @@
 #[allow(dead_code)]
 #[path = "telemetry/http.rs"]
 mod http;
+#[path = "large_cluster/outage.rs"]
+mod outage;
 #[allow(dead_code)]
 mod support;
 
@@ -260,7 +262,6 @@ async fn read_exact(
     limit: usize,
     size: usize,
 ) {
-    let end = if limit == 0 { size } else { start + limit };
     timeout(RPC, async {
         let mut stream = client
             .read(request(
@@ -274,25 +275,34 @@ async fn read_exact(
             .await
             .expect("open large read")
             .into_inner();
-        let mut at = start;
-        let mut expected = [0; READ_FRAME];
-        while let Some(frame) = stream.message().await.expect("clean read completion") {
-            let len = frame.data.len();
-            assert!(
-                len != 0 && len <= READ_FRAME && len <= end - at,
-                "frame of {len} bytes at {at}, expected end {end}"
-            );
-            fill(at, &mut expected[..len]);
-            assert!(
-                frame.data.as_ref() == &expected[..len],
-                "bad bytes at offset {at}"
-            );
-            at += len;
-        }
-        assert_eq!(at, end, "short read starting at {start}");
+        let end = if limit == 0 { size } else { start + limit };
+        verify_frames(&mut stream, start, end).await;
     })
     .await
     .expect("large read deadline");
+}
+
+async fn verify_frames(
+    stream: &mut tonic::Streaming<wire::google::bytestream::ReadResponse>,
+    start: usize,
+    end: usize,
+) {
+    let mut at = start;
+    let mut expected = [0; READ_FRAME];
+    while let Some(frame) = stream.message().await.expect("clean read completion") {
+        let len = frame.data.len();
+        assert!(
+            len != 0 && len <= READ_FRAME && len <= end - at,
+            "frame of {len} bytes at {at}, expected end {end}"
+        );
+        fill(at, &mut expected[..len]);
+        assert!(
+            frame.data.as_ref() == &expected[..len],
+            "bad bytes at offset {at}"
+        );
+        at += len;
+    }
+    assert_eq!(at, end, "short read starting at {start}");
 }
 
 async fn check_copy(

@@ -337,6 +337,13 @@ then verifies exact bytes above the 4 MiB RAM ceiling and above the
 without publishing a RAM entry. The full and ranged scratch replays
 must also leave RAM lookup counters unchanged.
 
+The large-cluster outage test holds a real owner's response after a
+partial transfer. It kills and reaps that owner before cutting the
+reply, then checks that the same request completes from a verified
+survivor. With all owners down, the large read must fail before
+exposing a stream while the small RAM hit still succeeds. Reopening
+the original owner store must restore verified large reads.
+
 For the ignored exact-limit case, use a private `TMPDIR` on an isolated ext4
 test volume with space for three copies, indexes and scratch.
 
