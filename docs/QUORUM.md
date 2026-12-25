@@ -143,6 +143,12 @@ together. A policy mismatch calls for correcting the process configuration.
   Account separately for etcd history, log files, snapshots, indexes and
   physical bytes left by incomplete writes. The catalog has no reclamation
   protocol. Stop adding data before either tier fills.
+* A CAS batch allows up to 4,096 items and a 3 MiB declared payload budget.
+  Check each returned item. A ByteStream upload covers one object up to
+  16 MiB in at most 16,384 messages. The router verifies the length, digest,
+  and clean stream termination before forwarding, and returns the
+  committed size only on success. For either API, check the published
+  receipt through a healthy router after an ambiguous response.
 
 ### Observe and recover the shared repair backlog
 
@@ -254,7 +260,18 @@ configuration and the router's known history.
 | Original generation active | Reads and writes use the original placement and the enrolled acknowledgement policy. |
 | Append prepared (`copying`) | In a two-copy catalog, prepare requires zero repairs and pauses degraded publication. Reads use the current generation. Stationary writes require its entire triple. Moving writes require the pending triple first, then the current triple. A completion query for a receipt predating prepare verifies the current triple. A moving receipt created during prepare requires both triples. |
 | Successor active | The new generation serves the committed placement under the enrolled policy. Historical source bytes may remain on disk. |
-| Append aborted | The prior generation stays active under the enrolled policy and the CONFIG revision advances. The pending worker loses its publication fence. Destination bytes already written may remain on disk. |
+| Append aborted | The prior generation stays active under the enrolled policy. The CONFIG revision and the abort count advance. The worker's old claim can no longer authorize cutover. Destination bytes already written may remain on disk. |
+
+In a two-copy catalog, a typed socket connection refusal or reset from a
+pending destination can trigger an abort during a moving CAS or ByteStream
+write. The router can continue on the original placement after observing
+the exact aborted revision. Overlapping uploads on the same router can
+share that outcome only while a fresh catalog read still confirms the
+same rollback. A source-owner failure, gRPC refusal, timeout,
+integrity or identity error, or quota or admission refusal does not
+authorize this automatic abort. If activation or a newer prepare wins the
+race, confirm the current route before retrying unpublished objects.
+[Foreground write behavior and recovery](QUORUM_GROWTH.md#foreground-writes-during-owner-loss)
 
 When a definite route change invalidates a new receipt's proofs, the router
 re-establishes the required owner evidence and retries conditional publication
@@ -269,8 +286,11 @@ claim. It verifies destination copies and fills definite misses for moving
 keys. Later receipts have already been subject to the destination-first
 write rule. Cutover checks the worker claim and CONFIG revision again.
 After interruption, use `quorum-status` to distinguish a still-pending
-append from a committed successor. Takeover uses the worker revision.
-Abort uses the CONFIG revision and can proceed with the target unavailable.
+append, an abort on the original generation, and a committed successor.
+Takeover uses the worker revision of a still-pending append. Operator abort
+uses its CONFIG revision and can proceed with the target unavailable.
+A new prepare after abort requires a zero repair count, checked atomically
+against degraded publication on the active placement.
 [Growth and recovery procedure](QUORUM_GROWTH.md)
 
 Use matching growth-capable router, coordinator and owner binaries before

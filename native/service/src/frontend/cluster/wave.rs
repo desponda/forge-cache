@@ -7,6 +7,9 @@ use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::Status;
 
+#[cfg(test)]
+mod disconnect_tests;
+
 #[derive(Clone, Copy)]
 pub(super) enum WaveKind {
     Upload,
@@ -119,7 +122,11 @@ fn decide<T>(
             }
             Some(Err(error)) => {
                 failed += 1;
-                first.get_or_insert(error);
+                // A separate refusal from the application or local
+                // scheduler cannot be turned into a disconnect by a sibling.
+                if first.as_ref().is_none_or(crate::frontend::disconnected) {
+                    first = Some(error);
+                }
             }
             None => failed += 1,
         }

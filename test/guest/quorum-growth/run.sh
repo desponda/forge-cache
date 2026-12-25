@@ -10,7 +10,7 @@ fail() { printf 'QUORUM_GROWTH_FAIL %s\n' "$*" >&2; exit 1; }
 
 # In guest mode a separate launcher supervises owner and voter lifetimes.
 # Its control VM can only reach the fixed lab links.
-repair=0 negative=0
+repair=0 negative=0 loss_order=
 magic=666f7267652d636174616c6f672d636f6e6669672d763100
 case "$#:${1:-}" in
     0:|1:verify-negative)
@@ -18,15 +18,16 @@ case "$#:${1:-}" in
         if [ "$#" = 1 ]; then negative=1; fi
         ;;
     1:guest) remote=1 prefix=guest- first_voter=198.51.100.2 abort_count=0000000000000000 ;;
-    1:repair|1:guest-repair)
+    1:repair|1:guest-repair|1:batch-first|1:stream-first)
         case "$1" in
             guest-repair) remote=1 prefix=guest- first_voter=198.51.100.2 ;;
             repair) remote=0 prefix= first_voter=127.0.0.1 ;;
+            *) remote=0 prefix= first_voter=127.0.0.1 loss_order=$1 ;;
         esac
         repair=1 abort_count=0000000000000000
         magic=666f7267652d636174616c6f672d636f6e6669672d326100
         ;;
-    *) fail 'usage: sh run.sh [guest|repair|guest-repair|verify-negative]' ;;
+    *) fail 'usage: sh run.sh [guest|repair|guest-repair|verify-negative|batch-first|stream-first]' ;;
 esac
 [ -r /proc/uptime ] || fail 'expected Linux procfs'
 awk '$2 == "/data" {
@@ -532,6 +533,11 @@ complete init 30 4096
 bootstrap_pins
 start_router router-a-initial "$router_a"
 start_router router-b-initial "$router_b"
+if [ -n "$loss_order" ]; then
+    . /host/pending-loss.sh
+    pending_loss
+    exit 0
+fi
 if [ "$repair" = 1 ]; then
     if [ "$remote" = 1 ]; then
         . /host/outage.sh
