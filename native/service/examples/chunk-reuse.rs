@@ -44,6 +44,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const SIZE: usize = 8 << 20;
 const AT: usize = 4093;
 const INSERT: &[u8] = b"independent-edit-before-the-old-suffix";
+const SPARSE: [usize; 4] = [65_537, (1 << 20) + 333, (3 << 20) + 555, (6 << 20) + 777];
+const USAGE: &str = "usage: chunk-reuse PORT [sparse-edit|inserted-prefix]";
 const FRAME: usize = 64 << 10;
 const MAX_MESSAGE: usize = 1 << 20;
 const MAX_CHUNKS: usize = 1024;
@@ -59,19 +61,76 @@ fn require(ok: bool, reason: &'static str) -> Result<()> {
     ok.then_some(()).ok_or_else(|| reason.into())
 }
 
-fn corpus() -> (Vec<u8>, Vec<u8>) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Variant {
+    InteriorInsert,
+    SparseEdit,
+    InsertedPrefix,
+}
+
+impl Variant {
+    fn parse(arg: Option<&str>) -> Result<Self> {
+        match arg {
+            None => Ok(Self::InteriorInsert),
+            Some("sparse-edit") => Ok(Self::SparseEdit),
+            Some("inserted-prefix") => Ok(Self::InsertedPrefix),
+            _ => Err(USAGE.into()),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::InteriorInsert => "interior-insert",
+            Self::SparseEdit => "sparse-edit",
+            Self::InsertedPrefix => "inserted-prefix",
+        }
+    }
+
+    fn seed(self) -> u64 {
+        // Each arm has its own deterministic corpus. The default
+        // preserves the original A and B digests.
+        match self {
+            Self::InteriorInsert => 0x6f42_6344_e24d_9371,
+            Self::SparseEdit => 0x9fd9_7264_b655_2e1d,
+            Self::InsertedPrefix => 0x7284_4c75_3fda_901b,
+        }
+    }
+
+    fn unchanged_suffix(self) -> usize {
+        SIZE - match self {
+            Self::InteriorInsert => AT,
+            Self::SparseEdit => SPARSE[SPARSE.len() - 1] + 1,
+            Self::InsertedPrefix => 0,
+        }
+    }
+}
+
+fn corpus(variant: Variant) -> (Vec<u8>, Vec<u8>) {
     let mut a = Vec::with_capacity(SIZE);
-    let mut state = 0x6f42_6344_e24d_9371u64;
+    let mut state = variant.seed();
     for _ in 0..SIZE / 8 {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
         a.extend(state.to_le_bytes());
     }
-    let mut b = Vec::with_capacity(SIZE + INSERT.len());
-    b.extend_from_slice(&a[..AT]);
-    b.extend_from_slice(INSERT);
-    b.extend_from_slice(&a[AT..]);
+    let b = match variant {
+        Variant::SparseEdit => {
+            let mut b = a.clone();
+            for offset in SPARSE {
+                b[offset] ^= 0xff;
+            }
+            b
+        }
+        Variant::InteriorInsert | Variant::InsertedPrefix => {
+            let offset = SIZE - variant.unchanged_suffix();
+            let mut b = Vec::with_capacity(SIZE + INSERT.len());
+            b.extend_from_slice(&a[..offset]);
+            b.extend_from_slice(INSERT);
+            b.extend_from_slice(&a[offset..]);
+            b
+        }
+    };
     (a, b)
 }
 
@@ -495,13 +554,32 @@ fn aligned_suffix(a: &Mapping, b: &Mapping) -> usize {
         .sum()
 }
 
-async fn run(port: u16) -> Result<Value> {
+fn check_reuse_plan(
+    a: &Mapping,
+    b: &Mapping,
+    cached: &Assembly,
+    suffix_limit: usize,
+) -> Result<(usize, usize, usize)> {
+    let (missing, bytes) = missing_chunks(b, cached);
+    require(
+        missing > 0 && bytes < b.size,
+        "expected a partial B download",
+    )?;
+    let aligned = aligned_suffix(a, b);
+    require(
+        aligned > 0 && aligned <= suffix_limit,
+        "chunk maps did not realign after the edit",
+    )?;
+    Ok((missing, bytes, aligned))
+}
+
+async fn run(port: u16, variant: Variant) -> Result<Value> {
     let channel = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))?
         .connect_timeout(CALL)
         .connect()
         .await?;
     check_capabilities(&channel).await?;
-    let (a, b) = corpus();
+    let (a, b) = corpus(variant);
     let (a_id, b_id) = (digest(&a), digest(&b));
     upload(&channel, &a_id, &a, "a").await?;
     let (map_a, wire_a) = map(&channel, &a_id).await?;
@@ -510,14 +588,12 @@ async fn run(port: u16) -> Result<Value> {
 
     upload(&channel, &b_id, &b, "b").await?;
     let (map_b, wire_b) = map(&channel, &b_id).await?;
-    let (missing, missing_bytes) = missing_chunks(&map_b, &cached);
+    // Validate the map and its reusable suffix before any B chunk reads.
+    // An endpoint offering only the whole B blob as one chunk cannot pass.
+    let (missing, missing_bytes, aligned) =
+        check_reuse_plan(&map_a, &map_b, &cached, variant.unchanged_suffix())?;
     let rebuilt = assemble(&channel, &map_b, Some(&cached)).await?;
     rebuilt.verify(&b, &b_id)?;
-    let aligned = aligned_suffix(&map_a, &map_b);
-    require(
-        aligned > 0 && aligned <= a.len() - AT,
-        "chunk maps did not realign after the edit",
-    )?;
     require(
         rebuilt.from_a >= aligned
             && missing > 0
@@ -527,6 +603,7 @@ async fn run(port: u16) -> Result<Value> {
     )?;
     Ok(json!({
         "schema": "forge-chunk-reuse-v1",
+        "variant": variant.name(),
         "port": port,
         "logical_a_bytes": a.len(),
         "logical_b_bytes": b.len(),
@@ -554,15 +631,10 @@ async fn run(port: u16) -> Result<Value> {
 
 async fn cli() -> Result<()> {
     let mut args = env::args().skip(1);
-    let port = args
-        .next()
-        .ok_or("usage: chunk-reuse PORT")?
-        .parse::<u16>()?;
-    require(
-        port != 0 && args.next().is_none(),
-        "usage: chunk-reuse PORT",
-    )?;
-    let receipt = timeout(OVERALL, run(port)).await??;
+    let port = args.next().ok_or(USAGE)?.parse::<u16>()?;
+    let variant = Variant::parse(args.next().as_deref())?;
+    require(port != 0 && args.next().is_none(), USAGE)?;
+    let receipt = timeout(OVERALL, run(port, variant)).await??;
     writeln!(io::stdout().lock(), "{receipt}")?;
     Ok(())
 }
@@ -647,6 +719,11 @@ mod tests {
         assert_eq!(rebuilt.received_payload_bytes, 6);
         assert_eq!(b.chunks.len() - rebuilt.from_a_chunks, 2);
         assert_eq!(missing_chunks(&b, &old), (1, 6));
+        assert_eq!(check_reuse_plan(&a, &b, &old, 4).unwrap(), (1, 6, 4));
+        assert!(check_reuse_plan(&a, &b, &old, 3).is_err());
+        let mut whole_blob = Mapping::default();
+        push(&mut whole_blob, page(&[b"editededitedtail"]), 16).unwrap();
+        assert!(check_reuse_plan(&a, &whole_blob, &old, 8).is_err());
         assert_eq!(aligned_suffix(&a, &b), 4);
     }
 
@@ -689,7 +766,8 @@ mod tests {
 
     #[test]
     fn edit_preserves_exact_suffix() {
-        let (a, b) = corpus();
+        assert_eq!(Variant::parse(None).unwrap(), Variant::InteriorInsert);
+        let (a, b) = corpus(Variant::InteriorInsert);
         assert_eq!(a.len(), SIZE);
         assert_eq!(b.len(), SIZE + INSERT.len());
         assert_eq!(&a[..AT], &b[..AT]);
@@ -704,5 +782,59 @@ mod tests {
         assert_eq!((a[0], b[0]), (69_665, 69_703));
         assert_eq!(a[1..], b[1..]);
         assert_eq!(a[1..].iter().sum::<usize>(), 8_318_943);
+    }
+
+    #[test]
+    fn variants_keep_distinct_corpora_and_realign_after_exact_edits() {
+        let sparse = Variant::parse(Some("sparse-edit")).unwrap();
+        let prefix = Variant::parse(Some("inserted-prefix")).unwrap();
+        assert!(Variant::parse(Some("mixed")).is_err());
+
+        for (variant, chunks, missing, downloaded, suffix) in [
+            (sparse, 99, 4, 333_444, 2_055_120),
+            (prefix, 102, 1, 112_337, 8_276_309),
+        ] {
+            let (a, b) = corpus(variant);
+            assert_eq!(a.len(), SIZE);
+            if variant == sparse {
+                assert_eq!(b.len(), SIZE);
+                assert!(
+                    a.iter()
+                        .zip(&b)
+                        .enumerate()
+                        .filter_map(|(offset, (a, b))| (a != b).then_some(offset))
+                        .eq(SPARSE)
+                );
+            } else {
+                assert_eq!(&b[..INSERT.len()], INSERT);
+                assert_eq!(&b[INSERT.len()..], a);
+            }
+
+            let to_map = |data: &[u8]| Mapping {
+                chunks: forge_storage::split(data)
+                    .map(|part| Chunk::parse(digest(part)).unwrap())
+                    .collect(),
+                size: data.len(),
+                ..Mapping::default()
+            };
+            let old = to_map(&a);
+            let new = to_map(&b);
+            assert_eq!((old.chunks.len(), new.chunks.len()), (chunks, chunks));
+            let available: HashSet<_> = old.chunks.iter().collect();
+            let unavailable: HashSet<_> = new
+                .chunks
+                .iter()
+                .filter(|chunk| !available.contains(*chunk))
+                .collect();
+            assert_eq!(unavailable.len(), missing);
+            assert_eq!(
+                unavailable.iter().map(|chunk| chunk.size).sum::<usize>(),
+                downloaded
+            );
+            assert_eq!(aligned_suffix(&old, &new), suffix);
+        }
+        assert_ne!(sparse.seed(), prefix.seed());
+        assert_ne!(sparse.seed(), Variant::InteriorInsert.seed());
+        assert_ne!(prefix.seed(), Variant::InteriorInsert.seed());
     }
 }
