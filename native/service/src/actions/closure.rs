@@ -1,7 +1,7 @@
 //! An action is visible only with its entire transitive CAS closure. Resolve
 //! embedded directories once per distinct Tree, including logs and files at
 //! the top level. The caller owns the storage or routing guard throughout.
-use super::{ActionResult, dependencies, missing, validate_result};
+use super::{ActionResult, direct_dependencies, missing, validate_result};
 use crate::{
     ITEMS,
     action_record::{self, Edge},
@@ -19,6 +19,7 @@ const LOGICAL_LIMIT: u64 = 64 << 20;
 struct Descriptor {
     occurrences: usize,
     ordered: bool,
+    expanded: bool,
     root: Option<Edge>,
 }
 
@@ -40,7 +41,7 @@ fn inconsistent() -> Status {
 
 impl Closure {
     pub(crate) fn new(result: &ActionResult) -> Result<Self, Status> {
-        let edges = dependencies(result)?;
+        let edges = direct_dependencies(result)?;
         let mut plan = Self {
             trees: BTreeMap::new(),
             bytes_left: LOGICAL_LIMIT - edges.iter().map(|&(_, size)| size).sum::<u64>(),
@@ -87,7 +88,10 @@ impl Closure {
     // The caller fetched and authenticated these exact bytes from the
     // current placement. Repeated outputs still count each expanded path.
     pub(crate) fn expand(&mut self, edge: Edge, bytes: &[u8]) -> Result<(), Status> {
-        let descriptor = self.trees.get(&edge).ok_or_else(inconsistent)?;
+        let descriptor = self.trees.get_mut(&edge).ok_or_else(inconsistent)?;
+        if descriptor.expanded {
+            return Err(inconsistent());
+        }
         let parsed = tree::parse_tree(bytes, descriptor.ordered)?;
         if descriptor.root.is_some_and(|root| root != parsed.root) {
             return Err(Status::invalid_argument("Tree root digest mismatch"));
@@ -97,9 +101,19 @@ impl Closure {
             .checked_mul(descriptor.occurrences)
             .ok_or_else(oversized)?;
         self.entries_left = self.entries_left.checked_sub(count).ok_or_else(oversized)?;
+        let separate = descriptor.root.is_some();
         for file in parsed.files {
             self.add(file)?;
         }
+        if separate {
+            // Both fields promise the Tree and a separately walkable
+            // Directory hierarchy. Use the transmitted bytes, including
+            // unusual protobuf field ordering and unknown fields.
+            for record in parsed.directories {
+                self.add(record)?;
+            }
+        }
+        self.trees.get_mut(&edge).ok_or_else(inconsistent)?.expanded = true;
         Ok(())
     }
 
@@ -114,7 +128,16 @@ impl Closure {
             .filter(|item| !self.trees.contains_key(item))
     }
 
+    fn require_expanded(&self) -> Result<(), Status> {
+        if self.trees.values().all(|item| item.expanded) {
+            Ok(())
+        } else {
+            Err(inconsistent())
+        }
+    }
+
     pub(crate) fn encode(&self, result: &ActionResult) -> Result<Vec<u8>, Status> {
+        self.require_expanded()?;
         let bytes = result.encode_to_vec();
         if self.trees.is_empty() {
             return Ok(bytes);
@@ -124,6 +147,7 @@ impl Closure {
     }
 
     pub(crate) fn check(&self, expected: Option<&[Edge]>) -> Result<(), Status> {
+        self.require_expanded()?;
         match expected {
             None if self.trees.is_empty() => Ok(()),
             Some(items)
@@ -163,7 +187,7 @@ impl Stored {
     // owner I/O or an additional side index. Reads resolve the graph again.
     pub(super) fn into_dependencies(self) -> Result<Vec<Edge>, Status> {
         let Some(edges) = self.edges else {
-            return Ok(dependencies(&self.result)?.into_iter().collect());
+            return Ok(direct_dependencies(&self.result)?.into_iter().collect());
         };
         let plan = Closure::new(&self.result)?;
         if !plan

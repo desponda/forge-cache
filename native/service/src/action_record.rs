@@ -4,20 +4,20 @@
 //! count. Each edge is a SHA-256 digest and a big-endian u64 size. The Store
 //! or catalog binds the entire payload with its existing row checksum.
 
-use forge_service::store::ACTION_LIMIT;
+use crate::store::ACTION_LIMIT;
 use std::io::{self, ErrorKind};
 
-pub(crate) type Edge = ([u8; 32], u64);
+pub type Edge = ([u8; 32], u64);
 
 const MARKER: &[u8] = b"\0forge-action";
 const VERSION: u8 = 1;
 const FIELDS: usize = 1 + size_of::<u32>() + size_of::<u16>();
 const HEADER: usize = MARKER.len() + FIELDS;
 const EDGE_BYTES: usize = 32 + size_of::<u64>();
-pub(crate) const MAX_EDGES: usize = 4096;
+pub const MAX_EDGES: usize = 4096;
 
 #[derive(Clone, Debug)]
-pub(crate) struct Edges<'a>(std::slice::Iter<'a, [u8; EDGE_BYTES]>);
+pub struct Edges<'a>(std::slice::Iter<'a, [u8; EDGE_BYTES]>);
 
 impl Iterator for Edges<'_> {
     type Item = Edge;
@@ -49,7 +49,7 @@ fn action_present(bytes: &[u8]) -> bool {
 
 /// Encode an already verified, nonempty Tree closure. Input order is
 /// immaterial. An exact repeated pair is invalid.
-pub(crate) fn encode_tree(action_bytes: &[u8], keys: &[Edge]) -> io::Result<Vec<u8>> {
+pub fn encode_tree(action_bytes: &[u8], keys: &[Edge]) -> io::Result<Vec<u8>> {
     if !action_present(action_bytes) || keys.is_empty() {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -87,7 +87,7 @@ pub(crate) fn encode_tree(action_bytes: &[u8], keys: &[Edge]) -> io::Result<Vec<
 /// Borrow the original protobuf and, for a Tree record, its validated edges.
 /// This checks the stored structure. The caller still validates REAPI
 /// semantics and the relationship between the action and its closure.
-pub(crate) fn split(bytes: &[u8]) -> io::Result<(&[u8], Option<Edges<'_>>)> {
+pub fn split(bytes: &[u8]) -> io::Result<(&[u8], Option<Edges<'_>>)> {
     let invalid = || io::Error::new(ErrorKind::InvalidData, "invalid stored action record");
     if bytes.len() > ACTION_LIMIT {
         return Err(invalid());

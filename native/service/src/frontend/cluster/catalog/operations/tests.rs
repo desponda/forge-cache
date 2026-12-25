@@ -1315,16 +1315,18 @@ async fn unsupported_prior_action_refuses_both_replacements_and_preserves_usage(
         Code::DataLoss
     );
 
-    let mut ledger = fixture.ledger();
-    assert_eq!(ledger.rows[&key].value, unsupported);
-    assert_eq!(ledger.calls.writes, [2, 0, 0]);
-    assert_eq!(ledger.calls.committed, 1);
-    ledger.assert_accounting([0, 1, tree.len() as u64]);
-    // A physically valid v1 row containing a Tree predates the version
-    // fence. New readers and writers must reject that mismatched format.
-    let misversioned = record::seal(&key, &tree);
-    ledger.write([put(&key, misversioned.clone())]);
-    drop(ledger);
+    let misversioned = {
+        let mut ledger = fixture.ledger();
+        assert_eq!(ledger.rows[&key].value, unsupported);
+        assert_eq!(ledger.calls.writes, [2, 0, 0]);
+        assert_eq!(ledger.calls.committed, 1);
+        ledger.assert_accounting([0, 1, tree.len() as u64]);
+        // A physically valid v1 row containing a Tree predates the version
+        // fence. New readers and writers must reject that mismatched format.
+        let misversioned = record::seal(&key, &tree);
+        ledger.write([put(&key, misversioned.clone())]);
+        misversioned
+    };
     assert_eq!(
         fixture
             .catalog

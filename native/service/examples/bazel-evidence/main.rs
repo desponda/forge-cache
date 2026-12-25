@@ -6,6 +6,8 @@ mod cost_verify;
 mod dashboard;
 #[cfg(target_os = "linux")]
 mod direct;
+#[path = "../support/evidence_json.rs"]
+mod evidence_json;
 #[cfg(target_os = "linux")]
 mod codec {
     pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;

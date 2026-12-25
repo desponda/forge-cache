@@ -8,10 +8,10 @@ mod both;
 mod cluster;
 #[path = "action_directories/damage.rs"]
 mod damage;
-#[path = "action_directories/growth.rs"]
-mod growth;
 #[path = "action_directories/eviction.rs"]
 mod eviction;
+#[path = "action_directories/growth.rs"]
+mod growth;
 #[path = "action_directories/retention.rs"]
 mod retention;
 #[allow(dead_code)]

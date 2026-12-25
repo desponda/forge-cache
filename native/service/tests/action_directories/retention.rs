@@ -34,6 +34,7 @@ async fn retaining(
 ) -> (Service, Client) {
     let mut command = root.owner(path, 0);
     command
+        .env("FORGE_DIRECTORY_OUTPUTS", "1")
         .env("FORGE_RETENTION", "fifo")
         .env("FORGE_INVENTORY_PORT", "0")
         .env("FORGE_MAX_BYTES", capacity.to_string())

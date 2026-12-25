@@ -11,8 +11,7 @@ use std::{
     path::Path,
 };
 
-#[path = "../support/evidence_json.rs"]
-mod evidence_json;
+use crate::evidence_json;
 
 const WORKSPACE: &str = "workspace(name = \"tree_fixture\")\n";
 const BUILD: &str = r#"load(":tree.bzl", "make_tree", "consume_tree")
@@ -379,7 +378,7 @@ fn verify_digest(row: &Value, field: &str, path: &str, bytes: &[u8]) -> evidence
     if matches.next().is_some()
         || entry["symlinkTargetPath"] != ""
         || digest["hashFunctionName"] != "SHA-256"
-        || digest["sizeBytes"] != bytes.len().to_string()
+        || digest["sizeBytes"].as_str() != Some(bytes.len().to_string().as_str())
         || digest["hash"] != format!("{:x}", Sha256::digest(bytes))
     {
         return Err(format!("{path}: mismatched regular-file digest in {field}"));

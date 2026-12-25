@@ -100,6 +100,16 @@ async fn quorum_directory_requires_receipts_and_live_owner_bytes() {
         DirectoryOutput::new(b"quorum-tree-first-descendant"),
         DirectoryOutput::new(b"quorum-tree-second-descendant"),
     ];
+    stop(&mut fixture.routers[0]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
+    command
+        .env_clear()
+        .env("FORGE_MIRROR_ACKS", "3")
+        .env("FORGE_DIRECTORY_OUTPUTS", "1")
+        .arg("quorum-router")
+        .arg(&fixture.config)
+        .arg("0");
+    fixture.routers[0] = fixture.root.start(command, START).unwrap();
     stop(&mut fixture.routers[1]);
     fixture.routers[1] = start_ram_reader(&fixture);
     let writer = fixture.routers[0].ready.address;
@@ -138,6 +148,13 @@ async fn quorum_directory_requires_receipts_and_live_owner_bytes() {
         assert_blob(warm_reader, &output.descriptor, Code::Ok).await;
         assert_blob(warm_reader, output.descendant, Code::Ok).await;
     }
+    // The publication setting belongs to each action authority process.
+    // A read-capable router with the gate closed cannot replace a Tree row.
+    assert_eq!(
+        first.publish(warm_reader).await.unwrap_err().code(),
+        Code::Unimplemented
+    );
+    assert_eq!(first.read(warm_reader).await.unwrap(), first.result);
     let committed = fixture.status();
     assert_eq!(committed["objects"], 5);
     assert_eq!(committed["actions"], 3);

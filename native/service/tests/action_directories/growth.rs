@@ -6,9 +6,6 @@ use std::process::Command;
 #[allow(dead_code)]
 #[path = "../../examples/prefill-load/oracle.rs"]
 mod oracle;
-#[allow(dead_code)]
-#[path = "../../examples/forge-verify/process.rs"]
-mod process;
 
 const WEIGHT: u16 = 2;
 const GROWTH: Duration = Duration::from_secs(30);
@@ -72,13 +69,20 @@ fn cli(root: &TestRoot, operation: &str, path: &Path) -> Command {
     command
 }
 
-async fn report(mut command: Command, limit: Duration) -> String {
-    let bytes =
-        tokio::task::spawn_blocking(move || process::run_with_limit(&mut command, limit, 4096))
-            .await
-            .unwrap()
-            .expect("growth fixture CLI completed successfully");
-    String::from_utf8(bytes).expect("UTF-8 growth report")
+async fn report(root: &TestRoot, command: Command, limit: Duration) -> String {
+    use std::io::Read as _;
+    let (reader, writer) = std::io::pipe().unwrap();
+    let report = root.start_report(command, writer).unwrap();
+    tokio::task::spawn_blocking(move || {
+        let exit = report.wait(limit).expect("growth fixture CLI deadline");
+        assert!(exit.status.success(), "{exit:?}");
+        let mut output = String::new();
+        reader.take(4097).read_to_string(&mut output).unwrap();
+        assert!(output.len() <= 4096);
+        output
+    })
+    .await
+    .unwrap()
 }
 
 async fn verify_owner(service: &Service, present: &[&Blob], absent: &[&Blob]) {
@@ -154,7 +158,9 @@ async fn tree_action_survives_live_growth_and_cold_source_outage() {
     let source_ports = source.each_ref().map(|owner| owner.ready.address.port());
     let target_ports = target.each_ref().map(|owner| owner.ready.address.port());
     let mut command = root.router(&action_dir, 0, &[source_ports]);
-    command.env("FORGE_MIRROR_ACKS", "3");
+    command
+        .env("FORGE_DIRECTORY_OUTPUTS", "1")
+        .env("FORGE_MIRROR_ACKS", "3");
     let authority = root
         .start(command, OPEN)
         .expect("start generation 1 authority");
@@ -174,14 +180,14 @@ async fn tree_action_survives_live_growth_and_cold_source_outage() {
     grow.args(["1", &WEIGHT.to_string(), &format!("{a},{b},{c}")]);
     let bytes = corpus.leaf.bytes.len() + tree.bytes.len();
     assert_eq!(
-        report(grow, GROWTH).await,
+        report(&root, grow, GROWTH).await,
         format!("generation=2 scanned=6 moved=2 bytes={bytes} writes=6 actions=1\n")
     );
     let [a, b, c] = source_ports;
     let [d, e, f] = target_ports;
     let buckets = expanded.bucket_counts();
     assert_eq!(
-        report(cli(&root, "inspect-cluster", &action_dir), OPEN).await,
+        report(&root, cli(&root, "inspect-cluster", &action_dir), OPEN).await,
         format!(
             "generation=2\ngroup=0 ports={a},{b},{c} weight=1 buckets={}\n\
              group=1 ports={d},{e},{f} weight={WEIGHT} buckets={}\n",

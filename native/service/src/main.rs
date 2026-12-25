@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 
+use forge_service::action_record;
 use forge_service::store::{BatchInput, Store};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
-mod action_record;
 mod actions;
 mod backend;
 mod tree;
@@ -464,6 +464,13 @@ fn existing_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
+    let directory_outputs = match std::env::var_os("FORGE_DIRECTORY_OUTPUTS").as_deref() {
+        None => false,
+        Some(value) if value == "0" => false,
+        Some(value) if value == "1" => true,
+        _ => return Err("FORGE_DIRECTORY_OUTPUTS must be 0 or 1".into()),
+    };
+    actions::configure_directory_outputs(directory_outputs);
     #[cfg(target_os = "linux")]
     match args.as_slice() {
         [_, cmd, dir, port, a, b, c] if cmd == "local-cluster" => {

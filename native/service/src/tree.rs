@@ -1,5 +1,6 @@
 //! Resolve the bounded graph inside an REAPI Tree. DirectoryNodes refer
-//! to records within the Tree. Only FileNodes refer to additional CAS blobs.
+//! to records within the Tree. A client requesting both representations
+//! also needs the exact embedded Directory records available in CAS.
 use crate::{ITEMS, action_record::Edge, api::Directory, parse, tree_budget};
 use prost::Message as _;
 use sha2::{Digest as _, Sha256};
@@ -13,6 +14,7 @@ mod tests;
 pub(crate) struct TreeFiles {
     pub(crate) root: Edge,
     pub(crate) files: HashSet<Edge>,
+    pub(crate) directories: Vec<Edge>,
     pub(crate) entries: usize,
 }
 
@@ -75,6 +77,7 @@ pub(crate) fn parse_tree(wire: &[u8], topologically_sorted: bool) -> Result<Tree
     Ok(TreeFiles {
         root,
         files,
+        directories: positions.into_keys().collect(),
         entries,
     })
 }

@@ -19,7 +19,7 @@ fn missing() -> Status {
 }
 
 // Bound the work of checking a hot action even when output references repeat.
-pub(crate) fn dependencies(result: &ActionResult) -> Result<HashSet<([u8; 32], u64)>, Status> {
+fn direct_dependencies(result: &ActionResult) -> Result<HashSet<([u8; 32], u64)>, Status> {
     if result.output_files.len() > ITEMS {
         return Err(missing());
     }
@@ -106,7 +106,7 @@ impl ActionCache for Cache {
         let result = r
             .action_result
             .ok_or_else(|| Status::invalid_argument("missing action result"))?;
-        validate_result(&result)?;
+        validate_publication(&result)?;
         self.run(move |store| {
             let mut db = store
                 .write()
@@ -126,7 +126,26 @@ impl ActionCache for Cache {
     }
 }
 
-pub(crate) fn validate_result(result: &ActionResult) -> Result<(), Status> {
+// Deployment policy applies to new publications only. All current binaries
+// must still read and maintain previously acknowledged directory actions.
+static DIRECTORY_OUTPUTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub(crate) fn configure_directory_outputs(enabled: bool) {
+    DIRECTORY_OUTPUTS
+        .set(enabled)
+        .expect("one startup configuration");
+}
+
+pub(crate) fn validate_publication(result: &ActionResult) -> Result<(), Status> {
+    if !result.output_directories.is_empty() && DIRECTORY_OUTPUTS.get() != Some(&true) {
+        return Err(Status::unimplemented(
+            "directory output publication is disabled",
+        ));
+    }
+    validate_result(result)
+}
+
+fn validate_result(result: &ActionResult) -> Result<(), Status> {
     crate::tree_paths::validate(result)?;
     if result.encoded_len() > ACTION_LIMIT || result.output_files.len() > ITEMS {
         return Err(Status::resource_exhausted("action result exceeds limits"));

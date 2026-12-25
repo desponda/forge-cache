@@ -41,7 +41,9 @@ async fn router(
     existing: bool,
 ) -> (Service, Client) {
     let mut command = root.router(path, port, groups);
-    command.env("FORGE_MIRROR_ACKS", "3");
+    command
+        .env("FORGE_DIRECTORY_OUTPUTS", "1")
+        .env("FORGE_MIRROR_ACKS", "3");
     if existing {
         command.env("FORGE_REQUIRE_EXISTING_STORE", "1");
     }

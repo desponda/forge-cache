@@ -1,6 +1,6 @@
 use super::{Authority, Cluster};
 use crate::{
-    actions::{Closure, Stored, action_key, validate_result},
+    actions::{Closure, Stored, action_key, validate_publication},
     api::{
         ActionResult, GetActionResultRequest, UpdateActionResultRequest,
         action_cache_server::ActionCache,
@@ -140,7 +140,7 @@ impl ActionCache for Cluster {
         let result = r
             .action_result
             .ok_or_else(|| Status::invalid_argument("missing action result"))?;
-        validate_result(&result)?;
+        validate_publication(&result)?;
         if let Some(catalog) = self.catalog() {
             // A confirmed placement mismatch invalidates the owner proofs.
             // Re-check the outputs. A lost transaction reply is never retried.
