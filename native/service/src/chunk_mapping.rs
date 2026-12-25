@@ -7,7 +7,25 @@ use sha2::{Sha256, digest::Output};
 use tokio::sync::oneshot;
 use tonic::{Response, Status, codegen::BoxStream};
 
+pub(crate) mod codec;
+mod register;
+pub(super) use register::serve as register;
+
 const PAGE: usize = 128;
+
+fn parent(
+    instance: &str,
+    function: i32,
+    digest: Option<&api::Digest>,
+) -> Result<([u8; 32], u64), Status> {
+    scope(instance, function, 1)?;
+    if function != api::digest_function::Value::Sha256 as i32 {
+        return Err(Status::invalid_argument(
+            "chunk mapping requires explicit SHA-256",
+        ));
+    }
+    parse(digest.ok_or_else(|| Status::invalid_argument("missing blob digest"))?)
+}
 
 pub(super) async fn serve(
     cache: &Cache,
@@ -16,17 +34,11 @@ pub(super) async fn serve(
     if !cache.chunk_mapping {
         return Err(Status::unimplemented("chunk mapping disabled"));
     }
-    scope(&request.instance_name, request.digest_function, 1)?;
-    if request.digest_function != api::digest_function::Value::Sha256 as i32 {
-        return Err(Status::invalid_argument(
-            "chunk mapping requires explicit SHA-256",
-        ));
-    }
-    let digest = request
-        .blob_digest
-        .as_ref()
-        .ok_or_else(|| Status::invalid_argument("missing blob digest"))?;
-    let (key, size) = parse(digest)?;
+    let (key, size) = parent(
+        &request.instance_name,
+        request.digest_function,
+        request.blob_digest.as_ref(),
+    )?;
     let permit = bytestream::transfer(&cache.transfers, &cache.transfer_waiters).await?;
     let (cancelled, _guard) = oneshot::channel::<()>();
     let (mapping, permit) = cache

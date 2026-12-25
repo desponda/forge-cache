@@ -111,7 +111,7 @@ async fn capabilities(channel: &Channel, enabled: bool) {
     .into_inner();
     let cache = reply.cache_capabilities.unwrap();
     assert_eq!(cache.split_blob_support, enabled);
-    assert!(!cache.splice_blob_support);
+    assert_eq!(cache.splice_blob_support, enabled);
     if enabled {
         let lowest = reply.low_api_version.unwrap();
         assert_eq!((lowest.major, lowest.minor), (2, 13));

@@ -9,9 +9,13 @@ use tokio::sync::Semaphore;
 mod actions;
 mod backend;
 use backend::Backend;
+#[path = "codec.rs"]
+mod batch_codec;
 mod bytestream;
 mod chunk_mapping;
-mod codec;
+mod codec {
+    pub(crate) use crate::{batch_codec::preflight, chunk_mapping::codec::BatchCodec};
+}
 mod flights;
 mod frontend;
 #[cfg(feature = "guest-lab")]
@@ -211,6 +215,13 @@ impl ContentAddressableStorage for Cache {
         chunk_mapping::serve(self, request.into_inner()).await
     }
 
+    async fn register_chunk_mapping(
+        &self,
+        request: Request<tonic::Streaming<api::RegisterChunkMappingRequest>>,
+    ) -> Result<Response<api::RegisterChunkMappingResponse>, Status> {
+        chunk_mapping::register(self, request.into_inner()).await
+    }
+
     async fn find_missing_blobs(
         &self,
         request: Request<api::FindMissingBlobsRequest>,
@@ -329,6 +340,7 @@ impl Capabilities for Cache {
             reply.low_api_version.clone_from(&reply.high_api_version);
             if let Some(cas) = reply.cache_capabilities.as_mut() {
                 cas.split_blob_support = true;
+                cas.splice_blob_support = true;
             }
         }
         if self.staging.is_some()

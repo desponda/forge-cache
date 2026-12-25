@@ -266,7 +266,7 @@ async fn assert_mapping_capabilities(owner: &Service) {
     }
     let cache = capabilities.cache_capabilities.as_ref().unwrap();
     assert!(cache.split_blob_support);
-    assert!(!cache.splice_blob_support);
+    assert!(cache.splice_blob_support);
     assert!(
         !reply.metadata().contains_key(PIN),
         "dedicated owner advertised an enrollment pin"
