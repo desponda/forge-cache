@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use forge_service::store::Store;
+use forge_service::store::{BatchInput, Store};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -17,6 +17,8 @@ mod frontend;
 mod guest;
 mod incoming;
 mod inventory;
+#[cfg(target_os = "linux")]
+mod local_cluster;
 mod local_verify;
 mod metrics;
 mod migration;
@@ -45,6 +47,7 @@ const ITEMS: usize = 4096;
 #[derive(Clone)]
 struct Cache {
     staging: Option<bytestream::Budget>,
+    standard_store: bool,
     flights: Arc<flights::Flights>,
     transfers: Arc<Semaphore>,
     transfer_waiters: Arc<Semaphore>,
@@ -60,12 +63,14 @@ mod cas_dir;
 
 impl Cache {
     fn new(store: impl Into<Backend>) -> Self {
+        let store = store.into();
         Self {
             staging: None,
+            standard_store: matches!(&store, Backend::Standard(_)),
             flights: Arc::default(),
             transfers: Arc::new(Semaphore::new(4)),
             transfer_waiters: Arc::new(Semaphore::new(16)),
-            store: Arc::new(RwLock::new(store.into())),
+            store: Arc::new(RwLock::new(store)),
             slots: Arc::new(Semaphore::new(8)),
             updates: Arc::default(),
             metrics: None,
@@ -214,10 +219,26 @@ impl ContentAddressableStorage for Cache {
             let db = db
                 .read()
                 .map_err(|_| Status::internal("store unavailable"))?;
+            // Keep singleton lookups on Store::contains. Open a shared view
+            // only when a multi-item request reaches its first indexed digest.
+            let indexed_limit = if r.blob_digests.len() > 1 {
+                db.object_limit() as u64
+            } else {
+                0
+            };
+            let mut index: Option<forge_service::store::PresenceIndex<'_>> = None;
             let mut missing_blob_digests = vec![];
             for d in r.blob_digests {
                 let (key, n) = parse(&d)?;
-                if !db.contains(key, n).map_err(storage_error)? {
+                let present = match &mut index {
+                    Some(view) => view.contains(key, n),
+                    slot if n != 0 && n <= indexed_limit => slot
+                        .insert(db.presence_index().map_err(storage_error)?)
+                        .contains(key, n),
+                    _ => db.contains(key, n),
+                }
+                .map_err(storage_error)?;
+                if !present {
                     missing_blob_digests.push(d);
                 }
             }
@@ -247,6 +268,7 @@ impl ContentAddressableStorage for Cache {
         scope(&r.instance_name, r.digest_function, r.requests.len())?;
         batch(r.requests.iter().filter_map(|item| item.digest.as_ref()))?;
         let updates = self.updates.clone();
+        let standard_store = self.standard_store;
         // Cancellation can prevent admission until the durable group starts.
         let (cancelled, _guard) = tokio::sync::oneshot::channel::<()>();
         self.run(move |db| {
@@ -261,7 +283,7 @@ impl ContentAddressableStorage for Cache {
                             "expected uncompressed blob of declared size",
                         ));
                     }
-                    items.push((key, item.data));
+                    items.push(BatchInput::new(key, item.data));
                     positions.push(index);
                     Ok(())
                 });
@@ -271,6 +293,11 @@ impl ContentAddressableStorage for Cache {
                 });
             }
             if !items.is_empty() {
+                if standard_store && !cancelled.is_closed() {
+                    for item in &mut items {
+                        item.prevalidate();
+                    }
+                }
                 let outcomes = updates.submit(db, items, cancelled)?;
                 for (position, result) in positions.into_iter().zip(outcomes) {
                     responses[position].status = status(result.err().map(storage_error));
@@ -381,7 +408,11 @@ fn open_serving_owner(
     dir: &str,
     require_existing: bool,
     large: bool,
+    pins: Option<[std::fs::File; 2]>,
 ) -> Result<Store, Box<dyn std::error::Error>> {
+    if pins.is_some() && (large || !require_existing) {
+        return Err("pinned owner requires strict standard recovery".into());
+    }
     if !require_existing && !large {
         return open_store(dir);
     }
@@ -400,6 +431,22 @@ fn open_serving_owner(
             limit("FORGE_MAX_PARTS", 262144)?,
             require_existing,
         )?
+    } else if let Some(files) = pins {
+        #[cfg(target_os = "linux")]
+        {
+            Store::open_pinned(
+                Path::new(dir),
+                limit("FORGE_MAX_BYTES", 1 << 30)?,
+                limit("FORGE_MAX_OBJECTS", 65536)?,
+                limit("FORGE_MAX_PARTS", 262144)?,
+                files,
+            )?
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            drop(files);
+            return Err("pinned owner requires Linux".into());
+        }
     } else {
         open_local_store_mode(dir, true)?
     };
@@ -425,6 +472,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         && !matches!(args.as_slice(), [_, command, _, _, _, ..] if command == "cluster")
     {
         return Err("FORGE_CLUSTER_SPOOL_DIR requires the explicit cluster command".into());
+    }
+    #[cfg(target_os = "linux")]
+    match args.as_slice() {
+        [_, cmd, dir, port, a, b, c] if cmd == "local-cluster" => {
+            return match local_cluster::run(dir, [port, a, b, c]).await {
+                Ok(()) => Ok(()),
+                Err(error) => local_cluster::fail(error),
+            };
+        }
+        [_, cmd, ..] if cmd == "local-cluster" => {
+            return Err(
+                "usage: forge-service local-cluster DIR PORT OWNER_PORT1 OWNER_PORT2 OWNER_PORT3"
+                    .into(),
+            );
+        }
+        [_, cmd, parent, rest @ ..] if cmd == "local-cluster-child" => {
+            return local_cluster::child(parent, rest).await;
+        }
+        [_, cmd] if cmd == "local-cluster-child" => {
+            return Err("invalid internal local-cluster role".into());
+        }
+        _ => {}
     }
     if cluster_dashboard()? {
         if !(matches!(args.as_slice(), [_, cmd, _, _, ..] if cmd == "cluster")
@@ -468,7 +537,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return frontend::cluster::quorum_router(file, port.parse()?).await;
         }
         [_, cmd, dir, port] if cmd == "guest-owner" => {
-            return serve_owner(dir, port, true).await;
+            return serve_owner(dir, port, true, None).await;
         }
         [_, cmd, dir] if cmd == "guest-health" => {
             guest::router();
@@ -725,15 +794,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
     let [_, dir, port] = args.as_slice() else {
-        return Err("usage: forge-service DIR PORT | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | quorum-init CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-router CONFIG PORT | quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-status CONFIG | quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION | quorum-resume CONFIG GENERATION WEIGHT P1,P2,P3 WORKER_REVISION | cluster-current ACTION_DIR PORT | cluster-edge ACTION_DIR PORT AUTHORITY_PORT | cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT | inspect-cluster ACTION_DIR | cluster-health ACTION_DIR | repair-status ACTION_DIR | plan-growth ACTION_DIR WEIGHT | estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3 | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS... | reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
+        return Err("usage: forge-service DIR PORT | local-cluster DIR PORT OWNER_PORT1 OWNER_PORT2 OWNER_PORT3 | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | quorum-init CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-router CONFIG PORT | quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-status CONFIG | quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION | quorum-resume CONFIG GENERATION WEIGHT P1,P2,P3 WORKER_REVISION | cluster-current ACTION_DIR PORT | cluster-edge ACTION_DIR PORT AUTHORITY_PORT | cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT | inspect-cluster ACTION_DIR | cluster-health ACTION_DIR | repair-status ACTION_DIR | plan-growth ACTION_DIR WEIGHT | estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3 | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS... | reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
     };
-    serve_owner(dir, port, false).await
+    serve_owner(dir, port, false, None).await
 }
 
 async fn serve_owner(
     dir: &str,
     port: &str,
     guest_owner: bool,
+    replacement: Option<([u8; 32], [std::fs::File; 2])>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "guest-lab"))]
     debug_assert!(!guest_owner);
@@ -795,8 +865,9 @@ async fn serve_owner(
         }
         _ => return Err("FORGE_LARGE_BLOBS must be 0 or 1".into()),
     };
+    let (expected_id, pins) = replacement.unzip();
     let mut store = startup.measure(Phase::VolumeOpen, || {
-        open_serving_owner(dir, require_existing, staging.is_some())
+        open_serving_owner(dir, require_existing, staging.is_some(), pins)
     })?;
     store.set_min_free_bytes(min_free_bytes);
     let replica = if policy.is_none() {
@@ -808,6 +879,9 @@ async fn serve_owner(
             } else {
                 store.ensure_member_id()?
             };
+            if expected_id.is_some_and(|expected| expected != id) {
+                return Err("supervised owner identity changed on restart".into());
+            }
             Ok::<_, Box<dyn std::error::Error>>(incoming::member_header(&id))
         })?)
     } else {

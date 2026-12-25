@@ -25,6 +25,36 @@ pub enum Placement {
 
 pub const OBJECT_LIMIT: usize = 16 << 20;
 pub const LARGE_OBJECT_LIMIT: usize = 128 << 20;
+
+/// A buffered upload that owns its bytes and optionally records their validation.
+pub struct BatchInput {
+    key: Key,
+    data: Vec<u8>,
+    valid: Option<bool>,
+}
+
+impl BatchInput {
+    pub fn new(key: Key, data: Vec<u8>) -> Self {
+        Self {
+            key,
+            data,
+            valid: None,
+        }
+    }
+
+    /// Prepare the verdict outside the store lock. Admit invalid items in
+    /// their original positions so storage-wide failures retain precedence.
+    pub fn prevalidate(&mut self) {
+        if self.valid.is_none() {
+            self.valid = Some(self.as_pair().valid());
+        }
+    }
+
+    pub fn as_pair(&self) -> (Key, &[u8]) {
+        (self.key, &self.data)
+    }
+}
+
 // Logical length followed by ordered 32-byte chunk keys, including repeats.
 const OBJECTS: TableDefinition<&Key, (u32, &[u8])> = TableDefinition::new("objects");
 const CHUNKS: TableDefinition<&Key, (u64, u32)> = TableDefinition::new("chunks");
@@ -94,6 +124,13 @@ use dependencies::{Decode, Dependencies};
 enum StoreFormat {
     Standard,
     Large,
+}
+
+enum OpenMode {
+    CreateOrOpen,
+    Existing,
+    #[cfg(target_os = "linux")]
+    Pinned([File; 2]),
 }
 
 // End offsets order the segment, but an offset alone cannot identify
@@ -204,7 +241,7 @@ impl Store {
             max_bytes,
             max_objects,
             max_parts,
-            false,
+            OpenMode::CreateOrOpen,
             StoreFormat::Standard,
         )
     }
@@ -221,7 +258,27 @@ impl Store {
             max_bytes,
             max_objects,
             max_parts,
-            true,
+            OpenMode::Existing,
+            StoreFormat::Standard,
+        )
+    }
+
+    /// Strict standard-owner recovery using live pins for the segment
+    /// and index, in that order. Neither file may be initialized.
+    #[cfg(target_os = "linux")]
+    pub fn open_pinned(
+        dir: &Path,
+        max_bytes: u64,
+        max_objects: u64,
+        max_parts: u64,
+        files: [File; 2],
+    ) -> io::Result<Self> {
+        Self::open_mode(
+            dir,
+            max_bytes,
+            max_objects,
+            max_parts,
+            OpenMode::Pinned(files),
             StoreFormat::Standard,
         )
     }
@@ -239,7 +296,11 @@ impl Store {
             max_bytes,
             max_objects,
             max_parts,
-            require_existing,
+            if require_existing {
+                OpenMode::Existing
+            } else {
+                OpenMode::CreateOrOpen
+            },
             StoreFormat::Large,
         )
     }
@@ -266,7 +327,7 @@ impl Store {
         max_bytes: u64,
         max_objects: u64,
         max_parts: u64,
-        require_existing: bool,
+        mode: OpenMode,
         format: StoreFormat,
     ) -> io::Result<Self> {
         for name in [
@@ -302,7 +363,7 @@ impl Store {
         let index = dir.join(index);
         let segment_metadata = store_file(&seg)?;
         let create = match (&segment_metadata, store_file(&index)?) {
-            (None, None) if !require_existing => true,
+            (None, None) if matches!(mode, OpenMode::CreateOrOpen) => true,
             (None, None) => {
                 return Err(Error::new(
                     ErrorKind::NotFound,
@@ -338,8 +399,26 @@ impl Store {
                 if segment_metadata.is_some_and(|metadata| metadata.len() > max_bytes) {
                     return Err(full());
                 }
-                let mut payload = Segment::open(&seg, max_bytes)?;
-                let db = builder.open(&index).map_err(Error::other)?;
+                let (mut payload, db) = match &mode {
+                    #[cfg(target_os = "linux")]
+                    OpenMode::Pinned([segment, database]) => {
+                        use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+                        let payload = Segment::open_pinned(&seg, max_bytes, segment)?;
+                        let named = index.symlink_metadata()?;
+                        let pin = database.metadata()?;
+                        if !pin.is_file() || (named.dev(), named.ino()) != (pin.dev(), pin.ino()) {
+                            return Err(Error::other("index file identity changed"));
+                        }
+                        // redb's strict opener takes a path. Reopen the pinned
+                        // descriptor so another rename cannot select a copy.
+                        let path = format!("/proc/self/fd/{}", database.as_raw_fd());
+                        (payload, builder.open(path).map_err(Error::other)?)
+                    }
+                    _ => (
+                        Segment::open(&seg, max_bytes)?,
+                        builder.open(&index).map_err(Error::other)?,
+                    ),
+                };
                 let tx = db.begin_read().map_err(Error::other)?;
                 member::read(&tx)?;
                 debt::audit(&tx)?;
@@ -409,6 +488,12 @@ impl Store {
         self.admit(&[(key, data)], None)?.remove(0)
     }
 
+    /// Admit one immutable upload, reusing any prepared input verdict.
+    /// The store still applies its current limits and verifies stored bytes.
+    pub fn put_input(&mut self, input: &BatchInput) -> io::Result<()> {
+        self.admit(&[input], None)?.remove(0)
+    }
+
     fn require_clean_large_tail(&self, committed_end: u64) -> io::Result<()> {
         if self.format == StoreFormat::Large && self.payload.len() != committed_end {
             if self.payload.len() < committed_end {
@@ -423,10 +508,21 @@ impl Store {
 
     /// Item errors reject that item only. Storage errors fail the whole batch.
     pub fn put_batch(&mut self, items: &[(Key, &[u8])]) -> io::Result<Vec<io::Result<()>>> {
+        self.admit_batch(items)
+    }
+
+    /// Admit queued items using their immutable inputs and any recorded verdicts.
+    pub fn put_batch_inputs(&mut self, items: &[&BatchInput]) -> io::Result<Vec<io::Result<()>>> {
+        self.admit_batch(items)
+    }
+
+    fn admit_batch(&mut self, items: &[impl Input]) -> io::Result<Vec<io::Result<()>>> {
         if items.len() > 4096
             || items
                 .iter()
-                .try_fold(3usize << 20, |left, (_, data)| left.checked_sub(data.len()))
+                .try_fold(3usize << 20, |left, item| {
+                    left.checked_sub(item.object().1.len())
+                })
                 .is_none()
         {
             return Err(Error::new(ErrorKind::InvalidInput, "batch exceeds limit"));
@@ -533,10 +629,11 @@ impl Store {
             });
             let mut admitted = HashSet::new();
             let mut verified = HashSet::new();
+            let mut checked_existing = None::<HashSet<(Key, u64)>>;
             let mut missing = Vec::new();
             let mut seen = HashSet::new();
             let mut manifest = Vec::new();
-            'items: for item in items {
+            'items: for (index, item) in items.iter().enumerate() {
                 let (key, data) = item.object();
                 #[cfg(test)]
                 let valid = item.valid_measured(&self.input_work);
@@ -549,12 +646,28 @@ impl Store {
                     )));
                     continue;
                 }
-                if data.is_empty() || admitted.contains(&key) {
+                let object = (key, data.len() as u64);
+                if data.is_empty()
+                    || admitted.contains(&key)
+                    || checked_existing
+                        .as_ref()
+                        .is_some_and(|checked| checked.contains(&object))
+                {
                     results.push(Ok(()));
                     continue;
                 }
                 if objects.get(&key).map_err(Error::other)?.is_some() {
-                    self.get(key, data.len() as u64)?.ok_or_else(corrupt)?;
+                    #[cfg(test)]
+                    self.record_existing_read();
+                    self.get(object.0, object.1)?.ok_or_else(corrupt)?;
+                    // This transaction has exclusive Store access and only
+                    // appends payload after the loop. Record a proof after a
+                    // successful read, and only if more inputs can reuse it.
+                    if index + 1 < items.len() {
+                        checked_existing
+                            .get_or_insert_with(HashSet::new)
+                            .insert(object);
+                    }
                     results.push(Ok(()));
                     continue;
                 }

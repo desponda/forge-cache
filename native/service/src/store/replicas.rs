@@ -1,6 +1,6 @@
 //! Share immutable input work only. Every destination still checks its own
 //! space, existing objects, reused chunks and durability independently.
-use super::{Error, ErrorKind, Key, OBJECT_LIMIT, Store, digest, io, split};
+use super::{BatchInput, Error, ErrorKind, Key, OBJECT_LIMIT, Store, digest, io, split};
 
 #[cfg(test)]
 #[derive(Default)]
@@ -76,6 +76,32 @@ impl Input for (Key, &[u8]) {
     }
 }
 
+impl Input for &BatchInput {
+    fn object(&self) -> (Key, &[u8]) {
+        self.as_pair()
+    }
+
+    fn valid(&self) -> bool {
+        self.valid.unwrap_or_else(|| self.as_pair().valid())
+    }
+
+    fn chunks(&self) -> impl Iterator<Item = (Key, &[u8])> {
+        input_chunks(self.key, &self.data)
+    }
+
+    #[cfg(test)]
+    fn valid_measured(&self, work: &InputWork) -> bool {
+        self.valid
+            .unwrap_or_else(|| self.as_pair().valid_measured(work))
+    }
+
+    #[cfg(test)]
+    fn chunks_measured<'a>(&'a self, work: &'a InputWork) -> impl Iterator<Item = (Key, &'a [u8])> {
+        self.chunks()
+            .inspect(move |(_, part)| work.chunk(part.len(), part.len() != self.data.len()))
+    }
+}
+
 fn input_chunks(key: Key, data: &[u8]) -> impl Iterator<Item = (Key, &[u8])> {
     split(data).map(move |part| {
         let hash = if part.len() == data.len() {
@@ -127,6 +153,89 @@ impl Input for Prepared<'_> {
 }
 
 impl Store {
+    /// Publish queued ByteStream uploads with a shared sync only when none
+    /// can fail verification of bytes that another request did not supply.
+    /// None leaves every input untouched for ordinary singleton admission.
+    /// Once publication starts, return storage errors without retrying.
+    pub fn try_group_fresh(
+        &mut self,
+        items: &[&BatchInput],
+    ) -> io::Result<Option<Vec<io::Result<()>>>> {
+        if !(2..=4).contains(&items.len())
+            || self.format != super::StoreFormat::Standard
+            || self.owners.is_some()
+            || self.min_free_bytes != 0
+            || items
+                .iter()
+                .any(|input| input.valid != Some(true) || input.data.is_empty())
+            || items
+                .iter()
+                .try_fold(3usize << 20, |left, item| left.checked_sub(item.data.len()))
+                .is_none()
+        {
+            return Ok(None);
+        }
+        let Some(prepared) = self.index_mutation(|store| store.fresh_inputs(items))? else {
+            return Ok(None);
+        };
+        self.admit_batch(&prepared).map(Some)
+    }
+
+    // Caller retains the exclusive Store borrow through admission. Keep no
+    // read transaction during writes, and reuse these exact chunk boundaries.
+    fn fresh_inputs<'a>(&self, items: &[&'a BatchInput]) -> io::Result<Option<Vec<Prepared<'a>>>> {
+        use redb::ReadableTableMetadata;
+
+        self.payload.ensure_writable()?;
+        let view = self.index()?.begin_read().map_err(Error::other)?;
+        let objects = view.open_table(super::OBJECTS).map_err(Error::other)?;
+        let chunks = view.open_table(super::CHUNKS).map_err(Error::other)?;
+        // A caller already over quota must receive its own capacity error,
+        // even if a later upload fails at commit. Only group requests that
+        // fit without relying on any inter-request deduplication.
+        let usage = view.open_table(super::USAGE).map_err(Error::other)?;
+        let (actions, action_bytes) = super::action_usage(&usage)?;
+        let (parts, _) = usage
+            .get(0)
+            .map_err(Error::other)?
+            .ok_or_else(super::corrupt)?
+            .value();
+        let slots = self
+            .max_objects
+            .saturating_sub(actions)
+            .saturating_sub(objects.len().map_err(Error::other)?);
+        let available = self
+            .max_bytes
+            .saturating_sub(action_bytes)
+            .saturating_sub(self.payload.len());
+        if items.len() as u64 > slots
+            || items.iter().map(|item| item.data.len() as u64).sum::<u64>() > available
+        {
+            return Ok(None);
+        }
+        let mut remaining_parts = self.max_parts.saturating_sub(actions).saturating_sub(parts);
+        let mut uploads = Vec::with_capacity(items.len());
+        for &item in items {
+            let (key, data) = item.as_pair();
+            if objects.get(&key).map_err(Error::other)?.is_some() {
+                return Ok(None);
+            }
+            let mut fresh = Vec::new();
+            for (hash, part) in input_chunks(key, data) {
+                if remaining_parts == 0 || chunks.get(&hash).map_err(Error::other)?.is_some() {
+                    return Ok(None);
+                }
+                remaining_parts -= 1;
+                fresh.push((hash, part));
+            }
+            uploads.push(Prepared {
+                object: (key, data),
+                chunks: fresh,
+            });
+        }
+        Ok(Some(uploads))
+    }
+
     /// Copy one growth batch to exactly three independent stores in order.
     /// Validate the complete input before writing. A storage error may leave
     /// a partial batch on any visited store. Reopen after an uncertain commit

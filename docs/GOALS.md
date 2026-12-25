@@ -4,6 +4,15 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+The [fresh ByteStream repeat](FRESH_UPLOADS.md#repeat-after-queue-corrections)
+verified 76,800 uploads after strict reopen. At four and eight clients,
+median paired throughput rose 91.2% and 88.1%, with 13.3% fewer guest
+write bytes. A serial client still wrote about 607 MiB for 400 MiB of
+payload. Next isolate singleton metadata cost and measure foreground reads,
+mixed uploads and owner eviction. Keep the [queued upload checks](VERIFICATION.md#queued-fresh-bytestream-uploads)
+on every path that shares a commit. Power loss and independent hosts
+remain unverified.
+
 Twelve [paired RAM comparisons](ROUTER_RAM.md#measurements) across three
 guest runs used two routing edges over six owners. At four clients,
 128 KiB reads rose from
@@ -181,6 +190,15 @@ These are objectives. Use the [production gates](PRODUCTION.md) to evaluate them
 - Explain each artifact and write category through inventory and telemetry. Make installation and operation reproducible from a clean environment.
 
 ## Active work
+
+In the [Linux foreground cluster](LOCAL_CLUSTER.md), the router kept
+serving with two healthy copies while one managed volume was missing.
+Restoring the original directory and files allowed a scheduled rejoin
+and retirement of repair debt without restarting the router. The
+[launcher checks](VERIFICATION.md#supervised-local-cluster) also cover
+expansion from three to six owners and restart at the new generation
+on one host. Measure client-visible downtime and repair lag under
+sustained traffic before making availability claims.
 
 The [static cluster](decisions/0007-sharded-mirrors.md) shards immutable blobs across local three-way mirrors and verifies cross-shard file outputs. The [six-owner fixture](VERIFICATION.md#sharded-mirrors) exercises partial commits, corruption and one-digest repair. The router now pins store identities and supports [offline mirror replacement](VERIFICATION.md#replacing-a-mirror). The [weighted growth fixture](VERIFICATION.md#weighted-growth) adds a third group offline, preserving historical copies. Next, measure migration time, space overhead and stalls with realistic object counts. The [live prefill test](VERIFICATION.md#live-prefill) exercises budgeted transfer and resume alongside foreground read requests. Measure the cost of stopped reconciliation against cold growth, including full target verification. Add safe space reclamation and test interruption during active writes. Verify stale routes and interrupted cutovers before allowing concurrent placement changes. Replicated metadata and bounded online recovery remain open. Measure foreground impact, hot-shard skew and repair cost with independent failures. The [rolling restart fixture](VERIFICATION.md#rolling-owner-restarts) now checks degraded commits, automatic repair after router restart and replica read distribution. Next measure sustained repair lag under concurrent writes, slow peers and backlog exhaustion. The action authority remains a single point of failure. Keep network exposure restricted to loopback.
 

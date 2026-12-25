@@ -148,6 +148,36 @@ retain the 3 MiB aggregate limit, and an action can reference up to 64 MiB
 of distinct output dependencies. Two-ack writes, edges and shared-catalog
 routing are unsupported for this profile.
 
+Standard owners hash each complete buffered ByteStream upload in its bounded
+storage worker before taking the writer lock. Admission still checks the disk
+reserve and verifies existing payload under exclusive ownership. An uncontended
+upload takes the writer directly. Under contention an elected caller drains the
+FIFO, selecting a consecutive prefix of the same request kind. Batch requests
+and streams never share a publication transaction. Each queued stream holds one
+of four shared ByteStream transfer slots and one of eight storage-worker slots
+until its storage work returns. The transfer pool can hold up to 16 waiters for
+at most two seconds before reading upload messages.
+
+The owner can group two to four complete, digest-verified, nonempty streams
+totaling at most 3 MiB. This path requires the standard store format without
+live ownership tracking, retention or an advisory free-space reserve. Each
+object digest and each chunk must be absent from the current index. The prefix
+must fit the byte, object and reference budgets without counting savings from
+sharing between requests. A retaining owner, scratch-backed uploads and
+buffered uploads over 3 MiB use their existing direct admission paths. See
+[fresh upload evidence](FRESH_UPLOADS.md).
+
+An ineligible prefix falls back to singleton admission. Its unstarted suffix
+returns to the head in FIFO order and retains singleton admission even if a
+caller cancels or newer work arrives. Each completed caller can receive its own
+result while the next admission is blocked. Cancellation can skip a job before
+admission. An eligible group syncs all appended bytes before one immediate redb
+commit and reports success only after that commit. A storage failure in the
+group returns an error without an automatic singleton retry. An uncertain index
+commit fences the owner and requires exclusive reopen to establish the recovered
+state. A lost reply can leave committed data, so verify publication before
+retrying. Follow [index sync recovery](VERIFICATION.md#index-sync-failures).
+
 - **CAS.** Validate the instance, SHA-256 digest, size and request limits. Split each object into [Gear CDC chunks](decisions/0001-native-cdc.md) of 16 to 256 KiB, allowing a short final chunk. Preserve order and repeated references. Internal chunking leaves the whole-object identity unchanged.
 - **Publication.** Both roles require a clean end of the gRPC request before forwarding a write or admitting it locally. Cancellation after that point can leave the outcome unknown. Verify shared chunks and sync new payloads before publishing locations, ordered manifests and usage in one redb transaction. A failed admission can leave an unpublished suffix. It still consumes capacity.
 - **Reads.** Check chunk lengths and digests on every retrieval. For a multi-chunk object, verify the whole digest on the first read. A bounded volatile cache can reuse that proof for the same object, ordered chunk digests and lengths. [Verified ranges](decisions/0010-verified-ranges.md) check overlapping chunks at the owner and aligned blocks at the cluster router. Concurrent whole ByteStream reads in one server can [share a verified buffer](decisions/0004-rust-reapi.md#sharing-concurrent-reads) for the same object. Reads never move payload to extend its lifetime. Both roles use one ByteStream range calculation and frame size. The read source owns its transfer slot through completion, error, cancellation or expiry. A deadline task releases that source even when HTTP/2 stops polling the body. The owner allows 30 seconds for the response body. The optional frontend allows 25 seconds including the owner lookup. It [bounds unfinished Read requests](decisions/0006-frontend-storage.md#loopback-prototype) to eight independently of the four active transfers.
@@ -227,6 +257,30 @@ A deadline failure creates a ten-second hint for a single pinned member. In two-
 ## Process termination
 
 Owners, frontends and routers register SIGTERM before store initialization or connection bootstrap. They check for pending shutdown before announcing service. Tonic sends GOAWAY and waits up to 30 seconds for existing RPCs. A drain timeout returns an error. Commit failure handling stays active during drain. Tokio signal support adds the locked signal-hook-registry dependency and avoids application signal handlers in unsafe code.
+
+On Linux, [`local-cluster`](LOCAL_CLUSTER.md) supervises one router and
+the original three owners under a leased root. The default three-ack
+mode stops the group on an unexpected managed exit. After readiness in
+opt-in two-ack mode, the same router and two surviving owners can serve
+while one managed owner is offline. Degraded CAS acknowledgements
+require durable repair debt.
+
+The launcher retains descriptors for the original owner directory,
+segment and index, and records its committed member ID. A replacement
+rechecks those file identities. It verifies the open segment descriptor
+before locking it and opens the pinned index through `/proc/self/fd`.
+Strict startup checks the member ID before serving on the original
+address. A failed attempt defers another check for 60 seconds, with at
+most one replacement start per owner in that window.
+
+The launcher monitors the root name against the leased inode, including
+while a replacement waits for readiness. Root identity loss cancels the
+replacement and stops the group. Router loss, startup failure and two
+simultaneously offline managed owners also stop it. SIGINT or SIGTERM
+can cancel startup or replacement. Cleanup retains and reaps a child
+that has yet to announce readiness. Appended owners remain externally
+managed. Cold reopen requires all committed owner identities to
+respond, including in two-ack mode.
 
 ## Scan-resistant RAM admission
 

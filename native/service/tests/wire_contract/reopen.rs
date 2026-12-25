@@ -7,6 +7,8 @@ use tokio_stream::wrappers::ReceiverStream;
 mod dashboard;
 #[path = "../frontend_contract/frames.rs"]
 mod http2_frames;
+#[path = "mixed_upload_outcomes.rs"]
+mod mixed_upload_outcomes;
 #[path = "uploads.rs"]
 mod uploads;
 

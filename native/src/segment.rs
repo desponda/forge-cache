@@ -41,6 +41,20 @@ impl Segment {
         Self::acquire(file, path, max_bytes)
     }
 
+    /// Reopen only the original file still pinned by the caller. Check the
+    /// opened descriptor before taking the lock or syncing its contents.
+    #[cfg(target_os = "linux")]
+    pub fn open_pinned(path: &Path, max_bytes: u64, pin: &File) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let expected = pin.metadata()?;
+        let opened = file.metadata()?;
+        if (opened.dev(), opened.ino()) != (expected.dev(), expected.ino()) {
+            return Err(Error::other("payload file identity changed"));
+        }
+        Self::acquire(file, path, max_bytes)
+    }
+
     fn acquire(file: File, path: &Path, max_bytes: u64) -> io::Result<Self> {
         // Another opener can append and close between create_new and try_lock.
         // Even the creator must recover the actual end under the lock.

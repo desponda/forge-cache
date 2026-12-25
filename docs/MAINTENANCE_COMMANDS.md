@@ -1,6 +1,6 @@
 # Native maintenance command contract
 
-These local commands use the Rust service binary from the same checkout. Keep the action directory and owner directories in membership order. Stop the router and every owner for offline maintenance, offline growth, replacement or reclaim. For [live expansion](LIVE_GROWTH.md), keep the authority and all owners running. Use the committed generation when requesting an append. Use `cluster-current` to reopen the committed layout on subsequent starts. Keep loopback endpoints trusted and use synthetic disposable data for the contract checks.
+These local commands use the Rust service binary from the same checkout. Keep the action directory and owner directories in membership order. Stop the router and every owner for offline maintenance, offline growth, replacement or reclaim. For [live expansion](LIVE_GROWTH.md), keep the authority and all owners running. Use the committed generation when requesting an append. Use `cluster-current` to reopen an independently managed authority. On Linux, see the [foreground launcher guide](LOCAL_CLUSTER.md) for strict startup, restarting the same cluster and live growth with external owners. Keep loopback endpoints trusted and use synthetic disposable data for the contract checks.
 
 ## Command examples
 
@@ -10,6 +10,7 @@ service=native/service/target/release/forge-service
 "$service" inspect-cluster "$ACTION_DIR"
 "$service" repair-status "$ACTION_DIR"
 "$service" cluster-current "$ACTION_DIR" "$PORT"
+"$service" local-cluster "$DIR" "$PORT" "$OWNER_PORT1" "$OWNER_PORT2" "$OWNER_PORT3"
 "$service" quorum-init "$CONFIG" "$E1,$E2,$E3" "$P1,$P2,$P3"
 "$service" quorum-router "$CONFIG" "$PORT"
 "$service" grow-live "$ACTION_DIR" "$GENERATION" 2 "$P1,$P2,$P3"
@@ -97,6 +98,7 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "quorum-grow", "usage": "quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3", "prefix": ["quorum-grow"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "test/guest/quorum-growth/run.sh", "text": "quorum-grow \"$config\" 1 1 \"$target_triple\"" }] },
     { "id": "quorum-abort", "usage": "quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION", "prefix": ["quorum-abort"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "test/guest/quorum-growth/abort.sh", "text": "quorum-abort \"$config\" 1 1 \"$target_triple\"" }] },
     { "id": "quorum-resume", "usage": "quorum-resume CONFIG GENERATION WEIGHT P1,P2,P3 WORKER_REVISION", "prefix": ["quorum-resume"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "test/guest/quorum-growth/run.sh", "text": "quorum-resume \"$config\" 1 1 \"$target_triple\" \"$first_worker\"" }] },
+    { "id": "local-cluster", "usage": "local-cluster DIR PORT OWNER_PORT1 OWNER_PORT2 OWNER_PORT3", "prefix": ["local-cluster"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "native/service/tests/local_cluster.rs", "text": ".arg(\"local-cluster\")" }] },
     { "id": "cluster-current", "usage": "cluster-current ACTION_DIR PORT", "prefix": ["cluster-current"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/strict_reopen.rs", "text": "cluster-current" }] },
     { "id": "grow-live", "usage": "grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3", "prefix": ["grow-live"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/live_growth.rs", "text": "grow-live" }] },
     { "id": "growth", "usage": "grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3", "prefix": ["grow"], "aliases": ["finish-growth"], "minArgs": 10, "maxArgs": null, "evidence": [{ "file": "native/service/tests/cluster_contract/growth.rs", "text": "let operation = if prefilled { \"finish-growth\" } else { \"grow\" };" }] },
@@ -124,4 +126,4 @@ Run the static checks from the repository root on macOS or Linux with the locked
 cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-features --example repo-checks
 ```
 
-It checks active operator guides, including the [live growth and restart examples](LIVE_GROWTH.md). The inventory defines valid command forms, aliases, and modes. Historical verification transcripts and decision records are excluded. The checker includes offline fault cases for stale forms, missing or extra arguments, broken local paths, and accepted placeholders.
+It checks active operator guides, including the [live growth](LIVE_GROWTH.md) and [supervised launch and restart examples](LOCAL_CLUSTER.md). The inventory defines valid command forms, aliases, and modes. Historical verification transcripts and decision records are excluded. The checker includes offline fault cases for stale forms, missing or extra arguments, broken local paths, and accepted placeholders.

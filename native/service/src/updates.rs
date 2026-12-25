@@ -1,23 +1,72 @@
 use crate::metrics::Uploads;
 use crate::{BATCH, Backend, storage_error};
+use forge_service::store::BatchInput;
 use std::collections::VecDeque;
 use std::io;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Instant;
 use tokio::sync::oneshot;
 use tonic::Status;
 
-type Item = ([u8; 32], Vec<u8>);
 type Reply = Result<Vec<io::Result<()>>, Status>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Batch,
+    Stream,
+    StreamFallback,
+}
+
 struct Job {
+    kind: Kind,
     enqueued: Option<Instant>,
-    items: Vec<Item>,
+    items: Vec<BatchInput>,
     cancel: oneshot::Sender<()>,
     notify: oneshot::Sender<Reply>,
 }
 
+impl Job {
+    fn finish(self, reply: Reply) {
+        // A woken caller can immediately return both its worker and transfer
+        // permits. Release the input they cover before publishing the reply.
+        drop(self.items);
+        drop(self.cancel);
+        let _ = self.notify.send(reply);
+    }
+}
+
 #[derive(Default)]
-pub(crate) struct Queue(Mutex<VecDeque<Job>>, Option<Arc<Uploads>>);
+struct Pending {
+    jobs: VecDeque<Job>,
+    draining: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Queue {
+    pending: Mutex<Pending>,
+    changed: Condvar,
+    metrics: Option<Arc<Uploads>>,
+    #[cfg(test)]
+    groups: std::sync::atomic::AtomicUsize,
+}
+
+// Give the next FIFO prefix a dispatcher even if the previous writer
+// panicked. A poisoned store will then reject all remaining work.
+struct Turn<'a>(&'a Queue);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.0.pending.lock().unwrap_or_else(|err| {
+            // No caller can drain a poisoned queue. Disconnect every
+            // unscheduled reply and release its input buffer now.
+            let mut state = err.into_inner();
+            state.jobs.clear();
+            state
+        });
+        pending.draining = false;
+        drop(pending);
+        self.0.changed.notify_all();
+    }
+}
 
 fn cancelled() -> Status {
     Status::cancelled("client disconnected")
@@ -26,9 +75,9 @@ fn unavailable() -> Status {
     Status::internal("store unavailable")
 }
 
-fn write(db: &mut Backend, items: &[([u8; 32], &[u8])]) -> Reply {
-    let outcomes = db.put_batch(items).map_err(storage_error)?;
-    if outcomes.len() != items.len() {
+fn check_reply(result: io::Result<Vec<io::Result<()>>>, count: usize) -> Reply {
+    let outcomes = result.map_err(storage_error)?;
+    if outcomes.len() != count {
         return Err(Status::internal("incomplete batch result"));
     }
     Ok(outcomes)
@@ -36,17 +85,40 @@ fn write(db: &mut Backend, items: &[([u8; 32], &[u8])]) -> Reply {
 
 impl Queue {
     pub fn observed(metrics: Arc<Uploads>) -> Self {
-        Self(Mutex::default(), Some(metrics))
+        Self {
+            metrics: Some(metrics),
+            ..Self::default()
+        }
+    }
+
+    fn flush<'a>(
+        &self,
+        db: &mut Backend,
+        inputs: impl Iterator<Item = &'a BatchInput>,
+        jobs: &[Job],
+    ) -> Reply {
+        if let Backend::Standard(store) = db {
+            let inputs: Vec<_> = inputs.collect();
+            self.observe_flush(jobs, inputs.len(), || store.put_batch_inputs(&inputs))
+        } else {
+            let parts: Vec<_> = inputs.map(BatchInput::as_pair).collect();
+            self.observe_flush(jobs, parts.len(), || db.put_batch(&parts))
+        }
     }
 
     // One duration per storage flush, one wait per participating queued
     // RPC. A direct call never enters the FIFO and has no queue wait.
-    fn flush(&self, db: &mut Backend, items: &[([u8; 32], &[u8])], jobs: &[Job]) -> Reply {
-        let Some(metrics) = &self.1 else {
-            return write(db, items);
+    fn observe_flush(
+        &self,
+        jobs: &[Job],
+        count: usize,
+        write: impl FnOnce() -> io::Result<Vec<io::Result<()>>>,
+    ) -> Reply {
+        let Some(metrics) = &self.metrics else {
+            return check_reply(write(), count);
         };
         let start = Instant::now();
-        let result = write(db, items);
+        let result = check_reply(write(), count);
         let service = start.elapsed().as_nanos() as u64;
         let wait = jobs
             .iter()
@@ -61,70 +133,117 @@ impl Queue {
     pub fn submit(
         &self,
         store: &RwLock<Backend>,
-        items: Vec<Item>,
+        items: Vec<BatchInput>,
         cancel: oneshot::Sender<()>,
     ) -> Reply {
-        let mut queue = self.0.lock().map_err(|_| unavailable())?;
-        if queue.is_empty()
+        self.submit_job(store, items, cancel, Kind::Batch)
+    }
+
+    pub(crate) fn submit_stream(
+        &self,
+        store: &RwLock<Backend>,
+        item: BatchInput,
+        cancel: oneshot::Sender<()>,
+    ) -> Result<(), Status> {
+        let mut outcomes = self.submit_job(store, vec![item], cancel, Kind::Stream)?;
+        outcomes
+            .pop()
+            .ok_or_else(unavailable)?
+            .map_err(storage_error)
+    }
+
+    fn submit_job(
+        &self,
+        store: &RwLock<Backend>,
+        items: Vec<BatchInput>,
+        cancel: oneshot::Sender<()>,
+        kind: Kind,
+    ) -> Reply {
+        let mut pending = self.pending.lock().map_err(|_| unavailable())?;
+        if pending.jobs.is_empty()
             && let Ok(mut db) = store.try_write()
         {
-            drop(queue);
+            drop(pending);
             if cancel.is_closed() {
                 return Err(cancelled());
             }
-            let parts: Vec<_> = items
-                .iter()
-                .map(|(key, data)| (*key, data.as_slice()))
-                .collect();
-            return self.flush(&mut db, &parts, &[]);
+            if kind == Kind::Stream {
+                return Self::one_stream(&mut db, &items);
+            }
+            return self.flush(&mut db, items.iter(), &[]);
         }
         let (notify, mut answer) = oneshot::channel();
-        queue.push_back(Job {
-            enqueued: self.1.as_ref().map(|_| Instant::now()),
+        pending.jobs.push_back(Job {
+            kind,
+            enqueued: self.metrics.as_ref().map(|_| Instant::now()),
             items,
             cancel,
             notify,
         });
-        drop(queue);
+        drop(pending);
         self.wait(store, &mut answer)
     }
 
-    // Each blocking caller may drain the oldest FIFO prefix. Deliver replies
-    // under the writer lock so a missing reply always implies a queued job.
+    // Only one blocking caller competes for the writer on the queue's behalf.
+    // Peers can collect a completed reply without ever waiting for an
+    // unrelated writer. The same mutex protects election and sleep, so a
+    // dispatcher cannot relinquish its turn between a check and a wait.
     fn wait(&self, store: &RwLock<Backend>, answer: &mut oneshot::Receiver<Reply>) -> Reply {
         loop {
+            let _turn = {
+                let mut state = self.pending.lock();
+                loop {
+                    // Even a poisoned queue cannot revoke a receipt already
+                    // delivered by a previous turn.
+                    match answer.try_recv() {
+                        Ok(reply) => return reply,
+                        Err(oneshot::error::TryRecvError::Closed) => return Err(unavailable()),
+                        Err(oneshot::error::TryRecvError::Empty) => {}
+                    }
+                    let mut pending = state.map_err(|_| unavailable())?;
+                    if !pending.draining {
+                        pending.draining = true;
+                        break Turn(self);
+                    }
+                    #[cfg(test)]
+                    fallback_commit_replies::before_follower_wait();
+                    state = self.changed.wait(pending);
+                }
+            };
             let Ok(mut db) = store.write() else {
-                self.0.lock().map_err(|_| unavailable())?.clear();
+                self.pending.lock().map_err(|_| unavailable())?.jobs.clear();
                 return Err(unavailable());
             };
-            match answer.try_recv() {
-                Ok(reply) => return reply,
-                Err(oneshot::error::TryRecvError::Closed) => return Err(unavailable()),
-                Err(oneshot::error::TryRecvError::Empty) => {}
-            }
-            let mut queue = self.0.lock().map_err(|_| unavailable())?;
+            let mut pending = self.pending.lock().map_err(|_| unavailable())?;
+            let queue = &mut pending.jobs;
             let first = queue.pop_front().ok_or_else(unavailable)?;
             let mut jobs = vec![first];
-            if let [(_, bytes)] = jobs[0].items.as_slice() {
+            if jobs[0].kind != Kind::StreamFallback
+                && let [input] = jobs[0].items.as_slice()
+            {
                 // A client batch remains indivisible. Only limit optional
                 // grouping of independent calls, never the first request.
                 let budget = match &*db {
                     Backend::Standard(_) => BATCH,
                     Backend::Retaining(db, _) => BATCH.min(db.grouping_budget()),
                 };
-                let mut remaining = (budget as usize).saturating_sub(bytes.len());
+                let mut remaining = (budget as usize).saturating_sub(input.as_pair().1.len());
                 while let Some(job) = queue.front() {
-                    let [(_, data)] = job.items.as_slice() else {
-                        break;
-                    };
-                    if data.len() > remaining {
+                    if job.kind != jobs[0].kind {
                         break;
                     }
-                    remaining -= data.len();
+                    let [input] = job.items.as_slice() else {
+                        break;
+                    };
+                    let len = input.as_pair().1.len();
+                    if len > remaining {
+                        break;
+                    }
+                    remaining -= len;
                     jobs.push(queue.pop_front().unwrap());
                 }
             }
-            drop(queue);
+            drop(pending);
             self.dispatch(&mut db, jobs);
             if let Ok(reply) = answer.try_recv() {
                 return reply;
@@ -132,31 +251,98 @@ impl Queue {
         }
     }
 
+    #[cfg(test)]
+    fn stream_groups(&self) -> usize {
+        self.groups.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn one_stream(db: &mut Backend, inputs: &[BatchInput]) -> Reply {
+        let (Backend::Standard(owner), [input]) = (db, inputs) else {
+            return Err(unavailable());
+        };
+        #[cfg(test)]
+        fallback_commit_replies::before_singleton(input);
+        Ok(vec![owner.put_input(input)])
+    }
+
+    // Buffering, admission and permits stay per call. Group only streams
+    // already waiting behind another writer, never a batch and a stream.
+    fn streams(&self, db: &mut Backend, jobs: Vec<Job>) {
+        let result = match db {
+            Backend::Standard(owner) if jobs.len() > 1 => {
+                let items = jobs.iter().map(|job| &job.items[0]).collect::<Vec<_>>();
+                owner.try_group_fresh(&items)
+            }
+            _ => Ok(None),
+        };
+        let reply = match result {
+            Ok(None) => {
+                // A fallback has independent commit points. Return the
+                // unstarted suffix to the front before doing any I/O so
+                // each turn can release its caller at its own commit.
+                // Keep singleton mode even if cancellation or later
+                // arrivals would make the new prefix eligible to group.
+                let mut jobs = jobs.into_iter();
+                let job = jobs.next().expect("nonempty stream prefix");
+                if !jobs.as_slice().is_empty() {
+                    let Ok(mut pending) = self.pending.lock() else {
+                        return;
+                    };
+                    for mut request in jobs.rev() {
+                        request.kind = Kind::StreamFallback;
+                        pending.jobs.push_front(request);
+                    }
+                }
+                let result = if job.cancel.is_closed() {
+                    Err(cancelled())
+                } else {
+                    Self::one_stream(db, &job.items)
+                };
+                job.finish(result);
+                return;
+            }
+            Ok(Some(values)) => {
+                #[cfg(test)]
+                self.groups
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                check_reply(Ok(values), jobs.len())
+            }
+            Err(error) => Err(storage_error(error)),
+        };
+        Self::deliver(jobs, reply);
+    }
+
     fn dispatch(&self, db: &mut Backend, jobs: Vec<Job>) {
         let jobs: Vec<_> = jobs
             .into_iter()
             .filter_map(|job| {
                 if job.cancel.is_closed() {
-                    let _ = job.notify.send(Err(cancelled()));
+                    job.finish(Err(cancelled()));
                     None
                 } else {
                     Some(job)
                 }
             })
             .collect();
-        if !jobs.is_empty() {
-            let parts: Vec<_> = jobs
-                .iter()
-                .flat_map(|job| job.items.iter().map(|(key, data)| (*key, data.as_slice())))
-                .collect();
-            let mut results = self.flush(db, &parts, &jobs).map(Vec::into_iter);
-            for job in jobs {
-                let reply = match &mut results {
-                    Ok(values) => Ok(values.by_ref().take(job.items.len()).collect()),
-                    Err(status) => Err(status.clone()),
-                };
-                let _ = job.notify.send(reply);
-            }
+        let Some(first) = jobs.first() else {
+            return;
+        };
+        if first.kind != Kind::Batch {
+            return self.streams(db, jobs);
+        }
+        let inputs = jobs.iter().flat_map(|job| &job.items);
+        let result = self.flush(db, inputs, &jobs);
+        Self::deliver(jobs, result);
+    }
+
+    fn deliver(jobs: Vec<Job>, result: Reply) {
+        let mut results = result.map(Vec::into_iter);
+        for job in jobs {
+            let reply = match &mut results {
+                Ok(values) => Ok(values.by_ref().take(job.items.len()).collect()),
+                Err(status) => Err(status.clone()),
+            };
+            job.finish(reply);
         }
     }
 }
@@ -168,8 +354,45 @@ mod tests {
     use sha2::{Digest, Sha256};
     use tonic::Code;
 
+    type Item = ([u8; 32], Vec<u8>);
+
+    fn raw((key, data): Item) -> BatchInput {
+        BatchInput::new(key, data)
+    }
+
     fn item(n: u8) -> Item {
         (Sha256::digest([n]).into(), vec![n])
+    }
+
+    #[test]
+    fn release_queued_input_before_waking_the_completed_caller() {
+        use std::task::{Context, Wake, Waker};
+
+        // Job owns its input before the cancellation sender. Observe that
+        // sender's destruction synchronously at the first possible wakeup.
+        struct Observer(Mutex<oneshot::Receiver<()>>);
+        impl Wake for Observer {
+            fn wake(self: Arc<Self>) {
+                assert_eq!(
+                    self.0.lock().unwrap().try_recv(),
+                    Err(oneshot::error::TryRecvError::Closed),
+                    "the caller could release its permit before the job was dropped"
+                );
+            }
+        }
+
+        let queue = Queue::default();
+        let (alive, mut answer) = enqueue(&queue, vec![item(1)]);
+        let waker = Waker::from(Arc::new(Observer(Mutex::new(alive))));
+        let mut context = Context::from_waker(&waker);
+        assert!(
+            std::pin::Pin::new(&mut answer)
+                .poll(&mut context)
+                .is_pending()
+        );
+        let job = queue.pending.lock().unwrap().jobs.pop_front().unwrap();
+        Queue::deliver(vec![job], Ok(vec![Ok(())]));
+        assert!(answer.try_recv().unwrap().unwrap()[0].is_ok());
     }
 
     fn enqueue(
@@ -178,9 +401,10 @@ mod tests {
     ) -> (oneshot::Receiver<()>, oneshot::Receiver<Reply>) {
         let (cancel, alive) = oneshot::channel();
         let (notify, answer) = oneshot::channel();
-        queue.0.lock().unwrap().push_back(Job {
-            enqueued: queue.1.as_ref().map(|_| Instant::now()),
-            items,
+        queue.pending.lock().unwrap().jobs.push_back(Job {
+            kind: Kind::Batch,
+            enqueued: queue.metrics.as_ref().map(|_| Instant::now()),
+            items: items.into_iter().map(raw).collect(),
             cancel,
             notify,
         });
@@ -226,7 +450,7 @@ mod tests {
         let (_c, mut c) = enqueue(&q, vec![item(2), item(3)]);
         let (cancel, _guard) = oneshot::channel();
         assert_eq!(
-            q.submit(&db, vec![item(4)], cancel).unwrap()[0]
+            q.submit(&db, vec![raw(item(4))], cancel).unwrap()[0]
                 .as_ref()
                 .unwrap_err()
                 .kind(),
@@ -278,10 +502,12 @@ mod tests {
         assert_eq!(q.wait(&db, &mut a).unwrap_err().code(), Code::Internal);
         let (cancel, _guard) = oneshot::channel();
         assert_eq!(
-            q.submit(&db, vec![item(2)], cancel).unwrap_err().code(),
+            q.submit(&db, vec![raw(item(2))], cancel)
+                .unwrap_err()
+                .code(),
             Code::Internal
         );
-        assert!(q.0.lock().unwrap().is_empty());
+        assert!(q.pending.lock().unwrap().jobs.is_empty());
     }
 
     #[test]
@@ -296,11 +522,13 @@ mod tests {
                 let (db, q) = (&db, &q);
                 scope.spawn(move || {
                     let (cancel, _guard) = oneshot::channel();
-                    assert!(q.submit(db, vec![item(n)], cancel).unwrap()[0].is_ok());
+                    let mut input = raw(item(n));
+                    input.prevalidate();
+                    assert!(q.submit(db, vec![input], cancel).unwrap()[0].is_ok());
                 });
             }
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while q.0.lock().unwrap().len() != 8 {
+            while q.pending.lock().unwrap().jobs.len() != 8 {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "callers failed to queue"
@@ -354,7 +582,7 @@ mod tests {
         let (_c, mut third) = enqueue(&q, vec![block(4)]);
         // Exercise dispatch with the original combined group even though
         // the scheduler now separates these requests on a full store.
-        let jobs = q.0.lock().unwrap().drain(..).collect();
+        let jobs = q.pending.lock().unwrap().jobs.drain(..).collect();
         q.dispatch(&mut db.write().unwrap(), jobs);
         assert!(q.wait(&db, &mut first).unwrap()[0].is_ok());
         assert_eq!(
@@ -393,7 +621,7 @@ mod tests {
         assert!(q.wait(&db, &mut first).unwrap()[0].is_ok());
         // No second caller drove the queue. Both replies must already be available.
         assert!(second.try_recv().unwrap().unwrap()[0].is_ok());
-        assert!(q.0.lock().unwrap().is_empty());
+        assert!(q.pending.lock().unwrap().jobs.is_empty());
     }
 
     #[test]
@@ -418,7 +646,7 @@ mod tests {
         let (_c, mut third) = enqueue(&q, vec![item(3)]);
         assert!(q.wait(&db, &mut first).unwrap()[0].is_ok());
         assert!(second.try_recv().unwrap().unwrap()[0].is_ok());
-        assert_eq!(q.0.lock().unwrap().len(), 1);
+        assert_eq!(q.pending.lock().unwrap().jobs.len(), 1);
         assert!(q.wait(&db, &mut third).unwrap()[0].is_ok());
     }
 
@@ -469,7 +697,7 @@ mod tests {
                 let result = q.wait(&db, answer).unwrap();
                 assert_eq!(result.len(), 1);
                 assert!(result[0].is_ok());
-                assert_eq!(q.0.lock().unwrap().len(), 3 - i);
+                assert_eq!(q.pending.lock().unwrap().jobs.len(), 3 - i);
             }
             assert_eq!(
                 q.wait(&db, &mut dropped).unwrap_err().code(),
@@ -523,4 +751,15 @@ mod tests {
 }
 
 #[cfg(test)]
+mod dispatch_wake_oracle;
+#[cfg(test)]
+mod fallback_commit_replies;
+#[cfg(test)]
 mod first_wave;
+
+#[cfg(test)]
+mod stream_group_tests;
+#[cfg(test)]
+mod stream_isolation;
+#[cfg(test)]
+mod unwind;
