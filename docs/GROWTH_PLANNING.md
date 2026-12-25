@@ -37,9 +37,9 @@ Use the locked dependencies already cached locally.
 
 ```sh
 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
-  --bin forge-service frontend::cluster::estimate::tests
-cargo build --offline --locked --manifest-path native/service/Cargo.toml
-node scripts/native-estimate.mjs native/service/target/debug/forge-service
+  --bin=forge-service frontend::cluster::estimate::tests
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test owner_capacity live_union_estimate_matches_stopped_growth_and_historical_paging
 ```
 
-The Rust tests pin the ordinary JSON report and cover ordered source breakdowns, unequal row and byte fractions, empty samples, cursor continuation, overflow refusal and the full-page replica limit. The existing wire fixture compares the ordinary estimate with an independent digest ledger and stopped growth.
+The Rust tests pin the ordinary JSON report and cover ordered source breakdowns, unequal row and byte fractions, empty samples, cursor continuation, overflow refusal and the full-page replica limit. The [Rust wire fixture](OWNER_CAPACITY_TESTS.md) compares the ordinary estimate with an independent digest ledger and stopped growth.
