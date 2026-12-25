@@ -1,5 +1,5 @@
 use super::*;
-use crate::bytestream::FRAME;
+use crate::bytestream::{FRAME, transfer};
 use crate::frontend::cluster::connect_owner;
 use crate::wire::google::bytestream::{
     QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse, WriteRequest,
@@ -77,6 +77,51 @@ async fn cancelling_a_saturated_wait_does_not_claim_the_spare_slot() {
     assert_eq!(slots.available_permits(), 1);
 }
 
+#[tokio::test]
+async fn paced_copy_admission_yields_to_an_already_queued_foreground_transfer() {
+    let slots = Arc::new(Semaphore::new(4));
+    let waiters = Semaphore::new(16);
+    let mut foreground: Vec<_> = (0..4)
+        .map(|_| slots.clone().try_acquire_owned().unwrap())
+        .collect();
+    let mut queued = std::pin::pin!(transfer(&slots, &waiters));
+    tokio::select! {
+        biased;
+        result = &mut queued => panic!("foreground transfer bypassed saturation: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    assert_eq!(waiters.available_permits(), 15);
+
+    let mut pacer = pacing::Pacer::new();
+    let mut copy = std::pin::pin!(pacer.admit(0, reserve(&slots)));
+    tokio::select! {
+        biased;
+        result = &mut copy => panic!("paced copy bypassed saturation: {result:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    assert_eq!(waiters.available_permits(), 15);
+
+    drop(foreground.pop().unwrap());
+    let queued = tokio::select! {
+        biased;
+        result = &mut copy => panic!("paced copy overtook queued foreground transfer: {result:?}"),
+        result = &mut queued => result.unwrap(),
+    };
+    assert_eq!(waiters.available_permits(), 16);
+    assert_eq!(slots.available_permits(), 0);
+
+    // With two foreground transfers still active, the copy can take one
+    // slot and leave the other available to the next foreground request.
+    drop(foreground.pop().unwrap());
+    drop(foreground.pop().unwrap());
+    let copy = timeout(LIMIT, &mut copy).await.unwrap().unwrap();
+    assert_eq!(slots.available_permits(), 1);
+    let next = transfer(&slots, &waiters).await.unwrap();
+    assert_eq!(slots.available_permits(), 0);
+    drop((copy, next, queued, foreground));
+    assert_eq!(slots.available_permits(), 4);
+}
+
 #[derive(Default)]
 struct Peer {
     delay: Duration,
@@ -85,6 +130,7 @@ struct Peer {
     reads: AtomicUsize,
     writes: AtomicUsize,
     first_read: Option<Semaphore>,
+    first_write: Option<Semaphore>,
     write: Option<Semaphore>,
 }
 
@@ -124,7 +170,14 @@ impl ByteStream for Arc<Peer> {
         &self,
         request: Request<Streaming<WriteRequest>>,
     ) -> std::result::Result<Response<WriteResponse>, Status> {
-        self.writes.fetch_add(1, Relaxed);
+        if self.writes.fetch_add(1, Relaxed) == 0
+            && let Some(gate) = &self.first_write
+        {
+            let _permit = gate
+                .acquire()
+                .await
+                .map_err(|_| Status::aborted("fixture stopped the first write"))?;
+        }
         if let Some(gate) = &self.write {
             let _permit = gate.acquire().await.unwrap();
         }
@@ -303,6 +356,52 @@ async fn corrupt_readback_fails_and_retry_counts_only_absent_replicas() {
     assert_eq!(fixture.writes(), [1; 3]);
     assert_eq!(fixture.copy(true).await.unwrap(), 0);
     assert_eq!(fixture.writes(), [1; 3]);
+}
+
+#[tokio::test]
+async fn a_destination_timeout_preserves_the_completed_sibling_for_retry() {
+    let fixture = Fixture::new([
+        Peer {
+            first_write: Some(Semaphore::new(0)),
+            ..Peer::default()
+        },
+        Peer::default(),
+        Peer::default(),
+    ])
+    .await;
+    let observe = async {
+        until(|| fixture.writes() == [1, 1, 0] && fixture.reads() == [1, 2, 1]).await;
+        let uploads = &fixture.source[0].upload_bodies;
+        let _foreground = uploads.clone().try_acquire_many_owned(2).unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        timeout(Duration::from_secs(10), fixture.copy(true)),
+        observe
+    );
+    assert_eq!(result.unwrap().unwrap_err().code(), Code::DeadlineExceeded);
+    assert_eq!(fixture.writes(), [1, 1, 0]);
+    assert_eq!(
+        fixture
+            .peers
+            .each_ref()
+            .map(|peer| peer.present.load(Relaxed)),
+        [false, true, false]
+    );
+    assert_eq!(fixture.source[0].transfers.available_permits(), 4);
+
+    // A handler that survived the client-side timeout must exit without
+    // writing. Later calls to the same destination are free to proceed.
+    fixture.peers[0].first_write.as_ref().unwrap().close();
+    assert_eq!(
+        timeout(LIMIT, fixture.copy(true)).await.unwrap().unwrap(),
+        2
+    );
+    assert_eq!(fixture.writes(), [2, 1, 1]);
+    assert_eq!(
+        timeout(LIMIT, fixture.copy(true)).await.unwrap().unwrap(),
+        0
+    );
+    assert_eq!(fixture.writes(), [2, 1, 1]);
 }
 
 #[tokio::test]
