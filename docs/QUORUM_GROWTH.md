@@ -403,3 +403,34 @@ network loss across physical hosts.
 
 Sustained growth under contention, independent host loss, storage costs,
 and recovery at scale remain open [production gates](PRODUCTION.md).
+
+### Pending destination and voter loss
+
+The [single-guest drill](QUORUM_DRILL.md#pending-destination-loss-and-retry)
+verified 21 source copies after reopening the original owner stores and
+21 destination copies after retry. The later
+[pending-loss drill](../test/guest/quorum-growth/vm/OUTAGE.md#pending-destination-loss-during-prepare)
+ran each order on a separate set of ten persistent Linux ARM64 guests.
+All guests shared one physical host.
+
+In each trial the sixth owner and third voter stopped while the prepare
+had no worker claim. With both services down, the first moving upload
+aborted the prepare and completed on generation 1. Both routers were
+then killed and reopened, and the three original owners served 21 exact
+source copies. Owner 6 rejoined on its original volume. The append retry
+activated generation 2 while the third voter was still down.
+
+| First acknowledged upload | CONFIG revisions, prepared → aborted → committed | Source copies after router restart | Destination copies after retry | Destination copies after cold reopen |
+| --- | --- | ---: | ---: | ---: |
+| BatchUpdateBlobs, ID 256 | 5 → 6 → 15 | 21 | 21 | 21 |
+| ByteStream, ID 257 | 5 → 6 → 15 | 21 | 21 | 21 |
+
+Each cold audit matched the committed CONFIG, bootstrap and ordered owner
+pins. Across both reopened routers, the audit verified 14 exact object
+reads, 14 completed upload-status replies and two seed action reads.
+All three voters returned, and the catalog had zero outstanding repair
+tickets.
+The [capture audit](../test/guest/quorum-growth/vm/OUTAGE.md#audit-the-capture)
+binds these results to 20 distinct boots and nine matching owner and voter
+volume receipts per order. The trial used orderly shutdown before cold boot.
+An independent-host outage during sustained foreground writes remains open.

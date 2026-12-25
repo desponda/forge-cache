@@ -25,9 +25,16 @@ In two [interrupted append trials](QUORUM_DRILL.md#pending-destination-loss-and-
 a moving batch or stream upload restored the original route when a
 pending owner stopped. Each run verified 21 original copies after
 reopening the original stores and 21 destination copies after a live
-retry. Each used one guest on one host. Next interrupt a busy append
-across independent hosts, measuring refused writes, latency, orphan
-space, repair traffic and the time to restore full coverage.
+retry. Each used one guest on one host.
+
+In two [cold reboot trials](QUORUM_GROWTH.md#pending-destination-and-voter-loss),
+one pending destination owner and one catalog voter were down together
+when the first BatchUpdateBlobs or ByteStream write triggered the abort.
+Both trials used ten persistent guests on one physical host. After the
+append retry and an orderly cold boot, each verified seven objects on all
+21 assigned copies and the seed action through both reopened routers.
+Next repeat the outage across independent hosts under sustained writes
+and measure foreground refusals and p99 latency through recovery.
 
 In three [paired growth trials](../test/guest/quorum-growth/vm/TRAFFIC.md#measured-transfer-cost)
 the copy worker used owner-local verification. Median control network traffic
