@@ -101,6 +101,7 @@ async fn serve(listener: UnixListener, uid: u32, router: &Router) -> io::Error {
         };
         // The local identity handshake is independent of repair sampling.
         report["action_pin"] = json!(route.action_pin);
+        report["follower_pin"] = json!(route.follower_pin);
         let bytes = report.to_string();
         let _ = timeout(DEADLINE, stream.write_all(bytes.as_bytes())).await;
     }
@@ -196,7 +197,18 @@ async fn fetch_report(
 }
 
 pub(super) async fn confirm(root: &Path, expected: &str) -> Result<(), Box<dyn Error>> {
-    if envelope(root).await?["action_pin"].as_str() != Some(expected) {
+    confirm_route(root, expected, None).await
+}
+
+pub(super) async fn confirm_route(
+    root: &Path,
+    expected: &str,
+    follower: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
+    let observed = envelope(root).await?;
+    if observed["action_pin"].as_str() != Some(expected)
+        || follower.is_some() && observed["follower_pin"].as_str() != follower
+    {
         return Err("action authority differs from edge placement or port".into());
     }
     Ok(())

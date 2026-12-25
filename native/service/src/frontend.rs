@@ -22,6 +22,7 @@ use tonic::{Code, Request, Response, Status, transport::Channel};
 
 #[derive(Clone)]
 struct Frontend {
+    upstream_timeout: Duration,
     replica: Option<hyper::header::HeaderValue>,
     owner: Arc<owner::Owner>,
     unary: Arc<Semaphore>,
@@ -108,6 +109,7 @@ pub(super) async fn run(owner: u16, port: u16) -> Result<(), Box<dyn Error>> {
 impl Frontend {
     fn new(owner: Arc<owner::Owner>, share: bool) -> Self {
         Self {
+            upstream_timeout: OWNER_TIMEOUT,
             replica: None,
             owner,
             unary: Arc::new(Semaphore::new(4)),
@@ -210,10 +212,13 @@ const OWNER_TIMEOUT: Duration = Duration::from_secs(25);
 
 // The server enforces the caller's deadline. Avoid copying caller metadata
 // into a fresh owner request or exposing owner transport headers.
-async fn forward<T>(
-    call: impl Future<Output = Result<Response<T>, Status>>,
-) -> Result<Response<T>, Status> {
-    forward_until(call, tokio::time::Instant::now() + OWNER_TIMEOUT).await
+impl Frontend {
+    async fn forward<T>(
+        &self,
+        call: impl Future<Output = Result<Response<T>, Status>>,
+    ) -> Result<Response<T>, Status> {
+        forward_until(call, tokio::time::Instant::now() + self.upstream_timeout).await
+    }
 }
 
 async fn forward_until<T>(
@@ -242,7 +247,7 @@ impl Capabilities for Frontend {
         &self,
         request: Request<api::GetCapabilitiesRequest>,
     ) -> Result<Response<api::ServerCapabilities>, Status> {
-        forward(
+        self.forward(
             CapabilitiesClient::new(self.unary_channel()?)
                 .max_decoding_message_size(4096)
                 .get_capabilities(request.into_inner()),
@@ -257,7 +262,8 @@ impl ContentAddressableStorage for Frontend {
         &self,
         request: Request<api::FindMissingBlobsRequest>,
     ) -> Result<Response<api::FindMissingBlobsResponse>, Status> {
-        forward(self.cas()?.find_missing_blobs(request.into_inner())).await
+        self.forward(self.cas()?.find_missing_blobs(request.into_inner()))
+            .await
     }
 
     async fn batch_read_blobs(
@@ -271,7 +277,8 @@ impl ContentAddressableStorage for Frontend {
         &self,
         request: Request<api::BatchUpdateBlobsRequest>,
     ) -> Result<Response<api::BatchUpdateBlobsResponse>, Status> {
-        forward(self.cas()?.batch_update_blobs(request.into_inner())).await
+        self.forward(self.cas()?.batch_update_blobs(request.into_inner()))
+            .await
     }
 }
 
@@ -281,7 +288,7 @@ impl ActionCache for Frontend {
         &self,
         request: Request<api::GetActionResultRequest>,
     ) -> Result<Response<api::ActionResult>, Status> {
-        forward(
+        self.forward(
             ActionCacheClient::new(self.action_channel().await?)
                 .get_action_result(request.into_inner()),
         )
@@ -292,7 +299,7 @@ impl ActionCache for Frontend {
         &self,
         request: Request<api::UpdateActionResultRequest>,
     ) -> Result<Response<api::ActionResult>, Status> {
-        forward(
+        self.forward(
             ActionCacheClient::new(self.action_channel().await?)
                 .update_action_result(request.into_inner()),
         )

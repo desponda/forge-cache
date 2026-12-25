@@ -38,6 +38,7 @@ use api::content_addressable_storage_server::{
 use wire::build::bazel::{remote::execution::v2 as api, semver::SemVer};
 use wire::google::rpc;
 
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const BATCH: u64 = 3 * 1024 * 1024;
 const ITEMS: usize = 4096;
 
@@ -518,6 +519,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("repaired={count}");
             return Ok(());
         }
+        [_, cmd, dir, port, authority] if cmd == "cluster-live-edge" => {
+            return frontend::cluster::follow(dir, port.parse()?, authority.parse()?).await;
+        }
         [_, cmd, dir, port, authority] if cmd == "cluster-edge" => {
             return frontend::cluster::edge(dir, port.parse()?, authority.parse()?).await;
         }
@@ -575,7 +579,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
     let [_, dir, port] = args.as_slice() else {
-        return Err("usage: forge-service DIR PORT | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | cluster-current ACTION_DIR PORT | cluster-edge ACTION_DIR PORT AUTHORITY_PORT | inspect-cluster ACTION_DIR | cluster-health ACTION_DIR | repair-status ACTION_DIR | plan-growth ACTION_DIR WEIGHT | estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3 | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS... | reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
+        return Err("usage: forge-service DIR PORT | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | cluster-current ACTION_DIR PORT | cluster-edge ACTION_DIR PORT AUTHORITY_PORT | cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT | inspect-cluster ACTION_DIR | cluster-health ACTION_DIR | repair-status ACTION_DIR | plan-growth ACTION_DIR WEIGHT | estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3 | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS... | reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR".into());
     };
     serve_owner(dir, port, false).await
 }
@@ -767,7 +771,7 @@ where
         .initial_stream_window_size(128 * 1024)
         .initial_connection_window_size(1024 * 1024)
         .concurrency_limit_per_connection(8)
-        .timeout(Duration::from_secs(30))
+        .timeout(RPC_TIMEOUT)
         .add_service(
             wire::google::bytestream::byte_stream_server::ByteStreamServer::new(cache.clone()),
         )

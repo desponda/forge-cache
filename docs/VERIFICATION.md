@@ -708,8 +708,19 @@ On Linux run the focused recovery and wire tests from the repository root.
 ```sh
 cargo test --locked --manifest-path native/service/Cargo.toml --lib --bin forge-service \
   --test live_growth --test live_quorum --test strict_reopen --test membership_rollback \
-  --test authority_volume_recovery --test growth_dependencies
+  --test authority_volume_recovery --test growth_dependencies \
+  --test router_recovery --test frontend_ram_coalescing
 ```
+
+[Live edge fixtures](decisions/0016-live-edges.md) use real owner processes.
+They check two appends over an existing connection, an idle edge's concurrent
+first reads after authority loss, cancellation and a replacement edge during
+copy, a re-bound authority port, replaced directories, mixed policies and
+offline owner replacement with an upload in flight. The two-copy live
+edge test checks acknowledgements with one owner down, refusal with
+two down, and exact recovery on all owners after repair. The lease tests drive 24 concurrent readers
+past a waiting publisher. The [RAM restart tests](RAM_RESTART.md) check
+per-frontend read counts, cancellation and recovery across real restarts.
 
 [Operator steps](LIVE_GROWTH.md) and the [protocol decision](decisions/0015-live-growth.md)
 describe a live append with three required acknowledgements. The test

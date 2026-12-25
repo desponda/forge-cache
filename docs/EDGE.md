@@ -1,5 +1,47 @@
 # Local cluster edges
 
+## Live edges
+
+Use `forge-service cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT`
+for an independent read endpoint that can stay connected during
+[online expansion](LIVE_GROWTH.md). Run it on the same Linux host as
+the authority with the same user and action directory. Use an enrolled
+standard cluster. Set the same `FORGE_MIRROR_ACKS` value on both
+processes and leave `FORGE_EDGE_REPAIR` off. Give the authority a
+fixed port. Once it is listening, start each edge on a separate port.
+
+```sh
+"$service" cluster-live-edge "$ACTION_DIR" 9094 9092
+"$service" cluster-live-edge "$ACTION_DIR" 9095 9092
+```
+
+Point clients at either endpoint. Each edge reads immutable payloads
+directly while the placement is stable. It forwards writes, actions,
+presence and upload status to the authority. During a placement switch
+the authority can also handle reads. Plan for that temporary load.
+Existing clients can keep their connections across repeated appends.
+If an edge missed an append and its local confirmation is absent, it
+can hold a placement lease for a live check of up to two seconds.
+That can outlast the next append's one-second lock budget. Inspect
+the generation and retry after the check completes. Cold readers
+waiting for the same refresh can also time out and retry.
+The [handoff decision](decisions/0016-live-edges.md) explains the
+locks and the confirmation stored beside membership.
+
+If the authority stops, leave the edge running. It can still read
+confirmed immutable data. A missed update without a matching local
+confirmation, a busy placement, a new edge, and all delegated calls
+need the authority back on its original port. Restart edges after
+an offline rebuild or a change of acknowledgement policy. If the
+action directory or base placement changed, restore the intended
+namespace before reconnecting. To roll back, send clients to the
+authority and drain the edges.
+
+## Static edges
+
+The remaining instructions apply to static edges.
+
+
 `forge-service cluster-edge ACTION_DIR PORT AUTHORITY_PORT` adds a cache endpoint on the same Linux host as an enrolled cluster. Both listeners are on IPv4 loopback. The edge reads the committed placement and pins the owners in that generation. It holds a shared placement lock until exit and opens no action or payload store. CAS calls go directly to the selected owners. All ActionCache calls go to the original authority, pinned to the action directory and generation.
 
 ## Start and verify

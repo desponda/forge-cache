@@ -10,9 +10,12 @@ single process. Losing that process interrupts service until restart.
 
 - Use the same binary on the authority and owners. Keep the current
   acknowledgement policy and leave `FORGE_EDGE_REPAIR` unset. Send
-  requests to the authority directly or through ordinary frontends.
-  A static `cluster-edge` holds a shared placement lock. An attached
-  edge prevents live growth. Avoid starting these edges for this mode.
+  requests directly, through ordinary frontends, or through
+  [live edges](EDGE.md#live-edges) with the same acknowledgement policy.
+  A static `cluster-edge` holds a shared placement lock for its lifetime.
+  Move its clients to live edges or the authority and drain it before
+  growing. If a long read delays exclusive access, retry the command
+  after checking the committed generation.
 - Set `FORGE_PREFILL_SOURCE=1` on each standard owner at provisioning,
   including each new owner. It enables bounded pinned inventory reads.
   Older owners without this option need a rollout before the first

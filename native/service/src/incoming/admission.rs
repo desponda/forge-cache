@@ -16,6 +16,7 @@ const UPDATE_ACTION: &str = "/build.bazel.remote.execution.v2.ActionCache/Update
 #[derive(Clone)]
 pub(crate) struct AdmissionLayer {
     replica: Option<HeaderValue>,
+    follower_pin: Option<HeaderValue>,
     action_pin: Option<tokio::sync::watch::Sender<HeaderValue>>,
     unary: Arc<Semaphore>,
     reads: Arc<Semaphore>,
@@ -32,9 +33,15 @@ impl AdmissionLayer {
         Self {
             replica,
             action_pin: None,
+            follower_pin: None,
             unary: Arc::new(Semaphore::new(8)),
             reads: Arc::new(Semaphore::new(8)),
         }
+    }
+
+    pub(crate) fn with_follower_pin(mut self, pin: Option<HeaderValue>) -> Self {
+        self.follower_pin = pin;
+        self
     }
 
     pub(crate) fn replace_action_pin(&self, pin: HeaderValue) {
@@ -99,7 +106,9 @@ where
                 }
                 _ => replica,
             };
-            if Some(id) != expected || requested.next().is_some() {
+            if (Some(id) != expected && Some(id) != self.limits.follower_pin.as_ref())
+                || requested.next().is_some()
+            {
                 return Box::pin(async {
                     Ok(Status::unavailable(crate::incoming::WRONG_MEMBER).into_http())
                 });
@@ -208,6 +217,36 @@ mod tests {
         };
         assert_eq!(header("grpc-status"), expected_status, "{path} {pins:?}");
         assert_eq!(header(REPLICA), advertised, "{path} {pins:?}");
+    }
+
+    #[tokio::test]
+    async fn follower_routes_stay_bound_during_publication() {
+        let layer = AdmissionLayer::default()
+            .with_action_pin(Some(HeaderValue::from_static(ACTION_PIN)))
+            .with_follower_pin(Some(HeaderValue::from_static("follower")));
+        for path in [
+            GET_ACTION,
+            UPDATE_ACTION,
+            CAS,
+            CAPABILITIES,
+            "/google.bytestream.ByteStream/Write",
+        ] {
+            check(&layer, path, &["follower"], None, None).await;
+            check(&layer, path, &["follower", "follower"], Some("14"), None).await;
+            check(&layer, path, &[REPLICA_PIN], Some("14"), None).await;
+            check(
+                &AdmissionLayer::default(),
+                path,
+                &["follower"],
+                Some("14"),
+                None,
+            )
+            .await;
+        }
+        layer.replace_action_pin(HeaderValue::from_static("next"));
+        check(&layer, GET_ACTION, &["follower"], None, None).await;
+        check(&layer, GET_ACTION, &[ACTION_PIN], Some("14"), None).await;
+        check(&layer, CAS, &["next"], Some("14"), None).await;
     }
 
     #[tokio::test]
