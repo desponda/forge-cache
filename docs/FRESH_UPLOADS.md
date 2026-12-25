@@ -1,10 +1,50 @@
 # Fresh concurrent ByteStream uploads
 
-In twelve balanced pairs, the queued-writer candidate increased median
-paired throughput by 95.2% at four lanes and 87.1% at eight lanes.
-Completed guest-device writes fell by about 13.3% and flushes by about
-49% at both lane counts. At one lane, guest writes were effectively
-unchanged and one pair was slower.
+Two sets of twelve balanced pairs showed the same pattern. Queued
+uploads shared the cost of a durable commit at four and eight lanes.
+Guest writes fell by about 13.3% and flushes by about 49%. With only
+one upload in flight, writes were essentially unchanged.
+
+## Repeat after queue corrections
+
+The repeat compared `2feec8e4` with `53fe43bd` after the fallback,
+cancellation and input lifetime fixes. The workload and offline reader
+both came from `53fe43bd`. All 24 arms used a new 768 MiB ext4 volume
+and one ARM64 Linux guest at a time with four vCPUs and 3 GiB of memory.
+Use the same commands, corpus, four rounds, lane order and alternating
+owner order below with the following staged binaries.
+
+| Binary | SHA-256 |
+| --- | --- |
+| Baseline owner | `b383b085b4415ed4e5656e4c3a2b966d05f88ffdb9858c77e9904cc61aa11665` |
+| Candidate owner | `9ca0d876fbda5dccaac57fe56709a7a4ae142440e50356fa730a8829d823dac3` |
+| Workload and offline reader | `fd8ca70d0470026a6d3f778e01da97749bd9478171c8187a30948c04dd1c64fe` |
+
+Every arm acknowledged 3,200 uploads. All 76,800 strict readbacks matched
+and all twelve pairs passed `audit-fresh`. The owner was stopped after
+the filesystem sync. This does not test power loss before that barrier.
+
+| Lanes | Uploads/s | p50 (ms) | p99 (ms) | Guest writes (MiB) | Guest flushes |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 76.3 → 75.8 | 12.92 → 12.97 | 19.58 → 19.34 | 606.77 → 606.78 | 9,834 → 9,834 |
+| 4 | 79.3 → 151.6 | 49.77 → 25.95 | 64.69 → 37.23 | 606.89 → 526.25 | 9,843.5 → 5,010 |
+| 8 | 79.7 → 150.4 | 99.44 → 52.28 | 122.60 → 68.40 | 606.78 → 525.92 | 9,848 → 5,003.5 |
+
+The table above shows separate arm medians. The next table computes
+candidate / baseline − 1 inside each pair before taking the median.
+
+| Lanes | Uploads/s by round | Median uploads/s change | Median p99 change | Median guest write change | Median flush change |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | −3.3%, +2.7%, −0.5%, +1.0% | +0.3% | −1.2% | +0.001% | 0.0% |
+| 4 | +87.0%, +93.7%, +88.7%, +94.8% | +91.2% | −42.0% | −13.3% | −49.1% |
+| 8 | +84.3%, +91.7%, +84.5%, +92.5% | +88.1% | −44.2% | −13.3% | −49.2% |
+
+At one lane the four guest write deltas were 0, +8,192, 0 and
++12,288 bytes. Two pairs lost throughput and one p99 rose by 3.7%.
+Median paired owner CPU ticks changed by +2.8%, −21.9% and −19.3%
+at one, four and eight lanes. These trials isolate a standard owner.
+They leave retention, mixed traffic, separate hosts and the cost of a
+client waiting for each durable singleton write as separate questions.
 
 ## Workload and evidence
 
@@ -32,7 +72,7 @@ all 3,200 objects byte-for-byte and by digest after reopen. The offline
 audit matched all twelve pairs and bound the two exact receipts per
 pair. Total strict readbacks were **76,800** across 24 arms.
 
-## Results
+## Original results
 
 Each cell shows the median across four arms as baseline → candidate.
 Calls/s divides acknowledged calls by summed upload-window time.
@@ -105,6 +145,10 @@ CARGO_BUILD_JOBS=1 cargo build --locked --offline --release \
   --target aarch64-unknown-linux-musl --manifest-path native/service/Cargo.toml \
   --example streamed-owner-cost
 ```
+
+Use these versions for the original trial. For the corrected repeat,
+substitute the revisions and hashes at the top of this page, including
+the two owner hashes passed to the audit command.
 
 | Staged artifact | Source | Staged SHA-256 |
 | --- | --- | --- |

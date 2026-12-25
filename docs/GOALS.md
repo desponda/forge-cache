@@ -4,14 +4,14 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
-The [paired fresh ByteStream trials](FRESH_UPLOADS.md) measured concurrent
-uploads to standard owners on disposable ext4 guest volumes and checked every
-acknowledged object after strict reopen. The measured revision predates the
-queue fixes that release fallback callers at their own commit and keep returned
-jobs independent. Run the [queued upload regression checks](VERIFICATION.md#queued-fresh-bytestream-uploads)
-on the integrated revision, then repeat the matched trial and measure foreground
-reads, duplicate and near-capacity traffic, and device cost on the intended
-storage class. Power-loss recovery and independent-host behavior remain open.
+The [fresh ByteStream repeat](FRESH_UPLOADS.md#repeat-after-queue-corrections)
+verified 76,800 uploads after strict reopen. At four and eight clients,
+median paired throughput rose 91.2% and 88.1%, with 13.3% fewer guest
+write bytes. A serial client still wrote about 607 MiB for 400 MiB of
+payload. Next isolate singleton metadata cost and measure foreground reads,
+mixed uploads and owner eviction. Keep the [queued upload checks](VERIFICATION.md#queued-fresh-bytestream-uploads)
+on every path that shares a commit. Power loss and independent hosts
+remain unverified.
 
 Twelve [paired RAM comparisons](ROUTER_RAM.md#measurements) across three
 guest runs used two routing edges over six owners. At four clients,
