@@ -61,8 +61,10 @@ impl Segment {
         })
     }
 
-    /// Gate metadata publication even when a write reuses existing chunks.
-    /// An uncertain segment may still serve verified reads until reopening.
+    /// Check the handle's write fence before publishing metadata, including
+    /// manifests that reuse existing chunks and do not call a segment writer.
+    /// A failed mutation can leave the handle fenced until reopening. Direct
+    /// verified reads of previously published locations can still succeed.
     pub fn ensure_writable(&self) -> io::Result<()> {
         if self.failed {
             return Err(Error::other("segment requires recovery"));
@@ -70,7 +72,8 @@ impl Segment {
         Ok(())
     }
 
-    /// Reserved bytes, including any uncertain tail after an I/O failure.
+    /// Reserved bytes. A failed append can reserve more than the visible file
+    /// length. Reopening synchronizes the file and observes its actual length.
     pub fn len(&self) -> u64 {
         self.end
     }
@@ -125,10 +128,16 @@ impl Segment {
         self.end = end;
         let mut offset = start;
         for data in chunks {
+            #[cfg(test)]
+            append_fault::check(append_fault::Point::WriteAt(offset))?;
             self.file.write_all_at(data, offset)?;
             offset += data.len() as u64;
         }
+        #[cfg(test)]
+        append_fault::check(append_fault::Point::BeforeSync)?;
         self.file.sync_data()?;
+        #[cfg(test)]
+        append_fault::check(append_fault::Point::AfterSync)?;
         self.failed = false;
         Ok(start)
     }
@@ -420,6 +429,113 @@ fn read_verified(file: &File, limit: u64, loc: &Location) -> io::Result<Vec<u8>>
     file.read_exact_at(&mut data, loc.offset)?;
     verify_chunk(&data, loc)?;
     Ok(data)
+}
+
+#[cfg(test)]
+mod append_fault {
+    use super::*;
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Point {
+        WriteAt(u64),
+        BeforeSync,
+        AfterSync,
+    }
+
+    thread_local! {
+        static ARM: Cell<Option<Point>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn check(point: Point) -> io::Result<()> {
+        ARM.with(|arm| {
+            if arm.get() == Some(point) {
+                arm.set(None);
+                return Err(Error::other("injected append I/O error"));
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn at<T>(point: Point, run: impl FnOnce() -> T) -> T {
+        ARM.with(|arm| {
+            assert!(arm.replace(Some(point)).is_none());
+            let result = run();
+            assert!(arm.take().is_none(), "fault never reached: {point:?}");
+            result
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/support/cas_dir.rs"]
+mod cas_dir;
+
+#[test]
+fn failed_append_fences_publication_and_reserves_tail_until_reopen() {
+    use append_fault::Point;
+
+    // A failure before or after sync can leave the same process-visible
+    // bytes. Only the latter case models losing a successful sync reply.
+    for (point, tail) in [
+        (Point::WriteAt(4), &b""[..]),
+        (Point::WriteAt(7), &b"abc"[..]),
+        (Point::BeforeSync, &b"abcdef"[..]),
+        (Point::AfterSync, &b"abcdef"[..]),
+    ] {
+        let dir = cas_dir::Dir::new();
+        let path = dir.0.join("segment");
+        let mut segment = Segment::create(&path, 32).unwrap();
+        let kept = segment.append(b"kept").unwrap();
+        let reader = segment.reader().unwrap();
+        let err = append_fault::at(point, || segment.append_batch(&[b"abc", b"def"])).unwrap_err();
+        assert_eq!(err.to_string(), "injected append I/O error");
+        assert_eq!(segment.len(), 10);
+        let observed = [b"kept", tail].concat();
+        assert_eq!(std::fs::read(&path).unwrap(), observed);
+        assert_eq!(reader.read(&kept).unwrap(), b"kept");
+        assert_eq!(segment.read(&kept).unwrap(), b"kept");
+        let manifest = std::slice::from_ref(&kept);
+        assert_eq!(segment.read_many(manifest, 4).unwrap(), b"kept");
+        assert_eq!(
+            segment
+                .read_verified_range(manifest, 4, kept.digest, 1..3)
+                .unwrap(),
+            b"ep"
+        );
+        drop(reader);
+
+        for failure in [
+            segment.ensure_writable().unwrap_err(),
+            segment.validate_for_maintenance().unwrap_err(),
+            segment.append(b"new").unwrap_err(),
+            segment.append_slices(&[b"new"]).unwrap_err(),
+            segment.discard_unpublished_tail(4).unwrap_err(),
+            segment
+                .write_verified_gap(0, b"new", location(0, b"new").digest)
+                .unwrap_err(),
+            segment
+                .copy_to_verified_gaps(&[(kept.clone(), 0)])
+                .unwrap_err(),
+        ] {
+            assert_eq!(failure.to_string(), "segment requires recovery");
+        }
+        assert!(segment.reader().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), observed);
+        drop(segment);
+
+        let mut reopened = Segment::open(&path, 32).unwrap();
+        assert_eq!(reopened.len(), observed.len() as u64);
+        assert_eq!(reopened.read(&kept).unwrap(), b"kept");
+        assert_eq!(
+            reopened.append(b"next").unwrap().offset,
+            observed.len() as u64
+        );
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            [&observed[..], b"next"].concat()
+        );
+    }
 }
 
 #[test]
