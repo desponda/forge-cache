@@ -10,7 +10,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub(super) fn configure(
     root: &Path,
-    tolerate_one: bool,
+    edge_repair: bool,
     local_verify: bool,
     early_fallback: bool,
 ) -> Result<Option<SpoolLease>> {
@@ -20,8 +20,8 @@ pub(super) fn configure(
     if early_fallback {
         return Err("large cluster does not support FORGE_CLUSTER_READ_FALLBACK".into());
     }
-    if tolerate_one || local_verify {
-        return Err("large cluster requires strict three-copy streaming verification".into());
+    if edge_repair || local_verify {
+        return Err("large cluster requires local repair and streaming verification".into());
     }
     let path = Path::new(&path);
     if !path.is_absolute() || path.canonicalize()? == root.canonicalize()? {

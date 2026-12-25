@@ -7,6 +7,9 @@ use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Code, Status};
 
+mod large;
+pub(super) use large::copy_verified as copy_large_verified;
+
 pub(super) async fn repair(
     peers: &[Frontend; 3],
     key: [u8; 32],

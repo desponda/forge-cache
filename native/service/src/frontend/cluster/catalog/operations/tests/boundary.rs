@@ -60,6 +60,7 @@ async fn router(dir: &std::path::Path, catalog: Catalog) -> (Cluster, JoinSet<()
     }
     let cluster = Cluster {
         staging: None,
+        ledger_generation: None,
         debt: None,
         tolerate_one: false,
         early_fallback: false,

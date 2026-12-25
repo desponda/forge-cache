@@ -37,6 +37,22 @@ fn reopen(dir: &Dir) -> Store {
 }
 
 #[test]
+fn large_repair_authority_refuses_a_standard_candidate_before_fencing() {
+    let dir = Dir::new();
+    let open = |existing| Store::open_large_authority(&dir.0, 4096, 8, 8, existing).unwrap();
+    let mut store = open(false);
+    store.accept_placement(OLD.0, OLD.1).unwrap();
+    store.queue_repairs(&[TICKET]).unwrap();
+    assert!(store.check_replacement_start(intent()).is_err());
+    assert!(store.begin_replacement(intent()).is_err());
+    drop(store);
+    let reopened = open(true);
+    assert_eq!(reopened.placement_receipt().unwrap(), Some(OLD));
+    assert!(reopened.replacement_state().unwrap().active.is_none());
+    assert_eq!(reopened.pending_repairs(None).unwrap(), [TICKET]);
+}
+
+#[test]
 fn action_volume_cannot_turn_into_an_owner_during_or_after_replacement() {
     for stage in 0..3 {
         let dir = Dir::new();

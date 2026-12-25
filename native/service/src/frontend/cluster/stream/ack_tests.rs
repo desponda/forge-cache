@@ -393,6 +393,7 @@ async fn sealed_live_upload_stages_before_source_and_fails_closed_on_bad_target(
         ];
         let mut current = Cluster {
             staging: None,
+            ledger_generation: None,
             spool: Some(lease.clone()),
             shards: Arc::new(vec![source.each_ref().map(|peer| peer.frontend.clone())]),
             actions: actions.clone(),

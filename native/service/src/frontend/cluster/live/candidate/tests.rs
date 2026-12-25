@@ -47,6 +47,7 @@ fn masked(dir: &Dir, port: u16) -> (Route, ReplacementIntent) {
             spool: None,
             shards: Arc::new(peers),
             staging: None,
+            ledger_generation: None,
             actions: Authority::Local(Cache::new(Store::open(&dir.0, 4096, 16, 16).unwrap())),
             debt: None,
             tolerate_one: true,

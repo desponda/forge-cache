@@ -1,7 +1,7 @@
 //! One parallel wave per operation kind across the entire router. The
 //! primary uses its normal body budget. Extra permits stay attached to
 //! outbound requests even if the client cancels before HTTP/2 finishes.
-use super::{Cluster, availability::transient};
+use super::{Cluster, availability::mirror_outage};
 use crate::frontend::{Frontend, RequestChannel};
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -114,6 +114,14 @@ fn decide<T>(
     tolerate_one: bool,
     replies: [Option<Result<T, Status>>; 3],
 ) -> Result<[Option<T>; 3], Status> {
+    decide_with_policy(tolerate_one, false, replies)
+}
+
+fn decide_with_policy<T>(
+    tolerate_one: bool,
+    disconnect_only: bool,
+    replies: [Option<Result<T, Status>>; 3],
+) -> Result<[Option<T>; 3], Status> {
     let mut values = [None, None, None];
     let mut failed = 0;
     let mut first = None;
@@ -126,7 +134,7 @@ fn decide<T>(
             Some(Err(error)) if error.code() == tonic::Code::ResourceExhausted => {
                 capacity.get_or_insert(error);
             }
-            Some(Err(error)) if !transient(&error) => {
+            Some(Err(error)) if !mirror_outage(&error, disconnect_only) => {
                 return Err(error);
             }
             Some(Err(error)) => {
@@ -136,6 +144,9 @@ fn decide<T>(
                 if first.as_ref().is_none_or(crate::frontend::disconnected) {
                     first = Some(error);
                 }
+            }
+            None if disconnect_only => {
+                return Err(Status::internal("large mirror member was not attempted"));
             }
             None => failed += 1,
         }
@@ -195,7 +206,8 @@ impl Cluster {
         call: impl AsyncFn(RequestChannel) -> Result<T, Status>,
     ) -> Result<[Option<T>; 3], Status> {
         let peers = &self.shards[group];
-        let omit = if self.tolerate_one {
+        let disconnect_only = self.mirror_requires_disconnect();
+        let omit = if self.tolerate_one && !disconnect_only {
             self.masked_member(group)
                 .or_else(|| (0..3).find(|&member| self.rotation.cooling(group, member)))
         } else {
@@ -213,9 +225,15 @@ impl Cluster {
         };
         // No detached tasks, no splicing partial results, no retries.
         let (a, b, c) = tokio::join!(send(0, first), send(1, second), send(2, third));
-        decide(self.tolerate_one, [a, b, c])
+        if disconnect_only {
+            decide_with_policy(true, true, [a, b, c])
+        } else {
+            decide(self.tolerate_one, [a, b, c])
+        }
     }
 }
 
+#[cfg(test)]
+mod large_omission_tests;
 #[cfg(test)]
 mod tests;

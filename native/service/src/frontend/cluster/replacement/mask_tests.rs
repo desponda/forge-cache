@@ -181,6 +181,7 @@ async fn exercise(masked: usize, parallel: bool) {
     let route = Cluster {
         spool: None,
         staging: None,
+        ledger_generation: None,
         shards: Arc::new(members.connect_masked(&base, Some(slot)).unwrap()),
         actions: Authority::Local(Cache::new(store)),
         debt: None,

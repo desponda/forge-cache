@@ -220,18 +220,6 @@ recovery.
 
 ## Linux verification targets
 
-Run these from the candidate checkout with locked dependencies cached.
-They exercise preflight, abort and recovery, and manual same-port
-publication, Tree dependency verification and strict reopen on one host.
-
-```sh
-CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
-  --test owner_capacity replacement::
-CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
-  --test replace_live_abort --test replace_recovery
-CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
-  --test replace_live replace_live_preserves_acknowledged_cas_and_actions -- --ignored --exact
-CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
-  --test replace_tree nested_tree_requires_candidate_leaf_and_survives_same_port_replacement \
-  -- --ignored --exact
-```
+Run the [Linux verification sequence](VERIFICATION.md#live-same-port-mirror-replacement)
+with the locked Cargo dependencies. It includes the separate interrupted
+replacement and same-port restore drills.

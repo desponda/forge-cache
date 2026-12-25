@@ -41,6 +41,7 @@ fn routes(lab: &Lab, dir: &Dir, action: bool) -> (Cluster, Cluster) {
     let target = Cluster {
         spool: None,
         staging: None,
+        ledger_generation: None,
         shards: Arc::new(vec![[left.clone(), candidate, right.clone()]]),
         actions: Authority::Local(Cache::new(store)),
         debt: None,

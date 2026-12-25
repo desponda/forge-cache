@@ -85,8 +85,9 @@ The [offline K3s lifecycle lab](K3S_REOPEN.md) exercises two isolated layouts us
 
 The [replacement preflight](MAINTENANCE_COMMANDS.md#live-replacement-preflight) checks
 the live local authority against the committed map and merges one index page
-from each surviving pinned owner. It leaves all publication and replacement to
-the existing offline procedure.
+from each surviving pinned owner. It makes no placement change. Standard
+two-ack authorities can [replace one owner while serving](REPLACE_LIVE.md).
+The offline rebuild remains available for stopped clusters.
 
 The optional [guest lab](GUEST_DISKS.md) assigns up to four ordered triples of private point-to-point links to isolated test VMs. One router owns action metadata, membership and repair debt on its own volume. Each owner has its own ext4 filesystem. The owner port selects a fixed link, and restart checks enforce the committed layout and pinned identities. The ordinary service listeners bind loopback. The explicit guest topology supports the [fixed-placement scale sweep](GUEST_SCALE.md) and [live append with direct replica audit](GUEST_EXPANSION.md). Its address checks assume trusted links and all guests share a physical failure domain.
 
@@ -107,8 +108,10 @@ A [streaming router](ROUTER_MEMORY.md) hashes the full cold response while retai
 The [local replacement recovery format](decisions/online-replacement-readiness.md#gate-before-starting-replacement-on-a-running-authority)
 wraps the predecessor in an authority-only membership envelope. It keeps
 direct readers fenced across authority loss while strict two-ack reopen
-restores the exact operation and leaves the retired slot masked. Running
-replacement start and candidate admission still require a transport drain.
+restores the exact operation and leaves the retired slot masked. The copy bridge sends new writes to the fresh volume and both survivors.
+Publication waits for the survivor, repair and action walks and for admitted
+mutations to finish. Cold reopen matches the exact prepared successor or
+keeps the predecessor masked. A retired generation cannot clear current debt.
 
 The [live append protocol](decisions/0015-live-growth.md) switches per-RPC routing snapshots while retaining one action store and shared transport limits. While publication remains possible, a moving write must reach the entire new triple before the old group. In two-copy mode a transient destination failure can cancel publication and leave the existing group serving. [Background repair](decisions/0015-live-growth.md#degraded-writes-and-repair) follows generation changes and verifies its authority to retire debt under the publication lock. A bounded copy walk and action dependency audit run behind this write barrier. One durable pending receipt binds the prior layout to its exact successor. A strict restart can [follow the committed map](LIVE_GROWTH.md#restart-without-changing-the-command) without an operator changing the shard count during the rollout.
 
@@ -181,8 +184,25 @@ publishing the next membership and action receipt. Membership and owner
 RPC pins bind the large profile. Strict reopen uses the full committed
 list in order. The 128 MiB limit applies to ByteStream. Batch requests
 retain the 3 MiB aggregate limit, and an action can reference up to 64 MiB
-of distinct output dependencies. Two-ack writes, edges and shared-catalog
-routing are unsupported for this profile.
+of distinct output dependencies. Edges and shared-catalog routing remain
+outside this profile.
+
+With [two acknowledgements](LARGE_REPAIR.md) the local authority can
+accept a write after a locally observed owner disconnect. It durably records
+the exact digest and length before replying. A large sealed transfer must
+not have begun replay to that owner. A missing third reply alone cannot
+justify success. When a peer is absent, a presence check for two copies
+also requires a matching repair row. Publishing an action still verifies
+all three copies of its output closure.
+
+Repair shares the scratch pool, uses at most one reservation at a time
+and verifies all three copies before retiring the row. A live append
+requires an empty repair ledger. The authority excludes new repair rows
+while installing the bridge and copying, auditing and publishing the next
+placement. An aborted transition restores the previous policy. A committed
+transition enables two acknowledgements for the new generation. Repair
+insertion and retirement check the placement receipt while holding the
+writer lock, including work that outlives a cancelled request.
 
 Standard owners hash each complete buffered ByteStream upload in its bounded
 storage worker before taking the writer lock. Admission still checks the disk
@@ -306,7 +326,7 @@ The cache lives at the two public read handlers, after request validation, place
 
 ## Stalled storage owners
 
-A deadline failure creates a ten-second hint for a single pinned member. In two-ack mode a transient [mirror connection failure](GUEST_OUTAGE.md#paired-slow-connection-replay) reported as `Unavailable` after at least one second creates the same hint. The [restart policy](decisions/0009-rolling-restarts.md) consumes the one permitted omission before dispatch in two-ack mode. Strict publication and background repair still contact every required member.
+A deadline failure creates a ten-second hint for a single pinned member. In two-ack mode a transient [mirror connection failure](GUEST_OUTAGE.md#paired-slow-connection-replay) reported as `Unavailable` after at least one second creates the same hint. On a standard two-ack cluster the [restart policy](decisions/0009-rolling-restarts.md) consumes the one permitted omission before dispatch. A large two-ack authority attempts each pin again and needs a fresh locally observed disconnect before omitting it. Strict publication and background repair still contact every required member.
 
 ## Process termination
 

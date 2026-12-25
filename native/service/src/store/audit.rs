@@ -160,7 +160,7 @@ impl Store {
                 "an unresolved mirror replacement fences maintenance",
             ));
         }
-        debt::audit(&tx)?;
+        debt::audit(&tx, self.repair_policy)?;
         let known = [
             OBJECTS.name(),
             CHUNKS.name(),

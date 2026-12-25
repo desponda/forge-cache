@@ -280,6 +280,7 @@ async fn small_routed_range_authenticates_to_eof_before_reply_without_scratch_io
     }
     let cluster = |members| Cluster {
         staging: None,
+        ledger_generation: None,
         spool: Some(lease.clone()),
         shards: Arc::new(vec![members]),
         actions: actions.clone(),

@@ -294,7 +294,10 @@ impl Store {
         {
             return Err(refused("replacement candidate was already used"));
         }
-        if self.format != StoreFormat::Standard || member::read(&tx)?.is_some() {
+        if self.format != StoreFormat::Standard
+            || self.repair_policy != crate::store::debt::Policy::Standard
+            || member::read(&tx)?.is_some()
+        {
             return Err(refused(
                 "replacement intent requires a standard action authority",
             ));

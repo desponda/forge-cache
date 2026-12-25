@@ -140,7 +140,7 @@ async fn replacement_batch_requires_one_reply_and_clean_terminal_status() {
         let channel = backend.0.unary_channel().unwrap();
         let query = query();
         let digest = query.requests[0].digest.clone();
-        let result = replacement_batch(channel, query, deadline()).await;
+        let result = verified_batch_write(channel, query, deadline()).await;
         if matches!(wire, Wire::Clean) {
             assert_eq!(
                 result.unwrap().responses,

@@ -55,7 +55,8 @@ the same pinned survivors. A new membership requires starting at `start`.
 Use `next_cursor` until `done`, which exhausts the observed suffix. Objects
 inserted before the cursor require a new pass from `start`. Missing-owner
 contents, payload integrity, action closure and capacity remain unverified.
-The existing offline `rebuild` procedure performs replacement.
+Follow [live replacement](REPLACE_LIVE.md) for a running standard two-ack
+authority or use the offline `rebuild` procedure during downtime.
 
 ## Quorum growth and recovery
 

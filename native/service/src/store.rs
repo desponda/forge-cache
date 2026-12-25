@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Error, ErrorKind};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 type Key = [u8; 32];
 
@@ -96,6 +96,9 @@ mod chunk_mapping;
 mod chunk_window;
 mod debt;
 #[cfg(test)]
+#[path = "store/tests/debt_fault.rs"]
+mod debt_fault;
+#[cfg(test)]
 #[path = "store/tests/failed_sync.rs"]
 mod failed_sync;
 #[cfg(test)]
@@ -110,12 +113,15 @@ mod presence;
 #[cfg(test)]
 mod range_tests;
 mod register_mapping;
+#[cfg(test)]
+#[path = "store/tests/repair_presence.rs"]
+mod repair_presence;
 mod retention;
 mod retention_metrics;
 #[cfg(test)]
 #[path = "store/tests/tree_marker.rs"]
 mod tree_marker;
-pub use debt::{RepairCount, RepairReader, RepairSnapshot};
+pub use debt::{RepairCount, RepairFreeze, RepairReader, RepairSnapshot};
 pub use large_read::{LARGE_READ_BUFFER_LIMIT, LargeRead};
 pub use placement::replacement::{
     ReplacementIntent, ReplacementPhase, ReplacementPlan, ReplacementRecord, ReplacementRecovery,
@@ -192,6 +198,8 @@ pub struct Ownership {
 
 pub struct Store {
     format: StoreFormat,
+    repair_policy: debt::Policy,
+    repair_frozen: Option<Arc<AtomicBool>>,
     db: Arc<Database>,
     uncertain: bool,
     on_commit_failure: Option<Box<dyn FnOnce() + Send + Sync>>,
@@ -263,6 +271,7 @@ impl Store {
             max_parts,
             OpenMode::CreateOrOpen,
             StoreFormat::Standard,
+            debt::Policy::Standard,
         )
     }
 
@@ -280,6 +289,7 @@ impl Store {
             max_parts,
             OpenMode::Existing,
             StoreFormat::Standard,
+            debt::Policy::Standard,
         )
     }
 
@@ -300,6 +310,7 @@ impl Store {
             max_parts,
             OpenMode::Pinned(files),
             StoreFormat::Standard,
+            debt::Policy::Standard,
         )
     }
 
@@ -322,6 +333,31 @@ impl Store {
                 OpenMode::CreateOrOpen
             },
             StoreFormat::Large,
+            debt::Policy::Standard,
+        )
+    }
+
+    /// Open the standard-format action store for a validated local two-ack
+    /// large-object authority. Only its repair rows use the large size limit.
+    pub fn open_large_authority(
+        dir: &Path,
+        max_bytes: u64,
+        max_objects: u64,
+        max_parts: u64,
+        require_existing: bool,
+    ) -> io::Result<Self> {
+        Self::open_mode(
+            dir,
+            max_bytes,
+            max_objects,
+            max_parts,
+            if require_existing {
+                OpenMode::Existing
+            } else {
+                OpenMode::CreateOrOpen
+            },
+            StoreFormat::Standard,
+            debt::Policy::LargeAuthority,
         )
     }
 
@@ -345,6 +381,7 @@ impl Store {
                 OpenMode::CreateOrOpen
             },
             StoreFormat::Mapping,
+            debt::Policy::Standard,
         )
     }
 
@@ -372,6 +409,7 @@ impl Store {
         max_parts: u64,
         mode: OpenMode,
         format: StoreFormat,
+        repair_policy: debt::Policy,
     ) -> io::Result<Self> {
         for name in [
             "index.db",
@@ -468,14 +506,20 @@ impl Store {
                     ),
                 };
                 let tx = db.begin_read().map_err(Error::other)?;
-                member::read_for(&tx, format)?;
+                let member = member::read_for(&tx, format)?;
+                if repair_policy == debt::Policy::LargeAuthority && member.is_some() {
+                    return Err(Error::new(
+                        ErrorKind::InvalidInput,
+                        "large repair authority cannot use an owner volume",
+                    ));
+                }
                 let replacement = placement::replacement::state(&tx)?;
-                if format != StoreFormat::Standard
+                if (format != StoreFormat::Standard || repair_policy != debt::Policy::Standard)
                     && (replacement.active.is_some() || replacement.last.is_some())
                 {
                     return Err(corrupt());
                 }
-                debt::audit(&tx)?;
+                debt::audit(&tx, repair_policy)?;
                 let usage = tx.open_table(USAGE).map_err(Error::other)?;
                 let (actions, action_bytes) = action_usage(&usage)?;
                 let count = match tx.open_table(ACTIONS) {
@@ -518,6 +562,9 @@ impl Store {
         };
         Ok(Self {
             format,
+            repair_policy,
+            repair_frozen: (repair_policy == debt::Policy::LargeAuthority)
+                .then(|| Arc::new(AtomicBool::new(false))),
             db: Arc::new(db),
             uncertain: false,
             on_commit_failure: None,
