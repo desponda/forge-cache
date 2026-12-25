@@ -82,6 +82,10 @@ ran four alternating pairs on one physical host. Medians below cover 12
 cells per configuration. Rates include elapsed time for rejected calls.
 Latency includes verified calls only.
 
+The measured build predates the stricter owner trailer and unary response
+checks. These affect reads that contact an owner. Repeat the comparison
+on the deployment build before using the rates for capacity planning.
+
 | Clients | Read | MiB/s off | MiB/s on | p99 ms off | p99 ms on | Refused off | Refused on |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 4 | 128 KiB | 701 | 2,136 | 1.148 | 0.412 | 0 | 0 |

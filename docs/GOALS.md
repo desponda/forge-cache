@@ -4,8 +4,9 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
-Twelve [multi-shard RAM trials](ROUTER_RAM.md#measurements) compared two
-routing edges over six owners. At four clients, 128 KiB reads rose from
+Twelve [paired RAM comparisons](ROUTER_RAM.md#measurements) across three
+guest runs used two routing edges over six owners. At four clients,
+128 KiB reads rose from
 701 to 2,136 MiB/s. All 92,160 calls with warm RAM verified their bytes.
 At 16 clients the uncached edge refused 57,319 calls. Measure cold-path
 admission, mixed traffic, larger working sets and process RSS before
