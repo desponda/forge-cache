@@ -248,6 +248,54 @@ fn assert_refused(status: tonic::Status, message: &str) {
     assert_eq!(status.message(), message);
 }
 
+async fn cancel_parked(session: &mut Session, bodies: Vec<Incoming>) {
+    let count = bodies.len();
+    drop(bodies);
+    session
+        .wait(EVENT, "CANCEL for every parked response", |trace| {
+            trace.sent.streams[..count]
+                .iter()
+                .all(|stream| stream.reset == Some(8))
+        })
+        .await;
+    assert!(!session.trace().disconnected);
+}
+
+async fn verify_recovered_capacity(
+    addr: SocketAddrV4,
+    path: &str,
+    body: &impl Message,
+    slots: usize,
+) {
+    // The socket observation proves transmission of each RST. The server
+    // may still be processing those resets. Require one complete replacement
+    // wave, and explicitly cancel any admitted prefix before retrying.
+    let body = frame(body);
+    for _ in 0..5 {
+        let mut session = Session::open(addr, true).await;
+        let mut bodies = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            let reply = session
+                .request(path, body.clone(), false)
+                .await
+                .headers("replacement admission")
+                .await;
+            match grpc_status(reply.headers()) {
+                None => bodies.push(reply.into_body()),
+                Some("8") => break,
+                Some(status) => panic!("{path}: unexpected replacement status {status}"),
+            }
+        }
+        let admitted = bodies.len();
+        assert_parked(&session, admitted);
+        cancel_parked(&mut session, bodies).await;
+        if admitted == slots {
+            return;
+        }
+    }
+    panic!("{path}: all {slots} slots did not recover after cancellation");
+}
+
 async fn transfer_pressure(addr: SocketAddrV4, client: Channel, seed: &Fixture) {
     let mut blocked = Session::open(addr, true).await;
     let range = FRAME - 7..9 * FRAME + 19;
@@ -279,8 +327,10 @@ async fn transfer_pressure(addr: SocketAddrV4, client: Channel, seed: &Fixture) 
             trace.sent.streams[TRANSFERS - 1].reset == Some(8)
         })
         .await;
-    verify_stream(client, seed, range).await;
+    verify_stream(client, seed, range.clone()).await;
     assert_parked(&blocked, TRANSFERS - 1);
+    cancel_parked(&mut blocked, bodies).await;
+    verify_recovered_capacity(addr, READ, &seed.stream(range), TRANSFERS).await;
 }
 
 async fn unary_pressure(addr: SocketAddrV4, client: Channel, seed: &Fixture) {
@@ -354,6 +404,8 @@ async fn unary_pressure(addr: SocketAddrV4, client: Channel, seed: &Fixture) {
         "RPC capacity exhausted",
     );
     assert_parked(&blocked, SLOTS);
+    cancel_parked(&mut blocked, bodies).await;
+    verify_recovered_capacity(addr, BATCH, &seed.batch(), SLOTS).await;
 }
 
 fn start_owner(root: &TestRoot, slot: usize) -> Service {
@@ -387,5 +439,11 @@ async fn hot_full_and_partial_reads_keep_separate_transfer_and_unary_limits() {
         .await
         .expect("unary wave");
     drop(client);
-    assert!(router.terminate(EVENT).unwrap().status.success());
+    // The client connection drivers must keep polling while the process
+    // supervisor waits for the router to drain and exit.
+    let exit = tokio::task::spawn_blocking(move || router.terminate(EVENT))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(exit.status.success(), "{exit:?}");
 }
