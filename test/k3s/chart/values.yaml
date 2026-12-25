@@ -1,0 +1,8 @@
+image:
+  ref: docker.io/library/forge-cache:rust-dev
+  pullPolicy: Never
+cache:
+  maxMiB: 64
+storage:
+  className: local-path
+  size: 256Mi
