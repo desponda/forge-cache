@@ -2,8 +2,8 @@ use crate::wire::google::bytestream::{
     QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse, WriteRequest,
     WriteResponse, byte_stream_server::ByteStream,
 };
-use crate::{Cache, api, parse, storage_error};
-use forge_service::store::OBJECT_LIMIT;
+use crate::{BATCH, Cache, api, parse, storage_error};
+use forge_service::store::{BatchInput, OBJECT_LIMIT};
 use prost::bytes::Bytes;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -234,7 +234,35 @@ impl ByteStream for Cache {
     ) -> Result<Response<WriteResponse>, Status> {
         let mut permit = Some(transfer(&self.transfers, &self.transfer_waiters).await?);
         let staging = self.staging.as_ref().map(|budget| (budget, &mut permit));
-        let upload = receive(request.into_inner(), staging).await?;
+        let upload = match receive(request.into_inner(), staging).await? {
+            Upload::Buffered(key, _, bytes)
+                if self.standard_store && bytes.len() as u64 <= BATCH =>
+            {
+                let updates = self.updates.clone();
+                let (cancel, _guard) = tokio::sync::oneshot::channel::<()>();
+                return self
+                    .run(move |store| {
+                        // The worker owns the transfer until its queue reply,
+                        // even if the client disconnects before the flush.
+                        let _hold = permit;
+                        let committed_size = bytes.len() as i64;
+                        let mut input = BatchInput::new(key, bytes);
+                        if !cancel.is_closed() {
+                            input.prevalidate();
+                        }
+                        let [outcome]: [_; 1] = updates
+                            .submit(store, vec![input], cancel)?
+                            .try_into()
+                            .map_err(|_| Status::internal("incomplete upload result"))?;
+                        outcome.map_err(storage_error)?;
+                        Ok(WriteResponse { committed_size })
+                    })
+                    .await;
+            }
+            upload => upload,
+        };
+        // Retaining owners keep their single-upload eviction policy.
+        // Larger buffered writes and prepared scratch use their original path.
         self.run(move |store| {
             let _hold = permit;
             let mut db = store
