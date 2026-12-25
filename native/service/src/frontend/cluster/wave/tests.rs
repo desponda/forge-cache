@@ -192,3 +192,32 @@ async fn presence_wait_is_bounded_and_cancellation_leaves_no_slot_reserved() {
     drop(free);
     assert_eq!(pool.available_permits(), 1);
 }
+
+#[test]
+fn a_capacity_error_cannot_hide_a_member_or_integrity_failure() {
+    for tolerate_one in [true, false] {
+        for hard in [
+            Status::unavailable("wrong storage member"),
+            Status::data_loss("unexpected replica acknowledgement"),
+        ] {
+            let expected = (hard.code(), hard.message().to_owned());
+            let replies = [
+                Some(Err(Status::resource_exhausted("overload"))),
+                Some(Err(hard)),
+                Some(Ok(())),
+            ];
+            let error = decide(tolerate_one, replies).unwrap_err();
+            assert_eq!((error.code(), error.message().to_owned()), expected);
+        }
+        // Capacity alone still cannot be silently omitted on the committed layout.
+        let replies = [
+            Some(Err(Status::resource_exhausted("overload"))),
+            Some(Ok(())),
+            Some(Ok(())),
+        ];
+        assert_eq!(
+            decide(tolerate_one, replies).unwrap_err().code(),
+            Code::ResourceExhausted
+        );
+    }
+}

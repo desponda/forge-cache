@@ -446,20 +446,12 @@ impl ContentAddressableStorage for Cluster {
                     if positions.is_empty() {
                         continue;
                     }
-                    if let Some(absent) = self
-                        .stage(
-                            until,
-                            target.missing_group(
-                                group,
-                                positions,
-                                &r,
-                                &keys,
-                                LookupDispatch::Serial,
-                                kind,
-                            ),
-                        )
-                        .await?
-                    {
+                    // Source proof is complete. The destination can use
+                    // the full remainder of the shared lookup deadline.
+                    let result = target
+                        .missing_group(group, positions, &r, &keys, LookupDispatch::Serial, kind)
+                        .await;
+                    if let Some(absent) = self.resolve_destination(result)? {
                         missing.extend(absent);
                     }
                 }
@@ -521,7 +513,7 @@ impl ContentAddressableStorage for Cluster {
         {
             let until = deadline();
             live_write(until, async {
-                self.stage(
+                self.stage_write(
                     until,
                     target.update_groups(&r, moving, &mut responses, kind, Some(until)),
                 )

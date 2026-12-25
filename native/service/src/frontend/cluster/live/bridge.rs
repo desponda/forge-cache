@@ -87,18 +87,33 @@ impl Cluster {
 
     // A silent destination must leave time for the source. The outer RPC
     // retains its usual deadline, including time spent waiting for capacity.
-    pub(in crate::frontend::cluster) async fn stage<T>(
+    pub(in crate::frontend::cluster) fn destination_deadline(&self, until: Instant) -> Instant {
+        if self.tolerate_one {
+            until - super::super::stream::PEER_TIMEOUT / 2
+        } else {
+            until
+        }
+    }
+
+    pub(in crate::frontend::cluster) async fn stage_write<T>(
         &self,
         until: Instant,
         call: impl Future<Output = Result<T, Status>>,
     ) -> Result<Option<T>, Status> {
         let result = if self.tolerate_one {
-            timeout_at(until - super::super::stream::PEER_TIMEOUT / 2, call)
+            timeout_at(self.destination_deadline(until), call)
                 .await
                 .unwrap_or_else(|_| Err(Status::deadline_exceeded("live destination timed out")))
         } else {
             call.await
         };
+        self.resolve_destination(result)
+    }
+
+    pub(in crate::frontend::cluster) fn resolve_destination<T>(
+        &self,
+        result: Result<T, Status>,
+    ) -> Result<Option<T>, Status> {
         match result {
             Ok(value) => Ok(Some(value)),
             Err(error)

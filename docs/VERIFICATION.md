@@ -730,8 +730,16 @@ reopened stores directly and retries the append without restarting the
 router. A second test stops an owner after publication and checks repair
 on the newly selected triple with the same router, then repeats with a
 router kill and an on-disk check of the debt before recovery. A unit test
-rejects stale retirement against a newer receipt. This evidence covers
-trusted loopback and process loss only.
+rejects stale retirement against a newer receipt. The handoff test
+creates missing-copy debt before growth, checks that it survives an
+aborted append, then requires exact bytes on every new owner before
+the final ledger is empty.
+
+The parallel upload fixtures mix a stalled or overloaded destination with
+a wrong member or bad size. They require the hard error and zero writes
+on the original map. Another pair delays the source lookup beyond the
+write midpoint and checks both placements before the overall deadline.
+This evidence covers trusted loopback and process loss only.
 
 ### Weighted growth
 
