@@ -13,6 +13,7 @@ use crate::api::{
     content_addressable_storage_client::ContentAddressableStorageClient,
     content_addressable_storage_server::ContentAddressableStorage,
 };
+use forge_service::store::OBJECT_LIMIT;
 use std::{error::Error, net::Ipv4Addr, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
@@ -243,12 +244,25 @@ impl Capabilities for Frontend {
         &self,
         request: Request<api::GetCapabilitiesRequest>,
     ) -> Result<Response<api::ServerCapabilities>, Status> {
-        forward(
+        let mut reply = forward(
             CapabilitiesClient::new(self.unary_channel()?)
                 .max_decoding_message_size(4096)
                 .get_capabilities(request.into_inner()),
         )
-        .await
+        .await?;
+        cap_upload_size(reply.get_mut());
+        Ok(reply)
+    }
+}
+
+fn cap_upload_size(reply: &mut api::ServerCapabilities) {
+    if let Some(cache) = &mut reply.cache_capabilities {
+        let size = &mut cache.max_cas_blob_size_bytes;
+        // Frontend uploads still use the standard in-memory bound. A zero
+        // owner value means unlimited uploads in REAPI.
+        if *size == 0 || *size > OBJECT_LIMIT as i64 {
+            *size = OBJECT_LIMIT as i64;
+        }
     }
 }
 
@@ -298,5 +312,37 @@ impl ActionCache for Frontend {
                 .update_action_result(request.into_inner()),
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_capability_keeps_stricter_owner_limits() {
+        const LIMIT: i64 = 16 << 20;
+        for (owner, proxy) in [
+            (0, LIMIT),
+            (1 << 20, 1 << 20),
+            (LIMIT, LIMIT),
+            (128 << 20, LIMIT),
+        ] {
+            let mut reply = api::ServerCapabilities {
+                cache_capabilities: Some(api::CacheCapabilities {
+                    max_cas_blob_size_bytes: owner,
+                    max_batch_total_size_bytes: 3 << 20,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            cap_upload_size(&mut reply);
+            let cache = reply.cache_capabilities.unwrap();
+            assert_eq!(cache.max_cas_blob_size_bytes, proxy);
+            assert_eq!(cache.max_batch_total_size_bytes, 3 << 20);
+        }
+        let mut reply = api::ServerCapabilities::default();
+        cap_upload_size(&mut reply);
+        assert!(reply.cache_capabilities.is_none());
     }
 }

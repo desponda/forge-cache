@@ -22,14 +22,20 @@ pub(super) fn scratch_error(error: io::Error) -> Status {
     }
 }
 
-// The job owns the staging reservation, including on caller cancellation.
+// The job owns both the scratch reservation and the transfer permit. If the
+// RPC is cancelled, its result drops scratch before releasing the transfer.
 pub(super) async fn blocking<T: Send + 'static>(
+    transfer: &mut Option<OwnedSemaphorePermit>,
     job: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> Result<T, Status> {
-    tokio::task::spawn_blocking(job)
+    let permit = transfer
+        .take()
+        .ok_or_else(|| Status::internal("missing upload transfer permit"))?;
+    let (result, permit) = tokio::task::spawn_blocking(move || (job(), permit))
         .await
-        .map_err(|_| Status::internal("upload worker failed"))?
-        .map_err(scratch_error)
+        .map_err(|_| Status::internal("upload worker failed"))?;
+    *transfer = Some(permit);
+    result.map_err(scratch_error)
 }
 
 pub(super) async fn read(
