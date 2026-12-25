@@ -43,6 +43,25 @@ pub(super) fn output(
     timeout: Duration,
     output_limit: usize,
 ) -> Result<std::process::Output, String> {
+    capture_output(command, timeout, None, output_limit)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn output_until(
+    command: &mut Command,
+    timeout: Duration,
+    deadline: Instant,
+    output_limit: usize,
+) -> Result<std::process::Output, String> {
+    capture_output(command, timeout, Some(deadline), output_limit)
+}
+
+fn capture_output(
+    command: &mut Command,
+    timeout: Duration,
+    deadline: Option<Instant>,
+    output_limit: usize,
+) -> Result<std::process::Output, String> {
     let program = command.get_program().to_string_lossy().into_owned();
     command
         .stdin(Stdio::null())
@@ -50,15 +69,19 @@ pub(super) fn output(
         .stderr(Stdio::piped());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(command, 0);
+    let start = Instant::now();
+    if deadline.is_some_and(|deadline| start >= deadline) {
+        return Err(format!("{program}: native CLI fixture deadline"));
+    }
     let mut child = command
         .spawn()
         .map_err(|error| format!("start {program}: {error}"))?;
     let stdout = capture(child.stdout.take().expect("piped stdout"), output_limit);
     let stderr = capture(child.stderr.take().expect("piped stderr"), output_limit);
 
-    let outcome = collect(&mut child, stdout, stderr, timeout);
+    let outcome = collect(&mut child, stdout, stderr, start, timeout, deadline);
     if outcome.is_err() {
-        terminate(&mut child);
+        terminate(child, deadline);
     }
     let (status, stdout, stderr) = outcome.map_err(|error| format!("{program}: {error}"))?;
     Ok(std::process::Output {
@@ -104,12 +127,19 @@ fn collect(
     child: &mut Child,
     stdout: Reader,
     stderr: Reader,
+    start: Instant,
     timeout: Duration,
+    deadline: Option<Instant>,
 ) -> io::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
-    let start = Instant::now();
     let (mut stdout, mut stderr) = (Some(stdout), Some(stderr));
     let (mut out, mut err) = (None, None);
     loop {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "native CLI fixture deadline",
+            ));
+        }
         if let Some(bytes) = take_output(&mut stdout)? {
             out = Some(bytes);
         }
@@ -127,11 +157,15 @@ fn collect(
                 format!("command exceeded {timeout:?}"),
             ));
         }
-        thread::sleep(POLL_INTERVAL);
+        thread::sleep(deadline.map_or(POLL_INTERVAL, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(POLL_INTERVAL)
+        }));
     }
 }
 
-fn terminate(child: &mut Child) {
+fn terminate(mut child: Child, deadline: Option<Instant>) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         unsafe extern "C" {
@@ -148,6 +182,16 @@ fn terminate(child: &mut Child) {
     let _ = child.kill();
     let start = Instant::now();
     while matches!(child.try_wait(), Ok(None)) && start.elapsed() < Duration::from_secs(1) {
-        thread::sleep(POLL_INTERVAL);
+        let remaining = deadline.map_or(POLL_INTERVAL, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(POLL_INTERVAL)
+        });
+        if remaining.is_zero() {
+            // The signal is already sent. Reap without delaying the fixture.
+            let _ = thread::Builder::new().spawn(move || child.wait());
+            return;
+        }
+        thread::sleep(remaining);
     }
 }

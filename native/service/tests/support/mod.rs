@@ -76,7 +76,29 @@ impl TestRoot {
         command
     }
 
-    pub fn start(&self, mut command: Command, timeout: Duration) -> Result<Service, StartError> {
+    pub fn start(&self, command: Command, timeout: Duration) -> Result<Service, StartError> {
+        self.start_process(command, timeout, None)
+    }
+
+    #[allow(dead_code)] // The standalone CLI fixture supplies a shared budget.
+    pub fn start_until(
+        &self,
+        command: Command,
+        timeout: Duration,
+        deadline: Instant,
+    ) -> Result<Service, StartError> {
+        self.start_process(command, timeout, Some(deadline))
+    }
+
+    fn start_process(
+        &self,
+        mut command: Command,
+        timeout: Duration,
+        deadline: Option<Instant>,
+    ) -> Result<Service, StartError> {
+        if fixture_time_left(deadline).is_zero() {
+            return Err(fixture_deadline_error().into());
+        }
         command
             .current_dir(&self.0.0)
             .stdin(Stdio::null())
@@ -91,7 +113,11 @@ impl TestRoot {
             .name("forge-fixture-child".into())
             .spawn(move || {
                 let _root = root;
-                let result = supervise(command, signals, &events);
+                let result = if fixture_time_left(deadline).is_zero() {
+                    Err(fixture_deadline_error())
+                } else {
+                    supervise(command, signals, &events)
+                };
                 let _ = events.send(Event::Exited(result));
             })
             .map_err(StartError::from)?;
@@ -100,9 +126,16 @@ impl TestRoot {
             reports,
             finished: false,
             kill_requested: false,
+            deadline,
         };
-        let error = match process.reports.recv_timeout(timeout) {
-            Ok(Event::Ready(Ok(ready))) => return Ok(Service { ready, process }),
+        let error = match process
+            .reports
+            .recv_timeout(timeout.min(fixture_time_left(deadline)))
+        {
+            Ok(Event::Ready(Ok(ready))) if !fixture_time_left(deadline).is_zero() => {
+                return Ok(Service { ready, process });
+            }
+            Ok(Event::Ready(Ok(_))) => fixture_deadline_error(),
             Ok(Event::Ready(Err(error))) => error,
             Ok(Event::Exited(result)) => {
                 process.finished = true;
@@ -114,6 +147,9 @@ impl TestRoot {
                     }),
                     Err(error) => Err(StartError::from(error)),
                 };
+            }
+            Err(RecvTimeoutError::Timeout) if fixture_time_left(deadline).is_zero() => {
+                fixture_deadline_error()
             }
             Err(error) => wait_error(error, "readiness"),
         };
@@ -257,6 +293,7 @@ struct Process {
     reports: Receiver<Event>,
     finished: bool,
     kill_requested: bool,
+    deadline: Option<Instant>,
 }
 
 impl Process {
@@ -264,19 +301,25 @@ impl Process {
         if self.finished {
             return Err(io::Error::other("exit has already been collected"));
         }
+        if matches!(signal, Signal::Terminate) && fixture_time_left(self.deadline).is_zero() {
+            return Err(fixture_deadline_error());
+        }
         // A disconnected control channel may mean the exit is already queued.
         self.kill_requested |= matches!(signal, Signal::Kill);
         let _ = self.control.send(signal);
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
         loop {
-            match self
-                .reports
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            {
+            let remaining = timeout
+                .saturating_sub(started.elapsed())
+                .min(fixture_time_left(self.deadline));
+            match self.reports.recv_timeout(remaining) {
                 Ok(Event::Ready(_)) => {}
                 Ok(Event::Exited(result)) => {
                     self.finished = true;
                     return result;
+                }
+                Err(RecvTimeoutError::Timeout) if fixture_time_left(self.deadline).is_zero() => {
+                    return Err(fixture_deadline_error());
                 }
                 Err(error) => return Err(wait_error(error, "exit")),
             }
@@ -290,6 +333,16 @@ impl Drop for Process {
             let _ = self.stop(Signal::Kill, CLEANUP_TIMEOUT);
         }
     }
+}
+
+fn fixture_time_left(deadline: Option<Instant>) -> Duration {
+    deadline.map_or(Duration::MAX, |deadline| {
+        deadline.saturating_duration_since(Instant::now())
+    })
+}
+
+fn fixture_deadline_error() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "native CLI fixture deadline")
 }
 
 fn wait_error(error: RecvTimeoutError, phase: &str) -> io::Error {

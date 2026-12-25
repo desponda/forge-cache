@@ -34,4 +34,4 @@ cargo run --locked --manifest-path native/service/Cargo.toml --example forge-ver
   native-cli native/service/target/release/forge-service
 ```
 
-The fixture uses only temporary synthetic stores and loopback services. It checks the command usage, rejected arguments and budgets, membership generation and cursor behavior, repeated maintenance operations, and retained blob contents after eviction, compaction, trimming and reopen. It does not replace the REAPI wire, crash-recovery or production gates in [verification](VERIFICATION.md) and [production requirements](PRODUCTION.md).
+The fixture uses only temporary synthetic stores and loopback services. Its commands, service readiness checks and exit waits share one 180-second deadline. Each operation also retains its own shorter timeout. It checks the command usage, rejected arguments and budgets, membership generation and cursor behavior, repeated maintenance operations, and retained blob contents after eviction, compaction, trimming and reopen. It does not replace the REAPI wire, crash-recovery or production gates in [verification](VERIFICATION.md) and [production requirements](PRODUCTION.md).

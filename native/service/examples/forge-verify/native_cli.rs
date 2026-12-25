@@ -15,7 +15,7 @@ use std::{
     net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tonic::{
     Code,
@@ -27,6 +27,7 @@ use wire::build::bazel::remote::execution::v2::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Snapshot = BTreeMap<OsString, ([u8; 32], u64)>;
+const FIXTURE_TIMEOUT: Duration = Duration::from_secs(180);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -47,12 +48,16 @@ pub fn run(args: impl Iterator<Item = OsString>) -> std::result::Result<(), Stri
         .enable_all()
         .build()
         .map_err(|err| err.to_string())?;
+    let deadline = Instant::now() + FIXTURE_TIMEOUT;
     runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(180), exercise(&binary))
+        tokio::time::timeout_at(deadline.into(), exercise(&binary, deadline))
             .await
             .map_err(|_| "native CLI fixture deadline".to_owned())?
             .map_err(|error| error.to_string())
     })?;
+    if Instant::now() >= deadline {
+        return Err("native CLI fixture deadline".into());
+    }
     println!("Native maintenance and membership CLI contracts passed");
     Ok(())
 }
@@ -60,18 +65,21 @@ pub fn run(args: impl Iterator<Item = OsString>) -> std::result::Result<(), Stri
 struct Fixture<'a> {
     binary: &'a Path,
     root: TestRoot,
+    deadline: Instant,
 }
 
 impl Fixture<'_> {
     fn cli(&self, args: &[&str], expected: i32) -> Result<String> {
-        let result = super::process::output(
+        let result = super::process::output_until(
             Command::new(self.binary)
                 .env_clear()
                 .current_dir(self.root.path())
                 .args(args),
             COMMAND_TIMEOUT,
+            self.deadline,
             1 << 20,
-        )?;
+        )
+        .map_err(|error| format!("CLI {args:?}: {error}"))?;
         let out = String::from_utf8(result.stdout)?;
         let err = String::from_utf8(result.stderr)?;
         if result.status.code() != Some(expected) || (expected == 0 && !err.is_empty()) {
@@ -100,7 +108,9 @@ impl Fixture<'_> {
         } else {
             cmd.arg(dir).arg("0").env("FORGE_PREFILL_SOURCE", "1");
         }
-        Ok(self.root.start(cmd, STARTUP_TIMEOUT)?)
+        self.root
+            .start_until(cmd, STARTUP_TIMEOUT, self.deadline)
+            .map_err(|error| format!("start service in {}: {error}", dir.display()).into())
     }
 }
 
@@ -455,11 +465,66 @@ async fn cluster(f: &Fixture<'_>) -> Result<()> {
     Ok(())
 }
 
-async fn exercise(binary: &Path) -> Result<()> {
+async fn exercise(binary: &Path, deadline: Instant) -> Result<()> {
     let fixture = Fixture {
         binary,
         root: TestRoot::new()?,
+        deadline,
     };
     maintenance(&fixture).await?;
     cluster(&fixture).await
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    #[test]
+    fn consecutive_synchronous_commands_share_one_deadline() {
+        let fixture = Fixture {
+            binary: Path::new("/bin/sh"),
+            root: TestRoot::new().unwrap(),
+            deadline: Instant::now() + Duration::from_secs(1),
+        };
+        fixture.cli(&["-c", "exit 0"], 0).unwrap();
+        let error = fixture.cli(&["-c", "exec /bin/sleep 2"], 0).unwrap_err();
+        assert!(error.to_string().contains("deadline"), "{error}");
+        let error = fixture.cli(&["-c", ": > late-child"], 0).unwrap_err();
+        assert!(error.to_string().contains("deadline"), "{error}");
+        assert!(!fixture.root.path().join("late-child").exists());
+    }
+
+    #[test]
+    fn expired_service_start_does_not_launch_a_child() {
+        let fixture = Fixture {
+            binary: Path::new("/not-a-fixture-executable"),
+            root: TestRoot::new().unwrap(),
+            deadline: Instant::now(),
+        };
+        let error = fixture.start(fixture.root.path(), None).err().unwrap();
+        assert!(error.to_string().contains("deadline"), "{error}");
+    }
+
+    #[test]
+    fn slow_readiness_and_exit_use_the_remaining_fixture_budget() {
+        let root = TestRoot::new().unwrap();
+        let mut silent = Command::new("/bin/sleep");
+        silent.arg("5");
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let error = root
+            .start_until(silent, STARTUP_TIMEOUT, deadline)
+            .err()
+            .unwrap();
+        assert!(error.error.to_string().contains("deadline"), "{error}");
+
+        let mut owner = Command::new("/bin/sh");
+        owner.args([
+            "-c",
+            "trap '' TERM; printf '127.0.0.1:1\n'; exec /bin/sleep 5",
+        ]);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut service = root.start_until(owner, STARTUP_TIMEOUT, deadline).unwrap();
+        let error = service.terminate(EXIT_TIMEOUT).unwrap_err();
+        assert!(error.to_string().contains("deadline"), "{error}");
+    }
 }
