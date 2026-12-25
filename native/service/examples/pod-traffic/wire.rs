@@ -1,5 +1,5 @@
 //! Strict REAPI requests for the guest-load-v1 fixture.
-use super::{BLOB_BYTES, Failure, Result};
+use super::{BLOB_BYTES, Failure, Result, Timing};
 use sha2::{Digest as _, Sha256};
 use std::{future::Future, time::Duration};
 use tokio::time::{Instant, timeout_at};
@@ -120,7 +120,7 @@ fn check_status(status: Option<&rpc::Status>) -> Result<()> {
     Err(grpc(Code::from_i32(code)))
 }
 
-pub(super) async fn upload(client: &mut Client, blob: Blob, phase: Instant) -> Result<()> {
+pub(super) async fn upload(client: &mut Client, blob: Blob, phase: Instant) -> Result<Timing> {
     let limit = deadline(phase)?;
     let mut request = Request::new(BatchUpdateBlobsRequest {
         digest_function: SHA256,
@@ -133,7 +133,22 @@ pub(super) async fn upload(client: &mut Client, blob: Blob, phase: Instant) -> R
     });
     request.set_timeout(limit.saturating_duration_since(Instant::now()));
     let reply = call(limit, client.batch_update_blobs(request)).await?;
-    on_time(limit, check_upload(&blob.digest, reply))
+    upload_timing(&blob.digest, reply, limit)
+}
+
+fn upload_timing(
+    expected: &Digest,
+    reply: BatchUpdateBlobsResponse,
+    limit: Instant,
+) -> Result<Timing> {
+    check_upload(expected, reply)?;
+    // A validated acknowledgement remains evidence even when its deadline
+    // expires. Only on-time writes may qualify as a foreground witness.
+    Ok(if Instant::now() >= limit {
+        Timing::Late
+    } else {
+        Timing::OnTime
+    })
 }
 
 fn check_upload(expected: &Digest, reply: BatchUpdateBlobsResponse) -> Result<()> {

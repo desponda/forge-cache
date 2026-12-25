@@ -33,6 +33,12 @@ const AUDIT: Duration = Duration::from_secs(12);
 type Result<T> = std::result::Result<T, Failure>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Timing {
+    OnTime,
+    Late,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Failure {
     Deadline,
     Outage(Code),
@@ -133,6 +139,7 @@ fn micros(duration: Duration) -> u64 {
 #[derive(Default)]
 struct Samples {
     successes: Vec<u64>,
+    late: Vec<u64>,
     failures: Vec<u64>,
 }
 
@@ -147,7 +154,11 @@ impl Samples {
             };
             json!({ "count": sorted.len(), "p50_us": at(50), "p95_us": at(95), "p99_us": at(99) })
         }
-        json!({ "ok": timing(&self.successes), "failed": timing(&self.failures) })
+        json!({
+            "ok": timing(&self.successes),
+            "late": timing(&self.late),
+            "failed": timing(&self.failures),
+        })
     }
 }
 
@@ -250,8 +261,28 @@ impl Run {
     ) -> Result<T> {
         let start = Instant::now();
         let result = request.await;
-        let elapsed = micros(start.elapsed());
-        let failure = result.as_ref().err().copied();
+        self.record_attempt(
+            phase,
+            op,
+            first_index,
+            start.elapsed(),
+            result
+                .as_ref()
+                .map(|_| Timing::OnTime)
+                .map_err(|error| *error),
+        )?;
+        result
+    }
+
+    fn record_attempt(
+        &mut self,
+        phase: &'static str,
+        op: Operation,
+        first_index: Option<u64>,
+        elapsed: Duration,
+        result: Result<Timing>,
+    ) -> Result<()> {
+        let elapsed = micros(elapsed);
         if phase == "traffic" {
             let samples = match op {
                 Operation::Connect => &mut self.connect,
@@ -260,21 +291,25 @@ impl Run {
                 Operation::Readback => &mut self.readback,
                 Operation::AuditSeed | Operation::AuditAck => unreachable!(),
             };
-            match failure {
-                Some(error) => {
+            match result {
+                Err(error) => {
                     samples.failures.push(elapsed);
                     self.outage.observe(error, Instant::now());
                 }
-                None => samples.successes.push(elapsed),
+                Ok(Timing::OnTime) => samples.successes.push(elapsed),
+                Ok(Timing::Late) => samples.late.push(elapsed),
             }
         }
+        let outcome = match result {
+            Ok(Timing::OnTime) => "ok",
+            Ok(Timing::Late) => "late",
+            Err(error) => error.label(),
+        };
         self.event(json!({
             "event": "attempt", "phase": phase, "op": op.label(),
             "index": first_index, "latency_us": elapsed,
-            "outcome": failure.map_or("ok", Failure::label),
-            "grpc_code": failure.and_then(Failure::code),
-        }))?;
-        result
+            "outcome": outcome, "grpc_code": result.err().and_then(Failure::code),
+        }))
     }
 
     async fn seed_sweep(
@@ -308,6 +343,24 @@ impl Run {
             read_back: false,
         });
         Ok(())
+    }
+
+    fn record_write_result(
+        &mut self,
+        index: u64,
+        digest: String,
+        elapsed: Duration,
+        result: Result<Timing>,
+    ) -> Result<()> {
+        self.record_attempt("traffic", Operation::Write, Some(index), elapsed, result)?;
+        if let Err(error) = result {
+            self.attempts_without_ack += 1;
+            self.event(json!({
+                "event": "unacknowledged", "index": index, "sha256": digest, "outcome": error.label(),
+            }))?;
+            return Err(error);
+        }
+        self.acknowledge(index, digest)
     }
 
     async fn read_pending(&mut self, client: &mut Client, deadline: Instant) -> Result<()> {
@@ -361,20 +414,9 @@ impl Run {
         // Emit the digest before dispatch. A cancelled or incomplete exchange is
         // never included in the acknowledgement ledger or retried at this index.
         self.event(json!({ "event": "write_begin", "index": index, "sha256": digest }))?;
-        if let Err(error) = self
-            .attempt(
-                "traffic",
-                Operation::Write,
-                Some(index),
-                wire::upload(client, blob, deadline),
-            )
-            .await
-        {
-            self.attempts_without_ack += 1;
-            self.event(json!({ "event": "unacknowledged", "index": index, "sha256": digest, "outcome": error.label() }))?;
-            return Err(error);
-        }
-        self.acknowledge(index, digest)?;
+        let start = Instant::now();
+        let result = wire::upload(client, blob, deadline).await;
+        self.record_write_result(index, digest, start.elapsed(), result)?;
         self.read_pending(client, deadline).await
     }
 

@@ -29,7 +29,8 @@ Wait for `ready` and the first `ack`. Replace the target pod and
 restore the forward if needed. Record pod UIDs and replacement milestones
 independently. For an observed outage, require a foreground `transport`
 or `deadline` attempt during the fault, a later `read_recovered`, and
-an `ack` after recovery. A brief restart can fit between probes.
+an on-time `ack` after recovery. Match its index to a write `attempt` with
+`outcome="ok"`. A brief restart can fit between probes.
 Once you have the foreground evidence, request the final audit.
 
 ```sh
@@ -56,12 +57,16 @@ Every JSONL record carries `schema=forge-pod-traffic-v1` and monotonic
 microseconds `t_us` since process start.
 
 - `attempt` records phase, operation, outcome, gRPC code and elapsed
-  validation or connection time. The summary keeps successful and
+  validation or connection time. The summary keeps on-time, late and
   failed samples separately, with nearest-rank p50, p95 and p99.
 - `write_begin` records the intended index and digest before sending.
   Only an exact successful singleton reply produces a flushed `ack`
-  containing index, SHA-256 and size. `unacknowledged` or a
-  `write_begin` without a subsequent outcome marks an unknown result.
+  containing index, SHA-256 and size. A reply validated at or after the
+  deadline produces a write `attempt` with `outcome="late"` followed by an
+  ordinary `ack`. It counts in the acknowledgement total and full survival
+  audit. Only on-time writes qualify for the foreground witness.
+  `unacknowledged` or a `write_begin` without a subsequent outcome marks
+  an unknown result.
   The server may have stored those bytes. The client skips that index
   in the audit and never resends it.
 - `readback` confirms an acknowledged write byte for byte. A readback

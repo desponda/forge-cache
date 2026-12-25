@@ -122,3 +122,69 @@ fn expired_reply_cannot_pass_or_hide_corruption() {
     let integrity = Err(Failure::Integrity("wrong bytes"));
     assert_eq!(on_time::<()>(expired, integrity), integrity);
 }
+
+#[tokio::test]
+async fn observed_late_ack_reaches_exact_audit_and_silent_timeout_does_not() {
+    let expired = Instant::now() - Duration::from_secs(1);
+    let elapsed = Duration::from_secs(1);
+    let blob = Blob::at(48);
+    let reply = BatchUpdateBlobsResponse {
+        responses: vec![writes::Response {
+            digest: Some(blob.digest.clone()),
+            ..Default::default()
+        }],
+    };
+
+    // Fix the order explicitly: an exact reply is available to validation
+    // after the deadline, while a separate RPC stays silent throughout.
+    let observed = call(
+        expired,
+        std::future::ready(Ok(Response::new(reply.clone()))),
+    )
+    .await
+    .unwrap();
+    let mut malformed = reply;
+    malformed.responses[0].digest.as_mut().unwrap().size_bytes -= 1;
+    assert!(matches!(
+        upload_timing(&blob.digest, malformed, expired),
+        Err(Failure::Integrity(_)),
+    ));
+    let late = upload_timing(&blob.digest, observed, expired);
+    assert_eq!(late, Ok(Timing::Late));
+
+    let mut state = crate::Run::new(Instant::now());
+    state
+        .record_write_result(48, blob.digest.hash.clone(), elapsed, late)
+        .unwrap();
+    let silent: Result<BatchUpdateBlobsResponse> = call(expired, std::future::pending()).await;
+    assert_eq!(
+        state.record_write_result(
+            49,
+            Blob::at(49).digest.hash,
+            elapsed,
+            silent.map(|_| unreachable!())
+        ),
+        Err(Failure::Deadline)
+    );
+    assert_eq!(state.attempts_without_ack, 1);
+    assert_eq!(state.write.report()["late"]["count"], 1);
+    assert_eq!(state.write.report()["ok"]["count"], 0);
+    assert_eq!(state.write.report()["failed"]["count"], 1);
+
+    let audited = state.audit_batch().unwrap();
+    assert_eq!(audited.len(), 1);
+    assert_eq!(audited[0].digest, blob.digest);
+    assert_eq!(
+        check_read(
+            &audited,
+            BatchReadBlobsResponse {
+                responses: vec![returned(&blob)]
+            }
+        ),
+        Ok(())
+    );
+    assert!(matches!(
+        check_read(&audited, BatchReadBlobsResponse { responses: vec![] }),
+        Err(Failure::Integrity(_))
+    ));
+}

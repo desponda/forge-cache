@@ -40,6 +40,7 @@ fn pressure_alone_does_not_open_an_outage_and_recovery_counts_once() {
 fn latency_keeps_refusals_and_does_not_invent_empty_quantiles() {
     let successful = Samples {
         successes: (1..=100).rev().collect(),
+        late: vec![700],
         failures: vec![220, 400],
     };
     let value = successful.report();
@@ -48,6 +49,8 @@ fn latency_keeps_refusals_and_does_not_invent_empty_quantiles() {
     assert_eq!(value["ok"]["p99_us"], 99);
     assert_eq!(value["failed"]["count"], 2);
     assert_eq!(value["failed"]["p99_us"], 400);
+    assert_eq!(value["late"]["count"], 1);
+    assert_eq!(value["late"]["p99_us"], 700);
     assert!(Samples::default().report()["failed"]["p99_us"].is_null());
 }
 
