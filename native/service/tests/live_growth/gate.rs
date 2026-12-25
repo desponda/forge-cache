@@ -1,9 +1,12 @@
-//! Pause one copy RPC headed to a real destination owner. Forward HTTP/2
+//! Pause one write RPC headed to a real owner. Forward HTTP/2
 //! bodies and headers unchanged, including the owner's actual replica pin.
 use std::{
     convert::Infallible,
     net::{Ipv4Addr, SocketAddrV4},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
@@ -16,11 +19,18 @@ use tonic::{
 };
 use tower::{ServiceExt, service_fn};
 
-type Hold = (oneshot::Sender<()>, oneshot::Receiver<()>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WriteKind {
+    Batch,
+    Stream,
+}
+
+type Hold = (oneshot::Sender<WriteKind>, oneshot::Receiver<()>);
 
 pub(super) struct Gate {
     pub(super) port: u16,
     next: Arc<Mutex<Option<Hold>>>,
+    inventory_calls: Arc<AtomicUsize>,
     server: JoinHandle<()>,
 }
 
@@ -33,18 +43,25 @@ impl Gate {
             .connect_timeout(Duration::from_secs(1));
         let next = Arc::new(Mutex::new(None::<Hold>));
         let gate = Arc::clone(&next);
+        let inventory_calls = Arc::new(AtomicUsize::new(0));
+        let inventory = Arc::clone(&inventory_calls);
         let proxy = service_fn(move |request: http::Request<Body>| {
-            let hold = match request.uri().path() {
-                "/google.bytestream.ByteStream/Write"
-                | "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs" => {
-                    gate.lock().unwrap().take()
+            let kind = match request.uri().path() {
+                "/google.bytestream.ByteStream/Write" => Some(WriteKind::Stream),
+                "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs" => {
+                    Some(WriteKind::Batch)
+                }
+                "/forge.migration.v1.Migration/ListCas" => {
+                    inventory.fetch_add(1, Ordering::SeqCst);
+                    None
                 }
                 _ => None,
             };
+            let hold = kind.and_then(|kind| gate.lock().unwrap().take().map(|hold| (kind, hold)));
             let endpoint = endpoint.clone();
             async move {
-                if let Some((arrived, release)) = hold {
-                    let _ = arrived.send(());
+                if let Some((kind, (arrived, release))) = hold {
+                    let _ = arrived.send(kind);
                     if !matches!(timeout(Duration::from_secs(4), release).await, Ok(Ok(()))) {
                         return Ok::<_, Infallible>(
                             Status::unavailable("fixture copy gate expired").into_http(),
@@ -67,10 +84,19 @@ impl Gate {
                 .await
                 .expect("serve destination gate");
         });
-        Self { port, next, server }
+        Self {
+            port,
+            next,
+            inventory_calls,
+            server,
+        }
     }
 
-    pub(super) fn arm(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    pub(super) fn inventory_calls(&self) -> usize {
+        self.inventory_calls.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn arm(&self) -> (oneshot::Receiver<WriteKind>, oneshot::Sender<()>) {
         let (arrived, arrival) = oneshot::channel();
         let (release, held) = oneshot::channel();
         assert!(self.next.lock().unwrap().replace((arrived, held)).is_none());

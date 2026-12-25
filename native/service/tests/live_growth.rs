@@ -23,12 +23,12 @@ mod wire {
     tonic::include_proto!("api");
 }
 
-use gate::Gate;
+use gate::{Gate, WriteKind};
 use oracle::Placement;
 use process::{POLL, Process};
 use sha2::{Digest as _, Sha256};
 use std::{
-    fs,
+    fs::{self, File, TryLockError},
     net::SocketAddrV4,
     os::unix::process::ExitStatusExt,
     path::Path,
@@ -41,10 +41,14 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tonic::transport::{Channel, Endpoint};
-use wire::build::bazel::remote::execution::v2::{
-    ActionResult, BatchReadBlobsRequest, BatchUpdateBlobsRequest, Digest, GetActionResultRequest,
-    UpdateActionResultRequest, action_cache_client::ActionCacheClient, batch_update_blobs_request,
-    content_addressable_storage_client::ContentAddressableStorageClient,
+use wire::{
+    build::bazel::remote::execution::v2::{
+        ActionResult, BatchReadBlobsRequest, BatchUpdateBlobsRequest, Digest,
+        GetActionResultRequest, UpdateActionResultRequest, action_cache_client::ActionCacheClient,
+        batch_update_blobs_request,
+        content_addressable_storage_client::ContentAddressableStorageClient,
+    },
+    google::bytestream::{WriteRequest, byte_stream_client::ByteStreamClient},
 };
 
 const START: Duration = Duration::from_secs(5);
@@ -58,7 +62,7 @@ struct Blob {
     moves: bool,
 }
 
-fn corpus(model: &Placement) -> ([Blob; 8], [[Blob; 2]; 4]) {
+fn corpus(model: &Placement) -> ([Blob; 8], [[Blob; 2]; 4], [Blob; 3]) {
     let mut moving = Vec::new();
     let mut staying = Vec::new();
     for nonce in 0..128_u32 {
@@ -93,6 +97,7 @@ fn corpus(model: &Placement) -> ([Blob; 8], [[Blob; 2]; 4]) {
     (
         [a, b, c, d, e, f, g, h],
         [during_failure, during_interrupt, during_success, after],
+        std::array::from_fn(|_| moving.pop().unwrap()),
     )
 }
 
@@ -155,6 +160,32 @@ async fn write(client: &Channel, blobs: &[Blob]) {
             "{reply:?}"
         );
     }
+}
+
+async fn write_stream(client: &Channel, blob: &Blob) {
+    let mid = blob.bytes.len() / 2;
+    let parts = [
+        WriteRequest {
+            resource_name: format!(
+                "uploads/live-fixture/blobs/{}/{}",
+                blob.digest.hash, blob.digest.size_bytes
+            ),
+            data: blob.bytes[..mid].to_vec(),
+            ..Default::default()
+        },
+        WriteRequest {
+            write_offset: mid as i64,
+            finish_write: true,
+            data: blob.bytes[mid..].to_vec(),
+            ..Default::default()
+        },
+    ];
+    let committed = ByteStreamClient::new(client.clone())
+        .write(tokio_stream::iter(parts))
+        .await
+        .expect("acknowledge two-frame ByteStream write")
+        .into_inner();
+    assert_eq!(committed.committed_size, blob.digest.size_bytes);
 }
 
 async fn read(client: &Channel, blobs: &[(&Blob, bool)]) {
@@ -233,12 +264,119 @@ async fn refusal(mut child: Process) {
     );
 }
 
-async fn copy_dispatched(child: &mut Process, arrived: oneshot::Receiver<()>) {
+async fn copy_dispatched(child: &mut Process, arrived: oneshot::Receiver<WriteKind>) {
     tokio::select! {
         exit = child.wait() => panic!("grow-live exited before target copy dispatch: {exit:?}"),
-        signal = timeout(START, arrived) => signal.expect("target copy dispatch deadline")
-            .expect("copy gate dropped before dispatch"),
+        signal = timeout(START, arrived) => {
+            signal.expect("target copy dispatch deadline").expect("copy gate dropped before dispatch");
+        },
     }
+}
+
+async fn wait_for_placement_unlock(file: &File) {
+    loop {
+        match file.try_lock_shared() {
+            Ok(()) => return,
+            Err(TryLockError::WouldBlock) => sleep(POLL).await,
+            Err(error) => panic!("could not observe placement lock: {error}"),
+        }
+    }
+}
+
+async fn cancel_after_draining_upload(
+    authority: &Path,
+    target_ports: [u16; 3],
+    foreground: &Channel,
+    source_gate: &Gate,
+    target_gate: &Gate,
+    old_upload: &Blob,
+    bridge_probe: &Blob,
+) {
+    let (arrived, release_old) = source_gate.arm();
+    let old = write_stream(foreground, old_upload);
+    tokio::pin!(old);
+    tokio::select! {
+        signal = timeout(RPC, arrived) => assert_eq!(
+            signal.expect("old-only upload dispatch deadline").unwrap(),
+            WriteKind::Stream
+        ),
+        () = &mut old => panic!("old-only upload returned before releasing its source write"),
+    }
+
+    let initial_inventory_calls = source_gate.inventory_calls();
+    let (arrived, release_probe) = target_gate.arm();
+    let mut growth = grow(authority, 1, target_ports);
+    let (done, mut stop) = oneshot::channel();
+    let probe = async {
+        // One idempotent moving write at a time. Its next RPC will use staging
+        // after the route changes, which is witnessed at the destination.
+        loop {
+            write(foreground, std::slice::from_ref(bridge_probe)).await;
+            if stop.try_recv().is_ok() {
+                return;
+            }
+        }
+    };
+    tokio::pin!(probe);
+    tokio::select! {
+        signal = timeout(Duration::from_secs(2), arrived) => assert_eq!(
+            signal.expect("destination did not see a staged write while the old upload was held").unwrap(),
+            WriteKind::Batch,
+            "migration copied data before the old-only upload drained"
+        ),
+        () = &mut old => panic!("old-only upload returned while its source write was held"),
+        () = &mut probe => panic!("staging probe ended before reaching the destination"),
+        result = growth.wait() => panic!("growth ended before the staging witness: {result:?}"),
+    }
+    done.send(()).unwrap();
+    release_probe
+        .send(())
+        .expect("release the staged foreground write");
+    timeout(RPC, &mut probe)
+        .await
+        .expect("staged write acknowledgement");
+    assert_eq!(
+        source_gate.inventory_calls(),
+        initial_inventory_calls,
+        "migration scanned a source while its old-only upload was held"
+    );
+    let (copy_arrived, release_copy) = target_gate.arm();
+    // The gate times out after four seconds. Bound the entire drain/abort
+    // interval below that so an expired copy cannot account for the rollback.
+    timeout(RPC, async {
+        release_old
+            .send(())
+            .expect("old-only upload must still be held");
+        old.await;
+        copy_dispatched(&mut growth, copy_arrived).await;
+
+        assert!(
+            !release_copy.is_closed(),
+            "copy gate must be held at CLI kill"
+        );
+        let placement = File::open(authority.join("placement.v1")).unwrap();
+        assert!(matches!(
+            placement.try_lock_shared(),
+            Err(TryLockError::WouldBlock)
+        ));
+        assert!(
+            growth.poll().unwrap().is_none(),
+            "grow-live exited before cancellation"
+        );
+        assert!(
+            Command::new("/bin/kill")
+                .env_clear()
+                .args(["-KILL", &growth.pid().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(status(&mut growth).await.signal(), Some(9));
+        wait_for_placement_unlock(&placement).await;
+        drop(release_copy);
+    })
+    .await
+    .expect("drain old upload and observe CLI cancellation before the copy gate expires");
 }
 
 async fn inspect(authority: &Path, generation: u64, ports: &[[u16; 3]], expected: &Placement) {
@@ -272,11 +410,17 @@ async fn live_growth_fences_edges_and_preserves_commits_through_owner_and_author
     let authority = root.store("authority").unwrap();
     let initial = Placement::initial(1).unwrap();
     let expanded = initial.append(WEIGHT).unwrap();
-    let (seed, [during_failure, during_interrupt, during_success, after]) = corpus(&expanded);
+    let (
+        seed,
+        [during_failure, during_interrupt, during_success, after],
+        [old_upload, bridge_probe, after_cancel],
+    ) = corpus(&expanded);
     let sources = std::array::from_fn::<_, 3, _>(|i| {
         owner(&root, &root.store(&format!("source-{i}")).unwrap(), 0)
     });
-    let source_ports = sources.each_ref().map(|member| member.ready.address.port());
+    let source_gate = Gate::start(sources[0].ready.address).await;
+    let mut source_ports = sources.each_ref().map(|member| member.ready.address.port());
+    source_ports[0] = source_gate.port;
     let first_store = root.store("target-0").unwrap();
     let mut first_target = owner(&root, &first_store, 0);
     let first_address = first_target.ready.address;
@@ -386,6 +530,25 @@ async fn live_growth_fences_edges_and_preserves_commits_through_owner_and_author
     read(&foreground, &interrupted_rows).await;
     action_at(&foreground, &action_key, &action).await;
 
+    cancel_after_draining_upload(
+        &authority,
+        target_ports,
+        &foreground,
+        &source_gate,
+        &gate,
+        &old_upload,
+        &bridge_probe,
+    )
+    .await;
+    assert_eq!(fs::read(&members).unwrap(), old);
+    inspect(&authority, 1, &groups[..1], &initial).await;
+    action_at(&foreground, &action_key, &action).await;
+    read(&foreground, &[(&old_upload, true), (&bridge_probe, true)]).await;
+    write_stream(&foreground, &after_cancel).await;
+    for owner in [&first_target, &second_target, &third_target] {
+        read(&channel(owner.ready.address), &[(&after_cancel, false)]).await;
+    }
+
     let (arrived, release) = gate.arm();
     let mut growth = grow(&authority, 1, target_ports);
     copy_dispatched(&mut growth, arrived).await;
@@ -393,7 +556,8 @@ async fn live_growth_fences_edges_and_preserves_commits_through_owner_and_author
     // both operations on the original router have completed.
     tokio::join!(
         read(&foreground, &foreground_reads),
-        write(&foreground, &during_success)
+        write_stream(&foreground, &during_success[0]),
+        write(&foreground, &during_success[1..])
     );
     assert_eq!(
         fs::read(&members).unwrap(),
@@ -450,7 +614,8 @@ async fn live_growth_fences_edges_and_preserves_commits_through_owner_and_author
         .chain(&during_failure)
         .chain(&during_interrupt)
         .chain(&during_success)
-        .chain(&after);
+        .chain(&after)
+        .chain([&old_upload, &bridge_probe, &after_cancel]);
     refusal(grow(&authority, 1, fresh_ports)).await;
     assert_eq!(fs::read(&members).unwrap(), committed);
     inspect(&authority, 2, &groups, &expanded).await;
