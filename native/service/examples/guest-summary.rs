@@ -1,17 +1,14 @@
-//! Compare completed guest-load scale verify records in ordered owner triplets.
-//! Each triplet is one trial with 3, 6 and 12 owner guests on one physical host.
-//!
-//! Pass one JSON report file per topology, in that order, then repeat the
-//! triplet for each paired trial. The reports must match in workload range,
-//! client count and placement distribution. Example tests check paired math
-//! and reject mismatched, incomplete, duplicate-field and oversized reports.
-//! Run them with `cargo test --example guest-summary`. See
-//! `docs/GUEST_SCALE.md` for the command and evidence limits.
+//! Compare matched guest scale verification records with topology evidence.
+//! See `docs/GUEST_SCALE.md` for the capture protocol and evidence limits.
 #![forbid(unsafe_code)]
 
-use serde_json::{Deserializer, Map, Value, json};
+#[path = "guest-summary/evidence.rs"]
+mod evidence;
+
+use evidence::Evidence;
+use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     env, fs,
     io::{self, Read, Write},
     path::Path,
@@ -23,7 +20,7 @@ const MAX_REPORT_BYTES: usize = 8192;
 const MAX_ITEMS: u64 = 1 << 20;
 const BLOB_BYTES: u64 = 128 << 10;
 const BATCH_ITEMS: u64 = 16;
-const USAGE: &str = "usage: guest-summary 3_OWNER_JSON 6_OWNER_JSON 12_OWNER_JSON [3_OWNER_JSON 6_OWNER_JSON 12_OWNER_JSON ...]";
+const USAGE: &str = "usage: guest-summary EVIDENCE_JSON EVIDENCE_JSON EVIDENCE_JSON [...]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Workload {
@@ -49,47 +46,6 @@ fn require(condition: bool, reason: &'static str) -> io::Result<()> {
         Ok(())
     } else {
         Err(invalid(reason))
-    }
-}
-
-fn whitespace(input: &str) -> &str {
-    input.trim_start_matches([' ', '\t', '\r', '\n'])
-}
-
-// serde_json's map keeps only the last occurrence of a duplicate field.
-// Walk each accepted object layer before inserting to reject ambiguity.
-fn object(input: &str, allow_child_objects: bool) -> io::Result<Value> {
-    let mut rest = whitespace(input)
-        .strip_prefix('{')
-        .ok_or_else(|| invalid("expected a JSON object"))?;
-    let mut fields = Map::new();
-    loop {
-        let mut keys = Deserializer::from_str(rest).into_iter::<String>();
-        let key = keys.next().ok_or_else(|| invalid("missing JSON key"))??;
-        rest = whitespace(&rest[keys.byte_offset()..])
-            .strip_prefix(':')
-            .ok_or_else(|| invalid("missing JSON field separator"))?;
-        let mut values = Deserializer::from_str(rest).into_iter::<Value>();
-        let mut value = values
-            .next()
-            .ok_or_else(|| invalid("missing JSON value"))??;
-        let end = values.byte_offset();
-        if value.is_object() {
-            require(allow_child_objects, "unexpected nested JSON object")?;
-            value = object(&rest[..end], false)?;
-        }
-        require(fields.insert(key, value).is_none(), "duplicate JSON field")?;
-        rest = whitespace(&rest[end..]);
-        if let Some(next) = rest.strip_prefix(',') {
-            rest = next;
-        } else if rest
-            .strip_prefix('}')
-            .is_some_and(|tail| whitespace(tail).is_empty())
-        {
-            return Ok(Value::Object(fields));
-        } else {
-            return Err(invalid("expected one complete JSON object"));
-        }
     }
 }
 
@@ -129,12 +85,7 @@ fn rate_agrees(reported: f64, expected: f64) -> bool {
     positive(expected) && (reported / expected - 1.0).abs() <= 1e-12
 }
 
-fn parse(input: &str) -> io::Result<Run> {
-    require(
-        input.len() <= MAX_REPORT_BYTES,
-        "scale report exceeds 8192 bytes",
-    )?;
-    let row = object(input, true)?;
+fn parse_load(row: &Value) -> io::Result<Run> {
     require(
         row.as_object().is_some_and(|fields| fields.len() == 20)
             && row["workload"] == "guest-load-scale-v1"
@@ -144,34 +95,34 @@ fn parse(input: &str) -> io::Result<Run> {
         "expected a completed guest-load-scale-v1 verify report",
     )?;
     require(
-        (1..=u16::MAX as u64).contains(&count(&row, "port")?),
-        "invalid port",
+        count(row, "port")? == 19000,
+        "expected guest router port 19000",
     )?;
-    let first = count(&row, "first")?;
-    let items = count(&row, "requestedCount")?;
-    let clients = count(&row, "clients")?;
+    let first = count(row, "first")?;
+    let items = count(row, "requestedCount")?;
+    let clients = count(row, "clients")?;
     require(
         (1..=MAX_ITEMS).contains(&items)
             && (1..=4).contains(&clients)
             && first.checked_add(items - 1).is_some()
-            && count(&row, "count")? == items
-            && count(&row, "blobBytes")? == BLOB_BYTES
-            && count(&row, "batchItems")? == BATCH_ITEMS
-            && count(&row, "totalBytes")? == items * BLOB_BYTES,
+            && count(row, "count")? == items
+            && count(row, "blobBytes")? == BLOB_BYTES
+            && count(row, "batchItems")? == BATCH_ITEMS
+            && count(row, "totalBytes")? == items * BLOB_BYTES,
         "invalid or incomplete workload totals",
     )?;
 
     let calls = items.div_ceil(BATCH_ITEMS);
     let latency = &row["rpcMs"];
     require(
-        count(&row, "rpcCalls")? == calls
-            && count(&row, "successfulRpcCalls")? == calls
-            && count(&row, "failedRpcCalls")? == 0
+        count(row, "rpcCalls")? == calls
+            && count(row, "successfulRpcCalls")? == calls
+            && count(row, "failedRpcCalls")? == 0
             && latency.as_object().is_some_and(|fields| fields.len() == 4)
             && count(latency, "samples")? == calls,
         "invalid or incomplete RPC totals",
     )?;
-    let elapsed_ms = number(&row, "elapsedMs")?;
+    let elapsed_ms = number(row, "elapsedMs")?;
     let percentiles = [
         (50, number(latency, "p50")?),
         (95, number(latency, "p95")?),
@@ -205,8 +156,8 @@ fn parse(input: &str) -> io::Result<Run> {
     let seconds = elapsed_ms / 1000.0;
     let bytes_per_second = (items * BLOB_BYTES) as f64 / seconds;
     require(
-        rate_agrees(number(&row, "itemsPerSecond")?, items as f64 / seconds)
-            && rate_agrees(number(&row, "bytesPerSecond")?, bytes_per_second),
+        rate_agrees(number(row, "itemsPerSecond")?, items as f64 / seconds)
+            && rate_agrees(number(row, "bytesPerSecond")?, bytes_per_second),
         "throughput disagrees with completed totals and elapsed time",
     )?;
     Ok(Run {
@@ -221,17 +172,34 @@ fn parse(input: &str) -> io::Result<Run> {
     })
 }
 
-fn read_report(path: &Path) -> io::Result<Run> {
+struct Sample {
+    evidence: Evidence,
+    run: Run,
+}
+
+fn parse_sample(input: &str) -> io::Result<Sample> {
+    require(
+        input.len() <= MAX_REPORT_BYTES,
+        "evidence exceeds 8192 bytes",
+    )?;
+    let row = evidence::document(input)?;
+    Ok(Sample {
+        evidence: Evidence::read(&row)?,
+        run: parse_load(&row["verify"])?,
+    })
+}
+
+fn read_report(path: &Path) -> io::Result<Sample> {
     let metadata = fs::metadata(path)?;
     require(
         metadata.is_file() && metadata.len() <= MAX_REPORT_BYTES as u64,
-        "expected a regular scale report file of at most 8192 bytes",
+        "expected a regular scale evidence file of at most 8192 bytes",
     )?;
     let mut input = String::new();
     fs::File::open(path)?
         .take(MAX_REPORT_BYTES as u64 + 1)
         .read_to_string(&mut input)?;
-    parse(&input)
+    parse_sample(&input)
 }
 
 fn median(mut values: Vec<f64>) -> f64 {
@@ -280,13 +248,75 @@ fn summarize(trials: &[[Run; 3]]) -> io::Result<Value> {
         }));
     }
     Ok(json!({
-        "workload": "guest-summary-v1",
+        "workload": "guest-summary-v2",
         "scope": "single-physical-host guest comparison",
-        "trials": trials.len(),
+        "pairedPasses": trials.len(),
         "first": workload.first, "count": workload.count, "clients": workload.clients,
         "blobBytes": BLOB_BYTES, "batchItems": BATCH_ITEMS,
         "results": widths,
     }))
+}
+
+fn compare(mut samples: Vec<Sample>) -> io::Result<Value> {
+    samples.sort_unstable_by_key(|sample| {
+        let e = &sample.evidence;
+        (e.trial, e.pass, e.owners)
+    });
+    let context = &samples.first().ok_or_else(|| invalid(USAGE))?.evidence;
+    let cohort = |e: &Evidence| {
+        e.series == context.series
+            && e.service_build == context.service_build
+            && e.client_build == context.client_build
+            && e.source == context.source
+            && (e.pass == 1) == (context.pass == 1)
+    };
+    let mut boot_layout = BTreeMap::new();
+    let mut layout_boot = BTreeMap::new();
+    for Sample { evidence: e, .. } in &samples {
+        require(cohort(e), "series, build, source or pass class differs")?;
+        let layout = (e.trial, e.owners);
+        let boot = e.boot_id.as_str();
+        require(
+            *boot_layout.entry(boot).or_insert(layout) == layout
+                && *layout_boot.entry(layout).or_insert(boot) == boot,
+            "router boot ID conflicts with trial topology",
+        )?;
+    }
+    let (groups, rest) = samples.as_chunks::<3>();
+    require(rest.is_empty(), "expected complete evidence triplets")?;
+    let mut previous = None;
+    let mut pairs = Vec::with_capacity(groups.len());
+    for group in groups {
+        let e = &group[0].evidence;
+        let key = (e.trial, e.pass);
+        require(
+            Some(key) != previous
+                && group.iter().zip(OWNERS).all(|(sample, owners)| {
+                    let e = &sample.evidence;
+                    (e.trial, e.pass) == key && e.owners == owners
+                }),
+            "each trial and pass requires exactly one 3-, 6- and 12-owner record",
+        )?;
+        previous = Some(key);
+        pairs.push(json!({"trial": e.trial, "pass": e.pass}));
+    }
+    let context = json!({
+        "series": context.series,
+        "serviceBuild": context.service_build,
+        "clientBuild": context.client_build,
+        "source": context.source,
+        "passClass": if context.pass == 1 { "first" } else { "repeated" },
+        "pairs": pairs,
+    });
+    let mut records = samples.into_iter().map(|sample| sample.run);
+    let trials: Vec<_> = std::iter::from_fn(|| {
+        let first = records.next()?;
+        Some([first, records.next().unwrap(), records.next().unwrap()])
+    })
+    .collect();
+    let mut report = summarize(&trials)?;
+    report["evidence"] = context;
+    Ok(report)
 }
 
 fn main() -> io::Result<()> {
@@ -295,32 +325,31 @@ fn main() -> io::Result<()> {
     if paths.is_empty() || paths.len() > limit || paths.len() % OWNERS.len() != 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE));
     }
-    let mut seen = BTreeSet::new();
-    let mut trials = Vec::with_capacity(paths.len() / OWNERS.len());
-    for [baseline, middle, largest] in paths.as_chunks::<3>().0 {
-        let mut load = |name| {
-            let path = Path::new(name);
-            let result = (|| {
-                require(seen.insert(path.canonicalize()?), "report file reused")?;
-                read_report(path)
-            })();
-            result.map_err(|error| invalid(format!("{}: {error}", path.display())))
-        };
-        trials.push([load(baseline)?, load(middle)?, load(largest)?]);
-    }
-    writeln!(io::stdout().lock(), "{}", summarize(&trials)?)
+    let samples = paths
+        .iter()
+        .map(|path| {
+            let path = Path::new(path);
+            read_report(path).map_err(|error| invalid(format!("{}: {error}", path.display())))
+        })
+        .collect::<io::Result<_>>()?;
+    writeln!(io::stdout().lock(), "{}", compare(samples)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn parse(input: &str) -> io::Result<Run> {
+        require(input.len() <= MAX_REPORT_BYTES, "oversized report")?;
+        parse_load(&evidence::document(input)?)
+    }
+
     fn sample(elapsed_ms: f64, p99: f64) -> Value {
         let items = 49;
         let bytes = items * BLOB_BYTES;
         json!({
             "workload":"guest-load-scale-v1", "mode":"verify", "passed":true, "failures":[],
-            "port":8080, "first":100, "requestedCount":items, "count":items, "clients":4,
+            "port":19000, "first":100, "requestedCount":items, "count":items, "clients":4,
             "blobBytes":BLOB_BYTES, "batchItems":BATCH_ITEMS, "totalBytes":bytes,
             "rpcCalls":4, "successfulRpcCalls":4, "failedRpcCalls":0,
             "elapsedMs":elapsed_ms,
@@ -331,6 +360,115 @@ mod tests {
         })
     }
 
+    fn packet(trial: u64, pass: u64, owners: u64) -> Value {
+        let groups = owners / 3;
+        let health: Vec<_> = (0..groups)
+            .map(|group| {
+                let first = 19101 + group * 3;
+                let ports = [first, first + 1, first + 2];
+                json!({
+                    "buckets": 65_536 / groups,
+                    "group": group,
+                    "owners": ports.map(|port| json!({"port": port, "status": "ok"})),
+                    "ports": ports,
+                    "responding_members": 3,
+                    "status": "full",
+                    "weight": 1
+                })
+            })
+            .collect();
+        json!({
+            "schema": "guest-scale-evidence-v1",
+            "series": "trial-fixture",
+            "serviceBuild": "a".repeat(64),
+            "clientBuild": "b".repeat(64),
+            "source": "capture",
+            "trial": trial,
+            "pass": pass,
+            "routerBootId": format!("11111111-2222-4333-8444-{trial:010x}{owners:02x}"),
+            "health": {"generation": 1, "groups": health},
+            "verify": sample(120.0 / owners as f64, 4.0),
+        })
+    }
+
+    fn compare_packets(rows: &[Value]) -> io::Result<Value> {
+        compare(
+            rows.iter()
+                .map(|row| parse_sample(&row.to_string()))
+                .collect::<io::Result<_>>()?,
+        )
+    }
+
+    #[test]
+    fn derives_topology_from_health_and_pairs_matching_trial_and_pass() {
+        let rows: Vec<_> = [2, 3]
+            .into_iter()
+            .flat_map(|pass| [12, 3, 6].map(|owners| packet(4, pass, owners)))
+            .rev()
+            .collect();
+        let result = compare_packets(&rows).unwrap();
+        assert_eq!(result["pairedPasses"], 2);
+        assert_eq!(
+            result["evidence"]["pairs"],
+            json!([{"trial":4,"pass":2},{"trial":4,"pass":3}])
+        );
+        assert_eq!(result["evidence"]["passClass"], "repeated");
+        assert_eq!(result["results"][2]["ownerGuests"], 12);
+        assert_eq!(result["results"][2]["medianEfficiencyVs3OwnerGuests"], 1.0);
+    }
+
+    #[test]
+    fn rejects_missing_mismatched_or_repeated_trial_pass_evidence() {
+        let rows = [3, 6, 12].map(|owners| packet(1, 2, owners));
+        for key in [
+            "pass",
+            "trial",
+            "serviceBuild",
+            "clientBuild",
+            "source",
+            "series",
+        ] {
+            let mut bad = rows.clone();
+            bad[2][key] = match key {
+                "trial" | "pass" => json!(3),
+                "source" => json!("legacy-log"),
+                "series" => json!("different"),
+                _ => json!("c".repeat(64)),
+            };
+            assert!(compare_packets(&bad).is_err(), "{key}");
+        }
+        let mut bad = rows.clone();
+        bad[2] = rows[1].clone();
+        assert!(compare_packets(&bad).is_err());
+        assert!(compare_packets(&rows[..2]).is_err());
+        assert!(compare_packets(&[rows.clone(), rows.clone()].concat()).is_err());
+
+        let mut next = [3, 6, 12].map(|owners| packet(1, 3, owners));
+        next[1]["routerBootId"] = packet(2, 3, 6)["routerBootId"].clone();
+        assert!(compare_packets(&[rows.clone(), next].concat()).is_err());
+        let first = [3, 6, 12].map(|owners| packet(1, 1, owners));
+        assert!(compare_packets(&[rows, first].concat()).is_err());
+    }
+
+    #[test]
+    fn refuses_raw_reports_and_invalid_topology_witnesses() {
+        assert!(parse_sample(&sample(100.0, 4.0).to_string()).is_err());
+        let row = packet(1, 1, 12);
+        let mut bad = row.clone();
+        bad["health"]["generation"] = json!(2);
+        assert!(parse_sample(&bad.to_string()).is_err());
+        let mut bad = row.clone();
+        bad["health"]["groups"][3]["ports"][2] = json!(19109);
+        assert!(parse_sample(&bad.to_string()).is_err());
+        let mut bad = row.clone();
+        bad["health"]["groups"][3]["owners"][2]["status"] = json!("unavailable");
+        assert!(parse_sample(&bad.to_string()).is_err());
+        let duplicate = row
+            .to_string()
+            .replacen("\"port\":19101", "\"port\":1,\"port\":19101", 1);
+        assert!(parse_sample(&duplicate).is_err());
+    }
+
     #[test]
     fn compares_equal_triplets_using_paired_efficiency_and_observed_p99() {
         let run = |ms, p99| parse(&sample(ms, p99).to_string()).unwrap();
@@ -339,7 +477,7 @@ mod tests {
             [run(200.0, 9.0), run(100.0, 10.0), run(50.0, 11.0)],
         ])
         .unwrap();
-        assert_eq!(summary["trials"], 2);
+        assert_eq!(summary["pairedPasses"], 2);
         assert_eq!(summary["results"][1]["medianEfficiencyVs3OwnerGuests"], 1.0);
         assert_eq!(
             summary["results"][2]["medianEfficiencyVs3OwnerGuests"],

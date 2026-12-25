@@ -17,7 +17,7 @@ When configured for [strict reopen](decisions/0014-reopen.md), the serving proce
 
 ## Static cluster mode
 
-The optional [guest lab](GUEST_DISKS.md) compiles a fixed three-link topology for isolated test VMs. Only explicit guest commands select it. One router owns action metadata, membership and repair debt on its own volume. Three owners use distinct ext4 filesystems. The port triple uniquely determines the three private links within the experiment. Normal commands stay on loopback. Address checks depend on trusted point-to-point links. Keep lab volumes separate from other deployments.
+The optional [guest lab](GUEST_DISKS.md) assigns up to four ordered triples of private point-to-point links to isolated test VMs. One router owns action metadata, membership and repair debt on its own volume. Each owner has its own ext4 filesystem. The owner port selects a fixed link, and restart checks enforce the committed layout and pinned identities. The ordinary service listeners bind loopback. The explicit guest topology supports the [fixed-placement scale sweep](GUEST_SCALE.md) and [live append with direct replica audit](GUEST_EXPANSION.md). Its address checks assume trusted links and all guests share a physical failure domain.
 
 [Repair scheduling](decisions/0013-repair-completion.md#progress-past-a-connected-stall) uses one paced job in the normal path. After a job runs for 100 ms, the worker can also pace and process work from one ready group on the same page. At most two repairs run at once, in different groups. A page with no eligible second group or spare transfer capacity waits for the active job.
 

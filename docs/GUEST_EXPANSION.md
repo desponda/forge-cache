@@ -87,8 +87,7 @@ there is no per-RPC proof of overlap with an individual copy operation.
 
 Reboot all seven guests with their preserved volumes. Use
 `FORGE_REQUIRE_EXISTING_STORE=1` on the six owners and on
-`forge-service guest-router /data/actions 2`. Keep the same port and
-parallel settings. Require generation 2 and full guest health, then run
+`forge-service guest-router /data/actions 2`. Keep the same ports, owner prefill setting and router parallel setting. Require generation 2 and full guest health, then run
 `guest-load verify 19000 0 640` without seeding or repairing anything.
 Check that the captured boot IDs changed and that all guests exited
 successfully.
@@ -117,7 +116,9 @@ seed acknowledged 512 blobs in
 3,063.91 ms and verified them in 580.83 ms. The router's monotonic
 markers put first observed destination growth 0.20 s after the growth
 launch marker, exact foreground readback complete at 1.07 s, and
-publication observed at 15.18 s. The marks have 0.01 s resolution.
+publication observed at 15.18 s. The first complete post-publication
+routed verification finished at 16.43 s from the launch mark. The marks
+have 0.01 s resolution and include the runner work between checkpoints.
 Foreground elapsed and RPC latency are from the client reports.
 
 | Foreground work | Blobs | RPCs | Elapsed | Observed RPC p99 |
@@ -155,6 +156,7 @@ during that sampled interval. These virtual-device counters bracket
 guest workload phases after the initial process start and end before
 service shutdown. Process counters are separately attributed by Linux.
 The expansion owner samples include seed, growth and later writes.
+The router's expansion sample starts after the initial seed verification.
 The logged amplification denominator was zero, so the run has no
 write-amplification result. None of these counters measure host device
 traffic. The largest end-of-phase lifetime RSS high-water marks were

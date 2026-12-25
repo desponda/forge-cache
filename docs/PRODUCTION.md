@@ -1,6 +1,6 @@
 # Production requirements
 
-[Four guest kernels on one machine](GUEST_DISKS.md) exercise separate page caches, block queues and network timeouts. They share a physical failure domain. Require independent hosts, durable metadata quorum, physical storage counters and sustained churn before drawing deployment conclusions.
+[Guest kernels on one machine](GUEST_DISKS.md) exercise separate page caches, block queues and network timeouts. They share a physical failure domain. Require independent hosts, durable metadata quorum, physical storage counters and sustained churn before drawing deployment conclusions.
 
 Forge Cache is a Linux content-addressed storage service for build infrastructure. Its target is sustained operation with at least one decimal petabyte of unique live payload across independent failure domains. This document defines release gates. The current implementation is **pre-production, single-host and restricted to trusted local use**.
 
@@ -70,6 +70,8 @@ For [multi-group presence](GROUP_LOAD.md), compare verified throughput at fixed 
 | Distribution | Owner-approved license, third-party notices, supported protocol matrix, compatibility fixtures, migration procedure, operator runbook and vulnerability reporting process. |
 
 The owner must review these gates before issuing a production release. Existing tag CI packages source after tests and does not enforce licensing or certify production readiness. Do not create release tags autonomously. Record each tested revision, deployment profile, hardware, traces and limitations. A gate without evidence remains open.
+
+The [guest scale sweep](GUEST_SCALE.md) and [persistent live append](GUEST_EXPANSION.md) supply single-host controls for verified bytes, replica placement, latency and guest block traffic. The clean scale repeat reached 27.7% of linear throughput at 12 owners with two client lanes and a 64 MiB corpus. Before using a new run for the scale gate, demonstrate measured client headroom with the same corpus and agreed p99 and error budgets, report bridge drops and per-shard skew, and collect independent device and network counters. Separate fresh seeds, steady verified hits and mixed activity when accounting for storage writes.
 
 ## Capacity planning
 

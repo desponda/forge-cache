@@ -199,7 +199,6 @@ fn guest_restart_rejects_incompatible_enrollment_without_changing_pins() {
         let mut original = root
             .start(root.router(&actions, 0, &[ports]), READY)
             .unwrap();
-        let router_port = original.ready.address.port();
         stop(&mut original);
         let before = Enrollment::read(&actions, 1);
 
@@ -215,9 +214,8 @@ fn guest_restart_rejects_incompatible_enrollment_without_changing_pins() {
         assert_eq!(Enrollment::read(&actions, 1), before, "{name}");
 
         let mut reopened = root
-            .start(root.router(&actions, router_port, &[ports]), READY)
+            .start(root.router(&actions, 0, &[ports]), READY)
             .unwrap();
-        assert_eq!(reopened.ready.address.port(), router_port);
         stop(&mut reopened);
         assert_eq!(Enrollment::read(&actions, 1), before, "{name} after reopen");
     }

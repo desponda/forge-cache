@@ -8,7 +8,7 @@ restarts. Use only these preconfigured, isolated links.
 
 For the larger one-, two- and four-group throughput sweep and its
 limitations, see [guest scale evidence](GUEST_SCALE.md). That sweep also
-documents the `guest-load scale` and `guest-summary` examples.
+documents the `guest-load scale`, `guest-load headroom`, `guest-summary` and `guest-cost` examples. The [seven-guest live append](GUEST_EXPANSION.md) uses the same isolated links and preserves all volumes for an independent replica audit.
 
 | Link | Router address | Owner address | Owner port |
 | --- | --- | --- | ---: |
