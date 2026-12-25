@@ -806,7 +806,7 @@ fn background_upload_admission_preserves_two_shared_slots() {
     for held in 0..=4 {
         let pool = Arc::new(Semaphore::new(4));
         let _foreground = pool.try_acquire_many(held).unwrap();
-        let reservation = reserve_upload(&pool);
+        let reservation = reserve_upload(&pool, || pool.clone().try_acquire_owned().ok());
         let available = 4 - held;
         assert_eq!(reservation.is_some(), available >= 3);
         assert_eq!(
@@ -816,6 +816,48 @@ fn background_upload_admission_preserves_two_shared_slots() {
         drop(reservation);
         assert_eq!(pool.available_permits(), available as usize);
     }
+}
+
+#[test]
+fn background_upload_postcheck_returns_the_last_slot_under_continuing_pressure() {
+    let pool = Arc::new(Semaphore::new(4));
+    let _first_foreground = pool.try_acquire().unwrap();
+    let mut arriving = None;
+    let reservation = reserve_upload(&pool, || {
+        // This arrival occurs after the initial room check and before copy
+        // takes its slot. Keep its permits until after the second sample.
+        arriving = Some(pool.try_acquire_many(2).unwrap());
+        let copy = pool.clone().try_acquire_owned().unwrap();
+        assert!(pool.try_acquire().is_err());
+        Some(copy)
+    });
+    assert!(
+        arriving.is_some(),
+        "the first sample must allow the attempt"
+    );
+    assert!(reservation.is_none());
+    let last_foreground = pool.try_acquire().unwrap();
+    assert_eq!(pool.available_permits(), 0);
+    drop((last_foreground, arriving));
+    assert_eq!(pool.available_permits(), 3);
+}
+
+#[test]
+fn background_upload_postcheck_only_observes_pressure_still_present() {
+    let pool = Arc::new(Semaphore::new(4));
+    let _first_foreground = pool.try_acquire().unwrap();
+    let reservation = reserve_upload(&pool, || {
+        let arriving = pool.try_acquire_many(2).unwrap();
+        let copy = pool.clone().try_acquire_owned().unwrap();
+        assert!(pool.try_acquire().is_err(), "copy took the last slot");
+        drop(arriving);
+        Some(copy)
+    })
+    .expect("the second sample sees two slots again");
+    assert_eq!(reservation.num_permits(), 1);
+    assert_eq!(pool.available_permits(), 2);
+    drop(reservation);
+    assert_eq!(pool.available_permits(), 3);
 }
 
 #[tokio::test]

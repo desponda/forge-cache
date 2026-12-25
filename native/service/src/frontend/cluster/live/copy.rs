@@ -46,7 +46,7 @@ impl CopyBudget {
         if last_try {
             pool.clone().try_acquire_owned().ok()
         } else {
-            reserve_upload(pool)
+            reserve_upload(pool, || pool.clone().try_acquire_owned().ok())
         }
     }
 
@@ -583,13 +583,18 @@ async fn destination_misses(
     .await
 }
 
-fn reserve_upload(pool: &Arc<Semaphore>) -> Option<OwnedSemaphorePermit> {
-    // Never borrow the foreground reserve, even momentarily. The second
-    // request shares the payload but pays for its own transport body.
+fn reserve_upload(
+    pool: &Semaphore,
+    try_one: impl FnOnce() -> Option<OwnedSemaphorePermit>,
+) -> Option<OwnedSemaphorePermit> {
+    // These snapshots yield to observed foreground use. A concurrent
+    // foreground acquisition can still race the single-permit attempt.
+    // Taking three permits atomically would also borrow the foreground
+    // slots until two were returned.
     if !has_room(pool, 2) {
         return None;
     }
-    let slot = pool.clone().try_acquire_owned().ok()?;
+    let slot = try_one()?;
     (pool.available_permits() >= 2).then_some(slot)
 }
 
