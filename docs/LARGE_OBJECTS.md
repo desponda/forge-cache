@@ -86,8 +86,13 @@ The 256 MiB scratch allowance is file space. Upload payload memory uses
 message and chunk buffers plus the bounded append group. Plans also
 retain per-chunk metadata, and filesystem cache and index memory count
 toward host memory use. Large reads authenticate the whole object
-before returning bytes, even for a short or empty range. They reread
-and check the intersecting chunks and send frames up to 64 KiB.
+before returning bytes, even for a short or empty range. The direct
+owner retains up to 128 KiB of requested bytes from that request's
+authentication pass. Four active transfers can retain up to 512 KiB
+of these slices alongside verification buffers and manifest metadata.
+The transfer stays charged while a response slice still owns the buffer.
+Larger requests stream through verified rereads of intersecting chunks.
+Both paths send frames up to 64 KiB.
 Whole-object verification affects first-byte latency. Use matched
 workloads to measure throughput, tails and resource costs. The
 [paired grouped-sync replay](STREAMED_OWNER_COST.md#staged-transaction-group-sync)

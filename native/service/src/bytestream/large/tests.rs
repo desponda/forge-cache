@@ -14,6 +14,7 @@ use std::{
     cell::RefCell,
     fs::OpenOptions,
     future::poll_fn,
+    os::unix::fs::FileExt,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,
@@ -240,7 +241,7 @@ fn cancelled_read_body_holds_transfer_permit_while_a_chunk_job_is_pending() {
             let transfers = cache.transfers.clone();
             let capacity = transfers.available_permits();
             let permit = transfers.clone().try_acquire_owned().unwrap();
-            let mut body = read(&cache, key, SIZE as u64, 0..1, permit)
+            let mut body = read(&cache, key, SIZE as u64, 0..SIZE, permit)
                 .await
                 .unwrap()
                 .into_inner();
@@ -270,6 +271,59 @@ fn cancelled_read_body_holds_transfer_permit_while_a_chunk_job_is_pending() {
                 .unwrap();
             drop(permits);
         });
+}
+
+#[tokio::test]
+async fn buffered_large_range_frame_retains_transfer_after_response_cancellation() {
+    let dir = Dir::new();
+    let (store, key) = seeded_store(&dir);
+    let cache = Cache::new(store);
+    let transfers = &cache.transfers;
+    let capacity = transfers.available_permits();
+    let permit = transfers.clone().try_acquire_owned().unwrap();
+    let mut body = timeout(
+        DEADLINE,
+        read(&cache, key, SIZE as u64, 0..LARGE_READ_BUFFER_LIMIT, permit),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .into_inner();
+    let first = timeout(DEADLINE, body.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.data.len(), FRAME);
+    assert!(first.data.iter().all(|&byte| byte == 0));
+    let slice = first.data.slice(..1);
+    drop(first);
+    drop(body);
+    assert_eq!(transfers.available_permits(), capacity - 1);
+    assert_eq!(&slice[..], &[0]);
+    drop(slice);
+    assert_eq!(transfers.available_permits(), capacity);
+}
+
+#[tokio::test]
+async fn buffered_large_range_refuses_headers_when_the_unrequested_tail_is_corrupt() {
+    let dir = Dir::new();
+    let (store, key) = seeded_store(&dir);
+    let cache = Cache::new(store);
+    let segment = OpenOptions::new()
+        .write(true)
+        .open(dir.0.join("payload.v1.seg"))
+        .unwrap();
+    let tail = segment.metadata().unwrap().len() - 1;
+    segment.write_all_at(&[1], tail).unwrap();
+    let permit = cache.transfers.clone().try_acquire_owned().unwrap();
+    let error = timeout(DEADLINE, read(&cache, key, SIZE as u64, 0..1, permit))
+        .await
+        .unwrap()
+        .err()
+        .expect("owner opened a response before authenticating the full object");
+    assert_eq!(error.code(), Code::DataLoss);
+    assert_eq!(cache.transfers.available_permits(), 4);
 }
 
 fn grpc_frame(request: WriteRequest) -> Frame<Bytes> {

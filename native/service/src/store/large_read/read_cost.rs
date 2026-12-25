@@ -14,7 +14,7 @@ pub(super) fn record_extent(len: usize) {
     EXTENTS.set((calls + 1, bytes + len));
 }
 
-fn take() -> (usize, usize) {
+pub(super) fn take() -> (usize, usize) {
     EXTENTS.replace((0, 0))
 }
 
