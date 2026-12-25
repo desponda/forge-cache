@@ -5,7 +5,11 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Write};
 
-const MAX_RECORDS: u64 = 1200;
+// Up to eleven rows per round: reconnect, two seed reads, recovery,
+// pending readback (two), write (three), immediate readback (two).
+// Allow four startup rows, a stop, three audit setup rows, one per
+// acknowledgement batch, and the final summary.
+const MAX_RECORDS: u64 = 4 + MAX_ROUNDS * 11 + 1 + 3 + MAX_WRITES.div_ceil(BATCH as u64) + 1;
 const MAX_LINE: usize = 8192;
 const MAX_WRITES: u64 = 128;
 const MAX_ROUNDS: u64 = 180;
@@ -43,7 +47,7 @@ pub(super) fn ledger(
         }
         check(
             row <= MAX_RECORDS,
-            "traffic ledger has more than 1200 records",
+            "traffic ledger exceeds the bounded producer schedule",
         )?;
         let record = line
             .strip_suffix(b"\n")
@@ -753,6 +757,64 @@ mod tests {
             omitted.remove(row);
             assert!(verdict("final", 4, &omitted).is_err());
         }
+    }
+
+    #[test]
+    fn every_remaining_ack_can_reconnect_before_its_readback() {
+        let base = transcript();
+        let mut rows = base[..11].to_vec();
+        // The first write was read back immediately. Every later write
+        // loses its channel, then reads back after a fresh seed sweep.
+        for index in 1025..1152 {
+            if index > 1025 {
+                rows.push(attempt("traffic", "connect", None, "ok", None));
+            }
+            rows.extend_from_slice(&base[4..6]);
+            if index > 1025 {
+                rows.extend([
+                    json!({"event":"read_recovered", "number":index-1025, "outage_us":120}),
+                    attempt("traffic", "readback", Some(index - 1), "ok", None),
+                    json!({"event":"readback", "index":index-1}),
+                ]);
+            }
+            let digest = fixture_digest(index);
+            rows.extend([
+                json!({"event":"write_begin", "index":index, "sha256":digest}),
+                attempt("traffic", "write", Some(index), "ok", None),
+                json!({"event":"ack", "index":index, "sha256":digest, "bytes":131072}),
+                attempt("traffic", "readback", Some(index), "transport", Some(14)),
+            ]);
+        }
+        rows.extend_from_slice(&base[17..21]);
+        for i in (1024..1152).step_by(BATCH) {
+            rows.push(attempt("audit", "audit_ack", Some(i), "ok", None));
+        }
+        let mut summary = base.last().unwrap().clone();
+        for (name, count) in [
+            ("rounds", 128),
+            ("foreground_seed_sweeps", 128),
+            ("writes_attempted", 128),
+            ("writes_acknowledged", 128),
+            ("writes_read_back_in_traffic", 127),
+            ("writes_verified_in_final_audit", 128),
+            ("acknowledged_bytes", 128 * 131072),
+            ("outages", 127),
+            ("read_recoveries", 126),
+        ] {
+            summary[name] = json!(count);
+        }
+        let rpc = &mut summary["traffic_rpc_latency"];
+        rpc["connect"]["ok"]["count"] = json!(126);
+        rpc["seed_read"]["ok"]["count"] = json!(256);
+        rpc["write"]["ok"]["count"] = json!(128);
+        rpc["write"]["late"]["count"] = json!(0);
+        rpc["readback"]["ok"]["count"] = json!(127);
+        rpc["readback"]["failed"]["count"] = json!(127);
+        rows.push(summary);
+        assert!(rows.len() > 1200);
+        let csv = verdict("final", 0, &rows).unwrap();
+        assert_eq!(csv.lines().count(), 129);
+        assert!(csv.starts_with("128,128,128,0\n"));
     }
 
     #[test]

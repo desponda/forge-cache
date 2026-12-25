@@ -115,8 +115,10 @@ sh test/k3s/traffic/test-status.sh
 sh test/k3s/traffic/test-direct.sh
 ```
 
-The Rust reader checks at most 1,200 complete JSON lines of up to 8,192
-bytes each. It rejects duplicate fields and regenerates the expected
+The Rust reader checks at most 1,997 complete JSON lines of up to 8,192
+bytes each. This covers 180 rounds of up to 11 events including reconnects,
+plus startup, the stop marker, the final audit and summary. The reader
+rejects duplicate fields and regenerates the expected
 digest for each dispatched write independently of the traffic client.
 The tests check the raw attempt-to-receipt sequence, rejected or missing
 readbacks, conflicting outcomes, late acknowledgements, cold audit batches
