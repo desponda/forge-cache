@@ -2,6 +2,88 @@ use super::*;
 use crate::store::cas_dir::Dir;
 
 #[test]
+fn prepared_batch_keeps_invalid_positions_and_still_reads_duplicate_bytes() {
+    use std::os::unix::fs::FileExt;
+
+    let dir = Dir::new();
+    let mut store = Store::open(&dir.0, 1 << 20, 8, 64).unwrap();
+    let resident = vec![23; 128 * 1024];
+    let key = digest(&resident);
+    store.put(key, &resident).unwrap();
+    let fresh = vec![77; resident.len()];
+    let fresh_key = digest(&fresh);
+    let mut inputs = [
+        BatchInput::new(key, vec![24; resident.len()]),
+        BatchInput::new(key, resident.clone()),
+        BatchInput::new(fresh_key, fresh.clone()),
+    ];
+    for input in &mut inputs {
+        input.prevalidate();
+    }
+    let before = store.input_work.snapshot();
+    let outcomes = store
+        .put_batch_inputs(&[&inputs[0], &inputs[1], &inputs[2]])
+        .unwrap();
+    assert_eq!(outcomes.len(), 3);
+    assert_eq!(
+        outcomes[0].as_ref().unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(outcomes[1].is_ok() && outcomes[2].is_ok());
+    assert_eq!(store.input_work.snapshot()[2], before[2]);
+    assert_eq!(
+        store.get(fresh_key, fresh.len() as u64).unwrap(),
+        Some(fresh)
+    );
+
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.0.join("payload.v1.seg"))
+        .unwrap()
+        .write_all_at(&[24], 0)
+        .unwrap();
+    let outcomes = store.put_batch_inputs(&[&inputs[0]]).unwrap();
+    assert_eq!(
+        outcomes[0].as_ref().unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        store.put_batch_inputs(&[&inputs[1]]).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn prepared_batch_refuses_redb_previous_io_before_returning_item_results() {
+    use redb::{StorageError, TransactionError};
+
+    let dir = Dir::new();
+    let mut store = Store::open(&dir.0, 1 << 20, 8, 64).unwrap();
+    let bytes = vec![19; 128 * 1024];
+    let key = digest(&bytes);
+    store.put(key, &bytes).unwrap();
+    let mut good = BatchInput::new(key, bytes);
+    let mut bad = BatchInput::new(key, vec![20; 128 * 1024]);
+    good.prevalidate();
+    bad.prevalidate();
+
+    let fault = failed_sync::inject(&mut store, &dir.0);
+    fault.arm(1, failed_sync::Timing::Before);
+    let mut tx = store.db.begin_write().unwrap();
+    tx.set_durability(Durability::Immediate);
+    tx.open_table(USAGE).unwrap().insert(2, (1, 1)).unwrap();
+    assert!(tx.commit().is_err() && fault.fired());
+    assert!(matches!(
+        store.db.begin_write(),
+        Err(TransactionError::Storage(StorageError::PreviousIo))
+    ));
+    assert!(!store.uncertain);
+    let error = store.put_batch_inputs(&[&bad, &good]).unwrap_err();
+    assert!(index_io_error(&error));
+    assert!(store.uncertain);
+}
+
+#[test]
 fn repeated_and_shared_chunks_with_unpublished_tail() {
     let dir = Dir::new();
     let mut s = Store::open(&dir.0, 1 << 20, 3, 5).unwrap();
@@ -969,14 +1051,26 @@ mod admission_fault;
 #[path = "tests/append_commit.rs"]
 mod append_commit;
 
+#[path = "tests/fresh_group_failure.rs"]
+mod fresh_group_failure;
+
 #[path = "tests/post_payload_index.rs"]
 mod post_payload_index;
 
 #[path = "tests/refill_work.rs"]
 mod refill_work;
 
+#[path = "tests/repeated_items.rs"]
+mod repeated_items;
+
+#[path = "tests/resident_transaction.rs"]
+mod resident_transaction;
+
 #[path = "tests/pressure.rs"]
 mod pressure;
+
+#[path = "tests/retaining_queue.rs"]
+mod retaining_queue;
 
 #[path = "tests/budget.rs"]
 mod budget;

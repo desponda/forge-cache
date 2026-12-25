@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use forge_service::store::Store;
+use forge_service::store::{BatchInput, Store};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -47,6 +47,7 @@ const ITEMS: usize = 4096;
 #[derive(Clone)]
 struct Cache {
     staging: Option<bytestream::Budget>,
+    standard_store: bool,
     flights: Arc<flights::Flights>,
     transfers: Arc<Semaphore>,
     transfer_waiters: Arc<Semaphore>,
@@ -62,12 +63,14 @@ mod cas_dir;
 
 impl Cache {
     fn new(store: impl Into<Backend>) -> Self {
+        let store = store.into();
         Self {
             staging: None,
+            standard_store: matches!(&store, Backend::Standard(_)),
             flights: Arc::default(),
             transfers: Arc::new(Semaphore::new(4)),
             transfer_waiters: Arc::new(Semaphore::new(16)),
-            store: Arc::new(RwLock::new(store.into())),
+            store: Arc::new(RwLock::new(store)),
             slots: Arc::new(Semaphore::new(8)),
             updates: Arc::default(),
             metrics: None,
@@ -208,10 +211,26 @@ impl ContentAddressableStorage for Cache {
             let db = db
                 .read()
                 .map_err(|_| Status::internal("store unavailable"))?;
+            // Keep singleton lookups on Store::contains. Open a shared view
+            // only when a multi-item request reaches its first indexed digest.
+            let indexed_limit = if r.blob_digests.len() > 1 {
+                db.object_limit() as u64
+            } else {
+                0
+            };
+            let mut index: Option<forge_service::store::PresenceIndex<'_>> = None;
             let mut missing_blob_digests = vec![];
             for d in r.blob_digests {
                 let (key, n) = parse(&d)?;
-                if !db.contains(key, n).map_err(storage_error)? {
+                let present = match &mut index {
+                    Some(view) => view.contains(key, n),
+                    slot if n != 0 && n <= indexed_limit => slot
+                        .insert(db.presence_index().map_err(storage_error)?)
+                        .contains(key, n),
+                    _ => db.contains(key, n),
+                }
+                .map_err(storage_error)?;
+                if !present {
                     missing_blob_digests.push(d);
                 }
             }
@@ -241,6 +260,7 @@ impl ContentAddressableStorage for Cache {
         scope(&r.instance_name, r.digest_function, r.requests.len())?;
         batch(r.requests.iter().filter_map(|item| item.digest.as_ref()))?;
         let updates = self.updates.clone();
+        let standard_store = self.standard_store;
         // Cancellation can prevent admission until the durable group starts.
         let (cancelled, _guard) = tokio::sync::oneshot::channel::<()>();
         self.run(move |db| {
@@ -255,7 +275,7 @@ impl ContentAddressableStorage for Cache {
                             "expected uncompressed blob of declared size",
                         ));
                     }
-                    items.push((key, item.data));
+                    items.push(BatchInput::new(key, item.data));
                     positions.push(index);
                     Ok(())
                 });
@@ -265,6 +285,11 @@ impl ContentAddressableStorage for Cache {
                 });
             }
             if !items.is_empty() {
+                if standard_store && !cancelled.is_closed() {
+                    for item in &mut items {
+                        item.prevalidate();
+                    }
+                }
                 let outcomes = updates.submit(db, items, cancelled)?;
                 for (position, result) in positions.into_iter().zip(outcomes) {
                     responses[position].status = status(result.err().map(storage_error));

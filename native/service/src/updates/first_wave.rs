@@ -7,7 +7,7 @@ use std::{thread, time::Duration};
 
 const BLOCK: usize = 256 << 10;
 
-fn blob(id: u8) -> Item {
+fn blob(id: u8) -> ([u8; 32], Vec<u8>) {
     let mut bytes = vec![0; 2 * BLOCK];
     bytes[BLOCK..].fill(id);
     (Sha256::digest(&bytes).into(), bytes)
@@ -66,11 +66,15 @@ fn first_full_wave_preserves_four_independent_replacement_budgets() {
         let store = store.clone();
         callers.push(thread::spawn(move || {
             let (cancel, _alive) = oneshot::channel();
-            queue.submit(&store, vec![blob(id)], cancel)
+            let (key, data) = blob(id);
+            queue.submit(&store, vec![BatchInput::new(key, data)], cancel)
         }));
     }
     wait_until("first wave did not queue", || {
-        queue.0.try_lock().is_ok_and(|jobs| jobs.len() == 4)
+        queue
+            .pending
+            .try_lock()
+            .is_ok_and(|pending| pending.jobs.len() == 4)
     });
     assert_eq!(uploads.snapshot().queued, 0);
     drop(reader);

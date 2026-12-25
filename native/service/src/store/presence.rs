@@ -171,16 +171,27 @@ mod tests {
 
     #[test]
     fn single_presence_fast_paths_do_not_open_an_uncertain_index() {
-        let dir = Dir::new();
-        let mut store = Store::open(&dir.0, 4096, 8, 8).unwrap();
-        store.uncertain = true;
-        assert!(store.contains(digest(&[]), 0).unwrap());
-        assert!(!store.contains(digest(b"nonempty"), 0).unwrap());
-        assert!(!store.contains(digest(b"nonempty"), u64::MAX).unwrap());
-        assert_eq!(
-            store.contains(digest(b"a"), 1).unwrap_err().kind(),
-            ErrorKind::Other
-        );
-        assert!(matches!(store.presence_index(), Err(e) if e.kind() == ErrorKind::Other));
+        for large in [false, true] {
+            let dir = Dir::new();
+            let mut store = if large {
+                Store::open_large(&dir.0, 4096, 8, 8, false).unwrap()
+            } else {
+                Store::open(&dir.0, 4096, 8, 8).unwrap()
+            };
+            store.uncertain = true;
+            let limit = store.object_limit() as u64;
+            let key = digest(b"nonempty");
+            assert!(store.contains(digest(&[]), 0).unwrap());
+            assert!(!store.contains(key, 0).unwrap());
+            assert!(!store.contains(key, limit + 1).unwrap());
+            assert!(!store.contains(key, u64::MAX).unwrap());
+            for size in [1, limit] {
+                assert_eq!(
+                    store.contains(key, size).unwrap_err().kind(),
+                    ErrorKind::Other
+                );
+            }
+            assert!(matches!(store.presence_index(), Err(e) if e.kind() == ErrorKind::Other));
+        }
     }
 }
