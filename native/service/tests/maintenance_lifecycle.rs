@@ -1,7 +1,17 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
+#[path = "maintenance_lifecycle/mapping.rs"]
+mod mapping;
 mod support;
+
+mod codec {
+    pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
+}
+#[allow(dead_code, clippy::doc_lazy_continuation)]
+mod wire {
+    tonic::include_proto!("api");
+}
 
 use forge_service::store::Store;
 use serde_json::Value;
