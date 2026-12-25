@@ -245,9 +245,9 @@ impl Cluster {
 
     pub(super) fn write_staging(&self) -> Result<Option<&Self>, Status> {
         let staging = self.staging.as_deref();
-        if staging.is_some_and(|staging| self.tolerate_one || staging.tolerate_one) {
+        if staging.is_some_and(|staging| staging.tolerate_one) {
             return Err(Status::failed_precondition(
-                "live growth requires strict CAS writes",
+                "live growth requires strict destination CAS writes",
             ));
         }
         Ok(staging)

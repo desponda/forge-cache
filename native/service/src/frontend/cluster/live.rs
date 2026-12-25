@@ -185,7 +185,12 @@ impl State {
             Err(error) => return Ok(Err(error)),
         };
         let mut transition = self.router.snapshot().as_ref().clone();
-        transition.cluster.staging = Some(Arc::new(plan.route.cluster.clone()));
+        // Only the committed layout may accrue repair debt. Require all three
+        // future owners before acknowledging any write against both layouts.
+        transition.cluster.staging = Some(Arc::new(Cluster {
+            tolerate_one: false,
+            ..plan.route.cluster.clone()
+        }));
         let previous = self.router.swap(Arc::new(transition));
         let mut byte = [0];
         let copied = tokio::select! {
