@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 //! Two independent RAM frontends through an authority crash and strict reopen.
 
+#[path = "router_recovery/boundary.rs"]
+mod boundary;
 #[path = "router_recovery/client.rs"]
 mod client;
 #[allow(dead_code)]
@@ -97,11 +99,11 @@ fn strict(command: &mut Command) -> &mut Command {
     command.env("FORGE_MIRROR_ACKS", "3")
 }
 
-fn frontend(root: &TestRoot, router_port: u16) -> Service {
+fn frontend(root: &TestRoot, router_port: u16, budget: usize) -> Service {
     let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
     command
         .env_clear()
-        .env("FORGE_FRONTEND_RAM_BYTES", BLOB_BYTES.to_string())
+        .env("FORGE_FRONTEND_RAM_BYTES", budget.to_string())
         .arg("frontend")
         .arg(router_port.to_string())
         .arg("0");
@@ -208,7 +210,10 @@ async fn exercise() {
     strict(&mut command);
     let mut router = start(&root, command);
     let router_port = router.ready.address.port();
-    let mut frontends = [frontend(&root, router_port), frontend(&root, router_port)];
+    let mut frontends = [
+        frontend(&root, router_port, BLOB_BYTES),
+        frontend(&root, router_port, BLOB_BYTES),
+    ];
     let first = Client::connect_once(frontends[0].ready.address).await;
     let second = Client::connect_once(frontends[1].ready.address).await;
     let clients = [&first, &second];

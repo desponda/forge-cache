@@ -190,14 +190,22 @@ impl Client {
     }
 
     pub(super) async fn put_stream(&self, blob: &Blob) -> Result<(), Status> {
-        let frame = WriteRequest {
-            resource_name: format!("uploads/recovery/{}", blob.resource()),
-            write_offset: 0,
-            finish_write: true,
-            data: blob.data.clone(),
-        };
+        const FRAME: usize = 64 << 10;
+        let mut resource_name = format!("uploads/recovery/{}", blob.resource());
+        let frames: Vec<_> = (0..blob.data.len().max(1))
+            .step_by(FRAME)
+            .map(|offset| {
+                let end = (offset + FRAME).min(blob.data.len());
+                WriteRequest {
+                    resource_name: std::mem::take(&mut resource_name),
+                    write_offset: offset as i64,
+                    finish_write: end == blob.data.len(),
+                    data: blob.data[offset..end].to_vec(),
+                }
+            })
+            .collect();
         let written = ByteStreamClient::new(self.0.clone())
-            .write(tokio_stream::once(frame))
+            .write(tokio_stream::iter(frames))
             .await?
             .into_inner();
         assert_eq!(
