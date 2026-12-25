@@ -1,7 +1,7 @@
 use super::*;
 
 const COMMITTED: &str = "operation=7 generation=2 state=committed scanned=16 objects=9 writes=9 bytes=262400 survivor_copies=0 debt=3 debt_copies=0 actions=8";
-const GROWN: &str = "generation=3 scanned=32 moved=3 bytes=131139 writes=9 actions=8";
+const GROWN: &str = "generation=3 scanned=32 moved=5 bytes=131201 writes=15 actions=8";
 const INSPECT: &str = concat!(
     "generation=3\n",
     "group=0 ports=41200,41201,41202 weight=1 buckets=16384\n",
@@ -101,9 +101,9 @@ fn growth_requires_complete_copies_and_the_ordered_weighted_layout() {
     for (from, to) in [
         ("generation=3", "generation=2"),
         ("scanned=32", "scanned=7"),
-        ("moved=3", "moved=1"),
-        ("bytes=131139", "bytes=67"),
-        ("writes=9", "writes=8"),
+        ("moved=5", "moved=1"),
+        ("bytes=131201", "bytes=128"),
+        ("writes=15", "writes=14"),
         ("actions=8", "actions=6"),
     ] {
         assert!(
@@ -123,4 +123,85 @@ fn growth_requires_complete_copies_and_the_ordered_weighted_layout() {
     }
     assert!(growth(GROWN, INSPECT, [41200; 9]).is_err());
     assert!(growth(GROWN, &format!("{INSPECT}{}", "x".repeat(4096)), PORTS).is_err());
+}
+
+#[test]
+fn aggregate_receipts_cover_the_exact_known_outputs_and_allow_one_extra_empty() {
+    let replacement = |writes, bytes| {
+        format!(
+            "operation=1 generation=2 state=committed scanned=12 objects=10 writes={writes} bytes={bytes} survivor_copies=0 debt=2 debt_copies=0 actions=8"
+        )
+    };
+    let grow = |moved, bytes, writes| {
+        format!("generation=3 scanned=12 moved={moved} bytes={bytes} writes={writes} actions=8")
+    };
+    // Seven known candidate objects represent 138 bytes, four moving
+    // objects represent 129 bytes, and three destinations receive each move.
+    committed(&replacement(7, 138), "1").unwrap();
+    growth(&grow(4, 129, 12), INSPECT, PORTS).unwrap();
+    assert!(committed(&replacement(6, 138), "1").is_err());
+    assert!(committed(&replacement(7, 137), "1").is_err());
+    assert!(growth(&grow(3, 129, 9), INSPECT, PORTS).is_err());
+    assert!(growth(&grow(4, 128, 12), INSPECT, PORTS).is_err());
+    assert!(growth(&grow(4, 129, 11), INSPECT, PORTS).is_err());
+
+    // Aggregate receipts cannot identify the extra digest. Only one extra
+    // object can account for zero additional logical bytes.
+    committed(&replacement(8, 138), "1").unwrap();
+    growth(&grow(5, 129, 15), INSPECT, PORTS).unwrap();
+    assert!(committed(&replacement(9, 138), "1").is_err());
+    assert!(growth(&grow(6, 129, 18), INSPECT, PORTS).is_err());
+}
+
+#[test]
+fn exact_output_sizes_and_buckets_match_the_cold_and_edited_fixture() {
+    use crate::evidence::{Artifact, Report};
+    use crate::recovery::placement::Outputs;
+    use sha2::{Digest, Sha256};
+
+    fn report(files: &[(&str, &str)]) -> Report {
+        let artifacts = files
+            .iter()
+            .map(|&(name, text)| {
+                (
+                    name.to_owned(),
+                    Artifact {
+                        bytes: text.len(),
+                        sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
+                    },
+                )
+            })
+            .collect();
+        Report {
+            hits: 0,
+            misses: files.len(),
+            artifacts,
+        }
+    }
+
+    let cold = report(&[
+        (
+            "admin.bundle",
+            "// shared version one\n// admin version one\n",
+        ),
+        ("admin.sources", "43\n"),
+        ("isolated.bundle", "// isolated version one\n"),
+        ("isolated.sources", "24\n"),
+        (
+            "shop.bundle",
+            "// shared version one\n// shop version one\n",
+        ),
+        ("shop.sources", "42\n"),
+    ]);
+    let mut edited = report(&[
+        (
+            "admin.bundle",
+            "// shared version one\n// admin version two from a teammate\n",
+        ),
+        ("admin.sources", "59\n"),
+    ]);
+    let observed = Outputs::observe(&cold, &edited).unwrap();
+    assert_eq!(observed.moving.map(|item| item.bytes), [43, 24, 59, 3]);
+    edited.artifacts.get_mut("admin.bundle").unwrap().bytes -= 1;
+    assert!(Outputs::observe(&cold, &edited).is_err());
 }

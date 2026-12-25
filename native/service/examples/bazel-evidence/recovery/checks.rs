@@ -1,4 +1,5 @@
 //! Receipts for the combined Bazel replacement and weighted append replay.
+use super::placement::{CopyFloor, GROWTH, REPLACEMENT, STATIONARY_OBJECTS};
 use crate::evidence::Result;
 use forge_service::store::{OBJECT_LIMIT, RepairSnapshot};
 use serde_json::{Value, json};
@@ -7,10 +8,6 @@ use std::collections::BTreeSet;
 const MAX_REPORT: usize = 4096;
 const OWNER_OBJECTS: u64 = 65_536;
 const ACTIONS: u64 = 8;
-// The original admin and isolated bundles both start in group zero and
-// move to the weight-two group. The other four cold outputs stay.
-const KNOWN_OBJECTS: u64 = 2;
-const KNOWN_BYTES: u64 = 43 + 24;
 
 fn bounded(out: &str) -> Result<&str> {
     if out.len() > MAX_REPORT {
@@ -100,7 +97,7 @@ pub(super) fn committed(out: &str, op: &str) -> Result<()> {
     }
     let (scanned, objects, writes) = (count(scanned)?, count(objects)?, count(writes)?);
     let debt = count(debt)?;
-    if !(KNOWN_OBJECTS..=objects).contains(&writes)
+    if !(REPLACEMENT.objects..=objects).contains(&writes)
         || objects > OWNER_OBJECTS
         || !(objects..=2 * OWNER_OBJECTS).contains(&scanned)
         || count(survivor_copies)? > objects
@@ -109,7 +106,7 @@ pub(super) fn committed(out: &str, op: &str) -> Result<()> {
     {
         return Err("inconsistent replacement object, copy or debt counts".into());
     }
-    if !copy_bytes(writes, count(bytes)?) {
+    if !copy_bytes(writes, count(bytes)?, REPLACEMENT) {
         return Err("inconsistent replacement copy bytes".into());
     }
     Ok(())
@@ -176,10 +173,10 @@ pub(super) fn growth(out: &str, inspect: &str, ports: [u16; 9]) -> Result<()> {
     let (scanned, moved) = (count(scanned)?, count(moved)?);
     // This replay starts an empty incoming triple and finishes all build
     // uploads before growth. Each moved object requires three owner writes.
-    if !(KNOWN_OBJECTS..=OWNER_OBJECTS).contains(&moved)
-        || !(ACTIONS.max(moved + 4)..=6 * OWNER_OBJECTS).contains(&scanned)
+    if !(GROWTH.objects..=OWNER_OBJECTS).contains(&moved)
+        || !(moved + STATIONARY_OBJECTS..=6 * OWNER_OBJECTS).contains(&scanned)
         || count(writes)? != 3 * moved
-        || !copy_bytes(moved, count(bytes)?)
+        || !copy_bytes(moved, count(bytes)?, GROWTH)
     {
         return Err(
             "inconsistent live growth objects, bytes or copies to the three new owners".into(),
@@ -205,11 +202,13 @@ pub(super) fn growth(out: &str, inspect: &str, ports: [u16; 9]) -> Result<()> {
     Ok(())
 }
 
-fn copy_bytes(objects: u64, bytes: u64) -> bool {
+fn copy_bytes(objects: u64, bytes: u64, floor: CopyFloor) -> bool {
     // Callers have already bounded objects. An object may span many chunks;
     // the receipt accounts for logical CAS bytes and acknowledged copies.
-    let extra = objects - KNOWN_OBJECTS;
-    (KNOWN_BYTES + extra..=KNOWN_BYTES + extra * OBJECT_LIMIT as u64).contains(&bytes)
+    let extra = objects - floor.objects;
+    // Distinct extra digests can contribute one canonical zero-byte object.
+    (floor.bytes + extra.saturating_sub(1)..=floor.bytes + extra * OBJECT_LIMIT as u64)
+        .contains(&bytes)
 }
 
 #[cfg(test)]

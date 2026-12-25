@@ -5,6 +5,62 @@ use crate::{
     evidence::{Artifact, Report, Result},
 };
 
+#[derive(Clone, Copy)]
+struct Expected {
+    name: &'static str,
+    bucket: u16,
+    bytes: usize,
+}
+
+const fn file(name: &'static str, bucket: u16, bytes: usize) -> Expected {
+    Expected {
+        name,
+        bucket,
+        bytes,
+    }
+}
+
+const STATIONARY: [Expected; 3] = [
+    file("admin.sources", 21774, 3),
+    file("shop.sources", 19464, 3),
+    file("isolated.sources", 51816, 3),
+];
+const OTHER: Expected = file("shop.bundle", 6131, 42);
+// The first pair is cold. The second pair is first uploaded during the
+// outage. All four buckets are in group zero and move to group two.
+const MOVING: [Expected; 4] = [
+    file("admin.bundle", 27382, 43),
+    file("isolated.bundle", 63844, 24),
+    file("admin.bundle", 5542, 59),
+    file("admin.sources", 19390, 3),
+];
+
+const fn logical_bytes(files: &[Expected]) -> u64 {
+    let mut total = 0;
+    let mut i = 0;
+    while i < files.len() {
+        total += files[i].bytes as u64;
+        i += 1;
+    }
+    total
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CopyFloor {
+    pub(super) objects: u64,
+    pub(super) bytes: u64,
+}
+
+pub(super) const GROWTH: CopyFloor = CopyFloor {
+    objects: MOVING.len() as u64,
+    bytes: logical_bytes(&MOVING),
+};
+pub(super) const REPLACEMENT: CopyFloor = CopyFloor {
+    objects: GROWTH.objects + STATIONARY.len() as u64,
+    bytes: GROWTH.bytes + logical_bytes(&STATIONARY),
+};
+pub(super) const STATIONARY_OBJECTS: u64 = STATIONARY.len() as u64 + 1;
+
 pub(super) struct Outputs<'a> {
     pub(super) original: [&'a Artifact; 5],
     pub(super) stationary: [&'a Artifact; 3],
@@ -12,7 +68,12 @@ pub(super) struct Outputs<'a> {
     pub(super) moving: [&'a Artifact; 4],
 }
 
-fn at<'a>(report: &'a Report, name: &str, bucket: u16) -> Result<&'a Artifact> {
+fn at(report: &Report, expected: Expected) -> Result<&Artifact> {
+    let Expected {
+        name,
+        bucket,
+        bytes,
+    } = expected;
     let file = report
         .artifacts
         .get(name)
@@ -23,29 +84,35 @@ fn at<'a>(report: &'a Report, name: &str, bucket: u16) -> Result<&'a Artifact> {
     {
         return Err(format!("{name} no longer exercises partition {bucket}"));
     }
+    if file.bytes != bytes {
+        return Err(format!("{name} has {} bytes, expected {bytes}", file.bytes));
+    }
     Ok(file)
 }
 
 impl<'a> Outputs<'a> {
     pub(super) fn observe(cold: &'a Report, edited: &'a Report) -> Result<Self> {
-        let admin = at(cold, "admin.bundle", 27382)?;
-        let isolated = at(cold, "isolated.bundle", 63844)?;
+        let [admin, isolated, edited_bundle, edited_sources] = MOVING;
         let stationary = [
-            at(cold, "admin.sources", 21774)?,
-            at(cold, "shop.sources", 19464)?,
-            at(cold, "isolated.sources", 51816)?,
+            at(cold, STATIONARY[0])?,
+            at(cold, STATIONARY[1])?,
+            at(cold, STATIONARY[2])?,
         ];
-        let other = [at(cold, "shop.bundle", 6131)?];
-        // All four moving objects have even buckets and a rank in the upper
-        // half of group zero. Two were first uploaded while a disk was gone.
+        let other = [at(cold, OTHER)?];
         let moving = [
-            admin,
-            isolated,
-            at(edited, "admin.bundle", 5542)?,
-            at(edited, "admin.sources", 19390)?,
+            at(cold, admin)?,
+            at(cold, isolated)?,
+            at(edited, edited_bundle)?,
+            at(edited, edited_sources)?,
         ];
         Ok(Self {
-            original: [admin, isolated, stationary[0], stationary[1], stationary[2]],
+            original: [
+                moving[0],
+                moving[1],
+                stationary[0],
+                stationary[1],
+                stationary[2],
+            ],
             stationary,
             other,
             moving,
