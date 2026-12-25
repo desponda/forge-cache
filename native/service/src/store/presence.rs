@@ -1,4 +1,4 @@
-use super::{Key, OBJECT_LIMIT, OBJECTS, Store, digest};
+use super::{Key, OBJECTS, Store, digest};
 use redb::ReadOnlyTable;
 use std::io::{self, Error};
 use std::marker::PhantomData;
@@ -6,21 +6,22 @@ use std::marker::PhantomData;
 /// A metadata view for repeated presence checks during one immutable store borrow.
 pub struct PresenceIndex<'store> {
     objects: ReadOnlyTable<&'static Key, (u32, &'static [u8])>,
+    object_limit: usize,
     // The table owns its redb snapshot. Keep the Store borrowed while it lives.
     store: PhantomData<&'store Store>,
 }
 
-fn immediate_presence(key: &Key, size: u64) -> Option<bool> {
+fn immediate_presence(key: &Key, size: u64, object_limit: usize) -> Option<bool> {
     if size == 0 {
         return Some(*key == digest(&[]));
     }
-    (size > OBJECT_LIMIT as u64).then_some(false)
+    (size > object_limit as u64).then_some(false)
 }
 
 impl PresenceIndex<'_> {
     /// Check the indexed size. A successful get separately verifies content.
     pub fn contains(&self, key: Key, size: u64) -> io::Result<bool> {
-        if let Some(present) = immediate_presence(&key, size) {
+        if let Some(present) = immediate_presence(&key, size, self.object_limit) {
             return Ok(present);
         }
         self.contains_indexed(&key, size)
@@ -53,13 +54,14 @@ impl Store {
         let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
         Ok(PresenceIndex {
             objects,
+            object_limit: self.object_limit(),
             store: PhantomData,
         })
     }
 
     /// Metadata presence only. A successful get separately verifies content.
     pub fn contains(&self, key: Key, size: u64) -> io::Result<bool> {
-        if let Some(present) = immediate_presence(&key, size) {
+        if let Some(present) = immediate_presence(&key, size, self.object_limit()) {
             return Ok(present);
         }
         self.presence_index()?.contains_indexed(&key, size)
@@ -69,7 +71,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::cas_dir::Dir;
+    use crate::store::{OBJECT_LIMIT, cas_dir::Dir};
     use std::fs::OpenOptions;
     use std::io::ErrorKind;
     use std::os::unix::fs::FileExt;
@@ -106,6 +108,41 @@ mod tests {
         store.put(missing, b"missing").unwrap();
         let view = store.presence_index().unwrap();
         assert!(view.contains(missing, size).unwrap());
+    }
+
+    #[test]
+    fn presence_only_accepts_large_rows_in_large_mode() {
+        const LARGE: usize = 128 << 20;
+        for large in [false, true] {
+            let dir = Dir::new();
+            let store = if large {
+                Store::open_large(&dir.0, LARGE as u64, 8, 8192, false).unwrap()
+            } else {
+                Store::open(&dir.0, LARGE as u64, 8, 8192).unwrap()
+            };
+            let (exact, over) = ([1; 32], [2; 32]);
+            // Inject rows to exercise the size gate without writing 128 MiB of payload.
+            let tx = store.db.begin_write().unwrap();
+            {
+                let mut rows = tx.open_table(OBJECTS).unwrap();
+                rows.insert(&exact, (LARGE as u32, &[3; 32][..])).unwrap();
+                rows.insert(&over, (LARGE as u32 + 1, &[4; 32][..]))
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+
+            let view = store.presence_index().unwrap();
+            for (key, size, present) in [
+                (exact, LARGE as u64, large),
+                (exact, LARGE as u64 - 1, false),
+                (over, LARGE as u64 + 1, false),
+                (digest(&[]), 0, true),
+                (exact, 0, false),
+            ] {
+                assert_eq!(store.contains(key, size).unwrap(), present);
+                assert_eq!(view.contains(key, size).unwrap(), present);
+            }
+        }
     }
 
     #[test]

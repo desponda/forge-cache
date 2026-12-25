@@ -1,5 +1,12 @@
 # Production requirements
 
+The [128 MiB dedicated owner](LARGE_OBJECTS.md) isolates scratch space,
+append recovery and verified range reads on one filesystem. Before extending
+the envelope to a cluster, test concurrent transfers against a hard memory
+budget and nearly full devices. Interrupt each replica during admission and
+verify acknowledgement, repair and retry behavior after cold reopen. Include
+scratch, page cache, index growth, network and device writes in the cost record.
+
 [Guest kernels on one machine](GUEST_DISKS.md) exercise separate page caches, block queues and network timeouts. They share a physical failure domain. Require independent hosts, durable metadata quorum, physical storage counters and sustained churn before drawing deployment conclusions.
 
 Forge Cache is a Linux content-addressed storage service for build infrastructure. Its target is sustained operation with at least one decimal petabyte of unique live payload across independent failure domains. This document defines release gates. The current implementation is **pre-production, single-host and restricted to trusted local use**.
