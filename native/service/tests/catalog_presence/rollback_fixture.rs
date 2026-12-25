@@ -8,6 +8,8 @@ mod concurrent;
 mod disconnect;
 #[path = "rollback_fixture/health.rs"]
 mod health;
+#[path = "rollback_fixture/health_epoch.rs"]
+mod health_epoch;
 #[path = "rollback_fixture/identity.rs"]
 mod identity;
 #[path = "rollback_fixture/mixed.rs"]
