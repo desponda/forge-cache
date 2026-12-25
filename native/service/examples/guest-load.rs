@@ -40,7 +40,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Client =
     content_addressable_storage_client::ContentAddressableStorageClient<tonic::transport::Channel>;
 
-const USAGE: &str = "guest-load seed|verify PORT FIRST COUNT (PORT 1..=65535, COUNT 1..=1048576)\n       guest-load audit PORT FIRST COUNT GROUP GROUPS (zero-based GROUP, GROUPS 1, 2 or 4)\n       guest-load audit-append PORT FIRST COUNT GROUP WEIGHT (GROUP 0 or 1, WEIGHT 1..=256)\n       guest-load scale seed|verify PORT FIRST COUNT CLIENTS (1..=4)";
+const USAGE: &str = "guest-load seed|verify PORT FIRST COUNT (PORT 1..=65535, COUNT 1..=1048576)\n       guest-load audit PORT FIRST COUNT GROUP GROUPS (zero-based GROUP, GROUPS 1, 2 or 4)\n       guest-load audit-append PORT FIRST COUNT GROUP WEIGHT (GROUP 0 or 1, WEIGHT 1..=256)\n       guest-load scale seed|verify PORT FIRST COUNT CLIENTS (1..=4)\n       guest-load headroom --help";
 const BLOB_BYTES: usize = 128 * 1024;
 const BATCH_ITEMS: usize = 16;
 const MAX_COUNT: u64 = 1 << 20;
@@ -136,6 +136,10 @@ fn mix(mut word: u64) -> u64 {
 
 impl Blob {
     fn at(index: u64) -> Self {
+        Self::from_data(index, Self::generate(index))
+    }
+
+    fn generate(index: u64) -> Vec<u8> {
         let mut data = vec![0; BLOB_BYTES];
         let (words, _) = data.as_chunks_mut::<8>();
         words[0] = index.to_le_bytes();
@@ -147,6 +151,10 @@ impl Blob {
             state = state.wrapping_add(0x9e3779b97f4a7c15);
             *word = mix(state).to_le_bytes();
         }
+        data
+    }
+
+    fn from_data(index: u64, data: Vec<u8>) -> Self {
         let hash = Sha256::digest(&data);
         let hash_hex = format!("{hash:x}");
         let digest_bytes: [u8; 32] = hash.into();
@@ -444,10 +452,13 @@ async fn run(options: Options) -> Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::process::ExitCode {
-    let args: Vec<_> = env::args().skip(1).take(7).collect();
+    let mut source = env::args().skip(1);
+    let args: Vec<_> = source.by_ref().take(7).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let result = if let ["scale", tail @ ..] = args.as_slice() {
         scale::run(tail).await
+    } else if let ["headroom", tail @ ..] = args.as_slice() {
+        scale::run_headroom(tail, source.next().is_some()).await
     } else {
         match Options::parse(&args) {
             Ok(options) => run(options).await,
