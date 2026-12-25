@@ -446,9 +446,9 @@ pub(super) fn pause(
     }
     during();
     assert!(process.try_output().is_none(), "child exited at checkpoint");
+    let output = process.crash(START);
     assert!(
-        process.stdout().is_empty(),
-        "interrupted reclaim published a report"
+        output.stdout.is_empty(),
+        "interrupted reclaim published a report: {output:?}"
     );
-    process.crash(START);
 }
