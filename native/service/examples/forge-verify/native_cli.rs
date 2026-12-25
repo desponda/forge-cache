@@ -104,10 +104,16 @@ impl Fixture<'_> {
     }
 }
 
-fn stop(mut service: Service) -> Result<()> {
-    let exit = service.terminate(EXIT_TIMEOUT)?;
+async fn stop(mut service: Service, stage: &str) -> Result<()> {
+    let address = service.ready.address;
+    // The CLI uses a current-thread runtime. Keep its HTTP/2 clients
+    // polling so they can answer the server's graceful shutdown handshake.
+    let exit = tokio::task::spawn_blocking(move || service.terminate(EXIT_TIMEOUT))
+        .await
+        .map_err(|error| format!("{stage} at {address}: join shutdown wait: {error}"))?
+        .map_err(|error| format!("{stage} at {address}: wait for SIGTERM exit: {error}"))?;
     if !exit.status.success() {
-        return Err(format!("service did not stop cleanly: {exit:?}").into());
+        return Err(format!("{stage} at {address}: service did not stop cleanly: {exit:?}").into());
     }
     Ok(())
 }
@@ -244,7 +250,7 @@ async fn maintenance(f: &Fixture<'_>) -> Result<()> {
         put(&mut cas, data).await?;
     }
     drop(cas);
-    stop(owner)?;
+    stop(owner, "stop seeded maintenance owner").await?;
 
     let key = digest(objects[0]).hash;
     f.expect(&["maintenance", "preview", store, &key], 0,
@@ -291,7 +297,8 @@ async fn maintenance(f: &Fixture<'_>) -> Result<()> {
         get(&mut cas, data, Code::Ok).await?;
     }
     get(&mut cas, objects[0], Code::NotFound).await?;
-    stop(reopened)
+    drop(cas);
+    stop(reopened, "stop reopened maintenance owner").await
 }
 
 fn store_paths(root: &TestRoot, stem: &str) -> io::Result<[PathBuf; 3]> {
@@ -315,7 +322,7 @@ async fn cluster(f: &Fixture<'_>) -> Result<()> {
     let actions_dir = f.root.store("actions")?;
     let actions = path(&actions_dir)?;
     let router = f.start(&actions_dir, Some(&ports.join(",")))?;
-    stop(router)?;
+    stop(router, "stop enrolled router").await?;
 
     let missing = f.root.store("missing-membership")?;
     for (name, _) in snapshot(&actions_dir)? {
@@ -330,7 +337,7 @@ async fn cluster(f: &Fixture<'_>) -> Result<()> {
     )?;
 
     let legacy = f.root.store("legacy-actions")?;
-    stop(f.start(&legacy, None)?)?;
+    stop(f.start(&legacy, None)?, "stop legacy enrollment owner").await?;
     fs::copy(
         actions_dir.join("placement.v1"),
         legacy.join("placement.v1"),
@@ -390,8 +397,8 @@ async fn cluster(f: &Fixture<'_>) -> Result<()> {
         .map(|lease| Ok(lease.local_addr()?.port().to_string()))
         .collect::<io::Result<Vec<_>>>()?
         .join(",");
-    for owner in owners {
-        stop(owner)?;
+    for (index, owner) in owners.into_iter().enumerate() {
+        stop(owner, &format!("stop source owner {index} before growth")).await?;
     }
     let targets = store_paths(&f.root, "target")?;
     let dirs = sources
