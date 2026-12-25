@@ -360,6 +360,15 @@ fn require_existing_store() -> Result<bool, Box<dyn std::error::Error>> {
     }
 }
 
+fn cluster_dashboard() -> Result<bool, Box<dyn std::error::Error>> {
+    match std::env::var_os("FORGE_CLUSTER_DASHBOARD").as_deref() {
+        None => Ok(false),
+        Some(value) if value == "0" => Ok(false),
+        Some(value) if value == "1" => Ok(true),
+        _ => Err("FORGE_CLUSTER_DASHBOARD must be 0 or 1".into()),
+    }
+}
+
 fn open_serving_owner(
     dir: &str,
     require_existing: bool,
@@ -404,6 +413,16 @@ fn existing_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
+    if cluster_dashboard()? {
+        if !(matches!(args.as_slice(), [_, cmd, _, _, ..] if cmd == "cluster")
+            || matches!(args.as_slice(), [_, cmd, _, _] if cmd == "cluster-current"))
+        {
+            return Err("FORGE_CLUSTER_DASHBOARD=1 requires cluster or cluster-current".into());
+        }
+        if !std::env::var("FORGE_INVENTORY_PORT").is_ok_and(|port| port.parse::<u16>().is_ok()) {
+            return Err("FORGE_CLUSTER_DASHBOARD=1 requires FORGE_INVENTORY_PORT (0–65535)".into());
+        }
+    }
     #[cfg(feature = "guest-lab")]
     let args = {
         let mut args = args;

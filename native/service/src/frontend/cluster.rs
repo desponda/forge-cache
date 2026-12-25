@@ -7,6 +7,7 @@ pub(crate) use catalog::growth::{
     Operation as QuorumOperation, grow as quorum_grow, status as quorum_status,
 };
 pub(crate) use catalog::{init as quorum_init, run as quorum_router};
+pub(super) mod dashboard;
 mod debt_wire;
 mod edge_repair;
 mod estimate;
@@ -495,15 +496,20 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     if let Some(inventory) = inventory {
         let metrics_router = routes.clone();
         println!("{address} inventory={}", inventory.local_addr()?);
-        tokio::spawn(super::metrics_http::serve(inventory, move |out| {
-            let route = metrics_router.snapshot();
-            route
-                .cluster
-                .metrics
-                .as_ref()
-                .expect("configured inventory")
-                .render_with_ram(route.cluster.ram.as_deref(), out)
-        }));
+        let pages = crate::cluster_dashboard()?.then(|| dashboard::Dashboard::new(routes.clone()));
+        tokio::spawn(super::metrics_http::serve_with_pages(
+            inventory,
+            move |out| {
+                let route = metrics_router.snapshot();
+                route
+                    .cluster
+                    .metrics
+                    .as_ref()
+                    .expect("configured inventory")
+                    .render_with_ram(route.cluster.ram.as_deref(), out)
+            },
+            pages,
+        ));
     } else {
         println!("{address}");
     }
