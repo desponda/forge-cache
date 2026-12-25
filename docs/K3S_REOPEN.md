@@ -246,13 +246,17 @@ undetectable.
 
 ## Recorded candidate runs
 
-The chart and four-guest runs replayed successfully with the
-`guest-k3s` verifier. Their saved runner scripts, four-guest manifests,
-and chart values match candidate
-`452b98390c0fb4f204aff6798496d9dea4a82ad5`. The bundles used the same
-validator executable. Both control consoles recorded PASS and a zero
-VM exit, and the three additional four-guest consoles exited zero.
+After the first successful run, the chart runner began checking both
+restart modes before creating resources. The four-guest runner also
+began checking the exact mounted claim root around the direct audit.
+Repeating both runs with these checks gave the same results below.
+The saved runners, manifests, chart, service and validator sources match
+`a4b5a762f9be718b0da7438039530f31d84e5f4a`. Both runs used the same
+local OCI archive with SHA-256
+`1b88ab6d74373401903871d0ba493d6feb3629dc122574c74fa19e9498edb5be`.
 The guests ran ARM64 Linux 7.3.9-0-virt with K3s `v1.37.4+k3s1`.
+Both control consoles recorded PASS. All five boots exited zero.
+Replaying the captures through `guest-k3s verdict` passed independently.
 
 | Fixture | Exact bytes verified | Retained-volume evidence |
 | --- | --- | --- |
