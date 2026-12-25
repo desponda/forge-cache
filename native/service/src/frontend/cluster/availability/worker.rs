@@ -16,6 +16,7 @@ type CopyResult = Result<usize, Status>;
 
 struct Worker<'a> {
     cluster: &'a Cluster,
+    generation: u64,
     retry_at: [Instant; MAX_GROUPS],
     deferred: [bool; MAX_GROUPS],
     completed: Vec<Item>,
@@ -24,9 +25,10 @@ struct Worker<'a> {
     last_warning: Option<Instant>,
 }
 
-pub(super) async fn run(cluster: &Cluster) {
+pub(super) async fn run(cluster: &Cluster, generation: u64) {
     let mut worker = Worker {
         cluster,
+        generation,
         retry_at: [Instant::now(); MAX_GROUPS],
         deferred: [false; MAX_GROUPS],
         completed: Vec::new(),
@@ -264,7 +266,11 @@ impl Worker<'_> {
             counts[self.cluster.shard(key)] += 1;
         }
         let count = items.len() as u64;
-        let committed = self.cluster.retire_page(items).await.is_ok();
+        let committed = self
+            .cluster
+            .retire_page(self.generation, items)
+            .await
+            .is_ok();
         if committed {
             self.finished = self.finished.saturating_add(count);
         } else if !self.warned {

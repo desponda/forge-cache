@@ -160,11 +160,7 @@ impl Cluster {
             .into_inner())
     }
 
-    async fn retire_page(&self, items: Vec<Item>) -> Result<(), Status> {
-        // The same non-retaining, identity-pinned owners remain assigned
-        // throughout our action-store lock. A concurrent put of this digest
-        // cannot invalidate the three verified immutable copies. A stalled
-        // page can retire verified subsets in separate immediate transactions.
+    async fn retire_page(&self, generation: u64, items: Vec<Item>) -> Result<(), Status> {
         self.local_actions()?
             .run(move |store| {
                 let mut db = store
@@ -173,14 +169,26 @@ impl Cluster {
                 let Backend::Standard(db) = &mut *db else {
                     return Err(Status::internal("unexpected retaining authority"));
                 };
+                // Publication uses this same lock. A blocking job can outlive
+                // its worker, so check the committed receipt here before
+                // deleting debt based on the worker's pinned owner map.
+                if db
+                    .placement_receipt()
+                    .map_err(storage_error)?
+                    .is_none_or(|(current, _)| current != generation)
+                {
+                    return Err(Status::failed_precondition(
+                        "repair worker generation is not committed",
+                    ));
+                }
                 db.complete_repairs(&items).map_err(storage_error)
             })
             .await?;
         Ok(())
     }
 
-    pub(super) async fn recover(&self) {
-        worker::run(self).await;
+    pub(super) async fn recover(&self, generation: u64) {
+        worker::run(self, generation).await;
     }
 }
 
@@ -188,6 +196,79 @@ impl Cluster {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn retirement_requires_the_durable_worker_generation() {
+        use super::super::{Authority, Placement, rotation};
+        use crate::{Cache, Store, cas_dir::Dir};
+        use std::sync::Arc;
+
+        let dir = Dir::new();
+        let mut store = Store::open(&dir.0, 1024, 8, 16).unwrap();
+        let items = [([1; 32], 10), ([2; 32], 20)];
+        let old = (1, [3; 32]);
+        let next = (2, [4; 32]);
+        store.queue_repairs(&items).unwrap();
+        let authority = Cache::new(store);
+        let cluster = Cluster {
+            staging: None,
+            shards: Arc::default(),
+            actions: Authority::Local(authority.clone()),
+            debt: None,
+            tolerate_one: true,
+            early_fallback: false,
+            local_verify: false,
+            proofs: Arc::default(),
+            waves: None,
+            rotation: Arc::new(rotation::Rotation::new(1)),
+            placement: Arc::new(Placement::initial(1).unwrap()),
+            metrics: None,
+        };
+
+        assert_eq!(
+            cluster
+                .retire_page(old.0, items.to_vec())
+                .await
+                .unwrap_err()
+                .code(),
+            Code::FailedPrecondition
+        );
+        assert_eq!(cluster.page(None).await.unwrap(), items);
+        {
+            let mut backend = authority.store.write().unwrap();
+            let Backend::Standard(db) = &mut *backend else {
+                panic!("expected standard store");
+            };
+            db.accept_placement(old.0, old.1).unwrap();
+            db.prepare_placement(old, next).unwrap();
+        }
+        assert_eq!(
+            cluster
+                .retire_page(next.0, items.to_vec())
+                .await
+                .unwrap_err()
+                .code(),
+            Code::FailedPrecondition
+        );
+        assert_eq!(cluster.page(None).await.unwrap(), items);
+
+        // A verified old-map batch reaches retirement after publication.
+        let old_completion = cluster.retire_page(old.0, items.to_vec());
+        {
+            let mut backend = authority.store.write().unwrap();
+            let Backend::Standard(db) = &mut *backend else {
+                panic!("expected standard store");
+            };
+            db.resume_placement(next.0, next.1).unwrap();
+        }
+        assert_eq!(
+            old_completion.await.unwrap_err().code(),
+            Code::FailedPrecondition
+        );
+        assert_eq!(cluster.page(None).await.unwrap(), items);
+        cluster.retire_page(next.0, items.to_vec()).await.unwrap();
+        assert!(cluster.page(None).await.unwrap().is_empty());
+    }
 
     #[test]
     fn only_slow_transient_unavailability_extends_the_omission_window() {
