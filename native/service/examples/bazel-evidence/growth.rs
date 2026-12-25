@@ -340,7 +340,8 @@ fn artifact<'a>(report: &'a Report, name: &str) -> Result<&'a Artifact> {
         .ok_or_else(|| format!("verified evidence is missing {name}"))
 }
 
-pub(crate) struct EditedOutputs<'a>([&'a Artifact; 2]);
+#[derive(Clone, Copy)]
+pub(crate) struct EditedOutputs<'a>(pub(crate) [&'a Artifact; 2]);
 
 /// Use the cold and degraded-edit reports returned by Phase::verify.
 pub(crate) fn edited_outputs<'a>(cold: &Report, edited: &'a Report) -> Result<EditedOutputs<'a>> {

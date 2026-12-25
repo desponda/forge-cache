@@ -132,6 +132,7 @@ fn exercise(root: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<'_>, live: bo
     }
     require_running(fleet, &layout, LiveSet::Expanded)?;
 
+    let probe = crate::direct::Owner::capture(ports[RETURNING])?;
     fleet.stop(OWNERS[RETURNING])?;
     require_running(fleet, &layout, LiveSet::Degraded)?;
     let before = metrics(dashboard_addresses)?;
@@ -196,7 +197,8 @@ fn exercise(root: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<'_>, live: bo
             }
         }
     }
-    println!("restarted owner has both edited CAS digests and sizes");
+    probe.check(expected)?;
+    println!("verified both edited CAS payloads directly on the returning owner");
     build(&replay, fleet, &layout, Phase::RestartedWarm)?;
     if live {
         fleet.stop(ROUTER)?;
@@ -214,6 +216,8 @@ fn exercise(root: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<'_>, live: bo
             fleet.restart_existing(name, port, inventory, &[], false)?;
         }
         fleet.restart_existing(ROUTER, router.port(), None, &shards, true)?;
+        probe.check(expected)?;
+        println!("verified both edited CAS payloads directly after strict fleet reopen");
         build(&replay, fleet, &layout, Phase::ReopenedWarm)?;
     }
     Ok(())
