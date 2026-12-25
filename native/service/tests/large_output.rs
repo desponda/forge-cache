@@ -224,7 +224,8 @@ async fn controls(cas: &mut Cas, values: impl Iterator<Item = u8>) -> Vec<api::D
     assert_eq!(response.responses.len(), expected.len());
     for (row, digest) in response.responses.into_iter().zip(&expected) {
         assert_eq!(row.digest.as_ref(), Some(digest));
-        assert_eq!(row.status.unwrap().code, 0);
+        // The owner omits the default OK status on a successful update.
+        assert_eq!(row.status, None);
     }
     expected
 }

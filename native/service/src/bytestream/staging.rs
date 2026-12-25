@@ -8,7 +8,10 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -24,6 +27,7 @@ pub(crate) struct Budget {
     root: Arc<File>,
     slots: Arc<Semaphore>,
     min_free: u64,
+    outstanding: Arc<AtomicU64>,
 }
 
 impl Budget {
@@ -42,6 +46,7 @@ impl Budget {
             root: Arc::new(root),
             slots: Arc::new(Semaphore::new(SLOTS)),
             min_free,
+            outstanding: Arc::default(),
         })
     }
 
@@ -64,6 +69,7 @@ impl Budget {
         Ok(Reservation {
             root: Arc::clone(&self.root),
             min_free: self.min_free,
+            outstanding: Arc::clone(&self.outstanding),
             slot,
             key,
             size,
@@ -74,34 +80,75 @@ impl Budget {
 pub(super) struct Reservation {
     root: Arc<File>,
     min_free: u64,
+    outstanding: Arc<AtomicU64>,
     slot: OwnedSemaphorePermit,
     key: Key,
     size: u64,
+}
+
+// Before sampling free blocks, include the remaining frames of every
+// already admitted writer. The two bounded staging slots cap this sum.
+// A completed write can briefly be charged both here and on disk. That
+// conservative bias avoids admitting two uploads against the same space.
+struct Unwritten {
+    total: Arc<AtomicU64>,
+    remaining: u64,
+}
+
+impl Unwritten {
+    fn account(&mut self, bytes: u64) {
+        self.remaining -= bytes;
+        self.total.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
+
+impl Drop for Unwritten {
+    fn drop(&mut self) {
+        self.account(self.remaining);
+    }
 }
 
 impl Reservation {
     /// Create the anonymous file on a blocking thread. Failure drops the
     /// reservation together with the job.
     pub(super) fn open(self) -> io::Result<Writer> {
+        self.open_checked(|root| {
+            let stats = rustix::fs::fstatvfs(root)?;
+            if stats.f_bavail > stats.f_blocks || stats.f_frsize == 0 {
+                return Err(io::Error::from(io::ErrorKind::StorageFull));
+            }
+            stats
+                .f_bavail
+                .checked_mul(stats.f_frsize)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::StorageFull))
+        })
+    }
+
+    fn open_checked(self, available: impl FnOnce(&File) -> io::Result<u64>) -> io::Result<Writer> {
         // Advisory admission on the pinned filesystem. The store also
         // checks headroom for missing chunks while scratch is still live.
-        if self.min_free != 0 {
-            let stats = rustix::fs::fstatvfs(&*self.root)?;
-            let available = stats.f_bavail.checked_mul(stats.f_frsize);
-            if stats.f_bavail > stats.f_blocks
-                || stats.f_frsize == 0
-                || available
-                    .and_then(|n| n.checked_sub(self.size))
-                    .is_none_or(|n| n < self.min_free)
+        let pending = if self.min_free == 0 {
+            None
+        } else {
+            let previous = self.outstanding.fetch_add(self.size, Ordering::AcqRel);
+            let charge = Unwritten {
+                total: self.outstanding,
+                remaining: self.size,
+            };
+            if available(&self.root)?
+                .checked_sub(previous + self.size)
+                .is_none_or(|n| n < self.min_free)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::StorageFull,
                     "scratch space reserve",
                 ));
             }
-        }
+            Some(charge)
+        };
         Ok(Writer {
             file: temporary(&self.root)?,
+            pending,
             slot: self.slot,
             key: self.key,
             size: self.size,
@@ -113,6 +160,7 @@ impl Reservation {
 pub(super) struct Writer {
     // Close the file before releasing the budget.
     file: File,
+    pending: Option<Unwritten>,
     slot: OwnedSemaphorePermit,
     key: Key,
     size: u64,
@@ -131,6 +179,9 @@ impl Writer {
             .filter(|&end| end <= self.size)
             .ok_or_else(|| invalid("staged upload exceeds declared size"))?;
         self.file.write_all(bytes)?;
+        if let Some(pending) = &mut self.pending {
+            pending.account(bytes.len() as u64);
+        }
         self.written = end;
         Ok(self)
     }
@@ -310,6 +361,37 @@ mod tests {
         }
         let zero = writer(&budget, b"").seal().unwrap();
         assert_eq!(zero.size(), 0);
+    }
+
+    #[test]
+    fn two_slots_cannot_each_spend_the_same_filesystem_headroom() {
+        let dir = Dir::new();
+        let budget = Budget::open_with_floor(&dir.0, 1 << 20).unwrap();
+        // Neither slot has written a frame. Individual checks permit either
+        // transfer, but together the declared sizes exceed our allowance.
+        let start = || {
+            budget
+                .reserve([7; 32], 64 << 20)
+                .unwrap()
+                .open_checked(|_| Ok(97 << 20))
+        };
+        let first = start().unwrap();
+        assert_eq!(kind(start()), io::ErrorKind::StorageFull);
+        assert_eq!(budget.outstanding.load(Ordering::Acquire), 64 << 20);
+        let first = first.append(0, &[7; 8192]).unwrap();
+        assert_eq!(
+            budget.outstanding.load(Ordering::Acquire),
+            (64 << 20) - 8192
+        );
+        drop(first);
+        assert_eq!(budget.outstanding.load(Ordering::Acquire), 0);
+        drop(start().unwrap());
+        let failed = budget
+            .reserve([7; 32], MAX_BYTES)
+            .unwrap()
+            .open_checked(|_| Err(io::Error::other("sample failed")));
+        assert_eq!(kind(failed), io::ErrorKind::Other);
+        assert_eq!(budget.outstanding.load(Ordering::Acquire), 0);
     }
 
     #[test]

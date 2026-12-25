@@ -186,9 +186,14 @@ fn fences_maintenance_and_retention_on_a_small_only_large_store() {
     unsupported(store.remove_dedicated_cas(key));
     unsupported(store.put_reusing_gap(digest(b"x"), b"x"));
     unsupported(store.compact());
-    let reopened = open(&dir.0, true, true).unwrap();
-    unsupported(reopened.into_retaining(decode, RetentionPolicy::Fifo));
+    // None of the rejected maintenance paths may consume the suffix.
     assert_eq!(fs::read(dir.0.join(SEGMENT)).unwrap(), b"kepttail");
+    // Exclusive reopen verifies the committed object before trimming the
+    // suffix. Retention must still reject this clean large-format store.
+    let reopened = open(&dir.0, true, true).unwrap();
+    assert_eq!(fs::read(dir.0.join(SEGMENT)).unwrap(), b"kept");
+    unsupported(reopened.into_retaining(decode, RetentionPolicy::Fifo));
+    assert_eq!(fs::read(dir.0.join(SEGMENT)).unwrap(), b"kept");
     let reopened = open(&dir.0, true, true).unwrap();
     assert_eq!(reopened.get(key, 4).unwrap().as_deref(), Some(&b"kept"[..]));
 }
