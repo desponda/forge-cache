@@ -355,7 +355,8 @@ async fn large_cluster_refuses_a_reconnected_standard_owner_with_the_same_id() {
     let digest = large_digest(SIZE);
     let blob = format!("blobs/{}/{}", digest.hash, digest.size_bytes);
     let upload = format!("uploads/profile-binding/{blob}");
-    let channel = connect(cluster.ready.address).await;
+    let address = cluster.ready.address;
+    let channel = connect(address).await;
     let mut client = Streams::new(channel.clone());
     let error = timeout(
         RPC,
@@ -367,7 +368,7 @@ async fn large_cluster_refuses_a_reconnected_standard_owner_with_the_same_id() {
     assert_eq!(error.code(), Code::Unavailable);
     assert_eq!(error.message(), "wrong storage member");
     let direct = connect(standard.ready.address).await;
-    check_presence(direct, None, &digest, false).await;
+    check_presence(direct.clone(), None, &digest, false).await;
     let mut cas =
         api::content_addressable_storage_client::ContentAddressableStorageClient::new(channel);
     let error = cas
@@ -394,10 +395,64 @@ async fn large_cluster_refuses_a_reconnected_standard_owner_with_the_same_id() {
         .expect_err("a profile mismatch must not report a completed or missing write");
     assert_eq!(error.code(), Code::Unavailable);
     assert_eq!(error.message(), "wrong storage member");
+
+    // The replacement must also be refused when it has the requested
+    // bytes. Use an object that neither of the valid owners has received.
+    let direct_size = SIZE + 1;
+    let direct_digest = large_digest(direct_size);
+    let direct_blob = format!("blobs/{}/{}", direct_digest.hash, direct_digest.size_bytes);
+    let direct_upload = format!("uploads/profile-binding/{direct_blob}");
+    let mut direct = Streams::new(direct);
+    let missing = direct
+        .read(full_read(&direct_blob))
+        .await
+        .expect_err("unseeded standard owner returns a miss");
+    assert_eq!(missing.code(), Code::NotFound);
+    let error = client
+        .read(full_read(&direct_blob))
+        .await
+        .expect_err("a wrong-profile miss cannot become a routed miss");
+    assert_eq!(error.code(), Code::Unavailable);
+    assert_eq!(error.message(), "wrong storage member");
+
+    let receipt = direct
+        .write(request(upload_frames(direct_upload, direct_size), None))
+        .await
+        .expect("standard owner accepts an ordinary direct write")
+        .into_inner();
+    assert_eq!(receipt.committed_size, direct_digest.size_bytes);
+    read_exact(&mut direct, None, &direct_blob, 0, 0, direct_size).await;
+    let error = client
+        .read(full_read(&direct_blob))
+        .await
+        .expect_err("a verified digest does not make a wrong-profile owner a hit");
+    assert_eq!(error.code(), Code::Unavailable);
+    assert_eq!(error.message(), "wrong storage member");
+
+    drop(client);
+    stop(cluster);
+    let members = authority.join("members.v1");
+    let membership = fs::read(&members).unwrap();
+    let mut reopen = root.router(&authority, address.port(), &[peers]);
+    reopen
+        .env("FORGE_MIRROR_ACKS", "3")
+        .env("FORGE_CLUSTER_SPOOL_DIR", &spool)
+        .env("FORGE_REQUIRE_EXISTING_STORE", "1");
+    let Err(error) = root.start(reopen, START) else {
+        panic!("strict reopen treated the live wrong-profile owner as offline");
+    };
+    assert!(error.cleanup_error.is_none(), "{error}");
+    let exit = error.exit.expect("reopen must exit before readiness");
+    assert_eq!(exit.status.code(), Some(1), "{exit:?}");
+    assert!(exit.stdout.is_empty(), "{exit:?}");
+    assert!(exit.stderr.contains("wrong storage member"), "{exit:?}");
+    assert_eq!(fs::read(&members).unwrap(), membership);
     stop(standard);
 
     let third = owner(&root, &dirs[2], 0, QUOTA, true);
     relay.set_owner(Some(&third));
+    let cluster = router(&root, &authority, &spool, address.port(), peers, true);
+    let mut client = Streams::new(connect(address).await);
     let reply = timeout(
         RPC,
         client.write(request(upload_frames(upload, SIZE), None)),
@@ -407,6 +462,7 @@ async fn large_cluster_refuses_a_reconnected_standard_owner_with_the_same_id() {
     .expect("original owner must accept retry");
     assert_eq!(reply.into_inner().committed_size, digest.size_bytes);
     read_exact(&mut client, None, &blob, 0, 0, SIZE).await;
+    assert_eq!(fs::read(&members).unwrap(), membership);
     stop(cluster);
     [first, second, third].into_iter().for_each(stop);
 }
