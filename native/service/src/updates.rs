@@ -680,9 +680,13 @@ mod tests {
 }
 
 #[cfg(test)]
+mod dispatch_wake_oracle;
+#[cfg(test)]
 mod first_wave;
 
 #[cfg(test)]
 mod stream_group_tests;
 #[cfg(test)]
 mod stream_isolation;
+#[cfg(test)]
+mod unwind;
