@@ -74,7 +74,7 @@ pub(super) fn inject_with_cache_size(store: &mut Store, dir: &Path, bytes: usize
     let file = OpenOptions::new()
         .read(true)
         .write(true)
-        .open(dir.join("index.v1.redb"))
+        .open(dir.join(store.inventory_files.index.file_name().unwrap()))
         .unwrap();
     let trigger = Arc::new(Trigger::default());
     store.db = Arc::new(

@@ -44,6 +44,7 @@ const ITEMS: usize = 4096;
 
 #[derive(Clone)]
 struct Cache {
+    staging: Option<bytestream::Budget>,
     flights: Arc<flights::Flights>,
     transfers: Arc<Semaphore>,
     transfer_waiters: Arc<Semaphore>,
@@ -60,6 +61,7 @@ mod cas_dir;
 impl Cache {
     fn new(store: impl Into<Backend>) -> Self {
         Self {
+            staging: None,
             flights: Arc::default(),
             transfers: Arc::new(Semaphore::new(4)),
             transfer_waiters: Arc::new(Semaphore::new(16)),
@@ -279,7 +281,13 @@ impl Capabilities for Cache {
         request: Request<api::GetCapabilitiesRequest>,
     ) -> Result<Response<api::ServerCapabilities>, Status> {
         scope(&request.get_ref().instance_name, 0, 0)?;
-        Ok(Response::new(capabilities()))
+        let mut reply = capabilities();
+        if self.staging.is_some()
+            && let Some(cas) = reply.cache_capabilities.as_mut()
+        {
+            cas.max_cas_blob_size_bytes = forge_service::store::LARGE_OBJECT_LIMIT as i64;
+        }
+        Ok(Response::new(reply))
     }
 }
 
@@ -355,8 +363,9 @@ fn require_existing_store() -> Result<bool, Box<dyn std::error::Error>> {
 fn open_serving_owner(
     dir: &str,
     require_existing: bool,
+    large: bool,
 ) -> Result<Store, Box<dyn std::error::Error>> {
-    if !require_existing {
+    if !require_existing && !large {
         return open_store(dir);
     }
     for name in ["placement.v1", "members.v1"] {
@@ -366,7 +375,17 @@ fn open_serving_owner(
             Ok(_) => return Err("use cluster mode for an action directory".into()),
         }
     }
-    let store = open_local_store_mode(dir, true)?;
+    let store = if large {
+        Store::open_large(
+            Path::new(dir),
+            limit("FORGE_MAX_BYTES", 1 << 30)?,
+            limit("FORGE_MAX_OBJECTS", 65536)?,
+            limit("FORGE_MAX_PARTS", 262144)?,
+            require_existing,
+        )?
+    } else {
+        open_local_store_mode(dir, true)?
+    };
     if store.placement_receipt()?.is_some() {
         return Err("use cluster mode for an action directory".into());
     }
@@ -626,8 +645,22 @@ async fn serve_owner(
     };
     let min_free_bytes = limit("FORGE_MIN_FREE_BYTES", 0)
         .map_err(|_| "FORGE_MIN_FREE_BYTES must be an unsigned byte count")?;
+    let staging = match std::env::var_os("FORGE_LARGE_BLOBS").as_deref() {
+        None => None,
+        Some(v) if v == "0" => None,
+        Some(v) if v == "1" => {
+            if guest_owner || policy.is_some() || track || local_verify || prefill {
+                return Err("FORGE_LARGE_BLOBS requires a dedicated standard owner".into());
+            }
+            Some(bytestream::Budget::open_with_floor(
+                Path::new(dir),
+                min_free_bytes,
+            )?)
+        }
+        _ => return Err("FORGE_LARGE_BLOBS must be 0 or 1".into()),
+    };
     let mut store = startup.measure(Phase::VolumeOpen, || {
-        open_serving_owner(dir, require_existing)
+        open_serving_owner(dir, require_existing, staging.is_some())
     })?;
     store.set_min_free_bytes(min_free_bytes);
     let replica = if policy.is_none() {
@@ -682,6 +715,10 @@ async fn serve_owner(
         Backend::Retaining(db, _) => Some(db.monitor()),
     };
     let mut cache = Cache::new(store);
+    // Retain the persisted identity for strict volume reopen but do not
+    // allow a 16 MiB cluster to enroll this owner as a storage replica.
+    let replica = replica.filter(|_| staging.is_none());
+    cache.staging = staging;
     let address = listener.local_addr()?;
     if let Some(value) = inventory_port {
         let port = value

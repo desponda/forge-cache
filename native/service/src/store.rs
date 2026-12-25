@@ -24,6 +24,7 @@ pub enum Placement {
 }
 
 pub const OBJECT_LIMIT: usize = 16 << 20;
+pub const LARGE_OBJECT_LIMIT: usize = 128 << 20;
 // Logical length followed by ordered 32-byte chunk keys, including repeats.
 const OBJECTS: TableDefinition<&Key, (u32, &[u8])> = TableDefinition::new("objects");
 const CHUNKS: TableDefinition<&Key, (u64, u32)> = TableDefinition::new("chunks");
@@ -61,10 +62,17 @@ fn action_usage(usage: &impl ReadableTable<u8, (u64, u64)>) -> io::Result<(u64, 
         .map_or((0, 0), |v| v.value()))
 }
 
+mod chunk_window;
 mod debt;
 #[cfg(test)]
 #[path = "store/tests/failed_sync.rs"]
 mod failed_sync;
+#[cfg(test)]
+#[path = "store/tests/large_open.rs"]
+mod large_open;
+mod large_put;
+mod large_read;
+mod large_recovery;
 mod member;
 mod placement;
 mod presence;
@@ -73,6 +81,7 @@ mod range_tests;
 mod retention;
 mod retention_metrics;
 pub use debt::{RepairCount, RepairReader, RepairSnapshot};
+pub use large_read::LargeRead;
 pub use presence::PresenceIndex;
 mod space;
 pub use retention::{RetainingStore, RetentionPolicy, RetentionResult};
@@ -80,6 +89,12 @@ pub use retention_metrics::{RetentionCounters, RetentionMonitor};
 
 mod dependencies;
 use dependencies::{Decode, Dependencies};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoreFormat {
+    Standard,
+    Large,
+}
 
 // End offsets order the segment, but an offset alone cannot identify
 // which physical extent a manifest reference is permitted to release.
@@ -119,6 +134,7 @@ pub struct Ownership {
 }
 
 pub struct Store {
+    format: StoreFormat,
     db: Arc<Database>,
     uncertain: bool,
     on_commit_failure: Option<Box<dyn FnOnce() + Send + Sync>>,
@@ -183,7 +199,14 @@ impl Store {
     }
 
     pub fn open(dir: &Path, max_bytes: u64, max_objects: u64, max_parts: u64) -> io::Result<Self> {
-        Self::open_mode(dir, max_bytes, max_objects, max_parts, false)
+        Self::open_mode(
+            dir,
+            max_bytes,
+            max_objects,
+            max_parts,
+            false,
+            StoreFormat::Standard,
+        )
     }
 
     /// Recover existing regular store files without initializing either file.
@@ -193,7 +216,49 @@ impl Store {
         max_objects: u64,
         max_parts: u64,
     ) -> io::Result<Self> {
-        Self::open_mode(dir, max_bytes, max_objects, max_parts, true)
+        Self::open_mode(
+            dir,
+            max_bytes,
+            max_objects,
+            max_parts,
+            true,
+            StoreFormat::Standard,
+        )
+    }
+
+    /// Open a dedicated append-only volume with the large-object index.
+    pub fn open_large(
+        dir: &Path,
+        max_bytes: u64,
+        max_objects: u64,
+        max_parts: u64,
+        require_existing: bool,
+    ) -> io::Result<Self> {
+        Self::open_mode(
+            dir,
+            max_bytes,
+            max_objects,
+            max_parts,
+            require_existing,
+            StoreFormat::Large,
+        )
+    }
+
+    pub fn object_limit(&self) -> usize {
+        match self.format {
+            StoreFormat::Standard => OBJECT_LIMIT,
+            StoreFormat::Large => LARGE_OBJECT_LIMIT,
+        }
+    }
+
+    fn require_large_append_only(&self) -> io::Result<()> {
+        if self.format != StoreFormat::Large || self.owners.is_some() {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "expected a large-object append-only store",
+            ));
+        }
+        Ok(())
     }
 
     fn open_mode(
@@ -202,6 +267,7 @@ impl Store {
         max_objects: u64,
         max_parts: u64,
         require_existing: bool,
+        format: StoreFormat,
     ) -> io::Result<Self> {
         for name in [
             "index.db",
@@ -223,28 +289,35 @@ impl Store {
             }
         }
         let seg = dir.join("payload.v1.seg");
-        let index = dir.join("index.v1.redb");
-        let create = if require_existing {
-            for path in [&seg, &index] {
-                if !path.symlink_metadata()?.is_file() {
-                    return Err(Error::new(
-                        ErrorKind::InvalidInput,
-                        "expected regular native store files",
-                    ));
-                }
+        let (index, other_index) = match format {
+            StoreFormat::Standard => ("index.v1.redb", "index.large.v1.redb"),
+            StoreFormat::Large => ("index.large.v1.redb", "index.v1.redb"),
+        };
+        if store_file(&dir.join(other_index))?.is_some() {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "store uses a different index format",
+            ));
+        }
+        let index = dir.join(index);
+        let segment_metadata = store_file(&seg)?;
+        let create = match (&segment_metadata, store_file(&index)?) {
+            (None, None) if !require_existing => true,
+            (None, None) => {
+                return Err(Error::new(
+                    ErrorKind::NotFound,
+                    "expected an existing native store",
+                ));
             }
-            false
-        } else {
-            match (seg.try_exists()?, index.try_exists()?) {
-                (false, false) => true,
-                (true, true) => false,
-                _ => return Err(corrupt()),
-            }
+            (Some(_), Some(_)) => false,
+            _ => return Err(corrupt()),
         };
         let mut builder = Database::builder();
         builder.set_cache_size(16 << 20);
         let (payload, db) = match create {
             true => {
+                // Both formats claim and sync the same segment before creating
+                // an index. A competing initializer or a partial pair fails closed.
                 let payload = Segment::create(&seg, max_bytes)?;
                 let db = builder
                     .create_file(File::create_new(&index)?)
@@ -262,10 +335,10 @@ impl Store {
                 (payload, db)
             }
             false => {
-                if seg.metadata()?.len() > max_bytes {
+                if segment_metadata.is_some_and(|metadata| metadata.len() > max_bytes) {
                     return Err(full());
                 }
-                let payload = Segment::open(&seg, max_bytes)?;
+                let mut payload = Segment::open(&seg, max_bytes)?;
                 let db = builder.open(&index).map_err(Error::other)?;
                 let tx = db.begin_read().map_err(Error::other)?;
                 member::read(&tx)?;
@@ -304,10 +377,14 @@ impl Store {
                 if end > payload.len() || chunks > parts || objects > parts {
                     return Err(corrupt());
                 }
+                if format == StoreFormat::Large && payload.len() > end {
+                    large_recovery::recover(&mut payload, &tx, parts, end)?;
+                }
                 (payload, db)
             }
         };
         Ok(Self {
+            format,
             db: Arc::new(db),
             uncertain: false,
             on_commit_failure: None,
@@ -332,6 +409,18 @@ impl Store {
         self.admit(&[(key, data)], None)?.remove(0)
     }
 
+    fn require_clean_large_tail(&self, committed_end: u64) -> io::Result<()> {
+        if self.format == StoreFormat::Large && self.payload.len() != committed_end {
+            if self.payload.len() < committed_end {
+                return Err(corrupt());
+            }
+            return Err(Error::other(
+                "unpublished large store tail, reopen the store",
+            ));
+        }
+        Ok(())
+    }
+
     /// Item errors reject that item only. Storage errors fail the whole batch.
     pub fn put_batch(&mut self, items: &[(Key, &[u8])]) -> io::Result<Vec<io::Result<()>>> {
         if items.len() > 4096
@@ -351,6 +440,7 @@ impl Store {
     /// The retaining owner uses this to finish an already admitted turn after
     /// committing a victim removal. Explicit offline reuse is maintenance.
     pub fn put_reusing_gap(&mut self, key: Key, data: &[u8]) -> io::Result<()> {
+        self.require_maintenance()?;
         self.refill_gap((key, data))
     }
 
@@ -429,6 +519,7 @@ impl Store {
                 .map_err(Error::other)?
                 .ok_or_else(corrupt)?
                 .value();
+            self.require_clean_large_tail(committed_end)?;
             if let Some(owners) = &self.owners
                 && (owners.parts != parts
                     || chunks.len().map_err(Error::other)? != owners.refs.len() as u64)
@@ -720,6 +811,9 @@ impl Store {
     /// Verify every payload byte without retaining the object. This bypasses
     /// warm range proofs and is suitable for stopped maintenance scans.
     pub fn verify(&self, key: Key, size: u64) -> io::Result<bool> {
+        if size > OBJECT_LIMIT as u64 && size <= self.object_limit() as u64 {
+            return Ok(self.large_read(key, size, 0..0)?.is_some());
+        }
         Ok(self.read_object(key, size, 0..0, true)?.is_some())
     }
 
@@ -864,6 +958,18 @@ fn index_io_error(error: &Error) -> bool {
         storage,
         Some(StorageError::Io(_) | StorageError::PreviousIo)
     )
+}
+
+fn store_file(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() => Ok(Some(metadata)),
+        Ok(_) => Err(Error::new(
+            ErrorKind::InvalidInput,
+            "expected regular native store files",
+        )),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 // Keep the original allocation under the transfer permit, even on cold reads.
