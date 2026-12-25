@@ -1,0 +1,249 @@
+use super::{CHUNKS, Key, OBJECT_LIMIT, OBJECTS, Store, StoreFormat, USAGE, corrupt, digest, full};
+use forge_storage::{segment::Location, split};
+use redb::Durability;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashSet,
+    io::{self, Error, ErrorKind},
+};
+
+impl Store {
+    /// Verify a standard blob and make its ordered chunks independently
+    /// readable as CAS objects. New aliases reuse only committed extents.
+    pub fn chunk_mapping(&mut self, key: Key, size: u64) -> io::Result<Option<Vec<(Key, u64)>>> {
+        if self.format != StoreFormat::Standard || self.owners.is_some() {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "chunk mapping requires an untracked standard store",
+            ));
+        }
+        self.index_mutation(|store| store.publish_chunk_mapping(key, size))
+    }
+
+    fn publish_chunk_mapping(
+        &mut self,
+        key: Key,
+        size: u64,
+    ) -> io::Result<Option<Vec<(Key, u64)>>> {
+        self.payload.ensure_writable()?;
+        let db = self.index()?;
+        if size == 0 {
+            return Ok((key == digest(&[])).then(Vec::new));
+        }
+        if size > OBJECT_LIMIT as u64 {
+            return Ok(None);
+        }
+
+        let (mapping, missing, parts, committed_end) = {
+            let tx = db.begin_read().map_err(Error::other)?;
+            let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
+            let Some(parent) = objects.get(&key).map_err(Error::other)? else {
+                return Ok(None);
+            };
+            let (stored_size, manifest) = parent.value();
+            if u64::from(stored_size) != size {
+                return Ok(None);
+            }
+            let (keys, extra) = manifest.as_chunks::<32>();
+            if keys.is_empty()
+                || !extra.is_empty()
+                || keys.len() > (size as usize).div_ceil(16 << 10)
+            {
+                return Err(corrupt());
+            }
+
+            // The exclusive Store borrow keeps these read revisions stable.
+            let summary = self.inventory_summary()?;
+            let committed = self.payload.committed_reader(summary.committed_end)?;
+            let chunks = tx.open_table(CHUNKS).map_err(Error::other)?;
+            let mut mapping = Vec::with_capacity(keys.len());
+            let mut missing = Vec::new();
+            let mut seen = HashSet::new();
+            let mut remaining = size;
+            let mut whole = Sha256::new();
+            for (index, hash) in keys.iter().enumerate() {
+                let (offset, len) = chunks
+                    .get(hash)
+                    .map_err(Error::other)?
+                    .ok_or_else(corrupt)?
+                    .value();
+                let len64 = u64::from(len);
+                remaining = remaining.checked_sub(len64).ok_or_else(corrupt)?;
+                let mut bytes = committed.read(&Location {
+                    offset,
+                    len,
+                    digest: *hash,
+                })?;
+                whole.update(&bytes);
+                // One extra byte distinguishes an actual CDC cut from a
+                // short chunk accepted solely because the slice ended.
+                if index + 1 < keys.len() {
+                    bytes.reserve_exact(1);
+                    bytes.push(0);
+                }
+                if split(&bytes).next().map(<[u8]>::len) != Some(len as usize) {
+                    return Err(corrupt());
+                }
+
+                if seen.insert(*hash) {
+                    if let Some(alias) = objects.get(hash).map_err(Error::other)? {
+                        let (alias_len, alias_manifest) = alias.value();
+                        if alias_len != len || alias_manifest != hash.as_slice() {
+                            return Err(corrupt());
+                        }
+                    } else {
+                        missing.push((*hash, len));
+                    }
+                }
+                mapping.push((*hash, len64));
+            }
+            if remaining != 0 || Key::from(whole.finalize()) != key {
+                return Err(corrupt());
+            }
+
+            let count = missing.len() as u64;
+            if count > summary.objects_quota.remaining || count > summary.parts_quota.remaining {
+                return Err(full());
+            }
+            (
+                mapping,
+                missing,
+                summary.cas_parts + count,
+                summary.committed_end,
+            )
+        };
+
+        if !missing.is_empty() {
+            // Sample index headroom for the new key, size and manifest bytes.
+            // The backing index still supplies the authoritative write error.
+            let row_bytes = (2 * size_of::<Key>() + size_of::<u32>()) as u64;
+            self.check_space(|| (0, missing.len() as u64 * row_bytes))?;
+            let mut tx = db.begin_write().map_err(Error::other)?;
+            tx.set_durability(Durability::Immediate);
+            {
+                let mut objects = tx.open_table(OBJECTS).map_err(Error::other)?;
+                for (hash, len) in &missing {
+                    if objects
+                        .insert(hash, (*len, hash.as_slice()))
+                        .map_err(Error::other)?
+                        .is_some()
+                    {
+                        return Err(corrupt());
+                    }
+                }
+                tx.open_table(USAGE)
+                    .map_err(Error::other)?
+                    .insert(0, (parts, committed_end))
+                    .map_err(Error::other)?;
+            }
+            self.commit(tx)?;
+        }
+        Ok(Some(mapping))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{cas_dir::Dir, failed_sync::inject};
+
+    #[test]
+    fn empty_and_single_chunk_mappings_do_not_write() {
+        let dir = Dir::new();
+        let data = b"already a whole object";
+        let key = digest(data);
+        let size = data.len() as u64;
+        let mut store = Store::open(&dir.0, size, 1, 1).unwrap();
+        store.put(key, data).unwrap();
+        let trace = inject(&mut store, &dir.0);
+        let before = trace.io_counts();
+
+        assert_eq!(store.chunk_mapping(digest(&[]), 0).unwrap(), Some(vec![]));
+        assert_eq!(
+            store.chunk_mapping(key, size).unwrap(),
+            Some(vec![(key, size)])
+        );
+        assert_eq!(trace.io_counts(), before);
+    }
+
+    #[test]
+    fn mapping_publishes_ordered_repeated_chunks_once_without_appending() {
+        const CHUNK: usize = 256 << 10;
+        const TAIL: &[u8] = b"final short chunk";
+        const ACTION: &[u8] = b"previous result";
+        let dir = Dir::new();
+        let repeated = vec![31; CHUNK];
+        let bytes = [&repeated[..], &repeated, TAIL].concat();
+        let key = digest(&bytes);
+        let size = bytes.len() as u64;
+        let chunk = digest(&repeated);
+        let tail = digest(TAIL);
+        let expected = [
+            (chunk, CHUNK as u64),
+            (chunk, CHUNK as u64),
+            (tail, TAIL.len() as u64),
+        ];
+        let physical = [&repeated[..], TAIL].concat();
+        let max_bytes = (physical.len() + ACTION.len()) as u64;
+        let mut store = Store::open(&dir.0, max_bytes, 4, 6).unwrap();
+        store.put(key, &bytes).unwrap();
+        store.put_action([7; 32], 1, ACTION).unwrap();
+        store.enable_occupancy().unwrap();
+        assert!(!store.contains(chunk, CHUNK as u64).unwrap());
+        assert!(!store.contains(tail, TAIL.len() as u64).unwrap());
+        let before = store.inventory_summary().unwrap();
+        let trace = inject(&mut store, &dir.0);
+        let (_, syncs) = trace.io_counts();
+
+        assert_eq!(store.chunk_mapping(key, size).unwrap().unwrap(), expected);
+        let after_commit = trace.io_counts();
+        assert_eq!(after_commit.1, syncs + 1);
+        assert_eq!(store.chunk_mapping(key, size).unwrap().unwrap(), expected);
+        assert_eq!(
+            trace.io_counts(),
+            after_commit,
+            "already-present aliases wrote index"
+        );
+        let after = store.inventory_summary().unwrap();
+        assert_eq!(
+            (after.objects, after.cas_parts),
+            (before.objects + 2, before.cas_parts + 2)
+        );
+        assert_eq!(
+            (
+                after.chunks,
+                after.indexed_bytes,
+                after.committed_end,
+                after.bytes_quota
+            ),
+            (
+                before.chunks,
+                before.indexed_bytes,
+                before.committed_end,
+                before.bytes_quota
+            )
+        );
+        assert_eq!(
+            (after.objects_quota.remaining, after.parts_quota.remaining),
+            (0, 0)
+        );
+        assert_eq!(
+            std::fs::read(dir.0.join("payload.v1.seg")).unwrap(),
+            physical
+        );
+        drop(store);
+
+        let store = Store::open_existing(&dir.0, max_bytes, 4, 6).unwrap();
+        assert_eq!(store.get(chunk, CHUNK as u64).unwrap().unwrap(), repeated);
+        assert_eq!(store.get(tail, TAIL.len() as u64).unwrap().unwrap(), TAIL);
+        assert_eq!(store.get(key, size).unwrap().unwrap(), bytes);
+        assert_eq!(store.get_action([7; 32], 1).unwrap().unwrap(), ACTION);
+        assert_eq!(
+            (
+                store.audit(None).unwrap().parts,
+                store.inventory_summary().unwrap().chunks
+            ),
+            (5, 2)
+        );
+    }
+}
