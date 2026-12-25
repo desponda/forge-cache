@@ -342,6 +342,22 @@ fn existing_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
+    #[cfg(feature = "guest-lab")]
+    let (args, guest_owner) = match args.as_slice() {
+        [bin, cmd, dir, port] if cmd == "guest-owner" => {
+            (vec![bin.clone(), dir.clone(), port.clone()], true)
+        }
+        [_, cmd, dir] if cmd == "guest-health" => {
+            guest::router();
+            return frontend::cluster::health(dir).await;
+        }
+        [_, cmd, dir] if cmd == "guest-router" => {
+            guest::router();
+            return frontend::cluster::run(dir, 19000, &["19101,19102,19103".to_owned()]).await;
+        }
+        [_, cmd, ..] if cmd.starts_with("guest-") => return Err("invalid guest command".into()),
+        _ => (args, false),
+    };
     if matches!(args.as_slice(), [_, command] if command == "check") {
         return probe::check((std::net::Ipv4Addr::LOCALHOST, 9092).into()).await;
     }
@@ -534,6 +550,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         1 if policy.is_none() => true,
         _ => return Err("prefill requires a standard owner and a value of 0 or 1".into()),
     };
+    let bind = std::net::Ipv4Addr::LOCALHOST;
+    #[cfg(feature = "guest-lab")]
+    let bind = if guest_owner {
+        if policy.is_some() || local_verify || prefill || inventory_port.is_some() {
+            return Err("expected a standard guest owner".into());
+        }
+        guest::owner(port).ok_or("expected guest port 19101 through 19103")?
+    } else {
+        bind
+    };
     let min_free_bytes = limit("FORGE_MIN_FREE_BYTES", 0)
         .map_err(|_| "FORGE_MIN_FREE_BYTES must be an unsigned byte count")?;
     let mut store = startup.measure(Phase::VolumeOpen, || open_store(dir))?;
@@ -578,21 +604,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let grpc_bind = startup.point();
-    let bind = std::net::Ipv4Addr::LOCALHOST;
-    #[cfg(feature = "guest-lab")]
-    let bind = if std::env::var_os("FORGE_GUEST_OWNER").is_some() {
-        if limit("FORGE_GUEST_OWNER", 0)? != 1
-            || policy.is_some()
-            || local_verify
-            || prefill
-            || inventory_port.is_some()
-        {
-            return Err("expected a standard guest owner".into());
-        }
-        guest::owner(port).ok_or("expected guest port 19101 through 19103")?
-    } else {
-        bind
-    };
     let listener = TcpListener::bind((bind, port)).await?;
     startup.finish(Phase::GrpcBind, grpc_bind);
     let retention = match &store {

@@ -35,10 +35,10 @@ pub(crate) fn bounded(listener: TcpListener) -> impl Stream<Item = io::Result<Co
         };
         if !socket.peer_addr().is_ok_and(|addr| {
             #[cfg(feature = "guest-lab")]
-            if let Ok(local) = socket.local_addr() {
-                if !local.ip().is_loopback() {
-                    return crate::guest::accepts(local, addr);
-                }
+            if let Ok(local) = socket.local_addr()
+                && !local.ip().is_loopback()
+            {
+                return crate::guest::accepts(local, addr);
             }
             addr.ip().is_loopback()
         }) {

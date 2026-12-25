@@ -266,6 +266,8 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
                 Placement::initial(requested.len())?;
                 requested.clone()
             };
+            #[cfg(feature = "guest-lab")]
+            crate::guest::validate(&ports)?;
             bind_layout(root, &ports)?;
             let (membership, guard) = members::open_authority(root, &ports, &requested).await?;
             if membership.ports(&ports)? != requested {
@@ -377,13 +379,6 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
         result = crate::serve(shutdown, listener, router.clone(), admission,None) => result,
         Ok(()) = failed => Err("uncertain action commit, restart required".into()),
     }
-}
-
-#[cfg(feature = "guest-lab")]
-pub(super) fn owner_ip(port: u16) -> Option<Ipv4Addr> {
-    (std::env::var_os("FORGE_GUEST_ROUTER").as_deref() == Some(std::ffi::OsStr::new("1")))
-        .then(|| crate::guest::owner(port))
-        .flatten()
 }
 
 fn connect_owner(port: u16) -> Result<Arc<owner::Owner>, Box<dyn Error>> {
