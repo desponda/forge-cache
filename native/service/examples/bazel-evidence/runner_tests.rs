@@ -89,6 +89,47 @@ printf '127.0.0.1:18181\n'
 exec sleep 60
 "#;
 
+fn options(flags: &[&str]) -> Result<(u8, Mode)> {
+    crate::parse_run_options(&flags.iter().copied().map(str::to_owned).collect::<Vec<_>>())
+}
+
+#[test]
+fn run_options_accept_each_mode_and_either_flag_order() {
+    assert_eq!(options(&[]), Ok((3, Mode::Standalone)));
+    assert_eq!(options(&["--jobs=1"]), Ok((1, Mode::Standalone)));
+    assert_eq!(options(&["--jobs=3"]), Ok((3, Mode::Standalone)));
+    for (flag, mode) in [
+        ("--cluster", Mode::Cluster),
+        ("--rolling-restart", Mode::RollingRestart),
+        ("--weighted-growth", Mode::WeightedGrowth),
+        ("--rebuild", Mode::Rebuild),
+    ] {
+        assert_eq!(options(&[flag]), Ok((3, mode)));
+        for (jobs_flag, jobs) in [("--jobs=1", 1), ("--jobs=3", 3)] {
+            assert_eq!(options(&[jobs_flag, flag]), Ok((jobs, mode)));
+            assert_eq!(options(&[flag, jobs_flag]), Ok((jobs, mode)));
+        }
+    }
+}
+
+#[test]
+fn run_options_reject_duplicate_conflicting_and_unsupported_flags() {
+    for flags in [
+        &["--jobs=1", "--jobs=1"][..],
+        &["--jobs=3", "--jobs=1"],
+        &["--rebuild", "--rebuild"],
+        &["--cluster", "--rolling-restart"],
+        &["--weighted-growth", "--jobs=1", "--rebuild"],
+        &["--jobs=2"],
+        &["--jobs", "1"],
+        &["--cluster=1"],
+        &["--unknown"],
+        &["extra-path"],
+    ] {
+        assert!(options(flags).is_err(), "{flags:?}");
+    }
+}
+
 #[test]
 fn replays_all_phases_and_both_job_settings() {
     let temp = Scratch::new(&env::temp_dir()).unwrap();
@@ -96,7 +137,7 @@ fn replays_all_phases_and_both_job_settings() {
     let bazel = script(temp.path(), "bazel", BAZEL);
     for jobs in [1, 3] {
         let root = Scratch::new(temp.path()).unwrap();
-        run_scenario(root.path(), &owner, &bazel, jobs).unwrap();
+        run_scenario(root.path(), &owner, &bazel, jobs, Mode::Standalone).unwrap();
         assert_eq!(
             fs::read_to_string(root.path().join("phases")).unwrap(),
             "cold\nwarm\nextended\nextended-warm\nleaf\nshared\nwarm-latest\n"
@@ -123,7 +164,7 @@ printf 'bazel 7.6.1\n'
 "#,
     );
     let root = Scratch::new(temp.path()).unwrap();
-    let result = run_scenario(root.path(), &owner, &bazel, 3).unwrap_err();
+    let result = run_scenario(root.path(), &owner, &bazel, 3, Mode::Standalone).unwrap_err();
     assert!(result.contains("cold Bazel build"), "{result}");
     assert!(result.contains("19"), "{result}");
     assert!(result.contains("simulated Bazel failure"), "{result}");
@@ -135,12 +176,22 @@ fn wrong_version_stops_before_owner_and_mode_requires_executable() {
     let temp = Scratch::new(&env::temp_dir()).unwrap();
     let owner = script(temp.path(), "owner", OWNER);
     let bazel = script(temp.path(), "bazel", "printf 'bazel 7.5.0\\n'");
-    let root = Scratch::new(temp.path()).unwrap();
-    let error = run_scenario(root.path(), &owner, &bazel, 3).unwrap_err();
-    assert!(error.contains("expected Bazel 7.6.1"), "{error}");
-    assert!(!root.path().join("owner-address.log").exists());
-    let error = executable(&root.path().join("bazel-version.log")).unwrap_err();
-    assert!(error.contains("is not an executable file"), "{error}");
+    for mode in [
+        Mode::Standalone,
+        Mode::Cluster,
+        Mode::RollingRestart,
+        Mode::WeightedGrowth,
+        Mode::Rebuild,
+    ] {
+        let root = Scratch::new(temp.path()).unwrap();
+        let error = run_scenario(root.path(), &owner, &bazel, 3, mode).unwrap_err();
+        assert!(error.contains("expected Bazel 7.6.1"), "{mode:?}: {error}");
+        for path in ["store", "owner-address.log", "owner-0", "actions"] {
+            assert!(!root.path().join(path).exists(), "{mode:?}: {path}");
+        }
+        let error = executable(&root.path().join("bazel-version.log")).unwrap_err();
+        assert!(error.contains("is not an executable file"), "{error}");
+    }
 }
 
 #[test]
@@ -205,7 +256,7 @@ if [ "$phase" = warm-latest ]; then
 fi
 "#;
     let bazel = script(temp.path(), "bazel", &format!("{BAZEL}\n{corrupt}"));
-    let error = run_in(temp.path(), &owner, &bazel, 3).unwrap_err();
+    let error = run_in(temp.path(), &owner, &bazel, 3, Mode::Standalone).unwrap_err();
     assert!(
         error.contains("warm-latest") && error.contains("output bytes differ"),
         "{error}"
@@ -247,7 +298,7 @@ fn version_stdout_is_independent_of_stderr() {
     let parent = temp.path().join("scratch parent with spaces");
     fs::create_dir(&parent).unwrap();
     let root = Scratch::new(&parent).unwrap();
-    run_scenario(root.path(), &owner, &bazel, 1).unwrap();
+    run_scenario(root.path(), &owner, &bazel, 1, Mode::Standalone).unwrap();
 }
 
 #[test]

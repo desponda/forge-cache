@@ -66,6 +66,9 @@ Schedule downtime for a single owner. Keep clients disconnected while making cha
 
 Prepare `owner.yaml` with the full intended settings and a pinned image that supports native strict reopen. For upgrades from an older chart, carry forward the existing overrides you intend to preserve. Set `known_good_revision` to the recorded working Helm revision. Save the following outputs in a private, fresh directory.
 
+From the repository root, use the [locked Cargo cache](TOOLING.md#offline-helm-checks)
+for the Rust storage preflight.
+
 ```bash
 set -euo pipefail
 release=build
@@ -79,7 +82,8 @@ helm get manifest "$release" -n "$namespace" --revision "$known_good_revision" >
 for state in true false; do
   helm template "$release" "$chart" -n "$namespace" --is-upgrade --kube-version "$kube_version" \
     "${values[@]}" --set "lifecycle.maintenance=$state" > "$evidence/maintenance-$state.yaml"
-  python3 deploy/helm/check-owner-storage.py "$evidence/known-good.yaml" "$evidence/maintenance-$state.yaml"
+  cargo run --locked --offline --manifest-path native/Cargo.toml --no-default-features \
+    --example helm-check -- storage "$evidence/known-good.yaml" "$evidence/maintenance-$state.yaml"
 done
 ```
 
@@ -155,7 +159,8 @@ For a compatible rollback, set `failed_revision` from `helm history` and compare
 
 ```bash
 helm get manifest "$release" -n "$namespace" --revision "$failed_revision" > "$evidence/failed.yaml"
-python3 deploy/helm/check-owner-storage.py "$evidence/failed.yaml" "$evidence/known-good.yaml"
+cargo run --locked --offline --manifest-path native/Cargo.toml --no-default-features \
+  --example helm-check -- storage "$evidence/failed.yaml" "$evidence/known-good.yaml"
 [[ $(claim_binding) == "$binding" ]]
 helm rollback "$release" "$known_good_revision" -n "$namespace"
 kubectl -n "$namespace" rollout status "statefulset/forge-$release" --timeout=5m
@@ -197,6 +202,10 @@ Reopen the loopback port-forward after each owner replacement. Run `replay upgra
 
 ## Verification
 
-Run `python3 scripts/check-chart.py` from the repository root with Helm and PyYAML installed. It lints and renders without a cluster, verifies both claim forms and maintenance state, exercises storage preflight through stop, resume and rollback manifests, and runs the rendered restore check against disposable store-file fixtures.
+Run the [offline chart checks](../deploy/helm/forge-cache/README.md#offline-checks)
+with Helm 3 on `PATH`. The Rust example lints and renders without a cluster,
+verifies both claim forms and maintenance state, exercises storage preflight
+through stop, resume and rollback manifests, and runs the rendered restore
+check against disposable store-file fixtures.
 
 Before depending on a storage driver, run the restore drill on a disposable Kubernetes cluster. Exercise good and bad quota rollouts, an in-flight RPC during termination, claim retention on uninstall and recovery after reattachment. Where using `ReadWriteOncePod`, verify the driver refuses a competing test pod for the claim. Record image revisions, driver, volume type, quotas, signal-to-exit time and time to a verified hit. The offline checks cover manifest behavior and store-file refusal. Kubernetes shutdown timing, CSI behavior and sustained workload operation require separate verification.

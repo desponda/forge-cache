@@ -282,7 +282,13 @@ start_owner() {
             [ -s /data/store/index.v1.redb ] && regular /data/store/payload.v1.seg ||
             fail 'strict reopen requires the original owner index and segment'
     fi
+    local_verify=0
+    if [ -f /host/traffic-plan ] && [ "$slot" -ge 4 ]; then
+        # Keep the receiver binary and settings identical across both arms.
+        local_verify=1
+    fi
     start_daemon FORGE_REQUIRE_EXISTING_STORE="$existing" FORGE_PREFILL_SOURCE=1 \
+        FORGE_LOCAL_VERIFY="$local_verify" \
         FORGE_MAX_BYTES=67108864 FORGE_MAX_OBJECTS=1024 FORGE_MAX_PARTS=4096 \
         /host/forge-service guest-owner /data/store "$port"
     listen_end=$(( $(seconds) + 20 ))

@@ -1,4 +1,4 @@
-//! Verify saved receipts for the seven-guest catalog and ten-guest outage drills.
+//! Verify catalog, outage and expansion traffic receipts from isolated guests.
 #![forbid(unsafe_code)]
 
 #[path = "support/evidence_json.rs"]
@@ -19,6 +19,14 @@ mod router;
 #[cfg(test)]
 #[path = "quorum-guests/tests.rs"]
 mod tests;
+#[path = "quorum-guests/traffic.rs"]
+mod traffic;
+#[path = "quorum-guests/traffic_clock.rs"]
+mod traffic_clock;
+#[path = "quorum-guests/traffic_copy.rs"]
+mod traffic_copy;
+#[path = "quorum-guests/traffic_nic.rs"]
+mod traffic_nic;
 #[path = "quorum-guests/voter.rs"]
 mod voter;
 
@@ -376,11 +384,12 @@ fn check(root: &Path) -> Result<Value> {
 
 fn run() -> Result<Value> {
     let mut args = std::env::args_os().skip(1);
-    let usage = "usage: quorum-guests [outage] ROOT";
+    let usage = "usage: quorum-guests [outage|traffic] ROOT";
     let path = args.next().ok_or(usage)?;
     match (args.next(), args.next()) {
         (None, None) => check(Path::new(&path)),
         (Some(dir), None) if path == "outage" => outage::check(Path::new(&dir)),
+        (Some(dir), None) if path == "traffic" => traffic::check(Path::new(&dir)),
         _ => Err(usage.into()),
     }
 }

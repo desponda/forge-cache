@@ -35,14 +35,15 @@ jobs:
         run: |
           cargo test --locked --offline --manifest-path native/Cargo.toml --no-default-features --example repo-checks
           cargo run --locked --offline --manifest-path native/Cargo.toml --no-default-features --example repo-checks
-      - name: Render the Kubernetes chart offline
+      - name: Verify the service image fixtures and render the chart offline
         if: runner.os == 'Linux'
         run: |
-          python3 scripts/check-service-context.py
-          python3 scripts/check-service-image.py --self-test
-          /usr/bin/python3 deploy/helm/test_check_owner_resources.py
+          opts=(--locked --offline --manifest-path native/Cargo.toml --no-default-features)
+          cargo test "${opts[@]}" --example service-context --example service-image --example helm-check
+          cargo run "${opts[@]}" --example service-context
+          cargo run "${opts[@]}" --example service-image -- --self-test
           helm version
-          /usr/bin/python3 scripts/check-chart.py
+          cargo run "${opts[@]}" --example helm-check -- chart
       - name: Native storage compatibility
         if: runner.os == 'Linux'
         working-directory: native
@@ -115,13 +116,12 @@ jobs:
           chmod +x "$RUNNER_TEMP/bazel"
           PATH="$RUNNER_TEMP:$PATH" bash scripts/linux-smoke.sh --http
           PATH="$RUNNER_TEMP:$PATH" bash scripts/linux-smoke.sh native/service/target/debug/forge-service
-          PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/check.py native/service/target/debug/forge-service
-          native/service/target/debug/examples/bazel-evidence run native/service/target/debug/forge-service "$RUNNER_TEMP/bazel"
-          PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/check.py native/service/target/debug/forge-service --cluster
-          PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/check.py native/service/target/debug/forge-service --rolling-restart
-          python3 -m unittest discover -s test/bazel -p "test_*.py"
-          PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/check.py native/service/target/debug/forge-service --weighted-growth
-          PATH="$RUNNER_TEMP:$PATH" python3 test/bazel/rebuild.py native/service/target/debug/forge-service
+          replay=(native/service/target/debug/examples/bazel-evidence run native/service/target/debug/forge-service "$RUNNER_TEMP/bazel")
+          "${replay[@]}"
+          "${replay[@]}" --cluster
+          "${replay[@]}" --rolling-restart
+          "${replay[@]}" --weighted-growth
+          "${replay[@]}" --rebuild
       - name: Verify cold, warm and edited Bazel HTTP builds
         if: runner.os == 'Windows'
         shell: pwsh

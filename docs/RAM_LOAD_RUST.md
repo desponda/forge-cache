@@ -1,6 +1,6 @@
 # Rust client for mixed RAM admission v2
 
-The `ram-load` Cargo example runs the [mixed-v2 RAM experiment](RAM_LOAD.md#mixed-admission-workload-v2) with the service package's generated Tonic clients. It compares first-hit and second-hit using the same Forge service binary, 1 MiB frontend budget and 64 MiB owner budget. The Node command remains available for comparison.
+The `ram-load` Cargo example runs the [mixed-v2 RAM experiment](RAM_LOAD.md#mixed-admission-workload-v2) with the service package's generated Tonic clients. It compares first-hit and second-hit using the same Forge service binary, 1 MiB frontend budget and 64 MiB owner budget. The [retired drivers](RAM_ADMISSION_TESTS.md#retired-node-fixtures) remain in Git history for comparison.
 
 From the repository root on Linux, with the pinned Rust dependencies in the Cargo cache, run:
 

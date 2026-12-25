@@ -29,6 +29,8 @@ pub(super) struct Catalog {
     base: Config,
     listener: u16,
     observer: Option<(u16, Arc<super::metrics::Metrics>)>,
+    // Process-local copy worker policy. Never encoded in the catalog.
+    local_verify: bool,
     installed: std::sync::RwLock<Option<Arc<routing::Epoch>>>,
 }
 
@@ -51,6 +53,7 @@ impl Catalog {
             base,
             listener: 0,
             observer: None,
+            local_verify: false,
             installed: Default::default(),
         })
     }
@@ -85,8 +88,20 @@ impl Cluster {
     }
 }
 
-fn policy(router: bool) -> Result<bool, Box<dyn Error>> {
-    if !router && std::env::var_os("FORGE_INVENTORY_PORT").is_some() {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Router,
+    CopyWorker,
+    Operator,
+}
+
+struct Policy {
+    two_copy: bool,
+    local_verify: bool,
+}
+
+fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
+    if role != Role::Router && std::env::var_os("FORGE_INVENTORY_PORT").is_some() {
         return Err("FORGE_INVENTORY_PORT requires a serving quorum router".into());
     }
     let two_copy = match crate::limit("FORGE_MIRROR_ACKS", 3)? {
@@ -110,16 +125,19 @@ fn policy(router: bool) -> Result<bool, Box<dyn Error>> {
             return Err(format!("{name} is unsupported on quorum routers").into());
         }
     }
-    if crate::local_verification()? {
+    let local_verify = crate::local_verification()?;
+    if local_verify && role != Role::CopyWorker {
         return Err("quorum routers do not support local verification".into());
     }
-    Ok(two_copy)
+    Ok(Policy {
+        two_copy,
+        local_verify,
+    })
 }
 
-fn bootstrap(path: &Path, router: bool) -> Result<Config, Box<dyn Error>> {
-    let two_copy = policy(router)?;
+fn bootstrap(path: &Path, policy: &Policy) -> Result<Config, Box<dyn Error>> {
     let config = Config::load(path)?;
-    if config.two_copy != two_copy {
+    if config.two_copy != policy.two_copy {
         return Err("FORGE_MIRROR_ACKS must match the immutable catalog configuration".into());
     }
     Ok(config)
@@ -130,7 +148,7 @@ pub(crate) async fn init(
     endpoints: &str,
     groups: &[String],
 ) -> Result<(), Box<dyn Error>> {
-    let two_copy = policy(false)?;
+    let two_copy = policy(Role::Operator)?.two_copy;
     let path = Path::new(file);
     match path.symlink_metadata() {
         Ok(_) => return Err("catalog configuration already exists".into()),
@@ -161,7 +179,7 @@ pub(crate) async fn init(
 }
 
 pub(crate) async fn run(file: &str, port: u16) -> Result<(), Box<dyn Error>> {
-    let config = bootstrap(Path::new(file), true)?;
+    let config = bootstrap(Path::new(file), &policy(Role::Router)?)?;
     config.validate(port)?;
     #[cfg(feature = "guest-lab")]
     crate::guest::validate_catalog(config.endpoints, &config.groups)?;
@@ -210,7 +228,7 @@ fn base_router(catalog: Arc<Catalog>) -> Result<Cluster, Box<dyn Error>> {
         debt: None,
         tolerate_one: config.two_copy,
         early_fallback: false,
-        local_verify: false,
+        local_verify: catalog.local_verify,
         proofs: Arc::default(),
         waves: None,
         rotation: Arc::new(rotation::Rotation::new(peers.len())),

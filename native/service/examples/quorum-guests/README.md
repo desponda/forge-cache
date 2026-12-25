@@ -125,3 +125,18 @@ The labB voter timing evidence is preserved below in seconds. The verifier addit
 | Reopen | 1 | | 1.12 |
 | Reopen | 2 | | 7.11 |
 | Reopen | 3 | | 1.12 |
+
+## Expansion traffic across four fresh plans
+
+Use the [capture and replay instructions](../../../../test/guest/quorum-growth/vm/TRAFFIC.md#replay-a-complete-measurement).
+The `traffic` subcommand compares two initial states with and without
+destination-local verification. Pass the directory holding `initial0/`,
+`initial1/`, `present0/` and `present1/`. Each contains ten guest logs
+and the three-network launcher receipt. The 64 KiB regular-file bound
+applies independently to each log.
+
+The JSON report includes workload hashes, the four sets of link deltas
+and totals, sample timing in centiseconds, placement revisions and
+postflight coverage. Each direction is counted at the control guest only.
+The verifier checks the raw counters and guest lifecycle. The host
+launcher supplies physical volume assignments and switch topology.

@@ -259,3 +259,57 @@ impl Cluster {
         Ok((Cow::Owned(current), epoch.revision))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{CONFIG, Config, Members, base_router};
+    use super::*;
+
+    #[tokio::test]
+    async fn prepared_route_inherits_worker_verification_in_both_views() {
+        for two_copy in [false, true] {
+            let base = Config {
+                two_copy,
+                cluster_id: 11,
+                member_ids: [12, 13, 14],
+                endpoints: [19201, 19202, 19203],
+                groups: vec![[19101, 19102, 19103]],
+                members: Members {
+                    ids: vec![[1; 32], [2; 32], [3; 32]],
+                    generation: 1,
+                    added: Vec::new(),
+                },
+            };
+            let active = Routes::decode(&base, &base.encode().unwrap(), 0).unwrap();
+            let prepared = active
+                .begin(&base, [19104, 19105, 19106], [[4; 32], [5; 32], [6; 32]], 1)
+                .unwrap();
+            for enabled in [false, true] {
+                let mut catalog = Catalog::new(&base).unwrap();
+                catalog.local_verify = enabled;
+                catalog
+                    .install(
+                        Entry {
+                            key: CONFIG.to_vec(),
+                            created: 1,
+                            revision: 2,
+                            version: 2,
+                            value: prepared.encode(&base).unwrap(),
+                            lease: 0,
+                        },
+                        1,
+                    )
+                    .unwrap();
+                let router = base_router(Arc::new(catalog)).unwrap();
+                let (current, revision) = router.routed().unwrap();
+                let next = current.destination().unwrap();
+                assert_eq!(revision, 2);
+                assert_eq!(current.shards.len(), 1);
+                assert_eq!(next.shards.len(), 2);
+                assert_eq!(current.local_verify, enabled);
+                assert_eq!(next.local_verify, enabled);
+                assert!(!current.tolerate_one && !next.tolerate_one);
+            }
+        }
+    }
+}

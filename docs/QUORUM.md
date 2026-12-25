@@ -275,6 +275,43 @@ also advances its revision and records history, even
 if generation 1 remains active. Keep those older binaries out of service
 after a placement transition and preserve the catalog and bootstrap together.
 
+### Verify on the destination owners
+
+Run `quorum-grow` or `quorum-resume` with `FORGE_LOCAL_VERIFY=1` on
+trusted loopback after enabling it on all three standard destination
+owners. Use `guest-quorum-grow` or `guest-quorum-resume` with the same
+setting on the isolated links in a `guest-lab` build. Preserve the
+destinations' enrolled volumes and ports during any restart. Keep the
+flag unset or `0` for quorum init, router, status, prepare and abort.
+Quorum-serving reads, action validation and background repair retain
+their streamed checks.
+
+This process-local choice works with strict and two-copy catalogs.
+Keep `FORGE_MIRROR_ACKS` matched to the immutable enrollment. Every append
+still verifies all three pinned destination copies, paces the same
+logical bytes and checks the same placement and worker fences. Objects
+remain limited to 16 MiB. The owner freshly verifies the whole object's digest and
+length and returns one compact receipt with its pinned identity and
+successful terminal status. Definite misses trigger a verified source
+ByteStream read, uploads to missing destinations and a check of each
+new copy. The worker uses compact receipts for destination checks and
+ByteStream for transfers.
+
+A missing verifier, malformed receipt, wrong owner, corrupt object or
+unavailable peer stops the worker's checks before it can commit the
+successor. The worker does not fall back automatically to streaming.
+Inspect `quorum-status` with the flag unset or `0`. Confirm the same
+append is still pending. To switch to streamed verification, keep the
+flag unset or `0` on the replacement worker. Run `quorum-grow` when
+`worker_revision` is null. If the claim exists, stop and reap the
+previous worker and use `quorum-resume` with its exact recorded revision. [Worker commands and operational limits](QUORUM_GROWTH.md#verify-copies-at-the-destination-owners)
+
+The [four-plan guest traffic trial](../test/guest/quorum-growth/vm/TRAFFIC.md)
+uses otherwise identical strict catalogs and opt-in destination owners
+with the worker toggled between compact receipts and streamed checks.
+Its paired NIC snapshots cover source, destination and voter traffic
+across one worker interval on a single physical host.
+
 ## Reproduce
 
 Run in a disposable Linux environment with procfs, loopback and a private
