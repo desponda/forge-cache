@@ -23,7 +23,7 @@ probe=native/service/target/debug/examples/quorum-probe
 ```
 
 Ranges are half-open and `COUNT` is 1–32. Primary record IDs are 0–2147483647.
-Only `missing` accepts the reserved upper half of the 32-bit ID space.
+`missing` and `owner-audit` also accept the reserved upper half of the 32-bit ID space.
 `read-only` verifies the primary range and attempts writes to its companion
 range, starting at `FIRST + 2147483648`. Give `unavailable` its own unused
 primary range. Reuse the same IDs across routers when checking the same records.
@@ -45,6 +45,32 @@ Successful capability requests bracket that phase to show the router stayed reac
 upload-status calls may return those retryable statuses during owner loss.
 New writes must be refused, and the new action must fail with a retryable
 status or `FAILED_PRECONDITION` for its unpublished output closure.
+
+## Direct owner ledger
+
+Use a single triple with sequential writes and three required acknowledgements.
+Stop its third owner before `read-only`. The probe sends both batch items in
+one request and attempts the streamed object after the batch refusal. The
+first two owners may commit all three objects before the router refuses
+publication. Run `owner-audit` directly on each of their gRPC ports to require
+all of those bytes. Repeat it after a cold reopen to check persistence.
+
+```sh
+"$probe" owner-audit 19101 2147483648 2
+"$probe" owner-audit 19102 2147483648 2
+# The formerly stopped third owner is reachable again.
+"$probe" missing 19103 2147483648 2
+"$probe" missing 9093 2147483648 2
+```
+
+`owner-audit` pins the standard owner's advertised replica identity on all
+read requests. It requires exact presence, bytes in batch and full and ranged
+ByteStream reads, and completed upload sizes. Every audited action lookup must
+return `NOT_FOUND` on that owner. The success JSON includes `owner_identity`,
+`verified_records`, `verified_blobs`, `verified_bytes` and `missing_actions`.
+Those counts cover the supplied `first` and `count` at the selected `port`.
+The action check covers the supplied fixture keys. A separate `missing`
+invocation on the router establishes the catalog's publication result.
 
 ## Two-router races
 

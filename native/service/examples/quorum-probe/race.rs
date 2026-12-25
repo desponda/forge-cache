@@ -38,6 +38,7 @@ fn contention(status: &Status) -> bool {
         && matches!(
             status.message(),
             "contention"
+                | "concurrent metadata publication"
                 | "catalog contention"
                 | "catalog transaction contention"
                 | "catalog publication contention"

@@ -2,6 +2,7 @@
 //!
 //! quorum-probe seed|verify|unavailable|missing|read-only PORT FIRST COUNT
 //! quorum-probe race ROUTER_PORT SECOND_PORT COUNT
+//! quorum-probe owner-audit OWNER_PORT FIRST COUNT
 //!
 //! Use the same primary ID range for seed, verify and read-only. Give
 //! unavailable a fresh, disjoint primary range. After recovery run missing
@@ -42,7 +43,7 @@ use wire::build::bazel::remote::execution::v2 as api;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "usage: quorum-probe seed|verify|unavailable|missing|read-only PORT FIRST COUNT\n       quorum-probe race ROUTER_PORT SECOND_PORT COUNT";
+const USAGE: &str = "usage: quorum-probe seed|verify|unavailable|missing|read-only PORT FIRST COUNT\n       quorum-probe race ROUTER_PORT SECOND_PORT COUNT\n       quorum-probe owner-audit OWNER_PORT FIRST COUNT";
 const PHASE: Duration = Duration::from_secs(240);
 
 fn failure(message: impl Into<String>) -> io::Error {
@@ -56,6 +57,7 @@ enum Mode {
     Unavailable,
     Missing,
     ReadOnly,
+    OwnerAudit,
 }
 
 impl Mode {
@@ -66,6 +68,7 @@ impl Mode {
             Self::Unavailable => "unavailable",
             Self::Missing => "missing",
             Self::ReadOnly => "read-only",
+            Self::OwnerAudit => "owner-audit",
         }
     }
 }
@@ -86,6 +89,7 @@ impl Options {
             "unavailable" => Mode::Unavailable,
             "missing" => Mode::Missing,
             "read-only" => Mode::ReadOnly,
+            "owner-audit" => Mode::OwnerAudit,
             _ => return Err(USAGE.into()),
         };
         let port = port_number(port)?;
@@ -95,7 +99,7 @@ impl Options {
         let last = first
             .checked_add(count - 1)
             .ok_or_else(|| failure("record range overflow"))?;
-        let max = if mode == Mode::Missing {
+        let max = if matches!(mode, Mode::Missing | Mode::OwnerAudit) {
             MAX_ID
         } else {
             REFUSAL_BASE - 1
@@ -245,7 +249,7 @@ async fn check_record(
             evidence.refused_action_reads += 1;
             return Ok(());
         }
-        Mode::Verify | Mode::ReadOnly => (),
+        Mode::Verify | Mode::ReadOnly | Mode::OwnerAudit => (),
     }
 
     let visibility = if mode == Mode::ReadOnly {
@@ -253,12 +257,21 @@ async fn check_record(
     } else {
         Visibility::Present
     };
-    check_action(
-        "final action lookup",
-        client.action(&record.action).await?,
-        &result,
-    )?;
+    if mode != Mode::OwnerAudit {
+        check_action(
+            "final action lookup",
+            client.action(&record.action).await?,
+            &result,
+        )?;
+    }
     evidence.retryable_presence_probes += client.check_blobs(&record, visibility).await?;
+    if mode == Mode::OwnerAudit {
+        expect_error(
+            "owner GetActionResult",
+            client.action(&record.action).await?,
+            &[Code::NotFound],
+        )?;
+    }
     evidence.verified_records += 1;
     evidence.verified_bytes += record
         .blobs()
@@ -288,6 +301,11 @@ async fn check_record(
 
 async fn run(options: Options) -> Result<Value> {
     let mut client = Client::connect(options.port).await?;
+    let owner_identity = if options.mode == Mode::OwnerAudit {
+        Some(client.pin_owner().await?)
+    } else {
+        None
+    };
     if options.mode == Mode::Unavailable {
         client.capabilities().await?;
     }
@@ -299,6 +317,20 @@ async fn run(options: Options) -> Result<Value> {
     }
     if options.mode == Mode::Unavailable {
         client.capabilities().await?;
+    }
+    if let Some(owner_identity) = owner_identity {
+        return Ok(json!({
+            "schema": "forge-quorum-probe-v1",
+            "mode": options.mode.name(),
+            "port": options.port,
+            "owner_identity": owner_identity,
+            "first": options.first,
+            "count": options.count,
+            "verified_records": evidence.verified_records,
+            "verified_blobs": 3 * evidence.verified_records,
+            "verified_bytes": evidence.verified_bytes,
+            "missing_actions": evidence.verified_records,
+        }));
     }
     let refused_first = match options.mode {
         Mode::Unavailable => Some(options.first),

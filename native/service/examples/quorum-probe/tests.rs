@@ -10,6 +10,11 @@ fn cli_bounds_primary_and_reserved_ranges() {
     );
     let opts = Options::parse(["missing", "1", "4294967264", "32"]).unwrap();
     assert_eq!(opts.first + opts.count - 1, MAX_ID);
+    let opts = Options::parse(["owner-audit", "19101", "2147483648", "8"]).unwrap();
+    assert_eq!(
+        (opts.mode, opts.port, opts.first, opts.count),
+        (Mode::OwnerAudit, 19101, REFUSAL_BASE, 8)
+    );
     for args in [
         ["unexpected", "1", "0", "1"],
         ["verify", "0", "0", "1"],
@@ -22,6 +27,9 @@ fn cli_bounds_primary_and_reserved_ranges() {
         ["seed", "1", "2147483648", "1"],
         ["missing", "1", "4294967295", "2"],
         ["missing", "1", "18446744073709551615", "2"],
+        ["owner-audit", "0", "2147483648", "8"],
+        ["owner-audit", "19101", "4294967295", "2"],
+        ["owner-audit", "19101", "2147483648", "33"],
     ] {
         assert!(Options::parse(args).is_err(), "accepted {args:?}");
     }

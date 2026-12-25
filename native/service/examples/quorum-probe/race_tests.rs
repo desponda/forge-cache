@@ -51,7 +51,7 @@ async fn retries_only_explicit_contention_with_a_fixed_attempt_budget() {
     let result = retry("mutation", async || {
         calls += 1;
         if calls < 3 {
-            Ok(Err(Status::aborted("catalog publication contention")))
+            Ok(Err(Status::aborted("concurrent metadata publication")))
         } else {
             Ok(Ok(42))
         }
