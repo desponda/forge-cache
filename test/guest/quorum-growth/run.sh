@@ -6,7 +6,19 @@ set -efu
 umask 077
 export LC_ALL=C TMPDIR=/data PATH=/bin:/sbin:/usr/bin:/usr/sbin
 
-fail() { printf 'QUORUM_GROWTH_FAIL %s\n' "$*" >&2; exit 1; }
+fail() {
+    printf 'QUORUM_GROWTH_FAIL %s\n' "$*" >&2
+    if [ "${pooled:-0}" = 1 ] && [ -n "${out:-}" ]; then
+        for log in pool-respawn.err router-pool.err; do
+            if [ -s "$out/$log" ]; then
+                printf 'QUORUM_POOL_DIAGNOSTIC %s\n' "$log" >&2
+                tail -c 4096 "$out/$log" >&2 || :
+                printf '\n' >&2
+            fi
+        done
+    fi
+    exit 1
+}
 
 # In guest mode a separate launcher supervises owner and voter lifetimes.
 # Its control VM can only reach the fixed lab links.
