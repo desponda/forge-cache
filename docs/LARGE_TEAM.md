@@ -225,7 +225,7 @@ open its bootstrap with a standard-profile or older binary.
 
 ## Candidate: owner-local checks during large repair
 
-`FORGE_LARGE_REPAIR_VERIFY=1` is a default-off candidate setting for the
+`FORGE_LARGE_REPAIR_VERIFY=1` is a default-off setting for the
 ordinary durable ticket repair worker in shared-large two-ack routers and
 pools. Use it only with a matching build, `FORGE_MIRROR_ACKS=2`, and
 `FORGE_LOCAL_VERIFY=1` on the serving process and every enrolled large owner;
@@ -259,7 +259,7 @@ env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
 
 Do not place the setting on an owner, voter, local-authority or guest command.
 Routers or pools with the setting unset continue full-stream checks, so a
-mixed rollout keeps each repair attempt on its process's selected path; the
+mixed rollout keeps each repair attempt on its process's selected path. The
 same durable ticket fences completion in either mode.
 
 The source is still fetched as a complete ByteStream into sealed scratch and
@@ -268,11 +268,15 @@ post-write proof become owner-local checks. The destination still receives
 the complete replay, appends and syncs it, then rereads and verifies the
 stored object locally before the ticket can retire. A malformed, mismatched,
 or ambiguous owner proof blocks retirement and leaves the durable obligation
-for retry.
+for retry. A busy owner defers large tickets in its group for the rest of
+the page and at least 100 ms. A missing verification method defers them for
+five seconds. A malformed per-object proof can still incur a fresh source
+read on the next ticket. Check the [traffic measurements](LARGE_REPAIR_COST.md#measured-transfer)
+and monitor oldest pending age during rollout.
 
 For rollback, unset `FORGE_LARGE_REPAIR_VERIFY` and restart routers or pools.
 Keep `FORGE_LOCAL_VERIFY=1` where its separate action-lookup proof is still
-wanted; owner settings and durable repair tickets do not change.
+wanted. Owner settings and durable repair tickets do not change.
 
 ## Opt in to action publication with one owner unavailable
 

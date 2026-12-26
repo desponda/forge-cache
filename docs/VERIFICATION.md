@@ -1869,27 +1869,37 @@ with a fixed placement. These are bounded process drills on one physical
 host. Collect p99, refusals, scratch occupancy and device traffic in
 separate trials. [Large repair measurement protocol](LARGE_REPAIR_COST.md)
 
-### Candidate owner-local checks for large repair
+### Owner-local checks for large repair
 
-Before enabling `FORGE_LARGE_REPAIR_VERIFY=1`, add a focused Linux
-acceptance test and record its exact reproducible command. Compare default
-and opt-in repair of one object larger than 16 MiB with one exact missing
-destination and the same pinned placement. Require the source to arrive as
-a complete verified ByteStream in sealed scratch, the complete upload and
-durable append to the destination, and a destination-local full reread
-before ticket retirement. Inject malformed, mismatched and ambiguous
-owner-local proofs; each must refuse completion and preserve the durable
-ticket. Verify default-off behavior and that small objects, local authority,
-guest dispatch, publication, append, growth, replacement and rebuild are
-unchanged. Exercise mixed router/pool settings and restart with the same
-ticket and owner pins.
+Run the [two wire-cost arms](../native/service/examples/verify-load/SHARED_REPAIR.md)
+in separate isolated guests. For the process checks below, export
+`FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` as absolute paths to the pinned
+Linux binaries. Allow at least 768 MiB of disposable test scratch and
+separate build space.
 
-Report `4S` to `2S` only as logical RPC payload accounting until matched
-measurements exist. Record source and upload payloads, owner-local read work,
-append bytes, device counters, CPU, RSS, repair completion and foreground
-tails separately. The [large repair cost protocol](LARGE_REPAIR_COST.md)
-defines the measurement boundaries; implementation evidence and results
-remain pending.
+```sh
+cargo test --offline --locked -j 1 --manifest-path native/service/Cargo.toml \
+  --bin forge-service repair::large:: -- --test-threads=1
+cargo test --offline --locked -j 1 --manifest-path native/service/Cargo.toml \
+  --bin forge-service verify_completion_tests:: -- --test-threads=1
+cargo test --offline --locked -j 1 --manifest-path native/service/Cargo.toml \
+  --test quorum_pool compact_repair -- --include-ignored --test-threads=1
+```
+
+Three real voters and one returning owner exercised both settings.
+The streamed worker made four ByteStream read attempts including the
+miss. The opt-in worker made one, the verified source. Foreground reads
+and direct checks ran outside those counters. The router confirmed complete
+upload status after the ticket drained. During repair a reachable, empty
+owner can still report a miss to an upload status query.
+
+A separate trial kept the exact ticket after wrong-digest and wrong-pin
+proofs across retries. Wire fixtures reject partial and contradictory
+replies, including a late miss. An old owner without verification support
+blocks the compact attempt before mutation. A streamed retry restores the
+copy. See [observed traffic and limits](LARGE_REPAIR_COST.md#measured-transfer).
+Mixed-version pools, loaded repair, physical media and independent hosts
+remain rollout gates.
 
 ## Rust REAPI service
 

@@ -28,6 +28,9 @@ enum Wire {
     Refusal(Code),
     RefusalWithPin(Code, &'static str),
     NonGrpcMiss,
+    WrongMediaType,
+    DuplicateMediaType,
+    NonOkProof,
     Body {
         receipt: bool,
         status: &'static str,
@@ -69,6 +72,28 @@ fn response(wire: Wire) -> HttpResponse<Body> {
                 .headers_mut()
                 .insert("content-type", HeaderValue::from_static("text/plain"));
             reply
+        }
+        Wire::WrongMediaType | Wire::DuplicateMediaType | Wire::NonOkProof => {
+            let mut valid = response(Wire::Body {
+                receipt: true,
+                status: "0",
+                duplicate_pin: false,
+                trailer_pin: false,
+            });
+            match wire {
+                Wire::WrongMediaType => {
+                    valid
+                        .headers_mut()
+                        .insert("content-type", HeaderValue::from_static("text/plain"));
+                }
+                Wire::DuplicateMediaType => {
+                    valid
+                        .headers_mut()
+                        .append("content-type", HeaderValue::from_static("text/plain"));
+                }
+                _ => *valid.status_mut() = hyper::StatusCode::ACCEPTED,
+            }
+            valid
         }
         Wire::Body {
             receipt,
@@ -169,6 +194,9 @@ async fn verify_preserves_clean_terminal_refusals_and_valid_proof() {
 async fn verify_rejects_a_late_miss_or_contradictory_pin() {
     for wire in [
         Wire::NonGrpcMiss,
+        Wire::WrongMediaType,
+        Wire::DuplicateMediaType,
+        Wire::NonOkProof,
         Wire::RefusalWithPin(Code::NotFound, REPLICA),
         Wire::RefusalWithPin(Code::Unavailable, LARGE_REPLICA),
         Wire::Body {

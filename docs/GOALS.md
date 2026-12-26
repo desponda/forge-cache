@@ -331,11 +331,11 @@ The [guest scale sweep](GUEST_SCALE.md#read-results-and-bridge-drops) recorded 2
 
 [Owner-local automatic repair](REPAIR_COST.md) halved loopback bytes in two five-pair trials. Measure CPU and disk reads on persistent owners before enabling the option broadly.
 
-The candidate `FORGE_LARGE_REPAIR_VERIFY` mode applies owner-local checks
-only to ordinary shared-large repairs above 16 MiB. Its `4S` to `2S` RPC
-payload model is not a result: require matched Linux checks for full source
-proof, destination reread, malformed-proof refusal and debt retention, then
-measure owner I/O and latency before considering rollout.
+[Large owner-local repair](LARGE_REPAIR_COST.md#measured-transfer) used
+33.59 MB of router–owner traffic versus 67.18 MB for a single missing
+16 MiB + 37 B object in two matched pairs. All copies verified after reopen.
+Keep the setting opt-in. Measure foreground interference, time to clear a
+backlog, CPU and physical I/O on separate devices before broader rollout.
 
 [Foreground repair](REJOIN_PRESSURE.md) cleared all 96 obligations during two paced uploads in each of six local runs. Median paired foreground p99 increased by 4.6 ms. Measure sustained backlog and per-device bandwidth on persistent volumes. Three or more continuously occupied slots can still prevent progress.
 

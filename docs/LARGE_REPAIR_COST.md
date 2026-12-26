@@ -44,25 +44,41 @@ Full large reads authenticate the complete object at the owner before
 streaming verified rereads. Consequently even a clean RPC payload total
 does not count file reads or writes. See [large owner I/O](LARGE_OBJECTS.md#capacity-and-transfer-cost).
 
-## Candidate owner-local repair checks
+## Owner-local verification of large repairs
 
-For one missing object of size `S` greater than 16 MiB, the default clean
-repair moves `3S` from owners to the authority (verified source, surviving
-copy check, and destination readback) and `S` from authority to destination:
-`4S` of logical RPC payload. With `FORGE_LARGE_REPAIR_VERIFY=1`, the source
-remains one complete verified stream (`S`), the other-owner proof is local,
-and destination post-write verification is local, so logical RPC payload is
-`S` each direction, or `2S` total. This is an accounting model, not a
-measured saving.
+An ordinary shared-large repair can verify the other owners in place after
+sealing one complete, verified source. [Enable it on the repair router](LARGE_TEAM.md)
+with `FORGE_LOCAL_VERIFY=1` and `FORGE_LARGE_REPAIR_VERIFY=1` only after
+enabling owner verification on all pins. This setting is off by default.
 
-The destination still receives and appends the complete `S` bytes, syncs,
-then rereads and verifies the stored object before the durable ticket can
-retire. Owner-local proofs still perform owner-side integrity checks; the
-model does not imply fewer physical owner reads, less append work, or a
-reduction in device writes. A malformed or ambiguous proof must leave the
-ticket outstanding. Compare matched default and opt-in attempts, recording
-RPC payload, owner reads and writes, device counters, process CPU and RSS
-separately before claiming any benefit.
+For a missing object of size `S` above 16 MiB, the clean default path
+downloads three complete copies and uploads one. The opt-in path downloads
+one and uploads one. The receiving owner still verifies the entire new
+object before ticket retirement. Deduplication can affect physical writes.
+
+### Measured transfer
+
+The [matched guest procedure](../native/service/examples/verify-load/SHARED_REPAIR.md)
+ran in four fresh ARM64 Linux guests on a single host, alternating the order
+of two pairs. Each restored one missing 16,777,253-byte object. The same
+release binaries ran in all four guests. The totals below include both
+directions of all three router–owner TCP connections, including framing,
+startup and the initial miss. Time includes router startup and polling.
+
+| Run | Proof mode | Forwarded bytes | Elapsed |
+| --- | --- | ---: | ---: |
+| 1 | Streamed | 67,177,331 | 2.101 s |
+| 2 | Owner-local | 33,594,729 | 2.098 s |
+| 3 | Owner-local | 33,594,537 | 2.099 s |
+| 4 | Streamed | 67,177,444 | 2.115 s |
+
+Each run retired exactly one ticket. All three direct reads and all three
+strict reopens returned the exact bytes. The router saw no foreground
+payload requests in the window. The roughly 50% traffic reduction applies
+to this repair shape. These observations cannot establish a recovery-time
+improvement, physical device savings, CPU cost or behavior under contention.
+The remote checks still read and verify every byte locally. Repeat with
+persistent volumes, concurrent foreground traffic and device counters.
 
 ## Run and record separate windows
 

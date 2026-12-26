@@ -272,14 +272,15 @@ async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, St
     let channel =
         peer.unary_channel()?
             .map_response(|reply: hyper::Response<tonic::body::Body>| {
-                let headers = reply.headers();
-                // The shared completion layer checks END_STREAM and status
-                // cardinality. Here, require a real gRPC envelope for absence.
-                if headers.get("grpc-status").is_some_and(|v| v == "5")
-                    && (reply.status() != hyper::StatusCode::OK
-                        || !headers.get(hyper::header::CONTENT_TYPE).is_some_and(|v| {
-                            v == "application/grpc" || v == "application/grpc+proto"
-                        }))
+                // The completion layer checks END_STREAM and status
+                // cardinality. Both a proof and a miss also require the
+                // canonical envelope emitted by our pinned gRPC owners.
+                let mut types = reply.headers().get_all(hyper::header::CONTENT_TYPE).iter();
+                if reply.status() != hyper::StatusCode::OK
+                    || !types
+                        .next()
+                        .is_some_and(|v| v == "application/grpc" || v == "application/grpc+proto")
+                    || types.next().is_some()
                 {
                     invalid().into_http()
                 } else {

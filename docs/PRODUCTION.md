@@ -102,12 +102,11 @@ and device I/O as separate observations. [Large repair measurement protocol](LAR
 Independent host and disk loss, power-loss recovery, sustained mixed load
 and authority-loss qualification remain open.
 
-Keep the candidate `FORGE_LARGE_REPAIR_VERIFY` path default off until a
-matched large single-miss trial verifies full source proof, destination
-append and post-write reread, and refusal to retire debt on malformed or
-ambiguous owner proof. The `4S` to `2S` model is logical RPC payload only;
-measure owner reads, physical device traffic, CPU, RSS, and tail latency
-separately before making a performance claim.
+Keep `FORGE_LARGE_REPAIR_VERIFY` off by default. The [single-miss
+trials](LARGE_REPAIR_COST.md#measured-transfer) measured router–owner bytes.
+Require sustained repair with independent persistent devices and a mixed
+router rollout. Track device traffic, CPU, RSS, backlog age and foreground
+tail latency. Preserve every ticket on failed owner verification.
 
 The [large team profile](LARGE_TEAM.md) adds a shared voter
 quorum and two routers. Budget 256 MiB of scratch per worker, 512 MiB for a
