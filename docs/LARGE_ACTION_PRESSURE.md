@@ -32,8 +32,9 @@ and chooses the oldest modification revision, breaking ties by key. That
 revision measures when the action was written. A popular action can be
 retired. Reads never write recency information.
 
-Each observation checks the full row count against sealed usage. The worker
-reads at most one record per request. It stops at 4 MiB of sealed values
+An idle tick stops after checking sealed usage. Before choosing an action,
+each sample checks the full row count against that usage. The worker reads
+at most one action record per request. It stops at 4 MiB of sealed values
 with at most one record of overshoot. A rotating scan may need one extra
 row to check the count and one empty suffix probe at wrap. The first row
 counts against the byte budget even when outside the candidate window.
