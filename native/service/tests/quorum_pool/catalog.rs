@@ -35,6 +35,16 @@ fn endpoint(port: u16) -> String {
 
 impl Catalog {
     pub(super) async fn start(root: &TestRoot) -> Self {
+        Self::start_with_quota(root, 16 << 20).await
+    }
+
+    // Leave headroom for MVCC history so Forge reaches its own 64 MiB
+    // action limit before the test voters reach their storage limit.
+    pub(super) async fn start_for_pressure(root: &TestRoot) -> Self {
+        Self::start_with_quota(root, 128 << 20).await
+    }
+
+    async fn start_with_quota(root: &TestRoot, backend_bytes: u64) -> Self {
         let etcd = binary("FORGE_TEST_ETCD");
         let etcdctl = binary("FORGE_TEST_ETCDCTL");
         let reserved: [[TcpListener; 2]; 3] = std::array::from_fn(|_| [reserve(), reserve()]);
@@ -77,7 +87,7 @@ impl Catalog {
                     "--log-level",
                     "warn",
                     "--quota-backend-bytes",
-                    "16777216",
+                    &backend_bytes.to_string(),
                     "--max-wals",
                     "2",
                     "--max-snapshots",

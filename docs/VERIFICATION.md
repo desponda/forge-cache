@@ -1,5 +1,17 @@
 # Verification and benchmark protocol
 
+## Shared catalog at the action limit
+
+Run the [inventory checks](QUORUM_INVENTORY.md) and the
+[real voter drills](QUORUM_ACTION_RETIRE.md#verification) in a disposable
+Linux environment. With both routers running, publish 64 distinct 1 MiB
+results referencing one blob. Require `ResourceExhausted` on the next
+result, retire one observed version and retry through the second router.
+Verify exactly one receipt, 64 actions, 64 MiB charged and the same bytes
+through both routers and all three owners. This exercises the application
+quota with larger test voter backends. It gives no evidence of reclaiming
+etcd file space or payload bytes.
+
 ## Persistent team service
 
 The [Linux team service](TEAM_CACHE.md) uses three voters, two router workers,

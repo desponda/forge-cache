@@ -95,7 +95,11 @@ remain distinct from catalog quota headroom and device-wide capacity.
 [Quorum inventory](QUORUM_INVENTORY.md) uses a linearizable cut and
 historical etcd ranges under the current placement fence. Cursors retain
 no server-side reader. Action pages decode one sealed record at a time
-and return only digest, length and closure summaries.
+and include each row's exact modification revision. A historical page
+cannot reserve that version. [Action retirement](QUORUM_ACTION_RETIRE.md)
+compares the selected revision, current placement and usage together.
+Removing an action releases its quota in the same transaction. Receipt
+coverage, owner copies and outstanding repair obligations stay unchanged.
 
 ## Reopening a volume
 

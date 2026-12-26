@@ -1,8 +1,4 @@
-//! Opt in with FORGE_TEST_CATALOG_PRESSURE=1 and at least 1 GiB free in TMPDIR.
-//! FORGE_TEST_ETCD must name a trusted etcd launcher that replaces the fixture's
-//! `--quota-backend-bytes 16777216` with `--quota-backend-bytes 134217728`,
-//! forwarding all other arguments and execing etcd. The fixture default
-//! backend quota is too small to reach the Forge quota this drill exercises.
+//! Allow at least 1 GiB of free scratch space in TMPDIR for all three voters.
 //! Run with `--ignored --exact retire_action::pressure::catalog_action_pressure`.
 
 use super::*;
@@ -11,12 +7,8 @@ const ACTION_BYTES: usize = 1 << 20;
 const ACTIONS: u64 = 64;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires FORGE_TEST_CATALOG_PRESSURE=1, local etcd/etcdctl and 1 GiB scratch"]
+#[ignore = "requires local etcd/etcdctl and 1 GiB scratch"]
 async fn catalog_action_pressure() -> Result<()> {
-    if std::env::var("FORGE_TEST_CATALOG_PRESSURE").as_deref() != Ok("1") {
-        eprintln!("skipping action pressure drill, set FORGE_TEST_CATALOG_PRESSURE=1 to run");
-        return Ok(());
-    }
     tokio::time::timeout(Duration::from_secs(120), exercise()).await?
 }
 
@@ -42,7 +34,7 @@ fn maximal_result(blob: &Blob) -> api::ActionResult {
 
 async fn exercise() -> Result<()> {
     let root = TestRoot::new()?;
-    let catalog = catalog::Catalog::start(&root).await;
+    let catalog = catalog::Catalog::start_for_pressure(&root).await;
     let ledger = Ledger::new(catalog.endpoints);
     let mut first = router(&root, &catalog.config, 0);
     let mut second = router(&root, &catalog.config, 0);

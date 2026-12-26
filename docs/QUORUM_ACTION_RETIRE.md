@@ -81,3 +81,19 @@ cargo test --offline --locked --manifest-path native/service/Cargo.toml \
   --test quorum_pool -- --ignored --exact \
   retire_action::quorum_retire_action_checks_exact_revision_and_preserves_cas
 ```
+
+For the separate pressure test, allow at least 1 GiB of free scratch
+space under `TMPDIR`. This test starts disposable voters with a 128 MiB
+backend quota each so they can reach Forge's 64 MiB action limit.
+Use the same two binary paths as above.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- --ignored --exact \
+  retire_action::pressure::catalog_action_pressure
+```
+
+Both routers stay up. A 65th one-MiB result must fail until an exact
+retirement releases one MiB. The second router retries that publication.
+The test checks another result, the receipt and the bytes on all owners.
+It does not require modifying an installed voter or increasing a live quota.
