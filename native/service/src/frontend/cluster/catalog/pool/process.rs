@@ -30,11 +30,19 @@ pub(super) struct Worker {
 impl Worker {
     pub(super) fn spawn(launch: &Launch, slot: usize) -> Result<Self> {
         let fd = launch.listener.as_fd().try_clone_to_owned()?;
+        #[cfg(feature = "guest-lab")]
+        let verb = if crate::guest::router_active() {
+            "guest-quorum-pool-worker"
+        } else {
+            "quorum-pool-worker"
+        };
+        #[cfg(not(feature = "guest-lab"))]
+        let verb = "quorum-pool-worker";
         let child = Command::new(&launch.executable)
             .process_group(0)
             .env_clear()
             .envs(launch.settings.env.iter().map(|(k, v)| (k, v)))
-            .arg("quorum-pool-worker")
+            .arg(verb)
             .arg(getpid().as_raw_nonzero().to_string())
             .arg(&launch.file)
             .arg(launch.addr.port().to_string())

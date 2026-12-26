@@ -81,6 +81,16 @@ reject() {
     fi
 }
 
+sed 's/19001/19000/g' "$tmp/good" >"$tmp/pooled"
+[ "$(sh "$check" "$tmp/pooled" pooled)" = "$good" ]
+cp "$tmp/pooled" "$tmp/bad"
+reject 'pooled receipt without explicit mode' 'wrong read_port'
+if sh "$check" "$tmp/good" pooled >"$tmp/result" 2>"$tmp/error"; then
+    printf '%s\n' 'accepted a legacy two-port receipt in pooled mode' >&2
+    exit 1
+fi
+[ ! -s "$tmp/result" ] && grep -Fq 'wrong read_port' "$tmp/error"
+
 sed '7d' "$tmp/good" >"$tmp/bad"
 reject 'missing verified row' 'ID out of order'
 sed '1s/"write_port":19000,"read_port":19001/"write_port":19001,"read_port":19000/' "$tmp/good" >"$tmp/bad"

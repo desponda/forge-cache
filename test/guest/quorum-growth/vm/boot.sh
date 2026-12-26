@@ -37,6 +37,12 @@ if [ -e /host/outage-mode ] || [ -L /host/outage-mode ]; then
     mode=guest-repair
 fi
 
+if [ -e /host/pooled-mode ] || [ -L /host/pooled-mode ]; then
+    [ "$mode" = guest-repair ] && [ -f /host/pooled-mode ] && [ ! -L /host/pooled-mode ] &&
+        [ ! -s /host/pooled-mode ] || fail 'invalid pooled outage mode marker'
+    mode=guest-pool-repair
+fi
+
 if [ -e /host/pending-order ] || [ -L /host/pending-order ]; then
     [ "$mode" = guest-repair ] && [ -f /host/pending-order ] && [ ! -L /host/pending-order ] &&
         [ "$(wc -c </host/pending-order)" -le 19 ] || fail 'invalid pending-loss marker'
@@ -92,10 +98,10 @@ control() {
     export TMPDIR=/data
     if [ "$phase" = fresh ]; then
         sh /host/growth.sh "$mode"
-        if [ "$mode" = guest-repair ]; then
-            # Retain the bounded per-item receipt outside the guest.
-            cat /data/evidence/outage.out
-        fi
+        case "$mode" in
+            guest-repair|guest-pool-repair) cat /data/evidence/outage.out ;;
+        esac
+        if [ "$mode" = guest-pool-repair ]; then cat /data/evidence/pool-respawn.out; fi
         sha256sum /data/catalog.conf
         case "$mode" in
             guest-*-first)
@@ -122,7 +128,7 @@ control() {
             fi
             cat /data/evidence/traffic-postflight.jsonl /data/evidence/traffic-direct.jsonl
         fi
-        if [ "$mode" = guest-repair ]; then
+        if [ "$mode" = guest-repair ] || [ "$mode" = guest-pool-repair ]; then
             # Bind the cold checks to the actual generation and ordered
             # owner identities that completed the fresh repair.
             printf 'OUTAGE_CATALOG '
