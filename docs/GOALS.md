@@ -69,10 +69,13 @@ for a missing replica without extending the segment.
 [Receipt retirement](QUORUM_TURNOVER.md) recovered two slots at
 65,536 live receipts. A [second trial](VERIFICATION.md#retirement-at-both-catalog-limits)
 kept unrelated reads and uploads moving while withdrawing an orphan
-at 16,384 actions. These caps remain. A five-second scan per cohort
-is expensive for routine eviction. Next measure repeated turnover
-under sustained pressure and reduce scan work without exposing partial
-results or losing delayed uploads.
+at 16,384 actions. These caps remain. [Plan a batch](QUORUM_TURNOVER.md#plan-a-batch)
+to distinguish protected rows from repair obligations before retiring
+anything. The [repeat and refill checks](VERIFICATION.md#receipt-pressure-and-owner-reuse)
+cover three small cycles and an owner at a fixed segment length.
+Next measure sustained foreground latency and repair backlog as the
+working set changes. Full scans and manually stopping each owner for a
+physical sweep still limit routine reclamation.
 
 [Directory outputs](DIRECTORY_OUTPUTS.md) extend file action reuse to a
 bounded set of nested outputs. Keep publication opt-in through the reader

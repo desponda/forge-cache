@@ -157,6 +157,16 @@ authorizing receipt, even when an owner or router retains the payload.
 An optional offline owner sweep fences delayed acknowledgements before
 removing unreferenced local manifests. There is no automatic eviction.
 
+[Pressure planning](QUORUM_TURNOVER.md#plan-a-batch) uses the same
+read-only cut as candidate selection. The operator pages through all
+receipts, tags exact digest and size pairs with action references and
+repair debt, then totals the remaining rows and their logical bytes by
+active placement group. A protected row can have both tags. The preview
+chooses at most one eligible size per digest. Neither counts nor preview
+authorize a withdrawal. Only the later mark and guarded retirement can
+free catalog quota. Reusing interior segment space requires a separate
+sweep of the stopped owner and a strict reopen with gap reuse enabled.
+
 ## Reopening a volume
 
 When configured for [strict reopen](decisions/0014-reopen.md), the serving process requires both existing store files. A standard owner must recover its durable member identity. An authority must recover the committed layout, member identities and matching action-store receipt. The default still supports initializing a new store. After segment I/O failure, a handle stops appending and charges the attempted reservation until reopen. A [full disk drill](VOLUME_RECOVERY.md#full-disk-drill) separates this charge from the visible file length and the committed data boundary.

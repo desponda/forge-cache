@@ -82,6 +82,8 @@ Copy the row strings verbatim. For mark, take `GENERATION` from
 `generation` and `REVISION` from `placement_revision`. The separate
 `revision` field is the observed catalog cut.
 
+### Plan a batch
+
 Before choosing rows, inspect catalog pressure and per-group eligibility
 at one cut:
 
@@ -115,24 +117,25 @@ exact ordered ports. Group counts are JSON integers and
 `pressure.action_bytes` equal reconciled `USAGE`, as an integer and a decimal
 string respectively.
 
-The plan authenticates the receipt, repair-ticket and action walks at one
-catalog cut, with one page in flight and at most eight group summaries; it
-does not retain action values or change indexed state. `LIMIT` caps returned
-candidate entries, not the scan; no separate count call or additional scan is
-added.
-Compare catalog receipt headroom with `quorum-capacity`: retiring a receipt
-can release a catalog slot, but leaves its owner bytes and any shared chunks
-in place. It does not shrink etcd files or filesystem usage. Physical owner
-space and quota headroom require separate owner and filesystem samples.
+Both reports check every receipt, repair ticket and action dependency
+at one cut. They hold one page at a time, up to 65,536 receipt records
+and at most eight group summaries. A limit of 1 only shortens the preview.
+The plan reuses the same walk without storing action values or changing
+the catalog. Selection has a five-minute deadline.
 
-The limit caps output, while the scan checks all receipts, repair
-tickets and action dependencies at one cut. It retains a table of up to
-65,536 receipts. It reads actions in pages of at most eight rows with
-one page in flight. Selection has a five-minute deadline. The report
-is advisory. Later writes can change
-eligibility even at the same CONFIG revision. Mark checks current
-receipts and tickets, and retire proves absence of action references
-under the durable mark.
+The receipt walk requests at most 512 rows or 96 KiB of wire data per
+page. It uses one range through 4,096 receipts and 16 disjoint ranges
+above that. Even a concentrated catalog at the 65,536-row limit fits
+in at most 143 full or final receipt pages. Every range is checked,
+including empty ones. Repair tickets and actions have separate page limits.
+
+Use [capacity](QUORUM_CAPACITY.md) to check owner headroom separately.
+Retiring an eligible row releases a catalog slot. Its bytes can still
+occupy every owner, share chunks with other objects or remain in voter
+history. The plan estimates neither disk space nor an eviction order.
+Later writes can change eligibility at the same placement revision.
+Mark checks current receipts and tickets. Retire proves absence of action
+references under the durable mark.
 
 Selection and retirement make separate passes. Both visit the full key
 range at a pinned revision, even for a catalog reported as empty. The
@@ -283,7 +286,10 @@ Set `FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` to absolute paths of
 the local 3.7.5 tools. Run the disposable Linux fixtures from the
 checkout root. They exercise a durable mark surviving reopen, refused
 retirement of a mixed batch with an action dependency, a fenced owner
-sweep and deliberate republication.
+sweep and deliberate republication. Run the [pressure, reuse and
+interruption checks](VERIFICATION.md#receipt-pressure-and-owner-reuse)
+to verify the plan at full capacity and confirm that fresh publication can
+finish while a stopped owner's sweep holds the volume lock.
 
 ```sh
 CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
