@@ -45,6 +45,19 @@ impl Catalog {
     }
 
     async fn start_with_quota(root: &TestRoot, backend_bytes: u64) -> Self {
+        Self::start_topology(root, backend_bytes, 1, false).await
+    }
+
+    pub(super) async fn start_for_ram(root: &TestRoot) -> Self {
+        Self::start_topology(root, 16 << 20, 2, true).await
+    }
+
+    async fn start_topology(
+        root: &TestRoot,
+        backend_bytes: u64,
+        groups: usize,
+        owner_metrics: bool,
+    ) -> Self {
         let etcd = binary("FORGE_TEST_ETCD");
         let etcdctl = binary("FORGE_TEST_ETCDCTL");
         let reserved: [[TcpListener; 2]; 3] = std::array::from_fn(|_| [reserve(), reserve()]);
@@ -121,20 +134,28 @@ impl Catalog {
         })
         .await;
 
-        let owners: Vec<_> = (0..3)
+        let owners: Vec<_> = (0..groups * 3)
             .map(|index| {
                 let path = root.store(&format!("owner-{index}")).unwrap();
-                root.start(root.owner(&path, 0), START)
-                    .expect("owner readiness")
+                let mut command = root.owner(&path, 0);
+                if owner_metrics {
+                    command.env("FORGE_INVENTORY_PORT", "0");
+                }
+                root.start(command, START).expect("owner readiness")
             })
             .collect();
-        let owner_ports = std::array::from_fn(|i| owners[i].ready.address.port());
+        let roster = owners
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|group| triple(std::array::from_fn(|i| group[i].ready.address.port())));
         let config = root.path().join("quorum.conf");
         let report = process::output(
             service("quorum-init")
                 .env("FORGE_MIRROR_ACKS", "2")
                 .arg(&config)
-                .args([triple(endpoints), triple(owner_ports)]),
+                .arg(triple(endpoints))
+                .args(roster),
             START,
             CAPTURE,
         )
