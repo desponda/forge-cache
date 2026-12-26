@@ -66,3 +66,135 @@ fn corrupt_or_incomplete_closure_cannot_prove_absence() {
         assert!(action_row(&row).is_err());
     }
 }
+
+#[tokio::test]
+async fn skewed_walk_checks_all_buckets_and_finds_the_last_protected_leaf() {
+    let total = 16_384_u64;
+    for protected in [false, true] {
+        let payload = if protected {
+            let (row, _) = tree_row(&[STDOUT, TREE, LEAF]);
+            record::open_action(&row.key, &row.value).unwrap().to_vec()
+        } else {
+            Vec::new()
+        };
+        let usage = record::Usage {
+            actions: total,
+            action_bytes: payload.len() as u64,
+            ..Default::default()
+        };
+        let mut visited = 0;
+        let mut ranges = 0;
+        let mut fetched = 0;
+        let mut requests = 0;
+        let result = scan_actions(
+            usage,
+            1,
+            async |_, cursor: Option<&[u8]>| {
+                requests += 1;
+                if cursor.is_none() {
+                    ranges += 1;
+                }
+                if ranges < 256 {
+                    assert!(cursor.is_none());
+                    return Ok((vec![], 0));
+                }
+                assert_eq!(ranges, 256);
+                // All keys are in the last bucket. The final row alone
+                // contains the nested leaf, with no direct output edge to it.
+                if fetched > 0 {
+                    let previous = record::action_key([0xff; 32], fetched - 1);
+                    assert_eq!(cursor, Some(previous.as_slice()));
+                }
+                let remaining = total - fetched;
+                let count = remaining.min(8);
+                let rows = (fetched..fetched + count)
+                    .map(|index| {
+                        let key = record::action_key([0xff; 32], index);
+                        let data = if index == total - 1 {
+                            payload.as_slice()
+                        } else {
+                            b""
+                        };
+                        let value = record::seal_action(&key, data).unwrap();
+                        Entry {
+                            key,
+                            value,
+                            created: 5,
+                            revision: 5,
+                            version: 1,
+                            lease: 0,
+                        }
+                    })
+                    .collect();
+                fetched += count;
+                Ok((rows, remaining))
+            },
+            |dependencies| {
+                visited += 1;
+                reject_referenced(dependencies, &[(LEAF.0, LEAF.1, 9)])
+            },
+        )
+        .await;
+        if protected {
+            assert_eq!(
+                result.unwrap_err().downcast_ref::<Status>().unwrap().code(),
+                Code::FailedPrecondition
+            );
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(visited, total);
+        assert_eq!(requests, 2303);
+    }
+}
+
+#[tokio::test]
+async fn action_walk_rejects_missing_rows_and_changed_suffix_or_charge() {
+    for (actions, bytes, mode) in [(0, 0, 0), (2, 0, 1), (9, 0, 2), (1, 1, 3), (1, 0, 4)] {
+        let usage = record::Usage {
+            actions,
+            action_bytes: bytes,
+            ..Default::default()
+        };
+        let mut requests = 0;
+        let error = scan_actions(
+            usage,
+            1,
+            async |_, _: Option<&[u8]>| {
+                requests += 1;
+                let (rows, count, data) = match (mode, requests) {
+                    (0, 1) => (1, 1, b"".as_slice()), // Unexpected row with zero usage.
+                    (1, 1) => (1, 1, b"".as_slice()), // Missing row at completion.
+                    (2, 1) => (8, 9, b"".as_slice()),
+                    (2, 2) => (0, 0, b"".as_slice()), // Shrinking suffix is impossible.
+                    (3, 1) => (1, 1, b"".as_slice()), // Charged payload absent.
+                    (4, 1) => (1, 1, b"\x20\x07".as_slice()), // Charged payload exceeds usage.
+                    _ => panic!("unexpected action page"),
+                };
+                let rows = (0..rows)
+                    .map(|i| {
+                        let key = record::action_key([7; 32], i);
+                        let value = record::seal_action(&key, data).unwrap();
+                        Entry {
+                            key,
+                            value,
+                            created: 5,
+                            revision: 5,
+                            version: 1,
+                            lease: 0,
+                        }
+                    })
+                    .collect();
+                Ok((rows, count))
+            },
+            |_| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<Status>().unwrap().code(),
+            Code::DataLoss
+        );
+        assert_eq!(requests, if mode == 2 { 2 } else { 1 });
+    }
+}

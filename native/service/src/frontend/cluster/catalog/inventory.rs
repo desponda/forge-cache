@@ -1,7 +1,7 @@
 //! Read catalog rows at a bounded, placement-fenced historical revision.
 use super::{
     Catalog, Role,
-    client::{Collection, LIMIT, Page},
+    client::{ActionBucket, ActionPage, Collection, LIMIT, Page},
     growth,
     operations::Snapshot,
     record::{self, Key},
@@ -203,43 +203,79 @@ pub(super) async fn ensure_unreferenced(
 async fn visit_actions(
     catalog: &Catalog,
     snapshot: &Snapshot,
+    visit: impl FnMut(&[crate::action_record::Edge]) -> Result<()>,
+) -> Result<()> {
+    scan_actions(
+        snapshot.usage,
+        snapshot.epoch.origin,
+        async |bucket, cursor| {
+            catalog
+                .client
+                .action_page(ActionPage {
+                    epoch: snapshot.epoch.revision,
+                    cut: snapshot.cut,
+                    cursor,
+                    bucket,
+                })
+                .await
+        },
+        visit,
+    )
+    .await
+}
+
+async fn scan_actions(
+    usage: record::Usage,
+    origin: i64,
+    mut page: impl AsyncFnMut(
+        ActionBucket,
+        Option<&[u8]>,
+    ) -> std::result::Result<(Vec<Entry>, u64), Status>,
     mut visit: impl FnMut(&[crate::action_record::Edge]) -> Result<()>,
 ) -> Result<()> {
-    let mut remaining = snapshot.usage.actions;
-    let mut bytes_left = snapshot.usage.action_bytes;
-    let mut after = None::<Vec<u8>>;
-    loop {
-        let (mut rows, count) = catalog
-            .client
-            .inventory_page(Page {
-                epoch: snapshot.epoch.revision,
-                cut: Some(snapshot.cut),
-                cursor: after.as_deref(),
-                collection: Collection::Actions,
-                limit: 1,
-            })
-            .await?;
-        if count != remaining || rows.len() as u64 != remaining.min(1) {
-            return Err(
-                Status::data_loss("action row count disagrees with the catalog cut").into(),
-            );
-        }
-        // The terminal page proves an empty suffix, including for zero usage.
-        let Some(row) = rows.pop() else {
-            if bytes_left != 0 {
-                return Err(action_bytes_mismatch().into());
+    let mut remaining = usage.actions;
+    let mut bytes_left = usage.action_bytes;
+    for bucket in ActionBucket::all(usage.actions) {
+        let mut after = None::<Vec<u8>>;
+        let mut suffix = None;
+        loop {
+            let (rows, count) = page(bucket, after.as_deref()).await?;
+            let received = rows.len() as u64;
+            if count > remaining
+                || suffix.is_some_and(|expected| count != expected)
+                || received > count
+                || count != 0 && received == 0
+            {
+                return Err(action_count_mismatch().into());
             }
-            return Ok(());
-        };
-        row_identity(Kind::Actions, &row, snapshot.epoch.origin)?;
-        let action = action_row(&row)?;
-        visit(&action.dependencies)?;
-        bytes_left = bytes_left
-            .checked_sub(action.charged_bytes as u64)
-            .ok_or_else(action_bytes_mismatch)?;
-        remaining -= 1;
-        after = Some(row.key);
+            for row in rows {
+                row_identity(Kind::Actions, &row, origin)?;
+                let action = action_row(&row)?;
+                bytes_left = bytes_left
+                    .checked_sub(action.charged_bytes as u64)
+                    .ok_or_else(action_bytes_mismatch)?;
+                visit(&action.dependencies)?;
+                after = Some(row.key);
+            }
+            remaining -= received;
+            let left = count - received;
+            if left == 0 {
+                break;
+            }
+            suffix = Some(left);
+        }
     }
+    if remaining != 0 {
+        return Err(action_count_mismatch().into());
+    }
+    if bytes_left != 0 {
+        return Err(action_bytes_mismatch().into());
+    }
+    Ok(())
+}
+
+fn action_count_mismatch() -> Status {
+    Status::data_loss("action row count disagrees with the catalog cut")
 }
 
 fn action_bytes_mismatch() -> Status {
