@@ -412,7 +412,7 @@ fn wait_build(
         }
         crate::process::pause(deadline);
     };
-    let error = match child.cancel_build() {
+    let error = match child.stop_after_interrupt(Duration::from_secs(4)) {
         Ok(()) => error,
         Err(cleanup) => format!("{error}; {cleanup}"),
     };

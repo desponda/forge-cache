@@ -34,10 +34,11 @@ fn blocked_migration_child() {
         .verify("old", "new", &mut journal, &mut cancel)
     })
     .unwrap_err();
-    assert!(
-        error.contains(&format!("migration cancelled by {expected}")),
-        "{error}"
-    );
+    let reason = match expected.as_str() {
+        "overflow" => "capture exceeded".to_owned(),
+        _ => format!("migration cancelled by {expected}"),
+    };
+    assert!(error.contains(&reason), "{error}");
 }
 
 #[test]
@@ -117,7 +118,11 @@ fn ready(root: &Path, runner: &mut Process) -> String {
 
 #[test]
 fn interrupted_build_cancels_detached_action() {
-    for (signal, name) in [(Signal::INT, "SIGINT"), (Signal::TERM, "SIGTERM")] {
+    for (signal, name) in [
+        (Some(Signal::INT), "SIGINT"),
+        (Some(Signal::TERM), "SIGTERM"),
+        (None, "overflow"),
+    ] {
         let root = runner::Scratch::new(&env::temp_dir()).unwrap();
         let root = root.path();
         let fake = root.join("fake-bazel");
@@ -137,12 +142,22 @@ fn interrupted_build_cancels_detached_action() {
         let scratch = PathBuf::from(lines.next().unwrap());
         assert!(scratch.starts_with(root) && scratch.is_dir());
         assert_eq!(getsid(Some(action)).unwrap(), action);
-        assert_ne!(getsid(Some(build)).unwrap(), action);
+        // A minimal Linux guest can put its init descendants in session
+        // zero. Preserve that raw ID rather than constructing a positive Pid.
+        assert_ne!(
+            live_identity(build).unwrap().1,
+            action.as_raw_nonzero().get()
+        );
         assert!(!action_guard.exited());
         assert!(!root.join("saw-interrupt").exists());
 
-        let supervisor = pidfd_open(supervisor, PidfdFlags::empty()).unwrap();
-        pidfd_send_signal(&supervisor, signal).unwrap();
+        if let Some(signal) = signal {
+            let supervisor = pidfd_open(supervisor, PidfdFlags::empty()).unwrap();
+            pidfd_send_signal(&supervisor, signal).unwrap();
+        } else {
+            // Only start the overflow after the detached PID is pinned.
+            fs::write(root.join("fill-console"), b"").unwrap();
+        }
         runner.finish(Duration::from_secs(8), || Ok(())).unwrap();
 
         assert_eq!(fs::read(root.join("saw-interrupt")).unwrap(), b"SIGINT");
@@ -252,7 +267,18 @@ fn cooperative_bazel_child() {
     .unwrap();
     fs::rename(root.join("gate"), root.join("ready")).unwrap();
 
+    let mut flooded = false;
     loop {
+        if !flooded && root.join("fill-console").exists() {
+            // A full console must keep draining during cancellation so the
+            // writer can return and handle the interrupt. Never retain it.
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            for _ in 0..256 {
+                out.write_all(&[b'x'; 8192]).unwrap();
+            }
+            flooded = true;
+        }
         if let Err(error) = cancel.check() {
             assert_eq!(error, "migration cancelled by SIGINT");
             action.kill().unwrap();
@@ -280,6 +306,10 @@ exec "$root/fixture-bin" migration::tests::cancelled::cooperative_bazel_child --
 "#;
 
 fn live_group(pid: Pid) -> Option<i32> {
+    live_identity(pid).map(|(group, _)| group)
+}
+
+fn live_identity(pid: Pid) -> Option<(i32, i32)> {
     let stat = match fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_nonzero())) {
         Ok(stat) => stat,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
@@ -290,7 +320,9 @@ fn live_group(pid: Pid) -> Option<i32> {
         // This is an orphan awaiting reaping by the guest's PID 1.
         return None;
     }
-    Some(fields.nth(1).unwrap().parse().unwrap())
+    let group = fields.nth(1).unwrap().parse().unwrap();
+    let session = fields.next().unwrap().parse().unwrap();
+    Some((group, session))
 }
 
 // Trusted, finite mock used below standalone path validation. A descendant

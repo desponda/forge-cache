@@ -194,7 +194,7 @@ destination="grpc://127.0.0.1:$ready_port"
 live_stat >"$run/original-before.stat"
 snapshot previous >"$run/original-live-before.sha256"
 
-(ulimit -f 262144; timeout -k 5s 720s "${env_clean[@]}" "$migration" migrate \
+(ulimit -f 262144; timeout -k 15s 720s "${env_clean[@]}" "$migration" migrate \
     --evidence "$run/migration.jsonl" "$bazel" "$run/workspace" "$previous" "$destination" //:bundle bundle.txt bundle.count) \
     >"$run/migration.json" 2>"$run/migration.err"
 bundle_hash=$(sha256sum <"$run/expected.bundle")
@@ -226,7 +226,7 @@ control_failed() {
 }
 printf 'different controlled output\n' >"$run/drift.input"
 rc=0
-(ulimit -f 262144; timeout -k 5s 720s "${env_clean[@]}" "$migration" migrate \
+(ulimit -f 262144; timeout -k 15s 720s "${env_clean[@]}" "$migration" migrate \
     --evidence "$run/drift.jsonl" "$bazel" "$run/workspace" "$previous" "$destination" //:drift drift.txt) \
     >"$run/drift.json" 2>"$run/drift.err" || rc=$?
 [[ $rc == 1 && ! -s $run/drift.json ]] &&

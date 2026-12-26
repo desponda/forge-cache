@@ -232,31 +232,34 @@ impl Process {
             .fold(error, |error, capture| with_log(error, &capture.path)))
     }
 
-    /// A local Bazel action can run in a separate session. Give the build
-    /// leader a bounded chance to cancel its actions before force-stopping
-    /// the original process group. The unreaped child pins the leader PID.
-    #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn cancel_build(&mut self) -> Result<()> {
-        #[cfg(target_os = "linux")]
-        if self.status.is_none() && !self.leader_exited()? {
-            let pid = Pid::from_child(&self.child);
-            if rustix::process::kill_process(pid, Signal::INT).is_ok() {
-                let deadline = Instant::now() + Duration::from_secs(4);
-                while Instant::now() < deadline {
-                    match self.poll() {
-                        Ok(Some(_)) => return Ok(()),
-                        Ok(None) => pause(deadline),
-                        Err(_) => break,
-                    }
-                }
-            }
-        }
-        self.stop()
+    pub(crate) fn stop(&mut self) -> Result<()> {
+        self.stop_after_interrupt(Duration::ZERO)
     }
 
-    pub(crate) fn stop(&mut self) -> Result<()> {
+    /// A local Bazel action can run in a separate session. Give the build
+    /// leader time to cancel those actions before stopping its own group.
+    pub(crate) fn stop_after_interrupt(&mut self, grace: Duration) -> Result<()> {
         if self.status.is_some() {
             return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = grace;
+        #[cfg(target_os = "linux")]
+        if !grace.is_zero() && !self.leader_exited()? {
+            // Keep the leader unreaped so its ID remains reserved. A full
+            // capture can itself trigger cancellation. Drain to a sink at
+            // the normal poll budget without extending the log or deadline.
+            let pid = Pid::from_child(&self.child);
+            if rustix::process::kill_process(pid, Signal::INT).is_ok() {
+                let deadline = Instant::now() + grace;
+                while Instant::now() < deadline && !self.leader_exited()? {
+                    for capture in &mut self.captures {
+                        let mut input = (&mut capture.reader).take(DRAIN_PER_POLL as u64);
+                        let _ = io::copy(&mut input, &mut io::sink());
+                    }
+                    pause(deadline);
+                }
+            }
         }
 
         self.stopping = true;
