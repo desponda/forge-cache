@@ -129,12 +129,14 @@ zero successful builds in either window yields `null` for the delta.
    ```sh
    umask 077
    forge-service explain --weighted-compare reference-log.json baseline-log.json candidate-log.json > paired.json
+   forge-service explain --weighted-compare reference-log.json baseline-log.json candidate-log.json --html > paired.html
    forge-service economics compare baseline-cost.json candidate-cost.json --json > cost.json
    ```
 
 3. Read the signed hit-time delta with the paired reference coverage and each
-   arm's exclusions. Keep unpaired time unknown. Compare spend per success
-   over each whole window. For cost per GB, divide an actual transfer charge
+   arm's exclusions. Open `paired.html` offline for the paired summary.
+   Keep unpaired time unknown. Compare spend per success over each whole
+   window. For cost per GB, divide an actual transfer charge
    by the matching billed bytes divided by 1,000,000,000. Keep the charge
    inside the window total and count it once. If the matching charge or bytes
    are unknown, or bytes are zero, leave the per-GB rate unknown.

@@ -34,6 +34,9 @@ FORGE_MIRROR_ACKS=2 "$service" quorum-reclaim preview "$CONFIG" "$GENERATION" "$
 "$service" quorum-inventory "$CONFIG" receipts 64 -
 "$service" quorum-inventory "$CONFIG" actions 16 -
 "$service" quorum-retire-action "$CONFIG" "$HASH" "$SIZE" "$ACTION_REVISION"
+FORGE_MIRROR_ACKS=2 "$service" quorum-action-pressure preview "$CONFIG" "$GENERATION" "$PLACEMENT_REVISION"
+FORGE_MIRROR_ACKS=2 "$service" quorum-action-pressure once "$CONFIG" "$GENERATION" "$PLACEMENT_REVISION"
+FORGE_MIRROR_ACKS=2 "$service" quorum-action-pressure watch "$CONFIG" "$GENERATION" "$PLACEMENT_REVISION"
 "$service" grow-live "$ACTION_DIR" "$GENERATION" 2 "$P1,$P2,$P3"
 "$service" plan-growth "$ACTION_DIR" 2
 "$service" estimate-growth "$ACTION_DIR" 2 0 32 start
@@ -76,6 +79,12 @@ at the corresponding stage of the procedure.
 For [historical copies in an expanded team cache](QUORUM_RECLAIM.md),
 use `quorum-reclaim` on one stopped owner. Preview the batch before
 applying it and check health and repair debt after rejoining.
+
+Use `quorum-action-pressure` with an active shared large catalog and
+`FORGE_MIRROR_ACKS=2`. Check the generation and placement revision before
+running `preview`. Use `once` for at most one retirement or `watch` for
+supervised polling. Retiring an action leaves its CAS receipts, owner
+bytes and repair tickets in place. [Action pressure procedure](LARGE_ACTION_PRESSURE.md)
 
 `reconcile` accepts 1–128 inventory rows and returns a cursor bound to group and membership. Repeat a successful page with its `next_cursor` until `done`; restart at `start` after a membership change. `reclaim` accepts 1–8 victims per page and requires every current owner directory in the exact membership order. Preview and apply both check current replicas. An apply can have committed earlier victims before a later error; preserve the failed page's input cursor for retry.
 
@@ -213,7 +222,7 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "economics", "usage": "economics PATH [--json|--html]", "prefix": ["economics"], "minArgs": 2, "maxArgs": 3, "evidence": [{"file": "native/service/tests/economics_cli.rs", "text": "fn offline_economics_reports_matched_windows_and_refuses_runtime_settings()"}] },
     { "id": "explain-output", "usage": "explain --output SHA256 SIZE BEFORE.json AFTER.json", "prefix": ["explain", "--output"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "native/service/tests/explain_build.rs", "text": "fn explain_output_accepts_exact_digest_and_redacts_local_names()" }] },
     { "id": "explain-weighted", "usage": "explain --weighted REFERENCE.json CANDIDATE.json", "prefix": ["explain", "--weighted"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/service/tests/explain_build.rs", "text": "fn explain_weighted_reports_reference_time_without_candidate_timing()" }] },
-    { "id": "explain-weighted-compare", "usage": "explain --weighted-compare REFERENCE.json BASELINE.json CANDIDATE.json", "prefix": ["explain", "--weighted-compare"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/explain_build.rs", "text": "fn explain_weighted_compare_uses_one_reference_and_three_logs()" }] },
+    { "id": "explain-weighted-compare", "usage": "explain --weighted-compare REFERENCE.json BASELINE.json CANDIDATE.json [--html]", "prefix": ["explain", "--weighted-compare"], "minArgs": 5, "maxArgs": 6, "evidence": [{ "file": "native/service/tests/explain_build.rs", "text": "fn explain_weighted_compare_uses_one_reference_and_three_logs()" }] },
     { "id": "explain", "usage": "explain BEFORE.json AFTER.json", "prefix": ["explain"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/explain_build.rs", "text": "fn explain_requires_exactly_two_paths_and_prints_usage()" }] },
     { "id": "team-copy-capture", "usage": "team-copy capture SOURCE NEW_COPY", "prefix": ["team-copy", "capture"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/service/tests/team_copy.rs", "text": "command(\"capture\", &source" }] },
     { "id": "team-copy-verify", "usage": "team-copy verify SOURCE EXPECTED", "prefix": ["team-copy", "verify"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/service/tests/team_copy.rs", "text": "command(\"verify\", &snapshot" }] },
@@ -249,6 +258,9 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "prepare-member", "usage": "prepare-member DIR", "prefix": ["prepare-member"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/src/main.rs", "text": "return prepare_member::run(dir)" }] },
     { "id": "quorum-inventory", "usage": "quorum-inventory CONFIG KIND LIMIT CURSOR", "prefix": ["quorum-inventory"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/catalog_presence/inventory_smoke.rs", "text": ".arg(\"quorum-inventory\")" }] },
     { "id": "quorum-retire-action", "usage": "quorum-retire-action CONFIG HASH SIZE REVISION", "prefix": ["quorum-retire-action"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/retire_action.rs", "text": "service(\"quorum-retire-action\")" }] },
+    { "id": "quorum-action-pressure-preview", "usage": "quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION", "prefix": ["quorum-action-pressure", "preview"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/large_action_pressure.rs", "text": "pressure(&config, revision, \"preview\", \"candidate\", FIRST_HIGH)?" }] },
+    { "id": "quorum-action-pressure-once", "usage": "quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION", "prefix": ["quorum-action-pressure", "once"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/large_action_pressure.rs", "text": "pressure(&config, revision, \"once\", \"retired\", LIMIT)?" }] },
+    { "id": "quorum-action-pressure-watch", "usage": "quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION", "prefix": ["quorum-action-pressure", "watch"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/src/frontend/cluster/catalog/pressure/tests.rs", "text": "for mode in [\"preview\", \"once\", \"watch\"]" }] },
     { "id": "quorum-prepare", "usage": "quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3", "prefix": ["quorum-prepare"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "test/guest/quorum-growth/abort.sh", "text": "quorum-prepare \"$config\" 1 1 \"$target_triple\"" }] },
     { "id": "quorum-grow", "usage": "quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3", "prefix": ["quorum-grow"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "test/guest/quorum-growth/run.sh", "text": "quorum-grow \"$config\" 1 1 \"$target_triple\"" }] },
     { "id": "quorum-abort", "usage": "quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION", "prefix": ["quorum-abort"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "test/guest/quorum-growth/abort.sh", "text": "quorum-abort \"$config\" 1 1 \"$target_triple\"" }] },

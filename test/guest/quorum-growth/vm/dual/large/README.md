@@ -211,6 +211,10 @@ that accepts and then closes remains a distinct, ambiguous failure.
 
 ## Rejoin the original owner during live repair
 
+To require an actual Bazel cache hit while the owner is offline, use
+[the extended recovery test](BAZEL_RECOVERY.md). Choose the variant
+before staging. The procedure below checks the storage protocol directly.
+
 This opt-in third boot follows the normal large `fresh` and `reopen`
 phases. It stops owner 4 (guest slot 5, port 19104) while a client is
 reading through both routers, writes one large object with the two

@@ -54,6 +54,12 @@ sed -e 's|index\.v1\.redb|index.large.v1.redb|g' \
         guard++
         next
     }
+    $0 == "    deadline=$((started + 330))" {
+        print
+        print "    if [ \"${DUAL_BAZEL_LIVE_REPAIR:-0}\" = 1 ]; then deadline=$((started + 950)); fi"
+        budget++
+        next
+    }
     $0 == "owner_main() {" {
         for (i = 1; i <= helper_count; i++) print helper_lines[i]
         print
@@ -71,5 +77,5 @@ sed -e 's|index\.v1\.redb|index.large.v1.redb|g' \
         print "    fi"
         pin++
     }
-    END {exit count != 1 || gate != 1 || guard != 1 || inserted_helper != 1 || pin != 1 || helper_error}
+    END {exit count != 1 || gate != 1 || guard != 1 || inserted_helper != 1 || pin != 1 || budget != 1 || helper_error}
 '

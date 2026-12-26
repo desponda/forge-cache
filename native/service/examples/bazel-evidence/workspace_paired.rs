@@ -9,6 +9,9 @@ use crate::{
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, time::Duration};
 
+#[path = "workspace_paired/html.rs"]
+mod html;
+
 pub(super) fn run(service: &Path, evidence: &Path) -> Result<()> {
     let service = runner::executable(service)?;
     let scratch = Scratch::new(&std::env::temp_dir())?;
@@ -43,24 +46,17 @@ fn check(service: &Path, evidence: &Path, root: &Path) -> Result<Value> {
             &phases[candidate],
             reference != "warm",
         )?;
-        let mut command = runner::command(service, root);
-        command.args(["explain", "--weighted-compare"]);
-        for phase in [reference, baseline, candidate] {
-            command.arg(root.join(format!("{phase}.json")));
-        }
-        let stdout = root.join(format!("{name}.report.json"));
-        let stderr = root.join(format!("{name}.stderr"));
-        Process::start(command, name, &stdout, Some(&stderr))?
-            .finish(Duration::from_secs(10), || Ok(()))?;
-        let bytes = read_file(&stdout, 8192)?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| format!("{name}: non-UTF-8 report"))?;
+        let phases = [reference, baseline, candidate];
+        let text = capture_report(service, root, name, phases, false)?;
         let report =
-            evidence_json::parse(text).map_err(|_| format!("{name}: invalid JSON report"))?;
+            evidence_json::parse(&text).map_err(|_| format!("{name}: invalid JSON report"))?;
         if report != expected {
             return Err(format!(
                 "{name}: paired report disagrees with the captured log oracle"
             ));
         }
+        let page = capture_report(service, root, name, phases, true)?;
+        html::verify(&page, &expected).map_err(|error| format!("{name} HTML: {error}"))?;
         comparisons.insert(name, report);
     }
     Ok(json!({
@@ -68,6 +64,32 @@ fn check(service: &Path, evidence: &Path, root: &Path) -> Result<Value> {
         "controlled_reference_execution_ns": control.to_string(),
         "comparisons": comparisons,
     }))
+}
+
+fn capture_report(
+    service: &Path,
+    root: &Path,
+    case: &str,
+    phases: [&str; 3],
+    html: bool,
+) -> Result<String> {
+    let mut command = runner::command(service, root);
+    command.args(["explain", "--weighted-compare"]);
+    for phase in phases {
+        command.arg(root.join(format!("{phase}.json")));
+    }
+    let format = if html {
+        command.arg("--html");
+        "html"
+    } else {
+        "json"
+    };
+    let name = format!("{case}.{format}");
+    let stdout = root.join(&name);
+    let stderr = root.join(format!("{name}.stderr"));
+    Process::start(command, &name, &stdout, Some(&stderr))?
+        .finish(Duration::from_secs(10), || Ok(()))?;
+    String::from_utf8(read_file(&stdout, 8192)?).map_err(|_| format!("{name}: non-UTF-8 report"))
 }
 
 fn add_controls(phases: &mut BTreeMap<&str, Rows>, root: &Path) -> Result<u128> {

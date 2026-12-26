@@ -31,7 +31,9 @@ In a [separate live repair run](VERIFICATION.md#rejoin-during-an-upload-and-repa
 both router sessions completed held downloads through an owner stop.
 They returned the same action before, during and after the outage.
 The team accepted a new file on two owners, tracked one repair, then
-restored the third copy on the original disk. Exercise prolonged loss
+restored the third copy on the original disk. In the [Bazel variant](VERIFICATION.md#bazel-during-live-repair),
+a fresh client fetched the exact output with its uploads disabled
+before the owner could restart. Exercise prolonged loss
 with continued writes and verify recovery under disk pressure.
 
 The [two-router pressure trial](VERIFICATION.md#concurrent-batch-publication)
@@ -156,7 +158,7 @@ disks. Sustained metadata growth remains a separate qualification gate.
 
 [Quorum inventory](QUORUM_INVENTORY.md) adds a bounded catalog cut for
 receipt and action audits. At the 64 MiB action limit,
-[retiring one revision](QUORUM_ACTION_RETIRE.md) let a second router
+[standard action retirement](QUORUM_ACTION_RETIRE.md) let a second router
 publish the refused result. The original receipt and three copies stayed
 intact. [After an append](QUORUM_RECLAIM.md), verified historical
 copies can be removed one owner at a time. A capped standard owner

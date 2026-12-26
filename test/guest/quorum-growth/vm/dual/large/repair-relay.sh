@@ -73,7 +73,9 @@ repair_relay_start() {
 }
 
 repair_relay_cut() {
-    cut_limit=$(($(seconds) + 115))
+    cut_budget=115
+    if [ "${DUAL_BAZEL_LIVE_REPAIR:-0}" = 1 ]; then cut_budget=610; fi
+    cut_limit=$(($(seconds) + cut_budget))
     warm_reported=0
     while ! repair_relay_marker owner4-cut; do
         running relay || fail 'repair relay exited before owner cut'
@@ -109,9 +111,11 @@ repair_relay_cut() {
 }
 
 repair_relay_reopen() {
-    # The host checks the 68-second degraded-ack-to-recovery interval. Keep
-    # this guest's independent marker wait bounded by the 240-second phase.
-    rejoin_deadline=$(($(seconds) + 200))
+    # Include the pre-ack time after the cut as well as the host's rejoin
+    # interval. The Bazel pilot holds restart until its outage hit is verified.
+    rejoin_budget=200
+    if [ "${DUAL_BAZEL_LIVE_REPAIR:-0}" = 1 ]; then rejoin_budget=325; fi
+    rejoin_deadline=$(($(seconds) + rejoin_budget))
     repair_relay_wait_marker owner4-routes-closed "$rejoin_deadline"
     repair_relay_wait_marker owner4-rejoined "$rejoin_deadline"
     remaining=$((rejoin_deadline - $(seconds)))

@@ -391,6 +391,29 @@ They do not establish a sustained eviction rate, durability under power
 loss or latency on independent hosts. Test the separate
 [64 MiB action byte limit](#shared-catalog-at-the-action-limit) as well.
 
+### Shared large action pressure
+
+On Linux, point the tests at the pinned etcd binaries and an empty disposable
+temporary directory with at least 1 GiB free. Run them serially. Each starts
+its own three voters. See the [operator guide](LARGE_ACTION_PRESSURE.md)
+for the scope of retirement and the protected download check.
+
+```sh
+export FORGE_TEST_ETCD=/absolute/path/to/etcd
+export FORGE_TEST_ETCDCTL=/absolute/path/to/etcdctl
+export FORGE_TEST_ACTION_PRESSURE_COUNT=1
+cargo test --offline --locked -j 1 --manifest-path native/service/Cargo.toml \
+  --bin forge-service pressure_watch_drains_count_quota_to_low_water -- --ignored --test-threads=1
+cargo test --offline --locked -j 1 --manifest-path native/service/Cargo.toml \
+  --test quorum_pool large_action_byte_pressure -- --ignored --test-threads=1
+```
+
+The count test runs the worker steps without pacing, with a 300-second
+deadline. It fills 16,384 rows and checks the survivors and exact charge at
+13,107. The byte test fills the independent 64 MiB budget, interrupts a
+running watcher, reconciles the removed rows, and checks that an outstanding
+download still returns the original bytes. Neither test measures disk reclamation.
+
 ### Receipt pressure and owner reuse
 
 Use the disposable Linux scratch directory and three-voter prerequisites
@@ -699,6 +722,40 @@ from the declared byte budget. The verifier rejected 32 altered
 transcripts. The held reads prove continuity of public responses.
 A router may already have staged the owner payload before the cut.
 Independent hardware and sustained concurrent builds remain open.
+
+### Bazel during live repair
+
+Run the [offline Bazel procedure](../test/guest/quorum-growth/vm/dual/large/BAZEL_RECOVERY.md).
+Check the stage validator, guest controller and saved report parser separately.
+
+```sh
+dual=test/guest/quorum-growth/vm/dual
+bash "$dual/tests/bazel-stage.sh"
+bash "$dual/tests/bazel-stage-host.sh" "$KIT_BIN"
+bash "$dual/tests/bazel-repair-shell.sh"
+bash "$dual/tests/bazel-repair-transcripts.sh"
+```
+
+A first twelve-guest run completed fresh startup and cold reopen but the
+launcher misread the two spaces before each file name in a checksum
+manifest. It refused to start the third phase. A fresh run after the
+parser fix took 28.264, 15.178 and 35.441 seconds for the three phases
+on one ARM64 Mac. At 19.815 seconds into phase three the host stopped
+guest 5. It waited until 26.422 seconds to restart it. During that gap,
+Bazel 7.6.1 retrieved the expected 16,777,253 bytes from router A in a
+clean output base. It reported one remote hit and no local execution.
+Router B served the same hit before the stop and after repair.
+Uploads were disabled on all three reads. A second run with the shared
+Rust fixture generator and exact native runtime pins passed in 21.956,
+16.421 and 40.373 seconds. The stop and restart were 6.352 seconds apart,
+including the time spent on the outage probes.
+
+The two held client reads finished. A separate upload went to two
+survivors with one outstanding repair. After the original disk returned,
+the catalog showed seven objects, two actions and zero repairs at the
+same generation and placement revision. This only covers a warmed hit
+during the outage. A new action published during an outage has its own
+[installed test](#publish-a-build-result-during-an-owner-outage).
 
 ### Recover a large owner volume
 

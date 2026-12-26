@@ -31,7 +31,7 @@ stop reconstruction mid-copy and resume against the published placement.
 | --- | --- | --- |
 | Install and understand a build | Start from a clean checkout, run the trial, attach a project, and explain cold, warm and edited actions from real logs. | The [installed Linux walkthrough](VERIFICATION.md#installed-service-and-cold-reboot) passed growth, repair and cold reboot on ARM64. Rehearse upgrade and rollback on the supported architecture matrix. |
 | Keep one service available | Stop a router, then an owner. Reconnect at the same address, verify hits, publish an edit, observe repair, grow online and reopen cold. Report interrupted requests. | [Ten guests](../test/guest/quorum-growth/vm/POOL.md) covered a worker failure. [Twelve guests](../test/guest/quorum-growth/vm/dual/README.md) covered router guest loss, a client retry, online expansion, repair and cold reopen. Repeat under load and on separate machines. |
-| Keep accepting builds | Fill the cache, recover space during traffic, and account for acknowledged data after restart. Compare whole builds under identical durability. | [Retiring an action](QUORUM_ACTION_RETIRE.md) recovers metadata quota at the 64 MiB limit. Shared catalogs still stop at 65,536 receipts or 16,384 actions. [After growth](QUORUM_RECLAIM.md), a full owner reused an interior gap for a repair. [Manual receipt retirement](VERIFICATION.md#retirement-at-both-catalog-limits) recovered quota at the cap. [Pressure planning and refill tests](VERIFICATION.md#receipt-pressure-and-owner-reuse) now cover limited repeated turnover. Continuous reclamation, the full action scan and the metadata limits remain open. |
+| Keep accepting builds | Fill the cache, recover space during traffic, and account for acknowledged data after restart. Compare whole builds under identical durability. | [Standard action retirement](QUORUM_ACTION_RETIRE.md) recovers metadata quota at the 64 MiB limit. Active two-ack shared-large catalogs have a separate [bounded action-pressure procedure](LARGE_ACTION_PRESSURE.md); neither path evicts payloads. Shared catalogs still stop at 65,536 receipts or 16,384 actions. [After growth](QUORUM_RECLAIM.md), a full owner reused an interior gap for a repair. [Manual receipt retirement](VERIFICATION.md#retirement-at-both-catalog-limits) recovered quota at the cap. [Pressure planning and refill tests](VERIFICATION.md#receipt-pressure-and-owner-reuse) now cover limited repeated turnover. Continuous reclamation, the full action scan and the metadata limits remain open. |
 
 ## What determines the next candidate
 
@@ -39,6 +39,8 @@ stop reconstruction mid-copy and resume against the published placement.
    preserved both deferred downloads on one connection after a hit.
    A [second run](VERIFICATION.md#rejoin-during-an-upload-and-repair-trial)
    kept two streams open and repaired a new upload after same-disk rejoin.
+   [Fresh Bazel clients](VERIFICATION.md#bazel-during-live-repair) then
+   fetched the exact output before the stop, during it and after repair.
    An [installed Bazel trial](VERIFICATION.md#publish-a-build-result-during-an-owner-outage)
    cached an edit with one owner offline, served a hit, repaired that owner
    and read the result back from it alone. The update used the shared large

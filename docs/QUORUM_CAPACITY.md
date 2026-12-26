@@ -108,6 +108,39 @@ See [owner quota and disk accounting](CAPACITY.md#committed-local-cluster),
 [quorum health](QUORUM_HEALTH.md), and the [interrupted expansion
 procedure](QUORUM_GROWTH.md#recover-an-interrupted-append).
 
+## Choose a supported next step
+
+Match the next step to the exhausted dimension. Catalog limits stay fixed as you add owners.
+
+- For standard receipt slots, an active two-ack catalog with turnover
+  enabled and no mark can run `quorum-turnover plan CONFIG 16`. Review eligible rows,
+  references and repair exclusions, then use the exact-revision
+  [turnover procedure](QUORUM_TURNOVER.md) only for deliberately disposable
+  objects. The plan is read-only and receipt retirement leaves owner
+  bytes intact. If turnover's prerequisites fail, stop.
+- For action rows or bytes in a **standard catalog**, page
+  `quorum-inventory CONFIG actions 64 -` and follow each `next_cursor` until
+  the row is visible. [Retire only a known-obsolete action](QUORUM_ACTION_RETIRE.md)
+  by its exact row revision.
+- For action rows or bytes in an **active two-ack shared-large catalog**,
+  use the [action pressure worker](LARGE_ACTION_PRESSURE.md) with a single
+  operator. It samples rows by key and can retire a popular result. Both
+  action procedures preserve CAS receipts, repair tickets and owner files.
+- For repair tickets, reduce incoming writes, restore the pinned owner or
+  voter majority, and let a matching router drain verified repairs. Never
+  clear tickets or reset the counter. Growth requires zero repair debt.
+- For an owner quota or full filesystem, pause or reduce writes and inspect
+  the limiting owner. A standard append can add prospective capacity, but
+  leaves existing bytes in place. See [online growth](QUORUM_GROWTH.md).
+  The narrow [sweep](QUORUM_TURNOVER.md#optional-sweep-of-one-stopped-owner)
+  applies only to exact retired receipts on one stopped, pin-checked owner.
+
+Stop on incomplete samples, an unknown or write-fenced owner, pin mismatch,
+`copying`/`rebuilding` state or an ambiguous mutation. Preserve stores and
+repair tickets. Follow the matching recovery procedure before retrying. A
+refused publish can leave owner bytes without a catalog receipt. Confirm
+visibility through a router.
+
 ## Verification
 
 Run the report fixtures on Linux using the locked dependencies.

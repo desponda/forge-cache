@@ -72,12 +72,13 @@ run [`./try-forge --rust-workspace`](docs/FIRST_BUILD.md#build-three-rust-tools)
   share unchanged regions across outputs, even when their offsets move.
   Ordinary reads leave stored bytes in place.
   [Storage write accounting](docs/MEASURING_WRITES.md)
-- **Try a migration on one target.** [Rehearse a rollback](docs/CACHE_MIGRATION.md)
-  between two local cache endpoints. Verify the same Bazel actions and
-  output bytes with fresh clients before switching a team.
-- **Compare cost per successful build.** Turn two measurement windows
-  into a [standalone report](docs/CACHE_COST.md) with measured writes,
-  failed attempts and separate estimates for avoided compute.
+- **Canary and measure a migration.** Keep the source live and follow the
+  [one-target canary and rollback](docs/CACHE_MIGRATION.md#qualify-a-canary-and-rehearse-rollback)
+  with a separate shadow. Before switching clients, check
+  [catalog and owner capacity](docs/QUORUM_CAPACITY.md#choose-a-supported-next-step),
+  compare [whole-window spend](docs/CACHE_MIGRATION.md#compare-a-canarys-measured-cost)
+  and [paired hit coverage](docs/CACHE_COST.md#read-paired-hit-coverage-alongside-cost).
+  These are separate measurements; dual writes and cache merging are unsupported.
 
 ## Choose a deployment
 
@@ -125,7 +126,9 @@ Standard blobs are limited to 16 MiB, with a 3 MiB aggregate batch limit.
 The team catalog caps live usage at 65,536 blob receipts, 16,384 actions,
 64 MiB of encoded action data and 4,096 outstanding repair tickets. Check
 catalog headroom separately from owner disk space with `./team-cache summary`.
-[Capacity guide](docs/QUORUM_CAPACITY.md)
+For a full catalog or owner volume, start with
+[capacity next steps](docs/QUORUM_CAPACITY.md#choose-a-supported-next-step).
+For local-owner limits and disk accounting, see [owner capacity](docs/CAPACITY.md#when-owner-capacity-is-low).
 
 ## Build and contribute
 

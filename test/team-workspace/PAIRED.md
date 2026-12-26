@@ -22,7 +22,9 @@ The verifier checks the 13-action roster, outcomes and edit identities
 before comparing reports. It stages the four logs and its controls in a
 private temporary directory. It does not modify the original capture.
 Each input is limited to 1 MiB. Each comparison has a 10-second execution
-deadline and an 8 KiB report limit. The command emits one
+deadline and an 8 KiB report limit. The verifier checks every case in JSON
+and in the offline `--html` view, including visible coverage, hit credit,
+exclusions and the absence of billing claims. The command emits one
 `forge-workspace-paired-acceptance-v1` JSON object after every case agrees
 with the oracle.
 

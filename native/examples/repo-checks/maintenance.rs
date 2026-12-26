@@ -8,6 +8,7 @@ use std::{
 };
 
 const DOC: &str = "docs/MAINTENANCE_COMMANDS.md";
+const ACTION_PRESSURE_GUIDE: &str = "docs/LARGE_ACTION_PRESSURE.md";
 const GUIDES: &[&str] = &[
     "README.md",
     "docs/HEALTH.md",
@@ -20,6 +21,7 @@ const GUIDES: &[&str] = &[
     "docs/QUORUM_TURNOVER.md",
     "docs/QUORUM_INVENTORY.md",
     "docs/QUORUM_ACTION_RETIRE.md",
+    ACTION_PRESSURE_GUIDE,
     "docs/OPERATIONS.md",
     "docs/RECLAIM.md",
     "docs/RECLAIM_BATCH.md",
@@ -65,6 +67,7 @@ const BARE_COMMANDS: &[&str] = &[
     "quorum-sweep",
     "quorum-inventory",
     "quorum-retire-action",
+    "quorum-action-pressure",
     "quorum-prepare",
     "quorum-grow",
     "quorum-abort",
@@ -346,6 +349,10 @@ impl<'a> Scan<'a> {
 
     fn shell(&mut self, source: &str, file: &str) {
         let mut aliases = BTreeMap::new();
+        // The pressure procedure takes the service path from its setup.
+        if file == ACTION_PRESSURE_GUIDE {
+            aliases.insert("FORGE", "forge-service");
+        }
         let mut joined: Vec<String> = Vec::new();
         for line in source
             .lines()
@@ -726,6 +733,72 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
                 "docs/QUORUM_CAPACITY.md: missing arguments for quorum-summary: got 1, need 2",
                 "docs/QUORUM_CAPACITY.md: extra arguments for quorum-summary: got 3, max 2",
             ],
+        );
+    }
+
+    #[test]
+    fn action_pressure_checks_all_modes_usage_arity_and_guide() {
+        let doc = include_str!("../../../docs/MAINTENANCE_COMMANDS.md");
+        let (data, _) = inventory(doc, "maintenance-cli-inventory", "missing inventory").unwrap();
+        let forms = list(&data, "forms").unwrap();
+        let usage = service_usage(include_str!("../../service/src/main.rs")).unwrap();
+        let command = "quorum-action-pressure";
+        let expected =
+            "quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION";
+        assert!(usage.split(" | ").any(|form| form == expected));
+        let (config, _) = inventory(
+            include_str!("../../../docs/NATIVE_CONFIG.md"),
+            "native-config-inventory",
+            "missing configuration inventory",
+        )
+        .unwrap();
+        assert!(matches(&config["usageCommands"], expected));
+        assert_eq!(forms.iter().filter(|form| named(form, command)).count(), 3);
+        assert!(GUIDES.contains(&ACTION_PRESSURE_GUIDE));
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut scan = Scan {
+            root,
+            forms,
+            usage,
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.guide(
+            include_str!("../../../docs/LARGE_ACTION_PRESSURE.md"),
+            ACTION_PRESSURE_GUIDE,
+        );
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        for mode in ["preview", "once", "watch"] {
+            let id = format!("{command}-{mode}");
+            let entry = form(forms, &[command, mode]).unwrap();
+            assert_eq!(entry["id"], id);
+            assert_eq!(entry["prefix"], json!([command, mode]));
+            assert_eq!(entry["usage"], expected);
+            assert_eq!(
+                (entry["minArgs"].as_u64(), entry["maxArgs"].as_u64()),
+                (Some(5), Some(5))
+            );
+            assert!(scan.documented.contains(id.as_str()));
+            scan.shell(
+                &format!("{command} {mode} CONFIG 1\n{command} {mode} CONFIG 1 15 EXTRA"),
+                ACTION_PRESSURE_GUIDE,
+            );
+            assert_eq!(
+                std::mem::take(&mut scan.errors),
+                [
+                    format!("{ACTION_PRESSURE_GUIDE}: missing arguments for {id}: got 4, need 5"),
+                    format!("{ACTION_PRESSURE_GUIDE}: extra arguments for {id}: got 6, max 5"),
+                ],
+            );
+        }
+        scan.shell(
+            r#"env -i FORGE_MIRROR_ACKS=2 "$FORGE" quorum-action-pressure CONFIG watch 1 15"#,
+            ACTION_PRESSURE_GUIDE,
+        );
+        assert_eq!(
+            scan.errors,
+            ["docs/LARGE_ACTION_PRESSURE.md: stale quorum-action-pressure subcommand CONFIG"],
         );
     }
 

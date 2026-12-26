@@ -133,7 +133,14 @@ else
     elif [ "$phase" = live-repair ]; then
         . /host/debt.sh
         . /host/live-repair.sh
-        live_repair_controller
+        if [ "${DUAL_BAZEL_LIVE_REPAIR:-0}" = 1 ]; then
+            [ -f /host/bazel-live-repair.sh ] && [ ! -L /host/bazel-live-repair.sh ] ||
+                fail 'missing staged Bazel live-repair controller'
+            . /host/bazel-live-repair.sh
+            bazel_live_repair_controller
+        else
+            live_repair_controller
+        fi
     else
         large_probe large-cold "$out/large-committed.bin"
     fi
