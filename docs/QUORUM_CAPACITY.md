@@ -108,6 +108,36 @@ See [owner quota and disk accounting](CAPACITY.md#committed-local-cluster),
 [quorum health](QUORUM_HEALTH.md), and the [interrupted expansion
 procedure](QUORUM_GROWTH.md#recover-an-interrupted-append).
 
+## Choose a supported next step
+
+Act on the exhausted dimension; adding owners does not raise catalog limits.
+
+- For receipt slots, an active two-ack catalog with turnover enabled and no
+  mark can run `quorum-turnover plan CONFIG 16`. Review eligible rows,
+  references and repair exclusions, then use the exact-revision
+  [turnover procedure](QUORUM_TURNOVER.md) only for deliberately disposable
+  objects. The plan is read-only and receipt retirement does not free owner
+  bytes. If turnover's prerequisites do not hold, stop; there is no generic
+  receipt deletion or catalog-limit increase command.
+- For action rows or action bytes, page `quorum-inventory CONFIG actions 64 -`
+  and follow each `next_cursor` until the row is visible. [Retire only a
+  known-obsolete action](QUORUM_ACTION_RETIRE.md) by its exact row revision;
+  its CAS receipts and repair obligations remain.
+- For repair tickets, reduce incoming writes, restore the pinned owner or
+  voter majority, and let a matching router drain verified repairs. Never
+  clear tickets or reset the counter. Growth requires zero repair debt.
+- For an owner quota or full filesystem, pause or reduce writes and inspect
+  the limiting owner. A standard append can add prospective capacity, but
+  does not reclaim existing bytes; use [online growth](QUORUM_GROWTH.md).
+  The narrow [sweep](QUORUM_TURNOVER.md#optional-sweep-of-one-stopped-owner)
+  applies only to exact retired receipts on one stopped, pin-checked owner.
+
+Stop on incomplete samples, an unknown or write-fenced owner, pin mismatch,
+`copying`/`rebuilding` state or an ambiguous mutation. Preserve stores and
+repair tickets; follow the matching recovery procedure before retrying. A
+refused publish can leave owner bytes without a catalog receipt; confirm
+visibility through a router.
+
 ## Verification
 
 Run the report fixtures on Linux using the locked dependencies.

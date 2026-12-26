@@ -56,6 +56,10 @@ fn explain(before: &str, after: &str) -> Output {
 }
 
 fn invoke(before: &str, after: &str, options: &[&str]) -> Output {
+    invoke_with_suffix(before, after, options, &[])
+}
+
+fn invoke_with_suffix(before: &str, after: &str, options: &[&str], suffix: &[&str]) -> Output {
     let dir = Dir::new();
     let before_path = dir.0.join("before.json");
     let after_path = dir.0.join("after.json");
@@ -67,7 +71,8 @@ fn invoke(before: &str, after: &str, options: &[&str]) -> Output {
             .arg("explain")
             .args(options)
             .arg(before_path)
-            .arg(after_path),
+            .arg(after_path)
+            .args(suffix),
         Duration::from_secs(5),
         8 * 1024,
     )
@@ -459,5 +464,76 @@ fn explain_weighted_compare_uses_one_reference_and_three_logs() {
     assert!(
         String::from_utf8_lossy(&missing.stderr)
             .contains("REFERENCE.json BASELINE.json CANDIDATE.json")
+    );
+
+    let html = |baseline: &str, candidate: &str| {
+        invoke_with_suffix(
+            baseline,
+            candidate,
+            &["--weighted-compare", reference_path],
+            &["--html"],
+        )
+    };
+    let rendered = html(&baseline, &candidate);
+    assert!(rendered.status.success(), "{rendered:?}");
+    let page = String::from_utf8(rendered.stdout).unwrap();
+    assert!(page.starts_with("<!doctype html>\n"));
+    assert!(page.contains("default-src 'none'"));
+    assert!(page.contains("<b>−3 s</b>"));
+    assert!(page.contains("<dt>Paired coverage</dt><dd>90% · 9 s across 2 actions</dd>"));
+    assert!(page.contains("<dt>Unpaired reference time</dt><dd>1 s across 1 action</dd>"));
+    let (before, after) = page.split_once("<h2>Candidate</h2>").unwrap();
+    for (arm, hit_time, hit_rate, missing) in
+        [(before, 6, "66.6666%", 0), (after, 3, "33.3333%", 1)]
+    {
+        assert!(arm.contains(&format!(
+            "<dt>Paired remote hit time</dt><dd>{hit_time} s</dd>"
+        )));
+        assert!(arm.contains(&format!(
+            "<dt>Paired weighted hit rate</dt><dd>{hit_rate}</dd>"
+        )));
+        assert!(arm.contains(&format!(
+            "<dt>No matching action record</dt><dd>{missing}</dd>"
+        )));
+        assert!(arm.contains("<dt>Verified remote hits in paired cohort</dt><dd>1</dd>"));
+    }
+    for forbidden in [
+        "<script",
+        "<link",
+        "href=",
+        "src=",
+        "bazel-out/",
+        CHANGED,
+        "//:compile",
+    ] {
+        assert!(
+            !page.contains(forbidden),
+            "unexpected report text {forbidden}"
+        );
+    }
+    assert_redacted(&page);
+
+    let rejected = html(r#"{"runner":"local","runner":"remote"}"#, &candidate);
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("baseline log: record 1"));
+
+    let no_pair = html(&baseline, "");
+    assert!(no_pair.status.success(), "{no_pair:?}");
+    let page = String::from_utf8(no_pair.stdout).unwrap();
+    assert!(page.contains("<b>Unknown</b>"));
+    assert!(page.contains("<dt>Paired coverage</dt><dd>0%"));
+    assert!(page.contains("<dt>Unpaired reference time</dt><dd>10 s across 3 actions</dd>"));
+
+    fs::write(reference_path, "").unwrap();
+    let empty = html(&baseline, &candidate);
+    assert!(empty.status.success(), "{empty:?}");
+    let page = String::from_utf8(empty.stdout).unwrap();
+    assert!(page.contains("<b>Unknown</b>"));
+    assert!(page.contains("<dt>Paired coverage</dt><dd>Unknown"));
+    assert_eq!(
+        page.matches("<dt>Paired weighted hit rate</dt><dd>Unknown</dd>")
+            .count(),
+        2
     );
 }

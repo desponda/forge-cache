@@ -26,16 +26,21 @@ pub(crate) fn run(args: &[String]) -> Result<String, String> {
         [flag, ..] if flag == "--weighted" => {
             Err("usage: forge-service explain --weighted REFERENCE.json CANDIDATE.json".into())
         }
-        [flag, reference, baseline, candidate] if flag == "--weighted-compare" => weighted::paired::compare(
-            Path::new(reference), Path::new(baseline), Path::new(candidate),
-        ),
-        [flag, ..] if flag == "--weighted-compare" => Err(
-            "usage: forge-service explain --weighted-compare REFERENCE.json BASELINE.json CANDIDATE.json".into(),
-        ),
+        [flag, logs @ ..] if flag == "--weighted-compare" => {
+            let (logs, as_html) = match logs.split_last() {
+                Some((format, rest)) if format == "--html" => (rest, true),
+                _ => (logs, false),
+            };
+            match logs {
+                [reference, baseline, candidate] if logs.iter().all(|arg| arg != "--html") =>
+                    weighted::paired::compare(Path::new(reference), Path::new(baseline), Path::new(candidate), as_html),
+                _ => Err("usage: forge-service explain --weighted-compare REFERENCE.json BASELINE.json CANDIDATE.json [--html]".into()),
+            }
+        }
         [before, after] => compare(Path::new(before), Path::new(after)),
-        [flag, ..] if flag == "--output" => Err(
-            "usage: forge-service explain --output SHA256 SIZE BEFORE.json AFTER.json".into(),
-        ),
+        [flag, ..] if flag == "--output" => {
+            Err("usage: forge-service explain --output SHA256 SIZE BEFORE.json AFTER.json".into())
+        }
         _ => Err("usage: forge-service explain BEFORE.json AFTER.json".into()),
     }
 }
