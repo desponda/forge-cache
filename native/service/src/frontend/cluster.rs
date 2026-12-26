@@ -9,7 +9,7 @@ pub(crate) use catalog::growth::{
     Operation as QuorumOperation, grow as quorum_grow, health as quorum_health,
     status as quorum_status,
 };
-pub(crate) use catalog::{init as quorum_init, run as quorum_router};
+pub(crate) use catalog::{init as quorum_init, quorum_capacity, run as quorum_router};
 pub(super) mod dashboard;
 mod debt_wire;
 mod edge_repair;

@@ -143,6 +143,11 @@ The command reports probe results only if the catalog placement revision
 stays fixed. A partial fleet produces a report and a nonzero exit. Use
 an external deadline for blocked filesystems or stalled report consumers.
 
+[`quorum-capacity CONFIG`](QUORUM_CAPACITY.md) samples catalog quotas and
+the pinned standard owners' independent capacity on the same placement.
+Use the enrolled acknowledgement policy and enable
+`FORGE_PREFILL_SOURCE=1` on the owner processes.
+
 `quorum-status CONFIG` prints one JSON object. `state` is `active` or
 `copying`. It reports the current `generation`, ordered `groups`, catalog
 `revision`, `aborts`, and the catalog counts `objects` and `actions`.
@@ -445,7 +450,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
 
 ```json native-config-inventory
 {
-  "usageCommands": ["local-cluster", "quorum-init", "quorum-router", "quorum-status", "quorum-health", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "prepare-member", "replacement-preflight", "replace-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
+  "usageCommands": ["local-cluster", "quorum-init", "quorum-router", "quorum-status", "quorum-health", "quorum-capacity", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "prepare-member", "replacement-preflight", "replace-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
   "variables": [
     { "name": "FORGE_MAX_BYTES", "role": "owner and cluster router local stores", "default": "1073741824 bytes", "accepted": "unsigned byte count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_OBJECTS", "role": "owner and cluster router local stores", "default": "65536", "accepted": "unsigned count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
