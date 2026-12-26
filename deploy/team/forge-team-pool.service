@@ -13,7 +13,9 @@ UnsetEnvironment=BASH_ENV ENV
 UMask=0077
 Restart=on-failure
 RestartSec=3s
-TimeoutStopSec=30s
+# The supervisor signals and reaps both router workers.
+KillMode=mixed
+TimeoutStopSec=40s
 MemoryHigh=1024M
 MemoryMax=1536M
 TasksMax=128
