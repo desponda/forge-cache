@@ -8,11 +8,15 @@ use rpc::{Blob, Client};
 use serde_json::{Value, json};
 use std::{
     fs,
+    io::Read,
     path::Path,
     process::{Command, Output},
     time::Duration,
 };
 use tonic::Request;
+
+#[path = "../support/full_pipe.rs"]
+mod full_pipe;
 
 const COMMAND: Duration = Duration::from_secs(30);
 
@@ -56,6 +60,10 @@ impl Source<'_> {
         trimmed: u64,
     ) -> Value {
         let report = json_output(&mut self.reclaim(mode, victims, 1, cursor));
+        self.check(report, mode, expected, trimmed)
+    }
+
+    fn check(&self, report: Value, mode: &str, expected: &[&Blob], trimmed: u64) -> Value {
         assert_eq!(report["schema"], "forge-quorum-reclaim-v1", "{report}");
         assert_eq!(report["mode"], mode, "{report}");
         assert_eq!(report["generation"], 2, "{report}");
@@ -322,7 +330,39 @@ async fn exercise() -> Result<()> {
 
     // Model a lost continuation report: retry the same input cursor. The
     // durable first removal must not get counted or touched again.
-    source.report("apply", 1, "-", &[last_victim], trimmed);
+    // A stalled collector must not prevent the source from rejoining. The
+    // shorter segment proves that the child acquired the store and applied
+    // the batch before we look for the release of its exclusive lock.
+    let (mut reader, writer, filled) = full_pipe::full_pipe();
+    let mut blocked = root.start_report(source.reclaim("apply", 1, 1, "-"), writer)?;
+    let payload = fs::File::open(&segment)?;
+    until(START, "source lock released before the report", || {
+        assert!(blocked.try_wait().unwrap().is_none());
+        if payload.metadata().unwrap().len() == prefix.len() as u64 {
+            return payload.try_lock().ok();
+        }
+        None
+    })
+    .await;
+    drop(payload);
+    let mut rejoined = strict_owner(&root, &source_dir, source.port)?;
+    assert_eq!(pin(&rejoined).await?, source_pin);
+    assert!(blocked.try_wait()?.is_none());
+    stop(&mut rejoined)?;
+    let mut padding = vec![0; filled];
+    reader.read_exact(&mut padding)?;
+    assert!(padding.iter().all(|&b| b == b'x'));
+    let exit = blocked.wait(START)?;
+    assert!(exit.status.success(), "{exit:?}");
+    let mut out = Vec::new();
+    reader.take(CAPTURE as u64 + 1).read_to_end(&mut out)?;
+    assert!(out.len() <= CAPTURE);
+    source.check(
+        serde_json::from_slice(&out)?,
+        "apply",
+        &[last_victim],
+        trimmed,
+    );
     source.report("apply", 1, "-", &[], 0);
     assert_eq!(
         fs::read(&segment)?,

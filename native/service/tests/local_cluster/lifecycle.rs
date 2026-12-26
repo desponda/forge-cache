@@ -3,18 +3,17 @@ use crate::wire::build::bazel::remote::execution::v2::{
     GetCapabilitiesRequest, capabilities_client::CapabilitiesClient,
 };
 use rustix::{
-    fs::{CWD, OFlags, RenameFlags, fcntl_getfl, fcntl_setfl, renameat_with},
-    io::{Errno, write},
+    fs::{CWD, RenameFlags, renameat_with},
+    io::Errno,
     process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal},
 };
-use std::{
-    fs,
-    io::{self, Read},
-    os::fd::OwnedFd,
-    time::Duration,
-};
+use std::{fs, io::Read, os::fd::OwnedFd, time::Duration};
 use tokio::time::{sleep, timeout};
 use tonic::transport::Endpoint;
+
+#[path = "../support/full_pipe.rs"]
+mod full_pipe;
+use full_pipe::full_pipe;
 
 fn pin(pid: Pid) -> OwnedFd {
     pidfd_open(pid, PidfdFlags::empty()).expect("pin local-cluster fixture PID")
@@ -119,31 +118,6 @@ async fn replacing_the_root_after_readiness_stops_and_reaps_every_role() {
         assert!(fs::read_dir(&dir).unwrap().next().is_none());
         assert_eq!(super::persistent_files(&displaced), original);
     }
-}
-
-fn full_pipe() -> (io::PipeReader, io::PipeWriter, usize) {
-    let (read, write_end) = io::pipe().unwrap();
-    let flags = fcntl_getfl(&write_end).unwrap();
-    fcntl_setfl(&write_end, flags | OFlags::NONBLOCK).unwrap();
-    // Single-byte writes at the tail ensure that no readiness line could
-    // fit even if the pipe's capacity is not divisible by the block size.
-    let block = [b'x'; 4096];
-    let mut filled = 0;
-    for bytes in [&block[..], &block[..1]] {
-        loop {
-            match write(&write_end, bytes) {
-                Ok(count) => {
-                    filled += count;
-                    assert!(count != 0 && filled <= 1 << 20);
-                }
-                Err(Errno::AGAIN) => break,
-                Err(error) => panic!("fill readiness pipe: {error}"),
-            }
-        }
-    }
-    assert!(filled > 0);
-    fcntl_setfl(&write_end, flags).unwrap();
-    (read, write_end, filled)
 }
 
 async fn actual_router(port: u16) {

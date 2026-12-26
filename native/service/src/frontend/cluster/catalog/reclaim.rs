@@ -142,12 +142,17 @@ fn apply(owner: &mut Store, scan: &Selection) -> Result<u64> {
             return Err("reclaim source object changed after verification".into());
         }
     }
-    // A prior interrupted apply may have committed its final unlink before
-    // trimming. Re-audit before truncation, and never rewrite interior holes.
-    if owner.inventory_summary()?.tail_bytes > 0 {
+    if owner.inventory_summary()?.tail_bytes == 0 {
+        return Ok(0);
+    }
+    // A lost report can leave only the final truncation to retry. Without
+    // victims this invocation lacks a reference map, so require a fresh audit.
+    if scan.entries.is_empty() {
         return Ok(owner.trim()?);
     }
-    Ok(0)
+    // The exclusive store retained its map across the committed removals.
+    // Recheck extents against it without rereading every survivor.
+    Ok(owner.trim_tracked_dedicated_cas()?)
 }
 
 pub(crate) async fn reclaim(args: &[String]) -> Result<()> {
@@ -197,6 +202,9 @@ pub(crate) async fn reclaim(args: &[String]) -> Result<()> {
     } else {
         0
     };
+    // The command can block indefinitely on an unread report pipe. The
+    // operator must be able to restart the source as soon as local I/O ends.
+    drop(owner);
     let entries: Vec<Value> = scan
         .entries
         .iter()

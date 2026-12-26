@@ -143,15 +143,12 @@ impl Store {
         self.audit_owners(victim, visit).map(|(report, _)| report)
     }
 
-    fn audit_owners(
-        &self,
-        victim: Option<Key>,
-        mut visit: impl FnMut(Key, u64, &[u8]) -> io::Result<()>,
-    ) -> io::Result<(Audit, Extents)> {
+    fn maintenance_snapshot(&self) -> io::Result<redb::ReadTransaction> {
+        use redb::TableHandle;
+
         self.require_maintenance()?;
         self.payload.validate_for_maintenance()?;
         let tx = self.index()?.begin_read().map_err(Error::other)?;
-        use redb::TableHandle;
         member::read_for(&tx, self.format)?;
         placement::read(&tx)?;
         if placement::replacement::state(&tx)?.active.is_some() {
@@ -184,6 +181,15 @@ impl Store {
         {
             return Err(corrupt());
         }
+        Ok(tx)
+    }
+
+    fn audit_owners(
+        &self,
+        victim: Option<Key>,
+        mut visit: impl FnMut(Key, u64, &[u8]) -> io::Result<()>,
+    ) -> io::Result<(Audit, Extents)> {
+        let tx = self.maintenance_snapshot()?;
         let usage = tx.open_table(USAGE).map_err(Error::other)?;
         let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
         let chunks = tx.open_table(CHUNKS).map_err(Error::other)?;
@@ -425,6 +431,71 @@ impl Store {
     /// Re-audit after any interrupted eviction. Never use an end supplied by a caller.
     pub fn trim(&mut self) -> io::Result<u64> {
         let end = self.audit(None)?.end;
+        self.payload.discard_unpublished_tail(end)
+    }
+
+    /// Trim a dedicated standard CAS after tracked removal. Requires the
+    /// ownership audit from this locked Store session, with action tracking
+    /// enabled. Recheck the current extent index without reading payloads.
+    /// This reuses the prior integrity audit and does not replace a scrub.
+    pub fn trim_tracked_dedicated_cas(&mut self) -> io::Result<u64> {
+        if self.format != StoreFormat::Standard {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        let owners = self
+            .owners
+            .as_ref()
+            .filter(|owners| owners.actions.is_some())
+            .ok_or(ErrorKind::Unsupported)?;
+        let tx = self.maintenance_snapshot()?;
+        let usage = tx.open_table(USAGE).map_err(Error::other)?;
+        let (parts, end) = usage
+            .get(0)
+            .map_err(Error::other)?
+            .ok_or_else(corrupt)?
+            .value();
+        let actions = match tx.open_table(ACTIONS) {
+            Ok(table) => table.len().map_err(Error::other)?,
+            Err(redb::TableError::TableDoesNotExist(_)) => 0,
+            Err(error) => return Err(Error::other(error)),
+        };
+        let chunks = tx.open_table(CHUNKS).map_err(Error::other)?;
+        let objects = tx.open_table(OBJECTS).map_err(Error::other)?;
+        let count = objects.len().map_err(Error::other)?;
+        let segment_len = self.payload.len();
+        if actions != 0
+            || action_usage(&usage)? != (0, 0)
+            || usage.len().map_err(Error::other)?
+                != 1 + u64::from(usage.get(1).map_err(Error::other)?.is_some())
+            || parts != owners.parts
+            || parts > MAX_ROWS.min(self.max_parts)
+            || count > parts.min(self.max_objects)
+            || chunks.len().map_err(Error::other)? != owners.refs.len() as u64
+            || end != owners.refs.last_key_value().map_or(0, |(&stop, _)| stop)
+            || end > segment_len
+            || segment_len > self.max_bytes
+        {
+            return Err(corrupt());
+        }
+
+        // Do not authorize a truncate from the cached end and table count
+        // alone. Even a same-count row change can redirect a live chunk.
+        let mut indexed = 0u64;
+        for row in chunks.iter().map_err(Error::other)? {
+            let (key, extent) = row.map_err(Error::other)?;
+            let (offset, len) = extent.value();
+            let stop = offset.checked_add(u64::from(len)).ok_or_else(corrupt)?;
+            owners
+                .refs
+                .get(&stop)
+                .ok_or_else(corrupt)?
+                .check(*key.value(), len)?;
+            indexed += u64::from(len);
+        }
+        if self.indexed_bytes != Some(indexed) || indexed > end {
+            return Err(corrupt());
+        }
+        drop((objects, chunks, usage, tx));
         self.payload.discard_unpublished_tail(end)
     }
 
@@ -702,3 +773,7 @@ impl Store {
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/tracked_trim.rs"]
+mod tracked_trim;
