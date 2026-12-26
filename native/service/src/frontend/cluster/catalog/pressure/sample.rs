@@ -1,4 +1,4 @@
-//! Sample one bounded prefix at the pressure tick's catalog cut.
+//! Sample one bounded window at the pressure tick's catalog cut.
 use super::{Candidate, Catalog, Snapshot, record};
 use crate::frontend::cluster::catalog::{
     client::{Collection, Page},
@@ -6,17 +6,22 @@ use crate::frontend::cluster::catalog::{
 };
 use tonic::Status;
 
+#[cfg(test)]
+mod rotation;
+
 const ROW_LIMIT: usize = 16;
 const VALUE_BUDGET: usize = 4 << 20;
 
 pub(super) async fn choose(
     catalog: &Catalog,
     snapshot: &Snapshot,
+    after: &mut Option<Vec<u8>>,
 ) -> Result<(Candidate, usize), Status> {
     sample(
         snapshot.usage,
         snapshot.epoch.origin,
         snapshot.revision,
+        after,
         async |cursor| {
             catalog
                 .client
@@ -37,21 +42,40 @@ async fn sample(
     mut remaining: record::Usage,
     origin: i64,
     usage_revision: i64,
+    after: &mut Option<Vec<u8>>,
     mut page: impl AsyncFnMut(Option<&[u8]>) -> Result<(Vec<Entry>, u64), Status>,
 ) -> Result<(Candidate, usize), Status> {
-    let mut after = None::<Vec<u8>>;
+    // Probe the first row to check the full cardinality at this cut. A
+    // previous key can have been deleted. Never trust a count from a prior
+    // tick, or let a hot prefix starve the rest of the action index.
+    let (first, total) = page(None).await?;
+    if total != remaining.actions {
+        return Err(count_mismatch());
+    }
+    let [first]: [Entry; 1] = first.try_into().map_err(|_| count_mismatch())?;
     let mut best = None::<Candidate>;
     let mut sampled = 0;
     let mut value_bytes = 0;
-
-    // The full historical suffix count must match the sealed cut on every
-    // read. One value at a time makes the byte overshoot at most one record.
-    while remaining.actions != 0 && sampled < ROW_LIMIT && value_bytes < VALUE_BUDGET {
-        let (rows, count) = page(after.as_deref()).await?;
-        if count != remaining.actions {
+    let mut row = first;
+    let mut suffix = total;
+    if let Some(cursor) = after.as_deref().filter(|c| *c >= row.key.as_slice()) {
+        let (rows, count) = page(Some(cursor)).await?;
+        if cursor == row.key && count != total - 1 {
             return Err(count_mismatch());
         }
-        let [row]: [Entry; 1] = rows.try_into().map_err(|_| count_mismatch())?;
+        match rows.len() {
+            0 if count == 0 => {} // Wrap after the last surviving key.
+            1 if count > 0 && count < total => {
+                let skipped = candidate(&row, origin, usage_revision)?;
+                remaining = remaining.retire_action(skipped.charged)?;
+                value_bytes += row.value.len();
+                row = rows.into_iter().next().unwrap();
+                suffix = count;
+            }
+            _ => return Err(count_mismatch()),
+        }
+    }
+    loop {
         let next = candidate(&row, origin, usage_revision)?;
         // The unsampled suffix must still be able to account for its share
         // of the charge. An exhausted suffix must leave exactly zero bytes.
@@ -63,7 +87,17 @@ async fn sample(
         }
         sampled += 1;
         value_bytes += row.value.len();
-        after = Some(row.key);
+        suffix = suffix.checked_sub(1).ok_or_else(count_mismatch)?;
+        if suffix == 0 || sampled == ROW_LIMIT || value_bytes >= VALUE_BUDGET {
+            *after = Some(row.key);
+            break;
+        }
+        let (rows, count) = page(Some(&row.key)).await?;
+        if count != suffix {
+            return Err(count_mismatch());
+        }
+        let [next]: [Entry; 1] = rows.try_into().map_err(|_| count_mismatch())?;
+        row = next;
     }
     best.map(|row| (row, sampled)).ok_or_else(count_mismatch)
 }
@@ -129,7 +163,7 @@ mod tests {
         let last = entries.back().unwrap().key.clone();
         entries.push_back(entry(17, 1, 8, &[]));
         let mut prior = None;
-        let (best, count) = sample(usage(17, 0), 2, 15, async |cursor| {
+        let (best, count) = sample(usage(17, 0), 2, 15, &mut None, async |cursor| {
             assert_eq!(cursor, prior.as_deref());
             let count = entries.len() as u64;
             let row = entries.pop_front().unwrap();
@@ -162,14 +196,15 @@ mod tests {
             .encode_to_vec();
             assert_eq!(payload.len(), bytes);
             let mut count = 0;
-            let (best, sampled) = sample(usage(6, 6 * bytes as u64), 2, 20, async |_| {
-                let row = entry(count as u8, 1, 3 + count, &payload);
-                let remaining = 6 - count as u64;
-                count += 1;
-                Ok((vec![row], remaining))
-            })
-            .await
-            .unwrap();
+            let (best, sampled) =
+                sample(usage(6, 6 * bytes as u64), 2, 20, &mut None, async |_| {
+                    let row = entry(count as u8, 1, 3 + count, &payload);
+                    let remaining = 6 - count as u64;
+                    count += 1;
+                    Ok((vec![row], remaining))
+                })
+                .await
+                .unwrap();
             assert_eq!((count as usize, sampled), (expected, expected));
             assert_eq!((best.revision, best.charged), (3, bytes as u64));
         }
@@ -178,7 +213,7 @@ mod tests {
     #[tokio::test]
     async fn missing_suffix_or_contradictory_total_cannot_return_a_candidate() {
         let mut remaining = 2;
-        let result = sample(usage(2, 0), 2, 20, async |_| {
+        let result = sample(usage(2, 0), 2, 20, &mut None, async |_| {
             let row = entry(3 - remaining, 1, 5, &[]);
             let count = u64::from(remaining);
             remaining -= 1;
@@ -188,7 +223,10 @@ mod tests {
         assert_eq!(result.err().unwrap().code(), Code::DataLoss);
 
         for (row, bytes) in [(entry(1, 1, 5, &[]), 1), (entry(1, 1, 5, b"\x20\x07"), 0)] {
-            let result = sample(usage(1, bytes), 2, 20, async |_| Ok((vec![row.clone()], 1))).await;
+            let result = sample(usage(1, bytes), 2, 20, &mut None, async |_| {
+                Ok((vec![row.clone()], 1))
+            })
+            .await;
             assert_eq!(result.err().unwrap().code(), Code::DataLoss);
         }
     }

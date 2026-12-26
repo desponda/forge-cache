@@ -112,6 +112,7 @@ pub(super) async fn tick(
     generation: u64,
     revision: i64,
     draining: bool,
+    cursor: &mut Option<Vec<u8>>,
 ) -> Result<(Value, bool), Status> {
     let snapshot = catalog.snapshot(&[]).await?;
     active(catalog, &snapshot, generation, revision)?;
@@ -126,7 +127,9 @@ pub(super) async fn tick(
     if !needs_space(usage, mode == "watch" && draining) {
         return Ok((report, false));
     }
-    let (row, sampled) = sample::choose(catalog, &snapshot).await?;
+    let mut start = None;
+    let after = if mode == "watch" { cursor } else { &mut start };
+    let (row, sampled) = sample::choose(catalog, &snapshot, after).await?;
     let after = usage.retire_action(row.charged)?;
     report["sampled"] = json!(sampled);
     report["candidate"] = json!({
@@ -158,10 +161,13 @@ pub(crate) async fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let catalog =
         tokio::time::timeout(DEADLINE, growth::open(file, Role::ActionPressure)).await??;
     let mut draining = false;
+    // The position is only a sampling hint. No revision, victim, charge
+    // or authority to mutate the next cut crosses this boundary.
+    let mut cursor = None;
     loop {
         let (report, next) = tokio::time::timeout(
             DEADLINE,
-            tick(&catalog, mode, generation, revision, draining),
+            tick(&catalog, mode, generation, revision, draining, &mut cursor),
         )
         .await
         .map_err(|_| "action pressure timed out, inspect fresh inventory before continuing")??;

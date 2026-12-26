@@ -391,6 +391,29 @@ They do not establish a sustained eviction rate, durability under power
 loss or latency on independent hosts. Test the separate
 [64 MiB action byte limit](#shared-catalog-at-the-action-limit) as well.
 
+### Shared large action pressure
+
+On Linux, point the tests at the pinned etcd binaries and an empty disposable
+temporary directory with at least 1 GiB free. Run them serially. Each starts
+its own three voters. See the [operator guide](LARGE_ACTION_PRESSURE.md)
+for the scope of retirement and the protected download check.
+
+```sh
+export FORGE_TEST_ETCD=/absolute/path/to/etcd
+export FORGE_TEST_ETCDCTL=/absolute/path/to/etcdctl
+export FORGE_TEST_ACTION_PRESSURE_COUNT=1
+cargo test --offline --locked -j 1 --manifest-path native/service/Cargo.toml \
+  --bin forge-service pressure_watch_drains_count_quota_to_low_water -- --ignored --test-threads=1
+cargo test --offline --locked -j 1 --manifest-path native/service/Cargo.toml \
+  --test quorum_pool large_action_byte_pressure -- --ignored --test-threads=1
+```
+
+The count test runs the worker steps without pacing, with a 300-second
+deadline. It fills 16,384 rows and checks the survivors and exact charge at
+13,107. The byte test fills the independent 64 MiB budget, interrupts a
+running watcher, reconciles the removed rows, and checks that an outstanding
+download still returns the original bytes. Neither test measures disk reclamation.
+
 ### Receipt pressure and owner reuse
 
 Use the disposable Linux scratch directory and three-voter prerequisites

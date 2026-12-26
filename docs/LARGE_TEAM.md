@@ -7,6 +7,10 @@ domain. Use matching binaries. This profile has its own bootstrap and
 large-owner volumes; never convert or reuse a standard catalog or owners.
 The [large-object guide](LARGE_CLUSTER.md) defines the 128 MiB file,
 192 MiB distinct action closure, 64 MiB combined log and Tree limits.
+For action-row or encoded-action-byte pressure, use the separate
+[shared-large action-pressure procedure](LARGE_ACTION_PRESSURE.md); coordinate
+one operator at a time. It retires action rows only, never CAS receipts or
+owner payloads, and has no measured performance result yet.
 
 ## Start a fresh roster
 

@@ -49,6 +49,14 @@ initialization and serving examples for the shared large-file profile.
   workers are ready. A surviving worker accepts new connections on that
   address during replacement. RPCs on a failed worker can fail, and the
   supervisor never replays writes.
+- `quorum-action-pressure preview CONFIG GENERATION PLACEMENT_REVISION`,
+  `quorum-action-pressure once CONFIG GENERATION PLACEMENT_REVISION` and
+  `quorum-action-pressure watch CONFIG GENERATION PLACEMENT_REVISION`
+  require `FORGE_MIRROR_ACKS=2` and an active shared large catalog. Pass the
+  original bootstrap file and the exact generation and placement revision
+  from `quorum-status`. Preview reads action quota usage without writing.
+  See the [action pressure procedure](LARGE_ACTION_PRESSURE.md) before
+  retiring action rows.
 
 `CONFIG` names a regular file in an existing directory. Initialization
 commits or verifies the catalog configuration before creating and syncing
@@ -622,7 +630,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
 
 ```json native-config-inventory
 {
-  "usageCommands": ["team-copy capture SOURCE NEW_COPY", "team-copy verify SOURCE EXPECTED", "team-copy restore SOURCE EXPECTED NEW_ROOT", "local-cluster", "quorum-init", "quorum-init-large", "quorum-router", "quorum-pool CONFIG PORT", "quorum-status", "quorum-health", "quorum-capacity", "quorum-summary CONFIG", "quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN", "quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION", "quorum-reclaim preview/apply CONFIG GENERATION SOURCE_PORT SOURCE_PIN MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIR", "quorum-inventory", "quorum-retire-action", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "prepare-member", "replacement-preflight", "replace-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
+  "usageCommands": ["team-copy capture SOURCE NEW_COPY", "team-copy verify SOURCE EXPECTED", "team-copy restore SOURCE EXPECTED NEW_ROOT", "local-cluster", "quorum-init", "quorum-init-large", "quorum-router", "quorum-pool CONFIG PORT", "quorum-status", "quorum-health", "quorum-capacity", "quorum-summary CONFIG", "quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN", "quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION", "quorum-reclaim preview/apply CONFIG GENERATION SOURCE_PORT SOURCE_PIN MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIR", "quorum-inventory", "quorum-retire-action", "quorum-action-pressure preview/once/watch CONFIG GENERATION PLACEMENT_REVISION", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "prepare-member", "replacement-preflight", "replace-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
   "variables": [
     { "name": "FORGE_MAX_BYTES", "role": "owner and cluster router local stores", "default": "1073741824 bytes", "accepted": "unsigned byte count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_OBJECTS", "role": "owner and cluster router local stores", "default": "65536", "accepted": "unsigned count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },

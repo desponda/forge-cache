@@ -10,7 +10,9 @@ use crate::frontend::cluster::catalog::{
 };
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     env, fs,
+    ops::Bound::{Excluded, Unbounded},
     os::unix::fs::DirBuilderExt as _,
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -24,6 +26,7 @@ const LOW: u64 = 8 * COUNT / 10;
 const GENERATION: u64 = 1;
 const BATCH: u64 = 64;
 const KEY_SIZE: u64 = 19;
+const SAMPLE_ROWS: usize = 16;
 
 struct Voters {
     root: PathBuf,
@@ -199,6 +202,41 @@ async fn seed(catalog: &Catalog, data: &[u8]) -> Vec<i64> {
     revisions
 }
 
+struct Sample {
+    chosen: (u64, i64),
+    last: u64,
+    len: usize,
+    at_end: bool,
+    wrapped: bool,
+}
+
+fn sample(rows: &BTreeMap<u64, i64>, after: Option<u64>) -> Sample {
+    // Each key has the same prefix and size. The big-endian index order
+    // therefore agrees with raw-key order without using the cursor codec.
+    let mut suffix = match after {
+        Some(index) => rows.range((Excluded(index), Unbounded)),
+        None => rows.range(..),
+    }
+    .peekable();
+    let wrapped = suffix.peek().is_none();
+    if wrapped {
+        suffix = rows.range(..).peekable();
+    }
+    let page: Vec<_> = suffix.by_ref().take(SAMPLE_ROWS).collect();
+    let (chosen, revision) = page
+        .iter()
+        .map(|&(&index, &revision)| (index, revision))
+        .min_by_key(|&(index, revision)| (revision, index))
+        .expect("a nonempty pressure catalog");
+    Sample {
+        chosen: (chosen, revision),
+        last: *page.last().unwrap().0,
+        len: page.len(),
+        at_end: suffix.next().is_none(),
+        wrapped,
+    }
+}
+
 fn number(value: &Value) -> u64 {
     value
         .as_u64()
@@ -210,7 +248,7 @@ fn check_tick(
     report: &Value,
     (mode, decision, placement): (&str, &str, i64),
     (count, charged): (u64, u64),
-    candidate: Option<(u64, i64)>,
+    candidate: Option<&Sample>,
 ) {
     assert_eq!(report["schema"], "forge-action-pressure-v1");
     assert_eq!(report["mode"], mode);
@@ -221,8 +259,9 @@ fn check_tick(
     assert_eq!(number(&report["actions"]), count);
     assert_eq!(number(&report["action_bytes"]), count * charged);
     let row = &report["candidate"];
-    if let Some((index, revision)) = candidate {
-        assert_eq!(number(&report["sampled"]), 16);
+    if let Some(candidate) = candidate {
+        let (index, revision) = candidate.chosen;
+        assert_eq!(number(&report["sampled"]), candidate.len as u64);
         assert_eq!(
             row["sha256"],
             format!("{:x}", sha2::digest::Output::<Sha256>::from(digest(index))),
@@ -306,16 +345,21 @@ async fn exercise() {
             .await
             .unwrap()
     );
-    let usage_revision = catalog.snapshot(&[]).await.unwrap().revision;
-    let preview = tick(&catalog, "preview", GENERATION, placement, false)
+    let mut usage_revision = catalog.snapshot(&[]).await.unwrap().revision;
+    let mut rows: BTreeMap<_, _> = (0..COUNT)
+        .map(|index| (index, revisions[(index / BATCH) as usize]))
+        .collect();
+    rows.insert(0, usage_revision);
+    let head = sample(&rows, None);
+    assert_eq!(head.chosen, (1, revisions[0]));
+    let (preview, _) = tick(&catalog, "preview", GENERATION, placement, false, &mut None)
         .await
-        .unwrap()
-        .0;
+        .unwrap();
     check_tick(
         &preview,
         ("preview", "candidate", placement),
         (COUNT, charged),
-        Some((1, revisions[0])),
+        Some(&head),
     );
     assert_eq!(number(&preview["usage_revision"]), usage_revision as u64);
     assert_eq!(
@@ -323,69 +367,134 @@ async fn exercise() {
         usage_revision,
     );
 
-    // Every watch tick retires exactly the selected row and reports the
-    // pre-debit count. Run the worker directly without the CLI sleep.
+    // Drive the worker directly without the CLI sleep. Only this local
+    // watch cursor is reused. Each report describes the pre-debit cut.
     let mut draining = false;
-    for count in (LOW + 1..=COUNT).rev() {
-        let index = COUNT - count + 1;
-        let candidate = Some((index, revisions[(index / BATCH) as usize]));
+    let mut cursor = None;
+    let mut after = None;
+    let mut prior_end = None;
+    let mut wrapped_full = false;
+    let mut wrapped_short = false;
+    while rows.len() as u64 > LOW {
+        let count = rows.len() as u64;
+        let expected = sample(&rows, after);
+        assert_eq!(expected.wrapped, prior_end.is_some());
+        if let Some(last_len) = prior_end {
+            wrapped_full |= last_len == SAMPLE_ROWS;
+            wrapped_short |= last_len < SAMPLE_ROWS;
+        }
+
         if count == HIGH {
-            let (high, _) = tick(&catalog, "preview", GENERATION, placement, false)
+            let (high, _) = tick(&catalog, "preview", GENERATION, placement, false, &mut None)
                 .await
                 .unwrap();
             check_tick(
                 &high,
                 ("preview", "candidate", placement),
                 (HIGH, charged),
-                candidate,
+                Some(&sample(&rows, None)),
             );
+            assert_eq!(number(&high["usage_revision"]), usage_revision as u64);
         }
-        let (report, next) = tick(&catalog, "watch", GENERATION, placement, draining)
-            .await
-            .unwrap();
+        let (report, next) = tick(
+            &catalog,
+            "watch",
+            GENERATION,
+            placement,
+            draining,
+            &mut cursor,
+        )
+        .await
+        .unwrap();
         check_tick(
             &report,
             ("watch", "retired", placement),
             (count, charged),
-            candidate,
+            Some(&expected),
         );
-        if count > LOW + 1 {
-            assert!(next);
+        assert_eq!(number(&report["usage_revision"]), usage_revision as u64);
+        if !expected.at_end {
+            let last_sampled = record::action_key(digest(expected.last), KEY_SIZE);
+            assert_eq!(cursor.as_deref(), Some(last_sampled.as_slice()));
         }
+        assert_eq!(rows.remove(&expected.chosen.0), Some(expected.chosen.1));
+        after = Some(expected.last);
+        prior_end = expected.at_end.then_some(expected.len);
+        usage_revision += 1;
         draining = next;
-        if count == HIGH {
-            // With no carried drain state, the restarted worker samples a
-            // count just below HIGH, declines to write and remains idle.
-            let restarted = Catalog::new(&catalog.base).unwrap();
-            exact_count(&restarted, placement, HIGH - 1, charged).await;
-            let (idle, next) = tick(&restarted, "watch", GENERATION, placement, false)
+        if count > LOW + 1 {
+            assert!(draining);
+        }
+
+        if count == COUNT {
+            // Interleave a single legitimate retirement in the already
+            // visited head. This leaves the first sweep exactly aligned
+            // and makes a later pass finish with a short suffix.
+            let once = sample(&rows, None);
+            let (report, next) = tick(&catalog, "once", GENERATION, placement, false, &mut None)
                 .await
                 .unwrap();
+            check_tick(
+                &report,
+                ("once", "retired", placement),
+                (COUNT - 1, charged),
+                Some(&once),
+            );
+            assert_eq!(number(&report["usage_revision"]), usage_revision as u64);
+            assert!(!next);
+            assert_eq!(rows.remove(&once.chosen.0), Some(once.chosen.1));
+            usage_revision += 1;
+        }
+
+        if count == HIGH {
+            let restarted = Catalog::new(&catalog.base).unwrap();
+            exact_count(&restarted, placement, HIGH - 1, charged).await;
+            let mut restarted_cursor = None;
+            let (idle, next) = tick(
+                &restarted,
+                "watch",
+                GENERATION,
+                placement,
+                false,
+                &mut restarted_cursor,
+            )
+            .await
+            .unwrap();
             check_tick(
                 &idle,
                 ("watch", "idle", placement),
                 (HIGH - 1, charged),
                 None,
             );
+            assert_eq!(number(&idle["usage_revision"]), usage_revision as u64);
             assert!(!next);
+            assert!(restarted_cursor.is_none());
             exact_count(&restarted, placement, HIGH - 1, charged).await;
         }
     }
+    assert!(
+        wrapped_full && wrapped_short,
+        "must exercise both tail lengths"
+    );
     let cold = Catalog::new(&catalog.base).unwrap();
     exact_count(&cold, placement, LOW, charged).await;
-    let (idle, next) = tick(&cold, "watch", GENERATION, placement, draining)
+    let prior_cursor = cursor.clone();
+    let (idle, next) = tick(&cold, "watch", GENERATION, placement, draining, &mut cursor)
         .await
         .unwrap();
     check_tick(&idle, ("watch", "idle", placement), (LOW, charged), None);
+    assert_eq!(number(&idle["usage_revision"]), usage_revision as u64);
     assert!(!next);
+    assert_eq!(cursor, prior_cursor);
     exact_count(&cold, placement, LOW, charged).await;
     assert_eq!(cold.action(digest(0), KEY_SIZE).await.unwrap(), fresh);
     assert_eq!(
         cold.action(digest(1), KEY_SIZE).await.unwrap_err().code(),
         Code::NotFound
     );
+    let surviving_index = *rows.range((Excluded(0), Unbounded)).next().unwrap().0;
     assert_eq!(
-        cold.action(digest(COUNT - LOW + 1), KEY_SIZE)
+        cold.action(digest(surviving_index), KEY_SIZE)
             .await
             .unwrap(),
         data,

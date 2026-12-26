@@ -15,6 +15,7 @@ mod group_quota;
 mod large_actions;
 mod large_proof_race;
 mod pressure_count;
+mod pressure_fences;
 mod protected_lookup;
 mod protected_retire;
 mod rebuild_fence;

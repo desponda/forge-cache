@@ -6,7 +6,8 @@ quotas for action rows and encoded action bytes. It does not reclaim CAS
 receipts, payload files, owner disk space, or repair tickets. See [capacity
 next steps](QUORUM_CAPACITY.md#choose-a-supported-next-step) for those.
 It changes no defaults or generic retirement, turnover, or sweep commands.
-Use with the matching implementation and acceptance checks; results are pending.
+Run the [two Linux acceptance checks](VERIFICATION.md#shared-large-action-pressure)
+before evaluating the worker with your own traffic.
 
 ## Check the active cut
 
@@ -26,13 +27,20 @@ env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
 `forge-action-pressure-v1`, mode, decision, generation, placement/usage
 revisions, `actions`, `action_bytes`, `sampled`, and a nullable candidate
 (SHA-256, size, row `mod_revision`, `charged_bytes`). Counts are from the cut
-**before** retirement. The bounded scan examines at most 16 active rows and
-4 MiB plus one value; it selects the lowest `mod_revision`, then key, within
-those rows. This is not a global oldest-row guarantee.
+**before** retirement. The worker considers up to 16 rows in key order
+and chooses the oldest modification revision, breaking ties by key. That
+revision measures when the action was written. A popular action can be
+retired. Reads never write recency information.
+
+Each observation checks the full row count against sealed usage. The worker
+reads at most one record per request. It stops at 4 MiB of sealed values
+with at most one record of overshoot. A rotating scan may need one extra
+row to check the count and one empty suffix probe at wrap. The first row
+counts against the byte budget even when outside the candidate window.
 
 The trigger is 90% or more of either the 16,384-row or 64 MiB action-byte
-limit. `preview` never writes. Review candidate identity and charged bytes;
-referenced file receipts are not thereby unused or reclaimable.
+limit. Review the candidate identity and charge. A preview reserves
+nothing. A subsequent command makes its own decision at a fresh cut.
 
 ## Choose one-shot or supervised draining
 
@@ -47,21 +55,30 @@ env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
 
 For controlled repeated reclamation, run one `watch` process under a separate
 operator-managed supervisor, with its JSON lines captured. Do not put it in a
-router request path or run overlapping watchers. A tick is no faster than one
-per second; it retires at most one action per tick and exits after **both**
-action usage dimensions are at or below 80% of their limits.
+router request path or run overlapping watchers. It waits a second between
+ticks and retires at most one action per tick. Once triggered, draining
+stops when **both** usage dimensions reach 80% or less. The process keeps
+polling until stopped. A restart forgets the drain and waits for 90% again.
+
+Only `watch` remembers where its last sample ended. It advances past the
+last examined key, even when another writer wins the compare. It wraps to
+the beginning after reaching the end. This prevents a hot, frequently
+republished prefix from monopolizing every sample. The cursor never
+authorizes a deletion. Each attempt requires the same placement, usage
+revision and action revision it observed on that tick.
 
 ```sh
 env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
   "$FORGE" quorum-action-pressure watch "$CONFIG" "$GENERATION" "$PLACEMENT_REVISION"
 ```
 
-Each `watch` line reports pre-retirement counts. `idle` means no action was
-deleted in that tick; `candidate` identifies a proposed row; `retired`
-records a completed deletion; `conflict` means a fence or concurrent change
-prevented the operation. Stop on `conflict`, command failure, or uncertain
-completion. Do not rerun `once` blindly. Recheck status, then make a fresh
-preview at the current generation and CONFIG revision.
+An `idle` line records no mutation. A preview can return `candidate`.
+A `retired` line confirms the deletion. A `conflict` means the compare
+failed without a change by this attempt. On conflict, `once` exits with
+an error and `watch` samples again on a later tick. A timeout, transport
+error or changed placement ends the worker. If output is interrupted,
+the last attempt might already have committed. Inspect fresh inventory
+before deciding what to do next.
 
 ## Verify the outcome
 
@@ -78,12 +95,11 @@ env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
 Follow `next_cursor` until the old `(sha256, size, mod_revision)` is absent.
 If the same action appears with a newer `mod_revision`, treat it as a new
 row and stop for a fresh decision. In a quiescent catalog, compare the new
-preview with the pre-retirement line: action count should fall by one and
-`action_bytes` by the candidate's `charged_bytes`. Concurrent publications
-can change those totals; preserve the usage and placement revisions and do
-not claim the difference as this deletion alone.
+preview with the pre-retirement line. Expect the row count to fall by one
+and `action_bytes` by the candidate's `charged_bytes`. With concurrent
+publications, preserve the usage and placement revisions. The difference
+in totals can include other writers.
 
-Deleting an action makes future lookups miss until it is published again; a
-build may have to execute locally. Its CAS receipts and owner data remain.
-This is not a disk-pressure remedy, receipt cleanup mechanism, or promise
-that output bytes can be reclaimed.
+A later lookup can miss until the action is republished, so the build may
+have to run it again. A client holding the earlier result can still request
+its files. This operation leaves their receipts and owner data in place.

@@ -11,10 +11,10 @@ use serde_json::Value;
 use std::{net::SocketAddrV4, path::Path, process::Command, time::Duration};
 use tonic::{Code, Request, Status, transport::Channel};
 
-#[allow(dead_code)]
-#[path = "retire_action/ledger.rs"]
-mod ledger;
-use ledger::Ledger;
+use crate::retire_action::ledger::Ledger;
+
+#[path = "large_action_pressure/watch.rs"]
+mod watch;
 
 const MIB: usize = 1 << 20;
 const LIMIT: usize = 64;
@@ -361,7 +361,8 @@ async fn exercise() -> Result<()> {
     let cold_a = connect(address_a).await?;
     let cold_b = connect(address_b).await?;
     rpc::expect_code(get(&cold_a, &keys[1]).await, Code::NotFound)?;
-    assert!(get(&cold_a, &keys[0]).await? == survivor);
+    let held_for_watch = get(&cold_a, &keys[0]).await?;
+    assert!(held_for_watch == survivor);
     let cold = get(&cold_b, &fresh).await?;
     assert!(cold == replacement);
     download_held(address_b, cold, &path).await?;
@@ -371,6 +372,18 @@ async fn exercise() -> Result<()> {
     assert_eq!(ledger.usage(), [1, LIMIT as u64, (LIMIT * MIB) as u64]);
     assert_eq!(ledger.receipts(), receipts);
     assert_eq!(fs::read(&config)?, bootstrap);
+
+    watch::exercise(
+        &root,
+        &config,
+        revision,
+        &ledger,
+        &keys,
+        address_b,
+        (held_for_watch, &path),
+    )
+    .await?;
+
     assert!(first.terminate(START)?.status.success());
     assert!(second.terminate(START)?.status.success());
     for mut owner in owners {
