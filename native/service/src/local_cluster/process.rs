@@ -29,19 +29,19 @@ const STDERR_READS: usize = 4;
 
 // Nonblocking mode belongs to the open file description. A redirected
 // output can share it with the caller, so restore it even on cancellation.
-pub(super) struct Nonblocking<F: AsFd> {
+pub(crate) struct Nonblocking<F: AsFd> {
     output: F,
     original: OFlags,
 }
 
 impl<F: AsFd> Nonblocking<F> {
-    pub(super) fn new(output: F) -> io::Result<Self> {
+    pub(crate) fn new(output: F) -> io::Result<Self> {
         let original = fcntl_getfl(&output)?;
         fcntl_setfl(&output, original | OFlags::NONBLOCK)?;
         Ok(Self { output, original })
     }
 
-    pub(super) fn write(&self, data: &[u8]) -> rustix::io::Result<usize> {
+    pub(crate) fn write(&self, data: &[u8]) -> rustix::io::Result<usize> {
         rustix::io::write(&self.output, data)
     }
 }
@@ -52,20 +52,20 @@ impl<F: AsFd> Drop for Nonblocking<F> {
     }
 }
 
-pub(super) struct Signals {
+pub(crate) struct Signals {
     terminate: unix::Signal,
     interrupt: unix::Signal,
 }
 
 impl Signals {
-    pub(super) fn install() -> io::Result<Self> {
+    pub(crate) fn install() -> io::Result<Self> {
         Ok(Self {
             terminate: unix::signal(SignalKind::terminate())?,
             interrupt: unix::signal(SignalKind::interrupt())?,
         })
     }
 
-    pub(super) async fn wait(&mut self) {
+    pub(crate) async fn wait(&mut self) {
         tokio::select! {
             _ = self.terminate.recv() => {}
             _ = self.interrupt.recv() => {}

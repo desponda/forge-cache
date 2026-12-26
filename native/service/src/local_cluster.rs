@@ -2,7 +2,8 @@
 mod process;
 mod recovery;
 
-use process::{ChildRole, Group, Signals};
+use process::{ChildRole, Group};
+pub(crate) use process::{Nonblocking, Signals};
 use rustix::{
     fs::{Mode, OFlags, open},
     process::{Pid, Signal, getppid, set_parent_process_death_signal},
