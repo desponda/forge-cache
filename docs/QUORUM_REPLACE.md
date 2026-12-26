@@ -348,6 +348,15 @@ surviving bytes to fill missing copies. Record the completion line
 The replacement does not change the two-acknowledgement policy or the
 three-copy action publication requirement.
 
+The replacement has two large upload slots. Both can be occupied by
+automatic repairs of the same file. If staging is busy for a file over
+16 MiB, the worker checks the selected owner again after 100, 200, 400,
+800, 1600 and 3200 ms, stopping at the first verified copy or read error.
+Only a missing file permits another check. The checks share the original
+eight-second readback budget. No extra upload is sent. If the file stays
+missing or the budget expires, inspect the owner's load and follow the
+resume procedure below. Leave the selected volume in place.
+
 After an interruption, stop and reap the previous coordinator and
 [reread status](#resume-an-interrupted-rebuild). If the candidate went
 down, restart the **same volume** at the same port with both large flags
