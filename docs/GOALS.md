@@ -21,10 +21,11 @@ affected objects on the returned volume after every repair. The
 runs slowed down. Repeat against independent disks with a growing
 catalog and real build traffic before sizing a deployment.
 
-The [small dependency check](VERIFICATION.md#small-action-dependency-verification)
-should reduce owner RPCs for wide file-only hits. Compare the same first
-and repeated hits across fresh catalogs, and check interference from
-concurrent ordinary CAS traffic before drawing a latency conclusion.
+The [small dependency trial](VERIFICATION.md#small-action-dependency-verification)
+verified 22 distinct files with three owner calls per action hit. The
+control used 22 calls. On one Linux guest the medians fell from
+2.25–2.30 ms to 1.05–1.18 ms. Both paths verified all 90,112 bytes.
+Measure competing CAS traffic before adopting that latency for planning.
 
 The [large-file launcher](FIRST_BUILD.md#cache-a-project-with-large-file-outputs)
 served a Bazel action with a 128 MiB file and a 31-byte companion after
@@ -60,7 +61,10 @@ also covers replacement of an original or appended slot. The Linux
 loopback tests interrupted a rebuild, resumed it under a new claim and
 rejected the original disk after replacing its identity. One process died
 after an action hit. Both delayed downloads completed with that volume
-offline and the catalog stayed unchanged through those reads. A separate
+offline and the catalog stayed unchanged through those reads.
+[Concurrent repair trials](VERIFICATION.md#recover-a-large-owner-volume)
+also cover a rebuild arriving while both large upload slots are busy.
+A separate
 [guest disk replacement](../test/guest/quorum-growth/vm/dual/large/README.md#replace-a-missing-disk-after-cold-restart)
 verified nine surviving copies before enrollment and all twelve after
 rebuild. The outage began with the original guest shut down. Next run the
@@ -342,6 +346,10 @@ SIGTERM initiates bounded gRPC draining. Next verify actual image startup and po
 [Workload measurements](CLUSTER_LOAD.md) expose cold-scan pollution. Test [second-hit admission](RAM_ADMISSION.md) with larger working sets and persistent media. The [weighted Bazel growth replay](BAZEL_GROWTH.md) observes the two repaired CAS entries after the owner restarts. Full payload verification directly on the returning owner requires a separate check.
 
 The [stall fixture](VERIFICATION.md#stalled-owner) exercises a connected but paused owner. Measure the initial five-second timeout and repair queue growth under sustained degraded traffic before shortening deadlines.
+
+Qualify the [shared-large sealed upload cutoff](VERIFICATION.md#check-a-silent-owner-during-sealed-upload)
+and exact pinned recovery. Measure foreground tail latency and repair
+age under sustained traffic with one delayed owner.
 
 [Live reconciliation](RECONCILE.md) covers inventory gaps left by failed uploads. Next measure repair cost and latency under sustained writes and slow owners.
 

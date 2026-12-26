@@ -34,6 +34,36 @@ include setup, readbacks and warm calls. Compare the separate timed width
 samples and record faults or incomplete runs. Test ordinary CAS pressure
 separately to check for shared unary capacity contention.
 
+Use the [four-arm fixture](../test/guest/action-lookup/README.md) for a
+fixed 22-file comparison. In one run, control `c63c5ce0` and candidate
+`14e61f17` ran with the same candidate driver on one Linux ARM64 guest,
+four vCPUs, 4 GiB RAM, six owners and three local voters. The routers
+used the two-ack policy with no RAM cache or in-place verification.
+Each row shows the first lookup after publication, then percentiles over
+32 serial lookups after four warm-ups. All times are in milliseconds.
+
+| Arm in run order | First | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Control 1 | 2.695 | 2.302 | 2.511 | 2.533 |
+| Batched 2 | 1.208 | 1.176 | 1.586 | 1.648 |
+| Batched 3 | 1.288 | 1.047 | 1.150 | 1.401 |
+| Control 4 | 2.874 | 2.252 | 2.710 | 2.935 |
+
+Both groups returned exact bytes. With 17 files on one group and five
+on the other, the owners received 22 stream requests per hit on control
+and three batch requests per hit on the candidate. Both verified
+90,112 logical bytes per hit. Stream bytes are derived from the known
+4,096-byte objects and origin counts. Device I/O, wire bytes and
+concurrent traffic were outside this run. The p99 is the largest sample.
+
+An earlier trial stopped during voter shutdown. The harness now allows
+ten seconds for cleanup outside the timed calls and rejects forced
+termination. Regression tests first reproduced four failures on the
+initial implementation. They check that an earlier miss cannot hide
+another item's corruption, a fallback miss cannot clear a prior
+integrity or availability error, and a rebuilding catalog keeps the
+streaming path. A successful verified retry may still complete the hit.
+
 ## Weighted cache-hit evidence
 
 Run the [paired Bazel log comparison](CACHE_DIAGNOSIS.md#weight-remote-hits-by-reference-execution-time)
@@ -516,6 +546,22 @@ for both an original and an appended owner. Confirm that each test runs
 and that it rejects the retired volume. The copy worker and the routers
 need distinct scratch directories. These are Linux loopback checks.
 
+Run the focused copy tests before the real-voter trial.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --bin forge-service rebuild_large::tests
+```
+
+Require a complete verified read after another worker fills the missing
+copy. Check that a permanent staging refusal, a different capacity error
+and a failed final status all stop the worker without a second upload. For a timing check,
+repeat the original-slot trial five times on each of two simultaneous
+Linux guests with separate stores. On one ARM64 host, three of five runs
+of the original worker on one guest failed with busy upload staging under
+competing load. With bounded readback both guests passed all five trials.
+This sample exercises the race and gives no fleet failure rate.
+
 The focused worker test uses six local owner stores and a test catalog.
 It holds 65 repair records for a mismatched owner across two scan pages.
 All 65 must remain pending, the retired disk must receive no writes and
@@ -524,6 +570,77 @@ the other group must complete its repair. Run from the repository root.
 ```sh
 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
   --bin forge-service wrong_pin_skips_next_page_before_pacing_and_healthy_group_retires
+```
+
+### Check a silent owner during sealed upload
+
+Run these focused tests from the repository root. The HTTP/2 fixture
+checks silence after handoff of request DATA to local transport. It also
+checks refusal on explicit wire deadlines, data-loss replies and missing
+terminal status after response headers. The publication test requires two
+exact acknowledgements and a repair obligation and refuses silence during
+a prepared placement.
+
+```sh
+cargo test --offline --locked --jobs 1 --manifest-path native/service/Cargo.toml \
+  --bin forge-service sealed_replay_omits_only_local_silence_before_response
+cargo test --offline --locked --jobs 1 --manifest-path native/service/Cargo.toml \
+  --bin forge-service shared_sealed_silence_requires_two_commits_and_the_active_route
+```
+
+On a checkout that includes the gated HTTP/2 regression, run the extra
+check below. The same explicit refusal blocks publication when delivered
+to the upload task in time and permits the one-owner omission when held
+below the decoder until the deadline. The two exact sibling
+acknowledgements are fixture inputs.
+
+```sh
+cargo test --offline --locked --jobs 1 --manifest-path native/service/Cargo.toml \
+  --bin forge-service observed_sealed_refusal_wins_and_undelivered_refusal_is_silent
+```
+
+Separately, run the real-voter recovery fixture on Linux. Set
+`FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` to trusted absolute binary
+paths. Use disposable scratch via `TMPDIR` with support for unnamed
+temporary files and at least 1 GiB free. This fixture stops two owners and
+requires refusal without a catalog change. It restores one owner, checks
+the degraded receipt through router restart, then strictly reopens the
+original missing owner and verifies three exact copies, repair ticket
+retirement and action publication.
+
+```sh
+FORGE_TEST_QUORUM_LARGE_LOSS=1 \
+  cargo test --offline --locked --jobs 1 --manifest-path native/service/Cargo.toml \
+  --test quorum_large_loss -- --ignored --exact large_receipt_survives_router_restart_and_repairs_original_owner
+```
+
+Run the connected-owner case with the same environment. Two routers
+share the same three real voters and pinned owners. The fixture drains
+the original request at a proxy and withholds its reply. Both routers
+can schedule repair. Hold **all** repair attempts until the two surviving
+copies, one exact ticket and the opposite-router read are verified.
+Holding only the first repair allowed the second router to finish before
+the negative status check in an earlier trial. Release the gate, then
+require exact bytes at the original pin and a successful action hit.
+The fixture exercises loss of the reply after the complete body. It
+does not qualify a network partition in the middle of an upload.
+
+```sh
+FORGE_TEST_QUORUM_LARGE_LOSS=1 \
+  cargo test --offline --locked --jobs 1 --manifest-path native/service/Cargo.toml \
+  --test quorum_large_loss -- --ignored --exact silent_owner::connected_silent_large_owner_gets_ticket_then_repairs_same_pin
+```
+
+Also check the download boundary in the shared large router. After all
+16 MiB + 37 payload bytes have reached scratch, cut the owner connection
+before the terminal status. The public call must remain pending through
+the cut and until fallback verification. An intact fallback returns the
+exact file and final status. Without one, the caller must see no bytes,
+and known corruption must win over a later outage.
+
+```sh
+cargo test --offline --locked --jobs 1 --manifest-path native/service/Cargo.toml \
+  --bin forge-service shared_large_read::disconnect::
 ```
 
 ### Stop a storage owner between lookup and download

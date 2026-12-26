@@ -3,7 +3,7 @@ use sha2::{Digest as _, Sha256};
 use std::{net::SocketAddrV4, time::Duration};
 use tokio::time::timeout;
 use tonic::{
-    Code, Request,
+    Code, Request, Status,
     metadata::{Ascii, MetadataValue},
     transport::{Channel, Endpoint},
 };
@@ -122,6 +122,15 @@ pub(super) async fn owner_pin(channel: Channel, expected: Option<&Pin>) -> Pin {
 }
 
 pub(super) async fn write(client: &mut Client, blob: &Blob) {
+    assert_eq!(
+        write_result(client, blob)
+            .await
+            .expect("exact large upload acknowledgement"),
+        blob.size as i64
+    );
+}
+
+pub(super) async fn write_result(client: &mut Client, blob: &Blob) -> Result<i64, Status> {
     let mut name = blob.upload();
     let (size, seed) = (blob.size, blob.seed);
     let frames = tokio_stream::iter((0..size).step_by(FRAME).map(move |offset| {
@@ -136,9 +145,8 @@ pub(super) async fn write(client: &mut Client, blob: &Blob) {
     }));
     let reply = timeout(RPC, client.write(request(frames, None)))
         .await
-        .expect("routed write deadline")
-        .expect("exact large upload acknowledgement");
-    assert_eq!(reply.into_inner().committed_size, size as i64);
+        .map_err(|_| Status::deadline_exceeded("routed write deadline"))??;
+    Ok(reply.into_inner().committed_size)
 }
 
 pub(super) async fn status(client: &mut Client, pin: Option<&Pin>, blob: &Blob, present: bool) {
