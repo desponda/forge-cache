@@ -411,10 +411,11 @@ if ((fresh)); then
     trap 'exit 130' INT
     trap 'exit 143' TERM
 fi
-# The owner templates use Type=exec. If enabled, the extra target can
-# complete its start before the pinned large owner listeners are ready.
-wait_extra=0
+# Type=exec only confirms the executable started. On a cold large restart
+# wait for the current owner invocations before starting the pool.
+cold_owners=()
 if [[ $profile == large ]] && ((!fresh)) && ! current_ready "$pool" '127.0.0.1:19000' >/dev/null; then
+    cold_owners=(1 2 3)
     wants=$(control show "$backend" --property=Wants --value) ||
         die 'cannot check cold backend dependencies'
     read -r -a wanted_units <<< "$wants"
@@ -426,15 +427,15 @@ if [[ $profile == large ]] && ((!fresh)) && ! current_ready "$pool" '127.0.0.1:1
                 $(stat -c %h -- "$root/extra.complete") == 1 ]] &&
                 printf '%s\n' forge-team-cache-large-extra-v1 | cmp -s -- "$root/extra.complete" - ||
                 die 'enabled extra target has no complete large owner provision; preserve the volumes'
-            wait_extra=1
+            cold_owners+=(4 5 6)
         fi
     done
 fi
 progress 'Waiting for the team endpoint and health checks.'
 control start "$backend" >&2 || die 'backend start failed; see the team unit journals'
-if ((wait_extra)); then
+if ((${#cold_owners[@]})); then
     deadline=$((SECONDS + 30))
-    for slot in 4 5 6; do
+    for slot in "${cold_owners[@]}"; do
         wait_ready "forge-team-owner@$slot.service" "127.0.0.1:$((19100 + slot))" "$deadline" >/dev/null
     done
 fi
