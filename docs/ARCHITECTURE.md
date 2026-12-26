@@ -398,6 +398,11 @@ The optional [frontend coalescer](RAM_COALESCING.md) shares one verified full re
 
 ## Native verification boundary
 
+The [offline explain command](CACHE_DIAGNOSIS.md#compare-two-builds-offline)
+reads two bounded local Bazel execution logs. It compares recorded spawn
+inputs and attributes observed outcomes without opening a Forge store or
+contacting a cache endpoint.
+
 The [Bazel expansion probe](BAZEL_GROWTH.md) keeps one gRPC connection
 across a live append. The probe cannot reconnect. Direct reads pin the
 expected storage identity and bypass router caches. Bazel runs separately

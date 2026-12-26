@@ -8,6 +8,12 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+The [persistent first build](FIRST_BUILD.md#cache-a-build-from-your-project)
+uses `forge-service explain` to compare cold, warm and strict-reopen Bazel logs.
+The [diagnosis tests](VERIFICATION.md#offline-bazel-execution-log-diagnosis)
+verify cache outcome counts and changed inputs. The combined team-cache trial
+with pressure, repair and upgrade rehearsal remains open.
+
 [Directory outputs](DIRECTORY_OUTPUTS.md) extend file action reuse to a
 bounded set of nested outputs. Keep publication opt-in through the reader
 upgrade. Verify repair and restart with the complete file and directory

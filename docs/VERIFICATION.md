@@ -722,6 +722,24 @@ counts filesystem blocks allocated to the payload and index files. The
 trial exercises process loss on one host. A clean Linux run through the
 outer launcher, independent host loss and power-loss recovery remain open.
 
+### Offline Bazel execution log diagnosis
+
+Run the [first-build comparisons](FIRST_BUILD.md#cache-a-build-from-your-project)
+or verify the command with local execution-log fixtures.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test explain_build
+CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --bin forge-service explain::tests
+```
+
+Require two remote hits, one local execution and one action with a changed
+input in the three-action CLI fixture. Also check disk and unknown counts,
+malformed-log refusal, redaction and bounded detail output. These fixtures
+exercise the log reader and report. The build and restart checks verify the
+actual outputs independently.
+
 ## Native process loss
 
 On Linux, run the [durable append fault target](DURABLE_FAULTS.md). Use a local filesystem with inotify. Nine seeded trials kill a disposable server after a segment or index modification notification, or after the first response to competing singleton uploads. Each trial reopens the store, checks exact bytes and missing-blob responses, admits more objects, kills the server and verifies a second reopen.

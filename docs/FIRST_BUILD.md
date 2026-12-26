@@ -50,17 +50,20 @@ acknowledgements. The inventory port comes from the address it prints.
 [Launcher settings and limits](LOCAL_CLUSTER.md)
 
 In another terminal, go to your Bazel project and replace `//:target` with a
-small, cacheable target that builds file outputs. Use the same target and project
-build settings for the restart check.
+small, cacheable target that builds file outputs. Set `service` to the absolute
+binary path printed by the launcher command. Use the same target and project
+build settings for each check.
 
 ```sh
+service=/absolute/path/to/forge-service
 bazel_bin=${BAZEL:-bazel}
 endpoint=grpc://127.0.0.1:19092
 umask 077
 check=$(mktemp -d "${TMPDIR:-/tmp}/forge-project.XXXXXXXX") || exit 1
 "$bazel_bin" --batch --output_base="$check/seed" build --remote_cache="$endpoint" \
   --remote_upload_local_results --noexperimental_remote_cache_async \
-  --remote_download_outputs=all //:target
+  --remote_download_outputs=all \
+  --execution_log_json_file="$check/cold.json" //:target
 ```
 
 After the build, save a nonempty file output's `sha256sum`. Open the printed
@@ -70,6 +73,16 @@ observations in JSON. In another shell, set `service` and `root` to the
 printed paths and run `"$service" cluster-health "$root/actions"` to check
 the three owner identities. Expect `full`.
 [Dashboard](CLUSTER_DASHBOARD.md) · [Health](HEALTH.md)
+
+Run a warm build with a fresh output base and uploads disabled. Compare the
+two logs locally. Expect remote hits for the cacheable actions you seeded.
+
+```sh
+"$bazel_bin" --batch --output_base="$check/warm" build --remote_cache="$endpoint" \
+  --noremote_upload_local_results --remote_download_outputs=all \
+  --execution_log_json_file="$check/warm.json" //:target
+"$service" explain "$check/cold.json" "$check/warm.json"
+```
 
 ## Reopen and check a remote hit
 
@@ -91,9 +104,10 @@ disable uploads so the check cannot repopulate the cache.
 "$bazel_bin" --batch --output_base="$check/reopen" build --remote_cache="$endpoint" \
   --noremote_upload_local_results --remote_download_outputs=all \
   --execution_log_json_file="$check/reopen.json" //:target
+"$service" explain "$check/warm.json" "$check/reopen.json"
 ```
 
-Check for `cacheHit: true` and the `remote cache hit` runner for the expected
-actions in `reopen.json`. Compare materialized outputs with their saved digests
-before resuming client writes. The dashboard port may change after restart.
+Check the after-build remote hit count and compare materialized outputs with
+their saved digests before resuming client writes. The dashboard port may
+change after restart. Keep the execution logs and comparison private.
 [Diagnose a miss](CACHE_DIAGNOSIS.md)

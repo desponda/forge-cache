@@ -17,6 +17,9 @@ isolated recovery trial.
 Watch Bazel reuse outputs through an owner outage, live replacement, expansion
 and restart. The trial uses disposable loopback stores. To keep a cache for
 your own project, follow the [first-build guide](docs/FIRST_BUILD.md#cache-a-build-from-your-project).
+Use `forge-service explain BEFORE.json AFTER.json` to compare Bazel execution
+logs offline. The report shows observed cache hits and changed input paths.
+[Diagnose a build](docs/CACHE_DIAGNOSIS.md#compare-two-builds-offline)
 
 Follow the [release candidate roadmap](docs/ROADMAP.md) for the current milestone, test evidence and remaining release gates.
 
