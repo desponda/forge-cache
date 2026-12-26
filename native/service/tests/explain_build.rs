@@ -74,6 +74,37 @@ fn invoke(before: &str, after: &str, options: &[&str]) -> Output {
     .expect("explain must exit and report within the fixture bounds")
 }
 
+#[test]
+fn explain_weighted_compare_never_waits_for_a_log_writer() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+
+    let dir = Dir::new();
+    fs::write(dir.0.join("regular"), "{}\n").unwrap();
+    mkfifoat(CWD, dir.0.join("pending"), Mode::RUSR | Mode::WUSR).unwrap();
+    for (index, label) in ["reference", "baseline", "candidate"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut files = ["regular"; 3];
+        files[index] = "pending";
+        let outcome = process::output(
+            Command::new(env!("CARGO_BIN_EXE_forge-service"))
+                .env_clear()
+                .current_dir(&dir.0)
+                .args(["explain", "--weighted-compare"])
+                .args(files),
+            Duration::from_secs(5),
+            8 * 1024,
+        )
+        .expect("a named pipe must be rejected even without a writer");
+        assert_eq!(outcome.status.code(), Some(1));
+        assert!(outcome.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&outcome.stderr).contains(&format!(
+            "{label} log: expected a regular execution log file"
+        )));
+    }
+}
+
 fn assert_redacted(text: &str) {
     for value in [COMMAND_SECRET, ENV_SECRET] {
         assert!(

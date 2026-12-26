@@ -24,10 +24,10 @@ const OUTPUTS: [&str; 13] = [
     "release.report",
 ];
 const EDITED: [&str; 2] = ["disk.report", "release.report"];
-const PHASES: [&str; 4] = ["cold", "warm", "edit", "repeat"];
+pub(super) const PHASES: [&str; 4] = ["cold", "warm", "edit", "repeat"];
 const LOG_LIMIT: usize = 1 << 20;
-type Rows = BTreeMap<String, Value>;
-type Weights = BTreeMap<String, u128>;
+pub(super) type Rows = BTreeMap<String, Value>;
+pub(super) type Weights = BTreeMap<String, u128>;
 
 pub(super) fn run(service: &Path, evidence: &Path) -> Result<()> {
     let service = runner::executable(service)?;
@@ -39,16 +39,8 @@ pub(super) fn run(service: &Path, evidence: &Path) -> Result<()> {
 }
 
 fn check(service: &Path, evidence: &Path, root: &Path) -> Result<Value> {
-    let [cold, warm, edit, repeat] = PHASES.map(|phase| load(evidence, root, phase));
-    let (cold, mut warm, edit, repeat) = (cold?, warm?, edit?, repeat?);
-
-    verify_edit(&cold, &warm, &edit, &repeat)?;
-    let mut weights = Weights::new();
-    for (name, row) in &cold {
-        if let Some(ns) = reference_ns(row)? {
-            weights.insert(name.clone(), ns);
-        }
-    }
+    let [cold, mut warm, _, _] = capture(evidence, root)?;
+    let weights = reference_weights(&cold)?;
     if !EDITED.iter().any(|name| weights.contains_key(*name)) {
         return Err("the edit must exclude at least one timed reference action".into());
     }
@@ -63,15 +55,7 @@ fn check(service: &Path, evidence: &Path, root: &Path) -> Result<Value> {
     if hit != Some(Value::Bool(true)) {
         return Err("expected a recorded warm hit to remove".into());
     }
-    let mut mutation = Vec::new();
-    for row in warm.values() {
-        serde_json::to_writer(&mut mutation, row).map_err(|error| error.to_string())?;
-        mutation.push(b'\n');
-    }
-    if mutation.len() > LOG_LIMIT {
-        return Err("mutated candidate exceeds the receipt limit".into());
-    }
-    fs::write(root.join("warm-unknown.json"), mutation).map_err(|error| error.to_string())?;
+    write_rows(&root.join("warm-unknown.json"), &warm)?;
 
     let empty = Weights::new();
     let cases = [
@@ -111,6 +95,35 @@ fn check(service: &Path, evidence: &Path, root: &Path) -> Result<Value> {
         reports.insert(name, report);
     }
     Ok(json!({"schema":"forge-workspace-weighted-acceptance-v1", "comparisons": reports}))
+}
+
+pub(super) fn capture(evidence: &Path, root: &Path) -> Result<[Rows; 4]> {
+    let [cold, warm, edit, repeat] = PHASES.map(|phase| load(evidence, root, phase));
+    let (cold, warm, edit, repeat) = (cold?, warm?, edit?, repeat?);
+    verify_edit(&cold, &warm, &edit, &repeat)?;
+    Ok([cold, warm, edit, repeat])
+}
+
+pub(super) fn write_rows(path: &Path, rows: &Rows) -> Result<()> {
+    let mut bytes = Vec::new();
+    for row in rows.values() {
+        serde_json::to_writer(&mut bytes, row).map_err(|error| error.to_string())?;
+        bytes.push(b'\n');
+    }
+    if bytes.len() > LOG_LIMIT {
+        return Err("mutated log exceeds the receipt limit".into());
+    }
+    fs::write(path, bytes).map_err(|error| error.to_string())
+}
+
+pub(super) fn reference_weights(rows: &Rows) -> Result<Weights> {
+    let mut weights = Weights::new();
+    for (name, row) in rows {
+        if let Some(ns) = reference_ns(row)? {
+            weights.insert(name.clone(), ns);
+        }
+    }
+    Ok(weights)
 }
 
 fn load(evidence: &Path, scratch: &Path, phase: &str) -> Result<Rows> {
@@ -249,20 +262,7 @@ fn expected(weights: &Weights, local: bool, remote_hits: usize, exclude: Exclude
     };
     json!({
         "schema": "forge-explain-weighted-v1",
-        "reference": {
-            "records": records,
-            "eligible_actions": weights.len(),
-            "eligible_execution_ns": total_ns.to_string(),
-            "excluded_records": {
-                "unkeyed": 0,
-                "duplicate_key": 0,
-                "not_local_execution": if local { 0 } else { records },
-                "invalid_evidence": 0,
-                "ambiguous_digest": 0,
-                "ambiguous_output": 0,
-                "missing_positive_duration": if local { records - weights.len() } else { 0 }
-            }
-        },
+        "reference": reference_report(weights, local),
         "candidate": {"records": records, "observed_remote_hit_records": remote_hits},
         "matched": {
             "actions": matches,
@@ -280,6 +280,23 @@ fn expected(weights: &Weights, local: bool, remote_hits: usize, exclude: Exclude
             "invalid_candidate_evidence": 0,
             "changed_action": if matches!(exclude, Exclude::Edited) { omitted } else { 0 },
             "unknown_candidate_outcome": if matches!(exclude, Exclude::Unknown(_)) { omitted } else { 0 }
+        }
+    })
+}
+
+pub(super) fn reference_report(weights: &Weights, local: bool) -> Value {
+    json!({
+        "records": OUTPUTS.len(),
+        "eligible_actions": weights.len(),
+        "eligible_execution_ns": weights.values().sum::<u128>().to_string(),
+        "excluded_records": {
+            "unkeyed": 0,
+            "duplicate_key": 0,
+            "not_local_execution": if local { 0 } else { OUTPUTS.len() },
+            "invalid_evidence": 0,
+            "ambiguous_digest": 0,
+            "ambiguous_output": 0,
+            "missing_positive_duration": if local { OUTPUTS.len() - weights.len() } else { 0 },
         }
     })
 }
