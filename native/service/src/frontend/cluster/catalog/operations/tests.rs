@@ -6,6 +6,7 @@ mod abort_race;
 mod rebuild_fence;
 mod replacement_debt;
 mod retire_action;
+mod turnover_race;
 
 use super::*;
 use crate::frontend::cluster::{

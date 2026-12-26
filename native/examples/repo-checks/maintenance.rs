@@ -17,6 +17,7 @@ const GUIDES: &[&str] = &[
     "docs/QUORUM_REPLACE.md",
     "docs/QUORUM_RECLAIM.md",
     "docs/TEAM_RESTORE.md",
+    "docs/QUORUM_TURNOVER.md",
     "docs/QUORUM_INVENTORY.md",
     "docs/QUORUM_ACTION_RETIRE.md",
     "docs/OPERATIONS.md",
@@ -58,6 +59,8 @@ const BARE_COMMANDS: &[&str] = &[
     "quorum-rebuild",
     "quorum-reclaim",
     "team-copy",
+    "quorum-turnover",
+    "quorum-sweep",
     "quorum-inventory",
     "quorum-retire-action",
     "quorum-prepare",
@@ -226,20 +229,25 @@ impl<'a> Scan<'a> {
         };
         let id = form["id"].as_str().unwrap_or("(missing id)");
         let count = args.len() as u64;
-        if let Some(min) = form["minArgs"].as_u64()
-            && count < min
-        {
+        let min = form["minArgs"].as_u64();
+        let max = form["maxArgs"].as_u64();
+        if let Some(min) = min.filter(|&min| count < min) {
             self.issue(
                 file,
                 &format!("missing arguments for {id}: got {count}, need {min}"),
             );
-        }
-        if let Some(max) = form["maxArgs"].as_u64()
-            && count > max
-        {
+        } else if let Some(max) = max.filter(|&max| count > max) {
             self.issue(
                 file,
                 &format!("extra arguments for {id}: got {count}, max {max}"),
+            );
+        } else if let (Some(min), Some(width)) = (min, form["argGroupSize"].as_u64())
+            && width > 1
+            && !(count - min).is_multiple_of(width)
+        {
+            self.issue(
+                file,
+                &format!("incomplete group of {width} arguments for {id}"),
             );
         }
         self.documented.insert(id);
@@ -441,12 +449,25 @@ impl<'a> Scan<'a> {
                 );
             }
             let min = form["minArgs"].as_u64();
+            let max = form["maxArgs"].as_u64();
             if min.is_none_or(|value| value == 0)
-                || (!form["maxArgs"].is_null()
-                    && form["maxArgs"].as_u64().is_none_or(|max| Some(max) < min))
+                || (!form["maxArgs"].is_null() && max.is_none_or(|max| Some(max) < min))
                 || form.get("maxArgs").is_none()
             {
                 self.issue(DOC, &format!("invalid arity for {id}"));
+            }
+            if let Some(group) = form.get("argGroupSize")
+                && !matches!(
+                    (min, max, group.as_u64()),
+                    (Some(min), Some(max), Some(width))
+                        if width > 1 && min >= width && max >= min
+                            && (max - min).is_multiple_of(width)
+                )
+            {
+                self.issue(
+                    DOC,
+                    &format!("invalid argument group size or bounds for {id}"),
+                );
             }
             for evidence in list(form, "evidence")? {
                 let name = field(evidence, "file")?;
@@ -758,6 +779,125 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
                 "docs/QUORUM_RECLAIM.md: missing arguments for quorum-reclaim: got 9, need 10",
                 "docs/QUORUM_RECLAIM.md: extra arguments for quorum-reclaim: got 11, max 10",
             ]
+        );
+    }
+
+    #[test]
+    fn turnover_command_examples_require_complete_bounded_groups() {
+        let doc = include_str!("../../../docs/MAINTENANCE_COMMANDS.md");
+        let (data, _) = inventory(doc, "maintenance-cli-inventory", "missing inventory").unwrap();
+        let usage = service_usage(include_str!("../../service/src/main.rs")).unwrap();
+        let guide = "docs/QUORUM_TURNOVER.md";
+        assert!(GUIDES.contains(&guide));
+        let forms = list(&data, "forms").unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .canonicalize()
+            .unwrap();
+        let mut scan = Scan {
+            root: &root,
+            forms,
+            usage,
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.validate("native/service/src/main.rs", usage).unwrap();
+        scan.guide(doc, DOC);
+        scan.guide(include_str!("../../../docs/QUORUM_TURNOVER.md"), guide);
+        for id in [
+            "quorum-turnover-enable",
+            "quorum-turnover-candidates",
+            "quorum-turnover-mark",
+            "quorum-turnover-cancel",
+            "quorum-turnover-retire",
+            "quorum-sweep",
+        ] {
+            assert!(scan.documented.contains(id), "{id}");
+            assert!(
+                forms.iter().any(|form| {
+                    form["id"] == id
+                        && list(form, "evidence")
+                            .unwrap()
+                            .iter()
+                            .any(|evidence| !field(evidence, "text").unwrap().trim().is_empty())
+                }),
+                "{id}"
+            );
+        }
+
+        for (head, group) in [
+            ("quorum-turnover mark CONFIG 1 15", " HASH SIZE CREATED"),
+            ("quorum-sweep CONFIG 1 15 PORT DIRECTORY", " HASH SIZE"),
+        ] {
+            for count in 1..=16 {
+                scan.shell(&format!("{head}{}", group.repeat(count)), guide);
+            }
+        }
+        scan.shell(
+            "quorum-turnover candidates CONFIG 1\n\
+             forge-service quorum-turnover candidates CONFIG 16",
+            guide,
+        );
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+
+        scan.shell(
+            "quorum-turnover enable CONFIG 1\n\
+             quorum-turnover candidates CONFIG\n\
+             forge-service quorum-turnover candidates CONFIG 16 EXTRA\n\
+             quorum-turnover retire CONFIG 1 15 HASH SIZE CREATED\n\
+             quorum-turnover old CONFIG 1 15\n\
+             quorum-turnover mark CONFIG 1 15\n\
+             quorum-turnover mark CONFIG 1 15 H1 N1 C1 H2 N2\n\
+             quorum-sweep CONFIG 1 15 PORT DIRECTORY\n\
+             quorum-sweep CONFIG 1 15 PORT DIRECTORY H1 N1 H2",
+            guide,
+        );
+        scan.shell(
+            &format!(
+                "quorum-turnover mark CONFIG 1 15{}\nquorum-sweep CONFIG 1 15 PORT DIRECTORY{}",
+                " HASH SIZE CREATED".repeat(17),
+                " HASH SIZE".repeat(17),
+            ),
+            guide,
+        );
+        assert_eq!(
+            scan.errors,
+            [
+                "missing arguments for quorum-turnover-enable: got 4, need 5",
+                "missing arguments for quorum-turnover-candidates: got 3, need 4",
+                "extra arguments for quorum-turnover-candidates: got 5, max 4",
+                "extra arguments for quorum-turnover-retire: got 8, max 5",
+                "stale quorum-turnover subcommand old",
+                "missing arguments for quorum-turnover-mark: got 5, need 8",
+                "incomplete group of 3 arguments for quorum-turnover-mark",
+                "missing arguments for quorum-sweep: got 6, need 8",
+                "incomplete group of 2 arguments for quorum-sweep",
+                "extra arguments for quorum-turnover-mark: got 56, max 53",
+                "extra arguments for quorum-sweep: got 40, max 38",
+            ]
+            .map(|error| format!("{guide}: {error}"))
+        );
+    }
+
+    #[test]
+    fn turnover_verbs_remain_reserved_without_inventory_or_usage() {
+        let mut scan = Scan {
+            root: Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(),
+            forms: &[],
+            usage: "",
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        scan.shell(
+            "quorum-turnover enable CONFIG 1 15\nquorum-sweep CONFIG 1 16 PORT DIRECTORY HASH SIZE",
+            DOC,
+        );
+        assert_eq!(
+            scan.errors,
+            [
+                "docs/MAINTENANCE_COMMANDS.md: unknown forge-service command quorum-turnover",
+                "docs/MAINTENANCE_COMMANDS.md: unknown forge-service command quorum-sweep",
+            ],
         );
     }
 

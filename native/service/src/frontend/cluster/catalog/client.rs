@@ -16,12 +16,14 @@ use tonic::{Code, Status, client::Grpc, codegen::http::uri::PathAndQuery, transp
 use tonic_prost::ProstCodec;
 
 mod page;
-pub(super) use page::{Collection, Page};
+mod turnover;
+pub(super) use page::{ActionBucket, ActionPage, Collection, Page};
 
 const TXN: &str = "/etcdserverpb.KV/Txn";
 const MEMBERS: &str = "/etcdserverpb.Cluster/MemberList";
 const ATTEMPT: Duration = Duration::from_millis(1800);
 const MAX_WIRE: usize = (1 << 20) + (32 << 10);
+const MAX_ACTION_PAGE_WIRE: usize = page::ACTION_PAGE_LIMIT * record::MAX_PAYLOAD + (32 << 10);
 const WAIT: Duration = Duration::from_millis(250);
 const MAX_WAITERS: usize = 16;
 const MAX_QUEUED_TXN: usize = MAX_WIRE + (32 << 10);
@@ -45,6 +47,17 @@ enum TransactionMode {
     Read,
     Write,
     HistoricalInventory,
+    HistoricalActions,
+}
+
+impl TransactionMode {
+    fn response_limit(self) -> usize {
+        if matches!(self, Self::HistoricalActions) {
+            MAX_ACTION_PAGE_WIRE
+        } else {
+            MAX_WIRE
+        }
+    }
 }
 
 fn invalid() -> Status {
@@ -106,7 +119,7 @@ async fn call<I, O>(
     endpoint: &Channel,
     path: &'static str,
     input: I,
-    historical: bool,
+    mode: TransactionMode,
 ) -> Result<O, Status>
 where
     I: Message + Send + Sync + 'static,
@@ -118,7 +131,7 @@ where
     timeout(ATTEMPT, async {
         let mut grpc = Grpc::new(endpoint.clone())
             .max_encoding_message_size(MAX_WIRE)
-            .max_decoding_message_size(MAX_WIRE);
+            .max_decoding_message_size(mode.response_limit());
         grpc.ready().await.map_err(|_| unavailable())?;
         let mut request = tonic::Request::new(input);
         request.set_timeout(ATTEMPT);
@@ -153,8 +166,10 @@ where
         .await
         .map_err(|e| match e.code() {
             Code::OutOfRange
-                if historical
-                    && e.message() == "etcdserver: mvcc: required revision has been compacted" =>
+                if matches!(
+                    mode,
+                    TransactionMode::HistoricalInventory | TransactionMode::HistoricalActions
+                ) && e.message() == "etcdserver: mvcc: required revision has been compacted" =>
             {
                 Status::out_of_range("inventory revision compacted; restart with -")
             }
@@ -208,7 +223,7 @@ impl Client {
                 &channel(port),
                 MEMBERS,
                 MemberList { linearizable: true },
-                false,
+                TransactionMode::Read,
             )
             .await?;
             let (id, member, ids) = membership(reply)?;
@@ -232,7 +247,7 @@ impl Client {
                 &self.channels[index],
                 MEMBERS,
                 MemberList { linearizable: true },
-                false,
+                TransactionMode::Read,
             )
             .await;
             if result
@@ -325,6 +340,25 @@ impl Client {
             .is_some())
     }
 
+    /// Change CONFIG after checking the exact receipts and absence of repair
+    /// debt for the selected cohort. Retirement also deletes those receipts
+    /// and updates usage in the same transaction.
+    pub(super) async fn turnover(
+        &self,
+        config: (&[u8], i64),
+        next: Vec<u8>,
+        candidates: &[([u8; 32], u64, i64)],
+        retire: Option<(Usage, i64)>,
+    ) -> Result<bool, Status> {
+        let request = turnover::request(config, next, candidates, retire)?;
+        Ok(self
+            .send(&request, TransactionMode::Write, |voter, reply| {
+                validate(self.cluster, voter, &request, reply)
+            })
+            .await?
+            .is_some())
+    }
+
     /// Read one receipt page under the current CONFIG modification revision.
     pub(super) async fn receipt_page(
         &self,
@@ -370,6 +404,19 @@ impl Client {
         .await
     }
 
+    pub(super) async fn action_page(
+        &self,
+        page: ActionPage<'_>,
+    ) -> Result<(Vec<Entry>, u64), Status> {
+        let request = page.request()?;
+        self.send(
+            &request,
+            TransactionMode::HistoricalActions,
+            |voter, reply| page.validate(self.cluster, voter, reply),
+        )
+        .await
+    }
+
     async fn send<T>(
         &self,
         request: &Txn,
@@ -379,11 +426,9 @@ impl Client {
         let _slot = self.admit(request).await?;
         let start = self.active.load(Ordering::Relaxed);
         let read = !matches!(mode, TransactionMode::Write);
-        let historical = matches!(mode, TransactionMode::HistoricalInventory);
         for offset in 0..if read { 3 } else { 1 } {
             let i = (start + offset) % 3;
-            let result =
-                call::<_, TxnReply>(&self.channels[i], TXN, request.clone(), historical).await;
+            let result = call::<_, TxnReply>(&self.channels[i], TXN, request.clone(), mode).await;
             if read
                 && result
                     .as_ref()

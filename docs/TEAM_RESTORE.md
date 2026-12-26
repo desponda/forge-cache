@@ -24,8 +24,11 @@ complete voter directories, three or six standard owners, and any
 [per-owner reuse markers](TEAM_CACHE.md#enable-gap-reuse-on-one-stopped-owner).
 It includes the empty extra claim directory for six owners. Preserve
 the matching executables and user units separately. A team with an
-append needs its extra target at reopen. A team after member replacement
-needs a [compatible reader](TEAM_UPGRADE.md#compatibility-and-support).
+append needs its extra target at reopen. Use
+[compatible binaries](TEAM_UPGRADE.md#compatibility-and-support) for
+the saved CONFIG format. After [turnover activation](QUORUM_TURNOVER.md#before-enabling),
+record `receipt_serial` and the exact `marked_receipts` in the external
+status record. Only v3-capable roles and tools can reopen that cut.
 Keep retired disks outside this tree.
 
 ## Capture a stopped cut
@@ -90,7 +93,11 @@ Before accepting clients, start the backend and any required extra
 target with the pool still stopped. Compare the original voter identities,
 ordered pins, generation, route, receipt set, actions and outstanding
 repairs against the external observation. A new global read revision
-can be higher. Restart inventory scans from `-`. Start the pool, require
+can be higher. On v3 also require the saved receipt serial and marked
+set. If a mark is present, follow the turnover procedure before resuming
+its retirement or cancelling it. A restored earlier cut may contain
+receipts retired later. Treat the saved cut as the recovery point.
+Restart inventory scans from `-`. Start the pool, require
 current readiness, wait for repairs to drain and verify direct replica
 bytes as well as known actions from a clean Bazel output base. Follow
 the [installed acceptance checks](TEAM_ACCEPTANCE.md) before opening
@@ -118,12 +125,13 @@ If an expected identifier was already recorded, verify against that
 identifier and retain the source. Otherwise capture again to a new
 path. A failed command by itself never establishes a recovery point.
 
-A byte-for-byte copy can preserve pre-existing damage. It needs a strict
-reopen and application checks. This procedure leaves online snapshots,
+A byte-for-byte copy can preserve pre-existing damage. Its digest
+identifies the bytes. Strict reopen and application checks establish
+compatibility and the expected catalog state. Online snapshots,
 independent physical media failure, power-loss testing and automatic
-freshness protection open.
+freshness protection remain open.
 
-## Installed rehearsal
+## Installed v2 rehearsal
 
 One ARM64 Linux systemd guest used a disposable 1,792 MiB ext4 volume,
 etcd 3.7.5 and a six-owner installation. The service and helper came from
@@ -145,3 +153,42 @@ failed its inode check. The completed run used a larger fixture and
 same-mount activation. It kept the source and both cuts for comparison.
 This demonstrates the stopped procedure on one host. Independent volumes
 and crash recovery after loss of power remain open.
+
+## Historical v3 upgrade and restore rehearsal
+
+Three boots on one ARM64 Linux systemd guest used disposable ext4, etcd
+3.7.5 and six pinned owners. The older service came from `eb856104`.
+The newer service used production sources at `422f444e`, before the later
+turnover performance measurements.
+
+1. With the old kit on v2, use the [turnover probe](QUORUM_TURNOVER.md#seed-and-record-a-baseline)
+   to admit one 128 KiB control blob. Follow the [upgrade procedure](TEAM_UPGRADE.md#stop-and-install-b)
+   to stop the older roles and reopen the same stores with the newer kit.
+   Generation 3 and CONFIG revision 41 survived the binary change. Enable
+   v3, admit three more blobs, then mark two of those receipts using their
+   exact digests, sizes and creation revisions. Stop with the mark active.
+2. On a cold boot, start the compatible backend with the pool stopped and
+   compare the saved status and inventory. In the disposable rehearsal,
+   the old binary's `quorum-status CONFIG` and `quorum-pool CONFIG PORT`
+   exited 1 with `catalog placement does not match the pinned history`.
+   The old pool emitted no readiness and released the listener on exit.
+   Start the newer pool and verify all four admitted blobs. Stop the kit,
+   follow [stopped capture](#capture-a-stopped-cut) and verify against the
+   external receipt. Capture and verify agreed on 21 files and 272,549,870
+   logical bytes. The copy's file modes, lengths and digests matched the
+   stopped source.
+3. On the third boot, [restore to a new root](#restore-without-overwriting)
+   and compare before starting the pool. The restored catalog had CONFIG
+   revision 56, receipt serial 2 and both exact marked receipts. It kept
+   32 receipts, 10 action rows, six owner identities, three voter identities
+   and zero repair debt. All four added blobs and two canary actions read
+   back through the pool. All 18 assigned canary copies verified directly,
+   totaling 985,104 bytes.
+   A duplicate upload for a marked blob still failed. [Cancel the mark](QUORUM_TURNOVER.md#mark-then-retire-or-cancel)
+   at revision 56. CONFIG advanced to 57 and serial to 3, with generation
+   3, the receipt and action rows, and the pins unchanged. The duplicate
+   upload succeeded, and the old status and pool commands still refused.
+
+This trial covers an offline cut and cancellation on one physical host.
+Retirement, sweep, power-loss recovery and recovery on independent hosts
+remain outside this observation.

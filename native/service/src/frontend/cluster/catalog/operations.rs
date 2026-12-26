@@ -25,7 +25,7 @@ pub(super) struct Snapshot {
     pub(super) epoch: std::sync::Arc<super::routing::Epoch>,
     pub(super) revision: i64,
     pub(super) cut: i64,
-    rows: Vec<Option<Entry>>,
+    pub(super) rows: Vec<Option<Entry>>,
 }
 
 // Repeated digests within one RPC must consume only one quota unit and
@@ -41,6 +41,19 @@ fn distinct(keys: &[Blob]) -> Vec<Blob> {
             seen.insert((key, size))
         })
         .collect()
+}
+
+impl Snapshot {
+    fn writable(&self, items: &[Blob]) -> Result<(), Status> {
+        for &(key, size, _) in self.epoch.routes.marked() {
+            if items.contains(&(key, size)) {
+                return Err(Status::failed_precondition(
+                    "object is marked for retirement",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Catalog {
@@ -197,7 +210,11 @@ impl Catalog {
         Ok(())
     }
 
-    async fn inspect(&self, items: &[Blob]) -> Result<(HashSet<Blob>, Usage), Status> {
+    async fn inspect(
+        &self,
+        items: &[Blob],
+        writing: bool,
+    ) -> Result<(HashSet<Blob>, Usage, u64), Status> {
         let mut missing = HashSet::new();
         let mut usage = None;
         let mut observed = 0u64;
@@ -207,13 +224,20 @@ impl Catalog {
                 .map(|&(k, n)| record::object_key(k, n))
                 .collect();
             let snapshot = self.blobs(&keys).await?;
+            let serial = snapshot.epoch.routes.serial();
+            if usage.is_some_and(|(_, prior)| prior != serial) {
+                return Err(Status::aborted("receipt lifecycle changed across pages"));
+            }
+            if writing {
+                snapshot.writable(page)?;
+            }
             // Every earlier page's distinct immutable receipts must still
             // be included in the latest linearizable usage count.
             observed += snapshot.rows.iter().flatten().count() as u64;
             if observed > snapshot.usage.blobs {
                 return Err(invalid());
             }
-            usage = Some(snapshot.usage);
+            usage = Some((snapshot.usage, serial));
             for (blob, row) in page.iter().zip(snapshot.rows) {
                 if row.is_none() {
                     missing.insert(*blob);
@@ -222,15 +246,20 @@ impl Catalog {
         }
         // An implicit empty blob has no receipt, but the following owner
         // operation still needs the latest placement, even on an idle router.
-        let usage = match usage {
-            Some(usage) => usage,
-            None => self.snapshot(&[]).await?.usage,
+        let (usage, serial) = match usage {
+            Some(pair) => pair,
+            None => {
+                let snapshot = self.snapshot(&[]).await?;
+                (snapshot.usage, snapshot.epoch.routes.serial())
+            }
         };
-        Ok((missing, usage))
+        Ok((missing, usage, serial))
     }
 
     pub(in super::super) async fn missing(&self, items: &[Blob]) -> Result<HashSet<Blob>, Status> {
-        self.inspect(items).await.map(|(missing, _)| missing)
+        self.inspect(items, false)
+            .await
+            .map(|(missing, _, _)| missing)
     }
 
     /// Check the entire validated request before allowing any owner I/O.
@@ -256,7 +285,7 @@ impl Catalog {
             }
         }
         drop(sizes);
-        let (missing, usage) = self.inspect(items).await?;
+        let (missing, usage, _) = self.inspect(items, true).await?;
         usage.add_blobs(missing.len() as u64)?;
         Ok(missing)
     }
@@ -279,9 +308,10 @@ impl Catalog {
             .ok_or_else(|| Status::not_found("object is not published"))
     }
 
-    pub(in super::super) async fn require(&self, items: &[Blob]) -> Result<(), Status> {
-        if self.missing(items).await?.is_empty() {
-            Ok(())
+    pub(in super::super) async fn require(&self, items: &[Blob]) -> Result<u64, Status> {
+        let (missing, _, serial) = self.inspect(items, false).await?;
+        if missing.is_empty() {
+            Ok(serial)
         } else {
             Err(Status::not_found("object is not published"))
         }
@@ -311,6 +341,7 @@ impl Catalog {
                 if admitted.is_some_and(|r| r != snapshot.epoch.revision) {
                     return Ok(false);
                 }
+                snapshot.writable(page)?;
                 let writes: Vec<_> = keys
                     .iter()
                     .enumerate()
@@ -405,6 +436,11 @@ impl Catalog {
             let snapshot = self.snapshot(std::slice::from_ref(&key)).await?;
             if admitted.is_some_and(|r| r != snapshot.epoch.revision) {
                 return Ok(false);
+            }
+            // A concurrent mark invalidates the placement compare. A later
+            // publication, including a duplicate, must respect a visible mark.
+            if !snapshot.epoch.routes.marked().is_empty() {
+                snapshot.writable(&crate::actions::stored_dependencies(data)?)?;
             }
             // Authenticate the previous encoding even for a file-only replacement.
             let previous = snapshot.rows[0]

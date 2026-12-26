@@ -15,7 +15,7 @@ pub(crate) use catalog::pool::{
 };
 pub(crate) use catalog::{
     init as quorum_init, quorum_capacity, quorum_inventory, quorum_reclaim, quorum_summary,
-    retire_action as quorum_retire_action, run as quorum_router,
+    quorum_turnover, retire_action as quorum_retire_action, run as quorum_router,
 };
 pub(super) mod dashboard;
 mod debt_wire;
@@ -186,14 +186,15 @@ fn bind_manifest(
 enum Authority {
     Local(Cache),
     Remote(Arc<Frontend>),
-    Quorum(Arc<catalog::Catalog>),
+    // The serial binds owner proofs to one installed receipt lifecycle.
+    Quorum(Arc<catalog::Catalog>, u64),
 }
 
 impl Cluster {
     fn local_actions(&self) -> Result<&Cache, Status> {
         match &self.actions {
             Authority::Local(cache) => Ok(cache),
-            Authority::Remote(_) | Authority::Quorum(_) => {
+            Authority::Remote(_) | Authority::Quorum(..) => {
                 Err(Status::failed_precondition("local authority required"))
             }
         }

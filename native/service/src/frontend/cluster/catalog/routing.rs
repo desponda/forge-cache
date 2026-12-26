@@ -223,6 +223,11 @@ impl Cluster {
                 break;
             }
             let (latest, observed) = self.routed()?;
+            if latest.receipt_serial() != source.receipt_serial() {
+                return Err(Status::aborted(
+                    "receipt lifecycle changed during owner writes",
+                ));
+            }
             let mut done = std::collections::HashSet::with_capacity(items.len());
             for &(key, size) in items {
                 if size == 0 || !done.insert((key, size)) {
@@ -275,6 +280,7 @@ impl Cluster {
         };
         let (active, observed) = self.routed()?;
         if observed != aborted
+            || active.receipt_serial() != source.receipt_serial()
             || !active.tolerate_one
             || active.destination().is_some()
             || active.shards.len() != source.shards.len()
@@ -284,8 +290,8 @@ impl Cluster {
         Ok((active, observed))
     }
 
-    /// Use only after admission by the catalog. A later installed epoch
-    /// is safe because published blob receipts are immutable.
+    /// Attach the installed placement after catalog admission. Callers that
+    /// combine receipts and owner evidence must preserve the receipt serial.
     pub(in super::super) fn routed(&self) -> Result<(Cow<'_, Self>, i64), Status> {
         let Some(catalog) = self.catalog() else {
             return Ok((Cow::Borrowed(self), 0));
@@ -294,6 +300,7 @@ impl Cluster {
         if epoch.routes.current.added.is_empty()
             && epoch.routes.next.is_none()
             && !epoch.routes.has_replacements()
+            && epoch.routes.serial() == 0
         {
             return Ok((Cow::Borrowed(self), epoch.revision));
         }
@@ -303,11 +310,14 @@ impl Cluster {
             .as_ref()
             .map_err(Clone::clone)?;
         let mut current = views.current.attach(self);
+        if let super::super::Authority::Quorum(_, serial) = &mut current.actions {
+            *serial = epoch.routes.serial();
+        }
         if let Some(next) = &views.next {
             // Drain previous obligations before prepare and require strict
             // writes throughout the transition. Abort restores normal policy.
             current.tolerate_one = false;
-            let mut target = next.attach(self);
+            let mut target = next.attach(&current);
             target.tolerate_one = false;
             // An abort can reuse this group number for different owners.
             // Never publish candidate I/O under committed group labels.

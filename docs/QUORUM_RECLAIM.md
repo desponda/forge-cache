@@ -10,9 +10,11 @@ and standard dedicated owners. Start with a disposable deployment.
 Only try this after a committed append. Generation 1 has no history.
 Finish any [member rebuild](QUORUM_REPLACE.md), drain repairs and check
 the remaining owners' headroom before stopping a source. Keep other
-maintenance and placement changes out of this interval. A second outage
-can interrupt service. A full receipt or action quota needs separate
-attention.
+maintenance and placement changes out of this interval, including
+[receipt turnover](QUORUM_TURNOVER.md) on v3. A second outage can
+interrupt service. This procedure requires published receipts and
+releases only owner-local space. Sweep after turnover handles copies
+whose receipts have been retired.
 
 ## Identify and stop one original owner
 
@@ -73,7 +75,8 @@ On success use the apply report's `next_cursor` for the next preview.
 A null value ends the scan. After failure, timeout or a lost report,
 some removals may already be durable. Check the route and source identity,
 resolve the reported failure and retry preview from the last **input**
-cursor. Discard the cursor on a placement change. The source lock is
+cursor. Discard the cursor after any CONFIG revision change, including
+a v3 receipt fence that leaves placement unchanged. The source lock is
 released before report output. Confirm the process has finished its
 storage work before starting another operation.
 

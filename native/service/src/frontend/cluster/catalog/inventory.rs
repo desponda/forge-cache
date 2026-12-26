@@ -1,8 +1,9 @@
 //! Read catalog rows at a bounded, placement-fenced historical revision.
 use super::{
-    Role,
-    client::{Collection, LIMIT, Page},
+    Catalog, Role,
+    client::{ActionBucket, ActionPage, Collection, LIMIT, Page},
     growth,
+    operations::Snapshot,
     record::{self, Key},
     wire::Entry,
 };
@@ -16,7 +17,9 @@ use std::{
 };
 use tonic::Status;
 
+mod candidates;
 mod cursor;
+pub(super) use candidates::candidates;
 use cursor::Cursor;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -181,59 +184,186 @@ async fn observe(
     .to_string())
 }
 
+/// Prove the marked receipt pairs are absent from all action closures at
+/// the supplied cut. The caller must still fence the retirement transaction.
+pub(super) async fn ensure_unreferenced(
+    catalog: &Catalog,
+    snapshot: &Snapshot,
+    candidates: &[(Key, u64, i64)],
+) -> Result<()> {
+    if !(1..=16).contains(&candidates.len()) {
+        return Err(Status::invalid_argument("invalid receipt retirement cohort size").into());
+    }
+    visit_actions(catalog, snapshot, |dependencies| {
+        reject_referenced(dependencies, candidates)
+    })
+    .await
+}
+
+async fn visit_actions(
+    catalog: &Catalog,
+    snapshot: &Snapshot,
+    visit: impl FnMut(&[crate::action_record::Edge]) -> Result<()>,
+) -> Result<()> {
+    scan_actions(
+        snapshot.usage,
+        snapshot.epoch.origin,
+        async |bucket, cursor| {
+            catalog
+                .client
+                .action_page(ActionPage {
+                    epoch: snapshot.epoch.revision,
+                    cut: snapshot.cut,
+                    cursor,
+                    bucket,
+                })
+                .await
+        },
+        visit,
+    )
+    .await
+}
+
+async fn scan_actions(
+    usage: record::Usage,
+    origin: i64,
+    mut page: impl AsyncFnMut(
+        ActionBucket,
+        Option<&[u8]>,
+    ) -> std::result::Result<(Vec<Entry>, u64), Status>,
+    mut visit: impl FnMut(&[crate::action_record::Edge]) -> Result<()>,
+) -> Result<()> {
+    let mut remaining = usage.actions;
+    let mut bytes_left = usage.action_bytes;
+    for bucket in ActionBucket::all(usage.actions) {
+        let mut after = None::<Vec<u8>>;
+        let mut suffix = None;
+        loop {
+            let (rows, count) = page(bucket, after.as_deref()).await?;
+            let received = rows.len() as u64;
+            if count > remaining
+                || suffix.is_some_and(|expected| count != expected)
+                || received > count
+                || count != 0 && received == 0
+            {
+                return Err(action_count_mismatch().into());
+            }
+            for row in rows {
+                row_identity(Kind::Actions, &row, origin)?;
+                let action = action_row(&row)?;
+                bytes_left = bytes_left
+                    .checked_sub(action.charged_bytes as u64)
+                    .ok_or_else(action_bytes_mismatch)?;
+                visit(&action.dependencies)?;
+                after = Some(row.key);
+            }
+            remaining -= received;
+            let left = count - received;
+            if left == 0 {
+                break;
+            }
+            suffix = Some(left);
+        }
+    }
+    if remaining != 0 {
+        return Err(action_count_mismatch().into());
+    }
+    if bytes_left != 0 {
+        return Err(action_bytes_mismatch().into());
+    }
+    Ok(())
+}
+
+fn action_count_mismatch() -> Status {
+    Status::data_loss("action row count disagrees with the catalog cut")
+}
+
+fn action_bytes_mismatch() -> Status {
+    Status::data_loss("charged action bytes disagree with the catalog cut")
+}
+
+fn reject_referenced(
+    dependencies: &[crate::action_record::Edge],
+    candidates: &[(Key, u64, i64)],
+) -> Result<()> {
+    if dependencies.iter().any(|&(hash, size)| {
+        candidates
+            .iter()
+            .any(|&(key, len, _)| (hash, size) == (key, len))
+    }) {
+        return Err(Status::failed_precondition("receipt is referenced by a stored action").into());
+    }
+    Ok(())
+}
+
 fn damaged() -> Status {
     Status::data_loss("invalid inventory row")
 }
 
-fn summarize(kind: Kind, row: &Entry, origin: i64, fingerprint: &Key) -> Result<(Key, u64, Value)> {
+fn row_identity(kind: Kind, row: &Entry, origin: i64) -> std::result::Result<(Key, u64), Status> {
     let (prefix, _) = kind.collection().bounds();
-    let (key, size) = row
-        .key
-        .strip_prefix(prefix)
-        .and_then(|key| key.split_first_chunk::<32>())
-        .and_then(|(key, size)| Some((*key, u64::from_be_bytes(size.try_into().ok()?))))
-        .ok_or_else(damaged)?;
+    let (key, size) = decode_pair(&row.key, prefix)?;
     if row.created <= origin
         || !kind.valid_size(size)
         || row.version - 1 > row.revision - row.created
     {
-        return Err(damaged().into());
+        return Err(damaged());
     }
+    Ok((key, size))
+}
 
+fn decode_pair(raw: &[u8], prefix: &[u8]) -> std::result::Result<(Key, u64), Status> {
+    raw.strip_prefix(prefix)
+        .and_then(|key| key.split_first_chunk::<32>())
+        .and_then(|(key, size)| Some((*key, u64::from_be_bytes(size.try_into().ok()?))))
+        .ok_or_else(damaged)
+}
+
+struct ActionRow {
+    result_bytes: usize,
+    charged_bytes: usize,
+    dependencies: Vec<crate::action_record::Edge>,
+}
+
+fn action_row(row: &Entry) -> Result<ActionRow> {
+    let payload = record::open_action(&row.key, &row.value)?;
+    let (result, _) = crate::action_record::split(payload)?;
+    let dependencies = crate::actions::stored_dependencies(payload)?;
+    for &(key, size) in &dependencies {
+        if size > OBJECT_LIMIT as u64 || size == 0 && key != <Key>::from(Sha256::digest([])) {
+            return Err(damaged().into());
+        }
+    }
+    Ok(ActionRow {
+        result_bytes: result.len(),
+        charged_bytes: payload.len(),
+        dependencies,
+    })
+}
+
+fn summarize(kind: Kind, row: &Entry, origin: i64, fingerprint: &Key) -> Result<(Key, u64, Value)> {
+    let (key, size) = row_identity(kind, row, origin)?;
     let mut summary = json!({
         "sha256": format!("{:x}", Output::<Sha256>::from(key)),
         "size": size.to_string(),
         "mod_revision": row.revision.to_string(),
     });
     match kind {
-        Kind::Receipts => {
-            if row.version != 1
-                || row.revision != row.created
-                || record::open(&row.key, &row.value)? != fingerprint
-            {
-                return Err(damaged().into());
-            }
-        }
+        Kind::Receipts => authenticate_receipt(row, fingerprint)?,
         Kind::Actions => {
-            let payload = record::open_action(&row.key, &row.value)?;
-            let (result, _) = crate::action_record::split(payload)?;
-            let mut dependencies = crate::actions::stored_dependencies(payload)?;
-            dependencies.sort_unstable();
+            let mut action = action_row(row)?;
+            action.dependencies.sort_unstable();
             let mut hash = Sha256::new().chain_update(b"forge-quorum-inventory-closure-v1\0");
             let mut bytes = 0_u64;
-            for &(key, size) in &dependencies {
-                if size > OBJECT_LIMIT as u64 || size == 0 && key != <Key>::from(Sha256::digest([]))
-                {
-                    return Err(damaged().into());
-                }
+            for &(key, size) in &action.dependencies {
                 hash.update(key);
                 hash.update(size.to_be_bytes());
                 bytes += size;
             }
-            summary["result_bytes"] = json!(result.len().to_string());
-            summary["charged_bytes"] = json!(payload.len().to_string());
+            summary["result_bytes"] = json!(action.result_bytes.to_string());
+            summary["charged_bytes"] = json!(action.charged_bytes.to_string());
             summary["record_bytes"] = json!(row.value.len().to_string());
-            summary["dependency_count"] = json!(dependencies.len());
+            summary["dependency_count"] = json!(action.dependencies.len());
             summary["dependency_bytes"] = json!(bytes.to_string());
             summary["closure_sha256"] = json!(format!("{:x}", hash.finalize()));
         }
@@ -241,5 +371,18 @@ fn summarize(kind: Kind, row: &Entry, origin: i64, fingerprint: &Key) -> Result<
     Ok((key, size, summary))
 }
 
+fn authenticate_receipt(row: &Entry, fingerprint: &Key) -> std::result::Result<(), Status> {
+    if row.version != 1
+        || row.revision != row.created
+        || record::open(&row.key, &row.value)? != fingerprint
+    {
+        return Err(damaged());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod turnover_tests;

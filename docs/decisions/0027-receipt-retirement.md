@@ -1,0 +1,69 @@
+# 0027. Withdraw unreferenced receipts before reusing owner space
+
+## Problem
+
+The [shared catalog](0018-shared-catalog.md) can exhaust 65,536
+receipt slots even if every disk has free space. Removing an action
+does not identify all the objects safe to drop. Other actions can share
+a blob through a nested directory. A slow upload can receive three owner
+acknowledgements, wait for maintenance, then publish an invalid receipt
+if maintenance has removed one of the acknowledged copies.
+
+## Decision
+
+Add an explicit, one-way v3 lifecycle to the two-ack catalog. Wrap the
+canonical placement bytes with a monotonically increasing receipt serial
+and, while marked, up to 16 sorted digest, size and creation-revision
+triples. Keep the original voter and owner bootstrap. An ordinary
+withdrawal changes visibility without moving an object to a different
+group. Growth and owner replacement preserve the serial. A mark and a
+placement transition cannot be active at the same time.
+
+1. Upgrade all roles and drain old writers before activation. Operators
+   serialize maintenance. A selection reads one catalog cut and
+   excludes every dependency and ticket it sees. It is advisory.
+2. Compare the exact configuration and receipt incarnations and the
+   absence of repair tickets to mark a cohort. Keep each receipt
+   readable. Fence new admissions of these digests. Writers that
+   collected acknowledgements under an old serial cannot carry that
+   proof across a serial change, even when membership stayed identical.
+3. Scan action closures at one fixed revision after marking. Check all
+   stored dependencies, row count and charged bytes. Any reference,
+   malformed record, lost historical revision or scan timeout leaves
+   the mark in place. An explicit cancellation clears it. Once the
+   scan proves absence, newly published references remain fenced until
+   the transaction deletes all selected receipts, debits usage and
+   clears the mark together. Recheck ticket absence in that transaction.
+   A definite compare failure allows bounded retry. An ambiguous
+   mutation requires inspection.
+4. If physical space is needed, stop just one owner. Lock its existing
+   volume, match its pin, check the survivors, prove each receipt and
+   repair ticket absent, and audit the store. Advance the serial and
+   repeat the absence check under the new fence. A later upload cannot
+   use the stopped owner's acknowledgement. A new two-owner admission
+   must leave repair work. Remove local manifests and then trim any
+   verified free suffix. A partial failure needs inspection and retry
+   after strict reopen. No step deletes a shared live chunk.
+
+This preserves dependencies of actions still in the catalog. A client
+holding a result whose action has already been retired has no read
+lease. Keep those builds out of the retirement window. A lifecycle
+transition can also abort unrelated in-flight admissions. A successful
+read started before withdrawal can finish after the receipt disappears.
+
+## Alternatives and limits
+
+Deleting owner bytes first can strand a visible receipt. A single
+unfenced scan can race new action publications. A reverse index could
+reduce scan cost but would require a recoverable reference update for
+every replacement, deletion and nested dependency, including upgrades
+from records with no such index. Keep the first implementation explicit
+and measurable.
+
+The [capacity drills](../VERIFICATION.md#retirement-at-both-catalog-limits)
+released slots at both count limits. Scanning 16,384 small actions
+took about five seconds in one local guest. Selection can separately
+scan all receipts, tickets and actions. A bounded result count does
+not bound the scan to that many rows. This is manual recovery for
+the [team trial](../QUORUM_TURNOVER.md). Routine eviction, independent
+host recovery and sustained high-rate write admission remain open.

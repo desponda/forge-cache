@@ -7,14 +7,19 @@
 //! complete body. A zero next length means absent. V2 inserts a one-byte
 //! replacement count and one-byte rebuild flag before the nested records,
 //! followed by that many (u64 LE generation, u8 slot, old pin, new pin) entries.
+//! V3 wraps the unchanged canonical placement record with the turnover state.
 
 mod replacement;
+mod turnover;
+
+pub(in crate::frontend::cluster::catalog) use turnover::Candidate;
 
 use super::super::{Ports, members::Members, placement::MAX_GROUPS};
 use super::config::Config;
 use replacement::Lineage;
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, io};
+use turnover::Turnover;
 
 const MAGIC: &[u8] = b"forge-catalog-routes-v1\0";
 const REPLACED: &[u8] = b"forge-catalog-routes-v2\0";
@@ -24,11 +29,14 @@ const MAX_MEMBERS_BYTES: usize = 1024;
 const HEADER_BYTES: usize = MAGIC.len() + DIGEST_BYTES + 4 + 8;
 const MAX_BYTES: usize = HEADER_BYTES + 2 * MAX_MEMBERS_BYTES + DIGEST_BYTES + Lineage::MAX_BYTES;
 
+#[derive(Clone)]
 pub(super) struct Routes {
     pub(super) aborts: u64,
     pub(super) current: Members,
     pub(super) next: Option<Members>,
     lineage: Lineage,
+    two_copy: bool,
+    turnover: Turnover,
 }
 
 impl Routes {
@@ -48,10 +56,19 @@ impl Routes {
             current: base.members.clone(),
             next: None,
             lineage: Lineage::default(),
+            two_copy: base.two_copy,
+            turnover: Turnover::default(),
         }
     }
 
     pub(super) fn decode(base: &Config, bytes: &[u8], listener: u16) -> io::Result<Self> {
+        if bytes.starts_with(turnover::MAGIC) {
+            return Self::decode_turnover(base, bytes, listener);
+        }
+        Self::decode_legacy(base, bytes, listener)
+    }
+
+    fn decode_legacy(base: &Config, bytes: &[u8], listener: u16) -> io::Result<Self> {
         if bytes.len() > MAX_BYTES {
             return Err(invalid("catalog route record exceeds its byte limit"));
         }
@@ -111,12 +128,22 @@ impl Routes {
             next,
             aborts,
             lineage,
+            two_copy: base.two_copy,
+            turnover: Turnover::default(),
         };
         routes.validate_members(base, listener)?;
         Ok(routes)
     }
 
     pub(super) fn encode(&self, base: &Config) -> io::Result<Vec<u8>> {
+        let nested = self.encode_legacy(base)?;
+        if self.serial() == 0 {
+            return Ok(nested);
+        }
+        self.turnover.wrap(&nested)
+    }
+
+    fn encode_legacy(&self, base: &Config) -> io::Result<Vec<u8>> {
         let original = base.encode()?;
         self.validate_members(base, 0)?;
         if self.aborts == 0 && self.current.generation == 1 && self.next.is_none() {
@@ -168,6 +195,9 @@ impl Routes {
         if self.rebuilding().is_some() {
             return Err(invalid("catalog slot is already rebuilding"));
         }
+        if !self.marked().is_empty() {
+            return Err(invalid("catalog turnover mark fences append"));
+        }
         base.validate(0)?;
         self.validate_members(base, 0)?;
         let mut next = self.current.clone();
@@ -175,10 +205,8 @@ impl Routes {
         next.added.push((ports, weight));
         next.ids.extend(ids);
         let routes = Self {
-            aborts: self.aborts,
-            current: self.current.clone(),
             next: Some(next),
-            lineage: self.lineage.clone(),
+            ..self.clone()
         };
         routes.validate_members(base, 0)?;
         Ok(routes)
@@ -192,12 +220,13 @@ impl Routes {
             .as_ref()
             .ok_or_else(|| invalid("no prepared catalog append"))?;
         require_successor(&self.current, next)?;
-        Ok(Self {
-            aborts: self.aborts,
+        let committed = Self {
             current: next.clone(),
             next: None,
-            lineage: self.lineage.clone(),
-        })
+            ..self.clone()
+        };
+        committed.version()?;
+        Ok(committed)
     }
 
     /// A prepared append always writes the current triple as well. Dropping
@@ -214,15 +243,20 @@ impl Routes {
                 .aborts
                 .checked_add(1)
                 .ok_or_else(|| invalid("catalog abort counter exhausted"))?,
-            current: self.current.clone(),
             next: None,
-            lineage: self.lineage.clone(),
+            ..self.clone()
         };
         aborted.version()?;
         Ok(aborted)
     }
 
     pub(super) fn version(&self) -> io::Result<i64> {
+        self.placement_version()?
+            .checked_add(i64::try_from(self.serial()).map_err(invalid)?)
+            .ok_or_else(|| invalid("catalog transition counter exhausted"))
+    }
+
+    fn placement_version(&self) -> io::Result<i64> {
         let commits = (self.current.added.len() + self.lineage.changes.len()) as u64;
         self.aborts
             .checked_add(commits)
@@ -233,8 +267,13 @@ impl Routes {
             .ok_or_else(|| invalid("catalog transition counter exhausted"))
     }
 
+    fn is_active(&self) -> bool {
+        self.next.is_none() && self.rebuilding().is_none()
+    }
+
     fn validate_members(&self, base: &Config, listener: u16) -> io::Result<()> {
         self.version()?;
+        self.turnover.validate(base.two_copy, self.is_active())?;
         let validate = |members: &Members| -> io::Result<()> {
             let ports = members.ports(&base.groups).map_err(invalid)?;
             let mut pins = HashSet::with_capacity(ports.len() * 3);

@@ -174,7 +174,7 @@ impl Routes {
         old: [u8; 32],
         new: [u8; 32],
     ) -> io::Result<Self> {
-        if !base.two_copy || self.next.is_some() || self.lineage.rebuilding {
+        if !base.two_copy || !self.is_active() || !self.marked().is_empty() {
             return Err(invalid("replacement requires an active two-copy placement"));
         }
         if self.lineage.changes.len() >= MAX_CHANGES {
@@ -198,10 +198,9 @@ impl Routes {
         });
         lineage.rebuilding = true;
         let route = Self {
-            aborts: self.aborts,
             current,
-            next: None,
             lineage,
+            ..self.clone()
         };
         route.validate_members(base, 0)?;
         Ok(route)
@@ -214,10 +213,8 @@ impl Routes {
         let mut lineage = self.lineage.clone();
         lineage.rebuilding = false;
         let route = Self {
-            aborts: self.aborts,
-            current: self.current.clone(),
-            next: None,
             lineage,
+            ..self.clone()
         };
         route.version()?;
         Ok(route)
@@ -251,11 +248,31 @@ impl Routes {
     /// Compare decoded routes. The caller also checks catalog origin, etcd
     /// revision monotonicity, and row version.
     pub(in crate::frontend::cluster::catalog) fn follows(&self, previous: &Self) -> bool {
-        let (Ok(version), Ok(prior_version)) = (self.version(), previous.version()) else {
+        let (Ok(placement), Ok(prior_placement)) =
+            (self.placement_version(), previous.placement_version())
+        else {
             return false;
         };
-        if version <= prior_version
-            || self.aborts < previous.aborts
+        if placement < prior_placement
+            || !self
+                .turnover
+                .follows(&previous.turnover, placement != prior_placement)
+            || self.version().is_err()
+            || previous.version().is_err()
+        {
+            return false;
+        }
+        if placement == prior_placement {
+            // A lifecycle-only successor cannot change a pending placement
+            // or exhibit a different history at the same placement version.
+            return self.serial() > previous.serial()
+                && self.is_active()
+                && previous.is_active()
+                && self.aborts == previous.aborts
+                && self.current == previous.current
+                && self.lineage.changes == previous.lineage.changes;
+        }
+        if self.aborts < previous.aborts
             || !self.lineage.changes.starts_with(&previous.lineage.changes)
             || (self.lineage.rebuilding
                 && self.lineage.changes.len() == previous.lineage.changes.len())

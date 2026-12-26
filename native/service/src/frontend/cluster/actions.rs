@@ -50,17 +50,24 @@ impl Cluster {
         let descriptors = outputs.descriptors();
         // Reading an unpublished descriptor must never reveal its leaves.
         // For file-only actions preserve the single receipt query.
-        if let Some(catalog) = self.catalog() {
+        let serial = if let Some(catalog) = self.catalog() {
             if descriptors.is_empty() {
                 catalog
                     .require(&outputs.payloads().collect::<Vec<_>>())
-                    .await?;
+                    .await?
             } else {
-                catalog.require(&descriptors).await?;
+                catalog.require(&descriptors).await?
             }
-        }
+        } else {
+            0
+        };
         let (view, revision) = self.routed()?;
         let route = view.as_ref();
+        if route.receipt_serial() != serial {
+            return Err(Status::aborted(
+                "receipt lifecycle changed during action admission",
+            ));
+        }
         // Large two-copy CAS acknowledgements do not relax ActionCache
         // publication. Require actual reads from all pins, even when the
         // CAS route would skip a cooling owner. Lookups retain their
@@ -96,10 +103,10 @@ impl Cluster {
         if !descriptors.is_empty()
             && let Some(catalog) = self.catalog()
         {
-            catalog
+            let children = catalog
                 .require(&outputs.payloads().collect::<Vec<_>>())
                 .await?;
-            if self.routed()?.1 != revision {
+            if children != serial || self.routed()?.1 != revision {
                 return Err(Status::aborted(
                     "placement changed while resolving directory outputs",
                 ));

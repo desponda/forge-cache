@@ -275,6 +275,16 @@ pub(crate) async fn status(file: &str) -> Result<()> {
         "destination":target.map(|t|t.0),"weight":target.map(|t|t.1),
         "worker_revision":worker,"repairs":pending_repairs,"acks":if catalog.base.two_copy {2} else {3},"objects":snapshot.usage.blobs,"actions":snapshot.usage.actions
     });
+    if routes.serial() != 0 {
+        report["receipt_serial"] = serde_json::json!(routes.serial());
+        report["marked_receipts"] = serde_json::Value::Array(routes.marked().iter().map(|&(digest,size,created)| {
+            serde_json::json!({
+                "sha256": format!("{:x}", sha2::digest::Output::<sha2::Sha256>::from(digest)),
+                "size": size.to_string(),
+                "mod_revision": created.to_string(),
+            })
+        }).collect());
+    }
     if let Some(slot) = routes.rebuilding() {
         report["rebuilding_slot"] = serde_json::json!(slot);
     }

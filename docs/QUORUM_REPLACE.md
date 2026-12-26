@@ -11,9 +11,11 @@ from a second loss or a host failure.
 ## Establish the current placement
 
 Use replacement-aware binaries for both pool workers, standalone routers
-and operator commands before changing the route. After the first
-replacement, those processes must continue to understand the replacement
-route format. Keep a reachable majority of the original voters, both
+and operator commands before changing the route. The first replacement
+writes v2 when turnover is disabled. After
+[turnover activation](QUORUM_TURNOVER.md#before-enabling), use v3-capable
+binaries. Replacement records the new pin inside v3 and preserves the
+receipt serial. Keep a reachable majority of the original voters, both
 survivors in the affected triple and the original `quorum.conf`.
 The source installer's `./team-cache start` reopens an existing matching
 installation. It refuses to replace an installed executable, kit or unit
@@ -53,7 +55,9 @@ env -i PATH="$BIN" LC_ALL=C FORGE_MIRROR_ACKS=2 forge-service quorum-status "$CO
 
 Record the active `generation` as `GENERATION` and save the ordered
 `groups`. If status reports `copying` or `rebuilding`, resolve that
-transition first. Existing repair tickets do not prevent replacement.
+transition first. A nonempty `marked_receipts` also blocks replacement.
+Resolve the mark through the turnover procedure before continuing.
+Existing repair tickets do not prevent replacement.
 Use the single `quorum-status` object for the current catalog state.
 An `active` state does not establish owner health. The source installer's
 `./team-cache status` checks the pool and runs the installed kit's full

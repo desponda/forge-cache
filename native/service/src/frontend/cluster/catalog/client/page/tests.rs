@@ -408,3 +408,174 @@ fn repair_page_retains_mod_revision_and_requires_exact_progress() {
         assert_eq!(validate_repair(reply).unwrap_err().code(), Code::DataLoss);
     }
 }
+
+#[test]
+fn action_buckets_cover_the_namespace_at_each_canonical_width() {
+    for (count, width) in [
+        (0, 256),
+        (255, 256),
+        (256, 16),
+        (4096, 16),
+        (4097, 1),
+        (16384, 1),
+    ] {
+        let ranges: Vec<_> = ActionBucket::all(count).map(ActionBucket::bounds).collect();
+        assert_eq!(ranges.len(), 256 / width);
+        let prefix = b"/forge/v1/a/";
+        assert_eq!(ranges.first().unwrap().0, prefix);
+        assert_eq!(ranges.last().unwrap().1, b"/forge/v1/a0");
+        for (i, pair) in ranges.windows(2).enumerate() {
+            let boundary = [prefix.as_slice(), &[((i + 1) * width) as u8]].concat();
+            assert_eq!(pair[0].1, boundary);
+            assert_eq!(pair[1].0, boundary);
+        }
+    }
+}
+
+fn action_window(bucket: usize, cursor: Option<&[u8]>) -> ActionPage<'_> {
+    ActionPage {
+        epoch: GUARD,
+        cut: REVISION,
+        cursor,
+        bucket: ActionBucket::all(4097).nth(bucket).unwrap(),
+    }
+}
+
+fn action_key(first: u8, index: u64) -> Vec<u8> {
+    record::action_key([first; 32], index)
+}
+
+fn action_reply(first: u8, rows: usize, count: i64, more: bool) -> TxnReply {
+    let mut reply = response(0, rows, count, more);
+    for (i, row) in read(&mut reply).rows.iter_mut().enumerate() {
+        row.key = action_key(first, i as u64);
+        row.value = record::seal_action(&row.key, b"").unwrap();
+    }
+    reply
+}
+
+#[test]
+fn action_windows_keep_the_historical_cut_and_exclusive_cursor() {
+    let key = action_key(7, 8);
+    let window = action_window(7, Some(&key));
+    let txn = window.request().unwrap();
+    assert_eq!(txn.conditions.len(), 1);
+    assert_eq!(
+        txn.conditions[0].encode_to_vec(),
+        b"\x10\x02\x1a\x10/forge/v1/config\x30\x12"
+    );
+    let [op] = txn.ops.as_slice() else {
+        panic!("expected one range")
+    };
+    let Some(RequestOp::Get(range)) = &op.op else {
+        panic!("expected a read")
+    };
+    assert_eq!(range.key, [&key[..], b"\0"].concat());
+    assert_eq!(range.end, b"/forge/v1/a/\x08");
+    assert_eq!((range.revision, range.order, range.limit), (REVISION, 0, 8));
+
+    assert_eq!(
+        action_window(8, Some(&key)).request().unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    let ordinary = Page {
+        epoch: GUARD,
+        cut: Some(REVISION),
+        cursor: None,
+        collection: Collection::Actions,
+        limit: 8,
+    };
+    assert_eq!(
+        ordinary.request().unwrap_err().code(),
+        Code::InvalidArgument
+    );
+}
+
+#[test]
+fn action_window_refuses_out_of_range_and_malformed_replies() {
+    let page = action_window(7, None);
+    for (rows, count, more) in [(0, 0, false), (8, 8, false), (8, 9, true)] {
+        assert!(
+            page.validate(CLUSTER, VOTER, action_reply(7, rows, count, more))
+                .is_ok()
+        );
+    }
+    let errors = [
+        action_reply(6, 1, 1, false),
+        action_reply(8, 1, 1, false),
+        action_reply(7, 9, 9, false),
+        action_reply(7, 7, 9, true),
+        action_reply(7, 8, 9, false),
+        action_reply(7, 8, 8, true),
+    ];
+    for reply in errors {
+        assert_eq!(
+            page.validate(CLUSTER, VOTER, reply).unwrap_err().code(),
+            Code::DataLoss
+        );
+    }
+    for mutate in [
+        (|row: &mut Entry| row.key.push(0)) as fn(&mut Entry),
+        |row| row.key = b"/forge/v1/a/\x07".to_vec(),
+        |row| row.revision = REVISION + 1,
+        |row| {
+            row.value.pop();
+        },
+    ] {
+        let mut reply = action_reply(7, 1, 1, false);
+        mutate(&mut read(&mut reply).rows[0]);
+        assert_eq!(
+            page.validate(CLUSTER, VOTER, reply).unwrap_err().code(),
+            Code::DataLoss
+        );
+    }
+    let cursor = action_key(7, 0);
+    let repeated = action_reply(7, 1, 1, false);
+    assert_eq!(
+        action_window(7, Some(&cursor))
+            .validate(CLUSTER, VOTER, repeated)
+            .unwrap_err()
+            .code(),
+        Code::DataLoss
+    );
+
+    let aborted = TxnReply {
+        applied: false,
+        responses: Vec::new(),
+        ..action_reply(7, 0, 0, false)
+    };
+    assert_eq!(
+        page.validate(CLUSTER, VOTER, aborted).unwrap_err().code(),
+        Code::Aborted
+    );
+}
+
+#[test]
+fn only_operator_action_windows_admit_eight_maximum_values() {
+    use super::super::{MAX_WIRE, TransactionMode};
+
+    let mut reply = action_reply(7, 8, 8, false);
+    for row in &mut read(&mut reply).rows {
+        row.value
+            .resize(record::HEADER_LEN + record::MAX_PAYLOAD, 0);
+    }
+    let maximum = TransactionMode::HistoricalActions.response_limit();
+    assert_eq!(maximum, 8_421_376);
+    assert!(reply.encoded_len() > MAX_WIRE);
+    assert!(reply.encoded_len() <= maximum);
+    assert_eq!(
+        action_window(7, None)
+            .validate(CLUSTER, VOTER, reply)
+            .unwrap()
+            .0
+            .len(),
+        8
+    );
+    for mode in [
+        TransactionMode::Read,
+        TransactionMode::Write,
+        TransactionMode::HistoricalInventory,
+    ] {
+        assert_eq!(mode.response_limit(), MAX_WIRE);
+    }
+}

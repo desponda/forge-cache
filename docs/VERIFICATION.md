@@ -95,6 +95,73 @@ bootstrap, matching installed binary and six post-replacement pins.
 These small trials exercise the protocol and leave sustained availability
 and throughput on independent disks open.
 
+## Retirement at both catalog limits
+
+Run the [small retirement and sweep drills](QUORUM_TURNOVER.md#verification)
+first. For these tests use trusted absolute paths in
+`FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` to etcd and etcdctl 3.7.5.
+Use an isolated Linux TMPDIR with at least 1 GiB available. Run these
+sequentially, with up to ten minutes for the action trial.
+
+The first command checks that retirement blocks stale reads on the same
+warm router, including through batch and range requests. It also checks
+that marking and preparing growth exclude one another, then exercises a
+live append and writes to the new cohort. Both passed on Linux with real
+voters. The second command checks a sparse catalog with
+a final protected action and a dense prefix spanning several pages.
+The last two commands fill the catalogs separately.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- --ignored --test-threads=1 turnover_growth:: turnover_ram::
+FORGE_TEST_TURNOVER_WINDOWS=1 cargo test --locked --offline \
+  --manifest-path native/service/Cargo.toml --test quorum_pool -- \
+  --ignored --exact turnover_windows::sparse_skewed_action_pages_preserve_the_late_dependency
+FORGE_TEST_TURNOVER_CAPACITY=1 cargo test --locked --offline \
+  --manifest-path native/service/Cargo.toml --test quorum_pool -- \
+  --ignored --exact turnover_capacity::receipt_turnover_releases_capacity_to_second_router --nocapture
+FORGE_TEST_TURNOVER_ACTIONS=1 cargo test --locked --offline \
+  --manifest-path native/service/Cargo.toml --test quorum_pool -- \
+  --ignored --exact turnover_actions::full_action_catalog_retires_one_orphan --nocapture
+```
+
+The original one-row walker at `422f444e` ran in two separate ARM64
+Linux guests. Each run used a debug service, three real
+voters, three owner processes, two independent routers and memory-backed
+scratch on one host.
+
+| Limit | What the test observed |
+| --- | --- |
+| 65,536 receipts | A full scan selected 16 candidates in 1.05 s. Retiring two let the second router admit precisely two more. The next distinct write was refused. After reopening one router and all owners, the protected action and new blobs remained readable and the withdrawn keys missed. Direct owner reads still found the old bytes. |
+| 16,384 actions | At 1,146,880 charged bytes, selection found one orphan in 5.12 s. The action count blocked a further admission. The operator could not retire a referenced blob. The successful retirement scanned for 5.08 s. All 21 reads and 21 writes succeeded, 20 of each during retirement. The final cut accounted for all 21 new receipts and the original protected output was present on every owner. |
+
+### Eight-row operator pages
+
+With the same guest profile, the eight-row walker at `92cf9e8e` found the
+orphan at 16,384 actions in 644 ms and completed retirement in 654 ms.
+Three reads and three writes succeeded, two of each during retirement.
+The final revision contained all three new receipts, and all three
+owners retained the protected output. The action fill took 27.06 s
+compared with 23.97 s on the first run. At 65,536 receipts the selector
+took 1.64 s compared with 1.05 s. The optimization targets action
+scans. Receipt scanning still walks the entire receipt set. These
+observations are individual runs with different foreground overlap.
+
+The additional sparse trial uses a directory-enabled router. It
+protects a Tree leaf in the final range while the preceding keys share
+a dense prefix. It exercises a durable mark, cancellation and refusal
+to retire the protected output. The first fixture omitted the directory
+flag and attempted inline log bytes. The corrected trial varies legal
+file metadata and keeps the implicit empty file out of the receipt set.
+
+The voter oracle reads the full action count through a one-key JSON
+range, then checks usage at the returned revision. The first attempt
+used a count-only option incompatible with JSON in this etcdctl version.
+The scan timings are individual observations at low foreground load.
+They do not establish a sustained eviction rate, durability under power
+loss or latency on independent hosts. Test the separate
+[64 MiB action byte limit](#shared-catalog-at-the-action-limit) as well.
+
 ## Shared catalog at the action limit
 
 Run the [inventory checks](QUORUM_INVENTORY.md) and the

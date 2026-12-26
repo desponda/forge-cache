@@ -31,7 +31,7 @@ fn hex(key: Key) -> String {
     format!("{:x}", Output::<Sha256>::from(key))
 }
 
-struct Source<'a> {
+pub(super) struct Source<'a> {
     slot: usize,
     ports: Ports,
     epoch: &'a Epoch,
@@ -47,15 +47,21 @@ impl<'a> Source<'a> {
         if request.generation != placement.generation || placement.added.is_empty() {
             return Err("reclaim requires the active generation after a committed append".into());
         }
+        let source = Self::member(catalog, epoch, request.port)?;
+        if source.pin() != request.pin {
+            return Err("reclaim source pin differs from the current member".into());
+        }
+        Ok(source)
+    }
+
+    pub(super) fn member(catalog: &Catalog, epoch: &'a Epoch, port: u16) -> Result<Self> {
+        let placement = &epoch.routes.current;
         let groups = placement.ports(&catalog.base.groups)?;
         let slot = groups
             .iter()
             .flatten()
-            .position(|&p| p == request.port)
+            .position(|&p| p == port)
             .ok_or("source port is not in this placement")?;
-        if placement.ids[slot] != request.pin {
-            return Err("reclaim source pin differs from the current member".into());
-        }
         Ok(Self {
             slot,
             ports: groups[slot / 3],
@@ -63,9 +69,13 @@ impl<'a> Source<'a> {
         })
     }
 
+    pub(super) fn pin(&self) -> Key {
+        self.epoch.routes.current.ids[self.slot]
+    }
+
     // Under the two-ack policy the other two members must still be
     // available while this volume is offline. Observations expire.
-    async fn survivors(&self) -> Result<()> {
+    pub(super) async fn survivors(&self) -> Result<()> {
         let deadline = Instant::now() + health::PROBE_LIMIT;
         for (offset, port) in self.ports.iter().copied().enumerate() {
             if offset != self.slot % 3 {
