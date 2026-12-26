@@ -38,13 +38,18 @@ From the repository root, set `SCRATCH` to an existing private APFS
 scratch directory, `BOOT` to the directory holding the kernel and initrd,
 `ETCD` to the directory holding both etcd binaries, `TEMPLATES` to the
 image template directory, and `LOCK` to the existing shared worker lock
-file used by all local guest runners. Set `STOCK_SOURCE` to a clean
-checkout with the source revision for the stock binaries. To reproduce
-the measured pair, use the two revisions listed below. The macOS
-cross-build uses Clang and ar for the SHA-256 assembly dependency.
+file used by all local guest runners. Use this checkout for the harness.
+To repeat the measured configuration, build the stock service and probe
+from the public revision below. Its `native` tree matches the measured
+source. To test a new service use that clean checkout for `STOCK_SOURCE`
+and record the new revision and binary digests. The macOS cross-build
+uses Clang and ar for the SHA-256 assembly dependency.
 
 ```sh
 dual=test/guest/quorum-growth/vm/dual
+STOCK_SOURCE="$SCRATCH/stock-source"
+git worktree add --detach "$STOCK_SOURCE" 199ef5ee6392911c1096867261e5d4efde9d564e
+test "$(git -C "$STOCK_SOURCE" rev-parse HEAD:native)" = 830cea331c9d16299bc563b97d6304c490415fa8
 stock="$SCRATCH/stock"
 mkdir "$stock"
 CC_aarch64_unknown_linux_musl=clang AR_aarch64_unknown_linux_musl=ar \
@@ -138,19 +143,12 @@ these checks.
 
 ## Measured pair
 
-The following identifiers describe the original local test builds.
-Use this directory and the commands above for a new trial. The launcher,
-guest scripts and verifier used harness commit
-`232e752bb9982207dfed2cf6a036c3fe6034a223`. The Rust client and relay
-binaries were reused from the `126ce364` harness build, with unchanged
-client and relay sources. The stock
-`forge-service` and `quorum-growth-probe` came from
-`9cb868913d39a03addb2adb7852578bc09e40ee7`, built with `guest-lab`,
-`--release` and the ARM64 musl target. The service and protocol sources matched between the
-local stock build and the local harness build. The integrated branch
-includes later service changes outside that measurement. Record the two
-revisions separately. A rebuild should record its own artifact hashes.
-The measured stock binaries had these SHA-256 digests:
+The original local build of `forge-service` and `quorum-growth-probe`
+used the `native` tree pinned above, with `guest-lab`, `--release` and
+the ARM64 musl target. This directory contains the tested launcher,
+guest scripts, Rust client, relay and verifier. Only the guide changed
+between that test and integration. These were the measured stock binary
+digests. A rebuild should report its own digests:
 
 ```text
 64db62418af2a573f62c201296ea9d3217e89cab53179afab7395a73cdc8ef72  forge-service
@@ -180,7 +178,7 @@ transient allocation between samples are unmeasured. The run acquired
 the shared lock with 4,801,340 KiB free, using an operator-side
 1,800-second lock wait. Phase deadlines were unchanged.
 
-The preceding reviewed harness `126ce364` had two startup failures on
+The preceding harness had two startup failures on
 separate disposable stages. The first stopped before fresh readiness
 when five owners and all three voters received `Permission denied`
 executing the stock binaries from `/host`. The retry passed fresh in
@@ -192,7 +190,7 @@ denial remains unexplained. The successful pair extended the
 controller's verified guest-local copy path to every role. Earlier
 transcripts remain replayable with their staged verifiers.
 
-An earlier prototype with stock binaries at `4d75f32c` also passed both
+An earlier prototype with a different stock build also passed both
 phases, with one read retry and 30 direct copies after reopen. Its
 failed attempts exposed an idle relay replay, buffered readiness
 logging and an audit mode variable collision. The loopback regression
