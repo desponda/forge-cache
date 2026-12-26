@@ -63,6 +63,10 @@ impl Cluster {
             OutputProfile::Standard => None,
         };
         let call = self.check_outputs(result, publish, profile, deadline, action_epoch);
+        // A full proof includes the streaming and growth state machines.
+        // Pass only a pinned reference through the timer, so its construction
+        // and polling do not move another copy of the proof on the stack.
+        tokio::pin!(call);
         let Some(deadline) = deadline else {
             return call.await;
         };

@@ -1,5 +1,11 @@
 # Architecture
 
+The offline [build comparison](CACHE_DIAGNOSIS.md#compare-two-logs-against-one-reference)
+weights both cache runs with one local execution log. Only unique matching
+actions in all three logs contribute to the paired delta. It retains one
+bounded action index per log and releases each log text after indexing.
+No price, duration or access history is written to serving metadata.
+
 A [team deployment](TEAM_CACHE.md) gives the client one loopback address.
 [Decision 0023](decisions/0023-team-endpoint.md) covers the listener and
 metadata admission limits. The [source installer](TEAM_CACHE.md#start-from-source)
@@ -221,6 +227,13 @@ mark, waits 60 seconds and checks it again before scanning actions.
 Streaming action lookups recheck CONFIG after the last owner proof,
 including before activation. This costs a read on the standard two-copy
 path. No hit updates persistent metadata.
+
+During [receipt turnover](decisions/0027-receipt-retirement.md), a sealed
+action payload total of at most 4 MiB allows up to 64 rows per historical
+page. Above it the operator requests eight rows. Both plans validate
+the entire action set at one revision, including empty ranges and
+directory references. Both reconcile count and bytes before clearing
+a withdrawal. Public inventory pagination stays the same.
 
 [Pressure planning](QUORUM_TURNOVER.md#plan-a-batch) uses the same
 read-only cut as candidate selection. The operator pages through all

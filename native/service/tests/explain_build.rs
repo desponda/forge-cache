@@ -74,6 +74,37 @@ fn invoke(before: &str, after: &str, options: &[&str]) -> Output {
     .expect("explain must exit and report within the fixture bounds")
 }
 
+#[test]
+fn explain_weighted_compare_never_waits_for_a_log_writer() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+
+    let dir = Dir::new();
+    fs::write(dir.0.join("regular"), "{}\n").unwrap();
+    mkfifoat(CWD, dir.0.join("pending"), Mode::RUSR | Mode::WUSR).unwrap();
+    for (index, label) in ["reference", "baseline", "candidate"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut files = ["regular"; 3];
+        files[index] = "pending";
+        let outcome = process::output(
+            Command::new(env!("CARGO_BIN_EXE_forge-service"))
+                .env_clear()
+                .current_dir(&dir.0)
+                .args(["explain", "--weighted-compare"])
+                .args(files),
+            Duration::from_secs(5),
+            8 * 1024,
+        )
+        .expect("a named pipe must be rejected even without a writer");
+        assert_eq!(outcome.status.code(), Some(1));
+        assert!(outcome.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&outcome.stderr).contains(&format!(
+            "{label} log: expected a regular execution log file"
+        )));
+    }
+}
+
 fn assert_redacted(text: &str) {
     for value in [COMMAND_SECRET, ENV_SECRET] {
         assert!(
@@ -301,4 +332,132 @@ fn explain_weighted_reports_reference_time_without_candidate_timing() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("reference log: record 1"));
+}
+
+#[test]
+fn explain_weighted_compare_uses_one_reference_and_three_logs() {
+    let dir = Dir::new();
+    let reference_path = dir.0.join("reference.json");
+    let action = |name: &str, tag: u8, hit: bool| {
+        let mut row = spawn(name, CHANGED, tag, hit);
+        row["digest"] = json!({
+            "hash": format!("{tag:064x}"), "sizeBytes": "148", "hashFunctionName": "SHA256"
+        });
+        for field in ["remotable", "cacheable", "remoteCacheable"] {
+            row[field] = json!(true);
+        }
+        row
+    };
+    let log = |rows: &[Value]| {
+        rows.iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>()
+    };
+    let mut reference = [
+        action("compile", 12, false),
+        action("link", 13, false),
+        action("package", 14, false),
+    ];
+    for (row, duration) in reference.iter_mut().zip(["6s", "3s", "1s"]) {
+        row["metrics"] = json!({"executionWallTime": duration});
+    }
+    fs::write(&reference_path, log(&reference)).unwrap();
+    let reference_path = reference_path.to_str().unwrap();
+
+    let mut package = action("package", 14, true);
+    package["runner"] = json!("disk cache hit");
+    let baseline = log(&[
+        action("compile", 12, true),
+        action("link", 13, false),
+        package,
+    ]);
+    let candidate = log(&[action("link", 13, true), action("compile", 12, false)]);
+    let compare = |baseline: &str, candidate: &str| -> Value {
+        let output = invoke(baseline, candidate, &["--weighted-compare", reference_path]);
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_redacted(&stdout);
+        serde_json::from_str(&stdout).unwrap()
+    };
+
+    let report = compare(&baseline, &candidate);
+    let delta = "candidate_minus_baseline_remote_hit_reference_execution_ns";
+    assert_eq!(report["schema"], "forge-explain-weighted-comparison-v1");
+    assert_eq!(report["reference"]["eligible_execution_ns"], "10000000000");
+    assert_eq!(
+        report["baseline"]["verified_remote_hit_reference_time_share_ppm"],
+        600_000
+    );
+    assert_eq!(
+        report["candidate"]["verified_remote_hit_reference_time_share_ppm"],
+        300_000
+    );
+    assert_eq!(
+        report["candidate"]["unmatched_eligible_reference_actions"]["no_candidate_key"],
+        1
+    );
+    assert_eq!(
+        report["paired"],
+        json!({
+            "actions": 2,
+            "reference_execution_ns": "9000000000",
+            "reference_time_coverage_ppm": 900_000,
+            "baseline": {
+                "remote_hits": 1,
+                "remote_hit_reference_execution_ns": "6000000000",
+                "non_remote_hit_reference_execution_ns": "3000000000",
+                "weighted_remote_hit_rate_ppm": 666_666,
+            },
+            "candidate": {
+                "remote_hits": 1,
+                "remote_hit_reference_execution_ns": "3000000000",
+                "non_remote_hit_reference_execution_ns": "6000000000",
+                "weighted_remote_hit_rate_ppm": 333_333,
+            },
+            "candidate_minus_baseline_remote_hit_reference_execution_ns": "-3000000000",
+        })
+    );
+
+    let swapped = compare(&candidate, &baseline);
+    assert_eq!(swapped["reference"], report["reference"]);
+    assert_eq!(swapped["baseline"], report["candidate"]);
+    assert_eq!(swapped["candidate"], report["baseline"]);
+    assert_eq!(swapped["paired"]["baseline"], report["paired"]["candidate"]);
+    assert_eq!(swapped["paired"]["candidate"], report["paired"]["baseline"]);
+    assert_eq!(swapped["paired"]["actions"], 2);
+    assert_eq!(swapped["paired"]["reference_execution_ns"], "9000000000");
+    assert_eq!(swapped["paired"]["reference_time_coverage_ppm"], 900_000);
+    assert_eq!(swapped["paired"][delta], "3000000000");
+
+    let mut failed_package = action("package", 14, true);
+    failed_package["status"] = json!("FAILED");
+    failed_package["exitCode"] = json!(1);
+    let failed = compare(&baseline, &format!("{candidate}{failed_package}\n"));
+    assert_eq!(failed["paired"], report["paired"]);
+    assert_eq!(
+        failed["candidate"]["observations"]["observed_remote_hit_records"],
+        2
+    );
+    assert_eq!(failed["candidate"]["matched"]["remote_hits"], 1);
+    assert_eq!(
+        failed["candidate"]["unmatched_eligible_reference_actions"]["invalid_candidate_evidence"],
+        1
+    );
+
+    let malformed = invoke(
+        r#"{"runner":"local","runner":"remote"}"#,
+        "{}",
+        &["--weighted-compare", reference_path],
+    );
+    assert!(!malformed.status.success());
+    assert!(malformed.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&malformed.stderr).contains("baseline log: record 1"));
+
+    let missing = invoke("{}", "{}", &["--weighted-compare"]);
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr)
+            .contains("REFERENCE.json BASELINE.json CANDIDATE.json")
+    );
 }
