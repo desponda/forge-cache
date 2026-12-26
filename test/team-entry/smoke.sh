@@ -200,6 +200,11 @@ refuses 'refus|mismatch|exist|conflict|overwrite' start
 cmp -s "$fixture/conflict.original" "$units/forge-team-pool.service" || fail 'clobbered a conflicting unit'
 no_provision
 
+case_setup extra-dependency
+mode extra-dependency
+refuses 'unexpected fresh backend dependency' start
+no_provision
+
 case_setup existing-bootstrap
 mkdir "$home/.local/state" "$state"
 printf 'preserve this bootstrap even without a complete root\n' >"$state/quorum.conf"
@@ -255,6 +260,7 @@ unchanged_unrelated
 mode normal
 prior=$(mutations)
 succeeds status
+grep -Fxq 'mock team status, health and capacity' "$fixture/stdout" || fail 'status omitted the kit report'
 [ "$(mutations)" = "$prior" ] || fail 'status mutated the running installation'
 succeeds start
 [ "$(grep -c '^kit:bootstrap$' "$fixture/events")" -eq 1 ] || fail 'repeat start bootstrapped again'
@@ -285,9 +291,34 @@ unchanged_unrelated
 prior=$(mutations)
 code=0
 run status >"$fixture/stdout" 2>"$fixture/stderr" || code=$?
+[ "$code" -ne 0 ] || fail 'stopped status unexpectedly succeeded'
 [ "$code" -ne 124 ] && [ "$code" -ne 137 ] || fail 'stopped status exceeded the fixture deadline'
 no_unexpected
 [ "$(mutations)" = "$prior" ] || fail 'status restarted the stopped cache'
+
+mode normal
+succeeds start
+grep -Fxq 'grpc://127.0.0.1:19000' "$fixture/stdout" || fail 'restarted cache lacks the ready endpoint'
+[ "$(grep -c '^kit:bootstrap$' "$fixture/events")" -eq 1 ] || fail 'restart bootstrapped again'
+[ "$(grep -c '^kit:enroll$' "$fixture/events")" -eq 1 ] || fail 'restart enrolled again'
+cmp -s "$fixture/config.original" "$state/quorum.conf" || fail 'restart replaced the bootstrap'
+cmp -s "$fixture/owner.original" "$state/owner-1/preserve" || fail 'restart changed the owner store'
+succeeds stop
+stopped
+
+case_setup stale-status
+succeeds start
+grep -q '^readiness:pool$' "$fixture/events" || fail 'missing previous readiness observation'
+[ -f "$fixture/active-pool" ] && [ -f "$fixture/active-backend" ] || fail 'incomplete stale-status setup'
+# Only the pool exits. Its earlier readiness remains in the stub journal.
+rm "$fixture/active-pool"
+prior=$(mutations)
+refuses 'team pool is inactive' status
+grep -Fxq 'mock team status, health and capacity' "$fixture/stdout" || fail 'catalog and owners were not healthy in the stale-status case'
+if grep -Fxq 'grpc://127.0.0.1:19000' "$fixture/stdout"; then fail 'status announced the stopped endpoint'; fi
+[ "$(mutations)" = "$prior" ] || fail 'status changed units after the pool exited'
+succeeds stop
+stopped
 
 case_setup health-fails
 mode health-fails

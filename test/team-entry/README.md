@@ -15,8 +15,11 @@ the test can check preservation and backend cleanup independently.
 
 The ready-path case holds the endpoint readiness observation while the pool
 unit is already active. Start must wait for that observation before showing
-the cache endpoint. Repeated start must preserve the original enrollment.
-Status observes state. The stop case allows the target to become inactive
-while its owners and voters are still draining. Stop must wait for those
-services or stop them explicitly, and leave the persistent root and unrelated
-user units intact. This suite covers wrapper behavior with local doubles.
+the cache endpoint. Repeated start and restart after stop must preserve
+the original enrollment and owner data. An independent status case keeps the
+catalog healthy and the old readiness log available after the pool exits.
+Status must report an inactive pool without changing the installation.
+The stop case lets the target become inactive while its owners and voters
+are still draining. Stop must wait for those services or stop them
+explicitly, and leave the persistent root and unrelated user units intact.
+This suite covers wrapper behavior with local doubles.

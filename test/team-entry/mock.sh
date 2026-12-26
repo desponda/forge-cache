@@ -172,7 +172,15 @@ manager() {
                         printf 'LoadState=not-found\nFragmentPath=\nDropInPaths=\n'
                     fi
                     ;;
-                *) : ;;
+                *' --property=Wants '*)
+                    [ "$1" = forge-team-backend.target ] || unexpected "$verb $*"
+                    printf '%s %s' \
+                        'forge-team-voter@1.service forge-team-voter@2.service forge-team-voter@3.service' \
+                        'forge-team-owner@1.service forge-team-owner@2.service forge-team-owner@3.service'
+                    if [ "$mode" = extra-dependency ]; then printf ' %s' forge-team-extra.target; fi
+                    printf '\n'
+                    ;;
+                *) unexpected "$verb $*" ;;
             esac
             ;;
         *) unexpected "$verb $*" ;;
@@ -211,8 +219,7 @@ kit() {
     case $3 in
         bootstrap)
             [ ! -e "$state" ] || unexpected 'bootstrapping over an existing root'
-            mkdir "$state"
-            mkdir "$state/owner-1"
+            mkdir -m 700 "$state" "$state/owner-1"
             printf '%s\n' 'user payload guard' >"$state/owner-1/preserve"
             if [ "$mode" = bootstrap-fails ]; then
                 printf '%s\n' 'stub bootstrap provisioning failed' >&2
