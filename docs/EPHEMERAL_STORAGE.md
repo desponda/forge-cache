@@ -32,6 +32,12 @@ The installed kit does not split owner disks from voter data. Its optional
 does not make an instance-store root durable or add recovery from losing
 that root.
 
+The [five-disk rehearsal](../test/guest/disposable-owner/README.md)
+uses independent owner paths. It withdraws a guest filesystem, accepts a
+large output on the two survivors, then verifies a new build during
+replacement. The test uses a persistent catalog and a preprovisioned spare.
+It does not exercise a cloud provider's lifecycle.
+
 ## Check the mount before every reopen
 
 Fence the previous writer and confirm it has exited. In the service's

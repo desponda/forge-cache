@@ -44,9 +44,11 @@ stop reconstruction mid-copy and resume against the published placement.
    An [installed Bazel trial](VERIFICATION.md#publish-a-build-result-during-an-owner-outage)
    cached an edit with one owner offline, served a hit, repaired that owner
    and read the result back from it alone. The update used the shared large
-   opt-in. Exercise a complete build under pressure on independent hosts. Bound
-   failure time with no spare, then [rebuild online](QUORUM_REPLACE.md#when-a-local-disk-disappears)
-   with a repair bandwidth limit.
+   opt-in. The [five-volume trial](../test/guest/disposable-owner/README.md)
+   withdrew an ext4 filesystem and published another result under the
+   strict policy during a paced rebuild. Exercise prolonged failure with
+   no spare on independent hosts. Measure failed builds and wire traffic
+   throughout [online replacement](QUORUM_REPLACE.md#when-a-local-disk-disappears).
 2. **Keep results usable through turnover.** The [manual withdrawal
    trial](VERIFICATION.md#delayed-downloads-during-retirement) covers a
    delayed download, cancellation and a restarted worker. Test slow
