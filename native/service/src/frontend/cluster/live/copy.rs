@@ -160,7 +160,7 @@ pub(super) async fn migrate(
                         key,
                         size,
                         permit,
-                        target.local_verify,
+                        target.verify_mutations_at_owner(),
                         Some(copy_budget),
                     )
                     .await?
@@ -194,9 +194,10 @@ fn copy_profile(source: &Cluster, target: &Cluster) -> std::result::Result<Profi
     match (&source.spool, &target.spool) {
         (None, None) => Ok(Profile::Standard),
         (Some(_), Some(_))
-            if [source, target].iter().all(|route| {
-                !route.tolerate_one && !route.local_verify && !route.early_fallback
-            }) =>
+            if source.local_verify == target.local_verify
+                && [source, target]
+                    .iter()
+                    .all(|route| !route.tolerate_one && !route.early_fallback) =>
         {
             source.local_actions()?;
             target.local_actions()?;
@@ -400,7 +401,7 @@ pub(in crate::frontend::cluster) async fn stage_output(
         key,
         size,
         permit,
-        target.local_verify,
+        target.verify_mutations_at_owner(),
         None,
     )
     .await?;

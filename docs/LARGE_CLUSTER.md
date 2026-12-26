@@ -81,12 +81,13 @@ FORGE_CLUSTER_SPOOL_DIR="$SCRATCH" FORGE_MIRROR_ACKS=3 \
 ```
 
 Keep `FORGE_LARGE_BLOBS` and `FORGE_LARGE_INVENTORY` on the owners only.
-Keep owner retention, owner tracking, prefill source and local replica
-verification disabled.
+Keep owner retention, owner tracking and prefill disabled. These commands
+use streamed checks. For an optional [file check at the owner](LARGE_ROUTER.md#opt-in-to-action-dependency-verification),
+enable the verifier on every owner before enabling it on the authority.
 On the authority, leave `FORGE_CLUSTER_READ_FALLBACK` unset or set it
 to `0`. The `1` early-fallback setting is incompatible with this
-profile. This procedure uses three acknowledgements and streamed
-verification. For a local authority using two acknowledgements, follow the
+profile. This procedure uses three acknowledgements.
+For a local authority using two acknowledgements, follow the
 [repair and growth runbook](LARGE_REPAIR.md). Keep
 `FORGE_CLUSTER_SPOOL_DIR` unset for control commands. The large profile
 uses the local authority. `cluster-current`, edges, shared-catalog

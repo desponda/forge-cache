@@ -389,7 +389,7 @@ async fn launch(
         .map(|a| a.port());
     let check_ports =
         |groups: &[Ports], authority| check_ports(groups, authority, address.port(), metrics_port);
-    let spool = large::configure(root, edge_repair, local_verify, early_fallback, inherited)?;
+    let spool = large::configure(root, edge_repair, early_fallback, inherited)?;
     let large_repair = spool.is_some() && tolerate_one;
     let mut lease = None;
     let (ports, snapshot, mut guard, authority_port) = match role {
@@ -488,7 +488,7 @@ async fn launch(
     // peers are built after recovery identifies any retired slot.
     let large_peers = if spool.is_some() {
         let mut peers = membership.connect(&ports)?;
-        members::require_large_members(&mut peers, require_existing).await?;
+        members::require_large_members(&mut peers, require_existing, local_verify).await?;
         Some(peers)
     } else {
         None
@@ -805,6 +805,13 @@ fn read_base(
 }
 
 impl Cluster {
+    // Compact confirmations on large owners only accelerate action lookups.
+    // Publication, copy and repair still require the full streaming proof,
+    // including for small objects stored alongside large files.
+    fn verify_mutations_at_owner(&self) -> bool {
+        self.local_verify && self.spool.is_none()
+    }
+
     fn shard(&self, key: &[u8; 32]) -> usize {
         self.placement.route(key)
     }

@@ -49,6 +49,97 @@ On ARM64 Linux 7.3.9, four vCPUs, tmpfs, Rust 1.101.0, run the default command w
 
 The traffic reduction did not remove payload reads. Owner CPU increased by about 56% in each phase. Zero ticks reflects sampling resolution. Worst observed publication latency rose from 176.42 to 206.12 ms. Keep the mode opt-in and test saturated owners with unrelated reads before changing defaults.
 
+## Large action lookup
+
+Compare two ways of checking a file on the explicit large authority.
+Use `verify-load-large-v2` to count bytes and `verify-load-large-direct-v1`
+to measure elapsed time without a counting relay.
+Run on an idle Linux guest with procfs, a disposable filesystem supporting
+`O_TMPFILE` and read-only reopen via `/proc/self/fd`, and at least 1.25 GiB
+free under `TMPDIR` for the full 128 MiB case. Keep Cargo build space
+separate. Run one instance at a time with the same release binary in both
+arms.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo build --offline --locked --release \
+  --manifest-path native/service/Cargo.toml --bin forge-service --example verify-load
+release=native/service/target/release
+"$release/examples/verify-load" "$release/forge-service" \
+  --large 16777253 --quick > verify-large-16m.jsonl
+"$release/examples/verify-load" "$release/forge-service" \
+  --large 134217728 > verify-large-128m.jsonl
+"$release/examples/verify-load" "$release/forge-service" \
+  --large 134217728 --no-tcp-proxy > verify-large-direct.jsonl
+```
+
+The baseline leaves `FORGE_LOCAL_VERIFY` unset. The paired arm sets it on
+all three dedicated owners and the explicit large authority. Each arm
+uses fresh volumes, three acknowledgements, one deterministic file and
+one serial client. The default alternates arm order across two pairs
+with three lookups per arm. `--quick` runs one pair and one lookup.
+The client generates and hashes one frame at a time. The arm checks
+the exact action result and downloaded digest, then opens all three
+stopped owners strictly and verifies the file again. The whole arm is
+bounded to 140 seconds, and the run to 600 seconds.
+
+Each phase has its own interval for ByteStream upload, action update,
+action lookup, and ByteStream download. In the counted workload, per-owner TCP relays set `TCP_NODELAY` on both
+legs and count
+bytes in both directions, including HTTP/2 and gRPC framing. They
+exclude client traffic and TCP/IP-layer overhead. The lookup screen
+requires one streamed file's bytes per completed baseline lookup and
+only bounded control traffic in the opt-in arm. Publication still sends
+the full file from every owner, and download still sends a complete
+owner copy. Relays can affect latency. In the direct workload, the router connects
+to the same owners in the same order without relays. Directional counts
+are absent. Optional `--isolated-loopback` counters are available only
+for the counted workload and include all loopback traffic. Use the flag
+only when loopback is the sole interface. CPU, process I/O and RSS remain
+separate. This test covers a healthy serial client on one host.
+
+To test overlapping replica writes, append `--parallel-owners` to either
+128 MiB command. This requests `FORGE_CLUSTER_PARALLEL=1` on the router
+and records a separate workload version. The router can still fall back to
+serial dispatch if its bounded wave is busy. All three acknowledgements
+and all three strict reopens are still required.
+
+### 128 MiB lookup and transfer results
+
+The commands above passed at `64fee985` on ARM64 Linux 7.3.9, four
+virtual CPUs and 4 GiB RAM, with stores and scratch on tmpfs. The
+release service SHA-256 was
+`f5f16357879f0e501581c0af3a2e6a85e68b85dba0643e5bd425ad47898aa865`.
+The 16 MiB + 37 byte quick run checked fixture behavior. All four
+128 MiB runs used the same file and service binary. Every arm verified
+the download and all three owner copies after strict reopen.
+
+Use the direct run for times and the counted run for traffic. The table
+reports the median of two arms per setting, with serial replica writes.
+The lookup row sums three lookups in each arm. Each other row has one
+operation. Times are rounded to milliseconds. The upload row counts
+traffic toward the owners. The other rows count traffic toward the router.
+
+| Operation | Streamed, ms | At owner, ms | Streamed, TCP bytes | At owner, TCP bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Upload | 1,251 | 1,228 | 403,017,681 | 403,017,740 |
+| Publish action | 868 | 854 | 403,006,570 | 403,006,615 |
+| Three lookups | 851 | 437 | 403,006,617 | 263 |
+| Download | 485 | 485 | 134,339,972 | 134,338,941 |
+
+Requesting parallel owner writes in a separate direct run reduced the
+median upload to 698 ms with streamed checks and 681 ms with owner
+checks. The matching counted run still sent about 403 MB to the owners
+per upload. The direct lookup totals rose to 872 and 445 ms respectively.
+These are separate runs with one client. They do not identify which waves
+actually overlapped, measure disk costs or establish a tail latency gain.
+
+The first relay prototype used default TCP buffering and made uploads
+take about 21 seconds. A same-binary control compared two ordinary
+relay runs with two `TCP_NODELAY` runs. The four upload times in order
+were 18.14, 1.38, 1.36 and 17.72 seconds. Even with `TCP_NODELAY`, the
+counted serial uploads took 1.37–1.40 seconds at the median for each
+setting. Keep the direct control when reporting elapsed time.
+
 ## Shared catalog
 
 Use `verify-load-shared-v1` to decide whether to enable

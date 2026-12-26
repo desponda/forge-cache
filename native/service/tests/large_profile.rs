@@ -263,7 +263,6 @@ fn large_owner_rejects_each_incompatible_storage_feature_before_initializing() {
         ("FORGE_RETENTION", "fifo"),
         ("FORGE_TRACK_OWNERS", "1"),
         ("FORGE_PREFILL_SOURCE", "1"),
-        ("FORGE_LOCAL_VERIFY", "1"),
     ] {
         let dir = root.store(setting).unwrap();
         let mut command = profile(&root, &dir, true, false);

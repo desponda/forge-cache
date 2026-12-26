@@ -23,6 +23,8 @@ mod growth_fault;
 mod http;
 #[path = "large_cluster/large_refusal.rs"]
 mod large_refusal;
+#[path = "large_cluster/local_hit.rs"]
+mod local_hit;
 #[path = "large_cluster/lost_target.rs"]
 mod lost_target;
 #[allow(dead_code)]
@@ -32,6 +34,8 @@ mod oracle;
 mod outage;
 #[path = "large_cluster/overlap.rs"]
 mod overlap;
+#[path = "large_cluster/owner_local.rs"]
+mod owner_local;
 #[path = "large_cluster/profile_growth.rs"]
 mod profile_growth;
 #[path = "large_cluster/quota_retry.rs"]
