@@ -152,6 +152,11 @@ impl Catalog {
 
     async fn blobs(&self, keys: &[Vec<u8>]) -> Result<Snapshot, Status> {
         let snapshot = self.snapshot(keys).await?;
+        self.validate_receipts(&snapshot)?;
+        Ok(snapshot)
+    }
+
+    fn validate_receipts(&self, snapshot: &Snapshot) -> Result<(), Status> {
         if snapshot.rows.iter().flatten().count() as u64 > snapshot.usage.blobs {
             return Err(invalid());
         }
@@ -163,7 +168,33 @@ impl Catalog {
                 return Err(invalid());
             }
         }
-        Ok(snapshot)
+        Ok(())
+    }
+
+    // Reclamation relies on both an immutable, valid publication and
+    // an exact placement. An outstanding repair is never proof of a copy.
+    pub(super) async fn check_moved(
+        &self,
+        key: Key,
+        size: u64,
+        revision: i64,
+    ) -> Result<(), Status> {
+        let mut snapshot = self
+            .snapshot(&[record::object_key(key, size), record::ticket(key, size)])
+            .await?;
+        if snapshot.epoch.revision != revision {
+            return Err(Status::aborted("placement changed before reclaim"));
+        }
+        if snapshot.rows.pop().ok_or_else(invalid)?.is_some() {
+            return Err(Status::failed_precondition(
+                "moved object has outstanding repair debt",
+            ));
+        }
+        self.validate_receipts(&snapshot)?;
+        if snapshot.rows[0].is_none() {
+            return Err(Status::failed_precondition("missing moved object receipt"));
+        }
+        Ok(())
     }
 
     async fn inspect(&self, items: &[Blob]) -> Result<(HashSet<Blob>, Usage), Status> {

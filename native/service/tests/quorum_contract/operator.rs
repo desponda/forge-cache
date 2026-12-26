@@ -4,7 +4,7 @@ use super::{
 };
 use std::{fs, path::Path, process::Command};
 
-const OPERATORS: [&str; 10] = [
+const OPERATORS: [&str; 11] = [
     "quorum-status",
     "quorum-health",
     "quorum-capacity",
@@ -15,6 +15,7 @@ const OPERATORS: [&str; 10] = [
     "quorum-resume",
     "quorum-replace",
     "quorum-rebuild",
+    "quorum-reclaim",
 ];
 const GROWTH: [&str; 4] = [
     "quorum-prepare",
@@ -85,7 +86,7 @@ fn malformed_operator_arity_never_falls_back_to_a_standalone_owner() {
     // Make that directory real and empty so a fallback is observable even
     // when the service fails before announcing readiness.
     let stores = OPERATORS.map(|verb| root.store(verb).unwrap());
-    let tails: [&[&str]; 10] = [
+    let tails: [&[&str]; 11] = [
         &["absent.conf"],
         &["absent.conf"],
         &["absent.conf"],
@@ -102,6 +103,17 @@ fn malformed_operator_arity_never_falls_back_to_a_standalone_owner() {
             "0202020202020202020202020202020202020202020202020202020202020202",
         ],
         &["absent.conf", "3", "19101", ACTION_HASH, "42"],
+        &[
+            "preview",
+            "absent.conf",
+            "2",
+            "19101",
+            ACTION_HASH,
+            "2",
+            "1",
+            "-",
+            "store",
+        ],
     ];
     for (verb, complete) in OPERATORS.into_iter().zip(tails) {
         let refuse_clean = |args: &[&str], reason: &str| {

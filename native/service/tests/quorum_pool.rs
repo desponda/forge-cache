@@ -15,6 +15,10 @@ mod pool_wire;
 #[path = "../examples/forge-verify/process.rs"]
 #[allow(dead_code)]
 mod process;
+#[path = "quorum_pool/reclaim.rs"]
+mod reclaim;
+#[path = "quorum_pool/reclaim_refusal.rs"]
+mod reclaim_refusal;
 #[path = "quorum_pool/replace.rs"]
 mod replace;
 #[path = "quorum_pool/retire_action.rs"]

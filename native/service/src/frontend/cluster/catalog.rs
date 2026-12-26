@@ -9,6 +9,8 @@ mod client;
 mod config;
 pub(super) mod growth;
 mod operations;
+mod reclaim;
+pub(crate) use reclaim::reclaim as quorum_reclaim;
 #[cfg(target_os = "linux")]
 pub(super) mod pool;
 mod record;
