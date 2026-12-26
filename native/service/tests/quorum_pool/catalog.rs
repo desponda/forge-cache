@@ -142,7 +142,9 @@ impl Catalog {
             assert!(owner.terminate(START).unwrap().status.success());
         }
         for voter in &self.voters {
-            voter.stop().await;
+            // The pool is already shut down. Match the existing quorum drill's
+            // exact signal-and-reap cleanup for disposable etcd processes.
+            voter.kill().await;
         }
     }
 }

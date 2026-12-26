@@ -1,5 +1,5 @@
 use rustix::process::{
-    Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, kill_process_group, pidfd_open,
+    Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, WaitIdStatus, kill_process_group, pidfd_open,
     pidfd_send_signal, waitid,
 };
 use std::{
@@ -60,14 +60,13 @@ impl Managed {
         self.child.id()
     }
 
-    fn exit(&self) -> Option<bool> {
+    fn exit(&self) -> Option<WaitIdStatus> {
         let id = Pid::from_raw(self.pid() as i32).unwrap();
         waitid(
             WaitId::Pid(id),
             WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
         )
         .unwrap()
-        .map(|status| status.exit_status() == Some(0))
     }
 
     pub(super) fn output(&self) -> (String, String) {
@@ -96,10 +95,28 @@ impl Managed {
     }
 
     pub(super) async fn stop(&self) {
+        let status = self.signal_and_wait(Signal::TERM).await;
+        assert_eq!(
+            status.exit_status(),
+            Some(0),
+            "pool shutdown failed: {:?}",
+            self.output()
+        );
+    }
+
+    pub(super) async fn kill(&self) {
+        let status = self.signal_and_wait(Signal::KILL).await;
+        assert_eq!(
+            status.terminating_signal(),
+            Some(Signal::KILL.as_raw_nonzero().get()),
+            "disposable voter did not exit by SIGKILL"
+        );
+    }
+
+    async fn signal_and_wait(&self, signal: Signal) -> WaitIdStatus {
         self.alive();
-        Process::open(self.pid()).unwrap().send(Signal::TERM);
-        let success = until(Duration::from_secs(10), "subprocess exit", || self.exit()).await;
-        assert!(success, "subprocess shutdown failed: {:?}", self.output());
+        Process::open(self.pid()).unwrap().send(signal);
+        until(Duration::from_secs(10), "subprocess exit", || self.exit()).await
     }
 }
 
