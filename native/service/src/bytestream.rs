@@ -127,12 +127,13 @@ enum Upload {
 }
 
 enum ScratchTarget<'a> {
-    Owner(&'a Budget, &'a mut Option<OwnedSemaphorePermit>),
+    Owner(&'a Cache, &'a Budget, &'a mut Option<OwnedSemaphorePermit>),
     Router(&'a SpoolLease, &'a mut Option<OwnedSemaphorePermit>),
 }
 
 enum ScratchWriter {
     Owner(staging::Writer),
+    Repeat(staging::RepeatWriter),
     Router(SpoolWriter),
 }
 
@@ -151,10 +152,24 @@ async fn receive(
     let mut bytes = Vec::new();
     let mut scratch = if size > OBJECT_LIMIT as u64 {
         let scratch = match target {
-            Some(ScratchTarget::Owner(budget, permit)) => {
+            Some(ScratchTarget::Owner(cache, budget, permit)) => {
                 let reserved = budget.reserve(key, size).map_err(large::scratch_error)?;
-                let writer = large::blocking(permit, move || reserved.open()).await?;
-                (ScratchWriter::Owner(writer), permit)
+                let store = Arc::clone(&cache.store);
+                let writer = large::blocking(permit, move || {
+                    // This hint only selects a backing. Never queue behind an
+                    // active writer, or hold a store guard across client I/O.
+                    let resident = store.try_read().ok().is_some_and(|db| {
+                        matches!(&*db, crate::Backend::Standard(owner)
+                            if owner.contains(key, size).unwrap_or(false))
+                    });
+                    if resident {
+                        reserved.repeat().map(ScratchWriter::Repeat)
+                    } else {
+                        reserved.open().map(ScratchWriter::Owner)
+                    }
+                })
+                .await?;
+                (writer, permit)
             }
             Some(ScratchTarget::Router(lease, permit)) => {
                 if size > LARGE_OBJECT_LIMIT as u64 {
@@ -194,6 +209,9 @@ async fn receive(
                 ScratchWriter::Owner(writer) => {
                     writer.append(offset, &data).map(ScratchWriter::Owner)
                 }
+                ScratchWriter::Repeat(writer) => {
+                    writer.append(offset, &data).map(ScratchWriter::Repeat)
+                }
                 ScratchWriter::Router(writer) => {
                     writer.append(offset, &data).map(ScratchWriter::Router)
                 }
@@ -217,6 +235,9 @@ async fn receive(
     }
     match scratch {
         Some((ScratchWriter::Owner(writer), permit)) => Ok(Upload::Staged(
+            large::blocking(permit, move || writer.prepare()).await?,
+        )),
+        Some((ScratchWriter::Repeat(writer), permit)) => Ok(Upload::Staged(
             large::blocking(permit, move || writer.prepare()).await?,
         )),
         Some((ScratchWriter::Router(writer), permit)) => {
@@ -293,7 +314,7 @@ impl ByteStream for Cache {
         let staging = self
             .staging
             .as_ref()
-            .map(|budget| ScratchTarget::Owner(budget, &mut permit));
+            .map(|budget| ScratchTarget::Owner(self, budget, &mut permit));
         let upload = receive(request.into_inner(), staging).await?;
         let standard = self.standard_store;
         let updates = self.updates.clone();
