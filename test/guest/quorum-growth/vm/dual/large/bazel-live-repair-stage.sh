@@ -120,13 +120,19 @@ case "${1:-}" in
         for manifest in inputs.sha256 phase-inputs.sha256 live-repair-inputs.sha256; do
             stage_manifest "$root" "$manifest"
         done
-        selector | cmp -s - "$root/inputs/bazel-live-repair-plan" || fail 'wrong pilot selector'
-        pins | cmp -s - "$root/inputs/bazel-pins" || fail 'wrong pilot asset pins'
         for name in "${assets[@]}"; do
             hash=$(manifest_hash "$root/inputs.sha256" "inputs/$name")
             share_hash=$(manifest_hash "$root/live-repair-inputs.sha256" "live-repair/bin/$name")
             [ "$hash" = "$share_hash" ] || fail "pilot input pin differs across shares: $name"
+            # Only open paths covered by the regular-file and size checks
+            # in stage_manifest. An unlisted path could block on open.
             case "$name" in
+                bazel-live-repair-plan)
+                    selector | cmp -s - "$root/inputs/$name" || fail 'wrong pilot selector'
+                    continue ;;
+                bazel-pins)
+                    pins | cmp -s - "$root/inputs/$name" || fail 'wrong pilot asset pins'
+                    continue ;;
                 bazel-linux-arm64) expected=$bazel_sha; size=56211933 ;;
                 bazel-rootfs.tgz) expected=$rootfs_sha; size=29936675 ;;
                 bazel-input.bin) expected=$artifact_sha; size=16777253 ;;

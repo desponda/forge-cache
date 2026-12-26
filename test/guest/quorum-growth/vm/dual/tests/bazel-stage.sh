@@ -12,7 +12,7 @@ checked=0
 reject() {
     local message=$1
     shift
-    if /bin/bash "$helper" "$@" >"$tmp/out" 2>"$tmp/err"; then
+    if /usr/bin/timeout -k 1 5 /bin/bash "$helper" "$@" >"$tmp/out" 2>"$tmp/err"; then
         printf 'unexpected success for %s\n' "$*" >&2
         exit 1
     fi
@@ -85,6 +85,17 @@ fixture missing
 awk '$2 != "inputs/bazel-hit.sh"' "$root/inputs.sha256" >"$tmp/without-hit"
 mv -- "$tmp/without-hit" "$root/inputs.sha256"
 reject 'missing or duplicate manifest entry inputs/bazel-hit.sh' check "$root"
+
+# These two inputs are opened directly for comparison. An unlisted FIFO
+# must be refused before the comparison can wait for a writer.
+for asset in bazel-live-repair-plan bazel-pins; do
+    fixture "omitted-$asset"
+    awk -v path="inputs/$asset" '$2 != path' "$root/inputs.sha256" >"$tmp/manifest"
+    mv -- "$tmp/manifest" "$root/inputs.sha256"
+    rm -- "$root/inputs/$asset"
+    mkfifo "$root/inputs/$asset"
+    reject "missing or duplicate manifest entry inputs/$asset" check "$root"
+done
 
 fixture traversal
 printf '%s  inputs/../phase-inputs.sha256\n' "$digest" >>"$root/inputs.sha256"

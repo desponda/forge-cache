@@ -71,10 +71,10 @@ port 19104). Both downloads must finish and a separate upload must receive
 acknowledgements from the two other owners.
 The catalog must show exactly one repair ticket for the new object at the
 same placement. The pilot then makes one outage hit attempt against router A
-while both owner-4 routes remain closed. There is no client retry in this
-probe. Its exact hit and unchanged ticket are checked before the controller
-allows owner rejoin. A retry or a repaired result cannot stand in for this
-outage evidence.
+while both owner-4 routes remain closed. The harness invokes Bazel once
+without retrying the build. The evidence does not count internal RPC
+retries. The controller requires the exact hit and unchanged ticket
+before it allows the owner to rejoin.
 
 After that receipt, the original owner restarts on its original disk. Strict
 reopen must report its prior pin. The host restores its routes only after the
