@@ -5,6 +5,7 @@ use tonic::Status;
 
 const KEY_SUFFIX_BYTES: usize = 32 + size_of::<u64>();
 pub(super) const ACTION_PAGE_LIMIT: usize = 8;
+pub(in crate::frontend::cluster::catalog) const CANDIDATE_RECEIPT_LIMIT: usize = 512;
 // Version byte and checksum, followed by a 32-byte catalog fingerprint.
 // The caller authenticates the record and verifies its fingerprint.
 const VALUE_BYTES: usize = 1 + 32 + 32;
@@ -46,29 +47,23 @@ pub(super) fn request(
     Page::current(revision, cursor, collection).request()
 }
 
-/// Disjoint raw key ranges spanning the whole action namespace. The sealed
-/// action count chooses only the range width, never which ranges to visit.
+// The ranges cover raw keys, including malformed short and long keys.
 #[derive(Clone, Copy)]
-pub(in crate::frontend::cluster::catalog) struct ActionBucket {
+struct PrefixRange {
     start: u16,
     end: u16,
 }
 
-impl ActionBucket {
-    pub(in crate::frontend::cluster::catalog) fn all(actions: u64) -> impl Iterator<Item = Self> {
-        let width = match actions {
-            0..=255 => 256,
-            256..=4096 => 16,
-            _ => 1,
-        };
+impl PrefixRange {
+    fn all(width: u16) -> impl Iterator<Item = Self> {
         (0..256).step_by(usize::from(width)).map(move |start| Self {
             start,
             end: start + width,
         })
     }
 
-    fn bounds(self) -> (Vec<u8>, Vec<u8>) {
-        let (prefix, end) = Collection::Actions.bounds();
+    fn bounds(self, collection: Collection) -> (Vec<u8>, Vec<u8>) {
+        let (prefix, end) = collection.bounds();
         let lower = if self.start == 0 {
             // Include even a malformed row consisting of the prefix alone.
             prefix.to_vec()
@@ -81,6 +76,70 @@ impl ActionBucket {
             [prefix, &[self.end as u8]].concat()
         };
         (lower, upper)
+    }
+}
+
+/// The sealed count chooses the range width, never which ranges to visit.
+#[derive(Clone, Copy)]
+pub(in crate::frontend::cluster::catalog) struct ActionBucket(PrefixRange);
+
+impl ActionBucket {
+    pub(in crate::frontend::cluster::catalog) fn all(actions: u64) -> impl Iterator<Item = Self> {
+        let width = match actions {
+            0..=255 => 256,
+            256..=4096 => 16,
+            _ => 1,
+        };
+        PrefixRange::all(width).map(Self)
+    }
+
+    fn bounds(self) -> (Vec<u8>, Vec<u8>) {
+        self.0.bounds(Collection::Actions)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::frontend::cluster::catalog) struct ReceiptBucket(PrefixRange);
+
+impl ReceiptBucket {
+    pub(in crate::frontend::cluster::catalog) fn all(receipts: u64) -> impl Iterator<Item = Self> {
+        let width = if receipts <= 4096 { 256 } else { 16 };
+        PrefixRange::all(width).map(Self)
+    }
+}
+
+pub(in crate::frontend::cluster::catalog) struct CandidateReceiptPage<'a> {
+    pub epoch: i64,
+    pub cut: i64,
+    pub cursor: Option<&'a [u8]>,
+    pub bucket: ReceiptBucket,
+}
+
+impl CandidateReceiptPage<'_> {
+    fn page(&self) -> Page<'_> {
+        Page {
+            epoch: self.epoch,
+            cut: Some(self.cut),
+            cursor: self.cursor,
+            collection: Collection::Receipts,
+            limit: CANDIDATE_RECEIPT_LIMIT,
+        }
+    }
+
+    pub(super) fn request(&self) -> Result<Txn, Status> {
+        let (start, end) = self.bucket.0.bounds(Collection::Receipts);
+        self.page().request_in(&start, &end)
+    }
+
+    pub(super) fn validate(
+        &self,
+        cluster: u64,
+        member: u64,
+        reply: TxnReply,
+    ) -> Result<(Vec<Entry>, u64), Status> {
+        let (start, end) = self.bucket.0.bounds(Collection::Receipts);
+        self.page()
+            .validate_in(cluster, member, reply, &start, &end)
     }
 }
 

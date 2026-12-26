@@ -17,12 +17,17 @@ use tonic_prost::ProstCodec;
 
 mod page;
 mod turnover;
-pub(super) use page::{ActionBucket, ActionPage, Collection, Page};
+pub(super) use page::{
+    ActionBucket, ActionPage, CANDIDATE_RECEIPT_LIMIT, CandidateReceiptPage, Collection, Page,
+    ReceiptBucket,
+};
 
 const TXN: &str = "/etcdserverpb.KV/Txn";
 const MEMBERS: &str = "/etcdserverpb.Cluster/MemberList";
 const ATTEMPT: Duration = Duration::from_millis(1800);
 const MAX_WIRE: usize = (1 << 20) + (32 << 10);
+// Each of the 512 receipt rows carries a fixed key and 65-byte value.
+const MAX_CANDIDATE_RECEIPT_WIRE: usize = 96 << 10;
 const MAX_ACTION_PAGE_WIRE: usize = page::ACTION_PAGE_LIMIT * record::MAX_PAYLOAD + (32 << 10);
 const WAIT: Duration = Duration::from_millis(250);
 const MAX_WAITERS: usize = 16;
@@ -48,14 +53,15 @@ enum TransactionMode {
     Write,
     HistoricalInventory,
     HistoricalActions,
+    HistoricalCandidateReceipts,
 }
 
 impl TransactionMode {
     fn response_limit(self) -> usize {
-        if matches!(self, Self::HistoricalActions) {
-            MAX_ACTION_PAGE_WIRE
-        } else {
-            MAX_WIRE
+        match self {
+            Self::HistoricalActions => MAX_ACTION_PAGE_WIRE,
+            Self::HistoricalCandidateReceipts => MAX_CANDIDATE_RECEIPT_WIRE,
+            _ => MAX_WIRE,
         }
     }
 }
@@ -168,7 +174,9 @@ where
             Code::OutOfRange
                 if matches!(
                     mode,
-                    TransactionMode::HistoricalInventory | TransactionMode::HistoricalActions
+                    TransactionMode::HistoricalInventory
+                        | TransactionMode::HistoricalActions
+                        | TransactionMode::HistoricalCandidateReceipts
                 ) && e.message() == "etcdserver: mvcc: required revision has been compacted" =>
             {
                 Status::out_of_range("inventory revision compacted; restart with -")
@@ -399,6 +407,19 @@ impl Client {
         self.send(
             &request,
             TransactionMode::HistoricalInventory,
+            |voter, reply| page.validate(self.cluster, voter, reply),
+        )
+        .await
+    }
+
+    pub(super) async fn candidate_receipt_page(
+        &self,
+        page: CandidateReceiptPage<'_>,
+    ) -> Result<(Vec<Entry>, u64), Status> {
+        let request = page.request()?;
+        self.send(
+            &request,
+            TransactionMode::HistoricalCandidateReceipts,
             |voter, reply| page.validate(self.cluster, voter, reply),
         )
         .await

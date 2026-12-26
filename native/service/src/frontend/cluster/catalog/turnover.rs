@@ -127,17 +127,43 @@ async fn sweep(
     // after the absence read, their transaction must create a repair ticket.
     let barrier = catalog.advance(epoch, &next, None).await?;
     check(catalog, &barrier, items.iter().copied(), None).await?;
+    #[cfg(all(feature = "guest-lab", target_os = "linux"))]
+    pause_after_absence(barrier.revision)?;
     let trimmed = disk::apply(&mut owner, &present)
         .map_err(|e| format!("sweep may have removed objects, recheck status and retry: {e}"))?;
     Ok((present.len(), trimmed))
 }
 
+// The private integration drill passes a connected Unix socket as stdin.
+// A lost controller or malformed reply aborts before any owner deletion.
+#[cfg(all(feature = "guest-lab", target_os = "linux"))]
+fn pause_after_absence(revision: i64) -> io::Result<()> {
+    use std::{io::Read as _, os::unix::net::UnixStream};
+
+    match std::env::var_os("FORGE_TEST_SWEEP_POST_ABSENCE").as_deref() {
+        None => return Ok(()),
+        Some(value) if value == "1" => {}
+        _ => return Err(io::Error::other("invalid sweep drill gate")),
+    }
+    let mut gate = UnixStream::from(rustix::io::dup(io::stdin())?);
+    let limit = Some(Duration::from_secs(15));
+    gate.set_write_timeout(limit)?;
+    gate.set_read_timeout(limit)?;
+    gate.write_all(&revision.to_be_bytes())?;
+    let mut release = [0];
+    gate.read_exact(&mut release)?;
+    if release != *b"R" {
+        return Err(io::Error::other("invalid sweep drill release"));
+    }
+    Ok(())
+}
+
 pub(crate) async fn run(sweeping: bool, args: &[String]) -> Result<()> {
     if !sweeping
         && let [verb, file, limit] = args
-        && verb == "candidates"
+        && matches!(verb.as_str(), "candidates" | "plan")
     {
-        return inventory::candidates(file, limit).await;
+        return inventory::candidates(file, limit, verb == "plan").await;
     }
     let request = request::parse(sweeping, args)?;
     let catalog = growth::open(request.file, Role::Operator).await?;

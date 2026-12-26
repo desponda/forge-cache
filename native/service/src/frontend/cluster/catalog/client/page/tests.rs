@@ -579,3 +579,143 @@ fn only_operator_action_windows_admit_eight_maximum_values() {
         assert_eq!(mode.response_limit(), MAX_WIRE);
     }
 }
+
+fn candidate_window(bucket: usize, cursor: Option<&[u8]>) -> CandidateReceiptPage<'_> {
+    CandidateReceiptPage {
+        epoch: GUARD,
+        cut: REVISION,
+        cursor,
+        bucket: ReceiptBucket::all(65_536).nth(bucket).unwrap(),
+    }
+}
+
+#[test]
+fn candidate_receipts_use_contiguous_raw_ranges_and_the_same_cut() {
+    for (count, buckets) in [(0, 1), (4096, 1), (4097, 16), (65_536, 16)] {
+        let mut end = b"/forge/v1/b/".to_vec();
+        let ranges = ReceiptBucket::all(count);
+        assert_eq!(ReceiptBucket::all(count).count(), buckets);
+        for (index, bucket) in ranges.enumerate() {
+            let page = CandidateReceiptPage {
+                epoch: GUARD,
+                cut: REVISION,
+                cursor: None,
+                bucket,
+            };
+            let txn = page.request().unwrap();
+            assert_eq!(txn.conditions.len(), 1);
+            assert_eq!(
+                txn.conditions[0].encode_to_vec(),
+                b"\x10\x02\x1a\x10/forge/v1/config\x30\x12"
+            );
+            let [op] = txn.ops.as_slice() else {
+                panic!("expected one range")
+            };
+            let Some(RequestOp::Get(range)) = &op.op else {
+                panic!("expected a read")
+            };
+            assert_eq!(range.key, end);
+            end = if index + 1 == buckets {
+                b"/forge/v1/b0".to_vec()
+            } else {
+                [b"/forge/v1/b/".as_slice(), &[16 * (index as u8 + 1)]].concat()
+            };
+            assert_eq!(range.end, end);
+            assert_eq!(
+                (range.revision, range.order, range.limit),
+                (REVISION, 0, 512)
+            );
+        }
+    }
+
+    let cursor = record::object_key([255; 32], u64::MAX);
+    let txn = candidate_window(15, Some(&cursor)).request().unwrap();
+    let Some(RequestOp::Get(range)) = &txn.ops[0].op else {
+        panic!("expected a read")
+    };
+    assert_eq!(range.key, [&cursor[..], b"\0"].concat());
+    assert_eq!(range.end, b"/forge/v1/b0");
+    assert_eq!(
+        candidate_window(14, Some(&cursor))
+            .request()
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(
+        Page {
+            epoch: GUARD,
+            cut: Some(REVISION),
+            cursor: None,
+            collection: Collection::Receipts,
+            limit: 512,
+        }
+        .request()
+        .unwrap_err()
+        .code(),
+        Code::InvalidArgument
+    );
+}
+
+#[test]
+fn candidate_receipt_page_rejects_boundary_and_continuation_errors() {
+    let page = candidate_window(0, None);
+    let mut short = response(0, 1, 1, false);
+    read(&mut short).rows[0].key = b"/forge/v1/b/".to_vec();
+    let mut wrong_bucket = response(0, 1, 1, false);
+    read(&mut wrong_bucket).rows[0].key = record::object_key([16; 32], 1);
+    let mut duplicate = response(0, 2, 2, false);
+    read(&mut duplicate).rows[1] = entry(0);
+    for reply in [
+        short,
+        wrong_bucket,
+        duplicate,
+        response(0, 513, 513, true),
+        response(0, 512, 513, false),
+        response(0, 511, 513, true),
+    ] {
+        assert_eq!(
+            page.validate(CLUSTER, VOTER, reply).unwrap_err().code(),
+            Code::DataLoss
+        );
+    }
+    let cursor = record::object_key([255; 32], u64::MAX);
+    let mut malformed_tail = response(0, 1, 1, false);
+    read(&mut malformed_tail).rows[0].key = [&cursor[..], b"\0"].concat();
+    assert_eq!(
+        candidate_window(15, Some(&cursor))
+            .validate(CLUSTER, VOTER, malformed_tail)
+            .unwrap_err()
+            .code(),
+        Code::DataLoss
+    );
+    let aborted = TxnReply {
+        applied: false,
+        responses: Vec::new(),
+        ..response(0, 0, 0, false)
+    };
+    assert_eq!(
+        page.validate(CLUSTER, VOTER, aborted).unwrap_err().code(),
+        Code::Aborted
+    );
+}
+
+#[test]
+fn maximum_sized_receipt_page_fits_the_isolated_wire_cap() {
+    use super::super::TransactionMode;
+
+    let limit = TransactionMode::HistoricalCandidateReceipts.response_limit();
+    assert_eq!(limit, 96 * 1024);
+    let mut page = candidate_window(0, None);
+    page.cut = i64::MAX;
+    let mut reply = response(0, 512, 513, true);
+    reply.header.as_mut().unwrap().revision = i64::MAX;
+    for row in &mut read(&mut reply).rows {
+        row.created = i64::MAX;
+        row.revision = i64::MAX;
+        row.version = 1;
+    }
+    assert!(reply.encoded_len() < limit);
+    let (rows, count) = page.validate(CLUSTER, VOTER, reply).unwrap();
+    assert_eq!((rows.len(), count), (512, 513));
+}

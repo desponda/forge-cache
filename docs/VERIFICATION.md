@@ -162,6 +162,70 @@ They do not establish a sustained eviction rate, durability under power
 loss or latency on independent hosts. Test the separate
 [64 MiB action byte limit](#shared-catalog-at-the-action-limit) as well.
 
+### Receipt pressure and owner reuse
+
+Use the disposable Linux scratch directory and three-voter prerequisites
+above. Run the full catalog test separately. The following smaller trials
+check [plan](QUORUM_TURNOVER.md#plan-a-batch) against the original preview,
+including two placement groups and a receipt with both repair debt and
+an action reference. A second fixture puts 520 rows behind one prefix,
+checks the final page and requires malformed state to stop selection.
+A third retires and replaces three cohorts and checks stale commands
+and a cold reopen.
+
+```sh
+FORGE_TEST_TURNOVER_REUSE=1 cargo test --locked --offline \
+  --manifest-path native/service/Cargo.toml --test quorum_pool -- \
+  --ignored --test-threads=1 --nocapture turnover_plan:: turnover_loop:: \
+  turnover_receipt_edges:: turnover_reuse::
+FORGE_TEST_TURNOVER_REUSE=1 cargo test --locked --offline \
+  --manifest-path native/service/Cargo.toml --features guest-lab \
+  --test quorum_pool -- --ignored --test-threads=1 --nocapture turnover_reuse::
+```
+
+At `fd64794a` the default build filled all 65,536 receipts with one
+protected action. The plan found 65,534 eligible rows and 262,136 logical
+bytes. It returned the same 16 candidates as the preview. The second router
+filled two freed slots in each of three rounds. Every extra distinct write
+was refused. Selection took 284 ms and the plan took 275 ms on this run.
+
+For a paired comparison, build the `guest-lab` debug service at
+`933ee509` and `fd64794a`. Use the **same** `quorum_pool` test executable
+from `933ee509` and place the service under test at the path that Cargo
+embedded in that executable. Run the `turnover_capacity` command's exact
+test once per fresh guest in the order old, new, new, old. Each ARM64
+guest had four virtual CPUs, 4 GiB RAM, a 1 GiB scratch tmpfs, three
+voters, three owners and two routers. The 16-entry selector at the receipt
+limit took 999, 223, 223 and 1,020 ms respectively. The common fixture
+checks one retirement and refill. These four times cover selection alone.
+They say little about simultaneous foreground latency or disk writes.
+
+The reuse case fills one owner to a 20 KiB segment ceiling. It stops
+that owner, checks two surviving copies, sweeps two retired manifests
+and requires three 4 KiB blocks to fit between the original live guards.
+Reopen the same owner and router. Require zero debt, exact action hits,
+all assigned copies and no routed access to the still-retired object.
+The test reports logical gap reuse. It measures neither device writes nor
+filesystem free space.
+
+The default case republishes after the sweep. The Linux `guest-lab`
+case pauses the command after its final absence check, while it still
+owns the stopped store. Require a fresh read and a new receipt with repair
+debt before releasing it. The original manifest must disappear and the
+new incarnation must be repaired. This is a controlled ordering test.
+The gated timing includes the pause. Both orders passed on Linux.
+In the gated run the sweep held revision 15, the fresh receipt and debt
+appeared at revision 16 and the repaired store reused 12 KiB without
+extending its 20 KiB segment. The ungated run alone cannot establish
+whether any complete read overlapped the sweep.
+
+The second `guest-lab` case disconnects the controller at the same
+pause. It requires a failed command, a released lock and every original
+manifest on strict reopen. The committed barrier survives. The stale
+operator revision must fail. In the observed run the barrier advanced to
+15, retry advanced it to 16, and the new receipt and debt committed at
+17. Repair reused the same interior space.
+
 ## Shared catalog at the action limit
 
 Run the [inventory checks](QUORUM_INVENTORY.md) and the
