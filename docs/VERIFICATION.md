@@ -155,6 +155,35 @@ through both routers and all three owners. This exercises the application
 quota with larger test voter backends. It gives no evidence of reclaiming
 etcd file space or payload bytes.
 
+## Persistent launcher with a real client
+
+Reproduce with a cacheable target using the
+[persistent cache commands](FIRST_BUILD.md#use-a-persistent-cache).
+Check the output bytes and Bazel execution log from each fresh output
+base. For the port rehearsal, reserve 19092 with another local listener
+before the first launch. Verify that the launcher fails and leaves the
+chosen root absent. Release the port and retry the same command.
+
+A source build at `0de66be7` ran on one ARM64 Linux guest with Bazel
+7.6.1. The service launched from outside the checkout without Bazel
+on the launcher's PATH. The busy-port check passed. A single genrule
+executed on the first build. Both the warm build and the one after
+strict reopen fetched the same 26-byte output from the remote cache.
+The dashboard showed three copies and a 33,554,432-byte RAM budget
+on both starts. Both graceful stops released all five listeners.
+Creation rejected existing roots, and resume refused a missing root
+and an incomplete set of stores without initializing them.
+
+This small trial checks setup and reuse. For the separate case of a
+hit after the second verified read, run the process test. It checks
+router counters, owner requests, and cold RAM after strict reopen.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test local_cluster -- ram::two_ack_second_hit_ram_starts_cold_after_strict_reopen \
+  config::fresh_claim_survives_port_conflict_and_never_accepts_an_existing_root
+```
+
 ## Rust workspace with an owner offline
 
 Run [`./try-forge --rust-workspace`](FIRST_BUILD.md#build-three-rust-tools)

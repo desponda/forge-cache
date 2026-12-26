@@ -118,7 +118,8 @@ This convenience profile uses two acknowledgements with repair and
 a second-hit 32 MiB RAM cache. A verified hot blob can outlive owner
 eviction. The direct launcher below uses all three acknowledgements
 and defaults to no RAM. Use it for custom settings or when eviction
-must revoke access immediately. [Storage limits](NATIVE_CONFIG.md#supervised-local-cluster)
+must revoke access immediately. [Launcher settings](NATIVE_CONFIG.md#supervised-local-cluster) ·
+[Rehearsal results](VERIFICATION.md#persistent-launcher-with-a-real-client)
 
 ## Cache a build from your project
 

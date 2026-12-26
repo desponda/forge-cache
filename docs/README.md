@@ -9,7 +9,7 @@ from the repository root unless the guide specifies a different directory.
 
 | Task | Start here |
 | --- | --- |
-| Try Forge or cache a project | Run `./try-forge` for a disposable Bazel trial, or `./try-forge --rust-workspace` for a compiler workload. Use the [first-build guide](FIRST_BUILD.md) to attach your own project and verify hits. |
+| Try Forge or cache a project | Run `./try-forge` for a disposable Bazel trial, or `./try-forge --rust-workspace` for a compiler workload. Start a [persistent cache](FIRST_BUILD.md#use-a-persistent-cache) to attach your own project and verify hits. |
 | Run a persistent team cache | Follow [team setup](TEAM_CACHE.md#start-from-source) and run `./team-cache start`. The [installed rehearsal](TEAM_ACCEPTANCE.md) covers a kit with three etcd voters and two workers on one loopback endpoint. |
 | Inspect builds and storage | [Compare two execution logs](CACHE_DIAGNOSIS.md), [look up a digest](CLUSTER_DASHBOARD.md#look-up-one-cas-digest) on a local cluster, or use [team inventory](QUORUM_INVENTORY.md) and [capacity reports](QUORUM_CAPACITY.md). [Scrub](SCRUB.md) verifies payload bytes separately from inventory. |
 | Grow or free space | Follow [local live growth](LIVE_GROWTH.md) or [shared-catalog growth](QUORUM_GROWTH.md). After an append, reclaim historical copies through the [local](RECLAIM.md) or [team](QUORUM_RECLAIM.md) procedure. To free catalog quota, [retire actions](QUORUM_ACTION_RETIRE.md) or [retire unreferenced receipts](QUORUM_TURNOVER.md). Receipt turnover requires a one-way catalog format upgrade and physical reclamation is separate. |
