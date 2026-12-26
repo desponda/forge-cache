@@ -181,6 +181,13 @@ impl View {
 impl Views {
     fn build(base: &Cluster, routes: &Routes) -> Result<Self, Status> {
         let latest = routes.next.as_ref().unwrap_or(&routes.current);
+        if latest.large
+            && !base.catalog().is_some_and(|catalog| {
+                catalog.large() && catalog.base.groups.len() == base.shards.len()
+            })
+        {
+            return Err(invalid());
+        }
         // The bootstrap binds ports and the original identities. A v2
         // route can substitute a new member on an unchanged base port.
         // Keep the connection and shared permits, replace the required
@@ -229,6 +236,25 @@ impl Views {
             next,
         })
     }
+}
+
+// An upload may have been admitted on either side of prepare. Even
+// when that route allowed two copies, restaging must prove all three
+// destination copies. Never create an implicit repair obligation here.
+async fn restage(
+    source: &Cluster,
+    target: &Cluster,
+    key: [u8; 32],
+    size: u64,
+) -> Result<(), Status> {
+    if source.spool.is_none() || source.shard(&key) == target.shard(&key) {
+        return super::super::live::stage_output(source, target, key, size).await;
+    }
+    let mut strict_source = source.clone();
+    let mut strict_target = target.clone();
+    strict_source.tolerate_one = false;
+    strict_target.tolerate_one = false;
+    super::super::live::stage_output(&strict_source, &strict_target, key, size).await
 }
 
 impl Cluster {
@@ -281,9 +307,9 @@ impl Cluster {
                     return Err(Status::aborted("owner changed during publication"));
                 }
                 if let Some(destination) = latest.destination() {
-                    super::super::live::stage_output(source, destination, key, size).await?;
+                    restage(source, destination, key, size).await?;
                 }
-                super::super::live::stage_output(source, &latest, key, size).await?;
+                restage(source, &latest, key, size).await?;
             }
             revision = observed;
         }

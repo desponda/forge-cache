@@ -372,9 +372,44 @@ one catalog cut, and zero repair debt.
 This was one VM with one ext4 volume on one physical host. The stopped-owner
 case tested reads after upload, not a degraded write. The trial did not test
 pool orchestration, direct replica readback, growth, owner replacement or
-volume changes. The shared-large profile remains fixed-roster; keep the
-original voter and owner volumes for strict reopen. This evidence does not
+volume changes. Keep the original voter and owner volumes for strict
+reopen. This evidence does not
 establish independent-host availability.
+
+### Live shared-large growth and refusal gates
+
+These Linux integration tests start three real voters. Set `FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` to trusted absolute
+paths, and use a fresh disposable Linux `TMPDIR` for each command. The growth
+and abort tests require `O_TMPFILE` support; growth needs at least 1 GiB free,
+abort at least 768 MiB, and refusal at least 1 GiB. Run one test at a time.
+
+```sh
+FORGE_TEST_ETCD=/absolute/path/etcd FORGE_TEST_ETCDCTL=/absolute/path/etcdctl \
+TMPDIR=/path/to/disposable-linux-volume cargo test --locked --offline \
+  --manifest-path native/service/Cargo.toml --test quorum_large_growth -- \
+  --ignored --exact large_append_preserves_prepared_writes_and_cold_cross_router_reads --test-threads=1
+
+FORGE_TEST_ETCD=/absolute/path/etcd FORGE_TEST_ETCDCTL=/absolute/path/etcdctl \
+TMPDIR=/path/to/disposable-linux-volume cargo test --locked --offline \
+  --manifest-path native/service/Cargo.toml --test quorum_large_abort -- \
+  --ignored --exact failed_large_append_aborts_exact_claim_and_retries_on_fresh_pins --test-threads=1
+
+FORGE_TEST_ETCD=/absolute/path/etcd FORGE_TEST_ETCDCTL=/absolute/path/etcdctl \
+TMPDIR=/path/to/disposable-linux-volume cargo test --locked --offline \
+  --manifest-path native/service/Cargo.toml --test quorum_large_refuse_growth -- \
+  --ignored --exact shared_large_growth_refusals_preserve_the_exact_catalog --test-threads=1
+```
+
+The growth case checks writes during a prepared append and while a destination
+copy is held, exact catalog and owner observations after resume, and cold
+reads through restarted routers. The abort case kills a destination during
+copy, checks the exact pending claim and unchanged data, explicitly aborts
+that revision, and retries against fresh owner pins. The refusal case checks
+that an ordinary owner, a busy scratch directory, and existing repair debt
+each refuse the relevant transition without changing the catalog. It also
+checks the still-active router remains usable. These tests exercise one-host
+loopback voters and owners. They do not establish behavior across independent
+hosts or sustained capacity and throughput.
 
 ### Stop a storage owner between lookup and download
 

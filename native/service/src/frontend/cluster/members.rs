@@ -346,7 +346,7 @@ impl Members {
         Self::decode_profile(bytes, base, false)
     }
 
-    fn decode_profile(bytes: &[u8], base: &[Ports], large: bool) -> Result<Self> {
+    pub(super) fn decode_profile(bytes: &[u8], base: &[Ports], large: bool) -> Result<Self> {
         if bytes.len() > MAX_BYTES || bytes.len() < MAGIC.len() + 8 + 32 {
             return Err("invalid membership length".into());
         }

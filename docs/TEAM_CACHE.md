@@ -2,10 +2,13 @@
 
 <a name="run-the-forge-team-cache-on-one-linux-host"></a>
 
-Use this kit on a trusted, isolated Linux host. It serves one cache at
-`grpc://127.0.0.1:19000`. Two worker processes share the listener of
-`forge-service quorum-pool`. Three independent etcd processes hold the
-catalog and three dedicated standard owners hold payloads. Every port,
+Bazel uses one address, `grpc://127.0.0.1:19000`. If a router worker
+restarts, clients can reconnect to the other worker at that address.
+Three storage processes hold file copies. Three etcd processes keep both
+workers in agreement about build results and file locations.
+[See what keeps working during a restart](CHOOSE_A_CACHE.md#do-i-need-etcd).
+
+Use this kit on a trusted, isolated Linux host. Every port,
 including etcd client and peer ports, binds to IPv4 loopback. Processes
 with access to that loopback interface can use the services. Run the
 client workspace on the same host and network namespace.
@@ -15,7 +18,7 @@ newer, a native C compiler and archiver, Bash 4.4 or later, GNU coreutils,
 util-linux `flock` and iproute2 `ss` for fresh provisioning. Supply trusted
 executable etcd and etcdctl **3.7.5** in `~/.local/bin`. Keep the current
 user's journal available for the pool and owner readiness checks. The kit
-uses the [two-ack quorum profile](QUORUM.md#enroll-a-two-copy-catalog)
+uses the [two-copy write policy](QUORUM.md#enroll-a-two-copy-catalog)
 with one initial owner triple, one optional append, standard 16 MiB
 objects and a 3 MiB batch limit.
 

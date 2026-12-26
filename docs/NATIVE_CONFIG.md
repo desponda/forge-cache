@@ -6,8 +6,8 @@ This reference covers environment variables read by the native Rust service and 
 
 ## Quorum lab
 
-See the [native CLI guide](CLI.md#fixed-large-quorum-catalogs) for exact
-initialization and serving examples for the fixed large quorum profile.
+See the [native CLI guide](CLI.md#shared-catalogs-for-large-files) for exact
+initialization and serving examples for the shared large-file profile.
 
 - `quorum-init CONFIG E1,E2,E3 P1,P2,P3 ...` enrolls three local etcd voter
   client ports and one, two, four or eight ordered groups of three standard
@@ -19,13 +19,13 @@ initialization and serving examples for the fixed large quorum profile.
   a distinct persisted identity for each owner. Successful initialization
   exits without a listener or stdout output.
 - `quorum-init-large CONFIG E1,E2,E3 P1,P2,P3 ...` initializes the separate
-  fixed large-object profile. Start three voters and either one or two groups
+  large-object profile. Start three voters and either one or two groups
   of three dedicated large owners first. Set `FORGE_MIRROR_ACKS=2` for this
   command; all listed ports must be distinct. It verifies the large owner
   profile before writing the bootstrap file and exits without a listener or
   stdout output. The profile is immutable; standard and large owners or
-  bootstrap files cannot be mixed. Online growth and replacement are not
-  supported for this quorum profile.
+  bootstrap files cannot be mixed. A [live append](QUORUM_GROWTH.md#large-quorum-append)
+  can add a dedicated triple. Owner replacement remains unsupported.
 - `quorum-router CONFIG PORT` serves the catalog's current placement using the
   original bootstrap file. A large catalog also requires
   `FORGE_MIRROR_ACKS=2` and `FORGE_CLUSTER_SPOOL_DIR` to name this router's
@@ -69,7 +69,7 @@ against an empty catalog. Use a separate bootstrap file and empty catalog
 namespace to choose a different policy. Keep the original file with the
 catalog on restart and recovery.
 
-For quorum commands, enable `FORGE_LOCAL_VERIFY=1` on the standard
+For standard catalogs, enable `FORGE_LOCAL_VERIFY=1` on the standard
 loopback `quorum-router` or `quorum-pool` only after enabling it on
 **all** enrolled and pending owners. It is independent of the flag
 on `quorum-grow` and `quorum-resume`. Those copy workers, including
@@ -80,7 +80,10 @@ The setting is per process. Either acknowledgement policy can use it.
 [Serving rollout](QUORUM.md#verify-files-without-downloading-them) ·
 [Copy worker rollout](QUORUM.md#verify-on-the-destination-owners)
 
-The explicit large-object profile has a separate opt-in. Set
+Large catalogs use streamed verification for serving and copying. Keep
+`FORGE_LOCAL_VERIFY` unset or `0` on their routers, pools and coordinators.
+
+The local large-object profile has a separate opt-in. Set
 `FORGE_LOCAL_VERIFY=1` with `FORGE_LARGE_BLOBS=1` on every large owner first.
 Then set it on the explicit large `cluster` authority with
 `FORGE_CLUSTER_SPOOL_DIR`. The authority checks `ContentVerifier/Verify`
@@ -93,10 +96,9 @@ remains disabled by default. See the
 [large-router rollout](LARGE_ROUTER.md#opt-in-to-action-dependency-verification).
 
 Unset the following variables for quorum commands. Any presence,
-including a disabled or empty value, causes refusal. `FORGE_CLUSTER_SPOOL_DIR`
-is the exception: it is accepted only by local cluster authorities and
-serving quorum routers or pools, and quorum use is restricted to a large
-catalog.
+including a disabled or empty value, causes refusal. Set `FORGE_CLUSTER_SPOOL_DIR` only for
+the local large authority, its supervised launcher or the large catalog's
+routers, pools and copy workers (`quorum-grow` and `quorum-resume`).
 
 - `FORGE_RETENTION`, `FORGE_TRACK_OWNERS`, `FORGE_SHARE_READS`, `FORGE_REUSE_GAPS` and `FORGE_PREFILL_SOURCE`
 - `FORGE_MIN_FREE_BYTES`, `FORGE_REQUIRE_EXISTING_STORE` and `FORGE_LARGE_BLOBS`
@@ -180,6 +182,13 @@ placement. If the operation reports an unconfirmed transition, check
 `quorum-status CONFIG` for the actual placement and repair count before
 retrying the same append.
 
+For a large catalog, `quorum-grow` and `quorum-resume` also need
+`FORGE_CLUSTER_SPOOL_DIR` for a separate, existing empty canonical directory
+used by the coordinator. Keep it separate from every router spool. A copy
+worker uses one bounded file up to 128 MiB. `quorum-prepare` and
+`quorum-abort` do not use coordinator scratch. See [CLI validation order](CLI.md#coordinator-scratch-for-large-append)
+for role gates and diagnostics.
+
 Reads use the current placement during copying. Both profiles require three
 acknowledgements per triple while a prepare is pending. A moving write
 needs all three destination acknowledgements before all three current
@@ -194,9 +203,11 @@ stays fixed. A partial fleet produces a report and a nonzero exit. Use
 an external deadline for blocked filesystems or stalled report consumers.
 
 [`quorum-capacity CONFIG`](QUORUM_CAPACITY.md) samples catalog quotas and
-the pinned standard owners' independent capacity on the same placement.
-Use the enrolled acknowledgement policy and enable
-`FORGE_PREFILL_SOURCE=1` on the owner processes.
+the pinned owners' independent capacity on the same placement. Use the
+enrolled acknowledgement policy. Standard owners need
+`FORGE_PREFILL_SOURCE=1`; large owners instead need their large inventory
+profile (`FORGE_LARGE_BLOBS=1` and `FORGE_LARGE_INVENTORY=1`). Do not set
+`FORGE_PREFILL_SOURCE` on large owners.
 [`quorum-summary CONFIG`](QUORUM_CAPACITY.md#read-the-summary) displays the
 same observation as human-readable text. An incomplete sample prints the
 available observations and exits 1. A complete sample can report zero
@@ -335,13 +346,13 @@ The frontend rejects `FORGE_REUSE_GAPS`, `FORGE_INVENTORY_PORT`, `FORGE_PREFILL_
 
 | Variable | Default | Accepted values | Scope and restrictions |
 | --- | --- | --- | --- |
-| `FORGE_LOCAL_VERIFY` | `0` | `0` or `1` | Standard owners, ordinary local authorities, standard loopback quorum routers and pools, quorum grow/resume workers, dedicated large owners and the explicit local `cluster` authority. Large quorum routers and pools reject `1`; large catalog serving uses its streamed verification path. Edges, single-owner frontends, retaining stores and other quorum commands reject enablement. |
-| `FORGE_CLUSTER_SPOOL_DIR` | Unset (standard profile) | Existing absolute scratch directory separate from cache stores and bootstrap | Public use is limited to `cluster`, `local-cluster`, and serving `quorum-router` or `quorum-pool`; quorum use requires the immutable large profile. A direct large quorum router requires an empty canonical absolute directory for its exclusive spool lease. A large pool requires a private absolute parent with distinct private `worker-0` and `worker-1` directories and leases one per worker. Keep scratch separate from bootstrap and cache stores. Large serving requires `FORGE_MIRROR_ACKS=2`; `O_TMPFILE` and read-only reopen through `/proc/self/fd` must work. Standard quorum routers and pools reject the setting. |
+| `FORGE_LOCAL_VERIFY` | `0` | `0` or `1` | Standard owners, ordinary local authorities, standard loopback quorum routers and pools, quorum grow/resume workers, dedicated large owners and the explicit local `cluster` authority. Large quorum routers, pools, pool workers and grow/resume workers reject `1`; large catalog serving and copying use streamed verification. Edges, single-owner frontends, retaining stores and other quorum commands reject enablement. |
+| `FORGE_CLUSTER_SPOOL_DIR` | Unset (standard profile) | Existing absolute scratch directory separate from cache stores and bootstrap | Public use is limited to `cluster`, `local-cluster`, large serving `quorum-router`/`quorum-pool`, and large copy workers `quorum-grow`/`quorum-resume`; pool workers receive a private slot directory from the pool. Quorum use requires the immutable large profile. A direct large router requires an empty canonical absolute directory for its exclusive spool lease. A large pool requires a private absolute parent with distinct private `worker-0` and `worker-1` directories and leases one per worker. A large copy worker uses one bounded file up to 128 MiB in its own empty canonical absolute directory. Keep each process's scratch separate from bootstrap, cache stores and other process scratch. Large quorum roles require `FORGE_MIRROR_ACKS=2`; `O_TMPFILE` and read-only reopen through `/proc/self/fd` must work. Standard quorum commands reject the setting. |
 | `FORGE_CLUSTER_DASHBOARD` | Unset (`0`, disabled) | `0` or `1` | `1` requires `cluster`, `cluster-current` or `local-cluster`, plus a valid `FORGE_INVENTORY_PORT`. Enables read-only views on that loopback listener. Invalid values are rejected before startup. |
 | `FORGE_EDGE_REPAIR` | `0` | `0` or `1` | Enable on both the local authority and edges with `FORGE_MIRROR_ACKS=2` to [record degraded writes](EDGE.md). Ignored by standalone owners and frontends. |
 | `FORGE_CLUSTER_PARALLEL` | `0` | `0` or `1` | Cluster only. Allow [one upload wave and one lookup wave with up to two presence or batch read groups](REPLICA_BOUNDS.md) per router. Serial batch updates share the 100 ms unary admission window. |
 | `FORGE_CLUSTER_READ_FALLBACK` | `0` | `0` or `1` | Cluster ByteStream reads only. After 200 ms without a first frame, try other replicas before retrying the primary. The large-object authority rejects `1`. |
-| `FORGE_MIRROR_ACKS` | `3` | `2` or `3` for local authorities including the large profile, `local-cluster`, edges and quorum commands. | Ignored by standalone owners and frontends. For a [local large two-ack authority](LARGE_REPAIR.md), a degraded steady CAS write requires durable repair debt. Local live growth starts with zero debt and temporarily requires three copies on each required triple. Action publication always verifies three copies. The supervised launcher enables single-owner recovery with `2`. Static edges require paired repair support with `2`. Quorum commands must match the immutable policy set by `quorum-init` or `quorum-init-large`; supported quorum appends use three acknowledgements per triple. The large quorum profile currently has no append or replacement command. |
+| `FORGE_MIRROR_ACKS` | `3` | `2` or `3` for local authorities including the large profile, `local-cluster`, edges and quorum commands. | Ignored by standalone owners and frontends. For a [local large two-ack authority](LARGE_REPAIR.md), a degraded steady CAS write requires durable repair debt. Local live growth starts with zero debt and temporarily requires three copies on each required triple. Action publication always verifies three copies. The supervised launcher enables single-owner recovery with `2`. Static edges require paired repair support with `2`. Quorum commands must match the immutable policy set by `quorum-init` or `quorum-init-large`; supported quorum appends use three acknowledgements per triple. Large catalogs can add a triple per append, up to eight triples. Replacement and other maintenance remain unsupported. |
 | `FORGE_PREFILL_DEFER` | `0` | `0` or `1` | The prefill command can defer one unavailable source per group per invocation. Review deferred counts and repeat a strict sweep after recovery. |
 | `FORGE_PREFILL_MIB_PER_SECOND` | `64` | `1`–`4096` MiB/s | Paces logical transfer bytes for `prefill`, `quorum-grow` and `quorum-resume`. `quorum-prepare` also validates it before changing placement. Running owners, frontends and routers do not read it. |
 | `FORGE_SCRUB_PARALLEL` | `0` (serial) | `0` or `1` | `scrub` command only. `1` reads one digest across three replicas concurrently when their payload buffers fit within 16 MiB. Larger digests use serial reads. |
@@ -585,8 +596,8 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
     { "name": "FORGE_FRONTEND_RAM_COALESCE", "role": "frontend or serving router", "default": "0", "accepted": "0 or 1", "restrictions": "requires a positive RAM budget to share fills; validated while RAM is disabled", "source": "native/service/src/frontend/ram.rs" },
     { "name": "FORGE_FRONTEND_METRICS_PORT", "role": "frontend", "default": "unset", "accepted": "port 0-65535", "restrictions": "loopback /metrics; cannot equal owner port", "source": "native/service/src/frontend/ram_metrics.rs" },
     { "name": "FORGE_SHARE_READS", "role": "frontend", "default": "0", "accepted": "0 or 1", "restrictions": "cluster router rejects it", "source": "native/service/src/frontend.rs", "rejections": [{ "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
-    { "name": "FORGE_LOCAL_VERIFY", "role": "standard owners, ordinary local authority, standard loopback quorum router or pool, quorum copy worker, dedicated large owners, and explicit local cluster authority", "default": "0", "accepted": "0 or 1", "restrictions": "Enable all current large owners before the local cluster authority and proposed destination owners before append. Standard quorum routers and pools accept it, as do quorum-grow and quorum-resume including guest-lab aliases. Explicit large quorum-router and quorum-pool roles require it unset or 0; large catalog serving uses streamed verification. Keep it 0 by default. Guest routers, other quorum commands, standalone frontends, edges and retaining stores refuse enablement", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend/cluster/catalog.rs", "setting": "local_verification()", "text": "FORGE_LOCAL_VERIFY is unsupported for this quorum role" }, { "file": "native/service/src/frontend/cluster/catalog.rs", "text": "large catalog requires streamed verification, unset FORGE_LOCAL_VERIFY" }] },
-    { "name": "FORGE_CLUSTER_SPOOL_DIR", "role": "local cluster authority or serving large quorum-router/quorum-pool only", "default": "unset (standard profile)", "accepted": "existing absolute scratch directory separate from cache stores and bootstrap", "restrictions": "quorum use requires the immutable large profile and FORGE_MIRROR_ACKS=2; a direct large quorum-router requires an empty directory; a large quorum-pool requires distinct private worker-0 and worker-1 directories under its scratch parent; large scratch requires O_TMPFILE and read-only reopening through /proc/self/fd; local-cluster scratch stays outside its root and role directories", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_CLUSTER_SPOOL_DIR requires cluster or local-cluster or a serving large quorum router" }, { "file": "native/service/src/frontend/cluster/catalog/large.rs", "text": "standard quorum routers do not use FORGE_CLUSTER_SPOOL_DIR" }, { "file": "native/service/src/frontend/cluster/catalog/large.rs", "text": "large quorum routers require FORGE_CLUSTER_SPOOL_DIR" }, { "file": "native/service/src/frontend/cluster/catalog/large.rs", "text": "large quorum router requires an empty absolute scratch directory" }, { "file": "native/service/src/frontend/cluster/catalog/pool.rs", "text": "quorum-pool requires one absolute scratch directory" }, { "file": "native/service/src/frontend/cluster/catalog/pool.rs", "text": "quorum-pool requires FORGE_MIRROR_ACKS=2" }, { "file": "native/service/src/frontend/cluster/catalog/pool.rs", "text": "standard quorum-pool cannot use a scratch directory" }, { "file": "native/service/src/frontend/cluster/catalog/pool.rs", "text": "large quorum-pool requires FORGE_CLUSTER_SPOOL_DIR" }, { "file": "native/service/src/frontend/cluster/catalog/pool.rs", "text": "large quorum-pool does not support FORGE_LOCAL_VERIFY=1" }, { "file": "native/service/src/frontend/cluster/catalog/pool/scratch.rs", "setting": "SPOOL_SETTING", "text": "quorum-pool scratch requires an absolute path without parent traversal" }, { "file": "native/service/src/frontend/cluster/catalog/pool/scratch.rs", "setting": "SPOOL_SETTING", "text": "quorum-pool scratch requires private directories owned by its effective UID" }, { "file": "native/service/src/frontend/cluster/catalog/pool/scratch.rs", "setting": "SPOOL_SETTING", "text": "quorum-pool scratch slots must be distinct directories" }] },
+    { "name": "FORGE_LOCAL_VERIFY", "role": "standard owners, ordinary local authority, standard loopback quorum router or pool, quorum copy worker, dedicated large owners, and explicit local cluster authority", "default": "0", "accepted": "0 or 1", "restrictions": "Enable all current large owners before the local cluster authority and proposed destination owners before append. Standard quorum routers and pools accept it, as do quorum-grow and quorum-resume including guest-lab aliases. Large quorum-router, quorum-pool, quorum-pool-worker, quorum-grow and quorum-resume roles require it unset or 0; large catalog serving and copying use streamed verification. Keep it 0 by default. Guest routers, other quorum commands, standalone frontends, edges and retaining stores refuse enablement", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend/cluster/catalog.rs", "setting": "local_verification()", "text": "FORGE_LOCAL_VERIFY is unsupported for this quorum role" }, { "file": "native/service/src/frontend/cluster/catalog.rs", "text": "large catalog requires streamed verification, unset FORGE_LOCAL_VERIFY" }] },
+    { "name": "FORGE_CLUSTER_SPOOL_DIR", "role": "local cluster authority, large quorum serving router/pool, and large quorum-grow/quorum-resume copy coordinators; the pool starts its workers with private slot directories", "default": "unset (standard profile)", "accepted": "existing absolute scratch directory separate from cache stores, bootstrap and other process scratch", "restrictions": "quorum use requires the immutable large profile and FORGE_MIRROR_ACKS=2; a direct large quorum-router requires an empty canonical directory for its exclusive spool lease; a large quorum-pool requires distinct private worker-0 and worker-1 directories under its scratch parent; each large quorum copy coordinator requires its own empty canonical directory and uses one bounded file up to 128 MiB; large scratch requires O_TMPFILE and read-only reopening through /proc/self/fd; local-cluster scratch stays outside its root and role directories", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_CLUSTER_SPOOL_DIR requires cluster, local-cluster, a large quorum router or a large quorum copy worker" }, { "file": "native/service/src/frontend/cluster/catalog/large.rs", "text": "standard quorum commands do not use FORGE_CLUSTER_SPOOL_DIR" }, { "file": "native/service/src/frontend/cluster/catalog/large.rs", "text": "large quorum routers and copy workers require FORGE_CLUSTER_SPOOL_DIR" }, { "file": "native/service/src/frontend/cluster/catalog/large.rs", "text": "large quorum scratch requires an empty absolute scratch directory" }, { "file": "native/service/src/frontend/cluster/catalog/pool.rs", "text": "quorum-pool requires one absolute scratch directory" }, { "file": "native/service/src/frontend/cluster/catalog/pool.rs", "text": "quorum-pool requires FORGE_MIRROR_ACKS=2" }, { "file": "native/service/src/frontend/cluster/catalog/pool.rs", "text": "standard quorum-pool cannot use a scratch directory" }, { "file": "native/service/src/frontend/cluster/catalog/pool.rs", "text": "large quorum-pool requires FORGE_CLUSTER_SPOOL_DIR" }, { "file": "native/service/src/frontend/cluster/catalog/pool.rs", "text": "large quorum-pool does not support FORGE_LOCAL_VERIFY=1" }, { "file": "native/service/src/frontend/cluster/catalog/pool/scratch.rs", "setting": "SPOOL_SETTING", "text": "quorum-pool scratch requires an absolute path without parent traversal" }, { "file": "native/service/src/frontend/cluster/catalog/pool/scratch.rs", "setting": "SPOOL_SETTING", "text": "quorum-pool scratch requires private directories owned by its effective UID" }, { "file": "native/service/src/frontend/cluster/catalog/pool/scratch.rs", "setting": "SPOOL_SETTING", "text": "quorum-pool scratch slots must be distinct directories" }] },
     { "name": "FORGE_EDGE_REPAIR", "role": "cluster router", "default": "0", "accepted": "0 or 1", "restrictions": "requires two acknowledgements on the authority and edge", "source": "native/service/src/frontend/cluster.rs" },
     { "name": "FORGE_CLUSTER_PARALLEL", "role": "cluster router", "default": "0", "accepted": "0 or 1", "restrictions": "Parallel ByteStream writes, status, CAS presence and batch reads. Serial batch updates use bounded unary admission.", "source": "native/service/src/frontend/cluster.rs" },
     { "name": "FORGE_CLUSTER_READ_FALLBACK", "role": "ordinary cluster router", "default": "0", "accepted": "0 or 1", "restrictions": "ByteStream reads only; a large-object authority rejects 1", "source": "native/service/src/frontend/cluster.rs", "rejections": [{ "file": "native/service/src/frontend/cluster/large.rs", "text": "large cluster does not support FORGE_CLUSTER_READ_FALLBACK" }] },

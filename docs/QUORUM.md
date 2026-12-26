@@ -1,5 +1,16 @@
 # Shared metadata with three voters
 
+A team cache has multiple routers that can publish a build result.
+The routers use etcd to agree on placement rules, upload receipts,
+action results and outstanding repairs. The `quorum-*` commands manage this shared catalog.
+Two of the three etcd processes must be available for the catalog to make
+progress. That majority is the quorum.
+
+File replication is a separate decision. A catalog can require all three
+storage owners to acknowledge a write or allow two acknowledgements with
+a durable record of the missing copy. A read needs a verified copy.
+[Compare restart behavior and local setups](CHOOSE_A_CACHE.md#do-i-need-etcd).
+
 Two or more router processes can use one pinned bootstrap configuration to serve the
 same immutable CAS receipts and mutable action results. A router can be
 restarted with the original bootstrap file, including after a committed append.
@@ -12,24 +23,24 @@ The kit configures [a supervised pair of routers](QUORUM_POOL.md) and
 bounded RAM per worker. Use the manual instructions below for separately
 managed standard routers.
 
-For files above 16 MiB, see the [fixed-roster large team profile](LARGE_TEAM.md).
+For files above 16 MiB, see the [large team profile](LARGE_TEAM.md).
 It requires a fresh catalog, two acknowledgements, one or two dedicated
 owner triples and private scratch per router. It supports ByteStream
 objects up to 128 MiB and action closures up to 192 MiB. Large action
-publication requires three verified copies per dependency. Online append,
-owner replacement, reclaim, turnover and sweep are unavailable for this
-profile. The placement and maintenance instructions below apply to standard
-owners.
+publication requires three verified copies per dependency. Use
+[the large-file expansion procedure](QUORUM_GROWTH.md#large-quorum-append)
+to add storage. Owner replacement, reclaim, turnover and sweep remain
+unavailable in that profile. The procedures below apply to standard owners.
 
 ## Choose one authority
 
 | Requirement | Shared catalog | Local action store |
 | --- | --- | --- |
-| Concurrent independent action writers | Conditional transactions through a common quorum | One publishing authority |
+| Concurrent independent action writers | Routers check for conflicting changes in a shared catalog transaction | One publishing authority |
 | Restart a router | Start another with the same configuration and route clients to it | Recover the local action volume |
 | One metadata voter unavailable | Remaining majority can serve after any election | No external voters |
 | One storage owner unavailable | Existing data can be read with a voter majority and a verified copy. New writes default to three copies. An explicitly enrolled two-copy catalog can publish degraded writes during active placement. | [Two-ack recovery](CLUSTER_PRESSURE.md) is available with a durable local repair queue |
-| Expand while routers serve | [Online quorum append](QUORUM_GROWTH.md) with destination-first writes and conditional publication | [Online expansion](LIVE_GROWTH.md) coordinated by the local authority |
+| Expand while routers serve | [Add a storage group online](QUORUM_GROWTH.md) with destination-first writes and conditional publication | [Online expansion](LIVE_GROWTH.md) coordinated by the local authority |
 | Placement | Start with one, two, four or eight ordered triples. Append one weighted triple at a time up to eight groups. | See [cluster operation](NATIVE_CONFIG.md) |
 
 These profiles have separate catalogs. Keep their storage and configuration

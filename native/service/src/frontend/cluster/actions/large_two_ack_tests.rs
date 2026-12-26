@@ -48,7 +48,7 @@ fn frames() -> impl Iterator<Item = Bytes> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Object {
+pub(in crate::frontend::cluster) enum Object {
     Small,
     Tree,
     Large,
@@ -97,16 +97,22 @@ impl ByteStream for Peer {
             assert_eq!(name, &self.corpus.large_name);
             Object::Large
         };
-        {
+        let fault = {
             let mut trace = self.trace.lock().unwrap();
-            assert!(trace.visits.len() < 12, "unexpected owner reads");
+            assert!(trace.visits.len() < 24, "unexpected owner reads");
             trace.visits.push((object, self.slot));
-            if let Some((kind, slot, code)) = trace.fault
-                && (kind, slot) == (object, self.slot)
-            {
-                return Err(Status::new(code, "scripted owner failure"));
-            }
-        }
+            trace
+                .fault
+                .filter(|&(kind, slot, _)| (kind, slot) == (object, self.slot))
+                .map(|(_, _, code)| Status::new(code, "scripted owner failure"))
+        };
+        // A candidate sending all the right bytes but failing terminally
+        // must not be credited with a verified copy.
+        let terminal = match fault {
+            Some(error) if object == Object::Large && error.code() == Code::DataLoss => Some(error),
+            Some(error) => return Err(error),
+            None => None,
+        };
         let body: BoxStream<ReadResponse> = match object {
             Object::Small => Box::pin(iter([Ok(ReadResponse {
                 data: Bytes::from_static(SMALL),
@@ -114,7 +120,11 @@ impl ByteStream for Peer {
             Object::Tree => Box::pin(iter([Ok(ReadResponse {
                 data: self.corpus.tree.clone(),
             })])),
-            Object::Large => Box::pin(iter(frames().map(|data| Ok(ReadResponse { data })))),
+            Object::Large => Box::pin(iter(
+                frames()
+                    .map(|data| Ok(ReadResponse { data }))
+                    .chain(terminal.map(Err)),
+            )),
         };
         Ok(Response::new(body))
     }
@@ -130,6 +140,12 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_owners::<3>("nested").await.0
+    }
+
+    async fn with_owners<const N: usize>(
+        child_name: &str,
+    ) -> (Self, [u16; N], [crate::action_record::Edge; 2]) {
         let mut hasher = Sha256::new();
         for frame in frames() {
             hasher.update(frame);
@@ -149,7 +165,7 @@ impl Fixture {
         let tree = api::Tree {
             root: Some(api::Directory {
                 directories: vec![api::DirectoryNode {
-                    name: "nested".into(),
+                    name: child_name.into(),
                     digest: Some(digest(&child.encode_to_vec())),
                 }],
                 ..Default::default()
@@ -177,7 +193,7 @@ impl Fixture {
             fault: None,
         }));
         let mut servers = JoinSet::new();
-        let mut ports = [0; 3];
+        let mut ports = [0; N];
         for (slot, port) in ports.iter_mut().enumerate() {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             *port = listener.local_addr().unwrap().port();
@@ -194,7 +210,7 @@ impl Fixture {
                     .unwrap();
             });
         }
-        let mut shards = connect(vec![ports]).unwrap();
+        let mut shards = connect(vec![ports[..3].try_into().unwrap()]).unwrap();
         for (slot, peer) in shards[0].iter_mut().enumerate() {
             peer.replica = Some(pin(slot));
         }
@@ -219,13 +235,16 @@ impl Fixture {
             placement: Arc::new(Placement::initial(1).unwrap()),
             metrics: None,
         };
-        Self {
+        let fixture = Self {
             _servers: servers,
             route,
             trace,
             directory_result,
             _dir: dir,
-        }
+        };
+        let descriptor = action_key(Some(&tree_digest)).unwrap();
+        let leaf = action_key(Some(&large)).unwrap();
+        (fixture, ports, [descriptor, leaf])
     }
 
     fn fault(&self, fault: Option<(Object, usize, Code)>) {
@@ -419,4 +438,57 @@ async fn only_a_spooled_local_authority_uses_the_large_action_limits() {
     remote.actions = Authority::Remote(Arc::new(local.shards[0][0].clone()));
     assert_eq!(remote.action_output_profile(), OutputProfile::Standard);
     assert!(fixture.visits().is_empty());
+}
+
+pub(in crate::frontend::cluster) struct GrowthOwners {
+    fixture: Fixture,
+    pub(in crate::frontend::cluster) source: [u16; 3],
+    pub(in crate::frontend::cluster) target: [u16; 3],
+    pub(in crate::frontend::cluster) edges: [crate::action_record::Edge; 2],
+}
+
+impl GrowthOwners {
+    pub(in crate::frontend::cluster) async fn new() -> Self {
+        // With an equal append, this exact Tree stays in group zero and
+        // its nested leaf moves to group one.
+        let (fixture, ports, edges) = Fixture::with_owners::<6>("child").await;
+        Self {
+            fixture,
+            source: ports[..3].try_into().unwrap(),
+            target: ports[3..].try_into().unwrap(),
+            edges,
+        }
+    }
+
+    pub(in crate::frontend::cluster) fn fault(&self, fault: Option<(Object, usize, Code)>) {
+        self.fixture.fault(fault);
+    }
+
+    pub(in crate::frontend::cluster) fn visits(&self) -> Vec<(Object, usize)> {
+        self.fixture.visits()
+    }
+
+    pub(in crate::frontend::cluster) fn router(
+        &self,
+        catalog: Arc<super::super::catalog::Catalog>,
+    ) -> Cluster {
+        Cluster {
+            actions: Authority::Quorum(catalog, 0),
+            ..self.fixture.route.clone()
+        }
+    }
+
+    pub(in crate::frontend::cluster) fn result(&self) -> &ActionResult {
+        &self.fixture.directory_result
+    }
+
+    pub(in crate::frontend::cluster) async fn publish(
+        &self,
+        router: &Cluster,
+        key: [u8; 32],
+    ) -> Result<(), Status> {
+        router
+            .publish_catalog_action(router.catalog().unwrap(), key, 0, self.result())
+            .await
+    }
 }

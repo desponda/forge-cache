@@ -17,6 +17,23 @@ fn refused_connection() -> Option<Result<replay_upload::PeerAck, Status>> {
     ))))
 }
 
+async fn publish_active(
+    replies: SealedReplies,
+    publication: impl AsyncFnOnce(UploadReceipt, bool) -> Result<(), Status>,
+) -> Result<(), Status> {
+    let replies = Cell::new(Some(replies));
+    publish_shared_sealed_waves(
+        RECEIPT,
+        SharedSealedRoute::Active,
+        |wave| {
+            assert!(matches!(wave, SealedWave::Current));
+            std::future::ready(Ok(replies.take().expect("one owner wave")))
+        },
+        publication,
+    )
+    .await
+}
+
 #[tokio::test]
 async fn shared_sealed_reply_waits_for_its_single_catalog_publication() {
     for absent in [None, Some(0), Some(1), Some(2)] {
@@ -30,7 +47,7 @@ async fn shared_sealed_reply_waits_for_its_single_catalog_publication() {
             send.send((receipt, debt)).unwrap();
             commit.await.unwrap()
         };
-        let mut result = Box::pin(publish_shared_sealed_wave(replies, RECEIPT, publication));
+        let mut result = Box::pin(publish_active(replies, publication));
         let plan = tokio::select! {
             plan = observe => plan.unwrap(),
             outcome = &mut result => panic!("reply preceded durable catalog publication: {outcome:?}"),
@@ -58,7 +75,7 @@ async fn shared_sealed_reply_propagates_definite_and_ambiguous_catalog_failures(
                 replies[1] = refused_connection();
             }
             let called = Cell::new(0);
-            let failure = publish_shared_sealed_wave(replies, RECEIPT, async |receipt, debt| {
+            let failure = publish_active(replies, async |receipt, debt| {
                 assert_eq!((receipt, debt), (RECEIPT, degraded));
                 called.set(called.get() + 1);
                 Err(error.clone())
@@ -106,9 +123,123 @@ async fn shared_sealed_never_publishes_for_a_nonqualifying_owner_wave() {
             Code::DeadlineExceeded,
         ),
     ] {
-        let error = publish_shared_sealed_wave(replies, RECEIPT, never)
-            .await
-            .unwrap_err();
+        let error = publish_active(replies, never).await.unwrap_err();
         assert_eq!(error.code(), code);
+    }
+}
+
+#[tokio::test]
+async fn pending_moving_waits_for_destination_current_and_publication_in_order() {
+    use std::future::Future;
+    use tokio::sync::Notify;
+
+    // Hold the same kind of owning reference as the verified spool.
+    // A copied reference to a test field would not exercise that lifetime.
+    let lease = Arc::new(());
+    let held = Arc::downgrade(&lease);
+    let calls = Cell::new(0);
+    let destination = Notify::new();
+    let current = Notify::new();
+    let publish = Notify::new();
+    let destination_gate = &destination;
+    let current_gate = &current;
+    let result = publish_shared_sealed_waves(
+        RECEIPT,
+        SharedSealedRoute::PendingMoving,
+        move |wave| {
+            let spool = lease.clone();
+            calls.set(calls.get() + 1);
+            let gate = match wave {
+                SealedWave::Destination => {
+                    assert_eq!(calls.get(), 1);
+                    destination_gate
+                }
+                SealedWave::Current => {
+                    assert_eq!(calls.get(), 2, "current wave preceded destination proof");
+                    current_gate
+                }
+            };
+            async move {
+                gate.notified().await;
+                assert_eq!(Arc::strong_count(&spool), 2);
+                Ok(std::array::from_fn(|_| owner_ack()))
+            }
+        },
+        async |item, debt| {
+            assert_eq!(item, RECEIPT);
+            assert!(!debt, "pending writes cannot admit debt");
+            assert!(
+                held.upgrade().is_none(),
+                "publication retains ingress scratch"
+            );
+            publish.notified().await;
+            Ok(())
+        },
+    );
+    let mut result = Box::pin(result);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(result.as_mut().poll(&mut cx).is_pending());
+    assert!(
+        held.upgrade().is_some(),
+        "destination guard released while the wave is pending"
+    );
+    destination.notify_one();
+    assert!(result.as_mut().poll(&mut cx).is_pending());
+    assert!(
+        held.upgrade().is_some(),
+        "current guard released while the wave is pending"
+    );
+    current.notify_one();
+    assert!(result.as_mut().poll(&mut cx).is_pending());
+    assert!(
+        held.upgrade().is_none(),
+        "receipt mutation started before the guard was released"
+    );
+    publish.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), result)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn pending_owner_omissions_can_neither_publish_nor_create_debt() {
+    for (route, failed_wave) in [
+        (SharedSealedRoute::PendingMoving, SealedWave::Destination),
+        (SharedSealedRoute::PendingMoving, SealedWave::Current),
+        (SharedSealedRoute::PendingStationary, SealedWave::Current),
+    ] {
+        let started = Cell::new(0);
+        let status = publish_shared_sealed_waves(
+            RECEIPT,
+            route,
+            |wave| {
+                started.set(started.get() + 1);
+                let omitted = matches!(
+                    (wave, failed_wave),
+                    (SealedWave::Destination, SealedWave::Destination)
+                        | (SealedWave::Current, SealedWave::Current)
+                );
+                let mut replies = std::array::from_fn(|_| owner_ack());
+                if omitted {
+                    replies[1] = refused_connection();
+                }
+                std::future::ready(Ok(replies))
+            },
+            async |_, _| panic!("pending omission attempted catalog publication"),
+        )
+        .await
+        .unwrap_err();
+        assert!(crate::frontend::disconnected(&status));
+        assert_eq!(
+            started.get(),
+            if matches!(route, SharedSealedRoute::PendingMoving)
+                && matches!(failed_wave, SealedWave::Current)
+            {
+                2
+            } else {
+                1
+            }
+        );
     }
 }

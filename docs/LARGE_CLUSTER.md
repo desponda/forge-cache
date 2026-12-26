@@ -8,7 +8,7 @@ instance. Batch calls retain the 3 MiB aggregate limit. Use the explicit
 setup below for independently managed owners, or the [supervised local
 launcher](LOCAL_CLUSTER.md#use-dedicated-large-owners) for the first triple.
 For two routers sharing a catalog, use the separate
-[fixed-roster large team profile](LARGE_TEAM.md).
+[large team profile](LARGE_TEAM.md).
 
 ## Publish and read action results
 

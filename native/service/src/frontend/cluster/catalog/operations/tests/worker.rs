@@ -90,13 +90,34 @@ async fn one_claim_wins_and_only_the_explicit_takeover_can_cut_over() {
         assert_eq!(ledger.rows[CONFIG].value, epoch.bytes);
         assert_eq!(ledger.calls.committed, 2);
     }
+    // The winner commits despite losing the response, then confirms the
+    // exact cut without replaying its transaction.
+    let writes = fixture.ledger().calls.writes.iter().sum::<usize>();
+    fixture.fault(Fault::LoseReply);
     let active = second
         .advance(&epoch, &committed, Some(takeover))
         .await
         .unwrap();
+    assert_eq!(
+        fixture.ledger().calls.writes.iter().sum::<usize>(),
+        writes + 1
+    );
     assert_eq!(active.routes.current.generation, 2);
     assert_eq!(active.routes.current.added, [(PORTS, 2)]);
     assert!(active.routes.next.is_none());
+
+    // The losing worker now observes identical successor bytes despite
+    // having failed both its worker and CONFIG comparisons.
+    assert!(
+        catalog
+            .advance(&epoch, &committed, Some(winner))
+            .await
+            .is_err(),
+        "the superseded worker claimed the winner's identical cutover"
+    );
+    assert_eq!(fixture.ledger().rows[CONFIG].revision, active.revision);
+    assert_worker(&fixture, epoch.revision, winner.0, takeover.0, 2);
+
     let retry = second
         .advance(&epoch, &committed, Some(takeover))
         .await

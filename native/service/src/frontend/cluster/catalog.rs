@@ -162,6 +162,8 @@ impl Cluster {
 enum Role {
     Router,
     CopyWorker,
+    Append,
+    AppendWorker,
     Inspect,
     Operator,
 }
@@ -217,7 +219,7 @@ fn policy(role: Role) -> Result<Policy, Box<dyn Error>> {
     let serving = role == Role::Router;
     #[cfg(feature = "guest-lab")]
     let serving = serving && !crate::guest::router_active();
-    if local_verify && !serving && role != Role::CopyWorker {
+    if local_verify && !serving && !matches!(role, Role::CopyWorker | Role::AppendWorker) {
         return Err("FORGE_LOCAL_VERIFY is unsupported for this quorum role".into());
     }
     Ok(Policy {
@@ -329,11 +331,14 @@ async fn serve_config(
     catalog.ready().await?;
     let mut router = base_router(Arc::new(catalog))?;
     router.spool = spool;
-    if config.members.large {
-        large::check_owners(&router).await?;
-    }
     router.ram = ram.clone();
-    router.routed()?;
+    let (view, _) = router.routed()?;
+    if config.members.large {
+        // A restart must validate the installed pins, including groups
+        // appended after this immutable bootstrap was created.
+        large::check_owners(view.destination().unwrap_or(&view)).await?;
+    }
+    drop(view);
     if let Some(inventory) = inventory {
         let metrics = router.metrics.clone().expect("configured quorum listener");
         println!("{addr} inventory={}", inventory.local_addr()?);
