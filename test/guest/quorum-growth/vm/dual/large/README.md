@@ -216,7 +216,7 @@ forced stop of owner 4 (guest slot 5, port 19104). Start with the twelve
 original image templates, `node1/disk.img` through `node12/disk.img`.
 Build the stock service, probe and dual tools from the same clean checkout
 using the first command block through `"$dual/build.sh"`. Then, from the
-repository root with the same environment and shared lock, stage a new trial:
+repository root with the same environment and shared lock, stage a new trial.
 
 ```bash
 (
@@ -249,7 +249,10 @@ all of the following evidence in order:
    router A in guest 11. On that connection, three exact file reads and
    the dependent action hit produce `large-live-warm`. The host requires
    that report and at least 1 MiB returned through A's owner-4 relay.
-   The earlier direct reads from owner 4 bypass the router relay.
+   The counter covers all of A's routed traffic since this boot,
+   including the earlier cold probe. Direct owner reads bypass the
+   router relay. This establishes activity on that route. It cannot
+   identify which replica served a particular client request.
 2. **The cut.** The host fences guest 5 on the private LAN and confirms
    its forced stop before publishing `owner4-cut`. The two router relays
    close their owner-4 listeners and drain their pumps. The host

@@ -35,11 +35,11 @@ stop reconstruction mid-copy and resume against the published placement.
 
 ## What determines the next candidate
 
-1. **Finish a build through disk loss.** Remove a
-   [replaceable data volume](QUORUM_REPLACE.md#when-a-local-disk-disappears)
-   after a hit. Verify deferred downloads, bound failure time under pressure
-   and rebuild online. Repeat across independent hosts with repair bandwidth
-   constrained and no immediately available spare.
+1. **Finish a build through disk loss.** The [live guest stop](../test/guest/quorum-growth/vm/dual/large/README.md#hold-a-router-connection-across-live-owner-loss)
+   preserved both deferred downloads on one connection after a hit.
+   Exercise an entire build under pressure on independent hosts. Bound
+   failure time with no spare, then [rebuild online](QUORUM_REPLACE.md#when-a-local-disk-disappears)
+   with a repair bandwidth limit.
 2. **Keep results usable through turnover.** Define a bounded interval from
    a successful lookup through a client's output fetch. Exercise an action
    overwrite, retirement, restart and a delayed download from another

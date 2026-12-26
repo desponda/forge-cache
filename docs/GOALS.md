@@ -8,6 +8,12 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+In the [twelve-guest live-loss trial](../test/guest/quorum-growth/vm/dual/large/README.md#hold-a-router-connection-across-live-owner-loss),
+one client retrieved both files from an action hit after a storage VM
+was forcibly stopped. The HTTP/2 connection stayed open and both routers
+served subsequent reads. Repeat under sustained traffic and measure
+retry costs on independent hardware.
+
 The [two-router pressure trial](VERIFICATION.md#concurrent-batch-publication)
 accepted all 512 writes in eight one-owner outages and verified all
 affected objects on the returned volume after every repair. The
