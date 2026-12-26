@@ -158,7 +158,13 @@ async fn expired_batch_wait_is_not_renewed_by_other_members_or_groups() {
         outcome: Err(Code::NotFound),
     }];
     for group in [0, 1] {
-        let mut read = pin!(route.read_group(group, &mut jobs, &digests, kind));
+        let mut read = pin!(route.read_group(
+            group,
+            &mut jobs,
+            &digests,
+            kind,
+            completion::BATCH_REPLY_LIMIT
+        ));
         let Poll::Ready(Err(error)) = poll(read.as_mut()) else {
             panic!("read group {group} renewed its batch wait");
         };
@@ -197,7 +203,8 @@ async fn cancelling_queued_read_leaves_capacity_for_the_next_writer() {
         None
     ));
     {
-        let mut reader = pin!(route.read_group(0, &mut jobs, &digests, kind));
+        let mut reader =
+            pin!(route.read_group(0, &mut jobs, &digests, kind, completion::BATCH_REPLY_LIMIT));
         assert!(poll(reader.as_mut()).is_pending());
         assert!(poll(writer.as_mut()).is_pending());
         assert_eq!(pool.available_permits(), 0);

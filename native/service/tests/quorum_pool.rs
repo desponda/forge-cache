@@ -6,6 +6,8 @@
 //!   quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts
 #![cfg(target_os = "linux")]
 
+#[path = "quorum_pool/action_proofs.rs"]
+mod action_proofs;
 #[path = "quorum_pool/catalog.rs"]
 mod catalog;
 #[path = "quorum_pool/child.rs"]

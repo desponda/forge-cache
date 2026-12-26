@@ -78,16 +78,26 @@ pub(super) async fn finish<T>(body: &mut Streaming<T>) -> Result<MetadataMap, St
 
 // A unary decoder silently drains extra replies and merges headers with
 // trailers. Use the same wire method and bounded decoder but inspect both.
+pub(super) const BATCH_REPLY_LIMIT: usize = 8 << 20;
+
 pub(super) async fn batch(
     channel: RequestChannel,
     query: BatchReadBlobsRequest,
+) -> Result<Response<BatchReadBlobsResponse>, Status> {
+    bounded_batch(channel, query, BATCH_REPLY_LIMIT).await
+}
+
+pub(super) async fn bounded_batch(
+    channel: RequestChannel,
+    query: BatchReadBlobsRequest,
+    max_reply: usize,
 ) -> Result<Response<BatchReadBlobsResponse>, Status> {
     unary(
         channel,
         query,
         "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
         BatchCodec::<BatchReadBlobsRequest, BatchReadBlobsResponse>::default(),
-        8 << 20,
+        max_reply,
         after_evidence,
     )
     .await

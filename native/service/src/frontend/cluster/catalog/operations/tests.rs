@@ -3,6 +3,7 @@
 //! applying a transaction at one revision and tracks every attempted mutation.
 
 mod abort_race;
+mod action_lookup_batch;
 mod batch_admission;
 mod group_fences;
 mod group_handoff;

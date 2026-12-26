@@ -248,6 +248,16 @@ fn verify_read(expected: &api::Digest, item: ReadItem) -> Result<Bytes, Code> {
     Ok(item.data)
 }
 
+// A verified copy can supersede any failed attempt. Among failures,
+// retain evidence of corruption, then operational errors, then misses.
+fn read_failure(observed: Code, next: Code) -> Code {
+    if observed == Code::DataLoss || next == Code::NotFound {
+        observed
+    } else {
+        next
+    }
+}
+
 struct ReadJob {
     position: usize,
     copies: u64,
@@ -286,6 +296,7 @@ impl Cluster {
         jobs: &mut [ReadJob],
         digests: &[api::Digest],
         kind: WaveKind,
+        max_reply: usize,
     ) -> Result<(), Status> {
         let mut pending = jobs.len();
         let masked = self.masked_member(group);
@@ -315,7 +326,7 @@ impl Cluster {
             let permit = kind.reserve(&peer.unary, "owner unary queue full").await?;
             let channel = peer.dispatch(permit)?;
             let result = forward_until(
-                crate::frontend::completion::batch(channel, query),
+                completion::bounded_batch(channel, query, max_reply),
                 deadline(),
             )
             .await;
@@ -334,21 +345,17 @@ impl Cluster {
                 }
             };
             let mut selected = 0;
-            for job in jobs.iter_mut().filter(|j| j.outcome.is_err()) {
+            for job in jobs.iter_mut() {
+                let Err(previous) = job.outcome else { continue };
                 let next = match &mut replies {
                     Ok(items) => verify_read(&digests[job.position], items.next().unwrap()),
                     Err(c) => Err(*c),
                 };
-                // Never downgrade a detected integrity failure to a miss.
-                if next.is_ok()
-                    || (next != Err(Code::NotFound) && job.outcome != Err(Code::DataLoss))
-                {
-                    if next.is_ok() {
-                        selected += job.copies;
-                        pending -= 1;
-                    }
-                    job.outcome = next;
+                if next.is_ok() {
+                    selected += job.copies;
+                    pending -= 1;
                 }
+                job.outcome = next.map_err(|code| read_failure(previous, code));
             }
 
             if let Some(metrics) = metrics
@@ -358,6 +365,82 @@ impl Cluster {
             }
         }
         Ok(())
+    }
+
+    /// Verify small files over pinned CAS without entering the public router
+    /// read path or retaining any result in router RAM. The caller verified
+    /// catalog presence and owns the final placement fence.
+    pub(super) async fn verify_small_action_payloads(
+        &self,
+        payloads: impl Iterator<Item = BlobKey>,
+    ) -> Result<bool, Status> {
+        const FILE_LIMIT: u64 = 16 << 10;
+        const PAGE: usize = 16;
+        const MIN_BATCH: usize = 4;
+        const REPLY_LIMIT: usize = PAGE * FILE_LIMIT as usize + (32 << 10);
+
+        let mut groups = vec![Vec::new(); self.shards.len()];
+        for (key, size) in payloads {
+            if size == 0 || size > FILE_LIMIT {
+                return Ok(false);
+            }
+            groups[self.shard(&key)].push((key, size));
+        }
+        if groups.iter().all(|group| group.len() < MIN_BATCH) {
+            return Ok(false);
+        }
+        for (group, items) in groups.iter().enumerate() {
+            if items.len() < MIN_BATCH {
+                for &(key, size) in items {
+                    self.verify_dependency(key, size, false).await?;
+                }
+                continue;
+            }
+            for page in items.chunks(PAGE) {
+                let digests: Vec<_> = page
+                    .iter()
+                    .map(|&(key, size)| api::Digest {
+                        hash: format!("{:x}", sha2::digest::Output::<Sha256>::from(key)),
+                        size_bytes: size as i64,
+                    })
+                    .collect();
+                let mut jobs: Vec<_> = (0..page.len())
+                    .map(|position| ReadJob {
+                        position,
+                        copies: 1,
+                        outcome: Err(Code::NotFound),
+                    })
+                    .collect();
+                let attempted = self
+                    .read_group(group, &mut jobs, &digests, WaveKind::Lookup, REPLY_LIMIT)
+                    .await;
+                // read_group returns errors only for local admission or
+                // dispatch. Keep verified jobs and use normal stream
+                // admission for the rest when the unary pool is busy.
+                if let Err(error) = &attempted
+                    && !matches!(error.code(), Code::ResourceExhausted | Code::Unavailable)
+                {
+                    return Err(error.clone());
+                }
+                let mut failure = None;
+                for (job, &(key, size)) in jobs.into_iter().zip(page) {
+                    let Err(mut code) = job.outcome else { continue };
+                    // Once one file cannot be verified, do no further I/O.
+                    // Still account for every failure already seen in the page.
+                    if attempted.is_err() && failure.is_none() {
+                        match self.verify_dependency(key, size, false).await {
+                            Ok(_) => continue,
+                            Err(error) => code = read_failure(code, error.code()),
+                        }
+                    }
+                    failure = Some(read_failure(failure.unwrap_or(Code::NotFound), code));
+                }
+                if let Some(code) = failure {
+                    return Err(Status::new(code, "action dependency verification failed"));
+                }
+            }
+        }
+        Ok(true)
     }
 
     async fn missing_group(
@@ -945,13 +1028,15 @@ impl ContentAddressableStorage for Cluster {
             {
                 let (other, more) = active.next().expect("nonempty group observed");
                 let (first, second) = tokio::join!(
-                    route.read_group(group, jobs, &r.digests, kind),
-                    route.read_group(other, more, &r.digests, kind)
+                    route.read_group(group, jobs, &r.digests, kind, completion::BATCH_REPLY_LIMIT),
+                    route.read_group(other, more, &r.digests, kind, completion::BATCH_REPLY_LIMIT)
                 );
                 first?;
                 second?;
             } else {
-                route.read_group(group, jobs, &r.digests, kind).await?;
+                route
+                    .read_group(group, jobs, &r.digests, kind, completion::BATCH_REPLY_LIMIT)
+                    .await?;
             }
         }
         for job in groups.into_iter().flatten() {

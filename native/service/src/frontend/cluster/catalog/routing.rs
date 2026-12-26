@@ -337,8 +337,15 @@ impl Cluster {
     /// Attach the installed placement after catalog admission. Callers that
     /// combine receipts and owner evidence must preserve the receipt serial.
     pub(in super::super) fn routed(&self) -> Result<(Cow<'_, Self>, i64), Status> {
+        let (view, revision, _) = self.routed_state()?;
+        Ok((view, revision))
+    }
+
+    /// Catalog rebuilds change the pinned view without a local staging bridge.
+    /// Read their state from the same epoch as the owner pins and revision.
+    pub(in super::super) fn routed_state(&self) -> Result<(Cow<'_, Self>, i64, bool), Status> {
         let Some(catalog) = self.catalog() else {
-            return Ok((Cow::Borrowed(self), 0));
+            return Ok((Cow::Borrowed(self), 0, false));
         };
         let epoch = catalog.installed()?.ok_or_else(invalid)?;
         if epoch.routes.current.added.is_empty()
@@ -346,7 +353,7 @@ impl Cluster {
             && !epoch.routes.has_replacements()
             && epoch.routes.serial() == 0
         {
-            return Ok((Cow::Borrowed(self), epoch.revision));
+            return Ok((Cow::Borrowed(self), epoch.revision, false));
         }
         let views = epoch
             .views
@@ -371,7 +378,8 @@ impl Cluster {
         // A quorum append has no process-local rollback. Restoring the
         // two-copy policy requires a confirmed catalog transition.
         debug_assert!(current.staging.is_none() || !current.tolerate_one);
-        Ok((Cow::Owned(current), epoch.revision))
+        let rebuilding = epoch.routes.rebuilding().is_some();
+        Ok((Cow::Owned(current), epoch.revision, rebuilding))
     }
 }
 
