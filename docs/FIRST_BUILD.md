@@ -11,14 +11,17 @@ and standalone Bazel 7.6.1, run as an unprivileged user.
 
 Set `BAZEL` to the absolute binary path if Bazel is elsewhere. With the locked
 Rust dependencies already cached, use `CARGO_NET_OFFLINE=true ./try-forge`.
+Set `TMPDIR` to an existing writable directory if you need a different scratch
+filesystem.
 
 The trial uses disposable loopback stores and a fresh Bazel output base for
 each phase. Look for six remote hits on the warm build and four remote hits
 with two local executions after the edit during an owner outage. It checks
 live replacement, expansion, strict reopen and verified RAM hits. A successful
 run ends with `Verified the build and all 24 assigned copies on one Linux host.`
-The trial passed with Bazel 7.6.1 on ARM64 Linux and ext4. Power loss and
-independent host failures need separate verification. [Production requirements](PRODUCTION.md)
+The Rust runner passed in an ARM64 Linux guest on ext4. It cleans up its
+scratch tree on ordinary exit. A forced stop can leave trial processes or
+files behind. [Trial results](VERIFICATION.md#combined-bazel-recovery-trial) · [Production requirements](PRODUCTION.md)
 
 ## Cache a build from your project
 
@@ -47,7 +50,7 @@ acknowledgements. The inventory port comes from the address it prints.
 [Launcher settings and limits](LOCAL_CLUSTER.md)
 
 In another terminal, go to your Bazel project and replace `//:target` with a
-cacheable target that builds file outputs. Use the same target and project
+small, cacheable target that builds file outputs. Use the same target and project
 build settings for the restart check.
 
 ```sh
@@ -55,13 +58,13 @@ bazel_bin=${BAZEL:-bazel}
 endpoint=grpc://127.0.0.1:19092
 umask 077
 check=$(mktemp -d "${TMPDIR:-/tmp}/forge-project.XXXXXXXX") || exit 1
-"$bazel_bin" --output_base="$check/seed" build --remote_cache="$endpoint" \
+"$bazel_bin" --batch --output_base="$check/seed" build --remote_cache="$endpoint" \
   --remote_upload_local_results --noexperimental_remote_cache_async \
   --remote_download_outputs=all //:target
 ```
 
-After the build, save a file output's `sha256sum`. Open the printed inventory
-address on the same host and look up that digest to see indexed copies.
+After the build, save a nonempty file output's `sha256sum`. Open the printed
+inventory address on the same host and look up that digest to see indexed copies.
 `/actions` lists action digests, and `/api/lookup?hash=H` returns the copy
 observations in JSON. In another shell, set `service` and `root` to the
 printed paths and run `"$service" cluster-health "$root/actions"` to check
@@ -85,7 +88,7 @@ After readiness, return to the project shell. Use a fresh output base and
 disable uploads so the check cannot repopulate the cache.
 
 ```sh
-"$bazel_bin" --output_base="$check/reopen" build --remote_cache="$endpoint" \
+"$bazel_bin" --batch --output_base="$check/reopen" build --remote_cache="$endpoint" \
   --noremote_upload_local_results --remote_download_outputs=all \
   --execution_log_json_file="$check/reopen.json" //:target
 ```

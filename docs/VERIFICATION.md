@@ -695,6 +695,33 @@ file bytes and checks which actions executed locally. Use dedicated disk
 counters for write cost. Neither Bazel timings nor output sizes measure
 device writes.
 
+### Combined Bazel recovery trial
+
+On Linux with standalone Bazel 7.6.1 and cached Rust dependencies, use
+`CARGO_NET_OFFLINE=true ./try-forge`. Verify the shell entrypoint separately
+with `sh test/try-forge/smoke.sh`. [First-build guide](FIRST_BUILD.md)
+
+A single ARM64 Linux guest on ext4 ran the Rust `--live-recovery` mode
+directly with three Bazel jobs. Each phase used a fresh output base and
+verified six outputs. Every phase expecting only hits disabled uploads.
+
+| Build | Remote hits | Local executions |
+| --- | ---: | ---: |
+| Cold | 0 | 6 |
+| Warm | 6 | 0 |
+| Owner stopped | 6 | 0 |
+| Admin input edited during outage | 4 | 2 |
+| Edited inputs replayed | 6 | 0 |
+| After live replacement and expansion | 6 | 0 |
+| After strict reopen | 6 | 0 |
+
+The run verified 24 assigned copies directly and a fresh frontend reported
+three verified cold fills and 24 RAM hits. Cache files occupied 6,568 KiB
+across 11 stores, including 596 KiB on the retired volume. The footprint
+counts filesystem blocks allocated to the payload and index files. The
+trial exercises process loss on one host. A clean Linux run through the
+outer launcher, independent host loss and power-loss recovery remain open.
+
 ## Native process loss
 
 On Linux, run the [durable append fault target](DURABLE_FAULTS.md). Use a local filesystem with inotify. Nine seeded trials kill a disposable server after a segment or index modification notification, or after the first response to competing singleton uploads. Each trial reopens the store, checks exact bytes and missing-blob responses, admits more objects, kills the server and verifies a second reopen.
@@ -703,10 +730,11 @@ Every acknowledged upload must survive. The eight valid items in a single interr
 
 ## Supervised local cluster
 
-Run the [first build](FIRST_BUILD.md) with the managed launcher. Expect
-three local actions, then three remote hits before and after strict
-reopen. Warm builds disable uploads. Try [digest lookup](CLUSTER_DASHBOARD.md)
-with a bundle hash from the result. The Linux dashboard tests check
+The [first-build guide](FIRST_BUILD.md#cache-a-build-from-your-project) uses
+the managed launcher for a persistent project cache. For the earlier
+three-bundle fixture, see `9b08c212:docs/FIRST_BUILD.md`. Its warm builds
+disabled uploads. Try [digest lookup](CLUSTER_DASHBOARD.md) with a known
+output hash. The Linux dashboard tests check
 index hits, gaps, unreachable owners, terminal errors and the new assigned
 group after a live append. To separate a local execution from an unavailable
 remote or a missing payload, use the [diagnosis guide](CACHE_DIAGNOSIS.md).

@@ -1,8 +1,22 @@
 # Forge Cache
 
-Forge Cache is a remote build cache for Bazel. It reuses build outputs across machines and stores identical chunks only once.
+Forge Cache is a remote build cache for Bazel. It serves build outputs over
+gRPC and deduplicates identical chunks within each store.
 
 **Pre-production.** The Rust server supports trusted clients on a single host. See the [production requirements](docs/PRODUCTION.md) for open reliability and scaling work. The project license is pending owner selection. Vendored schemas retain their upstream terms.
+
+## Try it on Linux
+
+From the checkout, with Rust 1.89 or newer and standalone Bazel 7.6.1, run the
+isolated recovery trial.
+
+```sh
+./try-forge
+```
+
+Watch Bazel reuse outputs through an owner outage, live replacement, expansion
+and restart. The trial uses disposable loopback stores. To keep a cache for
+your own project, follow the [first-build guide](docs/FIRST_BUILD.md#cache-a-build-from-your-project).
 
 Follow the [release candidate roadmap](docs/ROADMAP.md) for the current milestone, test evidence and remaining release gates.
 
