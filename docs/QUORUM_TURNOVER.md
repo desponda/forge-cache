@@ -13,14 +13,19 @@ ordered ports. For this rehearsal require healthy voter and owner pins,
 complete capacity samples, owner headroom and zero repair debt. Mark and
 retire refuse tickets for selected receipts and retain unrelated tickets.
 
-For an existing installation, pause clients, drain and stop all older
-Forge roles and maintenance processes, and exclude their restart before
-enabling. Include both pool workers and any extra routers. Reopen the
-same catalog and stores with matching turnover-capable binaries and
-tools. Keep the bootstrap file. Verify this upgrade before enabling
-`forge-catalog-routes-v3`. Older binaries cannot safely use v3.
-Cancellation leaves v3 enabled. Keep the voters and compatible routers
-running throughout turnover.
+For an existing installation, pause clients and drain outstanding
+requests on every router, including already upgraded processes. Wait
+for clients with earlier hits to finish their downloads. Stop all older
+Forge roles and maintenance processes, including both pool workers and
+extra routers. Exclude their restart. Reopen the same catalog and
+stores with tools that support the selected CONFIG format. Keep the
+bootstrap file. Choose v3 for the
+existing manual turnover workflow or v4 for protected withdrawal.
+Upgrade every route reader before activating either format. Protected
+withdrawal is a one-way format change to `forge-catalog-routes-v4`.
+Cancellation preserves the selected format. Keep the voters and
+compatible routers running throughout turnover. Resume clients after
+confirming activation. Later marks and retirements run online.
 
 ## Seed and record a baseline
 
@@ -51,8 +56,9 @@ COUNT=1
 
 Require one receipt followed by exactly `COUNT` new rows, no actions
 and null continuation cursors. Save the reports. Pause other operators,
-topology changes and writes through the final quota check. Reads can
-continue.
+topology changes and writes through the final quota check. Follow
+the drain procedure above during activation. Allow concurrent reads
+during subsequent turnover.
 
 ## Enable and select a batch
 
@@ -66,9 +72,26 @@ mutation even when the generation stays the same.
 ```
 
 Require `enabled`, `receipt_serial` equal to 1 and an empty
-`marked_receipts`. With turnover enabled, active two-ACK placement
-and no mark, optionally ask for candidates with a decimal limit of
-1 through 16.
+`marked_receipts` for a fresh v3 activation.
+
+For protected withdrawal, run `protect` in place of `enable` on the
+fresh route, or use it to upgrade an active, unmarked v3 route. Pass
+the exact current generation and CONFIG modification revision.
+
+```bash
+"$service" quorum-turnover protect "$CONFIG" "$GENERATION" "$REVISION"
+"$service" quorum-status "$CONFIG"
+```
+
+Require `protected grace_seconds=60` on activation. Status reports
+`retirement_grace_seconds: 60` only in v4. Check that the generation
+stayed fixed, the CONFIG revision increased, the receipt serial
+advanced once and the mark is empty. If the activation response is
+lost, inspect status before issuing another command. This operation
+requires a standard two-ACK catalog.
+
+With either turnover mode active and the mark empty, optionally ask
+for candidates with a decimal limit of 1 through 16.
 
 ```bash
 "$service" quorum-turnover candidates "$CONFIG" 16
@@ -166,11 +189,19 @@ and positive byte sizes of at most 16 MiB.
 "$probe" verify 19000 1 "$COUNT"
 ```
 
-Require `marked=N` and exact `marked_receipts`. The durable mark
-keeps existing reads visible and blocks uploads and new action
-publications involving those blobs. Append and replacement also
-wait for the mark to clear. A lifecycle change can abort in-flight
-requests. A refused upload may leave bytes without a receipt.
+Require `marked=N` and exact `marked_receipts`. In either mode, the
+durable mark keeps CAS reads available and blocks uploads and new
+action publications involving those blobs. Append and replacement
+also wait for the mark to clear. A lifecycle change can abort
+in-flight requests. A refused upload may leave bytes without a
+receipt.
+
+In v4, `GetActionResult` returns `NOT_FOUND` when any verified
+dependency is marked, including a dependency reached through a
+Tree. The router checks the exact CONFIG revision again after
+checking owner bytes, which fences a lookup whose proofs cross a
+mark. In v3, the mark leaves existing ActionCache lookups visible
+subject to their usual dependency checks.
 
 Read `GENERATION` and `REVISION` again. Choose one command at the
 **marked** CONFIG revision. To leave the receipts live, run `cancel`
@@ -185,8 +216,18 @@ To withdraw the marked batch, run `retire`.
 "$service" quorum-turnover retire "$CONFIG" "$GENERATION" "$REVISION"
 ```
 
-Retirement scans sealed action dependency closures at one catalog cut,
-with a five-minute scan timeout. It checks
+In v4, `retire` first verifies the exact generation, CONFIG revision,
+marked receipts and absence of their repair tickets. It then waits a
+full 60 seconds on the command process's monotonic clock and
+rechecks that exact cohort before scanning. Every invocation starts
+its own full wait. If the command is interrupted, reread status
+before restarting it. The interval starts at the command's
+validated admission of the batch. A client may retain a
+previously returned ActionResult or defer its downloads beyond
+the interval.
+
+Both modes scan sealed action dependency closures at one catalog
+cut, with a five-minute scan timeout. It checks
 the action count and charged bytes, and any reference to a marked
 digest and size refuses the whole batch. The enduring mark fences
 new references during the scan. The final transaction compares CONFIG,
@@ -288,8 +329,18 @@ checkout root. They exercise a durable mark surviving reopen, refused
 retirement of a mixed batch with an action dependency, a fenced owner
 sweep and deliberate republication. Run the [pressure, reuse and
 interruption checks](VERIFICATION.md#receipt-pressure-and-owner-reuse)
-to verify the plan at full capacity and confirm that fresh publication can
-finish while a stopped owner's sweep holds the volume lock.
+to verify the plan at full capacity and confirm that fresh publication
+can finish while a stopped owner's sweep holds the volume lock.
+
+For the protected variant of the rehearsal, use `protect` during
+activation. Check the status field and exact mark, mark a disposable
+action's dependency and require the action lookup to miss while a
+direct CAS read through the router still succeeds. Retirement must
+refuse the referenced batch. Retire the disposable action or cancel
+the mark before further maintenance. For a clean, unreferenced batch,
+start a protected retirement, interrupt it during the wait and inspect
+the retained receipts before rerunning at the exact marked revision.
+Allow the full wait plus the existing scan budget.
 
 ```sh
 CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \

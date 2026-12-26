@@ -142,20 +142,43 @@ compatibility. Keep the local action-directory tools on their own layout.
 
 ## Quorum receipt turnover
 
-Follow [receipt turnover](QUORUM_TURNOVER.md) on an active two-ACK
-catalog. Use the current generation and CONFIG modification revision.
+Follow [receipt turnover](QUORUM_TURNOVER.md) on an active standard
+two-ACK catalog. Use the current generation and CONFIG modification
+revision. Choose `enable` for the existing v3 mode or `protect` for v4.
+Protection takes an unmarked route with turnover disabled or at v3,
+advances the receipt serial once and stays enabled through later
+marks and cancellations.
 Treat these as separate commands and refresh the revision before every
 step. `mark` takes one to 16 digest, size and receipt creation revision
 triples. At a durable mark, `retire` requires a check for action
 references and withdraws the marked receipts. `cancel` clears the mark
 while keeping its receipts. Choose either retirement or cancellation.
-After enable and before marking, `candidates` can suggest up to 16 rows
+After activation and before marking, `candidates` can suggest up to 16 rows
 from one read-only cut. Review them before using the report's
 `placement_revision` for `mark`.
 
 ```bash
 service=native/service/target/release/forge-service
 FORGE_MIRROR_ACKS=2 "$service" quorum-turnover enable "$CONFIG" "$GENERATION" "$REVISION"
+```
+
+Alternatively, activate protection with v4-capable binaries and the
+current unmarked CONFIG revision.
+
+```bash
+FORGE_MIRROR_ACKS=2 "$service" quorum-turnover protect "$CONFIG" "$GENERATION" "$REVISION"
+```
+
+Require `protected grace_seconds=60` and verify
+`retirement_grace_seconds: 60` in `quorum-status`. In v4, a marked
+dependency causes an ActionCache miss while ordinary CAS reads remain
+available. Each protected `retire` validates the marked batch and
+waits a full 60 monotonic seconds before rechecking the batch and
+scanning dependencies. Restarting the command starts a fresh wait.
+The interval is scoped to the retirement command. A client can still
+hold a previously returned result after the interval ends.
+
+```bash
 FORGE_MIRROR_ACKS=2 "$service" quorum-turnover candidates "$CONFIG" 16
 FORGE_MIRROR_ACKS=2 "$service" quorum-turnover plan "$CONFIG" 16
 FORGE_MIRROR_ACKS=2 "$service" quorum-turnover mark "$CONFIG" "$GENERATION" "$REVISION" "$HASH" "$SIZE" "$CREATED"
@@ -213,6 +236,7 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "quorum-rebuild", "usage": "quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION", "prefix": ["quorum-rebuild"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "native/service/src/main.rs", "text": "if cmd == \"quorum-rebuild\"" }] },
     { "id": "quorum-reclaim", "usage": "quorum-reclaim preview/apply CONFIG GENERATION SOURCE_PORT SOURCE_PIN MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIR", "prefix": ["quorum-reclaim"], "minArgs": 10, "maxArgs": 10, "evidence": [{ "file": "native/service/src/main.rs", "text": "if cmd == \"quorum-reclaim\"" }] },
     { "id": "quorum-turnover-enable", "usage": "quorum-turnover enable/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...]", "prefix": ["quorum-turnover", "enable"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "native/service/tests/quorum_pool/turnover.rs", "text": "success(&mut turnover(&config, \"enable\", 1, base));" }] },
+    { "id": "quorum-turnover-protect", "usage": "quorum-turnover protect CONFIG GENERATION REVISION", "prefix": ["quorum-turnover", "protect"], "minArgs": 5, "maxArgs": 5, "evidence": [] },
     { "id": "quorum-turnover-candidates", "usage": "quorum-turnover candidates CONFIG LIMIT", "prefix": ["quorum-turnover", "candidates"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/service/src/frontend/cluster/catalog/inventory/candidates.rs", "text": "fn full_table_excludes_decoded_tree_closure_and_returns_only_the_requested_rows()" }] },
     { "id": "quorum-turnover-plan", "usage": "quorum-turnover plan CONFIG LIMIT", "prefix": ["quorum-turnover", "plan"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/service/src/frontend/cluster/catalog/inventory/candidates.rs", "text": "fn pressure_plan_preserves_preview_and_counts_rows_and_digests_separately()" }] },
     { "id": "quorum-turnover-mark", "usage": "quorum-turnover enable/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...]", "prefix": ["quorum-turnover", "mark"], "minArgs": 8, "maxArgs": 53, "argGroupSize": 3, "evidence": [{ "file": "native/service/tests/quorum_pool/turnover.rs", "text": "success(&mut mark(&config, 1, enabled, &target, original_created));" }] },

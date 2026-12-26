@@ -129,6 +129,13 @@ intact. [After an append](QUORUM_RECLAIM.md), verified historical
 copies can be removed one owner at a time. A capped standard owner
 [reused an interior gap](VERIFICATION.md#recover-space-after-team-growth)
 for a missing replica without extending the segment.
+The [protected withdrawal trial](VERIFICATION.md#delayed-downloads-during-retirement)
+kept a previously returned output downloadable 50 seconds into a
+manual retirement. A restarted worker had to wait the full minute.
+Measure lookup overhead under contention and exercise delayed response
+delivery, automatic eviction and more than 16 receipts at a time before
+promising clients a retention interval.
+
 [Receipt retirement](QUORUM_TURNOVER.md) recovered two slots at
 65,536 live receipts. A [second trial](VERIFICATION.md#retirement-at-both-catalog-limits)
 kept unrelated reads and uploads moving while withdrawing an orphan

@@ -46,7 +46,27 @@ fn distinct(keys: &[Blob]) -> Vec<Blob> {
         .collect()
 }
 
+#[derive(Clone, Copy)]
+enum Access {
+    Read,
+    Write,
+    ActionHit,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(in super::super) struct ReceiptState {
+    pub(in super::super) serial: u64,
+    pub(in super::super) protected: bool,
+}
+
 impl Snapshot {
+    fn receipt_state(&self) -> ReceiptState {
+        ReceiptState {
+            serial: self.epoch.routes.serial(),
+            protected: self.epoch.routes.protected_turnover(),
+        }
+    }
+
     fn writable(&self, items: &[Blob]) -> Result<(), Status> {
         for &(key, size, _) in self.epoch.routes.marked() {
             if items.contains(&(key, size)) {
@@ -220,8 +240,8 @@ impl Catalog {
     async fn inspect(
         &self,
         items: &[Blob],
-        writing: bool,
-    ) -> Result<(HashSet<Blob>, Usage, u64), Status> {
+        access: Access,
+    ) -> Result<(HashSet<Blob>, Usage, ReceiptState), Status> {
         let mut missing = HashSet::new();
         let mut usage = None;
         let mut observed = 0u64;
@@ -231,12 +251,26 @@ impl Catalog {
                 .map(|&(k, n)| record::object_key(k, n))
                 .collect();
             let snapshot = self.blobs(&keys).await?;
-            let serial = snapshot.epoch.routes.serial();
-            if usage.is_some_and(|(_, prior)| prior != serial) {
+            let state = snapshot.receipt_state();
+            if usage.is_some_and(|(_, prior)| prior != state) {
                 return Err(Status::aborted("receipt lifecycle changed across pages"));
             }
-            if writing {
-                snapshot.writable(page)?;
+            match access {
+                Access::Write => snapshot.writable(page)?,
+                // A protected mark closes new action hits while leaving
+                // ordinary reads available to clients with a prior hit.
+                Access::ActionHit
+                    if state.protected
+                        && snapshot
+                            .epoch
+                            .routes
+                            .marked()
+                            .iter()
+                            .any(|&(key, size, _)| page.contains(&(key, size))) =>
+                {
+                    return Err(Status::not_found("action output is retiring"));
+                }
+                _ => {}
             }
             // Every earlier page's distinct immutable receipts must still
             // be included in the latest linearizable usage count.
@@ -244,7 +278,7 @@ impl Catalog {
             if observed > snapshot.usage.blobs {
                 return Err(invalid());
             }
-            usage = Some((snapshot.usage, serial));
+            usage = Some((snapshot.usage, state));
             for (blob, row) in page.iter().zip(snapshot.rows) {
                 if row.is_none() {
                     missing.insert(*blob);
@@ -253,18 +287,18 @@ impl Catalog {
         }
         // An implicit empty blob has no receipt, but the following owner
         // operation still needs the latest placement, even on an idle router.
-        let (usage, serial) = match usage {
+        let (usage, state) = match usage {
             Some(pair) => pair,
             None => {
                 let snapshot = self.snapshot(&[]).await?;
-                (snapshot.usage, snapshot.epoch.routes.serial())
+                (snapshot.usage, snapshot.receipt_state())
             }
         };
-        Ok((missing, usage, serial))
+        Ok((missing, usage, state))
     }
 
     pub(in super::super) async fn missing(&self, items: &[Blob]) -> Result<HashSet<Blob>, Status> {
-        self.inspect(items, false)
+        self.inspect(items, Access::Read)
             .await
             .map(|(missing, _, _)| missing)
     }
@@ -292,7 +326,7 @@ impl Catalog {
             }
         }
         drop(sizes);
-        let (missing, usage, _) = self.inspect(items, true).await?;
+        let (missing, usage, _) = self.inspect(items, Access::Write).await?;
         usage.add_blobs(missing.len() as u64)?;
         Ok(missing)
     }
@@ -316,9 +350,27 @@ impl Catalog {
     }
 
     pub(in super::super) async fn require(&self, items: &[Blob]) -> Result<u64, Status> {
-        let (missing, _, serial) = self.inspect(items, false).await?;
+        Ok(self.require_access(items, Access::Read).await?.serial)
+    }
+
+    pub(in super::super) async fn require_outputs(
+        &self,
+        items: &[Blob],
+        publish: bool,
+    ) -> Result<ReceiptState, Status> {
+        // Publication still checks for a mark under its mutation guard.
+        let access = if publish {
+            Access::Read
+        } else {
+            Access::ActionHit
+        };
+        self.require_access(items, access).await
+    }
+
+    async fn require_access(&self, items: &[Blob], access: Access) -> Result<ReceiptState, Status> {
+        let (missing, _, state) = self.inspect(items, access).await?;
         if missing.is_empty() {
-            Ok(serial)
+            Ok(state)
         } else {
             Err(Status::not_found("object is not published"))
         }

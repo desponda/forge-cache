@@ -285,6 +285,13 @@ A successful logical retirement alone gives no disk-space guarantee.
 Keep automatic eviction disabled until the policy also protects clients
 holding previously accepted results, including delayed downloads.
 
+Repeat [protected withdrawal](VERIFICATION.md#delayed-downloads-during-retirement)
+with queued responses, a client resuming a partial file, replacement of
+the result and overlapping mark attempts during voter failover. Record
+the delay from the client's observed hit to its last successful read.
+The one-minute grace starts at the operator's confirmed mark check.
+Slow response delivery consumes part or all of the available time.
+
 ## Maintenance acceptance
 
 Verify [exclusive ownership](MAINTENANCE_FENCES.md) and replay the original reclamation cursor after a report failure. Measure lock occupancy, [index allocation through close and reopen](ALLOCATION_LOAD.md) and [volume headroom](SIZING.md) on representative storage. Short tmpfs runs cannot establish persistent volume cost or durability. Schedule independent scrub passes to detect payload damage that a membership probe cannot see.

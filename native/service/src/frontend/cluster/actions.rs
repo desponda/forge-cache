@@ -115,20 +115,22 @@ impl Cluster {
         let descriptors = outputs.descriptors();
         // Reading an unpublished descriptor must never reveal its leaves.
         // For file-only actions preserve the single receipt query.
-        let serial = if let Some(catalog) = self.catalog() {
+        let receipts = if let Some(catalog) = self.catalog() {
             if descriptors.is_empty() {
                 catalog
-                    .require(&outputs.payloads().collect::<Vec<_>>())
+                    .require_outputs(&outputs.payloads().collect::<Vec<_>>(), publish)
                     .await?
             } else {
-                catalog.require(&descriptors).await?
+                catalog.require_outputs(&descriptors, publish).await?
             }
         } else {
-            0
+            Default::default()
         };
         let (view, revision, rebuilding) = self.routed_state()?;
         let route = view.as_ref();
-        if route.receipt_serial() != serial {
+        if route.receipt_serial() != receipts.serial
+            || (!publish && receipts.protected && action_epoch.is_some_and(|old| old != revision))
+        {
             return Err(Status::aborted(
                 "receipt lifecycle changed during action admission",
             ));
@@ -137,7 +139,7 @@ impl Cluster {
             && profile == OutputProfile::Standard
             && descriptors.is_empty()
             && action_epoch == Some(revision)
-            && serial == 0
+            && (receipts.serial == 0 || receipts.protected)
             && !route.local_verify
             && route.destination().is_none()
             && !rebuilding
@@ -183,9 +185,9 @@ impl Cluster {
             && let Some(catalog) = self.catalog()
         {
             let children = catalog
-                .require(&outputs.payloads().collect::<Vec<_>>())
+                .require_outputs(&outputs.payloads().collect::<Vec<_>>(), publish)
                 .await?;
-            if children != serial || self.routed()?.1 != revision {
+            if children != receipts || self.routed()?.1 != revision {
                 return Err(Status::aborted(
                     "placement changed while resolving directory outputs",
                 ));
@@ -238,8 +240,8 @@ impl Cluster {
             verify.await?;
         }
         if !publish
-            && profile == OutputProfile::Large
             && let Some(catalog) = self.catalog()
+            && catalog.fence_action_hits()
         {
             // The owner proof may be significantly later than the receipt
             // reads. Recheck the authenticated CONFIG before returning it.
@@ -283,7 +285,9 @@ impl ActionCache for Cluster {
         let (revision, verified, _) = self
             .verify_outputs_at(&stored.result, false, action_epoch)
             .await?;
-        if self.catalog().is_some_and(|catalog| catalog.large())
+        if self
+            .catalog()
+            .is_some_and(|catalog| catalog.fence_action_hits())
             && action_epoch.is_some_and(|epoch| epoch != revision)
         {
             return Err(Status::aborted("placement changed during action lookup"));

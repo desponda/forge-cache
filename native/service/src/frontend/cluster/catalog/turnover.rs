@@ -9,9 +9,11 @@ use super::{
     routes::Candidate,
     routing::Epoch,
 };
+use growth::RETIREMENT_GRACE_SECONDS;
 use request::Operation;
 use std::{
     error::Error,
+    future::Future,
     io::{self, Write},
     time::Duration,
 };
@@ -105,6 +107,50 @@ async fn change(catalog: &Catalog, epoch: &Epoch, keys: &[Candidate], retire: bo
     Err("receipt transaction lost its comparison, inspect quorum-status before retrying".into())
 }
 
+async fn confirm_mark(catalog: &Catalog, epoch: &Epoch) -> Result<Snapshot> {
+    let cohort = epoch.routes.marked();
+    check(
+        catalog,
+        epoch,
+        cohort.iter().map(|&(key, size, _)| (key, size)),
+        Some(cohort),
+    )
+    .await
+}
+
+pub(super) async fn retire_after(
+    catalog: &Catalog,
+    epoch: &Epoch,
+    grace: impl Future<Output = ()>,
+) -> Result<usize> {
+    if !epoch.routes.protected_turnover() || epoch.routes.marked().is_empty() {
+        return Err("grace requires a protected mark".into());
+    }
+    // Drop the snapshot before waiting. Never hold a transaction, owner
+    // lease or request permit while the previous action hits drain.
+    confirm_mark(catalog, epoch).await?;
+    grace.await;
+    finish_retirement(catalog, epoch).await
+}
+
+async fn finish_retirement(catalog: &Catalog, epoch: &Epoch) -> Result<usize> {
+    let cohort = epoch.routes.marked();
+    if cohort.is_empty() {
+        return Err("retirement requires an active mark".into());
+    }
+    // Capture a new action scan cut. A cancelled or re-created mark can
+    // never inherit the first attempt's wait, even for the same digests.
+    let snapshot = confirm_mark(catalog, epoch).await?;
+    tokio::time::timeout(
+        Duration::from_secs(300),
+        inventory::ensure_unreferenced(catalog, &snapshot, cohort),
+    )
+    .await
+    .map_err(|_| "action scan timed out, mark remains active")??;
+    change(catalog, epoch, cohort, true).await?;
+    Ok(cohort.len())
+}
+
 async fn sweep(
     catalog: &Catalog,
     epoch: &Epoch,
@@ -184,6 +230,12 @@ pub(crate) async fn run(sweeping: bool, args: &[String]) -> Result<()> {
                 .await?;
             "enabled".to_string()
         }
+        Operation::Protect => {
+            catalog
+                .advance(epoch, &epoch.routes.protect_turnover()?, None)
+                .await?;
+            format!("protected grace_seconds={RETIREMENT_GRACE_SECONDS}")
+        }
         Operation::Cancel => {
             catalog
                 .advance(epoch, &epoch.routes.clear_turnover()?, None)
@@ -195,21 +247,16 @@ pub(crate) async fn run(sweeping: bool, args: &[String]) -> Result<()> {
             format!("marked={}", keys.len())
         }
         Operation::Retire => {
-            let cohort = epoch.routes.marked();
-            if cohort.is_empty() {
-                return Err("retirement requires an active mark".into());
-            }
-            // The mark forbids newly admitted actions from introducing
-            // references. A scan failure, including compaction, leaves the
-            // entire cohort marked and all receipts readable.
-            tokio::time::timeout(
-                Duration::from_secs(300),
-                inventory::ensure_unreferenced(&catalog, &snapshot, cohort),
-            )
-            .await
-            .map_err(|_| "action scan timed out, mark remains active")??;
-            change(&catalog, epoch, cohort, true).await?;
-            format!("retired={}", cohort.len())
+            let count = if epoch.routes.protected_turnover() {
+                // Construct the monotonic timer only after confirming the mark.
+                retire_after(&catalog, epoch, async {
+                    tokio::time::sleep(Duration::from_secs(RETIREMENT_GRACE_SECONDS)).await;
+                })
+                .await?
+            } else {
+                finish_retirement(&catalog, epoch).await?
+            };
+            format!("retired={count}")
         }
         Operation::Sweep {
             port,

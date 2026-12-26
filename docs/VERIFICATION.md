@@ -235,6 +235,32 @@ bootstrap, matching installed binary and six post-replacement pins.
 These small trials exercise the protocol and leave sustained availability
 and throughput on independent disks open.
 
+## Delayed downloads during retirement
+
+Run on a disposable Linux machine with three local voters. Set
+`FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` to the absolute paths of
+matching 3.7.5 binaries. Allow four minutes for the real clock checks.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service -- protected turnover catalog::routes
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- --ignored --test-threads=1 --nocapture \
+  retire_action::protected:: retire_action::held_download:: \
+  retire_action::quorum_retire_action_checks
+```
+
+In the ARM64 guest all three voter cases passed. The legacy control
+returned a hit, retired the action and receipt, then received
+`NOT_FOUND` before any owner sweep. In the [protected
+case](QUORUM_TURNOVER.md#verification), dependent lookups missed
+while the previous output remained downloadable 50 seconds into a
+new worker's wait. Cancellation and a new mark invalidated the old
+worker. An interrupted wait provided no credit to its replacement.
+After retirement, the direct download missed. Check the separate
+unit cases for in-flight activation, Tree dependencies and the final
+CONFIG comparison. This covers a small manual retirement on one host.
+
 ## Retirement at both catalog limits
 
 Run the [small retirement and sweep drills](QUORUM_TURNOVER.md#verification)
