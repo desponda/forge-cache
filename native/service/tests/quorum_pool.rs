@@ -224,7 +224,7 @@ async fn exercise() -> Result<()> {
     }
 
     let parent = pool.loss(first, second).await;
-    let established = connect(addr).await?;
+    let established = connect(pool.addr).await?;
     verify(&established, &warm).await?;
     wire::seed(&established, &midway).await?;
     verify(&established, &midway).await?;
@@ -240,7 +240,7 @@ async fn exercise() -> Result<()> {
         child::stopped(second).then_some(())
     })
     .await;
-    verify(&connect(addr).await?, &midway).await?;
+    verify(&connect(pool.addr).await?, &midway).await?;
     survivor.send(Signal::CONT);
 
     let parent = pool.loss(second, first_replacement).await;
@@ -265,7 +265,7 @@ async fn exercise() -> Result<()> {
     // Keep a healthy worker as a witness while a respawn is refused.
     let original = catalog::perturb(&catalog.config);
     let parent = pool.loss(second_replacement, first_replacement).await;
-    let witness = connect(addr).await?;
+    let witness = connect(pool.addr).await?;
     verify(&witness, &final_item).await?;
     parent.send(Signal::CONT);
     // Wait for an observed response to the changed file before repairing it.
