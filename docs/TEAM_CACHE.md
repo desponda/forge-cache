@@ -198,7 +198,10 @@ Use `systemctl --user restart forge-team-owner@2.service` or
 `forge-team-voter@2.service` for a single role. Keep the store and port
 together. Check status, debt and exact readback of known artifacts
 after rejoin. Use `systemctl --user stop forge-team-backend.target`
-for a coordinated stop including the pool. Restarting the whole pool
+for a coordinated stop including the pool. The pool has 40 seconds to
+stop and reap its two workers before systemd can force-kill the unit.
+Each owner has 35 seconds to stop, allowing its 30-second gRPC drain.
+Restarting the whole pool
 unit closes its listener until the new pool binds. Within one running
 pool, the other worker keeps the inherited socket when its sibling
 restarts. A connection on the exiting worker can still break.
