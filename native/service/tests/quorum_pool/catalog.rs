@@ -45,18 +45,22 @@ impl Catalog {
     }
 
     async fn start_with_quota(root: &TestRoot, backend_bytes: u64) -> Self {
-        Self::start_topology(root, backend_bytes, 1, false).await
+        Self::start_topology(root, backend_bytes, 1, &[]).await
     }
 
     pub(super) async fn start_for_ram(root: &TestRoot) -> Self {
-        Self::start_topology(root, 16 << 20, 2, true).await
+        Self::start_topology(root, 16 << 20, 2, &[("FORGE_INVENTORY_PORT", "0")]).await
+    }
+
+    pub(super) async fn start_for_capacity(root: &TestRoot) -> Self {
+        Self::start_topology(root, 16 << 20, 1, &[("FORGE_PREFILL_SOURCE", "1")]).await
     }
 
     async fn start_topology(
         root: &TestRoot,
         backend_bytes: u64,
         groups: usize,
-        owner_metrics: bool,
+        owner_env: &[(&str, &str)],
     ) -> Self {
         let etcd = binary("FORGE_TEST_ETCD");
         let etcdctl = binary("FORGE_TEST_ETCDCTL");
@@ -138,9 +142,7 @@ impl Catalog {
             .map(|index| {
                 let path = root.store(&format!("owner-{index}")).unwrap();
                 let mut command = root.owner(&path, 0);
-                if owner_metrics {
-                    command.env("FORGE_INVENTORY_PORT", "0");
-                }
+                command.envs(owner_env.iter().copied());
                 root.start(command, START).expect("owner readiness")
             })
             .collect();

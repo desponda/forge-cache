@@ -62,8 +62,24 @@ and measurable.
 
 The [capacity drills](../VERIFICATION.md#retirement-at-both-catalog-limits)
 released slots at both count limits. Scanning 16,384 small actions
-took about five seconds in one local guest. Selection can separately
+took about five seconds in the first local guest and 644 ms with
+eight-row action pages. Selection can separately
 scan all receipts, tickets and actions. A bounded result count does
 not bound the scan to that many rows. This is manual recovery for
 the [team trial](../QUORUM_TURNOVER.md). Routine eviction, independent
 host recovery and sustained high-rate write admission remain open.
+
+## Follow-up on receipt pressure
+
+Use separate private page limits for fixed-width receipts and variable
+action records. The selector can request 512 receipt rows under a 96 KiB
+response ceiling. A small set of disjoint digest ranges bounds the
+remaining count work per range without relying on balanced prefixes or
+a trustworthy count to skip empty ranges. These limits preserve the
+ordinary inventory cursor and do not change the catalog format.
+The [paired trial](../VERIFICATION.md#receipt-pressure-and-owner-reuse)
+reduced selector wall time at the receipt limit. The new plan derives
+per-group totals from the authenticated records already needed for
+selection. A separate mutable reference index would change every action
+update and introduce a second recovery obligation. Revisit that tradeoff
+if large action walks dominate sustained pressure.

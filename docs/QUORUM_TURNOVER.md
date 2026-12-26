@@ -82,14 +82,60 @@ Copy the row strings verbatim. For mark, take `GENERATION` from
 `generation` and `REVISION` from `placement_revision`. The separate
 `revision` field is the observed catalog cut.
 
-The limit caps output, while the scan checks all receipts, repair
-tickets and action dependencies at one cut. It retains a table of up to
-65,536 receipts. It reads actions in pages of at most eight rows with
-one page in flight. Selection has a five-minute deadline. The report
-is advisory. Later writes can change
-eligibility even at the same CONFIG revision. Mark checks current
-receipts and tickets, and retire proves absence of action references
-under the durable mark.
+### Plan a batch
+
+Before choosing rows, inspect catalog pressure and per-group eligibility
+at one cut:
+
+```bash
+"$service" quorum-turnover plan "$CONFIG" 16
+```
+
+Use a canonical decimal `LIMIT` from 1 through 16. This read-only command
+requires an active two-ACK placement, enabled turnover and no mark. It keeps
+the existing candidate report fields and entries in canonical order, changing
+the schema to `forge-quorum-turnover-plan-v1` and adding `pressure`. It uses
+the candidate scan guards and five-minute deadline. The plan is not a
+reservation; refresh status and plan before a later mark.
+
+`pressure.referenced`, `repair_excluded`,
+`referenced_and_repair_excluded`, `eligible_rows` and
+`eligible_distinct_digests` are JSON integer counts of receipt rows, except
+that the last counts distinct digest values. Referenced rows include all
+authenticated action-closure dependencies. `eligible_logical_bytes` is a
+decimal string summing the exact size of every eligible row. A row excluded
+by both a reference and a repair ticket is counted once in each exclusion
+and once in the overlap. `eligible_rows` is `receipts - referenced -
+repair_excluded + referenced_and_repair_excluded`. Different sizes for one
+digest remain separate receipt rows and contribute their own exact bytes.
+Each `pressure.by_group` entry
+has `group`, `ports`, `receipts`,
+`referenced`, `repair_excluded`, `referenced_and_repair_excluded`,
+`eligible_rows` and `eligible_logical_bytes`, in active group order with the
+exact ordered ports. Group counts are JSON integers and
+`eligible_logical_bytes` is a decimal string. `pressure.action_rows` and
+`pressure.action_bytes` equal reconciled `USAGE`, as an integer and a decimal
+string respectively.
+
+Both reports check every receipt, repair ticket and action dependency
+at one cut. They hold one page at a time, up to 65,536 receipt records
+and at most eight group summaries. A limit of 1 only shortens the preview.
+The plan reuses the same walk without storing action values or changing
+the catalog. Selection has a five-minute deadline.
+
+The receipt walk requests at most 512 rows or 96 KiB of wire data per
+page. It uses one range through 4,096 receipts and 16 disjoint ranges
+above that. Even a concentrated catalog at the 65,536-row limit fits
+in at most 143 full or final receipt pages. Every range is checked,
+including empty ones. Repair tickets and actions have separate page limits.
+
+Use [capacity](QUORUM_CAPACITY.md) to check owner headroom separately.
+Retiring an eligible row releases a catalog slot. Its bytes can still
+occupy every owner, share chunks with other objects or remain in voter
+history. The plan estimates neither disk space nor an eviction order.
+Later writes can change eligibility at the same placement revision.
+Mark checks current receipts and tickets. Retire proves absence of action
+references under the durable mark.
 
 Selection and retirement make separate passes. Both visit the full key
 range at a pinned revision, even for a catalog reported as empty. The
@@ -240,7 +286,10 @@ Set `FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` to absolute paths of
 the local 3.7.5 tools. Run the disposable Linux fixtures from the
 checkout root. They exercise a durable mark surviving reopen, refused
 retirement of a mixed batch with an action dependency, a fenced owner
-sweep and deliberate republication.
+sweep and deliberate republication. Run the [pressure, reuse and
+interruption checks](VERIFICATION.md#receipt-pressure-and-owner-reuse)
+to verify the plan at full capacity and confirm that fresh publication can
+finish while a stopped owner's sweep holds the volume lock.
 
 ```sh
 CARGO_BUILD_JOBS=1 cargo test --locked --offline --manifest-path native/service/Cargo.toml \

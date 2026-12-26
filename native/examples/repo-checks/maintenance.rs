@@ -807,6 +807,7 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
         for id in [
             "quorum-turnover-enable",
             "quorum-turnover-candidates",
+            "quorum-turnover-plan",
             "quorum-turnover-mark",
             "quorum-turnover-cancel",
             "quorum-turnover-retire",
@@ -835,7 +836,8 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
         }
         scan.shell(
             "quorum-turnover candidates CONFIG 1\n\
-             forge-service quorum-turnover candidates CONFIG 16",
+             forge-service quorum-turnover candidates CONFIG 16\n\
+             forge-service quorum-turnover plan CONFIG 16",
             guide,
         );
         assert!(scan.errors.is_empty(), "{:?}", scan.errors);
@@ -843,6 +845,8 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
         scan.shell(
             "quorum-turnover enable CONFIG 1\n\
              quorum-turnover candidates CONFIG\n\
+             quorum-turnover plan CONFIG\n\
+             quorum-turnover plan CONFIG 16 EXTRA\n\
              forge-service quorum-turnover candidates CONFIG 16 EXTRA\n\
              quorum-turnover retire CONFIG 1 15 HASH SIZE CREATED\n\
              quorum-turnover old CONFIG 1 15\n\
@@ -865,6 +869,8 @@ FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
             [
                 "missing arguments for quorum-turnover-enable: got 4, need 5",
                 "missing arguments for quorum-turnover-candidates: got 3, need 4",
+                "missing arguments for quorum-turnover-plan: got 3, need 4",
+                "extra arguments for quorum-turnover-plan: got 5, max 4",
                 "extra arguments for quorum-turnover-candidates: got 5, max 4",
                 "extra arguments for quorum-turnover-retire: got 8, max 5",
                 "stale quorum-turnover subcommand old",
