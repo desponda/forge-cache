@@ -20,6 +20,7 @@ mod chunk_mapping;
 mod codec {
     pub(crate) use crate::{batch_codec::preflight, chunk_mapping::codec::BatchCodec};
 }
+mod economics;
 mod explain;
 mod flights;
 mod frontend;
@@ -30,6 +31,7 @@ mod guest;
 mod guest_large;
 mod incoming;
 mod inventory;
+mod json_fields;
 #[cfg(target_os = "linux")]
 mod local_cluster;
 mod local_verify;
@@ -611,6 +613,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::io::Write::write_all(&mut std::io::stdout().lock(), report.as_bytes())?;
         return Ok(());
     }
+    if args.get(1).is_some_and(|command| command == "economics") {
+        let runtime_settings = std::env::vars_os().any(|(name, _)| {
+            name.as_encoded_bytes()
+                .get(..b"FORGE_".len())
+                .is_some_and(|prefix| {
+                    if cfg!(windows) {
+                        prefix.eq_ignore_ascii_case(b"FORGE_")
+                    } else {
+                        prefix == b"FORGE_"
+                    }
+                })
+        });
+        if runtime_settings {
+            return Err("economics requires all FORGE_ settings to be unset".into());
+        }
+        return economics::run(&args[2..]).map_err(Into::into);
+    }
     if std::env::var_os("FORGE_CLUSTER_SPOOL_DIR").is_some() {
         let accepts_spool = match args.as_slice() {
             #[cfg(all(feature = "guest-lab", target_os = "linux"))]
@@ -1166,7 +1185,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             ""
         };
-        return Err(format!("usage: forge-service DIR PORT | explain BEFORE.json AFTER.json | explain --output SHA256 SIZE BEFORE.json AFTER.json | team-copy capture SOURCE NEW_COPY | team-copy verify SOURCE EXPECTED | team-copy restore SOURCE EXPECTED NEW_ROOT | local-cluster DIR PORT OWNER_PORT1 OWNER_PORT2 OWNER_PORT3 | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | quorum-init CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-init-large CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-router CONFIG PORT | quorum-pool CONFIG PORT | quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN | quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION | quorum-reclaim preview/apply CONFIG GENERATION SOURCE_PORT SOURCE_PIN MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIR | quorum-turnover candidates CONFIG LIMIT | quorum-turnover plan CONFIG LIMIT | quorum-turnover enable/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...] | quorum-sweep CONFIG GENERATION REVISION PORT DIRECTORY HASH SIZE ... | quorum-status CONFIG | quorum-health CONFIG | quorum-capacity CONFIG | quorum-summary CONFIG | quorum-inventory CONFIG KIND LIMIT CURSOR | quorum-retire-action CONFIG HASH SIZE REVISION | quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION | quorum-resume CONFIG GENERATION WEIGHT P1,P2,P3 WORKER_REVISION | cluster-current ACTION_DIR PORT | cluster-edge ACTION_DIR PORT AUTHORITY_PORT | cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT | inspect-cluster ACTION_DIR | cluster-health ACTION_DIR | cluster-capacity ACTION_DIR | repair-status ACTION_DIR | plan-growth ACTION_DIR WEIGHT | estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR | prepare-member DIR | replacement-preflight ACTION_DIR AUTHORITY_PORT GENERATION MISSING_PORT MAX_ROWS CURSOR | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3 | replace-live ACTION_DIR OPERATION GENERATION ATTEMPT OWNER_PORT CANDIDATE | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS... | reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR{guest_health}").into());
+        return Err(format!("usage: forge-service DIR PORT | explain BEFORE.json AFTER.json | explain --output SHA256 SIZE BEFORE.json AFTER.json | economics PATH [--json|--html] | economics compare BASELINE CANDIDATE [--json|--html] | team-copy capture SOURCE NEW_COPY | team-copy verify SOURCE EXPECTED | team-copy restore SOURCE EXPECTED NEW_ROOT | local-cluster DIR PORT OWNER_PORT1 OWNER_PORT2 OWNER_PORT3 | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | quorum-init CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-init-large CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-router CONFIG PORT | quorum-pool CONFIG PORT | quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN | quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION | quorum-reclaim preview/apply CONFIG GENERATION SOURCE_PORT SOURCE_PIN MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIR | quorum-turnover candidates CONFIG LIMIT | quorum-turnover plan CONFIG LIMIT | quorum-turnover enable/mark/cancel/retire CONFIG GENERATION REVISION [HASH SIZE CREATED ...] | quorum-sweep CONFIG GENERATION REVISION PORT DIRECTORY HASH SIZE ... | quorum-status CONFIG | quorum-health CONFIG | quorum-capacity CONFIG | quorum-summary CONFIG | quorum-inventory CONFIG KIND LIMIT CURSOR | quorum-retire-action CONFIG HASH SIZE REVISION | quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION | quorum-resume CONFIG GENERATION WEIGHT P1,P2,P3 WORKER_REVISION | cluster-current ACTION_DIR PORT | cluster-edge ACTION_DIR PORT AUTHORITY_PORT | cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT | inspect-cluster ACTION_DIR | cluster-health ACTION_DIR | cluster-capacity ACTION_DIR | repair-status ACTION_DIR | plan-growth ACTION_DIR WEIGHT | estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR | prepare-member DIR | replacement-preflight ACTION_DIR AUTHORITY_PORT GENERATION MISSING_PORT MAX_ROWS CURSOR | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3 | replace-live ACTION_DIR OPERATION GENERATION ATTEMPT OWNER_PORT CANDIDATE | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS... | reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR{guest_health}").into());
     };
     serve_owner(dir, port, false, None).await
 }
