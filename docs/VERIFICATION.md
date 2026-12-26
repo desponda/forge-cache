@@ -34,6 +34,36 @@ include setup, readbacks and warm calls. Compare the separate timed width
 samples and record faults or incomplete runs. Test ordinary CAS pressure
 separately to check for shared unary capacity contention.
 
+Use the [four-arm fixture](../test/guest/action-lookup/README.md) for a
+fixed 22-file comparison. In one run, control `c63c5ce0` and candidate
+`14e61f17` ran with the same candidate driver on one Linux ARM64 guest,
+four vCPUs, 4 GiB RAM, six owners and three local voters. The routers
+used the two-ack policy with no RAM cache or in-place verification.
+Each row shows the first lookup after publication, then percentiles over
+32 serial lookups after four warm-ups. All times are in milliseconds.
+
+| Arm in run order | First | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Control 1 | 2.695 | 2.302 | 2.511 | 2.533 |
+| Batched 2 | 1.208 | 1.176 | 1.586 | 1.648 |
+| Batched 3 | 1.288 | 1.047 | 1.150 | 1.401 |
+| Control 4 | 2.874 | 2.252 | 2.710 | 2.935 |
+
+Both groups returned exact bytes. With 17 files on one group and five
+on the other, the owners received 22 stream requests per hit on control
+and three batch requests per hit on the candidate. Both verified
+90,112 logical bytes per hit. Stream bytes are derived from the known
+4,096-byte objects and origin counts. Device I/O, wire bytes and
+concurrent traffic were outside this run. The p99 is the largest sample.
+
+An earlier trial stopped during voter shutdown. The harness now allows
+ten seconds for cleanup outside the timed calls and rejects forced
+termination. Regression tests first reproduced four failures on the
+initial implementation. They check that an earlier miss cannot hide
+another item's corruption, a fallback miss cannot clear a prior
+integrity or availability error, and a rebuilding catalog keeps the
+streaming path. A successful verified retry may still complete the hit.
+
 ## Concurrent batch publication
 
 Use the [pressure launcher](../native/service/examples/quorum-pressure/README.md)
