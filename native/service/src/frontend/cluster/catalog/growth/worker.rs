@@ -30,6 +30,7 @@ impl Worker {
 impl Catalog {
     async fn worker_record(&self, epoch: &Epoch) -> Result<Option<Entry>> {
         let request = Txn {
+            failure: Vec::new(),
             conditions: config_guard(epoch),
             ops: vec![Op::get(WORKER)],
         };
@@ -94,6 +95,7 @@ impl Catalog {
         let bytes = record::seal(WORKER, &payload);
         self.client
             .transact(Txn {
+                failure: Vec::new(),
                 conditions,
                 ops: vec![Op::put(WORKER.to_vec(), bytes.clone())],
             })

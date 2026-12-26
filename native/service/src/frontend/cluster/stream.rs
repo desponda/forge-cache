@@ -654,8 +654,13 @@ impl Cluster {
             && (pending || writer.receipt_serial() != 0)
             && let Some(catalog) = self.catalog()
         {
-            self.publish_routed(catalog, &writer, revision, &receipt)
-                .await?;
+            self.publish_routed(
+                catalog,
+                &writer,
+                revision,
+                super::catalog::Publication::Stream(&receipt),
+            )
+            .await?;
         }
         Ok(Response::new(WriteResponse {
             committed_size: size as i64,

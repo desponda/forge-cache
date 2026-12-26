@@ -9,6 +9,8 @@ use std::collections::{HashMap, HashSet};
 use tonic::Status;
 
 mod debt;
+pub(super) mod gather;
+mod publication;
 
 type Blob = (Key, u64);
 const RETRIES: usize = 8;
@@ -82,6 +84,7 @@ impl Catalog {
             let (cut, reply) = self
                 .client
                 .transact_with_revision(Txn {
+                    failure: Vec::new(),
                     conditions: vec![guard],
                     ops,
                 })
@@ -103,6 +106,16 @@ impl Catalog {
             };
             break (epoch, usage, rows, cut);
         };
+        self.checked_snapshot(epoch, row, rows, cut)
+    }
+
+    fn checked_snapshot(
+        &self,
+        epoch: std::sync::Arc<super::routing::Epoch>,
+        row: Entry,
+        rows: Vec<Option<Entry>>,
+        cut: i64,
+    ) -> Result<Snapshot, Status> {
         let usage = Usage::decode(&row.value)?;
         if epoch.origin != row.created
             || rows.iter().flatten().any(|v| {
@@ -131,12 +144,7 @@ impl Catalog {
         self.repair_snapshot().await.map(|_| ())
     }
 
-    async fn commit(
-        &self,
-        snapshot: &Snapshot,
-        writes: Vec<(usize, Vec<u8>, Vec<u8>)>,
-        usage: Usage,
-    ) -> Result<bool, Status> {
+    fn mutation(snapshot: &Snapshot, writes: Vec<(usize, Vec<u8>, Vec<u8>)>, usage: Usage) -> Txn {
         let mut conditions = vec![
             // Revision numbers can coincide across clusters. If an endpoint
             // changes after the snapshot the reply identity check comes too
@@ -154,13 +162,11 @@ impl Catalog {
             ops.push(Op::put(key, value));
         }
         ops.push(Op::put(USAGE_KEY.to_vec(), usage.encode()));
-        // Only a definite compare failure is safe to re-plan. A lost
-        // response might mean that a different action already superseded us.
-        Ok(self
-            .client
-            .transact(Txn { conditions, ops })
-            .await?
-            .is_some())
+        Txn {
+            conditions,
+            ops,
+            failure: Vec::new(),
+        }
     }
 
     async fn blobs(&self, keys: &[Vec<u8>]) -> Result<Snapshot, Status> {
@@ -324,7 +330,30 @@ impl Catalog {
 
     /// False means that a confirmed route change requires owner evidence
     /// on the newer layout. Never translate an ambiguous reply to false.
-    pub(in super::super) async fn publish_at(
+    pub(super) async fn publish_batch_at(
+        &self,
+        items: &[Blob],
+        revision: i64,
+    ) -> Result<bool, Status> {
+        use gather::Admission;
+        match self.publications.enter(revision, items).await? {
+            Admission::Direct => self.publish_at(items, Some(revision)).await,
+            Admission::Completed(current) => Ok(current),
+            Admission::Leader(flight) => {
+                let batches = flight.batches();
+                if batches.len() == 1 {
+                    return self.publish_at(items, Some(revision)).await;
+                }
+                let results = self
+                    .publish_group(revision, batches)
+                    .await
+                    .unwrap_or_else(|error| vec![Err(error); batches.len()]);
+                flight.finish(results)
+            }
+        }
+    }
+
+    pub(super) async fn publish_at(
         &self,
         items: &[Blob],
         admitted: Option<i64>,
@@ -336,8 +365,10 @@ impl Catalog {
                 .iter()
                 .map(|&(k, n)| record::object_key(k, n))
                 .collect();
+            let mut page_read = publication::PageRead::new(self, &keys);
             for attempt in 0..RETRIES {
-                let snapshot = self.blobs(&keys).await?;
+                let snapshot = page_read.snapshot().await?;
+                self.validate_receipts(&snapshot)?;
                 if admitted.is_some_and(|r| r != snapshot.epoch.revision) {
                     return Ok(false);
                 }
@@ -352,7 +383,10 @@ impl Catalog {
                     break;
                 }
                 let usage = snapshot.usage.add_blobs(writes.len() as u64)?;
-                if self.commit(&snapshot, writes, usage).await? {
+                if page_read
+                    .commit(attempt, Self::mutation(&snapshot, writes, usage))
+                    .await?
+                {
                     break;
                 }
                 if attempt + 1 == RETRIES {
@@ -454,7 +488,14 @@ impl Catalog {
                 return Ok(true);
             }
             let writes = vec![(0, key.clone(), record::seal_action(&key, data)?)];
-            if self.commit(&snapshot, writes, usage).await? {
+            // A lost response could hide an action already superseded
+            // by another writer. Only a definite compare loss can retry.
+            if self
+                .client
+                .transact(Self::mutation(&snapshot, writes, usage))
+                .await?
+                .is_some()
+            {
                 return Ok(true);
             }
         }

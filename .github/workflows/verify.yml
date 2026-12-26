@@ -79,7 +79,7 @@ jobs:
           sh ../../test/k3s/traffic/test-direct.sh
           cargo test --locked --offline --features guest-lab --test quorum_cli_lab \
             --example quorum-growth-probe
-          cargo test --locked --offline --example quorum-load --example quorum-probe \
+          cargo test --locked --offline --example quorum-load --example quorum-pressure --example quorum-probe \
             --example quorum-audit --example quorum-guests --example quorum-drill \
             --example quorum-growth-probe
           sh ../../test/guest/quorum/test-restart.sh

@@ -161,6 +161,7 @@ impl Catalog {
     ) -> Result<Option<Arc<Epoch>>> {
         let bytes = after.encode(&self.base)?;
         let mut change = Txn {
+            failure: Vec::new(),
             conditions: vec![
                 Compare::revision(CONFIG, before.revision),
                 Compare::value(CONFIG, &before.bytes),

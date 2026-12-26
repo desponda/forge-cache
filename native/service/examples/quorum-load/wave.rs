@@ -14,32 +14,42 @@ pub(super) enum Operation {
     Read,
 }
 
-struct Slot {
-    ns: u64,
-    indices: Vec<usize>,
-    outcome: rpc::Observation,
+pub(super) struct Slot {
+    pub ns: u64,
+    pub indices: Vec<usize>,
+    pub outcome: rpc::Observation,
+}
+
+pub(super) struct Lane {
+    pub index: usize,
+    pub endpoint: usize,
+    pub slots: Vec<Slot>,
 }
 
 #[derive(Default)]
-struct Endpoint {
+pub(super) struct Endpoint {
     elapsed: Vec<u64>,
     rpc_statuses: BTreeMap<&'static str, usize>,
+    pub(super) rpc_resource_exhausted: BTreeMap<&'static str, usize>,
     item_statuses: BTreeMap<&'static str, usize>,
     offered: usize,
     confirmed: usize,
     unknown: usize,
     partial_rpcs: usize,
-    fatal: Option<&'static str>,
+    pub fatal: Option<&'static str>,
 }
 
 impl Endpoint {
-    fn record(&mut self, slot: Slot, confirmed: &mut BTreeSet<usize>) {
+    pub(super) fn record(&mut self, slot: Slot, confirmed: &mut BTreeSet<usize>) {
         self.elapsed.push(slot.ns);
         self.offered += slot.indices.len();
         *self
             .rpc_statuses
             .entry(code_name(slot.outcome.transport))
             .or_default() += 1;
+        if let Some(reason) = slot.outcome.rpc_exhaustion {
+            *self.rpc_resource_exhausted.entry(reason).or_default() += 1;
+        }
         if let Some(fatal) = slot.outcome.fatal {
             self.fatal.get_or_insert(fatal);
         }
@@ -60,12 +70,13 @@ impl Endpoint {
         self.partial_rpcs += usize::from(just_confirmed > 0 && just_confirmed < items.len());
     }
 
-    fn report(mut self, port: u16) -> Value {
+    pub(super) fn report(mut self, port: u16) -> Value {
         self.elapsed.sort_unstable();
         json!({
             "port": port,
             "rpc_calls": self.elapsed.len(),
             "rpc_statuses": self.rpc_statuses,
+            "rpc_resource_exhausted": self.rpc_resource_exhausted,
             "item_statuses": self.item_statuses,
             "offered_items": self.offered,
             "confirmed_items": self.confirmed,
@@ -100,7 +111,7 @@ fn code_name(code: Code) -> &'static str {
     }
 }
 
-fn percentiles(sorted: &[u64]) -> Value {
+pub(super) fn percentiles(sorted: &[u64]) -> Value {
     if sorted.is_empty() {
         return Value::Null;
     }
@@ -156,18 +167,41 @@ pub(super) async fn run(
     operation: Operation,
     flip: bool,
 ) -> Result<Phase> {
+    let (timed_ns, completed) = run_lanes(channels, blobs, lanes, operation, BATCH, flip).await?;
+    let mut routers: [Endpoint; 2] = Default::default();
+    let mut confirmed = BTreeSet::new();
+    for lane in completed {
+        for slot in lane.slots {
+            routers[lane.endpoint].record(slot, &mut confirmed);
+        }
+    }
+    Ok(Phase {
+        confirmed,
+        timed_ns,
+        routers,
+    })
+}
+
+pub(super) async fn run_lanes(
+    channels: &[Channel],
+    blobs: &Arc<[Blob]>,
+    lanes: &[Vec<usize>],
+    operation: Operation,
+    batch_items: usize,
+    flip: bool,
+) -> Result<(u64, Vec<Lane>)> {
     let barrier = Arc::new(Barrier::new(lanes.len() + 1));
     let mut tasks = JoinSet::new();
     for (lane, indices) in lanes.iter().enumerate() {
         let indices = indices.clone();
-        let endpoint = (lane % 2) ^ usize::from(flip);
+        let endpoint = (lane + usize::from(flip)) % channels.len();
         let channel = channels[endpoint].clone();
         let blobs = Arc::clone(blobs);
         let barrier = Arc::clone(&barrier);
         tasks.spawn(async move {
-            let mut slots = Vec::with_capacity(indices.len().div_ceil(BATCH));
+            let mut slots = Vec::with_capacity(indices.len().div_ceil(batch_items));
             barrier.wait().await;
-            for batch in indices.chunks(BATCH) {
+            for batch in indices.chunks(batch_items) {
                 let items: Vec<_> = batch.iter().map(|&index| &blobs[index]).collect();
                 let now = Instant::now();
                 let outcome = match operation {
@@ -180,7 +214,11 @@ pub(super) async fn run(
                     outcome,
                 });
             }
-            (endpoint, slots)
+            Lane {
+                index: lane,
+                endpoint,
+                slots,
+            }
         });
     }
     let started = Instant::now();
@@ -190,18 +228,8 @@ pub(super) async fn run(
         completed.push(joined?);
     }
     let timed_ns = started.elapsed().as_nanos() as u64;
-    let mut routers: [Endpoint; 2] = Default::default();
-    let mut confirmed = BTreeSet::new();
-    for (endpoint, slots) in completed {
-        for slot in slots {
-            routers[endpoint].record(slot, &mut confirmed);
-        }
-    }
-    Ok(Phase {
-        confirmed,
-        timed_ns,
-        routers,
-    })
+    completed.sort_unstable_by_key(|lane| lane.index);
+    Ok((timed_ns, completed))
 }
 
 #[cfg(test)]
@@ -218,6 +246,7 @@ mod tests {
                 indices: vec![0, 1],
                 outcome: rpc::Observation {
                     transport: Code::Ok,
+                    rpc_exhaustion: None,
                     items: Some(vec![Code::Ok, Code::Aborted]),
                     fatal: None,
                 },
@@ -230,6 +259,7 @@ mod tests {
                 indices: vec![2, 3],
                 outcome: rpc::Observation {
                     transport: Code::Unavailable,
+                    rpc_exhaustion: None,
                     items: None,
                     fatal: None,
                 },

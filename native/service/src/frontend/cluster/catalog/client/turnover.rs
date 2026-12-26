@@ -52,7 +52,11 @@ pub(super) fn request(
     if let Some((usage, _)) = retire {
         ops.push(Op::put(USAGE_KEY.to_vec(), usage.encode()));
     }
-    Ok(Txn { conditions, ops })
+    Ok(Txn {
+        failure: Vec::new(),
+        conditions,
+        ops,
+    })
 }
 
 #[cfg(test)]

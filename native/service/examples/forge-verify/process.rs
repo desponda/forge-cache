@@ -176,16 +176,10 @@ fn terminate(mut child: Child, deadline: Option<Instant>, own_group: bool) {
     let _ = own_group;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if own_group {
-        unsafe extern "C" {
-            fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
-        }
-        const SIGKILL: std::ffi::c_int = 9;
-        if let Ok(pid) = i32::try_from(child.id()) {
-            // The command started in its own process group. Signal Cargo and
-            // its rustc/build-script children before removing the scratch tree.
-            // SAFETY: kill takes integer process and signal identifiers only.
-            unsafe { kill(-pid, SIGKILL) };
-        }
+        use rustix::process::{Pid, Signal, kill_process_group};
+        // The command started its own group. Stop any Cargo children
+        // before removing their temporary directory.
+        let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
     }
     let _ = child.kill();
     let start = Instant::now();

@@ -8,6 +8,13 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+The [two-router pressure trial](VERIFICATION.md#concurrent-batch-publication)
+accepted all 512 writes in eight one-owner outages and verified all
+affected objects on the returned volume after every repair. The
+16-client healthy trial also completed both waves. Short one-client
+runs slowed down. Repeat against independent disks with a growing
+catalog and real build traffic before sizing a deployment.
+
 The [large-file launcher](FIRST_BUILD.md#cache-a-project-with-large-file-outputs)
 served a Bazel action with a 128 MiB file and a 31-byte companion after
 clean restart on one host. [Verify both outputs](VERIFICATION.md#persistent-large-files)

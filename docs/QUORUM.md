@@ -159,6 +159,25 @@ use the actual listener. Qualify host failover separately.
   fence. Concurrent updates to one key can both succeed in order. Read the
   authoritative result after an ambiguous response. Blind replay could
   overwrite a newer result.
+* A routed CAS batch that has already passed unary admission can wait
+  up to 25 ms for one of four owner-transfer slots. A batch shares that
+  deadline across groups and fallbacks. This bounds waiting for a slot,
+  not the duration of a transfer.
+* Each router has a separate [publication queue](decisions/0029-batch-publication.md).
+  Up to 16 batches can wait for pickup for 250 ms. Fully acknowledged
+  sets of 1–16 distinct, nonempty objects at the same placement revision
+  can share one transaction with up to 60 entries before deduplication.
+  A full queue sends a fully acknowledged batch down the direct path.
+  A batch that needs repair tickets takes an exclusive turn. It returns
+  `RESOURCE_EXHAUSTED` if the queue is full, as does any batch that
+  expires before pickup. After pickup the commit can outlive this timer.
+  Check individual outcomes and reconcile ambiguous writes before retry.
+  This queue does not group ByteStream writes or action updates.
+* Writers can still contend across routers. After an initial conflict,
+  attempts two through seven include a read of the page, placement and
+  usage on a failed compare. The next attempt validates that snapshot
+  before computing a new mutation. Eight failed compares return
+  `ABORTED`. An ambiguous write reply never authorizes a retry.
 * Each catalog client admits four simultaneous metadata transactions and
   up to 16 FIFO waiters for at most 250 ms. Queue overflow and expiration
   return `RESOURCE_EXHAUSTED` before contacting a voter. Queued transactions

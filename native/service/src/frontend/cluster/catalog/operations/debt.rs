@@ -90,8 +90,9 @@ impl Catalog {
                 }
                 keys.extend([record::object_key(key, size), record::ticket(key, size)]);
             }
+            let mut page_read = publication::PageRead::new(self, &keys);
             for attempt in 0..RETRIES {
-                let snapshot = self.snapshot(&keys).await?;
+                let snapshot = page_read.snapshot().await?;
                 let routes = &snapshot.epoch.routes;
                 snapshot.writable(page)?;
                 if routes.serial() != serial {
@@ -155,7 +156,10 @@ impl Catalog {
                 if next != count {
                     writes.push((0, keys[0].clone(), record::count_bytes(next)));
                 }
-                if self.commit(&snapshot, writes, usage).await? {
+                if page_read
+                    .commit(attempt, Self::mutation(&snapshot, writes, usage))
+                    .await?
+                {
                     break;
                 }
                 if attempt + 1 == RETRIES {
@@ -333,7 +337,11 @@ impl Catalog {
                 ));
                 if self
                     .client
-                    .transact(Txn { conditions, ops })
+                    .transact(Txn {
+                        failure: Vec::new(),
+                        conditions,
+                        ops,
+                    })
                     .await?
                     .is_some()
                 {
