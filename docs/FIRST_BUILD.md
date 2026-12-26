@@ -23,6 +23,40 @@ The full command passed from a clean source archive in an ARM64 Linux guest
 on ext4. It cleans up its scratch tree on ordinary exit. A forced stop can leave trial processes or
 files behind. [Trial results](VERIFICATION.md#combined-bazel-recovery-trial) · [Production requirements](PRODUCTION.md)
 
+## Build three Rust tools
+
+Use the same checkout and standalone Bazel. Install Bash, GNU coreutils,
+a native Rust toolchain and a C linker on `/usr/bin:/bin`. Reserve 1 GiB of
+free executable scratch in addition to the Cargo build. Use a scratch
+path without spaces for Bazel.
+
+```sh
+./try-forge --rust-workspace
+```
+
+This trial takes one of three disposable storage processes offline
+**before** any builds. The local action store stays up. Two copies are
+required for a write. Bazel builds the capacity model, the placement
+model and the disk counter tool, runs their tests and combines reports.
+Each build uses a fresh output base. Only the cold build and the edit
+can upload results.
+
+| Phase | Remote hits | Local actions | What to check |
+| --- | ---: | ---: | --- |
+| Cold | 0 | 13 | All three tools compile and their tests pass. |
+| Warm | 13 | 0 | Every output matches the first build. |
+| Edit a disk counter | 11 | 2 | Only the disk report and the combined report change. |
+| Repeat | 13 | 0 | Every output matches the edited build. |
+
+The runner requires a nonempty repair queue, reopens the same owner and
+waits for zero pending repairs. It checks each of the 13 final output
+paths directly against each of three distinct owner identities. The three
+test markers share content, so 39 direct reads do not imply 39 distinct
+stored objects. A successful run removes the scratch tree. To retain
+execution logs and verify them later, use the
+[workspace fixture](../test/team-workspace/README.md) on a disposable
+team service.
+
 ## Cache a build from your project
 
 Keep a separate cache on a persistent local filesystem. From the checkout,

@@ -79,7 +79,7 @@ fn finish_run(
     Ok(())
 }
 
-fn executable(path: &Path) -> Result<PathBuf> {
+pub(super) fn executable(path: &Path) -> Result<PathBuf> {
     let path = path
         .canonicalize()
         .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -92,7 +92,7 @@ fn executable(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn standalone_bazel(path: &Path) -> Result<PathBuf> {
+pub(super) fn standalone_bazel(path: &Path) -> Result<PathBuf> {
     let executable = executable(path)?;
     // A Bazelisk alias can download on --version. Require the installed
     // standalone binary and refuse the usual launcher paths before spawn.
@@ -148,7 +148,7 @@ impl Scratch {
         &self.path
     }
 
-    fn remove(self) -> Result<()> {
+    pub(super) fn remove(self) -> Result<()> {
         self.clean()
             .map_err(|e| format!("clean {}: {e}", self.path.display()))
     }

@@ -23,6 +23,12 @@ stops a storage process and edits an input. Four actions should still hit
 and only two should run. It replaces the missing volume, adds storage
 while serving and checks all 24 assigned copies after a cold restart.
 
+Want to try a real compiler workload? Run
+[`./try-forge --rust-workspace`](docs/FIRST_BUILD.md#build-three-rust-tools).
+It takes one owner offline before Bazel compiles and tests three of
+Forge's own tools. Check which two actions rerun after an edit, then
+watch the returning owner catch up.
+
 ## Choose a setup
 
 | Use case | Start here | What to expect |

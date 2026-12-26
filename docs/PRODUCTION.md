@@ -8,6 +8,13 @@ placements. Check every assigned copy without router RAM before declaring
 recovery. Include the full service manager lifecycle, full catalog, backup
 restore and upgrade under traffic.
 
+Exercise both immediate and [deferred output downloads](VERIFICATION.md#deferred-bazel-downloads).
+Record misses at lookup separately from missing bytes after a hit.
+An accepted result must remain readable across the claimed failure.
+Repeat with new connections, cold router RAM and a real outage during
+transfer. Record any client retry, local fallback and nonzero build exit.
+A successful replay after restarting the build cannot clear a failed run.
+
 The [offline copy](TEAM_RESTORE.md) and [upgrade rehearsal](TEAM_UPGRADE.md)
 require planned service stops. Record lost writes relative to a restored
 cut, time to first verified cache hit, outstanding repair work, and

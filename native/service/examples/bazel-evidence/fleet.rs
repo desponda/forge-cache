@@ -314,7 +314,7 @@ impl<'a> Fleet<'a> {
     }
 }
 
-fn with_cleanup<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
+pub(super) fn with_cleanup<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
     match (result, cleanup) {
         (result, Ok(())) => result,
         (Ok(_), Err(cleanup)) => Err(cleanup),

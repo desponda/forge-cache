@@ -107,6 +107,57 @@ through both routers and all three owners. This exercises the application
 quota with larger test voter backends. It gives no evidence of reclaiming
 etcd file space or payload bytes.
 
+## Rust workspace with an owner offline
+
+Run [`./try-forge --rust-workspace`](FIRST_BUILD.md#build-three-rust-tools)
+and `sh test/try-forge/smoke.sh` on Linux. The former builds the service
+and the example in release mode. The latter checks argument handling
+with local test doubles. To exercise existing binaries, run the example
+directly from the repository root with the standalone Bazel path in
+`BAZEL` and the build output directory in `BIN`.
+
+```sh
+"$BIN/examples/bazel-evidence" workspace "$BIN/forge-service" "$BAZEL" \
+  "$(rustc --print sysroot)/bin/rustc" test/team-workspace/run.sh
+```
+
+One ARM64 Linux guest on ext4 ran the example with Bazel 7.6.1 and a
+native Rust compiler. With one owner offline throughout, the four
+fresh output bases recorded 0, 13, 11 and 13 remote hits out of 13.
+The original owner reopened at the pinned identity, 45 repairs drained
+and 39 direct reads verified the final outputs. The repair count depends
+on toolchain and output contents. Require nonzero debt followed by zero.
+This is a local action store with two required writes to a three-owner
+group. The [team fixture](../test/team-workspace/README.md) can instead
+use a running, disposable shared endpoint. It retains the output bases
+and raw logs for independent rechecking.
+
+## Deferred Bazel downloads
+
+A cache miss while looking up an action can lead to local execution.
+Once Bazel accepts the result, a later failed download can stop the build.
+Run the opt-in Linux test with absolute paths to trusted local standalone
+Bazel 7.6.1 and etcd and etcdctl 3.7.5. The test uses ephemeral loopback
+listeners and a separate disposable cluster. Reserve executable scratch.
+
+```sh
+FORGE_TEST_BAZEL="$BAZEL" FORGE_TEST_ETCD="$ETCD" FORGE_TEST_ETCDCTL="$ETCDCTL" \
+  cargo test --locked --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- --ignored --exact bazel_deferred_owner_loss --nocapture
+```
+
+The first build seeds 16 distinct outputs. A new output base requests
+`--remote_download_outputs=minimal` with uploads disabled. A bounded
+loopback observer sees all 16 matching ActionResults before a local
+consumer can run. Any early output read invalidates the experiment.
+Stop one owner, then release the consumer. Require all 16 downloads,
+verified materialized output, successful Bazel exit and direct verification
+of the original owner after strict reopen. Both router workers have RAM
+caching disabled. This passed in an ARM64 Linux guest. The test covers
+loss after a hit and before download, leaving the other two copies
+available. It does not exercise a partial stream or a simultaneous second
+failure.
+
 ## Persistent team service
 
 The [Linux team service](TEAM_CACHE.md) uses three voters, two router workers,

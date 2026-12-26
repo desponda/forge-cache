@@ -47,7 +47,7 @@ pub(crate) fn run(root: &Path, service: &Path, bazel: &Path, jobs: u8) -> Result
     }
 }
 
-fn group(fleet: &mut Fleet<'_>, names: [&str; 3]) -> Result<([u16; 3], [Owner; 3])> {
+pub(super) fn group(fleet: &mut Fleet<'_>, names: [&str; 3]) -> Result<([u16; 3], [Owner; 3])> {
     let [a, b, c] = names;
     let mut start = |name| fleet.start_source(name, 0, None).map(|a| a.port());
     let ports = [start(a)?, start(b)?, start(c)?];
@@ -61,7 +61,7 @@ fn group(fleet: &mut Fleet<'_>, names: [&str; 3]) -> Result<([u16; 3], [Owner; 3
     ))
 }
 
-fn triple([a, b, c]: [u16; 3]) -> String {
+pub(super) fn triple([a, b, c]: [u16; 3]) -> String {
     format!("{a},{b},{c}")
 }
 
@@ -82,23 +82,27 @@ fn build(
     Ok(report)
 }
 
-fn repair_count(fleet: &mut Fleet<'_>, generation: u64, groups: usize) -> Result<u64> {
+pub(super) fn repair_count(fleet: &mut Fleet<'_>, generation: u64, groups: usize) -> Result<u64> {
     let out = fleet.maintenance(&["repair-status".into(), ACTIONS.into()], 0)?;
     checks::debt(&out, generation, groups)
 }
 
-fn wait_for_repairs(fleet: &mut Fleet<'_>) -> Result<()> {
+pub(super) fn wait_for_repairs(
+    fleet: &mut Fleet<'_>,
+    generation: u64,
+    groups: usize,
+) -> Result<()> {
     let limit = Instant::now() + Duration::from_secs(20);
     loop {
         // The diagnostic scans at most once per second, including the
-        // sample taken before the replacement.
+        // sample taken before recovery.
         thread::sleep(Duration::from_millis(1100));
-        let left = repair_count(fleet, 2, 2)?;
+        let left = repair_count(fleet, generation, groups)?;
         if left == 0 {
             return Ok(());
         }
         if Instant::now() >= limit {
-            return Err(format!("{left} repairs still pending after replacement"));
+            return Err(format!("{left} repairs still pending after recovery"));
         }
     }
 }
@@ -161,7 +165,7 @@ fn replace(
     let report = serving(fleet, canary, &operation("resume"))?;
     checks::committed(&report, &op)?;
     original[0] = spare;
-    wait_for_repairs(fleet)?;
+    wait_for_repairs(fleet, 2, 2)?;
     Ok(())
 }
 

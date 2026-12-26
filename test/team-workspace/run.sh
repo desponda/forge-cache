@@ -33,12 +33,17 @@ printf 'Evidence directory %s\n' "$evidence"
 trap 'echo "Interrupted. Evidence retained at $evidence" >&2; exit 130' INT
 trap 'echo "Terminated. Evidence retained at $evidence" >&2; exit 143' TERM
 
+# The managed launcher already owns and reaps a process group. A nested
+# timeout must stay inside it when a service exits during a build. The
+# standalone trial needs timeout to own the group for each command.
+deadline=(timeout)
+if [[ ${FORGE_WORKSPACE_MANAGED:-} == 1 ]]; then deadline+=(--foreground); fi
 clean=(env -i "HOME=$run/home" "TMPDIR=$run/tmp" PATH=/usr/bin:/bin LC_ALL=C)
-[[ $("${clean[@]}" timeout -k 2 10 "$bazel" --version) == 'bazel 7.6.1' ]] || fail "expected Bazel 7.6.1"
-"${clean[@]}" timeout -k 2 10 "$rustc" -vV > "$evidence/rustc-version"
+[[ $("${clean[@]}" "${deadline[@]}" -k 2 10 "$bazel" --version) == 'bazel 7.6.1' ]] || fail "expected Bazel 7.6.1"
+"${clean[@]}" "${deadline[@]}" -k 2 10 "$rustc" -vV > "$evidence/rustc-version"
 grep -Eq '^host: .+-linux-.+$' "$evidence/rustc-version" || fail "expected a direct native Linux rustc with its sysroot"
 : > "$run/tmp/empty.json"
-"${clean[@]}" timeout -k 2 10 "$forge" explain "$run/tmp/empty.json" "$run/tmp/empty.json" \
+"${clean[@]}" "${deadline[@]}" -k 2 10 "$forge" explain "$run/tmp/empty.json" "$run/tmp/empty.json" \
     > "$evidence/explain-preflight.log" 2>&1 ||
     fail "Forge explain is required; inspect $evidence/explain-preflight.log"
 cd -- "$run/workspace"
@@ -64,7 +69,7 @@ for phase in cold warm edit repeat; do
             printf '%s\n' '2 0 103 24 4 0 214 35 0 44 60 4 5 6 7 10 11' > fixtures/after.stat
             ;;
     esac
-    "${clean[@]}" timeout -k 5 75 "$bazel" --batch --ignore_all_rc_files --host_jvm_args=-Xmx512m \
+    "${clean[@]}" "${deadline[@]}" -k 5 75 "$bazel" --batch --ignore_all_rc_files --host_jvm_args=-Xmx512m \
         --output_user_root="$run/bazel" --output_base="$run/base-$phase" build //:reports \
         --noenable_bzlmod --repository_disable_download --jobs=2 --local_resources=cpu=2 \
         --color=no --curses=no --remote_cache="$remote" "$upload" --noexperimental_remote_cache_async \
@@ -87,11 +92,11 @@ for phase in cold warm edit repeat; do
     )
     if [[ -n $previous ]]; then
         report="$evidence/explain-$previous-$phase.txt"
-        "${clean[@]}" timeout -k 2 10 "$forge" explain "$evidence/$previous.json" "$evidence/$phase.json" > "$report" 2>&1 ||
+        "${clean[@]}" "${deadline[@]}" -k 2 10 "$forge" explain "$evidence/$previous.json" "$evidence/$phase.json" > "$report" 2>&1 ||
             fail "Forge explain; inspect $report"
     fi
     previous=$phase
 done
 
-"$fixture/verify.sh" "$evidence"
+"$fixture/verify.sh" "$evidence" "$forge"
 echo "PASS: workspace outputs and remote cache behavior verified"

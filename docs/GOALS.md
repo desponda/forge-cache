@@ -8,6 +8,13 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+The [Rust workspace trial](FIRST_BUILD.md#build-three-rust-tools) keeps
+one owner down for four builds and directly checks the repaired copies.
+The separate [deferred download test](VERIFICATION.md#deferred-bazel-downloads)
+exercises a failure after Bazel has accepted a hit. Next repeat both on
+independent hosts and measure interrupted transfers, retry delays and
+any unexpected local execution.
+
 The [persistent first build](FIRST_BUILD.md#cache-a-build-from-your-project)
 uses `forge-service explain` to compare cold, warm and strict-reopen Bazel logs.
 The [diagnosis tests](VERIFICATION.md#offline-bazel-execution-log-diagnosis)
