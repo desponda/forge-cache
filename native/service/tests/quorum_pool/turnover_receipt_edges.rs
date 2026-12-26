@@ -129,13 +129,7 @@ fn select(config: &Path, limit: usize) -> Command {
     command
 }
 
-fn candidates(
-    config: &Path,
-    ports: [u16; 3],
-    cut: (i64, i64),
-    limit: usize,
-    expected: impl Iterator<Item = Value>,
-) {
+fn candidates(config: &Path, cut: (i64, i64), limit: usize, expected: impl Iterator<Item = Value>) {
     let report: Value = serde_json::from_slice(&run(&mut select(config, limit))).unwrap();
     assert_eq!(
         report,
@@ -281,7 +275,6 @@ async fn exercise() -> Result<()> {
     before.sort_unstable();
     candidates(
         config,
-        ports,
         (epoch, cut),
         16,
         before
@@ -316,7 +309,6 @@ async fn exercise() -> Result<()> {
     for limit in [1, 6, 16] {
         candidates(
             config,
-            ports,
             (epoch, final_cut),
             limit,
             ELIGIBLE

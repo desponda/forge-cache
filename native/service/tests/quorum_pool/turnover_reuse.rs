@@ -510,9 +510,12 @@ async fn exercise(mode: SweepMode) -> Result<()> {
     let full = segment(&dir)?;
     assert_eq!(&full[..BLOCK], hold.bytes.as_slice());
     assert_eq!(&full[4 * BLOCK..], tail.bytes.as_slice());
-    let mut middle = full[BLOCK..4 * BLOCK]
-        .chunks_exact(BLOCK)
-        .collect::<Vec<_>>();
+    let middle: &[[u8; BLOCK]; 3] = full[BLOCK..4 * BLOCK]
+        .as_chunks::<BLOCK>()
+        .0
+        .try_into()
+        .unwrap();
+    let mut middle = middle.each_ref().map(|block| block.as_slice());
     let mut expected = [&r1, &edit, &final_blob].map(|blob| blob.bytes.as_slice());
     middle.sort_unstable();
     expected.sort_unstable();

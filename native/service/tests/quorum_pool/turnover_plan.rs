@@ -229,7 +229,10 @@ async fn exercise() -> Result<()> {
     let group0 = [&shared, &free0];
     let group1 = [&protected, &free1, &free2];
     let expected_copies = [group0.as_slice(), group1.as_slice()];
-    for (group, owners) in catalog.owners.chunks_exact(3).enumerate() {
+    let (triples, remainder) = catalog.owners.as_chunks::<3>();
+    assert!(remainder.is_empty());
+    assert_eq!(triples.len(), expected_copies.len());
+    for (group, owners) in triples.iter().enumerate() {
         for owner in owners {
             Client::connect(owner)
                 .await?
