@@ -28,6 +28,8 @@ mod fleet;
 mod growth;
 #[cfg(all(test, target_os = "linux"))]
 mod live_tests;
+#[cfg(any(target_os = "linux", all(unix, test)))]
+mod migration;
 #[cfg(unix)]
 mod process;
 #[cfg(target_os = "linux")]
@@ -61,6 +63,7 @@ const USAGE: &str = concat!(
     "bazel-evidence tree-edit ROOT\n",
     "bazel-evidence tree-verify ROOT control|cold|warm|edit|reopen\n",
     "bazel-evidence workspace FORGE_SERVICE BAZEL RUSTC RUNNER\n",
+    "bazel-evidence migrate [--evidence PATH] BAZEL WORKSPACE PREVIOUS_URL DESTINATION_URL TARGET OUTPUT [OUTPUT ...]\n",
     "bazel-evidence run FORGE_SERVICE BAZEL [--jobs=1|--jobs=3] ",
     "[--cluster|--rolling-restart|--weighted-growth|--live-growth|--live-recovery|--rebuild|--tree-outputs|--tree-shards]",
 );
@@ -136,6 +139,8 @@ fn run(args: &[String]) -> evidence::Result<()> {
             print_report(phase, &report);
             Ok(())
         }
+        #[cfg(any(target_os = "linux", all(unix, test)))]
+        [command, rest @ ..] if command == "migrate" => migration::run(rest),
         #[cfg(target_os = "linux")]
         [command, owner, bazel, rustc, runner] if command == "workspace" => workspace::run(
             Path::new(owner),
