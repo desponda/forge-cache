@@ -243,6 +243,61 @@ edit "$manifest" sed "/^forge-service /s/[a-f0-9]\{64\}$/$bad_hash/"
 reseal_manifest
 reject 'wrong executable roster despite a valid stage checksum' 'dual launcher: verified executable set differs at slot'
 
+# Change the action evidence while preserving all other rows and the host
+# seal, so each refusal has to come from the action report itself.
+edit_action() {
+    local report=$1 phase=$2 via=$3 field=$4
+    edit "$controller" awk -v section="large-repair-$report" -v phase="$phase" \
+        -v via="$via" -v field="$field" -v bad_hash="$bad_hash" '
+        { line=$0; sub(/\r$/, "", line) }
+        line == "DUAL_REPORT " section {body=1}
+        line == "DUAL_REPORT_END " section {body=0}
+        body && index($0, "\"phase\":\"" phase "\"") && index($0, "\"via\":\"" via "\"") &&
+            /"op":"get_action"/ && /"key":"action"/ && /"result":"verified"/ {
+            if (field=="sha256") n += sub(/"sha256":"[0-9a-f]+"/, "\"sha256\":\"" bad_hash "\"")
+            if (field=="source_port" && match($0, /"source_port":[1-9][0-9]*/)) {
+                port = substr($0, RSTART+14, RLENGTH-14)+0
+                n += sub(/"source_port":[1-9][0-9]*/, "\"source_port\":" (port==65535 ? 65534 : port+1))
+            }
+            if (field=="attempt") n += sub(/"attempt":1,/, "\"attempt\":2,")
+        }
+        {print}
+        END {exit n != 1}
+    '
+    reseal_console 'HOST_CONSOLE slot=1 ' "$controller"
+}
+
+edit_action warm warm a sha256
+reject 'wrong warm action identity with valid console seal' \
+    'dual launcher: wrong identity, attempt or bytes in warm a RPC'
+
+edit_action degraded degraded b source_port
+reject 'degraded action used a different router session' \
+    'dual launcher: live-repair router changed its held session'
+
+edit_action final repaired a attempt
+reject 'repaired action reported a silent retry' \
+    'dual launcher: wrong identity, attempt or bytes in repaired a RPC'
+
+# Keep both valid action rows and their original in-pair ordering, but move
+# them ahead of the repaired owner4 proof and readbacks.
+edit "$controller" awk '
+    /^DUAL_REPORT large-repair-final\r?$/ {body=1; print; next}
+    /^DUAL_REPORT_END large-repair-final\r?$/ {
+        for (i=1; i<=n; i++) print actions[i]
+        for (i=1; i<=m; i++) print rest[i]
+        body=0
+    }
+    body && /"phase":"repaired"/ && /"op":"get_action"/ && /"key":"action"/ {
+        actions[++n]=$0; next
+    }
+    body {rest[++m]=$0; next}
+    {print}
+    END {exit n != 2 || body}
+'
+reseal_console 'HOST_CONSOLE slot=1 ' "$controller"
+reject 'repaired action preceded direct owner proofs'     'dual launcher: unexpected repaired live-repair RPC'
+
 # Mutate a single verified receipt in the final repair report, then repair
 # the console hash so the report parser must reject the false evidence.
 edit_repaired_owner_read() {

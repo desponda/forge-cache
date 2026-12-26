@@ -1,7 +1,7 @@
 //! Controller client for a bounded live cut and repair on the original disk.
 use super::{
-    Blob, FILE, LOST_SLOT, Phase, ROUTERS, Result, SIDECAR, Target, invalid, live::marked, owner,
-    pins, rpc, verify_read_on, write_on,
+    ACTION, Blob, FILE, LOST_SLOT, Phase, ROUTERS, Result, SIDECAR, Target, checked_action_on,
+    invalid, live::marked, owner, pins, rpc, verify_read_on, write_on,
 };
 use std::{
     error::Error,
@@ -113,6 +113,28 @@ async fn read_on(
     result
 }
 
+async fn get_action(phase: &str, session: &rpc::Session<'_>) -> Result<()> {
+    let result = timeout(CALL_LIMIT, checked_action_on(session, false))
+        .await
+        .unwrap_or_else(|elapsed| Err(elapsed.into()));
+    report(
+        phase,
+        "get_action",
+        session.target,
+        ACTION,
+        1,
+        Some(session.source_port),
+        &result,
+    )?;
+    result
+}
+
+async fn paired_action(phase: &str, a: &rpc::Session<'_>, b: &rpc::Session<'_>) -> Result<()> {
+    let (a, b) = tokio::join!(get_action(phase, a), get_action(phase, b));
+    a?;
+    b
+}
+
 // Only fresh, idempotent direct reads can retry, once, for a typed socket
 // failure. Held sessions, protocol errors, deadlines and mutations do not.
 async fn direct(phase: &str, target: Target<'_>, blob: Blob, code: u8) -> Result<()> {
@@ -212,12 +234,14 @@ pub(crate) async fn run(bootstrap: &Path, route: &Path) -> Result<()> {
             )
         })
         .await??;
+        paired_action("warm", &a, &b).await?;
         // Exercise each worker's three-way choice before the scoped cut.
         for _ in 0..3 {
             paired("warm", &a, &b, FILE).await?;
         }
         paired("warm", &a, &b, SIDECAR).await?;
         held_reads(&a, &b).await?;
+        paired_action("degraded", &a, &b).await?;
         check_both("degraded", &a, &b).await?;
 
         let (left, right) = (owner(&roster.pins, 4), owner(&roster.pins, 5));
@@ -265,6 +289,7 @@ pub(crate) async fn run(bootstrap: &Path, route: &Path) -> Result<()> {
         for blob in [FILE, SIDECAR, REPAIR] {
             direct("repaired", rejoined, blob, 0).await?;
         }
+        paired_action("repaired", &a, &b).await?;
         check_both("repaired", &a, &b).await?;
         read_on("repaired", &a, REPAIR, None).await?;
         barrier("verified")

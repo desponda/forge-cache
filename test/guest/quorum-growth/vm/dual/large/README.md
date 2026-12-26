@@ -251,9 +251,12 @@ free physical scratch. The runner rechecks staged files and requires
 external deadline. Keep the stage and logs if any phase fails. Do not
 reuse or edit a failed stage.
 
-During the third phase, the controller first verifies the read path and
-the degraded write. Both routers must report the expected route closure;
-the catalog must show one repair ticket and the same CONFIG cut. The
+During the third phase, the client checks the exact action result on
+each of two retained router sessions before the held reads, after those
+reads finish with the owner down and after direct checks of the repaired
+owner. Each lookup gets one attempt. Both routers must report the
+expected route closure. After the degraded upload the catalog must
+show one repair ticket and the same CONFIG cut. The
 host writes the prior owner boot ID to the restart marker only after the
 old guest and disk attachment are released and its console is drained.
 The guest accepts that marker only for owner 4 in this phase, with its
@@ -271,8 +274,8 @@ test/guest/quorum-growth/vm/dual/verify.sh --live-repair "$SCRATCH/live-repair"
 ```
 
 Require `DUAL_LIVE_REPAIR_VERIFIED`. It reports the phase duration,
-CONFIG revision and generation, one degraded copy before repair, three
-repaired copies, and zero tickets afterward. A successful run verifies
+CONFIG revision and generation, two surviving copies and one
+repair ticket before rejoin, then three copies and zero tickets. A successful run verifies
 the scripted client reads and writes, the restart witness and pin,
 unchanged CONFIG, and matching staged transcripts. It does not measure
 production recovery time, test arbitrary process or disk failures, or

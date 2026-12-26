@@ -308,17 +308,16 @@ async fn action(phase: Phase, target: Target<'_>, put: bool) -> Result<()> {
     action_on(phase.verb(), &session, put).await
 }
 
-async fn action_on(verb: &str, session: &rpc::Session<'_>, put: bool) -> Result<()> {
-    let target = session.target;
+async fn checked_action_on(session: &rpc::Session<'_>, put: bool) -> Result<()> {
     let mut request = Vec::new();
     field(&mut request, 0x12, &ACTION.digest());
-    let (path, op) = if put {
+    let path = if put {
         field(&mut request, 0x1a, &action_response::encode());
         integer(&mut request, 0x28, 1);
-        (PUT_ACTION, "put_action")
+        PUT_ACTION
     } else {
         integer(&mut request, 0x30, 1);
-        (GET_ACTION, "get_action")
+        GET_ACTION
     };
     unary(
         session,
@@ -327,7 +326,14 @@ async fn action_on(verb: &str, session: &rpc::Session<'_>, put: bool) -> Result<
         action_response::verify,
     )
     .await
-    .map_err(|error| format!("{} {op}: {error}", target.label))?;
+}
+
+async fn action_on(verb: &str, session: &rpc::Session<'_>, put: bool) -> Result<()> {
+    let target = session.target;
+    let op = if put { "put_action" } else { "get_action" };
+    checked_action_on(session, put)
+        .await
+        .map_err(|error| format!("{} {op}: {error}", target.label))?;
     emit(verb, op, target, ACTION, 0);
     Ok(())
 }

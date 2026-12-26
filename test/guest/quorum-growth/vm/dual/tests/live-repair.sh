@@ -13,6 +13,7 @@ report() { printf 'DUAL_REPORT %s\n' "$1"; cat "$out/$1.out"; printf 'DUAL_REPOR
 pin=$(printf '%064d' 1)
 rpc() {
     case "$4" in
+        action) sha=4e10cc9b54fad6b29bfb0b83360678707ece8874087bc062b7ea6a2259caa7a0; size=89 ;;
         file) sha=34136de4f8b3514c9b54665d1d2b27202859d66b13b96d9db90e186426a1ecb3; size=16777253 ;;
         sidecar) sha=0f937a9a7eac7bb4c14fe618262e0dae1ad285ac512ab097fd206cad6270231a; size=97 ;;
         repair) sha=d2c8f26704626120a51e1ed82fbe08a10682198cf2d69412d88e08cde7758afc; size=16777253 ;;
@@ -27,18 +28,23 @@ rpc() {
         "$1" "$2" "$3" "$4" "$sha" "$size" "$peer_pin" "${5:-1}" "$port" "${6:-verified}"
 }
 gate() { printf '{"event":"gate","name":"%s"}\n' "$1"; }
+action_pair() {
+    rpc "$1" get_action "$2" action
+    rpc "$1" get_action "$3" action
+}
 {
-    for via in a b; do
-        for round in 1 2 3; do rpc warm read "$via" file; done
-        rpc warm read "$via" sidecar
+    action_pair warm a b
+    for round in 1 2 3; do
+        for via in a b; do rpc warm read "$via" file; done
     done
+    for via in a b; do rpc warm read "$via" sidecar; done
     gate read-prefixes
 } >"$tmp/warm"
 {
-    for via in a b; do
-        rpc cut read "$via" file
-        rpc degraded read "$via" file
-        rpc degraded read "$via" sidecar
+    for via in a b; do rpc cut read "$via" file; done
+    action_pair degraded b a
+    for blob in file sidecar; do
+        for via in a b; do rpc degraded read "$via" "$blob"; done
     done
     rpc before-write missing owner5 repair
     rpc before-write missing owner6 repair
@@ -52,9 +58,9 @@ gate() { printf '{"event":"gate","name":"%s"}\n' "$1"; }
 {
     rpc repaired prove-pin owner4 repair
     for blob in file sidecar repair; do rpc repaired read owner4 "$blob"; done
-    for via in a b; do
-        rpc repaired read "$via" file
-        rpc repaired read "$via" sidecar
+    action_pair repaired a b
+    for blob in file sidecar; do
+        for via in a b; do rpc repaired read "$via" "$blob"; done
     done
     rpc repaired read a repair
     gate verified
@@ -89,6 +95,64 @@ for change in '1s/"source_port":43001/"source_port":44001/' \
     if reject_report >"$out/rejected" 2>"$out/error"; then fail "accepted invalid witness $change"; fi
     [ ! -s "$out/rejected" ] || fail 'published an invalid witness'
 done
+
+# Keep each earlier report byte-for-byte when mutating one action pair.
+reject_action_report() (
+    stage=$1 phase=$2 reason=$3
+    repair_prefix=$out/action-prefix
+    : >"$repair_prefix"
+    if [ "$stage" -ge 2 ]; then cat "$tmp/warm" >>"$repair_prefix"; fi
+    if [ "$stage" -ge 3 ]; then cat "$tmp/degraded" >>"$repair_prefix"; fi
+    repair_lines=$(wc -l <"$repair_prefix")
+    cat "$repair_prefix" "$tmp/changed" >"$repair_sample"
+    if (repair_report "$stage" "action-$phase") >"$out/rejected" 2>"$out/error"; then
+        fail "accepted invalid $phase action evidence ($reason)"
+    fi
+    grep -Fxq "invalid action-$phase client records" "$out/error"
+    [ ! -s "$out/rejected" ] && [ ! -e "$out/action-$phase.out" ] ||
+        fail 'published invalid action evidence'
+)
+for spec in '1 warm' '2 degraded' '3 final'; do
+    set -- $spec
+    for change in '/"op":"get_action".*"via":"a"/d' \
+            '/"op":"get_action"/s/"via":"b"/"via":"a"/' \
+            '/"op":"get_action"/s/"op":"get_action"/"op":"read"/' \
+            '/"op":"get_action"/s/"size":89/"size":90/' \
+            '/"op":"get_action"/s/4e10cc9b/5e10cc9b/' \
+            '/"op":"get_action"/s/"result":"verified"/"result":"transport"/' \
+            '/"op":"get_action"/s/"attempt":1/"attempt":2/' \
+            '/"op":"get_action"/s/"source_port":43001/"source_port":44001/'; do
+        sed "$change" "$tmp/$2" >"$tmp/changed"
+        reject_action_report "$1" "$2" "$change"
+    done
+done
+
+# These permutations preserve all rows and individual counts.
+move_after() {
+    awk -v from="$1" -v after="$2" '
+        NR == from { held = $0; next }
+        { print }
+        NR == after { print held }
+    ' "$tmp/$3" >"$tmp/changed"
+}
+move_after 1 3 warm
+reject_action_report 1 warm 'file read before both action lookups'
+move_after 2 3 degraded
+reject_action_report 2 degraded 'action lookup before both cut reads completed'
+move_after 4 5 degraded
+reject_action_report 2 degraded 'file read before both action lookups'
+{
+    head -n 2 "$tmp/degraded"
+    grep -F '"op":"write"' "$tmp/degraded"
+    tail -n +3 "$tmp/degraded" | grep -Fv '"op":"write"'
+} >"$tmp/changed"
+reject_action_report 2 degraded 'write before both action lookups'
+sed '/"op":"get_action"/s/"phase":"degraded"/"phase":"cut"/' "$tmp/degraded" >"$tmp/changed"
+reject_action_report 2 degraded 'action lookup in cut phase'
+move_after 4 5 final
+reject_action_report 3 final 'action lookup before direct proof completed'
+move_after 6 7 final
+reject_action_report 3 final 'routed read before both action lookups'
 
 # etcdctl stub echoes a bounded historical cut in the existing envelope.
 # The controller computes and compares the real record seals.

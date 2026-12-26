@@ -80,11 +80,12 @@ private struct RepairTrial {
         [#"{"revision":17,"state":"active","generation":2,"groups":[[19101,19102,19103],[19104,19105,19106]],"destination":null,"weight":null,"worker_revision":null,"acks":2,"objects":\#(objects),"actions":1,"aborts":0,"repairs":\#(repairs)}"#]
     }
     private enum Blob {
-        case file, sidecar, repair
+        case file, sidecar, repair, action
         var fields: (String, Int, String) {
             switch self {
             case .file: ("file", 16_777_253, "34136de4f8b3514c9b54665d1d2b27202859d66b13b96d9db90e186426a1ecb3")
             case .sidecar: ("sidecar", 97, "0f937a9a7eac7bb4c14fe618262e0dae1ad285ac512ab097fd206cad6270231a")
+            case .action: ("action", 89, "4e10cc9b54fad6b29bfb0b83360678707ece8874087bc062b7ea6a2259caa7a0")
             case .repair: ("repair", 16_777_253, "d2c8f26704626120a51e1ed82fbe08a10682198cf2d69412d88e08cde7758afc")
             }
         }
@@ -96,19 +97,21 @@ private struct RepairTrial {
         let pin = owner.map { "\"\(Self.pins[$0 - 1])\"" } ?? "null"
         return #"{"event":"rpc","phase":"\#(phase)","op":"\#(op)","via":"\#(via)","key":"\#(key)","sha256":"\#(hash)","size":\#(size),"pin":\#(pin),"attempt":1,"source_port":\#(port),"result":"verified"}"#
     }
-    private func pair(_ phase: String, _ blob: Blob) -> [String] {
-        [rpc(phase, "a", blob), rpc(phase, "b", blob)]
+    private func pair(_ phase: String, _ blob: Blob, op: String = "read") -> [String] {
+        [rpc(phase, "a", blob, op: op), rpc(phase, "b", blob, op: op)]
     }
 
     var warm: [String] {
         initial[0] + ["DUAL_COLD revision=17 sha=\(sha(Self.active))",
                       "DUAL_LARGE_CONFIG phase=cold revision=17 data=\(Self.active.base64EncodedString())"] +
             block("large-cold-status", status(4, 0)) +
-            block("large-repair-warm", (1...3).flatMap { _ in pair("warm", .file) } +
+            block("large-repair-warm", pair("warm", .action, op: "get_action") +
+                  (1...3).flatMap { _ in pair("warm", .file) } +
                   pair("warm", .sidecar) + [gate("read-prefixes")])
     }
     var debt: [String] {
-        let probes = pair("cut", .file) + pair("degraded", .file) + pair("degraded", .sidecar)
+        let probes = pair("cut", .file) + pair("degraded", .action, op: "get_action") +
+            pair("degraded", .file) + pair("degraded", .sidecar)
         let missing = [rpc("before-write", "owner5", .repair, op: "missing"),
                        rpc("before-write", "owner6", .repair, op: "missing")]
         let wrote = [rpc("degraded", "a", .repair, op: "write"), rpc("after-write", "owner5", .repair),
@@ -120,7 +123,8 @@ private struct RepairTrial {
     var final: [String] {
         let owner = [rpc("repaired", "owner4", .repair, op: "prove-pin")] +
             [Blob.file, .sidecar, .repair].map { rpc("repaired", "owner4", $0) }
-        let routed = pair("repaired", .file) + pair("repaired", .sidecar) + [rpc("repaired", "a", .repair)]
+        let routed = pair("repaired", .action, op: "get_action") +
+            pair("repaired", .file) + pair("repaired", .sidecar) + [rpc("repaired", "a", .repair)]
         return repaired + block("large-repair-final", owner + routed + [gate("verified")]) +
             ["DUAL_LARGE_SPOOL slot=1 boot=\(boots[0]) path=/data/copy-spool empty=1",
              "DUAL_CONTROL_COMPLETE boot=\(boots[0])"]

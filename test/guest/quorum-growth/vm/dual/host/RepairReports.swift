@@ -19,14 +19,15 @@ private func repairFields(_ row: String, limit: Int) throws -> [String: String] 
 
 private func repairQuote(_ token: String) -> String { "\"\(token)\"" }
 
-private enum RepairBlob: String {
-    case file, sidecar, repair
+private enum RepairKey: String {
+    case file, sidecar, repair, action
 
     var identity: (String, Int) {
         switch self {
         case .file: ("34136de4f8b3514c9b54665d1d2b27202859d66b13b96d9db90e186426a1ecb3", 16_777_253)
         case .sidecar: ("0f937a9a7eac7bb4c14fe618262e0dae1ad285ac512ab097fd206cad6270231a", 97)
         case .repair: ("d2c8f26704626120a51e1ed82fbe08a10682198cf2d69412d88e08cde7758afc", 16_777_253)
+        case .action: ("4e10cc9b54fad6b29bfb0b83360678707ece8874087bc062b7ea6a2259caa7a0", 89)
         }
     }
 }
@@ -47,16 +48,17 @@ private enum RepairPeer: String, Hashable {
 private enum RepairOperation: String {
     case read, missing, write
     case provePin = "prove-pin"
+    case getAction = "get_action"
 }
 
 private struct RepairCall {
     let peer: RepairPeer
-    let blob: RepairBlob
+    let key: RepairKey
     let operation: RepairOperation
 
-    init(_ peer: RepairPeer, _ blob: RepairBlob, _ operation: RepairOperation = .read) {
+    init(_ peer: RepairPeer, _ key: RepairKey, _ operation: RepairOperation = .read) {
         self.peer = peer
-        self.blob = blob
+        self.key = key
         self.operation = operation
     }
 }
@@ -89,10 +91,10 @@ private struct RepairProbe {
             }
             let attempt = retry.contains(call.peer) ? 2 : 1
             let owner = call.peer.ownerIndex
-            let (hash, size) = call.blob.identity
+            let (hash, size) = call.key.identity
             try require(row == [
                 "event": repairQuote("rpc"), "phase": repairQuote(phase),
-                "op": repairQuote(call.operation.rawValue), "via": via, "key": repairQuote(call.blob.rawValue),
+                "op": repairQuote(call.operation.rawValue), "via": via, "key": repairQuote(call.key.rawValue),
                 "sha256": repairQuote(hash), "size": String(size), "attempt": String(attempt),
                 "pin": owner.map { repairQuote(pins[$0]) } ?? "null"
             ], "wrong identity, attempt or bytes in \(phase) \(call.peer.rawValue) RPC")
@@ -121,8 +123,8 @@ private struct RepairProbe {
         }
     }
 
-    mutating func pair(_ phase: String, _ blob: RepairBlob) throws {
-        try wave(phase, [RepairCall(.a, blob), RepairCall(.b, blob)])
+    mutating func pair(_ phase: String, _ key: RepairKey, _ operation: RepairOperation = .read) throws {
+        try wave(phase, [RepairCall(.a, key, operation), RepairCall(.b, key, operation)])
     }
 
     func finish(_ gate: String) throws {
@@ -184,6 +186,7 @@ private func checkRepairReports(_ control: [String], cut: RecoveryCut, stage: Re
     try repairStatus(control, name: "large-cold-status", cut: cut, objects: 4, repairs: 0)
 
     var warm = RepairProbe(try report(control, "large-repair-warm"), pins: cut.pins, ports: [:])
+    try warm.pair("warm", .action, .getAction)
     for _ in 0..<3 { try warm.pair("warm", .file) }
     try warm.pair("warm", .sidecar)
     try warm.finish("read-prefixes")
@@ -191,6 +194,7 @@ private func checkRepairReports(_ control: [String], cut: RecoveryCut, stage: Re
 
     var debt = RepairProbe(try report(control, "large-repair-degraded"), pins: cut.pins, ports: warm.ports)
     try debt.pair("cut", .file)
+    try debt.pair("degraded", .action, .getAction)
     try debt.pair("degraded", .file)
     try debt.pair("degraded", .sidecar)
     try debt.wave("before-write", [RepairCall(.owner5, .repair, .missing), RepairCall(.owner6, .repair, .missing)])
@@ -205,9 +209,10 @@ private func checkRepairReports(_ control: [String], cut: RecoveryCut, stage: Re
 
     var final = RepairProbe(try report(control, "large-repair-final"), pins: cut.pins, ports: debt.ports)
     try final.wave("repaired", [RepairCall(.owner4, .repair, .provePin)])
-    for blob in [RepairBlob.file, .sidecar, .repair] {
-        try final.wave("repaired", [RepairCall(.owner4, blob)])
+    for key in [RepairKey.file, .sidecar, .repair] {
+        try final.wave("repaired", [RepairCall(.owner4, key)])
     }
+    try final.pair("repaired", .action, .getAction)
     try final.pair("repaired", .file)
     try final.pair("repaired", .sidecar)
     try final.wave("repaired", [RepairCall(.a, .repair)])

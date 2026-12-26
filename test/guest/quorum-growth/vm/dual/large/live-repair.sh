@@ -56,6 +56,10 @@ repair_report() {
         function want(phase,op,via,key,count) {
             if (done[phase,op,via,key]!=count) bad=1
         }
+        function action_pair_done(phase) {
+            return done[phase,"get_action","a","action"]==1 &&
+                   done[phase,"get_action","b","action"]==1
+        }
         /^\{"event":"gate",/ {
             if ($0!="{\"event\":\"gate\",\"name\":\"" gate[stage] "\"}") bad=1
             stage++
@@ -63,7 +67,8 @@ repair_report() {
         }
         {
             if (stage>final || NF!=11 || $1!="{\"event\":\"rpc\"" ||
-                !shape($2,"phase") || !shape($3,"op") || !shape($4,"via") ||
+                !shape($2,"phase") || (!shape($3,"op") && $3!="\"op\":\"get_action\"") ||
+                !shape($4,"via") ||
                 !shape($5,"key") || !shape($6,"sha256") || length($6)!=75 ||
                 $6 !~ /^"sha256":"[0-9a-f]+"$/ || $7 !~ /^"size":[1-9][0-9]*$/ ||
                 !shape(substr($11,1,length($11)-1),"result") || substr($11,length($11))!="}") {
@@ -74,6 +79,7 @@ repair_report() {
             if (key=="file") {sha="34136de4f8b3514c9b54665d1d2b27202859d66b13b96d9db90e186426a1ecb3"; size=16777253}
             else if (key=="sidecar") {sha="0f937a9a7eac7bb4c14fe618262e0dae1ad285ac512ab097fd206cad6270231a"; size=97}
             else if (key=="repair") {sha="d2c8f26704626120a51e1ed82fbe08a10682198cf2d69412d88e08cde7758afc"; size=16777253}
+            else if (key=="action") {sha="4e10cc9b54fad6b29bfb0b83360678707ece8874087bc062b7ea6a2259caa7a0"; size=89}
             else {bad=1; next}
             if (value($6)!=sha || $7!="\"size\":"size) bad=1
             router=(via=="a" || via=="b")
@@ -89,6 +95,18 @@ repair_report() {
             if ((stage==1 && phase!="warm") ||
                 (stage==2 && phase !~ /^(cut|degraded|before-write|after-write)$/) ||
                 (stage==3 && phase!="repaired")) bad=1
+            # Require both action replies on the existing sessions before
+            # the following routed reads or the degraded write.
+            if (key=="action") {
+                if (op!="get_action" || !router) bad=1
+                if (stage==2 && (phase!="degraded" ||
+                    done["cut","read","a","file"]!=1 || done["cut","read","b","file"]!=1)) bad=1
+                if (stage==3 && (done["repaired","prove-pin","owner4","repair"]!=1 ||
+                    done["repaired","read","owner4","file"]!=1 ||
+                    done["repaired","read","owner4","sidecar"]!=1 ||
+                    done["repaired","read","owner4","repair"]!=1)) bad=1
+            } else if ((stage==1 || phase=="degraded" || (stage==3 && router)) &&
+                       !action_pair_done(phase)) bad=1
             retry=(!router && op=="read" && (phase=="after-write" || phase=="repaired"))
             if (result=="transport" && retry && $9=="\"attempt\":1" &&
                 !pending[phase,op,via,key] && !done[phase,op,via,key]) {
@@ -101,17 +119,20 @@ repair_report() {
             total[stage]++
         }
         END {
-            if (stage!=final+1 || total[1]!=8 || (final>=2 && total[2]!=12) ||
-                (final>=3 && total[3]!=9)) bad=1
+            if (stage!=final+1 || total[1]!=10 || (final>=2 && total[2]!=14) ||
+                (final>=3 && total[3]!=11)) bad=1
             for (i in pending) bad=1
             for (r=1; r<=2; r++) {
                 via=r==1?"a":"b"
+                want("warm","get_action",via,"action",1)
                 want("warm","read",via,"file",3); want("warm","read",via,"sidecar",1)
                 if (final>=2) {
                     want("cut","read",via,"file",1)
+                    want("degraded","get_action",via,"action",1)
                     want("degraded","read",via,"file",1); want("degraded","read",via,"sidecar",1)
                 }
                 if (final>=3) {
+                    want("repaired","get_action",via,"action",1)
                     want("repaired","read",via,"file",1); want("repaired","read",via,"sidecar",1)
                 }
             }
