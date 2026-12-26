@@ -31,6 +31,14 @@ generated paths that differ. Changes in command or environment are shown
 without values. Runner transitions appear beside the corresponding action
 and do not count as action changes. Repeated identities are ambiguous.
 
+The `Action identities matched` count requires the same unique structural
+key and the same recorded action digest in both logs. Each digest must
+have a lowercase SHA-256 hash, the `SHA256` algorithm and a positive
+canonical decimal size. A repeated hash in either log excludes the match
+even if the other row lacks a usable key. Compare the count with the
+expected action roster when checking a [partial migration](../test/team-workspace/MIGRATION.md).
+Check runner outcomes and materialized output bytes separately.
+
 The tool reads completed JSON execution logs locally, up to 32 MiB and
 32,768 spawn records per file. It reports only recorded actions and caps
 the detail list. Keep the logs and report private because target labels

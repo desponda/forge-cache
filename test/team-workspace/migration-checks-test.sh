@@ -30,7 +30,8 @@ write_report() {
     printf '%s\n' \
         'After outcomes | remote hits: 4 | disk hits: 0 | local executions: 9 | remote executions: 0 | unknown outcomes: 0' \
         'Records before/after: 13/13 | unkeyed: 0/0 | explicitly noncacheable: 0/0' \
-        "Keys matched: $1 | changed: 0 | incomplete evidence: 0 | ambiguous: 0 | before only: 0 | after only: 0"
+        "Keys matched: $1 | changed: 0 | incomplete evidence: 0 | ambiguous: 0 | before only: 0 | after only: 0" \
+        'Action identities matched: 13'
     detail capacity OnboardCompile "$prefix/capacity.bin"
     detail capacity OnboardCompileTests "$prefix/capacity.tests.bin"
     detail capacity OnboardTest "$prefix/capacity.tests.ok"
@@ -41,6 +42,24 @@ write_report() {
 write_report 13 capacity OnboardReport "$prefix/capacity.report" 0 >"$report"
 check_build_report "$report" 4 9
 check_canary_hit_roster "$report"
+
+bad_report=$scratch/bad-identity.report
+sed '/^Action identities matched:/d' "$report" >"$bad_report"
+reject 'expected exactly one Action identities matched: 13' check_build_report "$bad_report" 4 9
+{ cat "$report"; printf '%s\n' 'Action identities matched: 13'; } >"$bad_report"
+reject 'expected exactly one Action identities matched: 13' check_build_report "$bad_report" 4 9
+sed 's/^Action identities matched: 13$/Action identities matched: 4/' "$report" >"$bad_report"
+reject 'expected exactly one Action identities matched: 13' check_build_report "$bad_report" 4 9
+sed 's/^Action identities matched: 13$/Action identities matched: 013/' "$report" >"$bad_report"
+reject 'expected exactly one Action identities matched: 13' check_build_report "$bad_report" 4 9
+
+printf '%s\n' \
+    'After outcomes | remote hits: 0 | disk hits: 0 | local executions: 4 | remote executions: 0 | unknown outcomes: 0' \
+    'Records before/after: 13/4 | unkeyed: 0/0 | explicitly noncacheable: 0/0' \
+    'Keys matched: 4 | changed: 0 | incomplete evidence: 0 | ambiguous: 0 | before only: 9 | after only: 0' \
+    'Action identities matched: 4' >"$scratch/seed.report"
+check_build_report "$scratch/seed.report" 0 4
+
 write_report 12 capacity OnboardReport "$prefix/capacity.report" 0 >"$report"
 reject 'action inputs differ' check_build_report "$report" 4 9
 

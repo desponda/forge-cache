@@ -1,4 +1,4 @@
-use super::input::{self, Key, Outcome};
+use super::input::{self, ActionDigest, DigestClaims, Key, Outcome};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
@@ -10,7 +10,7 @@ const MAX_SECONDS: u64 = 315_576_000_000;
 const OUTPUT_CLAIM_LIMIT: usize = 100_000;
 
 struct Action {
-    digest: Option<(String, u64)>,
+    digest: Option<ActionDigest>,
     evidence: Option<[u8; 32]>,
     outcome: Outcome,
     execution_ns: Option<u128>,
@@ -19,7 +19,7 @@ struct Action {
 #[derive(Default)]
 struct Sample {
     actions: BTreeMap<Key, Option<Action>>,
-    digest_counts: BTreeMap<String, usize>,
+    digest_claims: DigestClaims,
     repeated_output_claims: BTreeMap<String, bool>,
     records: usize,
     unkeyed: usize,
@@ -50,17 +50,10 @@ pub(super) fn compare(reference: &Path, candidate: &Path) -> Result<String, Stri
 #[path = "weighted/paired.rs"]
 pub(super) mod paired;
 
-fn decimal(raw: &str) -> Option<u64> {
-    if !raw.bytes().all(|byte| byte.is_ascii_digit()) || (raw.len() > 1 && raw.starts_with('0')) {
-        return None;
-    }
-    raw.parse().ok()
-}
-
 fn duration_ns(value: &Value) -> Option<u128> {
     let raw = value.as_str()?.strip_suffix('s')?;
     let (seconds, fraction) = raw.split_once('.').unwrap_or((raw, ""));
-    let seconds = decimal(seconds).filter(|&sec| sec <= MAX_SECONDS)?;
+    let seconds = input::decimal(seconds).filter(|&sec| sec <= MAX_SECONDS)?;
     let nanos = if fraction.is_empty() && !raw.contains('.') {
         0
     } else {
@@ -100,18 +93,7 @@ fn parse(text: &str) -> Result<Sample, String> {
         let outcome = Outcome::from_log(row["runner"].as_str(), row.get("cacheHit"));
         sample.remote_hit_records += usize::from(matches!(outcome, Outcome::RemoteHit));
 
-        // Count repeated hash bytes even when a row lacks a key or spells its
-        // digest incorrectly. Only canonical lowercase evidence can be scored.
-        let raw = &row["digest"];
-        let hash = raw["hash"]
-            .as_str()
-            .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        if let Some(hash) = hash {
-            *sample
-                .digest_counts
-                .entry(hash.to_ascii_lowercase())
-                .or_default() += 1;
-        }
+        let digest = sample.digest_claims.observe(&row);
         let Some(key) = input::key(&row) else {
             sample.unkeyed += 1;
             return Ok(());
@@ -123,16 +105,6 @@ fn parse(text: &str) -> Result<Sample, String> {
             }
             Entry::Vacant(slot) => slot,
         };
-        let digest = hash
-            .filter(|hash| input::sha256(hash))
-            .zip(
-                raw["sizeBytes"]
-                    .as_str()
-                    .and_then(decimal)
-                    .filter(|&size| size > 0 && size <= i64::MAX as u64),
-            )
-            .filter(|_| raw["hashFunctionName"] == "SHA256")
-            .map(|(hash, size)| (hash.to_owned(), size));
         let eligible = row["status"] == ""
             && row["exitCode"].as_i64() == Some(0)
             && ["remotable", "cacheable", "remoteCacheable"]
@@ -189,7 +161,7 @@ impl ReferenceStats {
             self.excluded.invalid_evidence += 1;
             return None;
         };
-        if sample.digest_counts[&digest.0] != 1 {
+        if !sample.digest_claims.is_unique(digest) {
             self.excluded.ambiguous_digest += 1;
             return None;
         }
@@ -276,7 +248,7 @@ impl MatchStats {
             self.excluded.invalid_candidate_evidence += 1;
             return None;
         };
-        if sample.digest_counts[&next_digest.0] != 1 {
+        if !sample.digest_claims.is_unique(next_digest) {
             self.excluded.ambiguous_candidate += 1;
             return None;
         }

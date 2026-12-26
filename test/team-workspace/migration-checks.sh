@@ -25,6 +25,13 @@ outputs() (
     done
 )
 
+check_action_identity_count() {
+    local report=$1 expected="Action identities matched: $2"
+    # Compare all lines with this label so a duplicate cannot satisfy the check.
+    [[ $(grep '^Action identities matched:' "$report") == "$expected" ]] ||
+        fail "${report##*/}: expected exactly one $expected"
+}
+
 check_build_report() {
     local report=$1 hits=$2 local_builds=$3 records=$(( $2 + $3 ))
     grep -Fxq "After outcomes | remote hits: $hits | disk hits: 0 | local executions: $local_builds | remote executions: 0 | unknown outcomes: 0" "$report" ||
@@ -33,6 +40,7 @@ check_build_report() {
         fail "${report##*/}: unexpected log coverage"
     grep -Fxq "Keys matched: $records | changed: 0 | incomplete evidence: 0 | ambiguous: 0 | before only: $((13 - records)) | after only: 0" "$report" ||
         fail "${report##*/}: action inputs differ from reference"
+    check_action_identity_count "$report" "$records"
 }
 
 check_canary_hit_roster() {
