@@ -45,6 +45,7 @@ jobs:
         run: |
           sh test/try-forge/smoke.sh
           bash deploy/team/test-kit.sh
+          sh test/team-entry/smoke.sh
       - name: Verify the service image fixtures and render the chart offline
         if: runner.os == 'Linux'
         run: |

@@ -15,8 +15,8 @@ and exercise their wiring and supervision as part of a separate rehearsal.
 
 ## 1. Seed and verify the dedicated cache
 
-Follow [Provision once](TEAM_CACHE.md#provision-once) from a fresh test state.
-Use the same Bash shell, with its `team_cache` function. Wait for the current
+Follow [Start from source](TEAM_CACHE.md#start-from-source) from a fresh test
+state. Define the `team_cache` function in the same Bash shell. Wait for the current
 pool readiness line and require active generation 1, three healthy owners,
 two acknowledgements, complete capacity samples and zero pending repairs.
 
@@ -142,12 +142,7 @@ owners and three voters to stop, then use the original root, bootstrap file
 and enabled extra target. The kit's role wrappers enforce strict reopen.
 
 ```bash
-systemctl --user stop forge-team-backend.target
-# Confirm all test roles are inactive before the following start.
-systemctl --user start forge-team-backend.target
-# Wait for the voters and owners to reopen, then require the full check.
-team_cache check &&
-systemctl --user start forge-team-pool.service
+./team-cache stop && ./team-cache start
 ```
 
 After fresh pool readiness, run `team_cache check` and
