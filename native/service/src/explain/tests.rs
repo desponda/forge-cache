@@ -164,3 +164,144 @@ fn input_change_precedes_earlier_cache_observation_rows() {
     assert!(got.contains("changed: 1 | incomplete evidence: 0"));
     assert!(got.contains("Detail rows omitted: 2"));
 }
+
+fn action_rows() -> [Value; 4] {
+    ["parse", "resolve", "emit", "driver"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, target)| {
+            let output = format!("bazel-out/k8-fastbuild/bin/src/{target}.o");
+            let mut entry = row(&output);
+            entry["targetLabel"] = json!(format!("//src:{target}"));
+            entry["listedOutputs"] = json!([output]);
+            entry["actualOutputs"] = json!([{
+                "path": output,
+                "digest": {
+                    "hash": format!("{:064x}", 0xdef0 + index),
+                    "sizeBytes": "32768",
+                    "hashFunctionName": "SHA-256",
+                },
+            }]);
+            // SpawnExec's top-level digest is the REAPI action identity,
+            // independent of the file digests and the structural key.
+            entry["digest"] = json!({
+                "hash": format!("{:064x}", 0xabc0 + index),
+                "sizeBytes": "148",
+                "hashFunctionName": "SHA256",
+            });
+            entry["remoteCacheable"] = json!(true);
+            entry
+        })
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap()
+}
+
+fn identity_report(
+    before: &[Value],
+    after: &[Value],
+    identities: usize,
+    keys: usize,
+    ambiguous: usize,
+) -> String {
+    let got = report(&parse(before), &parse(after));
+    let structural = format!(
+        "Keys matched: {keys} | changed: 0 | incomplete evidence: 0 | ambiguous: {ambiguous} | before only: 0 | after only: 0"
+    );
+    assert!(got.lines().any(|line| line == structural), "{got}");
+    let lines: Vec<_> = got
+        .lines()
+        .filter(|line| line.starts_with("Action identities matched:"))
+        .collect();
+    let expected = format!("Action identities matched: {identities}");
+    assert_eq!(lines, [expected.as_str()], "{got}");
+    got
+}
+
+#[test]
+fn action_identity_matches_the_same_structural_key_and_full_digest() {
+    let before = action_rows();
+    let mut hits = before.clone();
+    for hit in &mut hits {
+        hit["runner"] = json!("remote cache hit");
+        hit["cacheHit"] = json!(true);
+    }
+    let mut reordered = hits.clone();
+    reordered.reverse();
+    let got = identity_report(&before, &reordered, 4, 4, 0);
+    assert!(got.contains("After outcomes | remote hits: 4 |"));
+
+    let mut changed = hits.clone();
+    changed[0]["digest"]["hash"] = json!("bd".repeat(32));
+    identity_report(&before, &changed, 3, 4, 0);
+
+    let mut different_size = hits.clone();
+    different_size[0]["digest"]["sizeBytes"] = json!("149");
+    identity_report(&before, &different_size, 3, 4, 0);
+
+    let mut swapped = hits.clone();
+    swapped[0]["digest"] = hits[1]["digest"].clone();
+    swapped[1]["digest"] = hits[0]["digest"].clone();
+    identity_report(&before, &swapped, 2, 4, 0);
+
+    let mut missing = hits;
+    missing[0].as_object_mut().unwrap().remove("digest");
+    identity_report(&before, &missing, 3, 4, 0);
+}
+
+#[test]
+fn action_identity_needs_a_unique_hash_and_a_unique_structural_key_on_both_sides() {
+    let clean = action_rows();
+    let mut repeated = clean.clone();
+    repeated[1]["digest"] = clean[0]["digest"].clone();
+    identity_report(&clean, &repeated, 2, 4, 0);
+    identity_report(&repeated, &clean, 2, 4, 0);
+
+    let mut unkeyed = clean.to_vec();
+    unkeyed.push(json!({"mnemonic": "CppCompile", "digest": clean[0]["digest"]}));
+    let got = identity_report(&clean, &unkeyed, 3, 4, 0);
+    assert!(got.contains("unkeyed: 0/1"));
+    identity_report(&unkeyed, &clean, 3, 4, 0);
+
+    // A case and size alias cannot make the existing hash unique, even
+    // when the second record cannot itself establish an action identity.
+    unkeyed[4]["digest"]["hash"] = json!(
+        clean[0]["digest"]["hash"]
+            .as_str()
+            .unwrap()
+            .to_ascii_uppercase()
+    );
+    unkeyed[4]["digest"]["sizeBytes"] = json!("149");
+    identity_report(&clean, &unkeyed, 3, 4, 0);
+
+    let mut duplicate_key = clean.to_vec();
+    let mut duplicate = clean[0].clone();
+    duplicate["digest"] = json!({
+        "hash": "ef".repeat(32), "sizeBytes": "148", "hashFunctionName": "SHA256"
+    });
+    duplicate_key.push(duplicate);
+    identity_report(&clean, &duplicate_key, 3, 3, 1);
+    identity_report(&duplicate_key, &clean, 3, 3, 1);
+}
+
+#[test]
+fn matching_action_digests_require_canonical_bazel_identity_evidence() {
+    for (field, invalid) in [
+        ("sizeBytes", json!("0148")),
+        ("sizeBytes", json!("+148")),
+        ("sizeBytes", json!(148)),
+        ("sizeBytes", json!("0")),
+        ("sizeBytes", json!("-1")),
+        ("sizeBytes", json!("9223372036854775808")),
+        ("sizeBytes", json!("18446744073709551616")),
+        ("hashFunctionName", json!("SHA-256")),
+        ("hashFunctionName", json!("BLAKE3")),
+        ("hash", json!("AB".repeat(32))),
+        ("hash", json!("deadbeef")),
+    ] {
+        let mut rows = action_rows();
+        rows[0]["digest"][field] = invalid;
+        // Equal spelling on both sides is insufficient if it is invalid.
+        identity_report(&rows, &rows, 3, 4, 0);
+    }
+}

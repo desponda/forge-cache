@@ -133,6 +133,8 @@ bounded "$work/workspace/fixtures/after.stat" 256
 bounded "$evidence/cold.json" $((1024 * 1024))
 bounded "$evidence/warm.json" $((1024 * 1024))
 bounded "$evidence/warm.hashes" 4096
+bounded "$evidence/explain-cold-warm.txt" $((1024 * 1024))
+check_action_identity_count "$evidence/explain-cold-warm.txt" 13
 # The reference rehearsal ends with one deliberately changed snapshot. Restore
 # the exact original fixture input used by its cold and warm phases.
 cmp -s "$work/workspace/fixtures/after.stat" \
@@ -231,10 +233,7 @@ if ((build_exit == 0)); then
     bounded "$run/outage.json" $((1024 * 1024))
     outputs outage "${all_outputs[@]}" >"$run/outage.hashes"
     explain outage "$evidence/cold.json" "$run/outage.json"
-    grep -Fxq 'After outcomes | remote hits: 0 | disk hits: 0 | local executions: 13 | remote executions: 0 | unknown outcomes: 0' "$run/outage.report" ||
-        fail 'successful outage build did not execute all actions locally'
-    grep -Fxq 'Keys matched: 13 | changed: 0 | incomplete evidence: 0 | ambiguous: 0 | before only: 0 | after only: 0' "$run/outage.report" ||
-        fail 'outage build action identities changed'
+    check_build_report "$run/outage.report" 0 13
     fallback=local-completed
     local_actions=13
 elif ((build_exit < 124)); then

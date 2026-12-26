@@ -56,6 +56,54 @@ fn file_digest(digest: &Value) -> Option<CasDigest<'_>> {
         .then_some(CasDigest { hash, size })
 }
 
+pub(super) fn decimal(raw: &str) -> Option<u64> {
+    if !raw.bytes().all(|byte| byte.is_ascii_digit()) || (raw.len() > 1 && raw.starts_with('0')) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct ActionDigest {
+    hash: String,
+    size: u64,
+}
+
+// At most one fixed-length hash per record, bounded by the scanner's record cap.
+#[derive(Default)]
+pub(super) struct DigestClaims(BTreeMap<String, bool>);
+
+impl DigestClaims {
+    pub(super) fn observe(&mut self, row: &Value) -> Option<ActionDigest> {
+        let raw = &row["digest"];
+        let spelling = raw["hash"]
+            .as_str()
+            .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
+        let hash = spelling.to_ascii_lowercase();
+        let canonical = hash == spelling;
+        // Even a row that cannot supply an identity can make a hash ambiguous.
+        self.0
+            .entry(hash)
+            .and_modify(|repeated| *repeated = true)
+            .or_default();
+        if !canonical || raw["hashFunctionName"] != "SHA256" {
+            return None;
+        }
+        let size = raw["sizeBytes"]
+            .as_str()
+            .and_then(decimal)
+            .filter(|&size| size > 0 && size <= i64::MAX as u64)?;
+        Some(ActionDigest {
+            hash: spelling.to_owned(),
+            size,
+        })
+    }
+
+    pub(super) fn is_unique(&self, digest: &ActionDigest) -> bool {
+        self.0.get(&digest.hash) == Some(&false)
+    }
+}
+
 pub(super) enum Selection<'a> {
     All,
     Output(CasDigest<'a>),
@@ -68,6 +116,7 @@ pub(super) struct SelectedOutput {
 }
 
 pub(super) struct Action {
+    pub(super) digest: Option<ActionDigest>,
     pub(super) inputs: Option<Inputs>,
     pub(super) cas_inputs: BTreeMap<String, (String, u64)>,
     pub(super) command: Option<Fingerprint>,
@@ -124,6 +173,7 @@ pub(super) struct Log {
     pub(super) noncacheable: usize,
     pub(super) outcomes: [usize; Outcome::LABELS.len()],
     pub(super) actions: BTreeMap<Key, Option<Action>>,
+    pub(super) digest_claims: DigestClaims,
     pub(super) selected: Option<SelectedOutput>,
     pub(super) prior_output: Option<(String, u64)>,
 }
@@ -383,6 +433,11 @@ pub(super) fn parse_selected(text: &str, selection: Selection<'_>) -> Result<Log
         let cache_hit = row.get("cacheHit");
         log.outcomes[Outcome::from_log(runner, cache_hit) as usize] += 1;
         log.noncacheable += usize::from(cacheable == Some(false));
+        let digest = if matches!(selection, Selection::All) {
+            log.digest_claims.observe(&row)
+        } else {
+            None
+        };
         let key = key(&row);
         let selected = match &selection {
             Selection::All => false,
@@ -453,6 +508,7 @@ pub(super) fn parse_selected(text: &str, selection: Selection<'_>) -> Result<Log
             return Err("execution log exceeds 100000 indexed input entries".into());
         }
         action.insert(Some(Action {
+            digest,
             inputs: paths.and_then(|rows| inputs(rows)),
             cas_inputs: if selected {
                 paths

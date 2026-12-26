@@ -48,8 +48,9 @@ then restores that fixture's original input for the four migration phases.
 One ARM64 Linux guest with a disposable ext4 volume, Bazel 7.6.1 and
 Rust 1.101.0 returned 13 source hits, 4 destination hits plus 9 local
 executions, and 13 rollback hits. The closed-port build exited successfully
-with 13 local executions. The exact action roster and output fingerprints
-matched. This single-host rehearsal leaves sustained migration with active
+with 13 local executions. The action roster and output fingerprints matched. Each successful
+phase now also requires the exact number of unique matching Bazel action
+digests from the cold log, including size and algorithm. This single-host rehearsal leaves sustained migration with active
 writers and cross-host routing untested.
 
 The canary does not upload its nine locally executed actions. The script

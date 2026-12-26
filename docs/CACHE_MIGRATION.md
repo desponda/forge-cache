@@ -122,8 +122,10 @@ Different flags or toolchains may generate different cache keys.
 For a bounded 13-action workspace rehearsal that seeds only one target and
 checks a closed destination plus route-back, see the
 [partial workspace migration guide](../test/team-workspace/MIGRATION.md).
-An earlier run recorded 13 source hits, 4 destination hits plus 9 local
-executions, and 13 rollback hits. The stricter script trial is still pending.
+A Linux guest recorded 13 source hits, 4 destination hits plus 9 local
+executions, 13 local actions while the listener was down and 13 hits on
+rollback. Each successful phase matched the cold action digests and output
+bytes. The source and destination were disposable, isolated stores.
 For an output mismatch or an unexpected action outcome, use the
 [cache diagnosis guide](CACHE_DIAGNOSIS.md) with locally collected logs.
 

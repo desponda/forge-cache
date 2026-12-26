@@ -2091,6 +2091,17 @@ recovery remain open.
 
 ### Cache migration and rollback
 
+Run `bash test/team-workspace/migration-checks-test.sh` before the
+[partial workspace rehearsal](../test/team-workspace/MIGRATION.md).
+The negative controls reject a missing, duplicate or wrong action identity
+count. On ARM64 Linux with ext4, Bazel 7.6.1 and Rust 1.101.0, the baseline
+hit on all 13 actions. The new cache served the four seeded actions and
+the other nine ran locally. With that listener closed, the build completed
+locally. Routing back to the original store gave 13 hits. All successful
+phases matched the cold action digests, including size and algorithm,
+and the materialized files matched the reference hashes. This exercises
+isolated stores, without concurrent writers or remote execution.
+
 On Linux run the [two-store rehearsal](CACHE_MIGRATION.md#run-the-plain-linux-guest-acceptance)
 and keep all three journals. With Bazel 7.6.1 on ARM64, two actions hit
 the previous cache, executed locally for the destination seed, then hit
