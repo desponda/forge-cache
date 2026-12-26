@@ -160,9 +160,56 @@ impl Process {
         Ok(!self.has_exited()?)
     }
 
+    pub(super) async fn pause(&self, duration: Duration) -> Paused<'_> {
+        self.send(Signal::STOP);
+        let guard = Paused(self);
+        until(duration, "original process stopped", || {
+            stopped(self.pid).then_some(())
+        })
+        .await;
+        guard
+    }
+
+    pub(super) fn listener_diagnosis(&self, parent: u32, socket: &Path) -> String {
+        let parent_fds = (|| -> io::Result<_> {
+            let mut matches = Vec::new();
+            for (index, fd) in fs::read_dir(format!("/proc/{parent}/fd"))?.enumerate() {
+                assert!(index < 512, "parent fd scan exceeds fixture bound");
+                let fd = fd?;
+                match fs::read_link(fd.path()) {
+                    Ok(link) if link == socket => matches.push(fd.file_name()),
+                    Ok(_) => {}
+                    Err(error) => {
+                        matches.push(format!("fd {:?}: {error:?}", fd.file_name()).into())
+                    }
+                }
+            }
+            Ok(matches)
+        })();
+        format!(
+            "pidfd_exited={:?} stat={:?} stdin={:?} parent_stat={:?} parent_listener_fds={parent_fds:?} socket={socket:?}",
+            self.has_exited(),
+            stat(self.pid),
+            fs::read_link(format!("/proc/{}/fd/0", self.pid)),
+            stat(parent),
+        )
+    }
+
     pub(super) fn has_exited(&self) -> io::Result<bool> {
         let mut descriptors = [PollFd::new(&self.fd, PollFlags::IN)];
         Ok(poll(&mut descriptors, Some(&Timespec::default()))? != 0)
+    }
+}
+
+pub(super) struct Paused<'a>(&'a Process);
+
+impl Drop for Paused<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = pidfd_send_signal(&self.0.fd, Signal::CONT)
+            && error != rustix::io::Errno::SRCH
+        {
+            eprintln!("could not resume fixture pid {}: {error}", self.0.pid);
+        }
     }
 }
 

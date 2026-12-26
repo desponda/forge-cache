@@ -23,6 +23,8 @@ use tokio::time::{Instant, sleep, timeout};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+type Failure = (usize, Box<dyn Error>);
+
 const STARTUP: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(25);
 const STABLE: Duration = Duration::from_secs(30);
@@ -228,9 +230,6 @@ impl Pool {
             for slot in 0..self.workers.len() {
                 let worker = self.workers[slot].as_mut().expect("running worker");
                 if let Err(error) = worker.poll(launch) {
-                    if worker.stable() {
-                        self.retries[slot] = 0;
-                    }
                     self.replace(launch, slot, error).await?;
                 }
             }
@@ -250,10 +249,19 @@ impl Pool {
         };
         left.poll(launch)?;
         right.poll(launch)?;
+        let ready = left.is_ready() && right.is_ready();
+        self.check_inventory()?;
+        Ok(ready)
+    }
+
+    fn check_inventory(&self) -> Result<()> {
+        let [Some(left), Some(right)] = &self.workers else {
+            return Err("expected two quorum-pool workers".into());
+        };
         if left.inventory().is_some() && left.inventory() == right.inventory() {
             return Err("quorum-pool workers share an inventory address".into());
         }
-        Ok(left.is_ready() && right.is_ready())
+        Ok(())
     }
 
     async fn wait_ready(&mut self, launch: &Launch) -> Result<()> {
@@ -263,16 +271,56 @@ impl Pool {
         Ok(())
     }
 
+    // The sibling can exit after the replacement begins serving but before
+    // we consume its readiness record. Read both observations before deciding
+    // which slot to restart. A failure belongs to the actual failed process.
+    async fn wait_replacement(&mut self, launch: &Launch, slot: usize) -> Result<Option<Failure>> {
+        let deadline = Instant::now() + STARTUP;
+        let other = 1 - slot;
+        loop {
+            let sibling = self.workers[other]
+                .as_mut()
+                .expect("surviving worker")
+                .poll(launch);
+            let worker = self.workers[slot].as_mut().expect("replacement worker");
+            let result = worker.poll(launch);
+            if let Err(error) = sibling {
+                // Without a proven serving peer, retain the double-loss stop.
+                result?;
+                if !worker.is_ready() {
+                    return Err(error);
+                }
+                return Ok(Some((other, error)));
+            }
+            if let Err(error) = result {
+                return Ok(Some((slot, error)));
+            }
+            if worker.is_ready() {
+                return Ok(self.check_inventory().err().map(|error| (slot, error)));
+            }
+            if Instant::now() >= deadline {
+                return Ok(Some((
+                    slot,
+                    format!("quorum-pool worker {slot} missed its restart deadline").into(),
+                )));
+            }
+            tokio::time::sleep_until((Instant::now() + POLL).min(deadline)).await;
+        }
+    }
+
     async fn replace(
         &mut self,
         launch: &Launch,
-        slot: usize,
+        mut slot: usize,
         mut error: Box<dyn Error>,
     ) -> Result<()> {
-        let other = 1 - slot;
         loop {
+            let other = 1 - slot;
             report(format_args!("{error}"));
             if let Some(worker) = &mut self.workers[slot] {
+                if worker.stable() {
+                    self.retries[slot] = 0;
+                }
                 worker.kill_and_reap().await?;
             }
             self.workers[slot] = None;
@@ -294,20 +342,19 @@ impl Pool {
                 }
                 sleep(POLL).await;
             }
-            error = match self.start(launch, slot) {
-                Ok(()) => match timeout(STARTUP, self.wait_ready(launch)).await {
-                    Ok(Ok(())) => return Ok(()),
-                    Ok(Err(error)) => error,
-                    Err(_) => {
-                        format!("quorum-pool worker {slot} missed its restart deadline").into()
-                    }
+            match self.start(launch, slot) {
+                Ok(()) => match self.wait_replacement(launch, slot).await? {
+                    None => return Ok(()),
+                    Some(failure) => (slot, error) = failure,
                 },
-                Err(error) => error,
-            };
-            self.workers[other]
-                .as_mut()
-                .expect("surviving worker")
-                .poll(launch)?;
+                Err(start_error) => {
+                    self.workers[other]
+                        .as_mut()
+                        .expect("surviving worker")
+                        .poll(launch)?;
+                    error = start_error;
+                }
+            }
         }
     }
 

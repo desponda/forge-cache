@@ -32,6 +32,36 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts
 ```
 
+### Successive worker failures at the readiness boundary
+
+In the same disposable environment with both voter binaries set, run
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service handoff_tests
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- --ignored --exact \
+  quorum_pool_keeps_replacement_when_sibling_dies_before_readiness_is_consumed
+```
+
+The child-pipe tests cover each slot order. Check both the queued
+announcement and the case where neither worker is ready. The real voter
+test pauses the supervisor after a new worker inherits the listener,
+holds the original worker stopped and requires a fresh connection to get
+the correct bytes. Kill the original worker before the supervisor can
+consume the announcement. The serving worker must survive resumption.
+Require the same connection to work again, a new worker on the original
+listener, a fresh upload and exact readback. Verify that both remaining
+children exit during shutdown.
+
+Before the fix, the replacement served the expected bytes and then
+exited when the supervisor resumed. The supervisor treated the sibling
+failure as a failed restart. Both tests passed on ARM64 Linux after the
+supervisor checked both workers and restarted the failed slot. An
+independent rolling-loss drill also passed eight consecutive runs. These
+checks require a surviving ready worker. They cannot preserve a connection
+on an exiting process.
+
 ### Installed service and cold reboot
 
 The [entrypoint suite](../test/team-entry/README.md) exercises fresh

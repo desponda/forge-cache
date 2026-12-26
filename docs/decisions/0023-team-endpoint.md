@@ -35,6 +35,18 @@ allocator and caller state. The pool multiplies per-worker budgets by two.
 Reject excess or expired requests before transmission. Never replay
 ambiguous mutations to recover a slot.
 
+## Successive losses
+
+A replacement may already be serving while its announcement waits for
+the supervisor. A combined readiness check that fails on the first
+child error can shut that worker down if its sibling exited in the same
+poll interval. During replacement, sample the sibling and read the new
+worker's readiness before deciding which slot failed. Keep a ready
+replacement and charge the failed sibling's own restart budget. Stop
+when there is no ready worker or the restart budget is exhausted.
+The [two-worker regression](../VERIFICATION.md#successive-worker-failures-at-the-readiness-boundary)
+forces this ordering with child pipes and a real catalog.
+
 ## Evidence and limits
 
 Two three-job runs completed cold publication and exact warm reuse,
