@@ -47,7 +47,10 @@ also covers replacement of an original or appended slot. The Linux
 loopback tests interrupted a rebuild, resumed it under a new claim and
 rejected the original disk after replacing its identity. One process died
 after an action hit. Both delayed downloads completed with that volume
-offline and the catalog stayed unchanged through those reads. Next run the
+offline and the catalog stayed unchanged through those reads.
+[Concurrent repair trials](VERIFICATION.md#recover-a-large-owner-volume)
+also cover a rebuild arriving while both large upload slots are busy.
+Next run the
 [replaceable disk trial](decisions/0030-replaceable-data-volumes.md)
 under sustained traffic on independent hosts.
 

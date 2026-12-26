@@ -64,7 +64,7 @@ impl Budget {
             .slots
             .clone()
             .try_acquire_owned()
-            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "upload staging busy"))?;
+            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, super::STAGING_BUSY))?;
         Ok(Reservation {
             root: Arc::clone(&self.root),
             min_free: self.min_free,

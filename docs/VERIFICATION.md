@@ -418,6 +418,22 @@ for both an original and an appended owner. Confirm that each test runs
 and that it rejects the retired volume. The copy worker and the routers
 need distinct scratch directories. These are Linux loopback checks.
 
+Run the focused copy tests before the real-voter trial.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --bin forge-service rebuild_large::tests
+```
+
+Require a complete verified read after another worker fills the missing
+copy. Check that a permanent staging refusal, a different capacity error
+and a failed final status all stop the worker without a second upload. For a timing check,
+repeat the original-slot trial five times on each of two simultaneous
+Linux guests with separate stores. On one ARM64 host, three of five runs
+of the original worker on one guest failed with busy upload staging under
+competing load. With bounded readback both guests passed all five trials.
+This sample exercises the race and gives no fleet failure rate.
+
 The focused worker test uses six local owner stores and a test catalog.
 It holds 65 repair records for a mismatched owner across two scan pages.
 All 65 must remain pending, the retired disk must receive no writes and
