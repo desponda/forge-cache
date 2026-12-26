@@ -71,6 +71,36 @@ exists, an action is usable, or a replacement is ready.
   contributes no per-item failure count. A busy RAM snapshot can return
   HTTP 503. Counters reset on restart.
 
+## Shared-listener pool acceptance
+
+Use local Linux builds of etcd and etcdctl and pass their absolute paths
+to the focused real-voter test.
+
+```sh
+FORGE_TEST_ETCD="$ETCD" FORGE_TEST_ETCDCTL="$ETCDCTL" CARGO_BUILD_JOBS=1 \
+  cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- --ignored --exact \
+  ram::quorum_pool_ram_serves_two_groups_without_owner_reads --nocapture --test-threads=1
+```
+
+The test uses two real owner triples with second-hit admission and a
+small budget that fits exactly two fixture objects per worker. It
+attributes reads to a worker through that worker's metrics, checks
+both read APIs and compares payload-read counters on all reachable
+owners. It forces an eviction in one worker, stops one owner per
+group, and restarts the pool at the same address while they are still
+down. Cold reads must fetch from the corresponding owner group. The
+original stores reopen in strict mode and the test verifies exact
+bytes on each assigned copy. The counters measure owner RPCs in this
+fixture. They do not measure device reads or allocator overhead.
+
+In the ARM64 Linux process fixture with etcd 3.7.5, the two workers
+reported 16 verified hot-key hits between them. The unpressured
+worker reported eight more hits while one owner in each group was
+down. Neither hot sample increased any reachable owner's payload-read
+counters. Restarting the pool reset both RAM caches and the two
+cross-group cold reads each registered one owner ByteStream origin.
+
 ## Measurements
 
 The release trial used two static edges on one local authority and two

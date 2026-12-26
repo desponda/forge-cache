@@ -8,6 +8,14 @@ placements. Check every assigned copy without router RAM before declaring
 recovery. Include the full service manager lifecycle, full catalog, backup
 restore and upgrade under traffic.
 
+The [offline copy](TEAM_RESTORE.md) and [upgrade rehearsal](TEAM_UPGRADE.md)
+require planned service stops. Record lost writes relative to a restored
+cut, time to first verified cache hit, outstanding repair work, and
+time to restore all copies. Repeat with an interrupted copy, full
+destination, power loss after publication, and a lost source volume.
+Keep the external receipt and original data until all direct owner
+checks pass. Qualify online backup and rollback separately.
+
 The [team rebuild](QUORUM_REPLACE.md) keeps the same port and changes
 one member identity. Qualify recovery after abrupt drive loss with
 foreground reads and writes. Check every acknowledgement at the current

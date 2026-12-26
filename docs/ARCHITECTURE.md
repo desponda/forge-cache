@@ -8,6 +8,14 @@ lock to serialize installation and shutdown. It preserves the original
 catalog bootstrap on restart and checks the active pool invocation before
 reporting readiness. The installer leaves the request path once started.
 
+Each role started by the current helper holds a shared lock on the
+bootstrap marker until exit. The [stopped copy](TEAM_RESTORE.md)
+takes exclusive locks on the root and marker. It covers all voters,
+owner volumes and enrollment files together. A trusted external digest
+identifies the selected cut. Restoration publishes a new directory
+only after verifying every file. [Decision 0026](decisions/0026-stopped-team-copy.md)
+explains why reopening still needs a client-level check.
+
 A supervisor binds the socket once. Two independent router processes
 accept connections directly on it. Each checks the original bootstrap
 identity, reads the shared placement and owns a separate bounded RAM cache.

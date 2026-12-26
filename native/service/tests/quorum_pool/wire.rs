@@ -11,8 +11,8 @@ use tonic::{
 };
 
 pub(super) struct Item {
-    bytes: Vec<u8>,
-    digest: api::Digest,
+    pub(super) bytes: Vec<u8>,
+    pub(super) digest: api::Digest,
     action: api::Digest,
 }
 
