@@ -78,3 +78,37 @@ fn accepts_only_the_original_nonblocking_socket_and_endpoint() {
     let client = std::net::TcpStream::connect(addr).unwrap();
     assert_eq!(right.accept().unwrap().1, client.local_addr().unwrap());
 }
+
+#[test]
+fn pool_accepts_scratch_only_for_the_large_profile() {
+    let plain = settings(&[("FORGE_MIRROR_ACKS", "2")]).unwrap();
+    assert!(plain.scratch_path(false).unwrap().is_none());
+    assert!(plain.scratch_path(true).is_err());
+    let with_scratch =
+        settings(&[("FORGE_MIRROR_ACKS", "2"), (SPOOL_SETTING, "/scratch")]).unwrap();
+    assert_eq!(
+        with_scratch.scratch_path(true).unwrap(),
+        Some(Path::new("/scratch"))
+    );
+    assert!(with_scratch.scratch_path(false).is_err());
+    assert!(!with_scratch.env.iter().any(|(key, _)| key == SPOOL_SETTING));
+
+    let local_verify = settings(&[
+        ("FORGE_MIRROR_ACKS", "2"),
+        (SPOOL_SETTING, "/scratch"),
+        ("FORGE_LOCAL_VERIFY", "1"),
+    ])
+    .unwrap();
+    assert!(local_verify.scratch_path(true).is_err());
+    for bad in [
+        vec![("FORGE_MIRROR_ACKS", "2"), (SPOOL_SETTING, "relative")],
+        vec![("FORGE_MIRROR_ACKS", "2"), (SPOOL_SETTING, "")],
+        vec![
+            ("FORGE_MIRROR_ACKS", "2"),
+            (SPOOL_SETTING, "/one"),
+            (SPOOL_SETTING, "/two"),
+        ],
+    ] {
+        assert!(settings(&bad).is_err());
+    }
+}

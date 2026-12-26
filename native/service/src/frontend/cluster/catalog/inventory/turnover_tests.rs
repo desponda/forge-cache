@@ -43,7 +43,7 @@ const LEAF: (Key, u64) = ([0x33; 32], 19);
 #[test]
 fn protects_direct_and_stored_tree_edges_by_digest_and_size() {
     let (row, charged) = tree_row(&[STDOUT, TREE, LEAF]);
-    let action = action_row(&row).unwrap();
+    let action = action_row(&row, OutputProfile::Standard).unwrap();
     assert_eq!(action.charged_bytes as u64, charged);
     let unrelated = ([0x44; 32], 19, 3);
     for (key, size) in [STDOUT, TREE, LEAF] {
@@ -63,7 +63,7 @@ fn corrupt_or_incomplete_closure_cannot_prove_absence() {
     let (mut bad_seal, _) = tree_row(&[STDOUT, TREE, LEAF]);
     bad_seal.value[1] ^= 1;
     for row in [missing_descriptor, oversized_edge, bad_seal] {
-        assert!(action_row(&row).is_err());
+        assert!(action_row(&row, OutputProfile::Standard).is_err());
     }
 }
 
@@ -89,6 +89,7 @@ async fn skewed_walk_checks_all_buckets_and_finds_the_last_protected_leaf() {
         let result = scan_actions(
             usage,
             1,
+            OutputProfile::Standard,
             async |_, cursor: Option<&[u8]>| {
                 requests += 1;
                 if cursor.is_none() {
@@ -160,6 +161,7 @@ async fn action_walk_rejects_missing_rows_and_changed_suffix_or_charge() {
         let error = scan_actions(
             usage,
             1,
+            OutputProfile::Standard,
             async |_, _: Option<&[u8]>| {
                 requests += 1;
                 let (rows, count, data) = match (mode, requests) {

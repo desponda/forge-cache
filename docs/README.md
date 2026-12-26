@@ -37,9 +37,11 @@ requires healthy owners and no repair backlog. Writes to moving objects
 can need acknowledgements from both triples during an append.
 The first team replacement requires compatible route readers from then on.
 
-Standard blobs are limited to 16 MiB. The separate [large-object profile](LARGE_CLUSTER.md)
-supports 128 MiB files in [Bazel action results](FIRST_BUILD.md#cache-a-project-with-large-file-outputs) with
-[different recovery rules](LARGE_REPAIR.md). Follow the
+Standard blobs are limited to 16 MiB. For 128 MiB files, choose the
+[large local cluster](LARGE_CLUSTER.md) or a fresh
+[fixed-roster large team cache](LARGE_TEAM.md). The team profile requires
+dedicated owners and a separate catalog. Use the growth and space
+recovery procedures above for standard teams. Follow the
 [directory output upgrade procedure](DIRECTORY_OUTPUTS.md) before storing
 Tree results.
 

@@ -8,6 +8,7 @@ pub(crate) use inventory::inventory as quorum_inventory;
 mod client;
 mod config;
 pub(super) mod growth;
+mod large;
 mod operations;
 mod turnover;
 pub(crate) use turnover::run as quorum_turnover;
@@ -75,6 +76,10 @@ pub(in crate::frontend::cluster) struct RepairPage {
 }
 
 impl Catalog {
+    pub(in crate::frontend::cluster) fn large(&self) -> bool {
+        self.base.members.large
+    }
+
     fn new(config: &Config) -> io::Result<Self> {
         let client = Client::pinned(config.endpoints, config.cluster_id, config.member_ids);
         let base = config.clone();
@@ -157,6 +162,7 @@ impl Cluster {
 enum Role {
     Router,
     CopyWorker,
+    Inspect,
     Operator,
 }
 
@@ -225,6 +231,17 @@ fn bootstrap(path: &Path, policy: &Policy) -> Result<Config, Box<dyn Error>> {
     if config.two_copy != policy.two_copy {
         return Err("FORGE_MIRROR_ACKS must match the immutable catalog configuration".into());
     }
+    if config.members.large {
+        #[cfg(feature = "guest-lab")]
+        if crate::guest::router_active() {
+            return Err("large catalog requires loopback routing".into());
+        }
+        if policy.local_verify {
+            return Err(
+                "large catalog requires streamed verification, unset FORGE_LOCAL_VERIFY".into(),
+            );
+        }
+    }
     Ok(config)
 }
 
@@ -232,8 +249,14 @@ pub(crate) async fn init(
     file: &str,
     endpoints: &str,
     groups: &[String],
+    large: bool,
 ) -> Result<(), Box<dyn Error>> {
     let two_copy = policy(Role::Operator)?.two_copy;
+    if large && (!two_copy || !matches!(groups.len(), 1 | 2)) {
+        return Err(
+            "quorum-init-large requires FORGE_MIRROR_ACKS=2 and one or two owner groups".into(),
+        );
+    }
     let path = Path::new(file);
     match path.symlink_metadata() {
         Ok(_) => return Err("catalog configuration already exists".into()),
@@ -249,7 +272,7 @@ pub(crate) async fn init(
         return Err("catalog and owner ports must be distinct".into());
     }
     let (cluster_id, member_ids) = Client::discover(endpoints).await?;
-    let members = Members::discover(&groups).await?;
+    let members = Members::discover_profile(&groups, large).await?;
     let config = Config {
         two_copy,
         cluster_id,
@@ -258,6 +281,9 @@ pub(crate) async fn init(
         groups,
         members,
     };
+    if large {
+        large::enroll(&config).await?;
+    }
     Catalog::new(&config)?.initialize().await?;
     config.save(path)?;
     Ok(())
@@ -269,9 +295,10 @@ pub(crate) async fn run(file: &str, port: u16) -> Result<(), Box<dyn Error>> {
     config.validate(port)?;
     #[cfg(feature = "guest-lab")]
     crate::guest::validate_catalog(config.endpoints, &config.groups)?;
+    let spool = large::router_spool(&config)?;
     let shutdown = crate::shutdown::Shutdown::install()?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
-    serve_config(config, policy, shutdown, listener).await
+    serve_config(config, policy, shutdown, listener, spool).await
 }
 
 async fn serve_config(
@@ -279,7 +306,11 @@ async fn serve_config(
     policy: Policy,
     shutdown: crate::shutdown::Shutdown,
     listener: TcpListener,
+    spool: Option<crate::frontend::spool_lease::SpoolLease>,
 ) -> Result<(), Box<dyn Error>> {
+    if config.members.large != spool.is_some() {
+        return Err("scratch lease must match the immutable catalog profile".into());
+    }
     let addr = listener.local_addr()?;
     config.validate(addr.port())?;
     let mut catalog = Catalog::new(&config)?;
@@ -297,6 +328,10 @@ async fn serve_config(
     catalog.client.check_membership().await?;
     catalog.ready().await?;
     let mut router = base_router(Arc::new(catalog))?;
+    router.spool = spool;
+    if config.members.large {
+        large::check_owners(&router).await?;
+    }
     router.ram = ram.clone();
     router.routed()?;
     if let Some(inventory) = inventory {
@@ -320,7 +355,7 @@ async fn serve_config(
 
 fn base_router(catalog: Arc<Catalog>) -> Result<Cluster, Box<dyn Error>> {
     let config = &catalog.base;
-    let peers = config.members.connect(&config.groups)?;
+    let peers = config.connect_members()?;
     Ok(Cluster {
         staging: None,
         ledger_generation: None,

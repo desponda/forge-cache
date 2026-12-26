@@ -4,6 +4,7 @@ use super::{
     record::{self, Key, USAGE_KEY, Usage},
     wire::{Compare, Entry, Op, Txn},
 };
+use crate::actions::{OutputProfile, stored_dependencies_with_profile};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use tonic::Status;
@@ -353,7 +354,7 @@ impl Catalog {
         }
     }
 
-    pub(super) async fn publish_at(
+    pub(in crate::frontend::cluster) async fn publish_at(
         &self,
         items: &[Blob],
         admitted: Option<i64>,
@@ -397,7 +398,23 @@ impl Catalog {
         Ok(true)
     }
 
+    pub(in super::super) fn action_profile(&self) -> OutputProfile {
+        if self.large() {
+            OutputProfile::Large
+        } else {
+            OutputProfile::Standard
+        }
+    }
+
     pub(in super::super) async fn action(&self, key: Key, size: u64) -> Result<Vec<u8>, Status> {
+        self.action_at(key, size).await.map(|(bytes, _)| bytes)
+    }
+
+    pub(in super::super) async fn action_at(
+        &self,
+        key: Key,
+        size: u64,
+    ) -> Result<(Vec<u8>, i64), Status> {
         let snapshot = self.snapshot(&[record::action_key(key, size)]).await?;
         let row = snapshot.rows[0]
             .as_ref()
@@ -406,7 +423,14 @@ impl Catalog {
         // Apply the same residual quota invariant as an unchanged update.
         let len = data.len() as u64;
         snapshot.usage.put_action(Some(len), len)?;
-        Ok(data.to_vec())
+        Ok((data.to_vec(), snapshot.epoch.revision))
+    }
+
+    pub(in super::super) async fn confirm_action_epoch(&self, expected: i64) -> Result<(), Status> {
+        if self.snapshot(&[]).await?.epoch.revision != expected {
+            return Err(Status::aborted("placement changed during action lookup"));
+        }
+        Ok(())
     }
 
     pub(super) async fn retire_action_at(
@@ -466,6 +490,25 @@ impl Catalog {
         admitted: Option<i64>,
     ) -> Result<bool, Status> {
         let key = record::action_key(digest, size);
+        let profile = self.action_profile();
+        let dependencies = if profile == OutputProfile::Large {
+            if admitted.is_none() {
+                return Err(Status::failed_precondition(
+                    "large action publication requires a verified placement revision",
+                ));
+            }
+            if data.len() > record::MAX_PAYLOAD {
+                return Err(Status::resource_exhausted("catalog action payload limit"));
+            }
+            let dependencies =
+                stored_dependencies_with_profile(data, profile).map_err(crate::storage_error)?;
+            Some((
+                dependencies,
+                tokio::time::Instant::now() + crate::frontend::OWNER_TIMEOUT,
+            ))
+        } else {
+            None
+        };
         for _ in 0..RETRIES {
             let snapshot = self.snapshot(std::slice::from_ref(&key)).await?;
             if admitted.is_some_and(|r| r != snapshot.epoch.revision) {
@@ -473,7 +516,30 @@ impl Catalog {
             }
             // A concurrent mark invalidates the placement compare. A later
             // publication, including a duplicate, must respect a visible mark.
-            if !snapshot.epoch.routes.marked().is_empty() {
+            if let Some((dependencies, deadline)) = &dependencies {
+                snapshot.writable(dependencies)?;
+                // Check the exact dependency receipts again before either
+                // updating the action or crediting an unchanged write. A
+                // newer CONFIG may preserve a serial without preserving the
+                // owner proofs. The commit also fences this revision.
+                let serial = tokio::time::timeout_at(*deadline, self.require(dependencies))
+                    .await
+                    .map_err(|_| Status::deadline_exceeded("action receipt validation timed out"))?
+                    .map_err(|error| {
+                        if error.code() == tonic::Code::NotFound {
+                            Status::failed_precondition("action dependency is not published")
+                        } else {
+                            error
+                        }
+                    })?;
+                if serial != snapshot.epoch.routes.serial()
+                    || self
+                        .installed()?
+                        .is_none_or(|epoch| epoch.revision != snapshot.epoch.revision)
+                {
+                    return Ok(false);
+                }
+            } else if !snapshot.epoch.routes.marked().is_empty() {
                 snapshot.writable(&crate::actions::stored_dependencies(data)?)?;
             }
             // Authenticate the previous encoding even for a file-only replacement.

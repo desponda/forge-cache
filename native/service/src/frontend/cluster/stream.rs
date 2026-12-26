@@ -51,6 +51,8 @@ pub(super) mod replay_fetch;
 mod replay_response;
 pub(super) mod replay_upload;
 #[cfg(test)]
+mod shared_sealed_tests;
+#[cfg(test)]
 mod spool_pressure;
 #[cfg(test)]
 mod status_tests;
@@ -75,12 +77,10 @@ impl VerifiedUpload {
 
 // These are actual attempts, not the omissions produced by the generic
 // mirror scheduler. Hard errors always win over disconnections.
-async fn finish_sealed_wave(
-    replies: [Option<Result<replay_upload::PeerAck, Status>>; 3],
-    ticket: ([u8; 32], u64),
-    until: Instant,
-    record: impl AsyncFnOnce(([u8; 32], u64)) -> Result<(), Status>,
-) -> Result<bool, Status> {
+type SealedReplies = [Option<Result<replay_upload::PeerAck, Status>>; 3];
+type UploadReceipt = ([u8; 32], u64);
+
+fn sealed_omission(replies: SealedReplies) -> Result<bool, Status> {
     let mut omitted = 0;
     let mut first = None;
     for reply in replies {
@@ -95,7 +95,27 @@ async fn finish_sealed_wave(
     if omitted > 1 {
         return Err(first.expect("omitted peers supplied a disconnect"));
     }
-    finish_large_upload(omitted == 1, ticket, until, record).await
+    Ok(omitted == 1)
+}
+
+async fn finish_sealed_wave(
+    replies: SealedReplies,
+    ticket: UploadReceipt,
+    until: Instant,
+    record: impl AsyncFnOnce(UploadReceipt) -> Result<(), Status>,
+) -> Result<bool, Status> {
+    finish_large_upload(sealed_omission(replies)?, ticket, until, record).await
+}
+
+async fn publish_shared_sealed_wave(
+    replies: SealedReplies,
+    receipt: UploadReceipt,
+    publish: impl AsyncFnOnce(UploadReceipt, bool) -> Result<(), Status>,
+) -> Result<(), Status> {
+    let omitted = sealed_omission(replies)?;
+    // Both successful owner outcomes need a catalog publication barrier.
+    // On omission this is the same transaction that installs the ticket.
+    publish(receipt, omitted).await
 }
 
 // Both ingress sizes share the same outer timeout and need time to
@@ -439,6 +459,120 @@ impl Cluster {
         Ok(replies.iter().any(Option::is_none))
     }
 
+    async fn sealed_degraded_wave(
+        &self,
+        group: usize,
+        name: String,
+        spool: Arc<SpoolFile>,
+        transfer: Arc<OwnedSemaphorePermit>,
+        until: Instant,
+    ) -> Result<SealedReplies, Status> {
+        let size = spool.len();
+        let wave_end = wave_deadline(until)?;
+        // Reuse the body budget without cooldown omissions. Each call must
+        // prove an exact commit or report its own typed disconnection.
+        let mut wave = self.clone();
+        wave.tolerate_one = false;
+        wave.mirror_wave(group, WaveKind::Upload, async move |channel| {
+            let deadline = sealed_peer_deadline(Instant::now(), wave_end, size);
+            Ok(replay_upload::send_degraded(
+                channel,
+                &name,
+                spool.clone(),
+                transfer.clone(),
+                deadline,
+            )
+            .await)
+        })
+        .await
+    }
+
+    fn check_shared_sealed_view(&self, revision: i64) -> Result<(), Status> {
+        self.check_stream_replacement_profile()?;
+        if revision <= 0
+            || !self.tolerate_one
+            || self.spool.is_none()
+            || self.debt.is_some()
+            || self.staging.is_some()
+            || self.receipt_serial() != 0
+        {
+            return Err(Status::failed_precondition(
+                "sealed quorum uploads require a fixed large two-ack roster",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn write_shared_sealed(
+        &self,
+        receipt: UploadReceipt,
+        name: &str,
+        spool: Arc<SpoolFile>,
+        transfer: Arc<OwnedSemaphorePermit>,
+        until: Instant,
+    ) -> Result<(), Status> {
+        let catalog = self
+            .catalog()
+            .filter(|catalog| catalog.large())
+            .ok_or_else(|| {
+                Status::failed_precondition("sealed quorum uploads require a large catalog")
+            })?;
+        let expired = || Status::deadline_exceeded("sealed quorum upload deadline exhausted");
+        tokio::time::timeout_at(until, async {
+            catalog.preflight(&[receipt]).await?;
+            let (view, revision) = self.routed()?;
+            let route = view.as_ref();
+            route.check_shared_sealed_view(revision)?;
+            let pins = route
+                .shards
+                .iter()
+                .flatten()
+                .map(|peer| {
+                    peer.replica
+                        .as_ref()
+                        .filter(|pin| pin.as_bytes().starts_with(b"large-v1."))
+                        .cloned()
+                        .ok_or_else(|| {
+                            Status::failed_precondition(
+                                "sealed quorum uploads require pinned large owners",
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let group = route.shard(&receipt.0);
+            let replies = route
+                .sealed_degraded_wave(group, name.to_owned(), spool, transfer, until)
+                .await?;
+            publish_shared_sealed_wave(replies, receipt, async |item, omitted| {
+                if Instant::now() >= until {
+                    return Err(expired());
+                }
+                if omitted {
+                    catalog
+                        .enqueue_repairs_from_at(&pins, route.receipt_serial(), revision, &[item])
+                        .await?;
+                    if let Some(metrics) = route.mirror_metrics(group) {
+                        metrics.degraded_write_items.add(1);
+                    }
+                } else if !catalog.publish_at(&[item], Some(revision)).await? {
+                    // A definite compare loss requires a new client upload.
+                    // Never replay owner I/O or rebind proofs to a new epoch.
+                    return Err(Status::aborted(
+                        "placement changed during sealed publication",
+                    ));
+                }
+                Ok(())
+            })
+            .await
+        })
+        .await
+        .map_err(|_| expired())??;
+        if Instant::now() >= until {
+            return Err(expired());
+        }
+        Ok(())
+    }
+
     /// The last wave consumes the caller's reference. Once its HTTP/2
     /// bodies drain, no upload slot is held by a repair transaction.
     /// Return whether the repair record also published the receipt.
@@ -460,24 +594,8 @@ impl Cluster {
                 let until = until.ok_or_else(|| Status::internal("missing replay deadline"))?;
                 if self.tolerate_one {
                     let size = spool.len();
-                    let wave_end = wave_deadline(until)?;
-                    // Reuse the existing serial/parallel body budget, but
-                    // disable its cooldown shortcut and generic status policy.
-                    // Return every actual RPC outcome to the sealed policy.
-                    let mut wave = self.clone();
-                    wave.tolerate_one = false;
-                    let replies = wave
-                        .mirror_wave(group, WaveKind::Upload, async move |channel| {
-                            let deadline = sealed_peer_deadline(Instant::now(), wave_end, size);
-                            Ok(replay_upload::send_degraded(
-                                channel,
-                                &name,
-                                spool.clone(),
-                                transfer.clone(),
-                                deadline,
-                            )
-                            .await)
-                        })
+                    let replies = self
+                        .sealed_degraded_wave(group, name, spool, transfer, until)
                         .await?;
                     let degraded = finish_sealed_wave(replies, (key, size), until, async |item| {
                         self.record(vec![item]).await
@@ -565,6 +683,20 @@ impl Cluster {
         payload: VerifiedUpload,
         rpc_deadline: Option<Instant>,
     ) -> Result<Response<WriteResponse>, Status> {
+        let payload = match payload {
+            VerifiedUpload::Sealed { spool, transfer }
+                if self.catalog().is_some_and(|catalog| catalog.large()) =>
+            {
+                let size = spool.len();
+                let until = sealed_replay_deadline(Instant::now(), rpc_deadline);
+                self.write_shared_sealed((key, size), name, spool, transfer, until)
+                    .await?;
+                return Ok(Response::new(WriteResponse {
+                    committed_size: size as i64,
+                }));
+            }
+            payload => payload,
+        };
         let sealed = matches!(&payload, VerifiedUpload::Sealed { .. });
         if sealed && !matches!(&self.actions, Authority::Local(_)) {
             return Err(Status::failed_precondition(
@@ -998,6 +1130,12 @@ impl ByteStream for Cluster {
     ) -> Result<Response<QueryWriteStatusResponse>, Status> {
         let request = request.into_inner();
         let (key, size) = resource(&request.resource_name, true)?;
+        let large_catalog = self.catalog().filter(|catalog| catalog.large());
+        if large_catalog.is_some() && size > LARGE_OBJECT_LIMIT as u64 {
+            return Err(Status::invalid_argument(
+                "blob exceeds the large owner limit",
+            ));
+        }
         let receipt = if let Some(catalog) = self.catalog() {
             Some(catalog.receipt_revision(key, size).await?)
         } else {
@@ -1005,7 +1143,11 @@ impl ByteStream for Cluster {
         };
         let (view, revision) = self.routed()?;
         let route = view.as_ref();
-        route.check_stream_replacement_profile()?;
+        if large_catalog.is_some() {
+            route.check_shared_sealed_view(revision)?;
+        } else {
+            route.check_stream_replacement_profile()?;
+        }
         let group = route.shard(&key);
         // Before the walker reaches an existing receipt, only its current
         // triple is authoritative. Always check that triple. New receipts
@@ -1046,6 +1188,14 @@ impl ByteStream for Cluster {
             // Two owner commits can outlive a cancelled request whose
             // repair transaction never committed. A query is read-only.
             return Err(Status::not_found("retry upload to confirm replication"));
+        }
+        if let Some(catalog) = large_catalog {
+            // Confirm that the receipt and CONFIG still describe the peers
+            // just queried. A status call cannot publish missing metadata.
+            let current = catalog.receipt_revision(key, size).await?;
+            if receipt != Some(current) || self.routed()?.1 != revision {
+                return Err(Status::aborted("placement changed during write status"));
+            }
         }
         Ok(Response::new(QueryWriteStatusResponse {
             committed_size: size as i64,

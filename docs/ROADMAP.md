@@ -90,13 +90,15 @@ working set larger than RAM, and writes during repair and growth.
 | Can a larger team add capacity? | Hold load per storage host constant, then hold total load constant. Vary routers and groups independently. Report useful throughput, worst group headroom, p99, moved bytes, foreground interruptions and time to full redundancy. |
 
 The standard profile has a 16 MiB object limit and the current placement
-table supports at most eight groups. The [large profile](LARGE_CLUSTER.md)
+table supports at most eight groups. The [local large profile](LARGE_CLUSTER.md)
 has different resource and recovery limits. Its [Bazel trial](VERIFICATION.md#persistent-large-files)
 checks a 128 MiB file before and after a clean restart. An optional
 [owner check](VERIFY_LOAD.md#large-action-lookup) avoids transferring
 file contents during action lookup. Measure the extra owner reads when
 clients download those same files and when repair competes for capacity.
-The [shared catalog](QUORUM.md)
-is a separate deployment. Qualify one combined deployment before claiming
-these capabilities together. A petabyte of unique live payload remains a
-design target. Neither a byte projection nor a process count proves it.
+The [large team profile](LARGE_TEAM.md) now serves a fixed roster of
+three or six dedicated owners through a shared catalog. Single-host RPC
+trials verify large action outputs, strict reopen and repair. Qualify real Bazel
+builds, sustained contention and independent host loss for this profile.
+Online append remains a separate milestone. A petabyte of unique live
+payload remains a design target.

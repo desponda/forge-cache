@@ -2,9 +2,9 @@
 //! Integers are little endian. The body is the policy magic, cluster ID,
 //! generation, three (catalog member ID, client port) pairs, and the group
 //! count followed by (owner port, 32-byte pin) triples in placement order.
-//! Strict mode retains its v1 magic. Opt-in two-copy mode changes only the
-//! magic and the ensuing SHA-256 checksum, so both modes have their own
-//! configuration fingerprint and share the same record layout.
+//! Standard strict and two-copy catalogs retain their existing encodings.
+//! Large two-copy catalogs use a distinct magic and fingerprint with the
+//! same field layout.
 
 use super::super::{Ports, layout, members::Members};
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, open, openat, statat};
@@ -19,6 +19,7 @@ use std::{
 };
 
 const MAGIC: &[u8; 24] = b"forge-catalog-config-v1\0";
+const LARGE_TWO_COPY_MAGIC: &[u8; MAGIC.len()] = b"forge-catalog-config-2L\0";
 const TWO_COPY_MAGIC: &[u8; MAGIC.len()] = b"forge-catalog-config-2a\0";
 const DIGEST_BYTES: usize = 32;
 const RECORD_BYTES: usize = 2 + 32;
@@ -42,6 +43,11 @@ impl Config {
         {
             return Err(invalid(
                 "expected an initial generation with one, two, four or eight groups",
+            ));
+        }
+        if self.members.large && (!self.two_copy || !matches!(self.groups.len(), 1 | 2)) {
+            return Err(invalid(
+                "large catalog requires two acknowledgements and one or two owner groups",
             ));
         }
         if self.cluster_id == 0
@@ -82,7 +88,13 @@ impl Config {
 
     pub(super) fn encode(&self) -> io::Result<Vec<u8>> {
         self.validate(0)?;
-        let magic = if self.two_copy { TWO_COPY_MAGIC } else { MAGIC };
+        let magic = if self.members.large {
+            LARGE_TWO_COPY_MAGIC
+        } else if self.two_copy {
+            TWO_COPY_MAGIC
+        } else {
+            MAGIC
+        };
         let mut bytes = magic.to_vec();
         bytes.extend(self.cluster_id.to_le_bytes());
         bytes.extend(self.members.generation.to_le_bytes());
@@ -110,10 +122,12 @@ impl Config {
         if &Sha256::digest(body)[..] != digest {
             return Err(invalid("invalid catalog configuration checksum"));
         }
-        let (two_copy, mut input) = if let Some(input) = body.strip_prefix(MAGIC) {
-            (false, input)
+        let (two_copy, large, mut input) = if let Some(input) = body.strip_prefix(MAGIC) {
+            (false, false, input)
         } else if let Some(input) = body.strip_prefix(TWO_COPY_MAGIC) {
-            (true, input)
+            (true, false, input)
+        } else if let Some(input) = body.strip_prefix(LARGE_TWO_COPY_MAGIC) {
+            (true, true, input)
         } else {
             return Err(invalid("unsupported catalog configuration format"));
         };
@@ -147,7 +161,7 @@ impl Config {
             groups,
             two_copy,
             members: Members {
-                large: false,
+                large,
                 ids,
                 generation,
                 added: Vec::new(),
@@ -235,5 +249,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+#[cfg(test)]
+pub(super) mod large_tests;
 #[cfg(test)]
 mod tests;

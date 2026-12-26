@@ -7,6 +7,8 @@ blobs up to 128 MiB (134,217,728 bytes) via ByteStream in the default
 instance. Batch calls retain the 3 MiB aggregate limit. Use the explicit
 setup below for independently managed owners, or the [supervised local
 launcher](LOCAL_CLUSTER.md#use-dedicated-large-owners) for the first triple.
+For two routers sharing a catalog, use the separate
+[fixed-roster large team profile](LARGE_TEAM.md).
 
 ## Publish and read action results
 
@@ -89,9 +91,9 @@ to `0`. The `1` early-fallback setting is incompatible with this
 profile. This procedure uses three acknowledgements.
 For a local authority using two acknowledgements, follow the
 [repair and growth runbook](LARGE_REPAIR.md). Keep
-`FORGE_CLUSTER_SPOOL_DIR` unset for control commands. The large profile
-uses the local authority. `cluster-current`, edges, shared-catalog
-routers, member replacement and offline placement changes are unsupported.
+`FORGE_CLUSTER_SPOOL_DIR` unset for control commands. For this local
+authority, `cluster-current`, edges, member replacement and offline
+placement changes are unsupported.
 
 ## Append a triple while serving
 

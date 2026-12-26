@@ -2,6 +2,60 @@
 
 These commands target the Rust service binary built from `native/service/`. Use trusted local paths and stop the relevant owners and router before offline store maintenance or weighted growth. Live operations contact enrolled owners over loopback. See [repair status](REPAIR_STATUS.md) and [live estimates](ESTIMATE.md).
 
+## Fixed large quorum catalogs
+
+The large quorum profile is a separate immutable bootstrap format for one or
+two triples of dedicated large owners. Start all three etcd voters and every
+owner before initialization. Owners in this profile run with
+`FORGE_LARGE_BLOBS=1` and `FORGE_LARGE_INVENTORY=1`. Pass each
+comma-separated triple as one argument, with loopback ports distinct across
+voters and owners:
+
+```sh
+service=native/service/target/release/forge-service
+CONFIG=/srv/forge/catalog-large.json
+VOTERS=19101,19102,19103
+GROUP1=19201,19202,19203
+FORGE_MIRROR_ACKS=2 "$service" quorum-init-large "$CONFIG" "$VOTERS" "$GROUP1"
+```
+
+An optional second owner group is a further comma-separated argument. The
+command accepts only one or two groups and requires `FORGE_MIRROR_ACKS=2`.
+With the default three acknowledgements or an invalid group count, stderr
+includes
+`quorum-init-large requires FORGE_MIRROR_ACKS=2 and one or two owner groups`.
+Invalid acknowledgement values fail policy validation. Initialization
+creates no listener and prints no stdout. Keep this bootstrap with its
+catalog. The standard `quorum-init` format and owner roster cannot be mixed
+with the large profile. Growth and replacement are not supported by this
+quorum profile.
+
+Serve the existing large bootstrap with either a single router or a two-worker
+Linux pool. Each standalone router needs its own existing, empty, canonical
+absolute scratch directory. A pool needs an existing private absolute scratch
+parent with separate private `worker-0` and `worker-1` directories; the path
+must have no symlink components or `..`. Scratch must support `O_TMPFILE` and
+read-only reopen through `/proc/self/fd`; keep it separate from the catalog
+bootstrap and owner stores.
+
+```sh
+ROUTER_SCRATCH=/srv/forge/router-0-spool
+FORGE_MIRROR_ACKS=2 FORGE_CLUSTER_SPOOL_DIR="$ROUTER_SCRATCH" \
+  "$service" quorum-router "$CONFIG" 19301
+
+POOL_SCRATCH=/srv/forge/pool-spool
+FORGE_MIRROR_ACKS=2 FORGE_CLUSTER_SPOOL_DIR="$POOL_SCRATCH" \
+  "$service" quorum-pool "$CONFIG" 19302
+```
+
+For a large quorum catalog, both serving forms require `FORGE_MIRROR_ACKS=2`
+and `FORGE_CLUSTER_SPOOL_DIR`. The pool assigns one scratch lease to each
+worker. The configured port must be nonzero and separate from voter and owner
+ports. Standard quorum routers and pools reject `FORGE_CLUSTER_SPOOL_DIR`;
+large quorum routers reject startup without it. Large quorum serving rejects
+`FORGE_LOCAL_VERIFY=1`. Do not run quorum growth, replacement or maintenance
+commands against this profile.
+
 ## Offline owner maintenance
 
 Run maintenance against an existing owner directory, using the same `FORGE_MAX_BYTES`, `FORGE_MAX_OBJECTS` and `FORGE_MAX_PARTS` values that were used to open it:

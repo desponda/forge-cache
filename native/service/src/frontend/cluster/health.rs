@@ -1,6 +1,6 @@
 //! Observe pinned owner endpoints without opening any cache store.
 use super::{Placement, Ports, members, read_layout};
-use crate::{api, frontend::completion, incoming};
+use crate::{api, frontend::completion, incoming, migration::Profile};
 use hyper::{Response, StatusCode, http::uri::PathAndQuery};
 use serde_json::{Value, json};
 use std::{
@@ -19,7 +19,7 @@ use tokio::{
 use tonic::{
     Code, Request, Status,
     body::Body,
-    client::Grpc,
+    client::{Grpc, GrpcService},
     metadata::{Ascii, MetadataValue},
     transport::{Channel, Endpoint},
 };
@@ -75,6 +75,7 @@ type Outcomes = HashMap<u16, (&'static str, u128)>;
 pub(super) struct Plan<'a> {
     pub(super) ports: Vec<Ports>,
     pub(super) ids: &'a [[u8; 32]],
+    pub(super) profile: Profile,
     pub(super) current: Placement,
     pub(super) destination: Option<(u16, usize)>,
 }
@@ -125,6 +126,9 @@ pub(super) fn plan<'a>(
                 "pending membership must preserve current identities and advance generation".into(),
             );
         }
+        if next.large != members.large {
+            return Err("pending membership changed its owner profile".into());
+        }
         ports = checked_ports(next, base)?;
         ids = &next.ids;
         let placement = current.append(*weight)?;
@@ -143,6 +147,7 @@ pub(super) fn plan<'a>(
     Ok(Plan {
         ports,
         ids,
+        profile: owner_profile(members.large),
         current,
         destination,
     })
@@ -158,6 +163,7 @@ pub(super) async fn observe(
     // placement contains the complete current prefix.
     let deadline = Instant::now() + PROBE_LIMIT;
     let mut probes = JoinSet::new();
+    let profile = plan.profile;
     for (&port, &id) in plan.ports.iter().flatten().zip(plan.ids) {
         #[cfg(not(feature = "guest-lab"))]
         let ip = std::net::Ipv4Addr::LOCALHOST;
@@ -166,7 +172,7 @@ pub(super) async fn observe(
         let endpoint = endpoint(ip, port)?;
         probes.spawn(async move {
             let started = Instant::now();
-            let status = probe(endpoint, id, deadline).await;
+            let status = probe_profile(endpoint, id, profile, deadline).await;
             (port, status, started.elapsed().as_millis())
         });
     }
@@ -222,9 +228,35 @@ fn group_report(
     })
 }
 
+pub(super) fn owner_profile(large: bool) -> Profile {
+    if large {
+        Profile::Large
+    } else {
+        Profile::Standard
+    }
+}
+
+pub(super) fn owner_pin(id: &[u8; 32], profile: Profile) -> hyper::header::HeaderValue {
+    let identity = incoming::member_header(id);
+    match profile {
+        Profile::Standard => identity,
+        Profile::Large => incoming::large_member_pin(&identity),
+    }
+}
+
+// Offline reclamation still uses the standard profile.
 pub(super) async fn probe(
     endpoint: Endpoint,
     identity: [u8; 32],
+    deadline: Instant,
+) -> &'static str {
+    probe_profile(endpoint, identity, Profile::Standard, deadline).await
+}
+
+async fn probe_profile(
+    endpoint: Endpoint,
+    identity: [u8; 32],
+    profile: Profile,
     deadline: Instant,
 ) -> &'static str {
     let channel = match timeout_at(deadline, endpoint.connect()).await {
@@ -232,9 +264,8 @@ pub(super) async fn probe(
         Ok(Err(_)) => return "transport_error",
         Err(_) => return "timeout",
     };
-    let identity = incoming::member_header(&identity);
-    let expected = MetadataValue::try_from(identity.as_bytes()).expect("hex member identity");
-    let Ok(reply) = timeout_at(deadline, capability(channel.clone(), &expected, true)).await else {
+    let pin = CapabilityPin::new(&identity, profile);
+    let Ok(reply) = timeout_at(deadline, capability(channel.clone(), &pin, true)).await else {
         return "timeout";
     };
     match reply {
@@ -242,14 +273,12 @@ pub(super) async fn probe(
         Ok(Identity::Matching) => "ok",
         Ok(Identity::Other) => "identity_mismatch",
         Err(status)
-            if status.code() == Code::Unavailable
-                && status.message() == crate::incoming::WRONG_MEMBER =>
+            if status.code() == Code::Unavailable && status.message() == incoming::WRONG_MEMBER =>
         {
-            // The admission layer rejects the pin for both an unexpected store
-            // and a non-member role. A read-only follow-up can identify the role.
-            // It never makes a rejected pin count as a successful probe.
+            // This unpinned follow-up distinguishes a different role from a
+            // different disk. Only the pinned attempt can prove health.
             if matches!(
-                timeout_at(deadline, capability(channel, &expected, false)).await,
+                timeout_at(deadline, capability(channel, &pin, false)).await,
                 Ok(Ok(Identity::Missing))
             ) {
                 "wrong_role"
@@ -262,60 +291,115 @@ pub(super) async fn probe(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Identity {
     Missing,
     Matching,
     Other,
 }
 
+struct CapabilityPin {
+    request: MetadataValue<Ascii>,
+    identity: MetadataValue<Ascii>,
+    profile: Profile,
+}
+
+impl CapabilityPin {
+    fn new(id: &[u8; 32], profile: Profile) -> Self {
+        let metadata = |header: hyper::header::HeaderValue| {
+            MetadataValue::try_from(header.as_bytes()).expect("valid owner identity")
+        };
+        Self {
+            request: metadata(owner_pin(id, profile)),
+            identity: metadata(incoming::member_header(id)),
+            profile,
+        }
+    }
+
+    fn observed(&self, metadata: &tonic::metadata::MetadataMap) -> Identity {
+        let (expected, other) = match self.profile {
+            Profile::Standard => (incoming::REPLICA, incoming::LARGE_REPLICA),
+            Profile::Large => (incoming::LARGE_REPLICA, incoming::REPLICA),
+        };
+        let pins = metadata.get_all(expected);
+        let mut pins = pins.iter();
+        match pins.next() {
+            None => Identity::Missing,
+            Some(value)
+                if value == &self.identity
+                    && pins.next().is_none()
+                    && !metadata.contains_key(other) =>
+            {
+                Identity::Matching
+            }
+            _ => Identity::Other,
+        }
+    }
+}
+
 async fn capability(
     channel: Channel,
-    expected: &MetadataValue<Ascii>,
+    pin: &CapabilityPin,
     pinned: bool,
 ) -> Result<Identity, Status> {
-    let invalid = || Status::data_loss("invalid owner capability reply");
     let channel = channel.map_response(|reply: Response<Body>| {
         if reply.status() == StatusCode::OK {
-            reply
+            completion::inspect(reply)
         } else {
             Status::data_loss("invalid owner capability HTTP status").into_http()
         }
     });
+    capability_reply(channel, pin, pinned).await
+}
+
+async fn capability_reply<T>(
+    channel: T,
+    pin: &CapabilityPin,
+    pinned: bool,
+) -> Result<Identity, Status>
+where
+    T: GrpcService<Body>,
+    T::ResponseBody: Send + 'static,
+    <T::ResponseBody as hyper::body::Body>::Error: Into<Box<dyn Error + Send + Sync>>,
+{
+    let invalid = || Status::data_loss("invalid owner capability reply");
     let mut client = Grpc::new(channel).max_decoding_message_size(4096);
     let mut request = Request::new(api::GetCapabilitiesRequest::default());
     if pinned {
         request
             .metadata_mut()
-            .insert(incoming::REPLICA, expected.clone());
+            .insert(incoming::REPLICA, pin.request.clone());
     }
     client
         .ready()
         .await
         .map_err(|_| Status::unavailable("owner unavailable"))?;
-    // The generated unary client merges trailers into the response metadata
-    // and drains extra messages. Check the pin before consuming the body and
-    // require one message followed by one successful terminal status.
     let response = client.server_streaming(
         request,
         PathAndQuery::from_static("/build.bazel.remote.execution.v2.Capabilities/GetCapabilities"),
         tonic_prost::ProstCodec::<api::GetCapabilitiesRequest, api::ServerCapabilities>::default(),
     ).await?;
-    let identity = {
-        let pins = response.metadata().get_all(incoming::REPLICA);
-        let mut pins = pins.iter();
-        match pins.next() {
-            None => Identity::Missing,
-            Some(value) if value == expected && pins.next().is_none() => Identity::Matching,
-            _ => Identity::Other,
-        }
-    };
+    // The typed pin is for the request. Discovery returns the raw identity
+    // in the header reserved for the specific owner profile.
+    let identity = pin.observed(response.metadata());
     let mut body = completion::body(response)?;
-    if body.message().await?.is_none() || body.message().await?.is_some() {
+    let capabilities = body.message().await?.ok_or_else(invalid)?;
+    if body.message().await?.is_some() {
         return Err(invalid());
     }
     let trailers = completion::finish(&mut body).await?;
-    if trailers.contains_key(incoming::REPLICA) {
+    if trailers.contains_key(incoming::REPLICA) || trailers.contains_key(incoming::LARGE_REPLICA) {
         return Ok(Identity::Other);
+    }
+    if identity == Identity::Matching
+        && matches!(pin.profile, Profile::Large)
+        && capabilities
+            .cache_capabilities
+            .as_ref()
+            .map(|cas| cas.max_cas_blob_size_bytes)
+            != Some(pin.profile.object_limit() as i64)
+    {
+        return Err(invalid());
     }
     Ok(identity)
 }
@@ -350,6 +434,7 @@ mod tests {
         let source = initial();
         let next = append(&source, NEW, 2);
         let topology = plan(&source, &BASE, Some(&next)).unwrap();
+        assert!(matches!(topology.profile, Profile::Standard));
         assert_eq!(topology.ports, [BASE[0], NEW]);
         assert_eq!(topology.ids, next.ids);
         let mut outcomes: Outcomes = [BASE[0], NEW]
@@ -381,6 +466,10 @@ mod tests {
         assert!(plan(&initial(), &BASE, Some(&valid)).is_err());
         for invalid in [
             members::Members {
+                large: true,
+                ..valid.clone()
+            },
+            members::Members {
                 generation: valid.generation + 1,
                 ..valid.clone()
             },
@@ -401,5 +490,139 @@ mod tests {
         let mut duplicate = valid;
         duplicate.ids[8] = duplicate.ids[0];
         assert!(plan(&source, &BASE, Some(&duplicate)).is_err());
+    }
+
+    #[test]
+    fn a_large_placement_probes_its_current_and_prepared_roster_as_large() {
+        let source = members::Members {
+            large: true,
+            ..initial()
+        };
+        let next = append(&source, NEW, 2);
+        let topology = plan(&source, &BASE, Some(&next)).unwrap();
+        assert!(matches!(topology.profile, Profile::Large));
+        assert_eq!(topology.ports, [BASE[0], NEW]);
+        assert_eq!(topology.ids, next.ids);
+    }
+
+    #[tokio::test]
+    async fn capability_requires_the_exact_raw_large_identity_and_large_limit() {
+        use http_body_util::StreamBody;
+        use hyper::{
+            HeaderMap, Request as HttpRequest,
+            body::{Bytes, Frame},
+            header::HeaderValue,
+        };
+        use prost::Message;
+        use std::{convert::Infallible, future::ready};
+
+        const LARGE: i64 = 128 << 20;
+        const STANDARD: i64 = 16 << 20;
+        let expected = "13".repeat(32);
+        let wrong = "14".repeat(32);
+        let typed = format!("large-v1.{expected}");
+        let pin = CapabilityPin::new(&[0x13; 32], Profile::Large);
+
+        for (fields, limit, terminal_pin, result) in [
+            (
+                vec![(incoming::LARGE_REPLICA, expected.as_str())],
+                LARGE,
+                false,
+                Ok(Identity::Matching),
+            ),
+            (
+                vec![(incoming::LARGE_REPLICA, wrong.as_str())],
+                LARGE,
+                false,
+                Ok(Identity::Other),
+            ),
+            (
+                vec![(incoming::REPLICA, expected.as_str())],
+                STANDARD,
+                false,
+                Ok(Identity::Missing),
+            ),
+            (
+                vec![(incoming::LARGE_REPLICA, typed.as_str())],
+                LARGE,
+                false,
+                Ok(Identity::Other),
+            ),
+            (
+                vec![(incoming::LARGE_REPLICA, expected.as_str())],
+                STANDARD,
+                false,
+                Err(Code::DataLoss),
+            ),
+            (
+                vec![(incoming::LARGE_REPLICA, expected.as_str())],
+                LARGE,
+                true,
+                Ok(Identity::Other),
+            ),
+            (
+                vec![
+                    (incoming::LARGE_REPLICA, expected.as_str()),
+                    (incoming::LARGE_REPLICA, expected.as_str()),
+                ],
+                LARGE,
+                false,
+                Ok(Identity::Other),
+            ),
+            (
+                vec![
+                    (incoming::LARGE_REPLICA, expected.as_str()),
+                    (incoming::REPLICA, expected.as_str()),
+                ],
+                LARGE,
+                false,
+                Ok(Identity::Other),
+            ),
+        ] {
+            let channel = tower::service_fn(|request: HttpRequest<Body>| {
+                let pins = request.headers().get_all(incoming::REPLICA);
+                assert_eq!(pins.iter().count(), 1);
+                assert_eq!(pins.iter().next().unwrap().as_bytes(), typed.as_bytes());
+                assert!(!request.headers().contains_key(incoming::LARGE_REPLICA));
+
+                let bytes = api::ServerCapabilities {
+                    cache_capabilities: Some(api::CacheCapabilities {
+                        max_cas_blob_size_bytes: limit,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+                .encode_to_vec();
+                let mut message = vec![0];
+                message.extend(u32::try_from(bytes.len()).unwrap().to_be_bytes());
+                message.extend(bytes);
+
+                let mut trailers = HeaderMap::new();
+                trailers.insert("grpc-status", HeaderValue::from_static("0"));
+                if terminal_pin {
+                    trailers.insert(incoming::LARGE_REPLICA, expected.parse().unwrap());
+                }
+                let frames = [
+                    Ok::<_, Infallible>(Frame::data(Bytes::from(message))),
+                    Ok(Frame::trailers(trailers)),
+                ];
+                let mut response =
+                    Response::new(Body::new(StreamBody::new(tokio_stream::iter(frames))));
+                response
+                    .headers_mut()
+                    .insert("content-type", HeaderValue::from_static("application/grpc"));
+                for &(name, value) in &fields {
+                    response.headers_mut().append(name, value.parse().unwrap());
+                }
+                ready(Ok::<_, Infallible>(response))
+            });
+            assert_eq!(
+                capability_reply(channel, &pin, true)
+                    .await
+                    .map_err(|status| status.code()),
+                result,
+                "{fields:?}"
+            );
+        }
     }
 }

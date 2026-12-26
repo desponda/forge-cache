@@ -341,6 +341,41 @@ the file through the router and the companion at each original owner.
 Check [the limits and downgrade procedure](decisions/0028-large-action-files.md)
 before enabling large actions. None of these trials used independent hosts.
 
+## Shared fixed-roster large catalog
+
+Run the [shared large Bazel trial](../test/try-forge/large-team/README.md)
+on a disposable Debian or compatible ARM64 Linux guest. It requires Bazel
+7.6.1, etcd and etcdctl 3.7.5, a Rust compiler with edition 2024 support,
+and an ext4 test volume with at least 3 GiB free. Set `BAZEL`, `RUSTC`,
+`ETCD` and `ETCDCTL` to absolute paths for those versions. From the
+repository root, build the service and matching audit tool, then pass their
+absolute paths to the test:
+
+```sh
+cargo build --offline --locked --release --manifest-path native/service/Cargo.toml \
+  --bin forge-service --example quorum-audit
+TMPDIR=/path/to/disposable-ext4 bash test/try-forge/large-team/run.sh \
+  "$PWD/native/service/target/release/forge-service" "$BAZEL" "$RUSTC" \
+  "$ETCD" "$ETCDCTL" "$PWD/native/service/target/release/examples/quorum-audit"
+```
+
+The Debian ARM64 Linux trial passed with three live etcd voters, three large
+owners and two routers. A cold Bazel build uploaded a 128 MiB file and a
+31-byte companion through router A. Four later builds each recorded exactly
+one remote hit, zero local executions and matching output digests: one through
+router B, one through router A with owner port 19101 stopped, and one through
+each router after all three owner stores strictly reopened and both routers
+restarted against the same catalog. The voters were not restarted. The Rust
+audit checked the action closure, output receipts, complete inventories at
+one catalog cut, and zero repair debt.
+
+This was one VM with one ext4 volume on one physical host. The stopped-owner
+case tested reads after upload, not a degraded write. The trial did not test
+pool orchestration, direct replica readback, growth, owner replacement or
+volume changes. The shared-large profile remains fixed-roster; keep the
+original voter and owner volumes for strict reopen. This evidence does not
+establish independent-host availability.
+
 ### Check large action dependencies on their owners
 
 Run these focused checks in the same disposable Linux environment from

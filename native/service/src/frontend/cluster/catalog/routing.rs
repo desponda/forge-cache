@@ -2,8 +2,10 @@
 //! revision binds the accounting namespace for the life of the catalog.
 //! A router caches a validated append history, never catalog visibility.
 use super::{
-    super::{Frontend, connect_owner, live::Bridge},
-    Catalog, Cluster, Placement, rotation,
+    super::{Frontend, connect, connect_owner, live::Bridge},
+    Catalog, Cluster, Placement,
+    config::Config,
+    rotation,
     routes::Routes,
     wire::Entry,
 };
@@ -13,6 +15,31 @@ use std::{
     sync::{Arc, OnceLock},
 };
 use tonic::Status;
+
+impl Config {
+    /// Build the bootstrapped connections without issuing a raw standard pin
+    /// for a large owner. No owner identity is rediscovered on reopen.
+    pub(super) fn connect_members(&self) -> Result<Vec<[Frontend; 3]>, Box<dyn std::error::Error>> {
+        if !self.members.large {
+            return self.members.connect(&self.groups);
+        }
+        self.validate(0)?;
+        let mut peers = connect(self.groups.clone())?;
+        for (peer, id) in peers.iter_mut().flatten().zip(&self.members.ids) {
+            peer.replica = Some(profile_pin(id, true));
+        }
+        Ok(peers)
+    }
+}
+
+fn profile_pin(id: &[u8; 32], large: bool) -> hyper::header::HeaderValue {
+    let pin = incoming::member_header(id);
+    if large {
+        incoming::large_member_pin(&pin)
+    } else {
+        pin
+    }
+}
 
 pub(super) struct Epoch {
     pub(super) origin: i64,
@@ -159,9 +186,9 @@ impl Views {
         // Keep the connection and shared permits, replace the required
         // identity header. The old view still owns its original pins.
         let mut peers = base.shards.as_ref().clone();
-        if routes.has_replacements() {
+        if latest.large || routes.has_replacements() {
             for (peer, id) in peers.iter_mut().flatten().zip(&latest.ids) {
-                peer.replica = Some(incoming::member_header(id));
+                peer.replica = Some(profile_pin(id, latest.large));
             }
         }
         let mut placement = base.placement.clone();
@@ -184,7 +211,7 @@ impl Views {
                 let id = latest.ids[3 * peers.len() + slot];
                 members.push(Frontend {
                     owner: connect_owner(port).map_err(|_| invalid())?,
-                    replica: Some(incoming::member_header(&id)),
+                    replica: Some(profile_pin(&id, latest.large)),
                     ..base.shards[0][0].clone()
                 });
             }
@@ -338,6 +365,9 @@ impl Cluster {
         Ok((Cow::Owned(current), epoch.revision))
     }
 }
+
+#[cfg(test)]
+mod large_tests;
 
 #[cfg(test)]
 mod tests {

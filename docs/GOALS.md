@@ -27,6 +27,16 @@ the counting relay. A direct upload with three acknowledgements took
 about 1.2 seconds on tmpfs. Next measure device reads during concurrent
 lookups, downloads and repair on separate hosts.
 
+The [fixed-roster large team cache](LARGE_TEAM.md) passed ARM64 Linux
+loopback drills with real voters. A [six-owner RPC test](../native/service/tests/quorum_large.rs)
+verified one 128 MiB file and a 97-byte companion across independent
+routers and after strict reopen. The [owner loss](../native/service/tests/quorum_large_loss.rs)
+and [interrupted replay](../native/service/tests/quorum_large_replay.rs)
+drills checked durable repair debt and an explicit refusal followed by
+a verified retry through the second router. Pool restart, unsupported
+maintenance refusal and degraded owner reports passed separately. Real
+Bazel validation and online append remain open for this profile.
+
 The [Rust workspace trial](FIRST_BUILD.md#build-three-rust-tools) keeps
 one owner down for four builds and directly checks the repaired copies.
 The separate [deferred download test](VERIFICATION.md#deferred-bazel-downloads)

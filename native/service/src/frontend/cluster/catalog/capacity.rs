@@ -71,7 +71,7 @@ async fn display(file: &str, command: Command) -> Result<()> {
 }
 
 async fn observe(file: &str, command: Command) -> Result<Observation> {
-    let catalog = growth::open(file, Role::Operator).await.map_err(|error| {
+    let catalog = growth::open(file, Role::Inspect).await.map_err(|error| {
         command.diagnostic(
             error,
             "cannot open the catalog; check the bootstrap, ACK policy and voter identity",
@@ -87,7 +87,7 @@ async fn observe(file: &str, command: Command) -> Result<Observation> {
     let routes = &start.epoch.routes;
     let plan = health::plan(&routes.current, &base.groups, routes.next.as_ref())
         .map_err(|error| command.diagnostic(error, "invalid catalog owner placement"))?;
-    let mut readings = owner_capacity::probe_groups(&plan.ports, plan.ids)
+    let mut readings = owner_capacity::probe_groups(&plan.ports, plan.ids, plan.profile)
         .await
         .map_err(|error| {
             command.diagnostic(error, "could not collect pinned owner capacity samples")

@@ -93,6 +93,14 @@ and device I/O as separate observations. [Large repair measurement protocol](LAR
 Independent host and disk loss, power-loss recovery, sustained mixed load
 and authority-loss qualification remain open.
 
+The [fixed-roster large team profile](LARGE_TEAM.md) adds a shared voter
+quorum and two routers. Budget 256 MiB of scratch per worker, 512 MiB for a
+pair, plus owner staging and durable storage. Single-host tests exercise
+router reopen, interrupted replay and repair to the original volume.
+Qualify real builds under concurrent transfers and repair on independent
+hosts, and account for retries, refusals and pressure on the voter stores.
+Online append and permanent owner replacement remain unavailable.
+
 [Guest kernels on one machine](GUEST_DISKS.md) exercise separate page caches, block queues and network timeouts. They share a physical failure domain. Require independent hosts, durable metadata quorum, physical storage counters and sustained churn before drawing deployment conclusions.
 
 Forge Cache is a Linux content-addressed storage service for build infrastructure. Its target is sustained operation with at least one decimal petabyte of unique live payload across independent failure domains. This document defines release gates. The current implementation is **pre-production, single-host and restricted to trusted local use**.

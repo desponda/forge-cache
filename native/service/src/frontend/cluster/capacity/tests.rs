@@ -227,3 +227,70 @@ async fn capacity_rejects_wrong_large_reply_profile_even_with_exact_pin_and_payl
         }
     }
 }
+
+#[tokio::test]
+async fn wrong_profile_or_member_cannot_supply_large_capacity_headroom() {
+    use http_body_util::StreamBody;
+    use hyper::{
+        HeaderMap, Request as HttpRequest, Response as HttpResponse,
+        body::{Bytes, Frame},
+    };
+    use prost::Message;
+    use std::convert::Infallible;
+
+    let identity = [0x13; 32];
+    let raw = "13".repeat(32);
+    let typed = format!("large-v1.{raw}");
+    let wrong = format!("large-v1.{}", "14".repeat(32));
+    let pin = health::owner_pin(&identity, Profile::Large);
+    assert_eq!(pin.as_bytes(), typed.as_bytes());
+    let encoded = sample().encode_to_vec();
+    let mut message = vec![0];
+    message.extend(u32::try_from(encoded.len()).unwrap().to_be_bytes());
+    message.extend(encoded);
+    let message = Bytes::from(message);
+
+    for (answer, advertised, terminal, expected_status) in [
+        (None, false, false, "identity_mismatch"),
+        (Some(raw.as_str()), false, false, "identity_mismatch"),
+        (Some(wrong.as_str()), false, false, "identity_mismatch"),
+        (Some(typed.as_str()), true, false, "invalid_response"),
+        (Some(typed.as_str()), false, true, "invalid_response"),
+    ] {
+        let channel = tower::service_fn(|request: HttpRequest<Body>| {
+            let pins = request.headers().get_all(incoming::REPLICA);
+            assert_eq!(pins.iter().count(), 1);
+            assert_eq!(pins.iter().next().unwrap().as_bytes(), typed.as_bytes());
+            let markers = request.headers().get_all(LARGE_INVENTORY);
+            assert_eq!(markers.iter().count(), 1);
+            assert_eq!(markers.iter().next().unwrap(), "1");
+
+            let mut trailers = HeaderMap::new();
+            trailers.insert("grpc-status", HeaderValue::from_static("0"));
+            if terminal {
+                trailers.insert(incoming::LARGE_REPLICA, raw.parse().unwrap());
+            }
+            let frames = [
+                Ok::<_, Infallible>(Frame::data(message.clone())),
+                Ok(Frame::trailers(trailers)),
+            ];
+            let mut response =
+                HttpResponse::new(Body::new(StreamBody::new(tokio_stream::iter(frames))));
+            let headers = response.headers_mut();
+            headers.insert("content-type", HeaderValue::from_static("application/grpc"));
+            headers.insert(LARGE_INVENTORY, HeaderValue::from_static("1"));
+            if let Some(answer) = answer {
+                headers.insert(incoming::REPLICA, answer.parse().unwrap());
+            }
+            if advertised {
+                headers.insert(incoming::LARGE_REPLICA, raw.parse().unwrap());
+            }
+            std::future::ready(Ok::<_, Infallible>(response))
+        });
+        let reading = request_capacity(channel, &pin, Profile::Large).await;
+        assert_eq!(reading.as_ref().unwrap_err(), &expected_status);
+        let report = group(0, None, [Ok(sample()), reading, Ok(sample())]);
+        assert!(report["quota_headroom"].is_null());
+        assert!(report["owners"][1]["capacity"].is_null());
+    }
+}

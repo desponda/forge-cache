@@ -42,7 +42,7 @@ pub(crate) async fn capacity(config: &str) -> Result<(), Box<dyn Error>> {
     let ports = health::checked_ports(&members, &base)?;
     #[cfg(feature = "guest-lab")]
     crate::guest::validate(&ports)?;
-    let readings = probe_groups(&ports, &members.ids).await?;
+    let readings = probe_groups(&ports, &members.ids, health::owner_profile(members.large)).await?;
     drop(guard);
 
     let mut complete = true;
@@ -69,12 +69,13 @@ pub(crate) async fn capacity(config: &str) -> Result<(), Box<dyn Error>> {
 pub(super) async fn probe_groups(
     ports: &[Ports],
     identities: &[[u8; 32]],
+    profile: Profile,
 ) -> Result<Vec<[Reading; 3]>, Box<dyn Error>> {
     let deadline = Instant::now() + health::PROBE_LIMIT;
     let mut pending = JoinSet::new();
     for (&port, &identity) in ports.iter().flatten().zip(identities) {
         let endpoint = health::endpoint(Ipv4Addr::LOCALHOST, port)?;
-        pending.spawn(async move { (port, probe(endpoint, identity, deadline).await) });
+        pending.spawn(async move { (port, probe(endpoint, identity, profile, deadline).await) });
     }
     let mut readings = HashMap::with_capacity(identities.len());
     while let Some(joined) = pending.join_next().await {
@@ -87,15 +88,15 @@ pub(super) async fn probe_groups(
         .collect())
 }
 
-async fn probe(endpoint: Endpoint, identity: [u8; 32], deadline: Instant) -> Reading {
+async fn probe(
+    endpoint: Endpoint,
+    identity: [u8; 32],
+    profile: Profile,
+    deadline: Instant,
+) -> Reading {
     timeout_at(deadline, async {
         let channel = endpoint.connect().await.map_err(|_| "transport_error")?;
-        request_capacity(
-            channel,
-            &incoming::member_header(&identity),
-            Profile::Standard,
-        )
-        .await
+        request_capacity(channel, &health::owner_pin(&identity, profile), profile).await
     })
     .await
     .unwrap_or(Err("timeout"))
@@ -176,7 +177,8 @@ where
         .await
         .map_err(refusal)?;
     check_pin(reply.metadata(), &expected)?;
-    if !profile.accepts(reply.metadata()) {
+    if reply.metadata().contains_key(incoming::LARGE_REPLICA) || !profile.accepts(reply.metadata())
+    {
         return Err("invalid_response");
     }
     let mut input = completion::body(reply).map_err(|_| "invalid_response")?;
@@ -197,6 +199,7 @@ where
         .await
         .map_err(|_| "invalid_response")?;
     if trailers.contains_key(incoming::REPLICA)
+        || trailers.contains_key(incoming::LARGE_REPLICA)
         || trailers.contains_key(LARGE_INVENTORY)
         || !valid(&capacity)
     {

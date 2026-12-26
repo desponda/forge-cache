@@ -1,4 +1,4 @@
-use super::{Launch, Nonblocking, POLL, REAP, Result, STABLE};
+use super::{Launch, Nonblocking, POLL, REAP, Result, SPOOL_SETTING, STABLE};
 use rustix::{
     fs::{OFlags, fcntl_getfl, fcntl_setfl},
     process::{Pid, Signal, getpid, kill_process},
@@ -38,7 +38,8 @@ impl Worker {
         };
         #[cfg(not(feature = "guest-lab"))]
         let verb = "quorum-pool-worker";
-        let child = Command::new(&launch.executable)
+        let mut command = Command::new(&launch.executable);
+        command
             .process_group(0)
             .env_clear()
             .envs(launch.settings.env.iter().map(|(k, v)| (k, v)))
@@ -46,8 +47,16 @@ impl Worker {
             .arg(getpid().as_raw_nonzero().to_string())
             .arg(&launch.file)
             .arg(launch.addr.port().to_string())
-            .arg(launch.inode.to_string())
-            .arg(&launch.pin)
+            .arg(launch.inode.to_string());
+        if let Some(scratch) = &launch.scratch {
+            let (path, pin) = scratch.handoff(slot)?;
+            command
+                .env(SPOOL_SETTING, path)
+                .arg(format!("{}:{pin}", launch.pin));
+        } else {
+            command.arg(&launch.pin);
+        }
+        let child = command
             .stdin(Stdio::from(fd))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -113,6 +122,11 @@ impl Worker {
         };
         if end + 1 != self.line.len() {
             return Err(self.error("extra worker readiness bytes"));
+        }
+        if let Some(scratch) = &launch.scratch {
+            scratch
+                .handoff(self.slot)
+                .map_err(|error| self.error(error))?;
         }
         self.inventory = ready_line(
             std::str::from_utf8(&self.line[..end])?,

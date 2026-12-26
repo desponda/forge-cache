@@ -25,10 +25,10 @@ fn publication_error(error: Status) -> Status {
 
 impl Cluster {
     pub(in crate::frontend::cluster) fn action_output_profile(&self) -> OutputProfile {
-        if self.spool.is_some() && matches!(&self.actions, Authority::Local(_)) {
-            OutputProfile::Large
-        } else {
-            OutputProfile::Standard
+        match &self.actions {
+            Authority::Quorum(catalog, _) => catalog.action_profile(),
+            Authority::Local(_) if self.spool.is_some() => OutputProfile::Large,
+            _ => OutputProfile::Standard,
         }
     }
 
@@ -38,6 +38,13 @@ impl Cluster {
         publish: bool,
     ) -> Result<(i64, Closure, Option<Arc<ReplacementWrite>>), Status> {
         let profile = self.action_output_profile();
+        if let Some(catalog) = self.catalog()
+            && (catalog.large() != self.spool.is_some() || (catalog.large() && self.local_verify))
+        {
+            return Err(Status::failed_precondition(
+                "catalog action verification profile mismatch",
+            ));
+        }
         let deadline = match profile {
             OutputProfile::Large => Some(Instant::now() + crate::frontend::OWNER_TIMEOUT),
             OutputProfile::Standard if !result.output_directories.is_empty() => {
@@ -175,6 +182,14 @@ impl Cluster {
         } else {
             verify.await?;
         }
+        if !publish
+            && profile == OutputProfile::Large
+            && let Some(catalog) = self.catalog()
+        {
+            // The owner proof may be significantly later than the receipt
+            // reads. Recheck the authenticated CONFIG before returning it.
+            catalog.confirm_action_epoch(revision).await?;
+        }
         Ok((revision, outputs, replacement))
     }
 }
@@ -191,10 +206,16 @@ impl ActionCache for Cluster {
         let r = request.into_inner();
         scope(&r.instance_name, r.digest_function, 0)?;
         let (key, size) = action_key(r.action_digest.as_ref())?;
-        let bytes = if let Some(catalog) = self.catalog() {
-            catalog.action(key, size).await?
+        let (bytes, action_epoch) = if let Some(catalog) = self.catalog() {
+            if catalog.large() {
+                let (bytes, revision) = catalog.action_at(key, size).await?;
+                (bytes, Some(revision))
+            } else {
+                (catalog.action(key, size).await?, None)
+            }
         } else {
-            self.local_actions()?
+            let bytes = self
+                .local_actions()?
                 .run(move |store| {
                     store
                         .read()
@@ -204,10 +225,14 @@ impl ActionCache for Cluster {
                         .ok_or_else(|| Status::not_found("missing action"))
                 })
                 .await?
-                .into_inner()
+                .into_inner();
+            (bytes, None)
         };
         let stored = Stored::decode(&bytes)?;
-        let (_, verified, _) = self.verify_outputs(&stored.result, false).await?;
+        let (revision, verified, _) = self.verify_outputs(&stored.result, false).await?;
+        if action_epoch.is_some_and(|epoch| epoch != revision) {
+            return Err(Status::aborted("placement changed during action lookup"));
+        }
         verified.check(stored.edges.as_deref())?;
         Ok(Response::new(stored.result))
     }

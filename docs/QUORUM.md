@@ -10,7 +10,16 @@ expose the experimental catalog or issue writes directly to its members.
 For a persistent local installation, follow the [team service kit](TEAM_CACHE.md).
 The kit configures [a supervised pair of routers](QUORUM_POOL.md) and
 bounded RAM per worker. Use the manual instructions below for separately
-managed routers.
+managed standard routers.
+
+For files above 16 MiB, see the [fixed-roster large team profile](LARGE_TEAM.md).
+It requires a fresh catalog, two acknowledgements, one or two dedicated
+owner triples and private scratch per router. It supports ByteStream
+objects up to 128 MiB and action closures up to 192 MiB. Large action
+publication requires three verified copies per dependency. Online append,
+owner replacement, reclaim, turnover and sweep are unavailable for this
+profile. The placement and maintenance instructions below apply to standard
+owners.
 
 ## Choose one authority
 
@@ -115,6 +124,10 @@ only in the disposable fixture. The [pool recovery checks](VERIFICATION.md#share
 use the actual listener. Qualify host failover separately.
 
 ## Publication and limits
+
+The limits and acknowledgement exceptions below describe the standard
+profile. See [large team boundaries](LARGE_TEAM.md#boundaries) for sealed
+transfers and recovery on dedicated large owners.
 
 * A nonempty object becomes visible when the router commits a receipt for
   the exact digest and size after all required owner acknowledgements.
@@ -225,9 +238,9 @@ before choosing whether to write again.
    says nothing about the bytes on any particular owner. If the command
    fails, preserve the error and restore access to a pinned voter majority
    before interpreting the count.
-2. If the original volume is lost, use the [replacement guide](QUORUM_REPLACE.md)
-   for an active two-copy catalog. Check the generation and remaining
-   slots with [the capacity report](QUORUM_CAPACITY.md). The new pin is
+2. If the original volume is lost, a standard active two-copy catalog
+   can use the [replacement guide](QUORUM_REPLACE.md). Check the generation
+   and remaining slots with [the capacity report](QUORUM_CAPACITY.md). The new pin is
    authoritative from the selection transaction on. For a temporarily
    unavailable owner, restore the same pin on its original volume and port with
    `FORGE_REQUIRE_EXISTING_STORE=1`. Keep a matching two-copy router

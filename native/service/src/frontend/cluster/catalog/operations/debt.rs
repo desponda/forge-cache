@@ -1,15 +1,42 @@
 //! Two-copy admission uses one conditional transaction for immutable
 //! receipts, mutable repair tickets, quota and the queue length. Retirements
 //! delete only the same revision that was read before verification.
-use super::{super::routing::Epoch, *};
-use crate::frontend::cluster::members::Members;
-use forge_service::store::OBJECT_LIMIT;
+use super::{
+    super::{client::valid_debt_size, routing::Epoch},
+    *,
+};
+use crate::{
+    frontend::cluster::members::Members,
+    incoming::{large_member_pin, member_header},
+};
 use hyper::header::HeaderValue;
 
 const PAIRS: usize = (LIMIT - 4) / 2;
 
 fn carries_debt(epoch: &Epoch) -> bool {
     epoch.routes.has_replacements() || epoch.routes.serial() != 0
+}
+
+fn matches_admitted_pins(current: &Members, admitted: &[HeaderValue]) -> bool {
+    current
+        .ids
+        .iter()
+        .map(|id| {
+            let identity = member_header(id);
+            if current.large {
+                large_member_pin(&identity)
+            } else {
+                identity
+            }
+        })
+        .eq(admitted.iter().cloned())
+}
+
+fn require_admitted_revision(epoch: &Epoch, admitted: Option<i64>) -> Result<(), Status> {
+    if admitted.is_some_and(|revision| epoch.revision != revision) {
+        return Err(Status::aborted("degraded publication lost CONFIG revision"));
+    }
+    Ok(())
 }
 
 fn counter(snapshot: &Snapshot) -> Result<(&Entry, u64), Status> {
@@ -50,7 +77,7 @@ impl Catalog {
         groups: usize,
         items: &[Blob],
     ) -> Result<(), Status> {
-        self.enqueue_repairs_matching(0, items, |current| current.ids.len() / 3 == groups)
+        self.enqueue_repairs_matching(0, None, items, |current| current.ids.len() / 3 == groups)
             .await
     }
 
@@ -64,11 +91,22 @@ impl Catalog {
         serial: u64,
         items: &[Blob],
     ) -> Result<(), Status> {
-        self.enqueue_repairs_matching(serial, items, |current| {
-            admitted
-                .iter()
-                .cloned()
-                .eq(current.ids.iter().map(crate::incoming::member_header))
+        self.enqueue_repairs_matching(serial, None, items, |current| {
+            matches_admitted_pins(current, admitted)
+        })
+        .await
+    }
+
+    /// Require the exact CONFIG revision that admitted both owner proofs.
+    pub(in crate::frontend::cluster) async fn enqueue_repairs_from_at(
+        &self,
+        admitted: &[HeaderValue],
+        serial: u64,
+        revision: i64,
+        items: &[Blob],
+    ) -> Result<(), Status> {
+        self.enqueue_repairs_matching(serial, Some(revision), items, |current| {
+            matches_admitted_pins(current, admitted)
         })
         .await
     }
@@ -76,16 +114,22 @@ impl Catalog {
     async fn enqueue_repairs_matching(
         &self,
         serial: u64,
+        revision: Option<i64>,
         items: &[Blob],
         matches: impl Fn(&Members) -> bool,
     ) -> Result<(), Status> {
         if !self.base.two_copy || items.len() > crate::ITEMS {
             return Err(Status::failed_precondition("degraded publication disabled"));
         }
-        for page in distinct(items).chunks(PAIRS) {
+        let items = distinct(items);
+        if revision.is_some() && items.is_empty() {
+            let snapshot = self.snapshot(&[]).await?;
+            require_admitted_revision(&snapshot.epoch, revision)?;
+        }
+        for page in items.chunks(PAIRS) {
             let mut keys = vec![record::DEBT_COUNT.to_vec()];
             for &(key, size) in page {
-                if !(1..=OBJECT_LIMIT as u64).contains(&size) {
+                if !valid_debt_size(size, self.large()) {
                     return Err(invalid());
                 }
                 keys.extend([record::object_key(key, size), record::ticket(key, size)]);
@@ -93,6 +137,9 @@ impl Catalog {
             let mut page_read = publication::PageRead::new(self, &keys);
             for attempt in 0..RETRIES {
                 let snapshot = page_read.snapshot().await?;
+                // commit compares this same CONFIG revision. A definite
+                // compare failure may refresh accounting at that revision.
+                require_admitted_revision(&snapshot.epoch, revision)?;
                 let routes = &snapshot.epoch.routes;
                 snapshot.writable(page)?;
                 if routes.serial() != serial {
@@ -102,7 +149,7 @@ impl Catalog {
                     return Err(Status::aborted("degraded publication lost placement"));
                 }
                 let (_, count) = counter(&snapshot)?;
-                let carried = carries_debt(&snapshot.epoch);
+                let verify_pair = self.large() || carries_debt(&snapshot.epoch);
                 let mut writes = Vec::with_capacity(keys.len());
                 let mut new_receipts = 0;
                 let mut new_tickets = 0;
@@ -111,7 +158,7 @@ impl Catalog {
                     let ticket = &snapshot.rows[i + 1];
                     match receipt {
                         Some(row) => {
-                            if !carried || ticket.is_none() {
+                            if !verify_pair || ticket.is_none() {
                                 self.authenticate_receipt(row)?;
                             }
                         }
@@ -130,7 +177,7 @@ impl Catalog {
                     let k = &keys[i + 1];
                     if let Some(row) = ticket {
                         self.authenticate_ticket(&snapshot.epoch, row)?;
-                        if carried {
+                        if verify_pair {
                             self.carried_receipt(row, receipt.as_ref())?;
                         }
                     } else {
@@ -224,7 +271,7 @@ impl Catalog {
         if rows.is_empty() {
             return Ok(None);
         }
-        let carried = carries_debt(&s.epoch);
+        let verify_pair = self.large() || carries_debt(&s.epoch);
         let mut keys = Vec::new();
         let mut tickets = std::collections::BTreeMap::new();
         for row in &rows {
@@ -234,16 +281,16 @@ impl Catalog {
                 .ok_or_else(invalid)?;
             let (k, n) = raw.split_first_chunk::<32>().ok_or_else(invalid)?;
             let size = u64::from_be_bytes(n.try_into().map_err(|_| invalid())?);
-            if !(1..=OBJECT_LIMIT as u64).contains(&size) {
+            if !valid_debt_size(size, self.large()) {
                 return Err(invalid());
             }
             self.authenticate_ticket(&s.epoch, row)?;
-            if carried {
+            if verify_pair {
                 keys.push(record::object_key(*k, size));
             }
             tickets.insert((*k, size), row.revision);
         }
-        if carried {
+        if verify_pair {
             let receipts = self.snapshot(&keys).await?;
             if receipts.epoch.revision != revision {
                 return Err(Status::aborted("repair placement changed"));
@@ -288,7 +335,7 @@ impl Catalog {
         if epoch.revision != revision || epoch.routes.next.is_some() {
             return Err(Status::aborted("repair placement changed"));
         }
-        let verify_receipts = carries_debt(&epoch);
+        let verify_receipts = self.large() || carries_debt(&epoch);
         let page_limit = if verify_receipts { PAIRS } else { LIMIT - 4 };
         let mut retired = Vec::with_capacity(items.len());
         for page in items.chunks(page_limit) {
@@ -337,11 +384,14 @@ impl Catalog {
                 ));
                 if self
                     .client
-                    .transact(Txn {
-                        failure: Vec::new(),
-                        conditions,
-                        ops,
-                    })
+                    .retire_tickets(
+                        Txn {
+                            failure: Vec::new(),
+                            conditions,
+                            ops,
+                        },
+                        self.large(),
+                    )
                     .await?
                     .is_some()
                 {
@@ -357,3 +407,7 @@ impl Catalog {
         Ok(retired)
     }
 }
+
+#[cfg(test)]
+#[path = "debt/large_tests.rs"]
+mod large_tests;
