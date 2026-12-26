@@ -212,7 +212,9 @@ const USAGE: &str = "usage: verify-load FORGE_SERVICE [--quick] [--isolated-loop
 \
                      verify-load FORGE_SERVICE --shared ETCD ETCDCTL --isolated-loopback [--quick]
 \
-                     verify-load FORGE_SERVICE --large BYTES [--quick] [--isolated-loopback | --no-tcp-proxy] [--parallel-owners]";
+                     verify-load FORGE_SERVICE --large BYTES [--quick] [--isolated-loopback | --no-tcp-proxy] [--parallel-owners]
+\
+                     verify-load FORGE_SERVICE --shared-large BYTES ETCD ETCDCTL --isolated-loopback [--quick]";
 
 struct Arguments {
     binary: OsString,
@@ -220,6 +222,7 @@ struct Arguments {
     loopback: bool,
     large_controls: large::Controls,
     shared_tools: Option<[OsString; 2]>,
+    shared_large: Option<(usize, [OsString; 2])>,
     large_size: Option<usize>,
 }
 
@@ -228,6 +231,7 @@ fn parse_arguments(mut args: impl Iterator<Item = OsString>) -> Result<Arguments
     let (mut quick, mut loopback) = (false, false);
     let mut large_controls = large::Controls::default();
     let mut shared_tools = None;
+    let mut shared_large = None;
     let mut large_size = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -242,11 +246,26 @@ fn parse_arguments(mut args: impl Iterator<Item = OsString>) -> Result<Arguments
             Some("--large") if large_size.is_none() => {
                 large_size = Some(large::size(&args.next().ok_or(USAGE)?)?);
             }
+            Some("--shared-large") if shared_large.is_none() => {
+                shared_large = Some((
+                    large::size(&args.next().ok_or(USAGE)?)?,
+                    [args.next().ok_or(USAGE)?, args.next().ok_or(USAGE)?],
+                ));
+            }
             Some("--shared") if shared_tools.is_none() => {
                 shared_tools = Some([args.next().ok_or(USAGE)?, args.next().ok_or(USAGE)?]);
             }
             _ => return Err(USAGE.into()),
         }
+    }
+    if shared_large.is_some()
+        && (!loopback
+            || large_size.is_some()
+            || shared_tools.is_some()
+            || large_controls.no_tcp_proxy
+            || large_controls.parallel_owners)
+    {
+        return Err(USAGE.into());
     }
     if large_controls.no_tcp_proxy && (large_size.is_none() || loopback || shared_tools.is_some()) {
         return Err(
@@ -262,6 +281,7 @@ fn parse_arguments(mut args: impl Iterator<Item = OsString>) -> Result<Arguments
         loopback,
         large_controls,
         shared_tools,
+        shared_large,
         large_size,
     })
 }
@@ -274,6 +294,7 @@ async fn main() -> Result<()> {
         loopback,
         large_controls,
         shared_tools,
+        shared_large,
         large_size,
     } = parse_arguments(env::args_os().skip(1))?;
     if !cfg!(target_os = "linux") {
@@ -287,6 +308,14 @@ async fn main() -> Result<()> {
         return Err("shared verify-load requires an isolated loopback-only namespace".into());
     }
     let run = async {
+        if let Some((bytes, [etcd, etcdctl])) = shared_large {
+            let tools = shared::Tools::new(etcd, etcdctl)?;
+            return timeout(
+                shared::large_trial::LIMIT,
+                shared::large_trial::run(&binary, &tools, bytes, quick),
+            )
+            .await?;
+        }
         match (shared_tools, large_size) {
             (Some(_), Some(_)) => Err(USAGE.into()),
             (Some([etcd, etcdctl]), None) => {
@@ -356,6 +385,30 @@ mod tests {
         assert!(combined.large_controls.no_tcp_proxy && combined.large_controls.parallel_owners);
         assert_eq!(combined.large_size, Some(134_217_728));
         assert!(combined.quick);
+    }
+
+    #[test]
+    fn shared_large_requires_its_own_loopback_mode_and_full_size() {
+        let args = ["--shared-large", "16777217", "etcd", "etcdctl"];
+        assert!(parse(&args).is_err());
+        let mut valid = args.to_vec();
+        valid.extend(["--isolated-loopback", "--quick"]);
+        let mode = parse(&valid).unwrap();
+        assert_eq!(mode.shared_large.unwrap().0, 16_777_217);
+        assert!(mode.quick && mode.loopback);
+        for extra in [
+            &["--large", "16777217"][..],
+            &["--shared", "etcd", "etcdctl"],
+            &["--parallel-owners"],
+            &["--no-tcp-proxy"],
+            &args,
+        ] {
+            let mut both = valid.clone();
+            both.extend(extra);
+            assert!(parse(&both).is_err());
+        }
+        valid[1] = "16777216";
+        assert!(parse(&valid).is_err());
     }
 
     #[test]

@@ -87,6 +87,52 @@ impl Action {
     }
 }
 
+pub(super) fn require_ok(trailers: Option<&tonic::metadata::MetadataMap>) -> Result<()> {
+    let trailers = trailers.ok_or("missing gRPC terminal status")?;
+    let statuses = trailers.get_all("grpc-status");
+    let mut values = statuses.iter();
+    if values.next().map(|v| v.as_encoded_bytes()) != Some(b"0".as_slice())
+        || values.next().is_some()
+    {
+        return Err("invalid gRPC terminal status".into());
+    }
+    Ok(())
+}
+
+impl Action {
+    pub(super) fn digest(&self) -> &Digest {
+        &self.key
+    }
+
+    pub(super) async fn lookup_strict(&self, channel: Channel, limit: Duration) -> Result<()> {
+        let mut client = tonic::client::Grpc::new(channel).max_decoding_message_size(4096);
+        let message = GetActionResultRequest {
+            action_digest: Some(self.key.clone()),
+            ..Default::default()
+        };
+        timeout(limit, async {
+            client.ready().await?;
+            let mut body: tonic::Streaming<ActionResult> = client
+                .server_streaming(
+                    request_with_timeout(message, limit),
+                    tonic::codegen::http::uri::PathAndQuery::from_static(
+                        "/build.bazel.remote.execution.v2.ActionCache/GetActionResult",
+                    ),
+                    tonic_prost::ProstCodec::default(),
+                )
+                .await?
+                .into_inner();
+            if body.message().await?.as_ref() != Some(&self.result)
+                || body.message().await?.is_some()
+            {
+                return Err("expected exactly one matching ActionResult".into());
+            }
+            require_ok(body.trailers().await?.as_ref())
+        })
+        .await?
+    }
+}
+
 pub async fn connect(address: SocketAddrV4) -> Result<Client> {
     assert!(address.ip().is_loopback());
     let endpoint = Endpoint::from_shared(format!("http://{address}"))?.connect_timeout(TIMEOUT);
@@ -297,6 +343,19 @@ pub async fn publish_dependencies(address: SocketAddrV4, blobs: &[Blob; 2]) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_completion_needs_one_success_trailer() {
+        let mut trailers = tonic::metadata::MetadataMap::new();
+        assert!(require_ok(None).is_err());
+        assert!(require_ok(Some(&trailers)).is_err());
+        trailers.insert("grpc-status", "14".parse().unwrap());
+        assert!(require_ok(Some(&trailers)).is_err());
+        trailers.insert("grpc-status", "0".parse().unwrap());
+        assert!(require_ok(Some(&trailers)).is_ok());
+        trailers.append("grpc-status", "0".parse().unwrap());
+        assert!(require_ok(Some(&trailers)).is_err());
+    }
 
     #[test]
     fn fixture_has_two_distinct_dependencies_and_distinct_action_keys() {
