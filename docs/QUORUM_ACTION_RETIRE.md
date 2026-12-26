@@ -21,10 +21,15 @@ The command checks the exact action revision, the pinned CONFIG value and
 revision, and the usage revision in one transaction. It removes the action
 and debits its count and bytes together. On confirmed success it prints
 `retired action revision=REVISION`. Blob receipts, owner data and repair
-obligations remain intact. There is no scheduled or pressure-triggered removal.
+obligations remain intact, including during a v3 receipt mark. If the
+retired action referenced a marked receipt, follow the
+[turnover checks](QUORUM_TURNOVER.md#mark-then-retire-or-cancel) at the
+current CONFIG revision. Receipt retirement still needs a fresh scan
+of all stored actions. Action retirement runs only on operator request.
 
 A fresh lookup returns a cache miss after retirement until a publisher writes
-a new result. A lookup that captured the prior result may still complete. An
+a new result. A lookup that captured the prior result may still complete.
+A previously returned result carries no lease on later CAS reads. An
 update that wins the compare prevents removal of its newer revision, and an
 update that publishes after retirement can recreate the action. Delete
 conflicts return an error. Re-read inventory and reconsider the new action
@@ -42,10 +47,11 @@ For a catalog with more rows, follow `next_cursor` until the intended row is
 visible; a visible row from a historical continuation can already be stale.
 
 Run `quorum-capacity` immediately before retirement and require a complete,
-healthy sample for the active placement. Do not run this drill during builds,
-publishes, or growth. Then issue one `quorum-retire-action` with the exact row
-values. On confirmed success, take a new capacity sample and a new actions
-inventory starting with `-`. In a quiescent catalog, require action count to
+healthy sample for the active placement. Keep builds, publishes, growth
+and turnover out of this accounting drill. Then issue one
+`quorum-retire-action` with the exact row values. On confirmed success,
+take a new capacity sample and restart actions inventory from `-`.
+In a quiescent catalog, require action count to
 decrease by one, `action_bytes.used` to decrease by exactly that row's
 `charged_bytes`, and `receipts.used` to remain unchanged. Use a complete fresh
 actions scan to confirm the selected `(sha256, size)` is absent. CAS quota is

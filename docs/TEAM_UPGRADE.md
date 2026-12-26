@@ -19,8 +19,9 @@ gate. See the [production gates](PRODUCTION.md) for wider qualification.
 | --- | --- |
 | Same-build worker restart | A surviving ready worker can keep accepting new connections. RPCs on an exiting worker can fail, and the pool does not replay mutations. The readiness handoff described below requires the supervisor change. |
 | Stop, exchange bundle, and strictly reopen | Use a planned outage and keep the existing volumes, pins and bootstrap. Verify the exact old and new artifacts on disposable data before relying on the procedure. |
-| Roll back before the first owner replacement | The original and v1 routes are readable by all four revisions below. An executable rollback also requires that the older build can strictly reopen and verify the current data, including writes made by the newer build. The A/B trial exercised only the original route. |
-| Roll back after the first owner replacement | Only use a qualified build that understands `forge-catalog-routes-v2` and data written by the current build. The original bootstrap file stays unchanged. Finishing the rebuild or appending a group preserves v2 history. |
+| Roll back with the original route or v1 | All four historical revisions below can read these routes. An executable rollback also requires that the older build can strictly reopen and verify the current data, including writes made by the newer build. The A/B trial exercised only the original route. |
+| Roll back with v2 and turnover disabled | Only use a qualified build that understands `forge-catalog-routes-v2` and data written by the current build. Finishing a rebuild or appending a group preserves replacement history. |
+| Recover after turnover activation | Keep a v3-capable build. None of the four historical revisions below reads v3. A v3-to-v3 executable rollback needs separate qualification. |
 | Mixed-build worker rolling change | Experimental. The A/B trial used exact non-guest-lab ARM64 Linux artifacts and the original route. The installer provides no per-worker executable selector. Qualify v1 routes, other build pairs and the guest-lab profile separately. |
 | Voter binary change, format change or snapshot restore | Separate qualification. Keep voters at 3.7.5 and other storage format options unchanged for this procedure. |
 
@@ -32,12 +33,20 @@ gate. See the [production gates](PRODUCTION.md) for wider qualification.
 | `21ffad8c47fd17d50b0c27dcab3d6deeff13ff3c` | Yes | Same supervisor implementation as `35c2681a`, with B's route codec |
 
 The first successful CONFIG transaction from `quorum-replace` selects
-a new pin and writes v2 before any copy worker completes. A failed or
-timed-out command can still cross this boundary. A and `35c2681a` cannot
-decode v2 on cold startup or when a request refreshes the route. The
-bootstrap is still the original file and a successful TCP connection
-only shows that a listener exists. Install compatible binaries for all
-serving workers and operator tools before that transaction.
+a new pin before any copy worker completes. With turnover disabled,
+this writes v2. With turnover enabled, replacement history stays
+inside v3. A failed or timed-out command can still cross the format
+boundary. A and `35c2681a` cannot decode v2 on cold startup or when a
+request refreshes the route. The bootstrap is still the original file
+and a successful TCP connection only shows that a listener exists.
+Install compatible binaries for every serving worker and operator tool
+before changing the route.
+
+[Receipt turnover](QUORUM_TURNOVER.md#before-enabling) writes
+`forge-catalog-routes-v3` at enable, even on an original placement.
+Use matching compatible binaries on every role and drain all older
+Forge roles and tools before enabling. The bootstrap file stays
+unchanged. Cancelling a mark or finishing retirement preserves v3.
 
 During replacement on `35c2681a`, the supervisor checks for a waiting
 readiness announcement from the replacement even if its sibling has
@@ -124,6 +133,8 @@ Save the status and capacity reports, original bootstrap hash, ordered
 owner ports and pins, voter identities, and a verified ledger of known
 CAS and action results. Keep an independently verified, consistent recovery
 backup. Budget additional space for the backup and both build artifacts.
+Confirm both bundles understand the current CONFIG and stored data
+before exchanging files. After turnover activation that requires v3.
 
 With cached dependencies, build B ahead of the outage. Record the toolchain,
 source revisions and SHA-256 of both binaries, the wrappers and unit files.
@@ -261,13 +272,18 @@ Before stopping the installed build for rollback, read authoritative
 `quorum-status` and `quorum-capacity` using that build with
 `FORGE_MIRROR_ACKS=2`. Require matching generation and CONFIG revision,
 active placement, expected pins, zero repair debt and an accounted-for
-ledger. For a return to A or `35c2681a` from a replacement-aware build,
-require `replacement_history.used` to be `"0"` in that build's capacity
-JSON. Also confirm the older executable supports every other format it
-will encounter. If no valid observation is available, keep a
-replacement-aware build to recover the original metadata majority before
-choosing the executable. Positive replacement history rules out both
-pre-v2 builds even when state is back to `active`. Follow
+ledger. A positive `receipt_serial` in status means v3, including when
+`marked_receipts` is empty. Stop this rollback procedure on v3 and
+keep the compatible bundle and current state. A failed or timed-out
+enable may already have crossed that boundary. A pre-turnover cut
+requires the separate [whole-team restore procedure](TEAM_RESTORE.md)
+and its own acknowledgement ledger.
+
+For a return to A or `35c2681a`, require `replacement_history.used` to
+be `"0"` in the current build's capacity JSON. Confirm the target
+executable supports every format it will encounter. Without a valid
+observation, retain the compatible build and recover the original
+metadata majority before choosing the executable. Follow
 [lost-volume recovery](QUORUM_REPLACE.md) for an interrupted rebuild.
 
 When A is eligible, quiesce and resolve writes, run `"$B/team-cache" stop`,

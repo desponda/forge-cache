@@ -23,7 +23,7 @@ started scans can have different revisions.
 | --- | --- |
 | `schema` | `forge-quorum-inventory-v1` |
 | `revision` | Historical etcd revision selected by the first linearizable read |
-| `placement_revision` | CONFIG modification revision that fences the scan |
+| `placement_revision` | CONFIG modification revision that fences the scan, including v3 receipt lifecycle updates |
 | `generation` | Committed placement generation |
 | `kind`, `entries` | Collection and its rows, ordered by raw digest then size |
 | `remaining`, `next_cursor` | Rows left after this page and opaque continuation or null |
@@ -50,6 +50,12 @@ metadata. It does not read the physical replicas or re-expand Tree blobs. A
 complete inventory can inform a reclamation review. Use a separate replica
 and dependency audit before any mutation.
 
+For v3 [receipt turnover](QUORUM_TURNOVER.md#enable-and-select-a-batch), a
+receipt's `mod_revision` equals its creation revision. A later reupload
+can create the same digest and size with a new row revision. The
+read-only candidates report can suggest unreferenced receipts, while
+mark and retire still check the exact cohort and current state.
+
 For a conditional retirement with `quorum-retire-action`, pass the selected
 action row's `sha256`, `size`, and `mod_revision` as the hash, size, and
 revision arguments. An inventory continuation can still show the old
@@ -64,13 +70,15 @@ check](TEAM_ACCEPTANCE.md#optional-retirement-of-one-action).
 
 ## Failure handling
 
-Success is exit 0 with one JSON object. Invalid cursors, a changed placement,
+Success is exit 0 with one JSON object. Invalid cursors, a changed CONFIG,
 unavailable metadata, corrupt rows or a compacted revision cause exit 1
-without a page. Restart from `-` after a placement change or compaction.
-Ordinary new writes and action replacements leave an unchanged placement's
-scan on its original cut. A cursor is specific to the pinned catalog,
-collection and cut. It carries a checksum for accidental damage. Treat it
-as a continuation within the trusted operator workflow.
+without a page. Restart from `-` after a CONFIG change or compaction.
+On v3 that includes a turnover fence even if generation and placement
+stay the same. Ordinary publishes and action replacements leave the
+scan on its original cut while CONFIG is unchanged. A cursor is
+specific to the pinned catalog, collection and cut. It carries a checksum
+for accidental damage. Treat it as a continuation within the trusted
+operator workflow.
 
 One invocation returns at most 32 KiB of JSON. Receipt reads use one bounded
 range. Action reads use one sealed value per range, stopping after the

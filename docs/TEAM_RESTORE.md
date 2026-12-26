@@ -24,8 +24,11 @@ complete voter directories, three or six standard owners, and any
 [per-owner reuse markers](TEAM_CACHE.md#enable-gap-reuse-on-one-stopped-owner).
 It includes the empty extra claim directory for six owners. Preserve
 the matching executables and user units separately. A team with an
-append needs its extra target at reopen. A team after member replacement
-needs a [compatible reader](TEAM_UPGRADE.md#compatibility-and-support).
+append needs its extra target at reopen. Use
+[compatible binaries](TEAM_UPGRADE.md#compatibility-and-support) for
+the saved CONFIG format. After [turnover activation](QUORUM_TURNOVER.md#before-enabling),
+record `receipt_serial` and the exact `marked_receipts` in the external
+status record. Only v3-capable roles and tools can reopen that cut.
 Keep retired disks outside this tree.
 
 ## Capture a stopped cut
@@ -90,7 +93,11 @@ Before accepting clients, start the backend and any required extra
 target with the pool still stopped. Compare the original voter identities,
 ordered pins, generation, route, receipt set, actions and outstanding
 repairs against the external observation. A new global read revision
-can be higher. Restart inventory scans from `-`. Start the pool, require
+can be higher. On v3 also require the saved receipt serial and marked
+set. If a mark is present, follow the turnover procedure before resuming
+its retirement or cancelling it. A restored earlier cut may contain
+receipts retired later. Treat the saved cut as the recovery point.
+Restart inventory scans from `-`. Start the pool, require
 current readiness, wait for repairs to drain and verify direct replica
 bytes as well as known actions from a clean Bazel output base. Follow
 the [installed acceptance checks](TEAM_ACCEPTANCE.md) before opening
@@ -118,10 +125,11 @@ If an expected identifier was already recorded, verify against that
 identifier and retain the source. Otherwise capture again to a new
 path. A failed command by itself never establishes a recovery point.
 
-A byte-for-byte copy can preserve pre-existing damage. It needs a strict
-reopen and application checks. This procedure leaves online snapshots,
+A byte-for-byte copy can preserve pre-existing damage. Its digest
+identifies the bytes. Strict reopen and application checks establish
+compatibility and the expected catalog state. Online snapshots,
 independent physical media failure, power-loss testing and automatic
-freshness protection open.
+freshness protection remain open.
 
 ## Installed rehearsal
 
