@@ -92,6 +92,29 @@ write for segment admission. Deduplication reduces segment writes and
 scratch replay. These counts describe file operations. Page cache,
 filesystem overhead and the device determine physical I/O.
 
+### Exact repeats
+
+On an append-only large owner, a ByteStream write above 16 MiB through
+128 MiB can skip scratch when the local index already contains the
+digest at that length. A nonblocking lookup chooses the path. A miss
+or busy store uses normal staging. The repeat occupies one of the same
+two slots through stream verification and the final store check. It adds
+no pending scratch charge. Keep capacity for two simultaneous misses.
+Buffered uploads, classic owners and router behavior are unchanged.
+
+The owner still
+checks every frame, the declared length, finish and clean EOF, and
+computes the full object digest and canonical CDC description from the
+incoming bytes. Under the normal write guard, it compares the resulting
+manifest with current state, freshly verifies the stored chunks, and
+checks the segment tail. Any mismatch or failed check is an error. It
+does not fall back to scratch after stream intake. A successful proof
+does not create a scratch file or append payload bytes. The complete
+request still crosses the connection and is hashed and chunked. Skipping
+scratch can reduce guest disk operations when the filesystem writes dirty pages
+before the upload completes. See the [paired trials](REPEAT_UPLOAD_COST.md)
+for the effect of writeback timing.
+
 The 256 MiB scratch allowance is file space. Upload payload memory uses
 message and chunk buffers plus the bounded append group. Plans also
 retain per-chunk metadata, and filesystem cache and index memory count

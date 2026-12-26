@@ -2,6 +2,11 @@
 
 `streamed-owner-cost` runs one direct owner at a time on IPv4 loopback. It uses a fresh private store for every case and enables the dedicated large-owner profile. The supplied executable must be a trusted local Forge build. The example never opens an existing user volume. Use `TMPDIR` to select a filesystem that supports anonymous scratch files, and allow room for the segment, scratch, index, and filesystem overhead. A 128 MiB case can keep 128 MiB of committed segment bytes and another 128 MiB of scratch bytes live at once.
 
+[Exact repeats](LARGE_OBJECTS.md#exact-repeats) can now skip scratch. See
+[repeat upload costs](REPEAT_UPLOAD_COST.md) for the matched short trials
+and the separate paused writeback experiment. The results below describe
+the historical versions named in each section.
+
 On Linux, build the exact service and driver to measure from the same checkout.
 
 ```sh

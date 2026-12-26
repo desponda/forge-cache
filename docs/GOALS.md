@@ -8,6 +8,20 @@ Use the [release candidate roadmap](ROADMAP.md) for the order of work,
 the supported profile and the next acceptance check. The results below
 record what individual configurations have demonstrated.
 
+[Exact large repeats](REPEAT_UPLOAD_COST.md) avoided a temporary file
+while rechecking client and resident data. Five paired Linux trials with
+writeback forced during a repeat cut median device writes from 87 to 2.
+Median device counts were unchanged for ordinary short runs. Measure
+unrelated read latency during uploads and device operations per successful
+build before changing capacity assumptions.
+
+The [five-disk Bazel trial](../test/guest/disposable-owner/README.md)
+published an edit while one filesystem was absent and a second edit during
+a live rebuild. The blank replacement served all three results alone.
+Two of those hits also passed after a full restart with both survivors
+stopped again. Repeat on separate hosts under sustained traffic and
+measure bytes moved, failures and time to restore redundancy.
+
 The [partial workspace canary](../test/team-workspace/MIGRATION.md)
 served four of 13 actions from a newly seeded cache and all 13 after
 routing back to the source. Repeat with active writers and independent
