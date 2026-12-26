@@ -79,6 +79,12 @@ impl Settings {
                     };
                     &mut settings.router
                 }
+                "FORGE_FRONTEND_RAM_BYTES"
+                | "FORGE_FRONTEND_RAM_ADMISSION"
+                | "FORGE_FRONTEND_RAM_COALESCE" => {
+                    crate::frontend::validate_ram_setting(key, &value)?;
+                    &mut settings.router
+                }
                 "FORGE_DIRECTORY_OUTPUTS" if matches!(text, "0" | "1") => &mut settings.router,
                 "FORGE_REQUIRE_EXISTING_STORE" => {
                     settings.require_existing = match text {
@@ -491,10 +497,55 @@ mod tests {
             ("FORGE_MIRROR_ACKS", "1"),
             ("FORGE_MIRROR_ACKS", "4"),
             ("FORGE_RETENTION", "fifo"),
-            ("FORGE_FRONTEND_RAM_BYTES", "4096"),
             ("FORGE_TEST_UNKNOWN_SETTING", "1"),
         ] {
             assert!(settings(&[invalid]).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_ram_settings_reach_only_the_router() {
+        let vars = [
+            ("FORGE_FRONTEND_RAM_BYTES", "33554432"),
+            ("FORGE_FRONTEND_RAM_ADMISSION", "second-hit"),
+            ("FORGE_FRONTEND_RAM_COALESCE", "1"),
+        ];
+        let enabled = settings(&vars).unwrap();
+        assert_eq!(
+            enabled.router,
+            vars.map(|(key, value)| (OsString::from(key), OsString::from(value)))
+        );
+        assert_eq!(
+            enabled.owner,
+            [(OsString::from("FORGE_PREFILL_SOURCE"), OsString::from("1"))]
+        );
+        assert!(enabled.common.is_empty());
+        assert!(settings(&[]).unwrap().router.is_empty());
+        for valid in [
+            ("FORGE_FRONTEND_RAM_BYTES", "0"),
+            ("FORGE_FRONTEND_RAM_BYTES", "268435456"),
+            ("FORGE_FRONTEND_RAM_ADMISSION", "first-hit"),
+            ("FORGE_FRONTEND_RAM_COALESCE", "0"),
+        ] {
+            assert!(settings(&[valid]).is_ok(), "{valid:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_ram_settings_refuse_admission_even_with_the_cache_disabled() {
+        for invalid in [
+            ("FORGE_FRONTEND_RAM_BYTES", ""),
+            ("FORGE_FRONTEND_RAM_BYTES", "-1"),
+            ("FORGE_FRONTEND_RAM_BYTES", "268435457"),
+            ("FORGE_FRONTEND_RAM_BYTES", "18446744073709551616"),
+            ("FORGE_FRONTEND_RAM_ADMISSION", "third-hit"),
+            ("FORGE_FRONTEND_RAM_COALESCE", "true"),
+            ("FORGE_FRONTEND_RAM_COALESCE", "2"),
+        ] {
+            let err = settings(&[("FORGE_FRONTEND_RAM_BYTES", "0"), invalid])
+                .err()
+                .expect("invalid RAM configuration accepted");
+            assert!(err.to_string().contains(invalid.0), "{err}");
         }
     }
 
