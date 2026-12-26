@@ -34,6 +34,7 @@ cat >"$tools/cargo" <<'MOCK'
 set -eu
 [ "$PWD" = "$MOCK_CHECKOUT" ]
 [ "$CARGO_NET_OFFLINE" = true ]
+[ -d "$TMPDIR" ]
 printf '%s\n' "$@" >"$MOCK_CHECKOUT/cargo.args"
 [ "${MOCK_CARGO_EXIT:-0}" = 0 ] || exit "$MOCK_CARGO_EXIT"
 for target do :; done
@@ -78,9 +79,10 @@ if "$launcher" extra >"$root/error" 2>&1; then exit 1; fi
 
 check_run "$checkout/native/service/target" "$tools/bazel"
 cp "$tools/bazel" "$caller/bazel with spaces"
-export BAZEL='./bazel with spaces' CARGO_TARGET_DIR='relative output'
+mkdir "$caller/relative scratch"
+export BAZEL='./bazel with spaces' CARGO_TARGET_DIR='relative output' TMPDIR='relative scratch'
 check_run "$caller/relative output" "$caller/bazel with spaces"
-export BAZEL=bazel CARGO_TARGET_DIR="$root/absolute output"
+export BAZEL=bazel CARGO_TARGET_DIR="$root/absolute output" TMPDIR="$root"
 check_run "$root/absolute output" "$tools/bazel"
 
 release=$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/release
@@ -97,6 +99,9 @@ for bad in "$root/no-bazel" "$tools/wrapper" "$tools/aliased-bazel" "$tools/rena
     [ ! -e "$checkout/cargo.args" ]
 done
 [ ! -e "$checkout/ran-wrapper" ]
+if TMPDIR="$root/missing scratch" "$launcher" >"$root/error" 2>&1; then exit 1; fi
+[ ! -e "$checkout/cargo.args" ]
+grep -Fq 'TMPDIR must be an existing writable directory' "$root/error"
 if MOCK_OS=Darwin "$launcher" >"$root/error" 2>&1; then exit 1; fi
 grep -Fq 'requires Linux' "$root/error"
 [ ! -e "$checkout/cargo.args" ]

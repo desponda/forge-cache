@@ -11,6 +11,7 @@ Set BAZEL to a binary path or command name to override bazel on PATH.
 Set CARGO_NET_OFFLINE=true to use cached Rust dependencies.
 CARGO_TARGET_DIR defaults to native/service/target in the checkout.
 A relative CARGO_TARGET_DIR is resolved from the calling directory.
+Set TMPDIR to an existing writable directory for trial scratch space.
 The Rust runner uses private scratch stores and a clean Bazel environment.
 EOF
 }
@@ -29,6 +30,15 @@ esac
 [ "$(uname -s)" = Linux ] || fail 'this trial requires Linux'
 unset CDPATH
 caller=$(pwd -P)
+scratch=${TMPDIR:-/tmp}
+case $scratch in
+    /*) ;;
+    *) scratch=$caller/$scratch ;;
+esac
+if [ ! -d "$scratch" ] || [ ! -w "$scratch" ] || [ ! -x "$scratch" ]; then
+    fail "TMPDIR must be an existing writable directory: $scratch"
+fi
+export TMPDIR=$scratch
 launcher=$(realpath -- "$0") || fail 'cannot locate the launcher'
 checkout=${launcher%/*}
 manifest=$checkout/native/service/Cargo.toml
@@ -90,5 +100,5 @@ runner=$release/examples/bazel-evidence
 [ -f "$service" ] && [ -x "$service" ] && [ -f "$runner" ] && [ -x "$runner" ] ||
     fail 'Cargo did not produce both release executables'
 
-exec env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="${TMPDIR:-/tmp}" \
+exec env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$scratch" \
     "$runner" run "$service" "$bazel" --live-recovery --jobs=3
