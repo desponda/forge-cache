@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 #[path = "large/probe.rs"]
 mod large;
+mod pattern;
+use pattern::mix;
 
 use bytes::Bytes;
 use h2::RecvStream;
@@ -27,12 +29,6 @@ const FIXTURES: &str = include_str!("placement.tsv");
 
 fn invalid(text: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, text)
-}
-
-fn mix(word: u64) -> u64 {
-    let word = (word ^ (word >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-    let word = (word ^ (word >> 27)).wrapping_mul(0x94d049bb133111eb);
-    word ^ (word >> 31)
 }
 
 fn record(id: u64) -> Result<(&'static str, Vec<u8>)> {
@@ -292,11 +288,14 @@ async fn main() -> Result<()> {
         [verb, bootstrap, route] if verb == "large-live-repair" => {
             large::live_repair(Path::new(bootstrap), Path::new(route)).await
         }
+        [verb, bootstrap, route] if verb == "large-bazel-live-repair" => {
+            large::bazel_live_repair(Path::new(bootstrap), Path::new(route)).await
+        }
         [verb, bootstrap, route] => {
             let phase = large::Phase::parse(verb).ok_or_else(|| invalid("unknown client verb"))?;
             large::run(phase, Path::new(bootstrap), Path::new(route)).await
         }
-        _ => Err(invalid("usage: client held | direct OWNER ID | large-{seed,pending,active,cold,disk-loss,disk-candidate,disk-recovered,live-stream,live-repair} BOOTSTRAP ROUTE").into()),
+        _ => Err(invalid("usage: client held | direct OWNER ID | large-{seed,pending,active,cold,disk-loss,disk-candidate,disk-recovered,live-stream,live-repair,bazel-live-repair} BOOTSTRAP ROUTE").into()),
     }
 }
 

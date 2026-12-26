@@ -56,9 +56,9 @@ can create the same digest and size with a new row revision. The
 read-only candidates report can suggest unreferenced receipts, while
 mark and retire still check the exact cohort and current state.
 
-For a conditional retirement with `quorum-retire-action`, pass the selected
-action row's `sha256`, `size`, and `mod_revision` as the hash, size, and
-revision arguments. An inventory continuation can still show the old
+For a standard catalog, conditional retirement with `quorum-retire-action`
+passes the selected action row's `sha256`, `size`, and `mod_revision` as the
+hash, size, and revision arguments. An inventory continuation can still show the old
 revision after replacement. A concurrent replacement makes that old
 revision fail the retirement comparison. Reopen inventory with `-` and
 review the replacement before deciding whether to retire it. Record
@@ -67,6 +67,8 @@ do not substitute `result_bytes`, `record_bytes`, or the top-level cut
 revision. For the end-to-end disposable procedure, including before/after
 capacity evidence and ambiguity handling, see the [final action-retirement
 check](TEAM_ACCEPTANCE.md#optional-retirement-of-one-action).
+The generic command rejects large catalogs; for active two-ack shared-large
+action pressure, follow [the separate procedure](LARGE_ACTION_PRESSURE.md).
 
 ## Failure handling
 

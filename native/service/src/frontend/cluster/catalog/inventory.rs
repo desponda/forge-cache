@@ -364,6 +364,21 @@ fn action_row(row: &Entry, profile: OutputProfile) -> Result<ActionRow> {
     })
 }
 
+/// Check the same row and closure as inventory before considering an action
+/// for pressure relief. A newer action than the usage row cannot be charged.
+pub(super) fn pressure_row(
+    row: &Entry,
+    origin: i64,
+    usage_revision: i64,
+) -> std::result::Result<(Key, u64, u64), Status> {
+    if row.revision > usage_revision {
+        return Err(damaged());
+    }
+    let (digest, size) = row_identity(Kind::Actions, row, origin, OutputProfile::Large)?;
+    let action = action_row(row, OutputProfile::Large).map_err(|_| damaged())?;
+    Ok((digest, size, action.charged_bytes as u64))
+}
+
 fn summarize(
     kind: Kind,
     row: &Entry,

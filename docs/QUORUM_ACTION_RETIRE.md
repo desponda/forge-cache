@@ -1,5 +1,9 @@
 # Retire one catalog action revision
 
+This exact-revision command applies to standard catalogs; large catalogs
+reject the generic operator role. For an active two-ack shared-large catalog,
+use the separate [bounded action-pressure procedure](LARGE_ACTION_PRESSURE.md).
+
 Use this explicit operator command to free one action slot and its encoded
 payload bytes. Select an unneeded result from action inventory and record its
 SHA-256 digest, digest size and **action modification revision**. Use the

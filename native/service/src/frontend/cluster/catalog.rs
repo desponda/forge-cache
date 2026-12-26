@@ -11,6 +11,8 @@ pub(super) mod growth;
 mod large;
 mod nearby;
 mod operations;
+mod pressure;
+pub(crate) use pressure::run as quorum_action_pressure;
 mod turnover;
 pub(crate) use turnover::run as quorum_turnover;
 mod reclaim;
@@ -188,6 +190,7 @@ enum Role {
     RecoveryWorker,
     Inspect,
     Operator,
+    ActionPressure,
 }
 
 struct Policy {

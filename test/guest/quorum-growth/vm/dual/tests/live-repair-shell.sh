@@ -15,7 +15,7 @@ dual=$vm/dual
 mkdir -p "$dual"/{guest,large} "$tmp"/{bin,stock,tools,boot,etcd,images}
 cp "$here"/{stage,verify}.sh "$dual/"
 cp "$here"/guest/*.sh "$dual/guest/"
-cp "$here"/large/{owner-profile,owner-rejoin,control-large,spool}.sh "$dual/large/"
+cp "$here"/large/{owner-profile,owner-rejoin,control-large,spool,bazel-live-repair-stage}.sh "$dual/large/"
 cp "$here"/../{owner,voter,outage,outage-control}.sh "$vm/"
 cp "$here"/../../{debt,outage-evidence,run}.sh "$growth/"
 for helper in live-repair repair-relay; do
