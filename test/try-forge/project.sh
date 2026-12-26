@@ -145,7 +145,8 @@ exec env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$HOME" TMPDIR="$TMPDIR" \
     --host_jvm_args=-Xmx512m "$@"
 BAZEL_WRAPPER
     chmod +x "$BAZEL"
-    version=$(timeout -k 2 20 "$BAZEL" --version)
+    # Bazel 7 only recognizes --version before any startup flags.
+    version=$(timeout -k 2 20 "$REAL_BAZEL" --version)
     [ "$version" = 'bazel 7.6.1' ] || fail 'expected Bazel 7.6.1'
 
     closed() {
