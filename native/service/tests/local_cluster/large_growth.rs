@@ -1,6 +1,9 @@
 //! Linux opt-in drill with six dedicated owners and disposable spool storage.
 //! cargo test --offline --locked --test local_cluster supervised_large_live_append -- --ignored
 
+#[path = "large_action_growth.rs"]
+mod large_action_growth;
+
 use super::super::process::Process;
 use super::super::{
     Launch, PORT_FIXTURE, START, Service, TestRoot, address, closed, ready, request, reserve, wire,
