@@ -3,7 +3,15 @@
 set -eu
 repo=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd -P)
 root=$(mktemp -d "${TMPDIR:-/tmp}/forge-launcher.XXXXXXXX")
-trap 'rm -rf "$root"' 0
+launch_pid=
+cleanup() {
+    if [ -n "$launch_pid" ]; then
+        kill -TERM "$launch_pid" 2>/dev/null || :
+        wait "$launch_pid" 2>/dev/null || :
+    fi
+    rm -rf "$root"
+}
+trap cleanup 0
 trap 'exit 1' HUP INT TERM
 root=$(realpath -- "$root")
 checkout="$root/checkout with spaces"
@@ -46,10 +54,50 @@ printf '%s\n' "$@" >"$MOCK_CHECKOUT/cargo.args"
 [ "${MOCK_CARGO_EXIT:-0}" = 0 ] || exit "$MOCK_CARGO_EXIT"
 for target do :; done
 release=$target/aarch64-unknown-linux-gnu/release
-mkdir -p "$release/examples"
-printf '#!/bin/sh\nexit 99\n' >"$release/forge-service"
-cp "$MOCK_DRIVER" "$release/examples/bazel-evidence"
-chmod +x "$release/forge-service" "$release/examples/bazel-evidence"
+mkdir -p "$release"
+cat >"$release/forge-service" <<SERVICE
+#!/bin/sh
+set -eu
+[ "\$PATH" = /usr/bin:/bin ] && [ "\$LC_ALL" = C ]
+[ -d "\$TMPDIR" ]
+case \$TMPDIR in /*) ;; *) exit 1 ;; esac
+[ "\$FORGE_CLUSTER_DASHBOARD" = 1 ]
+[ "\$FORGE_INVENTORY_PORT" = 0 ]
+[ "\$FORGE_MIRROR_ACKS" = 2 ]
+[ "\$FORGE_FRONTEND_RAM_BYTES" = 33554432 ]
+[ "\$FORGE_FRONTEND_RAM_ADMISSION" = second-hit ]
+case \$FORGE_REQUIRE_EXISTING_STORE:\$FORGE_LOCAL_CREATE_NEW in
+    0:1) mkdir -m 700 -- "\$2" ;;
+    1:0) [ -d "\$2" ] ;;
+    *) exit 1 ;;
+esac
+[ -z "\${HOME+x}\${BAZEL+x}\${BAZELRC+x}\${FORGE_STORE+x}\${CARGO_NET_OFFLINE+x}\${RUSTUP_TOOLCHAIN+x}\${CARGO_TARGET_DIR+x}\${MOCK_SYSROOT+x}" ]
+printf '%s\\n' "\$@" >'$MOCK_CHECKOUT/service.args'
+printf '%s\\n' \
+    "PATH=\$PATH" "LC_ALL=\$LC_ALL" "TMPDIR=\$TMPDIR" \
+    "FORGE_CLUSTER_DASHBOARD=\$FORGE_CLUSTER_DASHBOARD" \
+    "FORGE_INVENTORY_PORT=\$FORGE_INVENTORY_PORT" \
+    "FORGE_MIRROR_ACKS=\$FORGE_MIRROR_ACKS" \
+    "FORGE_FRONTEND_RAM_BYTES=\$FORGE_FRONTEND_RAM_BYTES" \
+    "FORGE_FRONTEND_RAM_ADMISSION=\$FORGE_FRONTEND_RAM_ADMISSION" \
+    "FORGE_REQUIRE_EXISTING_STORE=\$FORGE_REQUIRE_EXISTING_STORE" \
+    "FORGE_LOCAL_CREATE_NEW=\$FORGE_LOCAL_CREATE_NEW" >'$MOCK_CHECKOUT/service.env'
+if [ "\$FORGE_REQUIRE_EXISTING_STORE" = 1 ] && [ ! -f "\$2/.mock-store-ready" ]; then
+    echo 'mock native strict startup refused empty store' >&2
+    exit 37
+fi
+printf '%s\\n' '127.0.0.1:19092 inventory=127.0.0.1:19093'
+exec sleep 30
+SERVICE
+chmod +x "$release/forge-service"
+for arg do
+    if [ "$arg" = --example ]; then
+        mkdir -p "$release/examples"
+        cp "$MOCK_DRIVER" "$release/examples/bazel-evidence"
+        chmod +x "$release/examples/bazel-evidence"
+        break
+    fi
+done
 MOCK
 cat >"$root/driver" <<'MOCK'
 #!/bin/sh
@@ -84,6 +132,8 @@ check_run() {
 MOCK_OS=Darwin "$launcher" --help >"$root/help"
 grep -Fq 'CARGO_NET_OFFLINE=true' "$root/help"
 grep -Fq -- '--rust-workspace' "$root/help"
+grep -Fq -- '--new-cache DIR' "$root/help"
+grep -Fq -- '--resume-cache DIR' "$root/help"
 if "$launcher" extra >"$root/error" 2>&1; then exit 1; fi
 if "$launcher" --rust-workspace extra >"$root/error" 2>&1; then exit 1; fi
 [ ! -e "$checkout/cargo.args" ]
@@ -153,4 +203,163 @@ printf '%s\n' build --locked --release --bin forge-service --example bazel-evide
     --jobs 1 --target aarch64-unknown-linux-gnu --manifest-path "$checkout/native/service/Cargo.toml" \
     --target-dir "$caller/relative output" >"$root/expected"
 cmp "$root/expected" "$checkout/cargo.args"
+
+no_bazel_tools="$root/no-bazel-tools"
+mkdir "$no_bazel_tools"
+for name in uname cargo rustc; do ln -s "$tools/$name" "$no_bazel_tools/$name"; done
+for name in realpath sed mkdir cp chmod env stat find grep cmp cat rm sleep ln; do
+    command_path=$(command -v "$name")
+    ln -s "$command_path" "$no_bazel_tools/$name"
+done
+check_cache_launch() {
+    mode=$1
+    cache=$2
+    strict=$3
+    printf '%s\n' build --locked --release --bin forge-service --jobs 1 \
+        --target aarch64-unknown-linux-gnu --manifest-path "$checkout/native/service/Cargo.toml" \
+        --target-dir "$caller/relative target with spaces" >"$root/expected"
+    cmp "$root/expected" "$checkout/cargo.args"
+    if grep -Fxq -- '--example' "$checkout/cargo.args"; then exit 1; fi
+    printf '%s\n' local-cluster "$cache" 19092 19101 19102 19103 >"$root/expected"
+    cmp "$root/expected" "$checkout/service.args"
+    printf '%s\n' PATH=/usr/bin:/bin LC_ALL=C "TMPDIR=$root" \
+        FORGE_CLUSTER_DASHBOARD=1 FORGE_INVENTORY_PORT=0 FORGE_MIRROR_ACKS=2 \
+        FORGE_FRONTEND_RAM_BYTES=33554432 FORGE_FRONTEND_RAM_ADMISSION=second-hit \
+        "FORGE_REQUIRE_EXISTING_STORE=$strict" "FORGE_LOCAL_CREATE_NEW=$((1 - strict))" >"$root/expected"
+    cmp "$root/expected" "$checkout/service.env"
+    printf '%s\n' '127.0.0.1:19092 inventory=127.0.0.1:19093' >"$root/expected"
+    cmp "$root/expected" "$root/cache.stdout"
+    grep -Fq -- "--$mode-cache" "$root/cache.stderr"
+    grep -Fq "$cache" "$root/cache.stderr"
+    # The environment comparison above pins every native setting. Also
+    # verify that the launcher explains the same policy in plain language.
+    grep -Fq 'Two acknowledgements with repair, 32 MiB second-hit RAM cache.' "$root/cache.stderr"
+    grep -Fq 'Wait for the service readiness line.' "$root/cache.stderr"
+    grep -Fq -- '--remote_cache=grpc://127.0.0.1:19092' "$root/cache.stderr"
+    grep -Eiq 'dashboard|inventory' "$root/cache.stderr"
+    grep -Eiq 'Ctrl[-+]?C' "$root/cache.stderr"
+    grep -Fq -- '--resume-cache' "$root/cache.stderr"
+}
+launch_cache() {
+    mode=$1
+    argument_root=$2
+    cache=$3
+    "$launcher" "--$mode-cache" "$argument_root" >"$root/cache.stdout" 2>"$root/cache.stderr" &
+    launch_pid=$!
+    attempts=0
+    while ! grep -Fxq '127.0.0.1:19092 inventory=127.0.0.1:19093' "$root/cache.stdout"; do
+        if ! kill -0 "$launch_pid" 2>/dev/null; then
+            wait "$launch_pid" || :
+            launch_pid=
+            echo "launcher exited before service readiness: $mode" >&2
+            return 1
+        fi
+        attempts=$((attempts + 1))
+        [ "$attempts" -lt 50 ] || { echo "readiness timed out: $mode" >&2; return 1; }
+        sleep 0.1
+    done
+    kill -0 "$launch_pid" 2>/dev/null || { echo "foreground launcher exited after readiness: $mode" >&2; return 1; }
+    attempts=0
+    while ! grep -Fq -- '--resume-cache' "$root/cache.stderr"; do
+        attempts=$((attempts + 1))
+        [ "$attempts" -lt 50 ] || { echo "resume instructions timed out: $mode" >&2; return 1; }
+        sleep 0.1
+    done
+    kill -TERM "$launch_pid"
+    status=0
+    wait "$launch_pid" || status=$?
+    launch_pid=
+    [ "$status" = 0 ] || [ "$status" = 143 ] || {
+        echo "foreground launcher exit after stop: $status" >&2
+        return 1
+    }
+}
+
+unset BAZEL
+export PATH="$no_bazel_tools" CARGO_TARGET_DIR='relative target with spaces' TMPDIR="$root"
+export BAZEL="$root/not installed bazel"
+export FORGE_CLUSTER_DASHBOARD=0 FORGE_INVENTORY_PORT=9093 FORGE_MIRROR_ACKS=3
+export FORGE_FRONTEND_RAM_BYTES=1 FORGE_FRONTEND_RAM_ADMISSION=first-hit
+export FORGE_REQUIRE_EXISTING_STORE=1
+rm -f "$checkout/cargo.args" "$checkout/service.args" "$checkout/service.env"
+if "$launcher" --new-cache >"$root/error" 2>&1; then exit 1; fi
+if "$launcher" --new-cache "$caller/missing argument" extra >"$root/error" 2>&1; then exit 1; fi
+if "$launcher" --resume-cache >"$root/error" 2>&1; then exit 1; fi
+if "$launcher" --resume-cache "$caller/missing argument" extra >"$root/error" 2>&1; then exit 1; fi
+[ ! -e "$checkout/cargo.args" ] && [ ! -e "$checkout/service.args" ]
+new_parent="$caller/persistent roots"
+new_relative='persistent roots/new cache with spaces'
+new_root="$caller/$new_relative"
+mkdir "$new_parent"
+[ ! -e "$new_root" ] && [ ! -L "$new_root" ]
+rm -f "$checkout/service.args" "$checkout/service.env"
+launch_cache new "$new_relative" "$new_root"
+[ -d "$new_root" ] && [ ! -L "$new_root" ]
+new_mode=$(stat -c %a "$new_root" 2>/dev/null || stat -f %Lp "$new_root")
+[ "$new_mode" = 700 ]
+check_cache_launch new "$new_root" 0
+if ! grep -Fq -- "--resume-cache '$new_root'" "$root/cache.stderr" &&
+   ! grep -Fq -- "--resume-cache \"$new_root\"" "$root/cache.stderr"; then
+    echo 'resume command was not printed with a safely quoted root' >&2
+    exit 1
+fi
+
+build_failure_root="$caller/cache whose build fails"
+rm -f "$checkout/service.args" "$checkout/service.env"
+status=0
+MOCK_CARGO_EXIT=23 "$launcher" --new-cache "$build_failure_root" >"$root/error" 2>&1 || status=$?
+[ "$status" = 23 ]
+[ ! -e "$build_failure_root" ] && [ ! -L "$build_failure_root" ]
+[ ! -e "$checkout/service.args" ]
+
+printf '%s\n' 'keep this user file' >"$new_root/user-data"
+rm -f "$checkout/service.args" "$checkout/service.env"
+if "$launcher" --new-cache "$new_root" >"$root/error" 2>&1; then exit 1; fi
+grep -Fq 'keep this user file' "$new_root/user-data"
+[ ! -e "$checkout/service.args" ]
+protected="$caller/protected target"
+mkdir "$protected"
+printf '%s\n' 'protected' >"$protected/keep"
+new_link="$caller/new cache link"
+ln -s "$protected" "$new_link"
+if "$launcher" --new-cache "$new_link" >"$root/error" 2>&1; then exit 1; fi
+[ -L "$new_link" ] && [ -d "$protected" ]
+grep -Fq 'protected' "$protected/keep"
+[ ! -e "$checkout/service.args" ]
+missing_parent="$caller/missing parent/new cache"
+if "$launcher" --new-cache "$missing_parent" >"$root/error" 2>&1; then exit 1; fi
+[ ! -e "${missing_parent%/*}" ]
+[ ! -e "$checkout/service.args" ]
+
+resume_missing="$caller/missing resume root"
+if "$launcher" --resume-cache "$resume_missing" >"$root/error" 2>&1; then exit 1; fi
+[ ! -e "$resume_missing" ] && [ ! -e "$checkout/service.args" ]
+resume_link="$caller/resume root link"
+ln -s "$protected" "$resume_link"
+if "$launcher" --resume-cache "$resume_link" >"$root/error" 2>&1; then exit 1; fi
+[ -L "$resume_link" ] && [ ! -e "$checkout/service.args" ]
+
+empty_resume="$caller/empty existing root"
+mkdir "$empty_resume"
+rm -f "$checkout/service.args" "$checkout/service.env"
+status=0
+"$launcher" --resume-cache "$empty_resume" >"$root/cache.stdout" 2>"$root/cache.stderr" || status=$?
+[ "$status" = 37 ]
+[ ! -s "$root/cache.stdout" ]
+grep -Fq 'mock native strict startup refused empty store' "$root/cache.stderr"
+[ -s "$checkout/service.args" ] && [ -s "$checkout/service.env" ]
+printf '%s\n' local-cluster "$empty_resume" 19092 19101 19102 19103 >"$root/expected"
+cmp "$root/expected" "$checkout/service.args"
+grep -Fxq 'FORGE_REQUIRE_EXISTING_STORE=1' "$checkout/service.env"
+[ -z "$(find "$empty_resume" -mindepth 1 -print -quit)" ]
+
+resume_root="$caller/resume cache with spaces"
+mkdir "$resume_root"
+printf '%s\n' existing >"$resume_root/.mock-store-ready"
+rm -f "$checkout/service.args" "$checkout/service.env"
+export FORGE_REQUIRE_EXISTING_STORE=0
+launch_cache resume 'resume cache with spaces' "$resume_root"
+check_cache_launch resume "$resume_root" 1
+printf '%s\n' existing >"$root/expected"
+cmp "$root/expected" "$resume_root/.mock-store-ready"
 printf '%s\n' 'try-forge launcher checks passed'

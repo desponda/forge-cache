@@ -4,6 +4,7 @@ use super::{LIMIT, checked_header, invalid, valid_entry};
 use tonic::Status;
 
 const KEY_SUFFIX_BYTES: usize = 32 + size_of::<u64>();
+pub(super) const ACTION_PAGE_LIMIT: usize = 8;
 // Version byte and checksum, followed by a 32-byte catalog fingerprint.
 // The caller authenticates the record and verifies its fingerprint.
 const VALUE_BYTES: usize = 1 + 32 + 32;
@@ -45,6 +46,79 @@ pub(super) fn request(
     Page::current(revision, cursor, collection).request()
 }
 
+/// Disjoint raw key ranges spanning the whole action namespace. The sealed
+/// action count chooses only the range width, never which ranges to visit.
+#[derive(Clone, Copy)]
+pub(in crate::frontend::cluster::catalog) struct ActionBucket {
+    start: u16,
+    end: u16,
+}
+
+impl ActionBucket {
+    pub(in crate::frontend::cluster::catalog) fn all(actions: u64) -> impl Iterator<Item = Self> {
+        let width = match actions {
+            0..=255 => 256,
+            256..=4096 => 16,
+            _ => 1,
+        };
+        (0..256).step_by(usize::from(width)).map(move |start| Self {
+            start,
+            end: start + width,
+        })
+    }
+
+    fn bounds(self) -> (Vec<u8>, Vec<u8>) {
+        let (prefix, end) = Collection::Actions.bounds();
+        let lower = if self.start == 0 {
+            // Include even a malformed row consisting of the prefix alone.
+            prefix.to_vec()
+        } else {
+            [prefix, &[self.start as u8]].concat()
+        };
+        let upper = if self.end == 256 {
+            end.to_vec()
+        } else {
+            [prefix, &[self.end as u8]].concat()
+        };
+        (lower, upper)
+    }
+}
+
+pub(in crate::frontend::cluster::catalog) struct ActionPage<'a> {
+    pub epoch: i64,
+    pub cut: i64,
+    pub cursor: Option<&'a [u8]>,
+    pub bucket: ActionBucket,
+}
+
+impl ActionPage<'_> {
+    fn page(&self) -> Page<'_> {
+        Page {
+            epoch: self.epoch,
+            cut: Some(self.cut),
+            cursor: self.cursor,
+            collection: Collection::Actions,
+            limit: ACTION_PAGE_LIMIT,
+        }
+    }
+
+    pub(super) fn request(&self) -> Result<Txn, Status> {
+        let (start, end) = self.bucket.bounds();
+        self.page().request_in(&start, &end)
+    }
+
+    pub(super) fn validate(
+        &self,
+        cluster: u64,
+        member: u64,
+        reply: TxnReply,
+    ) -> Result<(Vec<Entry>, u64), Status> {
+        let (start, end) = self.bucket.bounds();
+        self.page()
+            .validate_in(cluster, member, reply, &start, &end)
+    }
+}
+
 pub(in crate::frontend::cluster::catalog) struct Page<'a> {
     pub epoch: i64,
     pub cut: Option<i64>,
@@ -65,20 +139,25 @@ impl<'a> Page<'a> {
     }
 
     pub(super) fn request(&self) -> Result<Txn, Status> {
-        if self.epoch <= 0 || self.cut.is_some_and(|cut| cut < self.epoch) {
-            return Err(Status::invalid_argument(
-                "invalid metadata configuration revision",
-            ));
-        }
         if !(1..=LIMIT).contains(&self.limit)
             || self.collection == Collection::Actions && (self.cut.is_none() || self.limit != 1)
         {
             return Err(Status::invalid_argument("invalid metadata page limit"));
         }
-        let (prefix, end) = self.collection.bounds();
+        let (start, end) = self.collection.bounds();
+        self.request_in(start, end)
+    }
+
+    fn request_in(&self, lower: &[u8], upper: &[u8]) -> Result<Txn, Status> {
+        if self.epoch <= 0 || self.cut.is_some_and(|cut| cut < self.epoch) {
+            return Err(Status::invalid_argument(
+                "invalid metadata configuration revision",
+            ));
+        }
+        let (prefix, _) = self.collection.bounds();
         let start = match self.cursor {
-            None => prefix.to_vec(),
-            Some(key) if collection_key(key, prefix) => {
+            None => lower.to_vec(),
+            Some(key) if collection_key(key, prefix) && (lower..upper).contains(&key) => {
                 // The range lower bound is inclusive. Appending a zero selects
                 // the smallest possible key strictly after this raw key.
                 let mut start = Vec::with_capacity(key.len() + 1);
@@ -93,7 +172,7 @@ impl<'a> Page<'a> {
             ops: vec![Op {
                 op: Some(RequestOp::Get(Range {
                     key: start,
-                    end: end.to_vec(),
+                    end: upper.to_vec(),
                     limit: self.limit as i64,
                     revision: self.cut.unwrap_or(0),
                     // Historical inventory relies on the backend's natural
@@ -111,10 +190,26 @@ impl<'a> Page<'a> {
         member: u64,
         reply: TxnReply,
     ) -> Result<(Vec<Entry>, u64), Status> {
+        let (start, end) = self.collection.bounds();
+        self.validate_in(cluster, member, reply, start, end)
+    }
+
+    fn validate_in(
+        &self,
+        cluster: u64,
+        member: u64,
+        reply: TxnReply,
+        lower: &[u8],
+        upper: &[u8],
+    ) -> Result<(Vec<Entry>, u64), Status> {
         let header = checked_header(cluster, member, reply.header)?;
         let cut = self.cut.unwrap_or(header.revision);
         let (prefix, _) = self.collection.bounds();
-        if self.cursor.is_some_and(|key| !collection_key(key, prefix)) {
+        let range = lower..upper;
+        if self
+            .cursor
+            .is_some_and(|key| !collection_key(key, prefix) || !range.contains(&key))
+        {
             return Err(self.collection.invalid_cursor());
         }
         let mut responses = reply.responses;
@@ -149,6 +244,7 @@ impl<'a> Page<'a> {
                 entry.value.len() == VALUE_BYTES
             };
             if !collection_key(key, prefix)
+                || !range.contains(&key)
                 || last.is_some_and(|previous| key <= previous)
                 || !valid_entry(entry, cut)
                 || !valid_value

@@ -53,6 +53,55 @@ impl Admission {
     }
 }
 
+fn parse_capacity(setting: Option<&OsStr>) -> io::Result<u64> {
+    let Some(setting) = setting else {
+        return Ok(0);
+    };
+    setting
+        .to_str()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "FORGE_FRONTEND_RAM_BYTES must be an unsigned integer",
+            )
+        })
+}
+
+fn validate_capacity(capacity: u64) -> io::Result<()> {
+    if capacity > MAX_CAPACITY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "FORGE_FRONTEND_RAM_BYTES must be between 0 and 268435456",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_coalescing(setting: Option<&OsStr>) -> io::Result<bool> {
+    match setting.map(OsStr::to_str) {
+        None | Some(Some("0")) => Ok(false),
+        Some(Some("1")) => Ok(true),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "FORGE_FRONTEND_RAM_COALESCE must be 0 or 1",
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn validate_setting(name: &str, value: &OsStr) -> io::Result<()> {
+    match name {
+        "FORGE_FRONTEND_RAM_BYTES" => validate_capacity(parse_capacity(Some(value))?),
+        "FORGE_FRONTEND_RAM_ADMISSION" => Admission::parse(Some(value)).map(|_| ()),
+        "FORGE_FRONTEND_RAM_COALESCE" => parse_coalescing(Some(value)).map(|_| ()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unknown frontend RAM setting",
+        )),
+    }
+}
+
 struct Probation {
     slots: Vec<Option<Key>>,
     index: HashMap<Key, usize>,
@@ -135,7 +184,7 @@ impl Cache {
         let admission =
             Admission::parse(std::env::var_os("FORGE_FRONTEND_RAM_ADMISSION").as_deref())?;
         Ok(Self::configured(
-            crate::limit("FORGE_FRONTEND_RAM_BYTES", 0)?,
+            parse_capacity(std::env::var_os("FORGE_FRONTEND_RAM_BYTES").as_deref())?,
             admission,
             observed,
         )?)
@@ -146,32 +195,18 @@ impl Cache {
         admission: Admission,
         observed: bool,
     ) -> io::Result<Option<Arc<Self>>> {
-        let setting = std::env::var_os("FORGE_FRONTEND_RAM_COALESCE");
-        let coalesces = match setting.as_deref().map(OsStr::to_str) {
-            None | Some(Some("0")) => false,
-            Some(Some("1")) => true,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "FORGE_FRONTEND_RAM_COALESCE must be 0 or 1",
-                ));
-            }
-        };
-        match capacity {
-            0 => Ok(None),
-            1..=MAX_CAPACITY => {
-                let mut clock = Clock::new(capacity as usize, SLOTS);
-                clock.counts = observed.then(Counts::default);
-                if matches!(admission, Admission::SecondHit) {
-                    clock.probation = Some(Probation::new());
-                }
-                Ok(Some(Arc::new(Self(Mutex::new(clock), coalesces))))
-            }
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "FORGE_FRONTEND_RAM_BYTES must be between 0 and 268435456",
-            )),
+        let coalesces =
+            parse_coalescing(std::env::var_os("FORGE_FRONTEND_RAM_COALESCE").as_deref())?;
+        validate_capacity(capacity)?;
+        if capacity == 0 {
+            return Ok(None);
         }
+        let mut clock = Clock::new(capacity as usize, SLOTS);
+        clock.counts = observed.then(Counts::default);
+        if matches!(admission, Admission::SecondHit) {
+            clock.probation = Some(Probation::new());
+        }
+        Ok(Some(Arc::new(Self(Mutex::new(clock), coalesces))))
     }
 
     pub(super) fn get(&self, range: &ReadRange) -> Option<Bytes> {

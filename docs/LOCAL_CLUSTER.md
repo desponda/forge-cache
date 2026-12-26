@@ -4,6 +4,10 @@ On a trusted Linux host, run one loopback router and three standard,
 non-evicting owners as an unprivileged foreground job with a private
 storage directory. See the [launcher settings](NATIVE_CONFIG.md#supervised-local-cluster).
 
+For a ready-to-run two-ack profile with a 32 MiB router cache, use
+[`./try-forge --new-cache DIR`](FIRST_BUILD.md#use-a-persistent-cache).
+The direct commands below show the default three-ack policy.
+
 ## Start and verify
 
 From the repository root with the locked Rust dependencies cached, build

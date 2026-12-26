@@ -28,13 +28,21 @@ const STORE_FILES: [&str; 2] = ["payload.v1.seg", "index.v1.redb"];
 const AUTHORITY_FILES: [&str; 2] = ["placement.v1", "members.v1"];
 const STARTUP_LIMIT: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum RootPolicy {
+    #[default]
+    OpenOrCreate,
+    CreateNew,
+    Existing,
+}
+
 #[derive(Default)]
 struct Settings {
     common: Vec<(OsString, OsString)>,
     owner: Vec<(OsString, OsString)>,
     router: Vec<(OsString, OsString)>,
     inventory: Option<u16>,
-    require_existing: bool,
+    root: RootPolicy,
     restart_owner: bool,
 }
 
@@ -79,12 +87,26 @@ impl Settings {
                     };
                     &mut settings.router
                 }
+                "FORGE_FRONTEND_RAM_BYTES"
+                | "FORGE_FRONTEND_RAM_ADMISSION"
+                | "FORGE_FRONTEND_RAM_COALESCE" => {
+                    crate::frontend::validate_ram_setting(key, &value)?;
+                    &mut settings.router
+                }
                 "FORGE_DIRECTORY_OUTPUTS" if matches!(text, "0" | "1") => &mut settings.router,
-                "FORGE_REQUIRE_EXISTING_STORE" => {
-                    settings.require_existing = match text {
-                        "0" => false,
-                        "1" => true,
-                        _ => return Err("FORGE_REQUIRE_EXISTING_STORE must be 0 or 1".into()),
+                "FORGE_REQUIRE_EXISTING_STORE" | "FORGE_LOCAL_CREATE_NEW" => {
+                    match text {
+                        "0" => continue,
+                        "1" => (),
+                        _ => return Err(format!("{key} must be 0 or 1").into()),
+                    }
+                    if settings.root != RootPolicy::OpenOrCreate {
+                        return Err("cannot request both a new cache and strict reopen".into());
+                    }
+                    settings.root = if key == "FORGE_LOCAL_CREATE_NEW" {
+                        RootPolicy::CreateNew
+                    } else {
+                        RootPolicy::Existing
                     };
                     continue;
                 }
@@ -175,7 +197,7 @@ impl RootLease {
     }
 }
 
-fn open_root(path: &Path, strict: bool) -> Result<RootLease> {
+fn open_root(path: &Path, policy: RootPolicy) -> Result<RootLease> {
     // Resolve only the parent, preserving the final entry for the no-follow
     // open. Never create an absent parent or replace an existing directory.
     let path = std::path::absolute(path)?;
@@ -190,8 +212,15 @@ fn open_root(path: &Path, strict: bool) -> Result<RootLease> {
     if root.to_str().is_none() {
         return Err("local-cluster path must be UTF-8".into());
     }
-    if metadata(&root)?.is_none() {
-        if strict {
+    // A launcher's new-cache request must claim the leaf atomically, only
+    // after the prebinds. Never adopt an existing root, even an empty one.
+    if policy == RootPolicy::CreateNew {
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .map_err(|e| format!("cannot create a fresh local-cluster directory: {e}"))?;
+    } else if metadata(&root)?.is_none() {
+        if policy == RootPolicy::Existing {
             return Err("strict local-cluster reopen requires its existing directory".into());
         }
         DirBuilder::new().mode(0o700).create(&root)?;
@@ -298,10 +327,13 @@ pub(crate) async fn run(dir: &str, args: [&str; 4]) -> Result<()> {
         .filter(|&port| port != 0)
         .map(prebind)
         .transpose()?;
-    let lease = open_root(Path::new(dir), settings.require_existing)?;
+    let lease = open_root(Path::new(dir), settings.root)?;
     let root = &lease.path;
     lease.check()?;
-    let reopen = inspect(root, settings.require_existing)?;
+    let reopen = inspect(root, settings.root == RootPolicy::Existing)?;
+    if reopen && settings.root == RootPolicy::CreateNew {
+        return Err("new local-cluster directory already contains a cache".into());
+    }
     if !reopen {
         lease.provision()?;
     }
@@ -470,7 +502,14 @@ mod tests {
             accepted.router,
             [(OsString::from("FORGE_INVENTORY_PORT"), OsString::from("0"))]
         );
-        assert!(accepted.require_existing);
+        assert_eq!(accepted.root, RootPolicy::Existing);
+        for keys in [
+            ["FORGE_LOCAL_CREATE_NEW", "FORGE_REQUIRE_EXISTING_STORE"],
+            ["FORGE_REQUIRE_EXISTING_STORE", "FORGE_LOCAL_CREATE_NEW"],
+        ] {
+            assert!(settings(&[(keys[0], "1"), (keys[1], "1")]).is_err());
+        }
+        assert!(settings(&[("FORGE_LOCAL_CREATE_NEW", "yes")]).is_err());
         assert!(!accepted.restart_owner);
         assert_eq!(accepted.inventory, Some(0));
         let two = settings(&[("FORGE_MIRROR_ACKS", "2")]).unwrap();
@@ -491,10 +530,55 @@ mod tests {
             ("FORGE_MIRROR_ACKS", "1"),
             ("FORGE_MIRROR_ACKS", "4"),
             ("FORGE_RETENTION", "fifo"),
-            ("FORGE_FRONTEND_RAM_BYTES", "4096"),
             ("FORGE_TEST_UNKNOWN_SETTING", "1"),
         ] {
             assert!(settings(&[invalid]).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_ram_settings_reach_only_the_router() {
+        let vars = [
+            ("FORGE_FRONTEND_RAM_BYTES", "33554432"),
+            ("FORGE_FRONTEND_RAM_ADMISSION", "second-hit"),
+            ("FORGE_FRONTEND_RAM_COALESCE", "1"),
+        ];
+        let enabled = settings(&vars).unwrap();
+        assert_eq!(
+            enabled.router,
+            vars.map(|(key, value)| (OsString::from(key), OsString::from(value)))
+        );
+        assert_eq!(
+            enabled.owner,
+            [(OsString::from("FORGE_PREFILL_SOURCE"), OsString::from("1"))]
+        );
+        assert!(enabled.common.is_empty());
+        assert!(settings(&[]).unwrap().router.is_empty());
+        for valid in [
+            ("FORGE_FRONTEND_RAM_BYTES", "0"),
+            ("FORGE_FRONTEND_RAM_BYTES", "268435456"),
+            ("FORGE_FRONTEND_RAM_ADMISSION", "first-hit"),
+            ("FORGE_FRONTEND_RAM_COALESCE", "0"),
+        ] {
+            assert!(settings(&[valid]).is_ok(), "{valid:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_ram_settings_refuse_admission_even_with_the_cache_disabled() {
+        for invalid in [
+            ("FORGE_FRONTEND_RAM_BYTES", ""),
+            ("FORGE_FRONTEND_RAM_BYTES", "-1"),
+            ("FORGE_FRONTEND_RAM_BYTES", "268435457"),
+            ("FORGE_FRONTEND_RAM_BYTES", "18446744073709551616"),
+            ("FORGE_FRONTEND_RAM_ADMISSION", "third-hit"),
+            ("FORGE_FRONTEND_RAM_COALESCE", "true"),
+            ("FORGE_FRONTEND_RAM_COALESCE", "2"),
+        ] {
+            let err = settings(&[("FORGE_FRONTEND_RAM_BYTES", "0"), invalid])
+                .err()
+                .expect("invalid RAM configuration accepted");
+            assert!(err.to_string().contains(invalid.0), "{err}");
         }
     }
 
@@ -559,7 +643,7 @@ mod tests {
         let scratch = Dir::new();
         let root = scratch.0.join("cluster");
         let displaced = scratch.0.join("original");
-        let lease = open_root(&root, false).unwrap();
+        let lease = open_root(&root, RootPolicy::OpenOrCreate).unwrap();
         lease.check().unwrap();
 
         fs::rename(&root, &displaced).unwrap();
