@@ -82,7 +82,7 @@ Use exact ByteStream readback to check content. [Dashboard views and paging](CLU
 | ByteStream `Read` | A large read, even for a short range, fetches and verifies a whole copy before sending bytes. It can try another pinned owner within the deadline. Scratch replay authenticates every intersecting 64 KiB block. Check terminal RPC status before accepting a response. |
 | `QueryWriteStatus` and `FindMissingBlobs` | Check the pinned triple. A complete upload status under the default policy requires all three owners. With an eligible omission in two-ack mode, both confirming replies and matching durable debt are required. Presence can report a miss for a digest with no matching debt during an omission. |
 | `BatchUpdateBlobs` and `BatchReadBlobs` | Use these within the 3 MiB aggregate limit. Use ByteStream for larger payloads. |
-| `UpdateActionResult` and `GetActionResult` | Action results use the local authority index. The limit is 64 MiB of distinct output dependency bytes, including stdout, stderr and supported directory outputs. Updates verify all three required copies per triple under either CAS policy. Gets verify a readable copy of each dependency. |
+| `UpdateActionResult` and `GetActionResult` | Action results use the local authority index. A [large action](LARGE_CLUSTER.md#publish-and-read-action-results) may reference 192 MiB of distinct dependencies, with a 128 MiB limit per file and a combined 64 MiB for distinct logs. Updates verify all three required copies per triple under either CAS policy. Gets verify a readable copy of each dependency. |
 
 In two-ack mode, only a socket refusal or reset classified by the authority
 can justify omitting a peer. For a sealed upload, it must occur before

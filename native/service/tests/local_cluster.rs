@@ -21,6 +21,8 @@ mod inventory;
 mod large;
 #[path = "local_cluster/large_lease.rs"]
 mod large_lease;
+#[path = "local_cluster/large_pressure.rs"]
+mod large_pressure;
 #[path = "local_cluster/large_restart.rs"]
 mod large_restart;
 #[path = "local_cluster/lifecycle.rs"]

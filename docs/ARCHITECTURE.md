@@ -264,10 +264,20 @@ authority's private, absolute `FORGE_CLUSTER_SPOOL_DIR`.
 The authority checks destination bytes and action dependencies before
 publishing the next membership and action receipt. Membership and owner
 RPC pins bind the large profile. Strict reopen uses the full committed
-list in order. The 128 MiB limit applies to ByteStream. Batch requests
-retain the 3 MiB aggregate limit, and an action can reference up to 64 MiB
-of distinct output dependencies. Edges and shared-catalog routing remain
-outside this profile.
+list in order. A supervised authority reopens its initial triple and checks
+the appended members against the committed placement. The supervisor
+holds an exclusive scratch directory lease before provisioning stores.
+It passes the same open file description across exec to the router,
+which checks the directory identity before reserving anonymous files.
+External supervisors still own any additional triples.
+
+The 128 MiB limit applies to ByteStream and to individual output files
+in [large authority action results](decisions/0028-large-action-files.md).
+The authority streams dependency checks. A result can reference 192 MiB
+of distinct dependencies with a 64 MiB sublimit for distinct log blobs.
+Batch calls retain the 3 MiB aggregate limit. Direct owners and standard
+authorities keep the original 64 MiB dependency budget. Edges and
+shared-catalog routing remain outside the large profile.
 
 With [two acknowledgements](LARGE_REPAIR.md) the local authority can
 accept a write after a locally observed owner disconnect. It durably records

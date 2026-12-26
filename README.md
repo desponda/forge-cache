@@ -85,10 +85,14 @@ three local storage processes, two acknowledgements per write and a
 
 ## Choose a deployment
 
+[Compare setups](docs/CHOOSE_A_CACHE.md) by file size, outage behavior
+and how much you want to manage.
+
 | Setup | What runs | Good fit |
 | --- | --- | --- |
 | [Single store](docs/README.md#rust-service) · [Helm](deploy/helm/forge-cache/README.md) | One server, one volume | Minimal setup when losing the cache is acceptable. |
 | [Local cluster](docs/LOCAL_CLUSTER.md) | One router with a local action store and three storage processes | A persistent development cache with automatic owner restart. |
+| [Large files](docs/FIRST_BUILD.md#cache-a-project-with-large-file-outputs) | One local authority, three dedicated owners and separate scratch | Cache Bazel actions that produce files through 128 MiB. |
 | [Team cache](docs/TEAM_CACHE.md) | Two router workers behind one listener, three metadata voters and groups of three storage processes | Rehearse sharding, repair, [backups](docs/TEAM_RESTORE.md) and [upgrades](docs/TEAM_UPGRADE.md) on one host. |
 
 **What a replica buys you.** Each shard has three storage owners. With
@@ -99,8 +103,9 @@ failure domain. The team service needs a metadata majority, and
 clients on a failed router worker must reconnect.
 
 **Before sizing a deployment.** Standard blobs are limited to 16 MiB.
-The separate [large-object profile](docs/LARGE_CLUSTER.md) supports
-ByteStream through 128 MiB. The shared catalog currently holds up to
+The [128 MiB trial](docs/VERIFICATION.md#persistent-large-files) checks
+both a large output and its companion file after restart. This mode uses
+a local action store. The separate shared catalog currently holds up to
 65,536 blob receipts and 16,384 actions or 64 MiB of action data.
 [Measure headroom](docs/QUORUM_CAPACITY.md) before filling it.
 [Receipt retirement](docs/QUORUM_TURNOVER.md) requires an explicit

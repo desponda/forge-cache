@@ -7,6 +7,9 @@ from the repository root unless the guide specifies a different directory.
 
 ## Choose a guide
 
+[Compare deployment options](CHOOSE_A_CACHE.md) by file size, expected
+availability and operational work.
+
 | Task | Start here |
 | --- | --- |
 | Try Forge or cache a project | Run `./try-forge` for a disposable Bazel trial, or `./try-forge --rust-workspace` for a compiler workload. Start a [persistent cache](FIRST_BUILD.md#use-a-persistent-cache) to attach your own project and verify hits. |
@@ -35,7 +38,7 @@ can need acknowledgements from both triples during an append.
 The first team replacement requires compatible route readers from then on.
 
 Standard blobs are limited to 16 MiB. The separate [large-object profile](LARGE_CLUSTER.md)
-supports ByteStream uploads through 128 MiB with
+supports 128 MiB files in [Bazel action results](FIRST_BUILD.md#cache-a-project-with-large-file-outputs) with
 [different recovery rules](LARGE_REPAIR.md). Follow the
 [directory output upgrade procedure](DIRECTORY_OUTPUTS.md) before storing
 Tree results.

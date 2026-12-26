@@ -174,6 +174,44 @@ through both routers and all three owners. This exercises the application
 quota with larger test voter backends. It gives no evidence of reclaiming
 etcd file space or payload bytes.
 
+## Persistent large files
+
+Run the [large launcher acceptance](../test/try-forge/large/README.md)
+on a disposable Linux volume with standalone Bazel 7.6.1 and the
+locked Cargo dependencies cached. Reserve at least 2.5 GiB for the
+fixture in addition to the Cargo target. The supervisor needs four
+fixed loopback ports and one dynamic inventory port.
+
+```sh
+bash test/try-forge/large/run.sh
+```
+
+A standalone ARM64 Linux rehearsal on ext4 produced a 134,217,728-byte
+file and a 31-byte companion in a single action. The first build ran
+locally. Warm and strict-reopen builds each recorded one remote hit
+and zero local executions on a fresh output base with uploads disabled.
+Both files matched independently computed digests. All three owners
+indexed the large file before the restarted client ran. The large file
+exceeds the router RAM admission limit. Missing scratch left the fresh
+cache path absent. A separate wrong-profile restart preserved the store.
+
+Run the process checks serially with room for three replicas and scratch.
+Use a new disposable directory for `TMPDIR` on a filesystem supporting
+anonymous temporary files. From `native/service` run
+
+```sh
+cargo test --locked --offline --test local_cluster -- --include-ignored --test-threads=1 large:: large_growth:: large_restart:: large_lease:: large_pressure::
+cargo test --locked --offline --test large_cluster -- --include-ignored --test-threads=1 supervised_file:: large_refusal::
+```
+
+These checks passed on ARM64 Linux. They verified that only one of two
+simultaneous fresh launches could claim the same scratch directory,
+that a quota refusal left earlier hits usable and that an acknowledged
+write survived a managed owner restart and repair. A separate live
+append kept the original connection serving during copy, then reopened
+with the committed membership. Check [the limits and downgrade procedure](decisions/0028-large-action-files.md)
+before enabling large actions. None of these trials used independent hosts.
+
 ## Persistent launcher with a real client
 
 Reproduce with a cacheable target using the

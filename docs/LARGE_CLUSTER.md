@@ -28,7 +28,11 @@ final audit checks all three destination copies for committed action
 dependencies on the new placement. Lookups can verify each dependency
 from a surviving replica. The authority uses one 25-second deadline for
 each action's dependency proof. Large file checks verify the whole blob
-without retaining its bytes in the action response.
+without retaining its bytes in the action response. The final action audit
+during growth allows 45 seconds per action. Binaries with the older 64 MiB
+budget can reject a hit or an append once a larger action is stored.
+Review [downgrade limits](decisions/0028-large-action-files.md#recovery-and-downgrade)
+before enabling this profile on an existing authority.
 
 ## Start a new placement
 
