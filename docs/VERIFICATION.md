@@ -44,9 +44,14 @@ upload or fallback warning as a failure even when the build succeeded.
 | Prepare another triple, then activate it | Six hits while prepared and six after activation. The two runs moved eight and nine objects respectively out of 22. |
 | Stop and reopen all services | Six hits at the original address. The catalog reported generation 2, 22 receipts, eight actions and no pending repairs. |
 
+A repeat with the optimized binaries from `556bcd6c` reproduced the
+simultaneous outage and all six-hit checks, moved ten of 22 objects and
+reopened with the same final counts. Its real three-voter worker test
+also verified recovery on the original listener.
+
 This covers worker loss between builds. It does not establish uninterrupted
 RPCs, an edit overlapping the copy loop, a supervisor or host failure, or
-device-level performance. The two guest runs invoked the role commands
+device-level performance. The three guest runs invoked the role commands
 directly. The separate systemd unit checks cover unit syntax and stop
 budgets. They do not exercise an installed user manager. Consult the
 [production gates](PRODUCTION.md#evidence-required-before-release) before rollout.
