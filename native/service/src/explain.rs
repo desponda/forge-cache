@@ -301,6 +301,9 @@ fn report(before: &Log, after: &Log) -> String {
 #[path = "explain/output.rs"]
 pub(crate) mod output;
 
+#[path = "explain/weighted.rs"]
+pub(crate) mod weighted;
+
 #[cfg(test)]
 #[path = "explain/tests.rs"]
 mod tests;

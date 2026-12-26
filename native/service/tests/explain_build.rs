@@ -259,3 +259,46 @@ fn explain_output_accepts_exact_digest_and_redacts_local_names() {
     assert!(invalid.stdout.is_empty());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("lowercase SHA-256"));
 }
+
+#[test]
+fn explain_weighted_reports_reference_time_without_candidate_timing() {
+    let mut reference = spawn("weighted", CHANGED, 10, false);
+    reference["digest"] = json!({
+        "hash": format!("{:064x}", 10), "sizeBytes": "148", "hashFunctionName": "SHA256"
+    });
+    reference["platform"] = json!({"properties": []});
+    reference["timeoutMillis"] = json!("0");
+    for field in ["remotable", "cacheable", "remoteCacheable"] {
+        reference[field] = json!(true);
+    }
+    let mut candidate = reference.clone();
+    candidate["runner"] = json!("remote cache hit");
+    candidate["cacheHit"] = json!(true);
+    reference["metrics"] = json!({"executionWallTime": "1.000000001s", "totalTime": "2s"});
+
+    let output = invoke(
+        &reference.to_string(),
+        &candidate.to_string(),
+        &["--weighted"],
+    );
+    assert!(output.status.success(), "{:?}", output);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_redacted(&stdout);
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["schema"], "forge-explain-weighted-v1");
+    assert_eq!(report["matched_reference_time_coverage_ppm"], 1_000_000);
+    assert_eq!(report["matched_weighted_remote_hit_rate_ppm"], 1_000_000);
+    assert_eq!(
+        report["matched"]["remote_hit_reference_execution_ns"],
+        "1000000001"
+    );
+
+    let output = invoke(
+        r#"{"runner":"local","runner":"remote"}"#,
+        "{}",
+        &["--weighted"],
+    );
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("reference log: record 1"));
+}

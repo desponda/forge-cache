@@ -34,6 +34,23 @@ include setup, readbacks and warm calls. Compare the separate timed width
 samples and record faults or incomplete runs. Test ordinary CAS pressure
 separately to check for shared unary capacity contention.
 
+## Weighted cache-hit evidence
+
+Run the [paired Bazel log comparison](CACHE_DIAGNOSIS.md#weight-remote-hits-by-reference-execution-time)
+on two completed builds with fresh output bases. Check exact reference
+nanoseconds, coverage when a spawn changes, and full exclusion of
+ambiguous or contradictory records.
+
+For a reproducible Bazel 7.6.1 gate, run the
+[Rust workspace trial and its offline weighted acceptance check](../test/team-workspace/README.md#check-execution-time-weighted-cache-hits).
+It checks the original logs, the edit and repeat, a cold control, and a
+private copy with one hit marker removed.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service explain
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --test explain_build
+```
+
 ## Concurrent batch publication
 
 Use the [pressure launcher](../native/service/examples/quorum-pressure/README.md)
