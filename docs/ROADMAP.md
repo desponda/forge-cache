@@ -47,9 +47,10 @@ stop reconstruction mid-copy and resume against the published placement.
 3. **Scale the catalog.** Measure conflicting updates across unrelated groups.
    Partition quota accounting without oversubscription, lost repair work or
    unbounded scans. Reconcile usage after interrupted transfers and reopen.
-4. **Make adoption reversible.** Warm a separate cache on representative
-   builds, leave the original intact, compare output digests using clean
-   clients and demonstrate rollback. Qualify interoperability with an
+4. **Make adoption reversible.** The [local canary](CACHE_MIGRATION.md)
+   checks the previous endpoint, a destination seed, warm reads and
+   rollback with fresh clients. Repeat with representative projects and
+   an independently operated cache. Qualify interoperability with an
    existing execution service separately from cache-only reuse.
 
 Use successful builds as the unit of comparison. Include an optimized

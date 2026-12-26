@@ -18,6 +18,9 @@ different tree, symlinked artifacts, and unrequested index files. The fixture
 and its logs are trusted local test inputs. Keep the fixture quiescent while
 verifying it.
 
+For an existing workspace, use the [side-by-side cache migration guide](../../../../docs/CACHE_MIGRATION.md)
+to qualify a new cache and rehearse returning to the prior endpoint.
+
 ## Offline tests
 
 From the repository root on Linux with the locked Rust packages already cached:

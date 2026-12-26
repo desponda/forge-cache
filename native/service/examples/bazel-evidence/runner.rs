@@ -238,27 +238,7 @@ fn run_scenario(root: &Path, owner: &Path, bazel: &Path, jobs: u8, mode: Mode) -
         evidence::create_fixture(root)?;
     }
 
-    let version_log = root.join("bazel-version.log");
-    let version_errors = root.join("bazel-version.stderr");
-    let mut version = command(bazel, root);
-    version.arg("--version");
-    Process::start(
-        version,
-        "Bazel version check",
-        &version_log,
-        Some(&version_errors),
-    )?
-    .finish(STARTUP_TIMEOUT, || Ok(()))?;
-    let actual = read_prefix(&version_log, 64)?;
-    if actual.strip_suffix(b"\n") != Some(b"bazel 7.6.1") {
-        return Err(process::with_log(
-            format!(
-                "expected Bazel 7.6.1, got {:?}",
-                String::from_utf8_lossy(&actual)
-            ),
-            &version_errors,
-        ));
-    }
+    check_bazel_version(bazel, root)?;
 
     match mode {
         Mode::Standalone => standalone(root, owner, bazel, jobs),
@@ -281,6 +261,41 @@ fn run_scenario(root: &Path, owner: &Path, bazel: &Path, jobs: u8, mode: Mode) -
         #[cfg(not(target_os = "linux"))]
         _ => Err(LINUX_REPLAYS.into()),
     }
+}
+
+pub(super) fn check_bazel_version(bazel: &Path, root: &Path) -> Result<()> {
+    check_bazel_version_while(bazel, root, || Ok(()))
+}
+
+pub(super) fn check_bazel_version_while(
+    bazel: &Path,
+    root: &Path,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    check()?;
+    let version_log = root.join("bazel-version.log");
+    let version_errors = root.join("bazel-version.stderr");
+    let mut version = command(bazel, root);
+    version.arg("--version");
+    Process::start(
+        version,
+        "Bazel version check",
+        &version_log,
+        Some(&version_errors),
+    )?
+    .finish(STARTUP_TIMEOUT, &mut check)?;
+    check()?;
+    let actual = read_prefix(&version_log, 64)?;
+    if actual.strip_suffix(b"\n") != Some(b"bazel 7.6.1") {
+        return Err(process::with_log(
+            format!(
+                "expected Bazel 7.6.1, got {:?}",
+                String::from_utf8_lossy(&actual)
+            ),
+            &version_errors,
+        ));
+    }
+    Ok(())
 }
 
 fn standalone(root: &Path, owner: &Path, bazel: &Path, jobs: u8) -> Result<()> {
@@ -529,7 +544,7 @@ impl<'a> Replay<'a> {
     }
 }
 
-fn path_flag(name: &str, path: &Path) -> std::ffi::OsString {
+pub(super) fn path_flag(name: &str, path: &Path) -> std::ffi::OsString {
     let mut flag = std::ffi::OsString::from(name);
     flag.push(path);
     flag
