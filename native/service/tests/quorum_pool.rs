@@ -10,6 +10,8 @@
 mod catalog;
 #[path = "quorum_pool/child.rs"]
 mod child;
+#[path = "quorum_pool/deferred.rs"]
+mod deferred;
 #[path = "quorum_pool/wire.rs"]
 mod pool_wire;
 #[path = "../examples/forge-verify/process.rs"]
@@ -139,7 +141,11 @@ struct LivePool {
 
 impl LivePool {
     async fn start(root: &Path, config: &Path, addr: SocketAddrV4) -> Self {
-        let process = Managed::start(root, "pool", &mut pool(config, addr.port()));
+        Self::launch(root, &mut pool(config, addr.port()), addr).await
+    }
+
+    async fn launch(root: &Path, command: &mut Command, addr: SocketAddrV4) -> Self {
+        let process = Managed::start(root, "pool", command);
         let ready = format!("{addr}\n");
         until(START, "pool readiness", || {
             process.alive();
@@ -284,6 +290,24 @@ async fn quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts() ->
 async fn quorum_pool_keeps_replacement_when_sibling_dies_before_readiness_is_consumed() -> Result<()>
 {
     tokio::time::timeout(Duration::from_secs(90), unconsumed_readiness()).await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires trusted Bazel 7.6.1, etcd and etcdctl on Linux"]
+async fn bazel_deferred_owner_loss() -> Result<()> {
+    let root = TestRoot::new()?;
+    let mut catalog = catalog::Catalog::start(&root).await;
+    let SocketAddr::V4(addr) = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()? else {
+        unreachable!()
+    };
+    // A router RAM hit could conceal an unreadable replica.
+    let mut command = pool(&catalog.config, addr.port());
+    command.env_remove("FORGE_FRONTEND_RAM_BYTES");
+    let live = LivePool::launch(root.path(), &mut command, addr).await;
+    let result = deferred::run(&root, &mut catalog, addr).await;
+    live.process.stop().await;
+    catalog.stop().await;
+    result
 }
 
 async fn unconsumed_readiness() -> Result<()> {
