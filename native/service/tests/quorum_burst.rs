@@ -300,7 +300,8 @@ async fn metadata_saturation_bounds_waiters_and_recovers_without_replaying_mutat
     // The transport limits each HTTP/2 connection to eight streams too.
     let (unary, streaming) = tokio::join!(fixture.channel(), fixture.channel());
     let mut writes = JoinSet::new();
-    for object in uploads.iter().cloned() {
+    for object in &uploads {
+        let object = object.clone();
         let client = client.clone();
         writes.spawn(async move {
             let failure = write(&client, &object)
@@ -402,7 +403,7 @@ async fn metadata_saturation_bounds_waiters_and_recovers_without_replaying_mutat
     let fresh = contenders.last().unwrap();
     assert_eq!(
         missing(&client, fresh).await.unwrap(),
-        [fresh.digest.clone()]
+        std::slice::from_ref(&fresh.digest)
     );
     batch_upload(&client, fresh)
         .await
