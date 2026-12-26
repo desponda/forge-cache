@@ -634,6 +634,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             guest::router();
             return frontend::cluster::quorum_router(file, port.parse()?).await;
         }
+        #[cfg(target_os = "linux")]
+        [_, cmd, file, port] if cmd == "guest-quorum-pool" && port == "19000" => {
+            guest::router();
+            return match frontend::cluster::quorum_pool(file, port).await {
+                Ok(()) => Ok(()),
+                Err(error) => frontend::cluster::quorum_pool_fail(error),
+            };
+        }
+        #[cfg(target_os = "linux")]
+        [_, cmd, parent, file, port, inode, pin]
+            if cmd == "guest-quorum-pool-worker" && port == "19000" =>
+        {
+            guest::router();
+            return frontend::cluster::quorum_pool_worker(parent, file, port, inode, pin).await;
+        }
         [_, cmd, dir, port] if cmd == "guest-owner" => {
             return serve_owner(dir, port, true, None).await;
         }
@@ -941,6 +956,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ) =>
         {
             return Err(format!("missing or invalid {cmd} arguments").into());
+        }
+        #[cfg(not(feature = "guest-lab"))]
+        [_, cmd, ..]
+            if matches!(
+                cmd.as_str(),
+                "guest-quorum-pool" | "guest-quorum-pool-worker"
+            ) =>
+        {
+            return Err("guest-quorum-pool requires the Linux guest-lab build".into());
         }
         #[cfg(not(feature = "guest-lab"))]
         [_, cmd, ..] if cmd == "guest-quorum-health" => {

@@ -3,10 +3,14 @@
 set -eu
 export LC_ALL=C
 
-if [ "$#" -ne 1 ] || [ ! -f "$1" ] || [ ! -r "$1" ]; then
-    printf '%s\n' 'usage: sh outage-evidence.sh READABLE_RECEIPT_FILE' >&2
+if { [ "$#" -ne 1 ] && { [ "$#" -ne 2 ] || [ "$2" != pooled ]; }; } ||
+    [ ! -f "$1" ] || [ ! -r "$1" ]; then
+    printf '%s\n' 'usage: sh outage-evidence.sh READABLE_RECEIPT_FILE [pooled]' >&2
     exit 2
 fi
+
+pooled=0
+if [ "$#" -eq 2 ]; then pooled=1; fi
 
 # Cap both reads even if a caller supplies a large file. The byte count also
 # makes awk reject an unterminated final line.
@@ -17,7 +21,7 @@ if [ "$bytes" -gt "$limit" ]; then
     exit 1
 fi
 
-head -c "$((limit + 1))" <"$1" | awk -v bytes="$bytes" '
+head -c "$((limit + 1))" <"$1" | awk -v bytes="$bytes" -v pooled="$pooled" '
     function fail(message) {
         printf "outage receipt row %d: %s\n", NR, message > "/dev/stderr"
         failed = 1
@@ -69,8 +73,8 @@ head -c "$((limit + 1))" <"$1" | awk -v bytes="$bytes" '
         phase = progress[lane] + 1
         expect("event", event[phase])
         if (fields != width[phase]) fail("unexpected event field count")
-        expect("write_port", 19000 + lane)
-        expect("read_port", 19001 - lane)
+        expect("write_port", 19000 + (pooled ? 0 : lane))
+        expect("read_port", pooled ? 19000 : 19001 - lane)
         expect("expected_group", (id < 262 ? 1 : 0))
         expect("size_bytes", 131072)
         expect("sha256", "\"" blob[id] "\"")
@@ -113,7 +117,7 @@ head -c "$((limit + 1))" <"$1" | awk -v bytes="$bytes" '
         expect("passed", "true")
         expect("first", 256)
         expect("count", 8)
-        expect("ports", "[19000,19001]")
+        expect("ports", pooled ? "[19000,19000]" : "[19000,19001]")
         expect("weights", "[1,1]")
         expect("group_counts", "[2,6]")
         expect("cas_acknowledged", 8)

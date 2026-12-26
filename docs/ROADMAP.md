@@ -28,8 +28,8 @@ test does not prove the team can replace a lost drive.
 
 | Delivery | Acceptance check | Current obstacle |
 | --- | --- | --- |
-| Install and understand a build | Start from a clean checkout, run the trial, attach a project, and explain cold, warm and edited actions from real logs. | The launcher passed from a clean Linux checkout. The team trial used the kit's role commands. Repeat the [walkthrough](TEAM_ACCEPTANCE.md) under the installed service manager. |
-| Keep one service available | Stop a router, then an owner. Reconnect at the same address, verify hits, publish an edit, observe repair, grow online and reopen cold. Report interrupted requests. | The [shared listener](VERIFICATION.md#shared-endpoint-and-storage-recovery) passed on one host with faults between builds. Interrupt traffic during the faults, measure interrupted RPCs and repeat across hosts. |
+| Install and understand a build | Start from a clean checkout, run the trial, attach a project, and explain cold, warm and edited actions from real logs. | Both the launcher and the [installed service](VERIFICATION.md#installed-service-and-cold-reboot) passed a cold start. Combine the [full growth walkthrough](TEAM_ACCEPTANCE.md) and the installed service on one revision. |
+| Keep one service available | Stop a router, then an owner. Reconnect at the same address, verify hits, publish an edit, observe repair, grow online and reopen cold. Report interrupted requests. | [Ten guests](../test/guest/quorum-growth/vm/POOL.md) reopened on retained disks after worker, owner and voter failures. Measure interrupted requests during replacement and repeat on independent hardware. |
 | Keep accepting builds | Fill the cache, recover space during traffic, and account for acknowledged data after restart. Compare whole builds under identical durability. | [Retiring an action](QUORUM_ACTION_RETIRE.md) recovers metadata quota at the 64 MiB limit. Shared catalogs still stop at 65,536 receipts or 16,384 actions. Blob and receipt reclamation under load remain open. |
 
 Each delivery has an implementation owner and a separate verifier. Bring

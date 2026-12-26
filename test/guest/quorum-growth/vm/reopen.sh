@@ -14,7 +14,7 @@ case "$#:${1-}" in
     0:|1:guest-batch-first|1:guest-stream-first) ;;
     *) fail 'usage: sh reopen.sh [guest-batch-first|guest-stream-first]' ;;
 esac
-ack_env=
+ack_env= pooled=0
 # Pin the independent oracle to the selected fixture, never to observed totals.
 first=0 last=255 count=256 moved=128 routes=512 copies=768
 routed_bytes=67108864 direct_bytes=100663296
@@ -28,6 +28,11 @@ if [ -e /host/outage-mode ] || [ -L /host/outage-mode ]; then
     # ID 255 plus eight writes during the combined outage. Each blob is 128 KiB.
     first=255 last=263 count=9 moved=7 routes=18 copies=27
     routed_bytes=2359296 direct_bytes=3538944
+fi
+if [ -e /host/pooled-mode ] || [ -L /host/pooled-mode ]; then
+    [ -n "$ack_env" ] && [ "$#" -eq 0 ] && [ -f /host/pooled-mode ] &&
+        [ ! -L /host/pooled-mode ] && [ ! -s /host/pooled-mode ] || fail 'invalid /host/pooled-mode'
+    pooled=1 a=19000 b=19000
 fi
 awk '$2 == "/data" {count++; if ($3 == "ext4") ext4++}
      END {exit !(count == 1 && ext4 == 1)}' /proc/mounts ||
@@ -195,6 +200,10 @@ start_router() {
     # store files. The size limit bounds their console capture.
     (
         ulimit -f 32
+        if [ "$pooled" = 1 ]; then
+            exec env -i LC_ALL=C PATH="$PATH" TMPDIR=/run "$ack_env" FORGE_FRONTEND_RAM_BYTES=33554432 \
+                FORGE_FRONTEND_RAM_ADMISSION=second-hit /host/forge-service guest-quorum-pool "$config" "$port"
+        fi
         exec env -i LC_ALL=C PATH="$PATH" TMPDIR=/run ${ack_env:+"$ack_env"} \
             /host/forge-service guest-quorum-router "$config" "$port"
     ) >"$scratch/router-$port.out" 2>&1 &
@@ -203,8 +212,9 @@ start_router() {
     if [ "$port" = "$a" ]; then pa=$launched ba=$started; else pb=$launched bb=$started; fi
     trap 'fail "received a termination signal"' HUP INT TERM
     [ "$interrupted" = 0 ] || fail 'interrupted during router startup'
-    polls=0
-    while live "$launched" "$started" && [ "$polls" -lt 200 ]; do
+    polls=0 cap=200
+    if [ "$pooled" = 1 ]; then cap=320; fi
+    while live "$launched" "$started" && [ "$polls" -lt "$cap" ]; do
         if grep -Fxq "127.0.0.1:$port" "$scratch/router-$port.out"; then
             live "$launched" "$started" || break
             return
@@ -215,7 +225,7 @@ start_router() {
     fail "router $port did not become ready"
 }
 routers_alive() {
-    live "$pa" "$ba" && live "$pb" "$bb" || fail 'a router exited before verification finished'
+    live "$pa" "$ba" && { [ "$pooled" = 1 ] || live "$pb" "$bb"; } || fail 'a router exited before verification finished'
 }
 
 if [ "$#" -eq 1 ]; then
@@ -229,9 +239,14 @@ revision=$(status_revision status-before)
 route_pins "$revision"
 if [ -n "$ack_env" ]; then cp "$scratch/route.bin" "$scratch/route-before.bin"; fi
 start_router "$a"
-start_router "$b"
-capture routed 90 /host/quorum-growth-probe verify "$a" "$b" "$first" "$count" ||
-    fail 'routed CAS, write status, or action readback failed'
+if [ "$pooled" = 1 ]; then
+    capture routed 90 /host/quorum-growth-probe guest-pool verify "$first" "$count" ||
+        fail 'pooled CAS, write status, or action readback failed'
+else
+    start_router "$b"
+    capture routed 90 /host/quorum-growth-probe verify "$a" "$b" "$first" "$count" ||
+        fail 'routed CAS, write status, or action readback failed'
+fi
 routers_alive
 check_fields "$scratch/routed.out" '"schema":"forge-quorum-growth-probe-v1"[,}]' \
     '"event":"summary"[,}]' '"mode":"verify"[,}]' "\"first\":$first[,}]" "\"count\":$count[,}]" \
@@ -264,19 +279,22 @@ if [ -n "$ack_env" ]; then
 fi
 [ "$(fingerprint)" = "$config_before" ] || fail 'persisted configuration changed during verification'
 routers_alive
-kill -TERM "$pa" && kill -TERM "$pb" || fail 'cannot request router shutdown'
-polls=0
+kill -TERM "$pa" && { [ "$pooled" = 1 ] || kill -TERM "$pb"; } || fail 'cannot request router shutdown'
+polls=0 cap=320
+if [ "$pooled" = 1 ]; then cap=360; fi
 while live "$pa" "$ba" || live "$pb" "$bb"; do
-    [ "$polls" -lt 320 ] || fail 'router shutdown deadline'
+    [ "$polls" -lt "$cap" ] || fail 'router shutdown deadline'
     polls=$((polls+1))
     sleep .1
 done
 collect "$pa" "$ba" 0 || fail "cannot collect router $a exit"
 pa=
 [ "$status" -eq 0 ] || fail "router $a exited $status after SIGTERM"
-collect "$pb" "$bb" 0 || fail "cannot collect router $b exit"
-pb=
-[ "$status" -eq 0 ] || fail "router $b exited $status after SIGTERM"
+if [ "$pooled" = 0 ]; then
+    collect "$pb" "$bb" 0 || fail "cannot collect router $b exit"
+    pb=
+    [ "$status" -eq 0 ] || fail "router $b exited $status after SIGTERM"
+fi
 
 cat "$scratch/status-before.out" "$scratch/routed.out" "$scratch/direct.out"
 rm -rf -- "$scratch" || fail 'cannot remove verification scratch'

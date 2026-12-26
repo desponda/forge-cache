@@ -37,6 +37,19 @@ if [ -e /host/outage-mode ] || [ -L /host/outage-mode ]; then
     mode=guest-repair
 fi
 
+if [ -e /host/pooled-mode ] || [ -L /host/pooled-mode ]; then
+    [ "$mode" = guest-repair ] && [ -f /host/pooled-mode ] && [ ! -L /host/pooled-mode ] &&
+        [ ! -s /host/pooled-mode ] || fail 'invalid pooled outage mode marker'
+    mode=guest-pool-repair
+fi
+
+if [ -e /host/continuity-mode ] || [ -L /host/continuity-mode ]; then
+    [ "$mode" = guest-pool-repair ] && [ -f /host/continuity-mode ] &&
+        [ ! -L /host/continuity-mode ] && [ ! -s /host/continuity-mode ] ||
+        fail 'invalid pooled continuity mode marker'
+    mode=guest-pool-continuity
+fi
+
 if [ -e /host/pending-order ] || [ -L /host/pending-order ]; then
     [ "$mode" = guest-repair ] && [ -f /host/pending-order ] && [ ! -L /host/pending-order ] &&
         [ "$(wc -c </host/pending-order)" -le 19 ] || fail 'invalid pending-loss marker'
@@ -92,10 +105,12 @@ control() {
     export TMPDIR=/data
     if [ "$phase" = fresh ]; then
         sh /host/growth.sh "$mode"
-        if [ "$mode" = guest-repair ]; then
-            # Retain the bounded per-item receipt outside the guest.
-            cat /data/evidence/outage.out
-        fi
+        case "$mode" in
+            guest-repair|guest-pool-repair|guest-pool-continuity) cat /data/evidence/outage.out ;;
+        esac
+        case "$mode" in
+            guest-pool-*) cat /data/evidence/pool-respawn.out ;;
+        esac
         sha256sum /data/catalog.conf
         case "$mode" in
             guest-*-first)
@@ -122,14 +137,15 @@ control() {
             fi
             cat /data/evidence/traffic-postflight.jsonl /data/evidence/traffic-direct.jsonl
         fi
-        if [ "$mode" = guest-repair ]; then
+        case "$mode" in guest-repair|guest-pool-*)
             # Bind the cold checks to the actual generation and ordered
             # owner identities that completed the fresh repair.
             printf 'OUTAGE_CATALOG '
             cat /data/evidence/active.out
             printf 'OUTAGE_COPIES '
             cat /data/evidence/direct-all.jsonl
-        fi
+            ;;
+        esac
     else
         case "$mode" in
             guest-*-first) sh /host/reopen.sh "$mode" ;;

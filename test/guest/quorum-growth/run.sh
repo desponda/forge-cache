@@ -6,11 +6,23 @@ set -efu
 umask 077
 export LC_ALL=C TMPDIR=/data PATH=/bin:/sbin:/usr/bin:/usr/sbin
 
-fail() { printf 'QUORUM_GROWTH_FAIL %s\n' "$*" >&2; exit 1; }
+fail() {
+    printf 'QUORUM_GROWTH_FAIL %s\n' "$*" >&2
+    if [ "${pooled:-0}" = 1 ] && [ -n "${out:-}" ]; then
+        for log in pool-respawn.err router-pool.err; do
+            if [ -s "$out/$log" ]; then
+                printf 'QUORUM_POOL_DIAGNOSTIC %s\n' "$log" >&2
+                tail -c 4096 "$out/$log" >&2 || :
+                printf '\n' >&2
+            fi
+        done
+    fi
+    exit 1
+}
 
 # In guest mode a separate launcher supervises owner and voter lifetimes.
 # Its control VM can only reach the fixed lab links.
-repair=0 negative=0 loss_order=
+repair=0 pooled=0 negative=0 loss_order= pool_fault=respawn
 magic=666f7267652d636174616c6f672d636f6e6669672d763100
 case "$#:${1:-}" in
     0:|1:verify-negative)
@@ -18,9 +30,13 @@ case "$#:${1:-}" in
         if [ "$#" = 1 ]; then negative=1; fi
         ;;
     1:guest) remote=1 prefix=guest- first_voter=198.51.100.2 abort_count=0000000000000000 ;;
-    1:repair|1:guest-repair|1:batch-first|1:stream-first|1:guest-batch-first|1:guest-stream-first)
+    1:repair|1:guest-repair|1:guest-pool-repair|1:guest-pool-continuity|1:batch-first|1:stream-first|1:guest-batch-first|1:guest-stream-first)
         case "$1" in
-            guest-repair) remote=1 prefix=guest- first_voter=198.51.100.2 ;;
+            guest-repair|guest-pool-repair|guest-pool-continuity)
+                remote=1 prefix=guest- first_voter=198.51.100.2
+                if [ "$1" != guest-repair ]; then pooled=1; fi
+                if [ "$1" = guest-pool-continuity ]; then pool_fault=continuity; fi
+                ;;
             guest-*-first) remote=1 prefix=guest- first_voter=198.51.100.2 loss_order=$1 ;;
             repair) remote=0 prefix= first_voter=127.0.0.1 ;;
             *) remote=0 prefix= first_voter=127.0.0.1 loss_order=$1 ;;
@@ -28,7 +44,7 @@ case "$#:${1:-}" in
         repair=1 abort_count=0000000000000000
         magic=666f7267652d636174616c6f672d636f6e6669672d326100
         ;;
-    *) fail 'usage: sh run.sh [guest|repair|guest-repair|verify-negative|batch-first|stream-first|guest-batch-first|guest-stream-first]' ;;
+    *) fail 'usage: sh run.sh [guest|repair|guest-repair|guest-pool-repair|guest-pool-continuity|verify-negative|batch-first|stream-first|guest-batch-first|guest-stream-first]' ;;
 esac
 [ -r /proc/uptime ] || fail 'expected Linux procfs'
 awk '$2 == "/data" {
@@ -59,6 +75,7 @@ jobs=$out/jobs
 mkdir "$out" "$jobs"
 config=/data/catalog.conf
 router_a=19000 router_b=19001
+if [ "$pooled" = 1 ]; then router_b=$router_a; fi
 voters=19201,19202,19203
 source_triple=19101,19102,19103
 target_triple=19104,19105,19106
@@ -170,21 +187,32 @@ launch() {
         case "$2" in quorum-*|guest-quorum-*) set -- env FORGE_MIRROR_ACKS=2 "$@" ;; esac
     fi
     [ ! -e "$jobs/$launch_name" ] || fail "duplicate job $launch_name"
-    mkfifo "$out/$launch_name.out.pipe" "$out/$launch_name.err.pipe"
     interrupted=0
     trap 'interrupted=1' HUP INT TERM
-    (
-        head -c "$((launch_cap + 1))" >"$out/$launch_name.out"
-        exec cat >/dev/null
-    ) <"$out/$launch_name.out.pipe" &
-    register "$launch_name.out-reader" "$!"
-    (
-        head -c 16385 >"$out/$launch_name.err"
-        exec cat >/dev/null
-    ) <"$out/$launch_name.err.pipe" &
-    register "$launch_name.err-reader" "$!"
-    env -i LC_ALL=C TMPDIR="$TMPDIR" PATH="$PATH" "$@" \
-        >"$out/$launch_name.out.pipe" 2>"$out/$launch_name.err.pipe" &
+    if [ "$launch_name" = router-pool ]; then
+        # The supervisor writes best-effort, nonblocking diagnostics. A
+        # pipe can lose a worker-ready line before the capture reader
+        # drains it. This metadata-only pool opens no durable data file;
+        # a per-child file limit bounds its regular stdout/stderr sinks.
+        (
+            ulimit -f 16
+            exec env -i LC_ALL=C TMPDIR="$TMPDIR" PATH="$PATH" "$@"
+        ) >"$out/$launch_name.out" 2>"$out/$launch_name.err" &
+    else
+        mkfifo "$out/$launch_name.out.pipe" "$out/$launch_name.err.pipe"
+        (
+            head -c "$((launch_cap + 1))" >"$out/$launch_name.out"
+            exec cat >/dev/null
+        ) <"$out/$launch_name.out.pipe" &
+        register "$launch_name.out-reader" "$!"
+        (
+            head -c 16385 >"$out/$launch_name.err"
+            exec cat >/dev/null
+        ) <"$out/$launch_name.err.pipe" &
+        register "$launch_name.err-reader" "$!"
+        env -i LC_ALL=C TMPDIR="$TMPDIR" PATH="$PATH" "$@" \
+            >"$out/$launch_name.out.pipe" 2>"$out/$launch_name.err.pipe" &
+    fi
     register "$launch_name" "$!"
     trap 'fail "received a termination signal"' HUP INT TERM
     [ "$interrupted" -eq 0 ] || fail 'interrupted during child registration'
@@ -194,12 +222,14 @@ collect() {
     collect_name=$1
     await_exit "$collect_name" "$2" || fail "deadline waiting for $collect_name"
     collected=$waited
-    for stream in out err; do
-        await_exit "$collect_name.$stream-reader" 3 ||
-            fail "deadline draining $collect_name $stream"
-        [ "$waited" -eq 0 ] || fail "failed to drain $collect_name $stream"
-        rm "$out/$collect_name.$stream.pipe"
-    done
+    if [ "$collect_name" != router-pool ]; then
+        for stream in out err; do
+            await_exit "$collect_name.$stream-reader" 3 ||
+                fail "deadline draining $collect_name $stream"
+            [ "$waited" -eq 0 ] || fail "failed to drain $collect_name $stream"
+            rm "$out/$collect_name.$stream.pipe"
+        done
+    fi
     [ "$(wc -c <"$out/$collect_name.out")" -le "$3" ] &&
         [ "$(wc -c <"$out/$collect_name.err")" -le 16384 ] ||
         fail "capture limit exceeded for $collect_name"
@@ -219,7 +249,7 @@ refusal() {
 
 listener() {
     listen_end=$(seconds)
-    listen_end=$((listen_end + 18))
+    listen_end=$((listen_end + ${3:-18}))
     while running "$1"; do
         if grep -Fxq "127.0.0.1:$2" "$out/$1.out" && running "$1"; then
             return
@@ -234,7 +264,7 @@ listener() {
 stop_server() {
     running "$1" || fail "$1 exited before the requested stop"
     kill "-$2" "$running_pid" || fail "cannot send $2 to $1"
-    collect "$1" 18 16384
+    collect "$1" "${4:-18}" 16384
     [ "$collected" -eq "$3" ] || fail "$1 exit $collected after $2"
     mark "stopped role=$1 signal=$2 status=$collected"
 }
@@ -284,7 +314,11 @@ start_router() {
 }
 
 probe() {
-    launch "$1" 131072 /host/quorum-growth-probe "$2" "$router_a" "$router_b" "$3" "$4"
+    if [ "$pooled" = 1 ]; then
+        launch "$1" 131072 /host/quorum-growth-probe guest-pool "$2" "$3" "$4"
+    else
+        launch "$1" 131072 /host/quorum-growth-probe "$2" "$router_a" "$router_b" "$3" "$4"
+    fi
     complete "$1" 120 131072
     probe_receipt "$out/$1.out" "$2" "$3" "$4"
     mv "$out/$1.out" "$out/$1.jsonl"
@@ -532,8 +566,15 @@ else
 fi
 complete init 30 4096
 bootstrap_pins
-start_router router-a-initial "$router_a"
-start_router router-b-initial "$router_b"
+if [ "$pooled" = 1 ]; then
+    launch router-pool 16384 env FORGE_MIRROR_ACKS=2 FORGE_FRONTEND_RAM_BYTES=33554432 \
+        FORGE_FRONTEND_RAM_ADMISSION=second-hit /host/forge-service guest-quorum-pool "$config" "$router_a"
+    listener router-pool "$router_a" 32
+    mark "router_ready role=router-pool port=$router_a"
+else
+    start_router router-a-initial "$router_a"
+    start_router router-b-initial "$router_b"
+fi
 if [ -n "$loss_order" ]; then
     if [ "$remote" = 1 ]; then
         . /host/outage.sh
