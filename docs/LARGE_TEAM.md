@@ -190,6 +190,8 @@ This option does not change CAS downloads: they still stream and verify
 the requested payload bytes. Action publication, repair, append, growth
 and replacement continue their existing full-byte verification paths.
 Presence, RAM and the startup probe are never used as payload proof.
+The [paired action replay](../native/service/examples/verify-load/SHARED_LARGE.md)
+measures the impact on lookup and download traffic separately.
 Standard catalogs and guest-lab roles are unchanged. To roll back,
 restart routers or pools with this flag unset or `0` first, then restart
 owners with it unset or `0`, preserving their original identities and

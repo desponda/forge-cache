@@ -28,6 +28,12 @@ affected objects on the returned volume after every repair. The
 runs slowed down. Repeat against independent disks with a growing
 catalog and real build traffic before sizing a deployment.
 
+The [paired large action replay](../native/service/examples/verify-load/SHARED_LARGE.md#measured-on-one-linux-host)
+on a shared catalog verified the same 16 MiB + 1 B file at an owner on
+every hit. The median combined lookup and download time fell by 18.8%
+across four single-client runs. Measure different layouts, concurrent
+writers and real device traffic before projecting throughput.
+
 The [small dependency trial](VERIFICATION.md#small-action-dependency-verification)
 verified 22 distinct files with three owner calls per action hit. The
 control used 22 calls. On one Linux guest the medians fell from
