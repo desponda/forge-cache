@@ -13,6 +13,13 @@ used the systemd user manager. It verified warm hits, worker replacement,
 repair, online expansion and a full guest reboot. Earlier trials used
 direct role commands. Keep results for each launch method separate.
 
+For a separate compiler workload, run the
+[Rust workspace](../test/team-workspace/README.md) on a fresh disposable
+team cache. Run it in its own rehearsal so the 13 actions and extra
+repair work do not change the counts below. The
+[deferred download test](VERIFICATION.md#deferred-bazel-downloads)
+creates its own pool and stops an owner after the client accepts hits.
+
 ## 1. Seed and verify the dedicated cache
 
 Follow [Start from source](TEAM_CACHE.md#start-from-source) from a fresh test

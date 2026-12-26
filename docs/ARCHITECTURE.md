@@ -26,6 +26,14 @@ any pending announcement before selecting which slot to restart. The
 [pool](QUORUM_POOL.md) does not retry ambiguous writes. A supervisor or
 host failure still requires separate recovery.
 
+Bazel may accept a cached action result long before it downloads the
+outputs. A missing dependency detected at lookup can prevent a hit.
+After a hit, a later missing blob can fail the build. A router therefore
+needs a surviving copy through both operations. The
+[deferred download trial](VERIFICATION.md#deferred-bazel-downloads)
+stops one owner between them with router RAM disabled. There is no
+cross-RPC lease for a client that holds an old action result.
+
 The [shared catalog](QUORUM.md) coordinates independent routers.
 Routers share CAS publication receipts, encoded action results and accounting
 in a dedicated three-voter etcd cluster. Owners still hold the bytes. New

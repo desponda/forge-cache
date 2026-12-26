@@ -1,0 +1,15 @@
+load(":onboard.bzl", "release", "utility")
+
+utility(name = "capacity", src = "capacity.rs", arguments = ["1", "3", "32", "75"])
+
+utility(name = "cutover", src = "cutover_oracle.rs")
+
+utility(
+    name = "disk",
+    src = "disk-deltas.rs",
+    snapshots = ["fixtures/before.stat", "fixtures/after.stat"],
+)
+
+release(name = "reports", deps = [":capacity", ":cutover", ":disk"])
+
+exports_files(["run-id", "toolchain.receipt"])

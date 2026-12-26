@@ -134,6 +134,9 @@ jobs:
           "${replay[@]}" --weighted-growth
           "${replay[@]}" --live-growth
           "${replay[@]}" --rebuild
+          native/service/target/debug/examples/bazel-evidence workspace \
+            native/service/target/debug/forge-service "$RUNNER_TEMP/bazel" \
+            "$(rustc --print sysroot)/bin/rustc" test/team-workspace/run.sh
       - name: Verify cold, warm and edited Bazel HTTP builds
         if: runner.os == 'Windows'
         shell: pwsh

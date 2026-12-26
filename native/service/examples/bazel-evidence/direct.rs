@@ -18,7 +18,10 @@ use tonic::{
 };
 
 const MEMBER: &str = "x-forge-static-replica-v1";
-const LIMIT: usize = 64 << 10;
+// The Rust workspace includes linked binaries. Stream and hash them one
+// frame at a time under the same wire bound as the small replay fixtures.
+const FRAME_LIMIT: usize = 64 << 10;
+pub(super) const LIMIT: usize = 8 << 20;
 const FILE_LIMIT: usize = 16;
 
 pub(super) struct Owner {
@@ -111,7 +114,8 @@ impl Owner {
             if self.pin != id {
                 return Err("owner changed identity".into());
             }
-            let mut client = ByteStreamClient::new(channel).max_decoding_message_size(LIMIT + 16);
+            let mut client =
+                ByteStreamClient::new(channel).max_decoding_message_size(FRAME_LIMIT + 16);
             for file in files {
                 read(&mut client, file, Some(&self.pin)).await?;
             }

@@ -3,9 +3,10 @@ set -eu
 
 usage() {
     cat <<'EOF'
-Usage: ./try-forge [--help]
+Usage: ./try-forge [--rust-workspace | --help]
 
-Run the live-recovery Bazel trial on Linux with three Bazel jobs.
+Run the live-recovery Bazel trial on Linux with three Bazel jobs by default.
+Use --rust-workspace to run the Rust workspace cache trial.
 Requires Cargo, rustc, and an installed standalone Bazel 7.6.1 binary.
 Set BAZEL to a binary path or command name to override bazel on PATH.
 Set CARGO_NET_OFFLINE=true to use cached Rust dependencies.
@@ -22,7 +23,8 @@ fail() {
 }
 
 case "$#:${1-}" in
-    0:) ;;
+    0:) mode=recovery ;;
+    1:--rust-workspace) mode=workspace ;;
     1:-h|1:--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
 esac
@@ -87,6 +89,22 @@ case $host in
     ''|*[!A-Za-z0-9_-]*) fail 'cannot determine the Rust host target' ;;
 esac
 
+if [ "$mode" = workspace ]; then
+    workspace_runner=$checkout/test/team-workspace/run.sh
+    [ -f "$workspace_runner" ] && [ -x "$workspace_runner" ] ||
+        fail 'test/team-workspace/run.sh must be executable'
+    sysroot=$(cd "$checkout" && "$rustc" --print sysroot) || fail 'cannot determine the Rust sysroot'
+    case $sysroot in
+        /*) ;;
+        *) fail 'Rust sysroot must be absolute' ;;
+    esac
+    # Rustup shims require the caller's environment. Use the selected
+    # toolchain's native compiler inside the trial's clean environment.
+    [ -f "$sysroot/bin/rustc" ] && [ -x "$sysroot/bin/rustc" ] ||
+        fail 'Rust sysroot does not contain an executable bin/rustc'
+    native_rustc=$(realpath -- "$sysroot/bin/rustc") || fail 'cannot resolve the Rust compiler'
+fi
+
 # An explicit host target prevents Cargo configuration from selecting a
 # cross-built executable or leaving a stale native binary at this path.
 (
@@ -100,5 +118,9 @@ runner=$release/examples/bazel-evidence
 [ -f "$service" ] && [ -x "$service" ] && [ -f "$runner" ] && [ -x "$runner" ] ||
     fail 'Cargo did not produce both release executables'
 
-exec env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$scratch" \
-    "$runner" run "$service" "$bazel" --live-recovery --jobs=3
+if [ "$mode" = workspace ]; then
+    set -- workspace "$service" "$bazel" "$native_rustc" "$workspace_runner"
+else
+    set -- run "$service" "$bazel" --live-recovery --jobs=3
+fi
+exec env -i PATH=/usr/bin:/bin LC_ALL=C TMPDIR="$scratch" "$runner" "$@"

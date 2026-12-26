@@ -84,9 +84,25 @@ async fn pinned_write(
     unanswered
 }
 
+// Establish a round trip after the complete request, without ever starting
+// a response. Otherwise the reset can race an outstanding HTTP/2 control
+// write. A closed stream alone is insufficient evidence for an abort.
+async fn before_reset(connection: &mut h2::server::Connection<TcpStream, Bytes>) {
+    let mut ping = connection.ping_pong().expect("one reset per connection");
+    tokio::select! {
+        ack = ping.ping(h2::Ping::opaque()) => {
+            ack.expect("router acknowledged the request-side barrier");
+        }
+        closed = poll_fn(|cx| connection.poll_closed(cx)) => {
+            panic!("pending connection closed before the reset barrier: {closed:?}");
+        }
+    }
+}
+
 async fn accept_pinned_write_and_reset(listener: &TcpListener, enrolled: [u8; 32]) {
     let mut connection = open(listener).await;
     let unanswered = pinned_write(&mut connection, enrolled, MOVING).await;
+    before_reset(&mut connection).await;
     // Drop the transport while the response is still unstarted.
     drop(connection);
     drop(unanswered);
@@ -119,9 +135,10 @@ async fn established_pending_owner_reset_aborts_and_publishes_on_the_active_trip
     // Keeping the listening socket open through the RPC rules out a
     // subsequent TCP connection refusal as the source of the rollback.
     drop(listener);
-    written.expect("confirmed rollback should let all active owners acknowledge");
-
     let after = fixture.status();
+    written.unwrap_or_else(|error| {
+        panic!("active owners must acknowledge after reset: {error:?}, catalog: {after}");
+    });
     assert!(after["revision"].as_i64().unwrap() > prepared["revision"].as_i64().unwrap());
     let mut expected = prepared;
     expected["revision"] = after["revision"].clone();
@@ -199,12 +216,14 @@ async fn concurrent_resets_on_one_router_share_the_exact_abort() {
             SECOND,
         );
         let unanswered = pinned_write(&mut connection, first_pin, MOVING).await;
+        before_reset(&mut connection).await;
         drop(connection);
         drop(unanswered);
     };
     let second_owner = async {
         let mut connection = open(&second).await;
         let unanswered = pinned_write(&mut connection, second_pin, SECOND).await;
+        before_reset(&mut connection).await;
         waiting.send(()).unwrap();
         tokio::select! {
             signal = reset => signal.expect("release second destination reset"),
