@@ -1,0 +1,293 @@
+//! Linux same-socket quorum pool acceptance with real local voters and owners.
+//! To run the full drill, set FORGE_TEST_ETCD and FORGE_TEST_ETCDCTL to absolute
+//! paths of trusted local binaries, then run on Linux from the repository root:
+//! cargo test --offline --locked --manifest-path native/service/Cargo.toml
+//!   --test quorum_pool -- --ignored --exact
+//!   quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts
+#![cfg(target_os = "linux")]
+
+#[path = "quorum_pool/catalog.rs"]
+mod catalog;
+#[path = "quorum_pool/child.rs"]
+mod child;
+#[path = "../examples/forge-verify/process.rs"]
+#[allow(dead_code)]
+mod process;
+#[allow(dead_code)]
+mod support;
+#[path = "quorum_pool/wire.rs"]
+mod wire;
+
+#[allow(dead_code, clippy::doc_lazy_continuation)]
+mod wire_proto {
+    tonic::include_proto!("api");
+}
+
+mod codec {
+    pub type BatchCodec<T, U> = tonic_prost::ProstCodec<T, U>;
+}
+
+use child::{Managed, Process, until};
+use rustix::process::Signal;
+use std::{
+    collections::BTreeSet,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    time::Duration,
+};
+use support::TestRoot;
+use wire::{Item, connect, verify};
+use wire_proto::build::bazel::remote::execution::v2 as api;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const START: Duration = Duration::from_secs(15);
+const CALL: Duration = Duration::from_secs(5);
+const CAPTURE: usize = 8192;
+
+fn service(verb: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_forge-service"));
+    command
+        .env_clear()
+        .env("TOKIO_WORKER_THREADS", "2")
+        .arg(verb);
+    command
+}
+
+fn pool(config: &Path, port: u16) -> Command {
+    let mut command = service("quorum-pool");
+    command
+        .arg(config)
+        .arg(port.to_string())
+        .env("FORGE_MIRROR_ACKS", "2")
+        .env("FORGE_FRONTEND_RAM_BYTES", "1048576");
+    command
+}
+
+fn triple(ports: [u16; 3]) -> String {
+    ports.map(|port| port.to_string()).join(",")
+}
+
+fn refusal(command: &mut Command) -> String {
+    let Output {
+        status,
+        stdout,
+        stderr,
+    } = process::output(command, START, CAPTURE).expect("bounded CLI rejection");
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "{status}: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    assert!(stdout.is_empty(), "rejected command printed readiness");
+    String::from_utf8(stderr).unwrap()
+}
+
+#[test]
+fn quorum_pool_refuses_zero_port_and_invalid_bootstrap() {
+    let root = TestRoot::new().unwrap();
+    let config = root.path().join("invalid.conf");
+    std::fs::write(&config, b"invalid bootstrap").unwrap();
+    let zero = refusal(&mut pool(&config, 0));
+    let diagnostic = zero.to_ascii_lowercase();
+    assert!(
+        diagnostic.contains("port") && !diagnostic.contains("usage:"),
+        "expected pool-specific port refusal, got {zero:?}"
+    );
+    let bad = refusal(&mut pool(&config, 19079));
+    let diagnostic = bad.to_ascii_lowercase();
+    assert!(
+        diagnostic.contains("config") || diagnostic.contains("bootstrap"),
+        "expected bootstrap refusal, got {bad:?}"
+    );
+    assert!(!diagnostic.contains("usage:"), "{bad}");
+}
+
+struct LivePool {
+    process: Managed,
+    socket: PathBuf,
+    addr: SocketAddrV4,
+}
+
+impl LivePool {
+    async fn start(root: &Path, config: &Path, addr: SocketAddrV4) -> Self {
+        let process = Managed::start(root, "pool", &mut pool(config, addr.port()));
+        let ready = format!("{addr}\n");
+        until(START, "pool readiness", || {
+            process.alive();
+            let (stdout, _) = process.output();
+            if !stdout.contains('\n') {
+                return None;
+            }
+            assert_eq!(stdout, ready);
+            Some(())
+        })
+        .await;
+        let socket = child::listener(addr.port());
+        // At readiness, both direct workers must already hold the same socket.
+        let workers = child::workers(process.pid(), &socket);
+        assert_eq!(
+            workers.len(),
+            2,
+            "expected two listener holders at readiness"
+        );
+        Self {
+            process,
+            socket,
+            addr,
+        }
+    }
+
+    fn workers(&self) -> BTreeSet<u32> {
+        child::workers(self.process.pid(), &self.socket)
+    }
+
+    async fn loss(&self, victim: u32, survivor: u32) -> Process {
+        let parent = Process::open(self.process.pid()).unwrap();
+        parent.send(Signal::STOP);
+        until(CALL, "paused pool supervisor", || {
+            child::stopped(parent.pid).then_some(())
+        })
+        .await;
+        assert_eq!(self.workers(), BTreeSet::from([victim, survivor]));
+        Process::open(victim).unwrap().send(Signal::KILL);
+        until(CALL, "killed worker to stop serving", || {
+            child::exited(victim).then_some(())
+        })
+        .await;
+        assert_eq!(self.workers(), BTreeSet::from([survivor]));
+        parent
+    }
+
+    async fn replacement(&self, victim: u32, survivor: u32) -> u32 {
+        until(START, "a new worker on the same listener", || {
+            self.process.alive();
+            let pids = self.workers();
+            let replacements: Vec<_> = pids
+                .iter()
+                .copied()
+                .filter(|&pid| pid != survivor)
+                .collect();
+            assert!(pids.contains(&survivor), "unaffected worker was replaced");
+            (child::missing(victim) && replacements.len() == 1).then(|| replacements[0])
+        })
+        .await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires trusted local etcd and etcdctl binaries on Linux"]
+async fn quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(120), exercise()).await?
+}
+
+async fn exercise() -> Result<()> {
+    let root = TestRoot::new()?;
+    let catalog = catalog::Catalog::start(&root).await;
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let SocketAddr::V4(addr) = socket.local_addr()? else {
+        unreachable!()
+    };
+    let contested = refusal(&mut pool(&catalog.config, addr.port()));
+    assert!(
+        contested
+            .to_ascii_lowercase()
+            .contains("address already in use"),
+        "{contested}"
+    );
+    assert!(TcpStream::connect_timeout(&addr.into(), CALL).is_ok());
+    drop(socket);
+
+    let pool = LivePool::start(root.path(), &catalog.config, addr).await;
+    let start: Vec<_> = pool.workers().into_iter().collect();
+    let (first, second) = (start[0], start[1]);
+    let [warm, midway, final_item] = [0, 1, 2].map(Item::new);
+    {
+        let client = connect(addr).await?;
+        wire::seed(&client, &warm).await?;
+        verify(&client, &warm).await?;
+        verify(&client, &warm).await?;
+    }
+
+    let parent = pool.loss(first, second).await;
+    let established = connect(addr).await?;
+    verify(&established, &warm).await?;
+    wire::seed(&established, &midway).await?;
+    verify(&established, &midway).await?;
+    assert!(child::stopped(parent.pid));
+    assert_eq!(pool.workers(), BTreeSet::from([second]));
+    parent.send(Signal::CONT);
+    let first_replacement = pool.replacement(first, second).await;
+    // The inherited descriptor alone cannot prove a worker is serving yet.
+    // Give the replacement one verified RPC with the old survivor stopped.
+    let survivor = Process::open(second)?;
+    survivor.send(Signal::STOP);
+    until(CALL, "old survivor paused", || {
+        child::stopped(second).then_some(())
+    })
+    .await;
+    verify(&connect(addr).await?, &midway).await?;
+    survivor.send(Signal::CONT);
+
+    let parent = pool.loss(second, first_replacement).await;
+    {
+        wire::verify_after_disconnect(&established, &midway).await?;
+        let client = connect(addr).await?;
+        for item in [&warm, &midway] {
+            verify(&client, item).await?;
+        }
+        wire::seed(&client, &final_item).await?;
+        verify(&client, &final_item).await?;
+    }
+    parent.send(Signal::CONT);
+    let second_replacement = pool.replacement(second, first_replacement).await;
+    for owner in &catalog.owners {
+        let direct = connect(owner.ready.address).await?;
+        for item in [&warm, &midway, &final_item] {
+            wire::cas(&direct, item).await?;
+        }
+    }
+
+    // Keep a healthy worker as a witness while a respawn is refused.
+    let original = catalog::perturb(&catalog.config);
+    let parent = pool.loss(second_replacement, first_replacement).await;
+    let witness = connect(addr).await?;
+    verify(&witness, &final_item).await?;
+    parent.send(Signal::CONT);
+    // Wait for an observed response to the changed file before repairing it.
+    until(START, "bootstrap change diagnostic", || {
+        let (_, stderr) = pool.process.output();
+        let rejected = stderr.lines().any(|line| {
+            let text = line.to_ascii_lowercase();
+            (text.contains("bootstrap") || text.contains("config"))
+                && ["chang", "mismatch", "differs"]
+                    .iter()
+                    .any(|word| text.contains(word))
+        });
+        (rejected && pool.workers() == BTreeSet::from([first_replacement])).then_some(())
+    })
+    .await;
+    verify(&witness, &midway).await?;
+    verify(&connect(addr).await?, &final_item).await?;
+    catalog::replace(&catalog.config, &original);
+
+    let recovered = pool
+        .replacement(second_replacement, first_replacement)
+        .await;
+    let live = [first_replacement, recovered];
+    drop(witness);
+    pool.process.stop().await;
+    assert_eq!(pool.process.output().0, format!("{addr}\n"));
+    until(CALL, "pool workers reaped", || {
+        live.iter().all(|&pid| child::missing(pid)).then_some(())
+    })
+    .await;
+    assert!(
+        TcpStream::connect_timeout(&addr.into(), CALL).is_err(),
+        "pool listener survived shutdown"
+    );
+    drop(pool);
+    catalog.stop().await;
+    Ok(())
+}
