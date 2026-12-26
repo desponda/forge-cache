@@ -7,6 +7,8 @@ const CLUSTER: u64 = 19;
 const VOTER: u64 = 71;
 const GUARD: i64 = 18;
 const REVISION: i64 = 27;
+const COMPACT_ACTION_BYTES: u64 = 4 * 1024 * 1024;
+const COMPACT_ROWS: usize = 512;
 
 fn key(index: u64) -> Vec<u8> {
     // Use the writer's key format as an independent source of valid keys.
@@ -419,7 +421,12 @@ fn action_buckets_cover_the_namespace_at_each_canonical_width() {
         (4097, 1),
         (16384, 1),
     ] {
-        let ranges: Vec<_> = ActionBucket::all(count).map(ActionBucket::bounds).collect();
+        let ranges: Vec<_> = ActionBucket::all(count, COMPACT_ACTION_BYTES + 1)
+            .map(|bucket| {
+                assert_eq!(bucket.limit(), 8);
+                bucket.bounds()
+            })
+            .collect();
         assert_eq!(ranges.len(), 256 / width);
         let prefix = b"/forge/v1/a/";
         assert_eq!(ranges.first().unwrap().0, prefix);
@@ -437,7 +444,9 @@ fn action_window(bucket: usize, cursor: Option<&[u8]>) -> ActionPage<'_> {
         epoch: GUARD,
         cut: REVISION,
         cursor,
-        bucket: ActionBucket::all(4097).nth(bucket).unwrap(),
+        bucket: ActionBucket::all(4097, COMPACT_ACTION_BYTES + 1)
+            .nth(bucket)
+            .unwrap(),
     }
 }
 
@@ -578,6 +587,267 @@ fn only_operator_action_windows_admit_eight_maximum_values() {
     ] {
         assert_eq!(mode.response_limit(), MAX_WIRE);
     }
+}
+
+fn compact_action_window(bucket: usize, cursor: Option<&[u8]>) -> ActionPage<'_> {
+    ActionPage {
+        epoch: GUARD,
+        cut: REVISION,
+        cursor,
+        bucket: ActionBucket::all(4097, COMPACT_ACTION_BYTES)
+            .nth(bucket)
+            .unwrap(),
+    }
+}
+
+#[test]
+fn compact_action_buckets_cover_every_prefix_at_the_pinned_cut() {
+    for (count, bytes, width) in [
+        (0, 0, 256),
+        (1, 1 << 20, 256),
+        (255, COMPACT_ACTION_BYTES, 256),
+        (256, COMPACT_ACTION_BYTES, 256),
+        (4095, COMPACT_ACTION_BYTES, 256),
+        (4096, COMPACT_ACTION_BYTES, 256),
+        (4097, COMPACT_ACTION_BYTES - 1, 16),
+        (4097, COMPACT_ACTION_BYTES, 16),
+        (16383, COMPACT_ACTION_BYTES, 16),
+        (16384, COMPACT_ACTION_BYTES, 16),
+    ] {
+        let mut start = b"/forge/v1/a/".to_vec();
+        assert_eq!(ActionBucket::all(count, bytes).count(), 256 / width);
+        for (index, bucket) in ActionBucket::all(count, bytes).enumerate() {
+            let first_prefix = (index * width) as u8;
+            let next_prefix = (index + 1) * width;
+            let end = if next_prefix == 256 {
+                b"/forge/v1/a0".to_vec()
+            } else {
+                [b"/forge/v1/a/".as_slice(), &[next_prefix as u8]].concat()
+            };
+            assert_eq!(bucket.limit(), COMPACT_ROWS);
+            let mut digest = [0; 32];
+            digest[0] = first_prefix;
+            let first_key = record::action_key(digest, 0);
+            let mut digest = [255; 32];
+            digest[0] = (next_prefix - 1) as u8;
+            let last_key = record::action_key(digest, u64::MAX);
+            for cursor in [None, Some(first_key.as_slice()), Some(last_key.as_slice())] {
+                let page = ActionPage {
+                    epoch: GUARD,
+                    cut: REVISION,
+                    cursor,
+                    bucket,
+                };
+                let txn = page.request().unwrap();
+                assert_eq!(txn.conditions.len(), 1);
+                assert_eq!(
+                    txn.conditions[0].encode_to_vec(),
+                    b"\x10\x02\x1a\x10/forge/v1/config\x30\x12"
+                );
+                let [op] = txn.ops.as_slice() else {
+                    panic!("expected one range");
+                };
+                let Some(RequestOp::Get(range)) = &op.op else {
+                    panic!("expected a historical range");
+                };
+                let expected = cursor.map_or_else(|| start.clone(), |key| [key, b"\0"].concat());
+                assert_eq!(range.key, expected);
+                assert_eq!(range.end, end);
+                assert_eq!(
+                    (range.revision, range.order, range.limit),
+                    (REVISION, 0, 512)
+                );
+            }
+            start = end;
+        }
+        assert_eq!(start, b"/forge/v1/a0");
+    }
+}
+
+#[test]
+fn compact_action_window_rejects_malformed_counts_cursors_and_values() {
+    let page = compact_action_window(15, None);
+    for (rows, count, more) in [
+        (0, 0, false),
+        (511, 511, false),
+        (512, 512, false),
+        (512, 513, true),
+    ] {
+        let (accepted, total) = page
+            .validate(CLUSTER, VOTER, action_reply(255, rows, count, more))
+            .unwrap();
+        assert_eq!((accepted.len(), total), (rows, count as u64));
+    }
+    let cursor = action_key(255, 0);
+    let next = compact_action_window(15, Some(&cursor));
+    let mut suffix = action_reply(255, 1, 1, false);
+    read(&mut suffix).rows[0].key = action_key(255, 1);
+    read(&mut suffix).rows[0].value = record::seal_action(&action_key(255, 1), b"").unwrap();
+    assert_eq!(next.validate(CLUSTER, VOTER, suffix).unwrap().1, 1);
+
+    for (rows, count, more) in [
+        (0, -1, false),
+        (511, 513, true),
+        (512, 513, false),
+        (512, 512, true),
+        (513, 513, true),
+    ] {
+        assert_eq!(
+            page.validate(CLUSTER, VOTER, action_reply(255, rows, count, more))
+                .unwrap_err()
+                .code(),
+            Code::DataLoss
+        );
+    }
+    assert_eq!(
+        next.validate(CLUSTER, VOTER, action_reply(255, 1, 1, false))
+            .unwrap_err()
+            .code(),
+        Code::DataLoss
+    );
+
+    let outside = action_key(239, 0);
+    let too_long = [&cursor[..], b"\0"].concat();
+    for bad in [
+        outside.as_slice(),
+        &cursor[..cursor.len() - 1],
+        &too_long,
+        b"/forge/v1/a0",
+    ] {
+        let page = compact_action_window(15, Some(bad));
+        assert_eq!(page.request().unwrap_err().code(), Code::InvalidArgument);
+        assert_eq!(
+            page.validate(CLUSTER, VOTER, action_reply(255, 0, 0, false))
+                .unwrap_err()
+                .code(),
+            Code::InvalidArgument
+        );
+    }
+    for bad_key in [outside, too_long, b"/forge/v1/a0".to_vec()] {
+        let mut reply = action_reply(255, 1, 1, false);
+        let row = &mut read(&mut reply).rows[0];
+        row.key = bad_key;
+        row.value = record::seal_action(&row.key, b"").unwrap();
+        assert_eq!(
+            page.validate(CLUSTER, VOTER, reply).unwrap_err().code(),
+            Code::DataLoss
+        );
+    }
+    for bad_size in [
+        record::HEADER_LEN - 1,
+        record::HEADER_LEN + record::MAX_PAYLOAD + 1,
+    ] {
+        let mut reply = action_reply(255, 1, 1, false);
+        read(&mut reply).rows[0].value.resize(bad_size, 0);
+        assert_eq!(
+            page.validate(CLUSTER, VOTER, reply).unwrap_err().code(),
+            Code::DataLoss
+        );
+    }
+    let mut too_new = action_reply(255, 1, 1, false);
+    too_new.header.as_mut().unwrap().revision += 1;
+    read(&mut too_new).rows[0].revision = REVISION + 1;
+    assert_eq!(
+        page.validate(CLUSTER, VOTER, too_new).unwrap_err().code(),
+        Code::DataLoss
+    );
+}
+
+#[test]
+fn compact_historical_actions_fit_the_existing_wire_cap_at_full_charge() {
+    use super::super::{MAX_WIRE, TransactionMode};
+    use crate::api::{ActionResult, ExecutedActionMetadata};
+
+    let usage = record::Usage {
+        blobs: 0,
+        actions: 16384,
+        action_bytes: COMPACT_ACTION_BYTES,
+    };
+    let usage = record::Usage::decode(&usage.encode()).unwrap();
+    let page = ActionPage {
+        epoch: GUARD,
+        cut: i64::MAX - 1,
+        cursor: None,
+        bucket: ActionBucket::all(usage.actions, usage.action_bytes)
+            .last()
+            .unwrap(),
+    };
+    let mut reply = action_reply(255, COMPACT_ROWS, usage.actions as i64, true);
+    reply.header = Some(Header {
+        cluster: u64::MAX,
+        member: u64::MAX,
+        revision: i64::MAX,
+        term: u64::MAX,
+    });
+    let max_payload = 1 << 20;
+    assert_eq!(record::MAX_PAYLOAD, max_payload);
+    let remaining = usage.action_bytes as usize - max_payload;
+    let mut charged = 0;
+    for (index, row) in read(&mut reply).rows.iter_mut().enumerate() {
+        let (size, field_overhead) = if index == 0 {
+            (max_payload, 8)
+        } else {
+            let n = COMPACT_ROWS - 1;
+            (remaining / n + usize::from(index <= remaining % n), 6)
+        };
+        // Both metadata and its worker string use one-byte tags with
+        // three-byte lengths for the largest row, two-byte otherwise.
+        let payload = ActionResult {
+            execution_metadata: Some(ExecutedActionMetadata {
+                worker: "w".repeat(size - field_overhead),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert_eq!(payload.len(), size);
+        row.value = record::seal_action(&row.key, &payload).unwrap();
+        charged += record::open_action(&row.key, &row.value).unwrap().len();
+        row.created = (1 << 56) + index as i64;
+        row.revision = page.cut - index as i64;
+        row.version = row.revision - row.created + 1;
+    }
+    assert_eq!(charged as u64, usage.action_bytes);
+    assert_eq!(
+        read(&mut reply).rows[0].value.len(),
+        record::HEADER_LEN + max_payload
+    );
+    assert_eq!(ACTION_PAGE_LIMIT, 8);
+    let wire_cap = TransactionMode::HistoricalActions.response_limit();
+    assert_eq!(wire_cap, (8 << 20) + (32 << 10));
+    // Each row needs at most 128 bytes beyond its charge: the 52-byte
+    // key and tag/length, three 9-byte positive varints with tags, the
+    // 33-byte seal, and at most four bytes each for value and row frames.
+    // The transaction, header, and count framing together need under 128.
+    let bound = charged + 128 * COMPACT_ROWS + 128;
+    assert!(reply.encoded_len() > MAX_WIRE);
+    assert!(reply.encoded_len() <= bound && bound < wire_cap);
+    let encoded = reply.encode_to_vec();
+    let (rows, suffix) = page
+        .validate(
+            u64::MAX,
+            u64::MAX,
+            TxnReply::decode(encoded.as_slice()).unwrap(),
+        )
+        .unwrap();
+    assert_eq!((rows.len(), suffix), (COMPACT_ROWS, usage.actions));
+    assert_eq!(rows[0].key, action_key(255, 0));
+    assert_eq!(rows[COMPACT_ROWS - 1].key, action_key(255, 511));
+
+    for limit in [1, 8, COMPACT_ROWS] {
+        let ordinary = Page {
+            epoch: GUARD,
+            cut: Some(REVISION),
+            cursor: None,
+            collection: Collection::Actions,
+            limit,
+        };
+        assert_eq!(ordinary.request().is_ok(), limit == 1);
+    }
+    assert_eq!(
+        TransactionMode::HistoricalInventory.response_limit(),
+        MAX_WIRE
+    );
 }
 
 fn candidate_window(bucket: usize, cursor: Option<&[u8]>) -> CandidateReceiptPage<'_> {

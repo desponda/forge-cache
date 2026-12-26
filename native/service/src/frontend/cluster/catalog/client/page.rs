@@ -4,7 +4,12 @@ use super::{LIMIT, checked_header, invalid, valid_entry};
 use tonic::Status;
 
 const KEY_SUFFIX_BYTES: usize = 32 + size_of::<u64>();
+// The existing response cap accommodates eight maximum-size payloads.
+// A second plan is safe only when a sealed total at the same cut bounds
+// *all* action payloads, including a skewed page of large dependencies.
 pub(super) const ACTION_PAGE_LIMIT: usize = 8;
+const COMPACT_ACTION_BYTES: u64 = 4 << 20;
+const COMPACT_ACTION_ROWS: usize = 512;
 pub(in crate::frontend::cluster::catalog) const CANDIDATE_RECEIPT_LIMIT: usize = 512;
 // Version byte and checksum, followed by a 32-byte catalog fingerprint.
 // The caller authenticates the record and verifies its fingerprint.
@@ -79,22 +84,41 @@ impl PrefixRange {
     }
 }
 
-/// The sealed count chooses the range width, never which ranges to visit.
+/// The sealed usage at the historical revision chooses the page size
+/// and range width. Both plans visit the entire raw namespace.
 #[derive(Clone, Copy)]
-pub(in crate::frontend::cluster::catalog) struct ActionBucket(PrefixRange);
+pub(in crate::frontend::cluster::catalog) struct ActionBucket {
+    range: PrefixRange,
+    limit: usize,
+}
 
 impl ActionBucket {
-    pub(in crate::frontend::cluster::catalog) fn all(actions: u64) -> impl Iterator<Item = Self> {
-        let width = match actions {
-            0..=255 => 256,
-            256..=4096 => 16,
-            _ => 1,
+    pub(in crate::frontend::cluster::catalog) fn all(
+        actions: u64,
+        action_bytes: u64,
+    ) -> impl Iterator<Item = Self> {
+        let (width, limit) = if action_bytes <= COMPACT_ACTION_BYTES {
+            // Even all charged bytes in one page leave over 4 MiB for
+            // 512 record headers, keys and protobuf framing. The transport
+            // cap and the scan's final count and byte checks still apply.
+            (if actions <= 4096 { 256 } else { 16 }, COMPACT_ACTION_ROWS)
+        } else {
+            let width = match actions {
+                0..=255 => 256,
+                256..=4096 => 16,
+                _ => 1,
+            };
+            (width, ACTION_PAGE_LIMIT)
         };
-        PrefixRange::all(width).map(Self)
+        PrefixRange::all(width).map(move |range| Self { range, limit })
+    }
+
+    pub(in crate::frontend::cluster::catalog) fn limit(self) -> usize {
+        self.limit
     }
 
     fn bounds(self) -> (Vec<u8>, Vec<u8>) {
-        self.0.bounds(Collection::Actions)
+        self.range.bounds(Collection::Actions)
     }
 }
 
@@ -157,7 +181,7 @@ impl ActionPage<'_> {
             cut: Some(self.cut),
             cursor: self.cursor,
             collection: Collection::Actions,
-            limit: ACTION_PAGE_LIMIT,
+            limit: self.bucket.limit(),
         }
     }
 

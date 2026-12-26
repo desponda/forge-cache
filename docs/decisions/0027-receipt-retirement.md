@@ -63,10 +63,12 @@ and measurable.
 The [capacity drills](../VERIFICATION.md#retirement-at-both-catalog-limits)
 released slots at both count limits. Scanning 16,384 small actions
 took about five seconds in the first local guest and 644 ms with
-eight-row action pages. Selection can separately
-scan all receipts, tickets and actions. A bounded result count does
-not bound the scan to that many rows. This is manual recovery for
-the [team trial](../QUORUM_TURNOVER.md). Routine eviction, independent
+eight-row action pages. These are historical observations of the
+eight-row policy at those revisions, not measurements of the adaptive
+policy below. Selection can separately scan all receipts, tickets and
+actions. A bounded result count does not bound the scan to that many
+rows. This is manual recovery for the [team trial](../QUORUM_TURNOVER.md).
+Routine eviction, independent
 host recovery and sustained high-rate write admission remain open.
 
 ## Follow-up on receipt pressure
@@ -83,3 +85,16 @@ per-group totals from the authenticated records already needed for
 selection. A separate mutable reference index would change every action
 update and introduce a second recovery obligation. Revisit that tradeoff
 if large action walks dominate sustained pressure.
+
+For turnover scans, use the sealed charged action-byte total at the
+pinned catalog cut to select bounded internal pages. When the total is
+at most 4 MiB, request up to 512 action rows per page and visit one
+contiguous range through 4,096 actions, or 16 ranges from 4,097 through
+the 16,384-action limit. Above 4 MiB, retain the eight-row page and the
+previous count-based range estimator. In both cases visit every range
+and reconcile all action rows and charged bytes with sealed usage. This
+changes scan request sizing only: it adds no index, skips no records,
+and leaves catalog format, public inventory paging and the 8 MiB plus
+32 KiB wire bound unchanged. The older eight-row measurements remain
+historical evidence; measure the adaptive cases separately before making
+any performance claim.

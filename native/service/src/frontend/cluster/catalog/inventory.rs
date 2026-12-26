@@ -253,7 +253,7 @@ async fn scan_actions(
 ) -> Result<()> {
     let mut remaining = usage.actions;
     let mut bytes_left = usage.action_bytes;
-    for bucket in ActionBucket::all(usage.actions) {
+    for bucket in ActionBucket::all(usage.actions, usage.action_bytes) {
         let mut after = None::<Vec<u8>>;
         let mut suffix = None;
         loop {
