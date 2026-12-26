@@ -60,7 +60,7 @@ review the replacement before deciding whether to retire it. Record
 do not substitute `result_bytes`, `record_bytes`, or the top-level cut
 revision. For the end-to-end disposable procedure, including before/after
 capacity evidence and ambiguity handling, see the [final action-retirement
-check](TEAM_ACCEPTANCE.md#optional-final-check-retire-one-action).
+check](TEAM_ACCEPTANCE.md#optional-retirement-of-one-action).
 
 ## Failure handling
 
