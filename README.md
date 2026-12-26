@@ -28,7 +28,7 @@ while serving and checks all 24 assigned copies after a cold restart.
 | Use case | Start here | What to expect |
 | --- | --- | --- |
 | Cache a project on one machine | [First build](docs/FIRST_BUILD.md#cache-a-build-from-your-project) | One foreground command, a persistent root, three owners and a local action store. Inspect the cache in a browser. |
-| Run a team trial | [Linux service kit](docs/TEAM_CACHE.md) | Two router workers share one address. Three etcd voters coordinate writes. Bring an owner back, watch repair and [grow from three to six owners](docs/TEAM_CACHE.md#add-three-owners-without-stopping-the-pool). |
+| Run a persistent team trial | [Run `./team-cache start`](docs/TEAM_CACHE.md#start-from-source) with the required Linux tools | Two router workers share one address. Three etcd voters coordinate writes. Bring an owner back, watch repair and [grow from three to six owners](docs/TEAM_CACHE.md#add-three-owners-without-stopping-the-pool). |
 | Run a small single store | [Rust service](#rust-service) or [Kubernetes](#kubernetes) | One process and one volume. No replication or automatic failover. |
 
 The disposable trial uses the local action store. Its

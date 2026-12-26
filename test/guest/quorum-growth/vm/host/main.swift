@@ -1,4 +1,4 @@
-// The isolated ten-guest pending loss launcher. Run in one staged phase directory.
+// Isolated ten-guest outage launcher. Run in one staged phase directory.
 import Darwin
 import Foundation
 import Virtualization
@@ -182,15 +182,32 @@ final class Launcher: NSObject, VZVirtualMachineDelegate {
 
 func configure() throws -> Launcher {
     let phaseRow = try boundedRead(local("bin/settings"), limit: 7)
-    let orderRow = try boundedRead(local("bin/pending-order"), limit: 19)
     guard CommandLine.arguments.dropFirst().elementsEqual(["3"]),
           ["fresh\n", "reopen\n"].contains(phaseRow),
-          ["guest-batch-first\n", "guest-stream-first\n"].contains(orderRow),
           try boundedRead(local("bin/outage-mode"), limit: 0).isEmpty else {
-        throw Failure("expected ./scale 3 with pending loss settings")
+        throw Failure("expected ./scale 3 with combined outage settings")
     }
     let phase = String(phaseRow.dropLast())
-    let order = String(orderRow.dropLast())
+    let order: String
+    var mode = stat()
+    if lstat(local("bin/pooled-mode").path, &mode) == 0 {
+        guard try boundedRead(local("bin/pooled-mode"), limit: 0).isEmpty else {
+            throw Failure("expected an empty pooled mode marker")
+        }
+        for name in ["pending-order", "traffic-plan"] {
+            guard lstat(local("bin/\(name)").path, &mode) != 0, errno == ENOENT else {
+                throw Failure("pooled mode conflicts with \(name)")
+            }
+        }
+        order = "pooled"
+    } else {
+        guard errno == ENOENT else { throw Failure("cannot inspect pooled mode marker") }
+        let orderRow = try boundedRead(local("bin/pending-order"), limit: 19)
+        guard ["guest-batch-first\n", "guest-stream-first\n"].contains(orderRow) else {
+            throw Failure("expected pending loss settings")
+        }
+        order = String(orderRow.dropLast())
+    }
     for marker in ["go", "stop", "offline", "offline-confirmed", "rejoin-owner",
                    "owner-confirmed", "rejoin-voter", "voter-confirmed"] {
         var info = stat()

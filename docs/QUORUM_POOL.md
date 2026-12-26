@@ -70,8 +70,12 @@ worker. Record the surviving and replacement PIDs with those receipts.
 The pool attempts four restarts per unstable worker slot, with delays of
 250 ms, 500 ms, 1 s and 2 s. Each startup has a 30-second limit. A worker
 that served for at least 30 seconds resets its slot's restart budget the
-next time it exits. Losing the surviving worker or exhausting the budget
-stops the pool with an error. SIGTERM and SIGINT to the supervisor drain
+next time it exits. When the sibling exits, the supervisor checks the
+replacement's readiness pipe before it acts. A valid waiting announcement
+keeps the replacement serving and moves the restart to the newly failed
+slot. If neither worker can establish readiness or the affected slot
+exhausts its budget, the pool stops with an error.
+SIGTERM and SIGINT to the supervisor drain
 both workers. After 32 seconds it kills any still running and allows up to
 two more seconds for reaping. Worker processes also exit if the supervisor
 dies.

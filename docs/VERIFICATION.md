@@ -22,13 +22,81 @@ with the locked dependencies cached. The final drill requires absolute paths
 in `FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` to etcd and etcdctl 3.7.5.
 
 ```sh
+sh test/try-forge/smoke.sh
 bash deploy/team/test-kit.sh
+sh test/team-entry/smoke.sh
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test quorum_pool --test quorum_capacity --test quorum_burst
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test quorum_pool -- --ignored --exact \
   quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts
 ```
+
+### Successive worker failures at the readiness boundary
+
+In the same disposable environment with both voter binaries set, run
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --bin forge-service handoff_tests
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- --ignored --exact \
+  quorum_pool_keeps_replacement_when_sibling_dies_before_readiness_is_consumed
+```
+
+The child-pipe tests cover each slot order. Check both the queued
+announcement and the case where neither worker is ready. The real voter
+test pauses the supervisor after a new worker inherits the listener,
+holds the original worker stopped and requires a fresh connection to get
+the correct bytes. Kill the original worker before the supervisor can
+consume the announcement. The serving worker must survive resumption.
+Require the same connection to work again, a new worker on the original
+listener, a fresh upload and exact readback. Verify that both remaining
+children exit during shutdown.
+
+Before the fix, the replacement served the expected bytes and then
+exited when the supervisor resumed. The supervisor treated the sibling
+failure as a failed restart. Both tests passed on ARM64 Linux after the
+supervisor checked both workers and restarted the failed slot. An
+independent rolling-loss drill also passed eight consecutive runs. These
+checks require a surviving ready worker. They cannot preserve a connection
+on an exiting process.
+
+### Installed service and cold reboot
+
+The [entrypoint suite](../test/team-entry/README.md) exercises fresh
+enrollment, partial failure, repeated start, stale pool status and stop
+using local fixtures. Run it as a regular Linux user.
+
+In a separate ARM64 Linux guest, the [source installer](TEAM_CACHE.md#start-from-source)
+at `4a66bff0` built the locked service with native Rust and started the
+actual user units. The first three-owner phase of the [Bazel rehearsal](TEAM_ACCEPTANCE.md)
+produced six cold executions and six verified warm hits. Repeating
+`./team-cache start` kept the same pool invocation. After `./team-cache stop`
+the pool, both targets, three voters and all six owner units were inactive.
+A new kernel boot with the same ext4 home, a fresh build target and fresh
+Bazel output bases produced the same executable and bootstrap hashes and
+six verified cache hits. This run covered orderly shutdown and the initial
+three owners. The live growth trial below used a separate harness.
+
+The installed trial at `f4d0bc0d` ran the complete walkthrough using the
+systemd user manager and the source entrypoint. Each boot built the locked
+ARM64 service and Bazel verifier offline. The worker restart retained the
+same supervisor and surviving worker. With one owner and one voter down,
+one edit yielded four hits and two local executions. Its replay yielded
+six hits. All four pending repairs drained. The same pool invocation
+served the append from three to six owners and a repeated start. A fresh
+boot on the same ext4 home reopened generation 2 with six healthy owners
+and zero pending repairs. A new output base recovered six byte-exact hits.
+Stopping just the pool made `status` fail while still printing complete
+backend observations. The final stop left all twelve units inactive.
+
+The optional retirement check failed initially while locating a verifier
+build output. It had issued no mutation. After correcting the local test
+harness and rebooting the same image, retiring one action reduced the
+count from eight to seven and the charge by 317 bytes. All 22 receipts
+remained. Those counts describe this run. Use the actual inventory and
+charges when repeating the exercise.
 
 ### Shared endpoint and storage recovery
 
@@ -64,8 +132,7 @@ also verified recovery on the original listener.
 This covers worker loss between builds. It does not establish uninterrupted
 RPCs, an edit overlapping the copy loop, a supervisor or host failure, or
 device-level performance. The three guest runs invoked the role commands
-directly. The separate systemd unit checks cover unit syntax and stop
-budgets. They do not exercise an installed user manager. Consult the
+directly. Keep those results separate from the installed service test. Consult the
 [production gates](PRODUCTION.md#evidence-required-before-release) before rollout.
 
 ## Shared metadata
@@ -89,6 +156,16 @@ and offline process scripts. The process drill additionally needs local
 etcd and etcdctl binaries. The [guest trial](../test/guest/quorum/GUEST.md)
 requires a separate disposable environment and preserved volumes. Keep
 the operator, process and guest results separate.
+
+The [pooled ten-guest drill](../test/guest/quorum-growth/vm/POOL.md) adds an
+automatic router-worker replacement during the owner and voter outage.
+The offline `pooled-outage` verifier checks the two boot phases, ten
+ordered disk attachments and original role witnesses. The
+[interrupted transfer](../test/guest/quorum-growth/vm/POOL.md#sample-continuity-during-worker-loss)
+adds a deliberate partial ByteStream read and a separate duplicate write.
+Verify that the read retry overlaps the write before its acknowledgement.
+The check includes connection setup. It cannot establish overlap inside
+the server.
 
 [Quorum capacity](QUORUM_CAPACITY.md#verification) checks exact headroom
 with three real loopback owners and three synthetic catalog voters. Stop

@@ -61,10 +61,15 @@ fn disk(events: &mut Vec<&str>, id: usize, first: &str) -> Result<()> {
     Ok(())
 }
 
-fn controller(fresh: &[&str], cold: &[&str]) -> Result<(String, String, Value)> {
+fn controller(
+    fresh: &[&str],
+    cold: &[&str],
+    pooled: bool,
+    continuous: bool,
+) -> Result<(String, String, Value)> {
     // Both fresh summaries are emitted after the final router shutdown.
     // Validate the cold summaries independently before comparing them.
-    let (second, config, revision) = outage_cold::check(cold)?;
+    let (second, config, revision) = outage_cold::check(cold, pooled)?;
     let [initial @ .., state, copies, complete] = fresh else {
         return Err("missing fresh placement evidence".into());
     };
@@ -81,17 +86,18 @@ fn controller(fresh: &[&str], cold: &[&str]) -> Result<(String, String, Value)> 
     compare_copies(copies, cold.get(3).ok_or("missing cold copies")?)?;
     let mut timeline = initial.to_vec();
     timeline.push(complete);
-    let (first, fingerprint, overlap) = outage_control::check(&timeline)?;
+    let (first, fingerprint, overlap, respawn) =
+        outage_control::check(&timeline, pooled, continuous)?;
     require(fingerprint == config, "bootstrap changed during reboot")?;
-    Ok((
-        first,
-        second,
-        json!({
+    let mut audit = json!({
             "config_sha256": config, "catalog_revision": revision, "first_write_overlap_us": overlap,
             "repairs_before_router_stop": 6, "repairs_after_router_restart": 6,
             "repairs_before_voter_rejoin": 0, "objects": 9, "actions": 9, "routes": 18, "copies": 27
-        }),
-    ))
+    });
+    if let Some(respawn) = respawn {
+        audit["pool_respawn"] = respawn;
+    }
+    Ok((first, second, audit))
 }
 
 pub(super) fn networks(log: &str, phase: Phase, boot: &str) -> Result<[Value; 3]> {
@@ -115,7 +121,32 @@ pub(super) fn networks(log: &str, phase: Phase, boot: &str) -> Result<[Value; 3]
 }
 
 pub(super) fn check(root: &Path) -> Result<Value> {
-    check_boots(root, "forge-quorum-outage-guests-v1", false, controller)
+    check_boots(
+        root,
+        "forge-quorum-outage-guests-v1",
+        Provenance::Legacy,
+        |a, b| controller(a, b, false, false),
+    )
+}
+
+pub(super) fn pooled(root: &Path, continuous: bool) -> Result<Value> {
+    check_boots(
+        root,
+        if continuous {
+            "forge-quorum-pool-continuity-guests-v1"
+        } else {
+            "forge-quorum-pool-guests-v1"
+        },
+        Provenance::Pooled,
+        |a, b| controller(a, b, true, continuous),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Provenance {
+    Legacy,
+    Pending,
+    Pooled,
 }
 
 pub(super) fn pending(root: &Path, strict: bool) -> Result<Value> {
@@ -126,7 +157,11 @@ pub(super) fn pending(root: &Path, strict: bool) -> Result<Value> {
         } else {
             "forge-quorum-pending-guests-v1"
         },
-        strict,
+        if strict {
+            Provenance::Pending
+        } else {
+            Provenance::Legacy
+        },
         super::pending::controller,
     )
 }
@@ -136,9 +171,10 @@ pub(super) fn pending(root: &Path, strict: bool) -> Result<Value> {
 fn check_boots(
     root: &Path,
     schema: &str,
-    strict: bool,
+    provenance: Provenance,
     control: impl Fn(&[&str], &[&str]) -> Result<(String, String, Value)>,
 ) -> Result<Value> {
+    let strict = provenance != Provenance::Legacy;
     let mut kernel = String::new();
     let mut boots = BTreeSet::new();
     let mut voters = BTreeSet::new();
@@ -200,13 +236,18 @@ fn check_boots(
     let fresh_host = log(Phase::Fresh, "host.log")?;
     let cold_host = log(Phase::Reopen, "host.log")?;
     let (fresh_lan, cold_lan) = if strict {
-        let order = audit["order"]
-            .as_str()
-            .ok_or("missing pending protocol order")?;
-        let (first_disks, fresh_lan) =
-            pending_host::split(&fresh_host, Phase::Fresh, order, &first_boots, &witnesses)?;
-        let (cold_disks, cold_lan) =
-            pending_host::split(&cold_host, Phase::Reopen, order, &cold_boots, &witnesses)?;
+        let split = |host, phase, boots| match provenance {
+            Provenance::Pending => {
+                let order = audit["order"]
+                    .as_str()
+                    .ok_or("missing pending protocol order")?;
+                pending_host::split(host, phase, order, boots, &witnesses)
+            }
+            Provenance::Pooled => pending_host::split_pooled(host, phase, boots, &witnesses),
+            Provenance::Legacy => unreachable!(),
+        };
+        let (first_disks, fresh_lan) = split(&fresh_host, Phase::Fresh, &first_boots)?;
+        let (cold_disks, cold_lan) = split(&cold_host, Phase::Reopen, &cold_boots)?;
         require(
             first_disks == cold_disks,
             "launcher disk changed at the same guest slot",

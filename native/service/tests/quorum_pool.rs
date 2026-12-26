@@ -162,15 +162,21 @@ impl LivePool {
         child::workers(self.process.pid(), &self.socket)
     }
 
-    fn assert_survivor(&self, survivor: &Process) {
-        assert!(
-            survivor
-                .holds_listener(self.process.pid(), &self.socket)
-                .unwrap(),
-            "original survivor {} stopped holding the listener: {:?}",
-            survivor.pid,
-            self.process.output()
-        );
+    fn assert_survivor(&self, survivor: &Process, phase: &str) {
+        let parent = self.process.pid();
+        let holds = survivor.holds_listener(parent, &self.socket);
+        if !matches!(holds, Ok(true)) {
+            let evidence = survivor.listener_diagnosis(parent, &self.socket);
+            let before = self.process.output();
+            // Collect an exit report if the supervisor is in its bounded
+            // shutdown path. The original failed observation still fails.
+            std::thread::sleep(Duration::from_millis(100));
+            let after = self.process.output();
+            panic!(
+                "{phase}: original survivor {} stopped holding the listener ({holds:?}); {evidence}; pool before={before:?}, after={after:?}",
+                survivor.pid,
+            );
+        }
     }
 
     async fn loss(&self, victim: &Process, survivor: &Process) -> Process {
@@ -181,14 +187,14 @@ impl LivePool {
         })
         .await;
         assert_eq!(self.workers(), BTreeSet::from([victim.pid, survivor.pid]));
-        self.assert_survivor(survivor);
+        self.assert_survivor(survivor, "supervisor stopped before worker kill");
         assert!(victim.holds_listener(parent.pid, &self.socket).unwrap());
         victim.send(Signal::KILL);
         until(CALL, "killed worker to stop serving", || {
             (child::exited(victim.pid) && victim.has_exited().unwrap()).then_some(())
         })
         .await;
-        self.assert_survivor(survivor);
+        self.assert_survivor(survivor, "worker killed while supervisor stopped");
         // The stopped supervisor has not reaped the victim. The pidfd
         // must already distinguish it from its still-serving sibling.
         assert!(victim.has_exited().unwrap());
@@ -200,9 +206,9 @@ impl LivePool {
     async fn replacement(&self, victim: &Process, survivor: &Process) -> Process {
         let mut reported_omission = false;
         until(START, "a new worker on the same listener", || {
+            self.assert_survivor(survivor, "waiting for worker replacement");
             self.process.alive();
             let pids = self.workers();
-            self.assert_survivor(survivor);
             if !pids.contains(&survivor.pid) && !reported_omission {
                 eprintln!(
                     "worker census {pids:?} omitted live listener holder {}",
@@ -263,6 +269,108 @@ fn replacement_requires_a_complete_worker_census() {
 #[ignore = "requires trusted local etcd and etcdctl binaries on Linux"]
 async fn quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(120), exercise()).await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires trusted local etcd and etcdctl binaries on Linux"]
+async fn quorum_pool_keeps_replacement_when_sibling_dies_before_readiness_is_consumed() -> Result<()>
+{
+    tokio::time::timeout(Duration::from_secs(90), unconsumed_readiness()).await?
+}
+
+async fn unconsumed_readiness() -> Result<()> {
+    let root = TestRoot::new()?;
+    let catalog = catalog::Catalog::start(&root).await;
+    let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let SocketAddr::V4(addr) = reserved.local_addr()? else {
+        unreachable!()
+    };
+    drop(reserved);
+    let pool = LivePool::start(root.path(), &catalog.config, addr).await;
+    let initial: Vec<_> = pool.workers().into_iter().collect();
+    assert_eq!(initial.len(), 2);
+    let (victim, old) = (Process::open(initial[0])?, Process::open(initial[1])?);
+    let warm = Item::new(31);
+    pool_wire::seed(&connect(addr).await?, &warm).await?;
+
+    // Withhold real catalog replies until the replacement has inherited
+    // the listener and the supervisor is stopped again. Each voter is an
+    // owned direct child identified by its enrolled listening socket.
+    let voters = catalog.endpoints.map(|port| {
+        let holders = child::workers(std::process::id(), &child::listener(port));
+        assert_eq!(holders.len(), 1, "expected one local voter for port {port}");
+        Process::open(*holders.first().unwrap()).unwrap()
+    });
+    let parent = pool.loss(&victim, &old).await;
+    let mut parked = Vec::new();
+    for voter in &voters {
+        parked.push(voter.pause(CALL).await);
+    }
+    parent.send(Signal::CONT);
+    let new = pool.replacement(&victim, &old).await;
+    let parent_pause = parent.pause(CALL).await;
+    let ready = format!("pid={} ready", new.pid);
+    assert!(
+        !pool.process.output().1.contains(&ready),
+        "replacement readiness was consumed before the gate"
+    );
+
+    // The fresh connection can only be served by the replacement. Keep
+    // the supervisor stopped so its side of the readiness pipe stays unread.
+    let old_pause = old.pause(CALL).await;
+    drop(parked);
+    let client = connect(addr).await?;
+    verify(&client, &warm).await?;
+    pool.assert_survivor(
+        &new,
+        "replacement served a fresh client before sibling kill",
+    );
+    assert!(child::stopped(parent.pid));
+    assert!(child::stopped(old.pid));
+    assert!(
+        !pool.process.output().1.contains(&ready),
+        "supervisor consumed readiness while stopped"
+    );
+    old.send(Signal::KILL);
+    until(
+        CALL,
+        "old sibling killed before supervisor consumes readiness",
+        || (child::exited(old.pid) && old.has_exited().unwrap()).then_some(()),
+    )
+    .await;
+    drop(old_pause);
+    verify(&client, &warm).await?;
+    pool.assert_survivor(
+        &new,
+        "ready replacement with old sibling dead and supervisor stopped",
+    );
+    eprintln!(
+        "pool interruption gate: old sibling {} dead, replacement {} served exact bytes, supervisor {} still stopped",
+        old.pid, new.pid, parent.pid
+    );
+    drop(parent_pause);
+
+    let next = pool.replacement(&old, &new).await;
+    pool.assert_survivor(&new, "replacement survived supervisor resumption");
+    assert_eq!(pool.workers(), BTreeSet::from([new.pid, next.pid]));
+    let fresh = connect(addr).await?;
+    let after = Item::new(32);
+    pool_wire::seed(&fresh, &after).await?;
+    verify(&fresh, &after).await?;
+    verify(&client, &warm).await?;
+    drop((fresh, client));
+    pool.process.stop().await;
+    until(CALL, "both replacement workers reaped", || {
+        [new.pid, next.pid]
+            .into_iter()
+            .all(child::missing)
+            .then_some(())
+    })
+    .await;
+    assert_eq!(pool.process.output().0, format!("{addr}\n"));
+    drop(pool);
+    catalog.stop().await;
+    Ok(())
 }
 
 async fn exercise() -> Result<()> {
@@ -347,7 +455,7 @@ async fn exercise() -> Result<()> {
                     .iter()
                     .any(|word| text.contains(word))
         });
-        pool.assert_survivor(&first_replacement);
+        pool.assert_survivor(&first_replacement, "rejecting changed bootstrap");
         (rejected && pool.workers() == BTreeSet::from([first_replacement.pid])).then_some(())
     })
     .await;

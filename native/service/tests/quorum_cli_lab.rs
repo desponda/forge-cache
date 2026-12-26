@@ -151,6 +151,10 @@ fn explicitly_guest_scoped_commands_reject_bad_arity_and_listener_ports() {
         ("guest-quorum-router", &[][..]),
         ("guest-quorum-router", &[config][..]),
         ("guest-quorum-router", &[config, "19000", "1"][..]),
+        ("guest-quorum-pool", &[config][..]),
+        ("guest-quorum-pool", &[config, "0"][..]),
+        ("guest-quorum-pool", &[config, "19001"][..]),
+        ("guest-quorum-pool-worker", &[config, "19000"][..]),
     ] {
         let mut child = service(mode);
         child.args(args);
@@ -166,6 +170,22 @@ fn explicitly_guest_scoped_commands_reject_bad_arity_and_listener_ports() {
         reject(&root, router(&path, port), reason);
         absent(&path);
     }
+}
+
+#[test]
+fn guest_pool_refuses_non_guest_bootstrap_before_listening() {
+    let root = TestRoot::new().unwrap();
+    let path = root.path().join("catalog.conf");
+    let bytes = profile([19202, 19201, 19203], true);
+    let mut child = service("guest-quorum-pool");
+    child.arg(&path).arg("19000");
+    reject_with_file(
+        &root,
+        &path,
+        &bytes,
+        with_acks(child, Some("2")),
+        "expected one guest owner triple and three fixed guest voters",
+    );
 }
 
 #[test]

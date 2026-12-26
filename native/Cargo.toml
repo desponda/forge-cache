@@ -39,6 +39,11 @@ required-features = ["reference"]
 name = "admission"
 required-features = ["reference"]
 
+# Audit guest receipts on the host without building the Linux-only service.
+[[example]]
+name = "quorum-guests"
+path = "service/examples/quorum-guests.rs"
+
 [dev-dependencies]
 httparse = "1.10.1"
 prost = "0.14"

@@ -2,12 +2,19 @@
 
 A [team deployment](TEAM_CACHE.md) gives the client one loopback address.
 [Decision 0023](decisions/0023-team-endpoint.md) covers the listener and
-metadata admission limits.
+metadata admission limits. The [source installer](TEAM_CACHE.md#start-from-source)
+uses a user service manager to supervise the roles and a local command
+lock to serialize installation and shutdown. It preserves the original
+catalog bootstrap on restart and checks the active pool invocation before
+reporting readiness. The installer leaves the request path once started.
+
 A supervisor binds the socket once. Two independent router processes
 accept connections directly on it. Each checks the original bootstrap
 identity, reads the shared placement and owns a separate bounded RAM cache.
 A worker restart loses its own connections and cached bytes. The other
-worker can accept new connections while a replacement starts. The
+worker can accept new connections while a replacement starts. When that
+worker exits after its replacement peer is ready, the supervisor consumes
+any pending announcement before selecting which slot to restart. The
 [pool](QUORUM_POOL.md) does not retry ambiguous writes. A supervisor or
 host failure still requires separate recovery.
 

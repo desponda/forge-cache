@@ -1,7 +1,9 @@
 //! Replay the fresh control console for the paired owner and voter outage.
 //! Role logs and the second boot are checked separately by the caller.
 
-use crate::{Result, boot_id, lower_hex, require};
+use crate::{Result, boot_id, evidence, lower_hex, require};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 const RECEIPT_ROWS: usize = 33;
 const OVERLAP: &str = "outage evidence verified: items=8 first_write_overlap_us=";
@@ -74,14 +76,57 @@ fn number(raw: &str, error: &str) -> Result<u64> {
     raw.parse().map_err(|_| error.into())
 }
 
-pub(crate) fn check(events: &[&str]) -> Result<(String, String, u64)> {
-    check_with(events, crate::outage_receipts::check)
+fn respawn(line: &str, boot: &str) -> Result<Value> {
+    require(line.len() <= 1024, "oversized pool respawn receipt")?;
+    let row = evidence::parse(line).map_err(|error| error.to_string())?;
+    let pids = ["parent", "retired", "survivor", "replacement"].map(|key| {
+        row[key]
+            .as_u64()
+            .filter(|pid| (1..=i32::MAX as u64).contains(pid))
+    });
+    let [
+        Some(parent),
+        Some(retired),
+        Some(survivor),
+        Some(replacement),
+    ] = pids
+    else {
+        return Err("missing or invalid pool process identity".into());
+    };
+    require(
+        pids.into_iter().collect::<BTreeSet<_>>().len() == 4,
+        "pool process identity reused",
+    )?;
+    require(
+        row == json!({
+            "schema": "forge-quorum-growth-probe-v1", "event": "pool_respawn", "boot": boot,
+            "port": 19000, "id": 255,
+            "sha256": "95bbb2c0803b6ce3f45fb9b505f7ee3e3368308995e9885a3326f29b78dfaaa1",
+            "parent": parent, "retired": retired, "survivor": survivor, "replacement": replacement,
+            "verified_before": 1, "verified_after": 1, "passed": true,
+        }),
+        "pool respawn receipt disagrees with its guest, endpoint, or exact readback",
+    )?;
+    Ok(row)
+}
+
+pub(crate) fn check(
+    events: &[&str],
+    pooled: bool,
+    continuous: bool,
+) -> Result<(String, String, u64, Option<Value>)> {
+    let ports = if pooled { [19000; 2] } else { [19000, 19001] };
+    check_with(events, pooled, continuous, |rows| {
+        crate::outage_receipts::check_ports(rows, ports)
+    })
 }
 
 fn check_with(
     events: &[&str],
+    pooled: bool,
+    continuous: bool,
     receipts: impl FnOnce(&[&str]) -> Result<u64>,
-) -> Result<(String, String, u64)> {
+) -> Result<(String, String, u64, Option<Value>)> {
     let mut trace = Timeline {
         rows: events,
         last_stamp: (0, 0),
@@ -91,9 +136,13 @@ fn check_with(
         .strip_prefix("CONTROL_READY phase=fresh boot=")
         .filter(|candidate| boot_id(candidate))
         .ok_or("missing fresh control readiness or invalid boot identity")?;
+    if pooled {
+        trace.expect("router_ready role=router-pool port=19000")?;
+    } else {
+        trace.expect("router_ready role=router-a-initial port=19000")?;
+        trace.expect("router_ready role=router-b-initial port=19001")?;
+    }
     for event in [
-        "router_ready role=router-a-initial port=19000",
-        "router_ready role=router-b-initial port=19001",
         "probe_complete role=seed mode=seed first=255 count=1",
         "direct_complete role=direct-before first=255 count=1 moved=1 copies=3",
         "fault_voter_fence stage=before voters=3",
@@ -113,15 +162,25 @@ fn check_with(
     )?;
     trace.expect("outage_verified writes=8 actions=8 owed=6")?;
     let live = trace.debt("outage-live", 6)?;
-    trace.expect("stopped role=router-a-initial signal=KILL status=137")?;
-    trace.expect("stopped role=router-b-initial signal=KILL status=137")?;
-    let stopped = trace.debt("outage-stopped", 6)?;
-    trace.expect("router_ready role=router-a-reopen port=19000")?;
-    trace.expect("router_ready role=router-b-reopen port=19001")?;
+    if pooled {
+        trace.expect("pool_worker_respawned endpoint=127.0.0.1:19000")?;
+        if continuous {
+            trace.expect("pool_continuity_verified endpoint=127.0.0.1:19000")?;
+        }
+    } else {
+        trace.expect("stopped role=router-a-initial signal=KILL status=137")?;
+        trace.expect("stopped role=router-b-initial signal=KILL status=137")?;
+        require(
+            live == trace.debt("outage-stopped", 6)?,
+            "debt snapshot revision changed while both peers were down",
+        )?;
+        trace.expect("router_ready role=router-a-reopen port=19000")?;
+        trace.expect("router_ready role=router-b-reopen port=19001")?;
+    }
     trace.expect("probe_complete role=verify-degraded mode=verify first=255 count=9")?;
     let restarted = trace.debt("outage-restarted", 6)?;
     require(
-        live == stopped && stopped == restarted,
+        live == restarted,
         "debt snapshot revision changed while both peers were down",
     )?;
     trace.expect("outage_reopened receipts=9 actions=9 owed=6")?;
@@ -146,20 +205,36 @@ fn check_with(
         trace.debt("outage-rejoined", 0)? == repaired,
         "debt snapshot revision changed on voter rejoin",
     )?;
-    for event in [
-        "probe_complete role=verify-final mode=verify first=255 count=9",
-        "stopped role=router-a-reopen signal=TERM status=0",
-        "stopped role=router-b-reopen signal=TERM status=0",
-        "outage_complete objects=9 actions=9 routes=18 copies=27 repaired=6 owed=0",
-    ] {
-        trace.expect(event)?;
+    trace.expect("probe_complete role=verify-final mode=verify first=255 count=9")?;
+    if pooled {
+        trace.expect("stopped role=router-pool signal=TERM status=0")?;
+    } else {
+        trace.expect("stopped role=router-a-reopen signal=TERM status=0")?;
+        trace.expect("stopped role=router-b-reopen signal=TERM status=0")?;
     }
+    trace.expect("outage_complete objects=9 actions=9 routes=18 copies=27 repaired=6 owed=0")?;
 
     // boot.sh emits the saved probe output after the timeline has ended.
     let (rows, tail) = trace
         .rows
         .split_at_checked(RECEIPT_ROWS)
         .ok_or("missing saved outage receipt rows")?;
+    let (proof, tail) = if pooled {
+        let (first, rest) = tail.split_first().ok_or("missing pool respawn receipt")?;
+        let mut proof = respawn(first, boot)?;
+        let remaining = if continuous {
+            let (extra, rest) = rest
+                .split_first()
+                .ok_or("missing pool continuity receipt")?;
+            proof["continuity"] = crate::pool_continuity::check(extra, &proof)?;
+            rest
+        } else {
+            rest
+        };
+        (Some(proof), remaining)
+    } else {
+        (None, tail)
+    };
     let [fingerprint, growth, complete] = tail else {
         return Err("expected only the bootstrap hash, growth result and fresh completion after outage receipts".into());
     };
@@ -180,7 +255,7 @@ fn check_with(
         overlap > 0 && overlap == overlap_marker,
         "outage overlap marker differs from the saved probe receipts",
     )?;
-    Ok((boot.to_owned(), fingerprint.to_owned(), overlap))
+    Ok((boot.to_owned(), fingerprint.to_owned(), overlap, proof))
 }
 
 #[cfg(test)]
@@ -245,6 +320,8 @@ outage_complete objects=9 actions=9 routes=18 copies=27 repaired=6 owed=0";
     fn verdict(lines: &[String]) -> Result<(String, String, u64)> {
         check_with(
             &lines.iter().map(String::as_str).collect::<Vec<_>>(),
+            false,
+            false,
             |rows| {
                 // The receipt module owns the content oracle. Here verify
                 // that it receives the entire saved block in order.
@@ -253,6 +330,7 @@ outage_complete objects=9 actions=9 routes=18 copies=27 repaired=6 owed=0";
                 Ok(41)
             },
         )
+        .map(|(boot, hash, overlap, _)| (boot, hash, overlap))
     }
 
     #[test]
@@ -305,6 +383,68 @@ outage_complete objects=9 actions=9 routes=18 copies=27 repaired=6 owed=0";
             *line = line.replace(original, replacement);
             assert!(verdict(&lines).is_err(), "accepted {replacement}");
         }
+    }
+
+    #[test]
+    fn pooled_trace_requires_respawn_in_order_and_on_this_boot() {
+        let mut lines = fixture();
+        lines.retain(|row| {
+            ![
+                "router-b-initial",
+                "router-b-reopen",
+                "router-a-reopen port=",
+                "outage-stopped",
+            ]
+            .iter()
+            .any(|pattern| row.contains(pattern))
+        });
+        for row in &mut lines {
+            *row = row
+                .replace("router-a-initial port=", "router-pool port=")
+                .replace(
+                    "stopped role=router-a-initial signal=KILL status=137",
+                    "pool_worker_respawned endpoint=127.0.0.1:19000",
+                )
+                .replace("stopped role=router-a-reopen", "stopped role=router-pool");
+        }
+        let proof = json!({
+            "schema":"forge-quorum-growth-probe-v1","event":"pool_respawn","port":19000,"id":255,
+            "sha256":"95bbb2c0803b6ce3f45fb9b505f7ee3e3368308995e9885a3326f29b78dfaaa1",
+            "parent":13,"retired":15,"survivor":16,"replacement":20,
+            "verified_before":1,"verified_after":1,"passed":true,"boot":BOOT,
+        })
+        .to_string();
+        let at = lines.len() - 3;
+        lines.insert(at, proof);
+        let read = |rows: &[String]| {
+            check_with(
+                &rows.iter().map(String::as_str).collect::<Vec<_>>(),
+                true,
+                false,
+                |_| Ok(41),
+            )
+        };
+        assert!(read(&lines).unwrap().3.is_some());
+        assert!(verdict(&lines).is_err());
+        assert!(read(&fixture()).is_err());
+        for (old, new) in [
+            ("127.0.0.1:19000", "127.0.0.1:19001"),
+            (r#""replacement":20"#, r#""replacement":16"#),
+            (r#""verified_after":1"#, r#""verified_after":0"#),
+            (r#""parent":13"#, r#""parent":13,"parent":13"#),
+            ("revision=31", "revision=32"),
+        ] {
+            let mut changed = lines.clone();
+            let row = changed.iter_mut().find(|row| row.contains(old)).unwrap();
+            *row = row.replace(old, new);
+            assert!(read(&changed).is_err(), "accepted {new}");
+        }
+        let mut wrong_boot = lines.clone();
+        wrong_boot[at] = wrong_boot[at].replace(BOOT, "22222222-2222-4333-8444-555555555555");
+        assert!(read(&wrong_boot).is_err());
+        let mut missing = lines.clone();
+        missing.remove(at);
+        assert!(read(&missing).is_err());
     }
 
     #[test]

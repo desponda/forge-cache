@@ -108,6 +108,21 @@ struct PendingEvidenceTests {
         reject { try PendingEvidence.matchFreshDisks(host, order: "guest-stream-first", disks: disks) }
         reject { try PendingEvidence.matchFreshDisks(hostRows.dropLast().joined(separator: "\n") + "\n", order: order, disks: disks) }
 
+        let pooledHost = host.replacingOccurrences(
+            of: "HOST_PENDING phase=fresh order=\(order)", with: "HOST_POOL phase=fresh"
+        )
+        try PendingEvidence.matchFreshDisks(pooledHost, order: "pooled", disks: disks)
+        reject { try PendingEvidence.matchFreshDisks(host, order: "pooled", disks: disks) }
+        reject { try PendingEvidence.matchFreshDisks(pooledHost, order: order, disks: disks) }
+        var swapped = disks
+        swapped.swapAt(0, 9)
+        reject { try PendingEvidence.matchFreshDisks(pooledHost, order: "pooled", disks: swapped) }
+
+        var pooled = PendingEvidence(phase: "fresh", order: "pooled", disks: disks)
+        published = []
+        try pooled.advance(ready("fresh"), publish: post)
+        precondition(published[0].1[0] == "HOST_POOL phase=fresh")
+
         var cold = PendingEvidence(phase: "reopen", order: "guest-stream-first", disks: disks)
         rows = ready("reopen")
         published = []
