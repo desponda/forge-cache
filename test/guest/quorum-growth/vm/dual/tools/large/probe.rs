@@ -11,6 +11,9 @@ mod action_response;
 #[path = "live.rs"]
 mod live;
 pub(super) use live::run as live_stream;
+#[path = "repair_live.rs"]
+mod repair_live;
+pub(super) use repair_live::run as live_repair;
 #[path = "pins.rs"]
 mod pins;
 #[path = "rpc.rs"]
@@ -93,11 +96,15 @@ const ROUTERS: [Target<'static>; 2] = [
 ];
 
 fn owner(pins: &[String; 6], i: usize) -> Target<'_> {
+    owner_target(i, Some(&pins[i]))
+}
+
+fn owner_target(i: usize, pin: Option<&str>) -> Target<'_> {
     const NAMES: [&str; 6] = ["owner1", "owner2", "owner3", "owner4", "owner5", "owner6"];
     Target {
         label: NAMES[i],
         endpoint: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 2 + 4 * i as u8), 19101 + i as u16),
-        pin: Some(&pins[i]),
+        pin,
     }
 }
 
@@ -188,28 +195,9 @@ async fn read(phase: Phase, target: Target<'_>, blob: Blob, code: u8) -> Result<
 
 async fn read_on(verb: &str, session: &rpc::Session<'_>, blob: Blob, code: u8) -> Result<()> {
     let target = session.target;
-    let mut offset = 0;
-    let mut expected = vec![0; CHUNK];
-    let request = frame(0x0a, blob.name().as_bytes()).into();
-    let frames = session
-        .call(READ, std::iter::once(request), code, |message| {
-            let data = data_field(message)?;
-            if data.len() > CHUNK || data.len() > blob.size - offset {
-                return Err(invalid("read exceeded the requested bytes").into());
-            }
-            let want = &mut expected[..data.len()];
-            blob.fill(offset, want);
-            if data != &*want {
-                return Err(invalid("read returned different fixture bytes").into());
-            }
-            offset += data.len();
-            Ok(())
-        })
+    verify_read_on(session, blob, code, None)
         .await
         .map_err(|error| format!("{} {}: {error}", target.label, blob.label))?;
-    if (code == 0 && offset != blob.size) || (code != 0 && frames != 0) {
-        return Err(invalid("incomplete exact read or nonempty missing reply").into());
-    }
     emit(
         verb,
         if code == 0 { "read" } else { "missing" },
@@ -220,8 +208,51 @@ async fn read_on(verb: &str, session: &rpc::Session<'_>, blob: Blob, code: u8) -
     Ok(())
 }
 
+async fn verify_read_on(
+    session: &rpc::Session<'_>,
+    blob: Blob,
+    code: u8,
+    hold: Option<rpc::Hold>,
+) -> Result<()> {
+    let mut offset = 0;
+    let mut expected = vec![0; CHUNK];
+    let request: bytes::Bytes = frame(0x0a, blob.name().as_bytes()).into();
+    let verify = |message: &[u8]| {
+        let data = data_field(message)?;
+        if data.len() > CHUNK || data.len() > blob.size - offset {
+            return Err(invalid("read exceeded the requested bytes").into());
+        }
+        let want = &mut expected[..data.len()];
+        blob.fill(offset, want);
+        if data != &*want {
+            return Err(invalid("read returned different fixture bytes").into());
+        }
+        offset += data.len();
+        Ok(())
+    };
+    let frames = match hold {
+        Some(hold) => session.held_read(READ, request, hold, verify).await?,
+        None => {
+            session
+                .call(READ, std::iter::once(request), code, verify)
+                .await?
+        }
+    };
+    if (code == 0 && offset != blob.size) || (code != 0 && frames != 0) {
+        return Err(invalid("incomplete exact read or nonempty missing reply").into());
+    }
+    Ok(())
+}
+
 async fn write(target: Target<'_>, blob: Blob) -> Result<()> {
-    let name = format!("uploads/dual-large-append/{}", blob.name());
+    let session = rpc::Session::open(target).await?;
+    write_on(&session, blob, "dual-large-append")
+        .await
+        .map_err(|error| format!("{} {}: {error}", target.label, blob.label).into())
+}
+
+async fn write_on(session: &rpc::Session<'_>, blob: Blob, upload: &str) -> Result<()> {
+    let name = format!("uploads/{upload}/{}", blob.name());
     let requests = (0..blob.size).step_by(CHUNK).map(|offset| {
         let length = CHUNK.min(blob.size - offset);
         let mut message = Vec::with_capacity(length + 128);
@@ -243,15 +274,13 @@ async fn write(target: Target<'_>, blob: Blob) -> Result<()> {
     });
     let mut reply = Vec::new();
     integer(&mut reply, 0x08, blob.size);
-    let session = rpc::Session::open(target).await?;
-    unary(&session, WRITE, requests, |message| {
+    unary(session, WRITE, requests, |message| {
         if message != reply {
             return Err(invalid("wrong committed upload size").into());
         }
         Ok(())
     })
     .await
-    .map_err(|error| format!("{} {}: {error}", target.label, blob.label).into())
 }
 
 async fn unary(

@@ -11,6 +11,7 @@ use h2::{
 };
 use http::{HeaderMap, Request, StatusCode};
 use std::future::poll_fn;
+use tokio::sync::oneshot;
 
 const MAX_MESSAGE: usize = (64 << 10) + 16;
 const MAX_FRAMES: usize = 16_384;
@@ -33,15 +34,17 @@ pub(super) fn envelope(message: &[u8]) -> Bytes {
 /// request in a held-client probe, without an implicit client retry.
 pub(super) struct Session<'a> {
     pub(super) target: Target<'a>,
+    pub(super) source_port: u16,
     sender: SendRequest<Bytes>,
     _driver: super::super::Driver,
 }
 
 impl<'a> Session<'a> {
     pub(super) async fn open(target: Target<'a>) -> Result<Self> {
-        let (sender, driver, _) = connect(target.endpoint, LARGE_WINDOW).await?;
+        let (sender, driver, source_port) = connect(target.endpoint, LARGE_WINDOW).await?;
         Ok(Self {
             target,
+            source_port,
             sender,
             _driver: driver,
         })
@@ -55,6 +58,28 @@ impl<'a> Session<'a> {
         check: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<usize> {
         exchange(self.sender.clone(), self.target, path, request, code, check).await
+    }
+
+    pub(super) async fn held_read(
+        &self,
+        path: &str,
+        request: Bytes,
+        hold: Hold,
+        check: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<usize> {
+        exchange_with_identity(
+            self.sender.clone(),
+            self.target,
+            path,
+            std::iter::once(request),
+            ReplyPlan {
+                code: 0,
+                identity: Identity::Expected(None),
+                hold: Some(hold),
+            },
+            check,
+        )
+        .await
     }
 }
 
@@ -85,8 +110,11 @@ async fn exchange(
         target,
         path,
         request,
-        code,
-        Identity::Expected(identity),
+        ReplyPlan {
+            code,
+            identity: Identity::Expected(identity),
+            hold: None,
+        },
         check,
     )
     .await
@@ -97,13 +125,18 @@ enum Identity<'a> {
     Discover(&'a mut Option<String>),
 }
 
+struct ReplyPlan<'a> {
+    code: u8,
+    identity: Identity<'a>,
+    hold: Option<Hold>,
+}
+
 async fn exchange_with_identity(
     sender: SendRequest<Bytes>,
     target: Target<'_>,
     path: &str,
     request: impl Iterator<Item = Bytes>,
-    code: u8,
-    identity: Identity<'_>,
+    reply: ReplyPlan<'_>,
     check: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<usize> {
     let mut builder = Request::post(format!("http://{}{path}", target.endpoint))
@@ -119,7 +152,7 @@ async fn exchange_with_identity(
         .send_request(builder.body(())?, false)?;
     let ((), frames) = tokio::try_join!(
         send(sender, request),
-        receive(response, code, identity, check)
+        receive_with_hold(response, reply.code, reply.identity, reply.hold, check)
     )?;
     Ok(frames)
 }
@@ -161,8 +194,11 @@ pub(super) async fn candidate_pin(target: Target<'_>) -> Result<String> {
         target,
         CAPABILITIES,
         std::iter::once(envelope(&[])),
-        0,
-        Identity::Discover(&mut pin),
+        ReplyPlan {
+            code: 0,
+            identity: Identity::Discover(&mut pin),
+            hold: None,
+        },
         check_large_limit,
     )
     .await?;
@@ -298,10 +334,11 @@ fn initial_refusal(headers: &HeaderMap, code: u8, status: &[u8], end_stream: boo
         }
 }
 
-async fn receive(
+async fn receive_with_hold(
     response: ResponseFuture,
     code: u8,
     identity: Identity<'_>,
+    hold: Option<Hold>,
     mut check: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<usize> {
     let response = response.await?;
@@ -332,7 +369,7 @@ async fn receive(
         return Err(invalid("expected an immediate retired-pin refusal").into());
     }
     let mut body = response.into_body();
-    let count = frames(&mut body, code == 0, &mut check).await?;
+    let count = frames(&mut body, code == 0, hold, &mut check).await?;
     let trailers = body
         .trailers()
         .await?
@@ -348,15 +385,33 @@ async fn receive(
     Ok(count)
 }
 
+pub(super) struct Hold {
+    pub(super) ready: oneshot::Sender<()>,
+    pub(super) release: oneshot::Receiver<()>,
+}
+
 async fn frames(
     stream: &mut RecvStream,
     allow_data: bool,
+    mut hold: Option<Hold>,
     check: &mut impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<usize> {
     let mut frames = Frames::default();
     while let Some(block) = stream.data().await {
         let block = block?;
         frames.feed(&block, allow_data, &mut *check)?;
+        if frames.count > 0
+            && let Some(Hold { ready, release }) = hold.take()
+        {
+            ready
+                .send(())
+                .map_err(|_| invalid("held observer left before prefix"))?;
+            // Hold flow credit on the real stream. The 256 KiB receive
+            // window cannot buffer a complete 16 MiB fixture response.
+            release
+                .await
+                .map_err(|_| invalid("held read was not released"))?;
+        }
         stream.flow_control().release_capacity(block.len())?;
     }
     frames.finish()

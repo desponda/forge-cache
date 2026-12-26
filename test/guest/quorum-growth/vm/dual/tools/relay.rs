@@ -4,7 +4,7 @@
 
 use std::{
     io::{self, Read, Write},
-    net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream},
+    net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -17,8 +17,10 @@ const BACKEND: u16 = 19000;
 const OWNER4_PORT: u16 = 19104;
 const CANDIDATE_READY: &str = "/host/candidate-ready";
 const OWNER4_CUT: &str = "/host/owner4-cut";
+const OWNER4_REJOINED: &str = "/host/owner4-rejoined";
 const OWNER4_WARM_BYTES: usize = 1 << 20;
 const OWNER4_DRAIN_LIMIT: Duration = Duration::from_secs(2);
+const OWNER4_REOPEN_LIMIT: Duration = Duration::from_secs(2);
 const CONTROL: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 10);
 const ROUTER_A: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 11);
 const ROUTER_B: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 12);
@@ -236,11 +238,16 @@ fn owner4_cut() -> io::Result<bool> {
     empty_marker(OWNER4_CUT, "invalid owner4 cut marker")
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+fn owner4_rejoined() -> io::Result<bool> {
+    empty_marker(OWNER4_REJOINED, "invalid owner4 rejoin marker")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Owner4Mode {
     Normal,
     Gated,
     Live,
+    Repair,
 }
 
 #[derive(Default)]
@@ -292,10 +299,31 @@ fn reap_finished(running: &mut Vec<Session>) -> io::Result<()> {
     Ok(())
 }
 
+struct ReopenProbe {
+    listen: SocketAddrV4,
+    peer: SocketAddr,
+    // Keep the exact source port reserved until the accept loop sees this probe.
+    _client: TcpStream,
+    deadline: Instant,
+}
+
+fn reopen_remaining(deadline: Instant) -> io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "owner4 relay reopen probe",
+        ));
+    }
+    Ok(remaining)
+}
+
 enum LiveCut {
     Open,
-    Draining(Instant),
-    Closed,
+    Draining { until: Instant, route: Route },
+    Closed(Route),
+    Probing(ReopenProbe),
+    Reopened,
 }
 
 impl LiveCut {
@@ -315,11 +343,15 @@ impl LiveCut {
                 .iter()
                 .position(|(_, route)| route.listen == address)
                 .ok_or_else(|| io::Error::other("missing live owner4 listener"))?;
-            drop(listeners.swap_remove(index));
+            let (listener, route) = listeners.swap_remove(index);
+            drop(listener);
             witness.fenced.store(true, Ordering::Release);
-            *self = Self::Draining(deadline.min(Instant::now() + OWNER4_DRAIN_LIMIT));
+            *self = Self::Draining {
+                until: deadline.min(Instant::now() + OWNER4_DRAIN_LIMIT),
+                route,
+            };
         }
-        if let Self::Draining(until) = self {
+        if let Self::Draining { until, route } = self {
             let remaining = until.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(io::Error::new(
@@ -329,9 +361,54 @@ impl LiveCut {
             }
             if !running.iter().any(|session| session.owner4) {
                 require_refused(address, remaining.min(CONNECT_LIMIT))?;
-                *self = Self::Closed;
+                *self = Self::Closed(route.clone());
                 return Ok(true);
             }
+        }
+        Ok(false)
+    }
+
+    fn poll_rejoin(
+        &mut self,
+        marker: impl FnOnce() -> io::Result<bool>,
+        listeners: &mut Vec<(TcpListener, Route)>,
+        process_deadline: Instant,
+    ) -> io::Result<()> {
+        match self {
+            Self::Probing(probe) => reopen_remaining(probe.deadline).map(|_| ()),
+            Self::Reopened => Ok(()),
+            _ if !marker()? => Ok(()),
+            Self::Closed(route) => {
+                let deadline = process_deadline.min(Instant::now() + OWNER4_REOPEN_LIMIT);
+                reopen_remaining(deadline)?;
+                let listener = bind_route(route.clone())?;
+                let listen = route.listen;
+                let remaining = reopen_remaining(deadline)?;
+                let client =
+                    TcpStream::connect_timeout(&listen.into(), remaining.min(CONNECT_LIMIT))?;
+                let peer = client.local_addr()?;
+                *self = Self::Probing(ReopenProbe {
+                    listen,
+                    peer,
+                    _client: client,
+                    deadline,
+                });
+                listeners.push(listener);
+                Ok(())
+            }
+            _ => Err(io::Error::other(
+                "owner4 rejoin marker arrived before relay closure",
+            )),
+        }
+    }
+
+    fn confirm_probe(&mut self, listen: SocketAddrV4, peer: SocketAddr) -> io::Result<bool> {
+        if let Self::Probing(probe) = self
+            && (listen, peer) == (probe.listen, probe.peer)
+        {
+            reopen_remaining(probe.deadline)?;
+            *self = Self::Reopened;
+            return Ok(true);
         }
         Ok(false)
     }
@@ -346,7 +423,10 @@ fn serve(role: &str, mode: Owner4Mode) -> io::Result<()> {
         ));
     }
     let owner4_address = SocketAddrV4::new(LOCAL, OWNER4_PORT);
-    let live_owner4 = if mode == Owner4Mode::Live {
+    if mode == Owner4Mode::Repair && owner4_rejoined()? {
+        return Err(io::Error::other("stale owner4 rejoin marker"));
+    }
+    let live_owner4 = if matches!(mode, Owner4Mode::Live | Owner4Mode::Repair) {
         if owner4_cut()? {
             return Err(io::Error::other("stale owner4 cut marker"));
         }
@@ -397,6 +477,9 @@ fn serve(role: &str, mode: Owner4Mode) -> io::Result<()> {
 
         reap_finished(&mut running)?;
         if let Some(owner4) = &live_owner4 {
+            if mode == Owner4Mode::Repair {
+                live_cut.poll_rejoin(owner4_rejoined, &mut listeners, until)?;
+            }
             let cut = matches!(live_cut, LiveCut::Open) && owner4_cut()?;
             if live_cut.poll(cut, owner4, owner4_address, &mut listeners, &running, until)? {
                 println!("LAB_RELAY_OWNER4 role={role} state=closed");
@@ -435,8 +518,16 @@ fn serve(role: &str, mode: Owner4Mode) -> io::Result<()> {
                 ));
             }
             accepted += 1;
+            if accepted > ACCEPT_LIMIT {
+                return Err(io::Error::other("lab relay connection budget exhausted"));
+            }
+            if live_cut.confirm_probe(route.listen, peer)? {
+                drop(client);
+                println!("LAB_RELAY_OWNER4 role={role} state=reopened");
+                continue;
+            }
             witnessed += usize::from(route.witness);
-            if accepted > ACCEPT_LIMIT || witnessed > FRONT_LIMIT || running.len() >= READY_LIMIT {
+            if witnessed > FRONT_LIMIT || running.len() >= READY_LIMIT {
                 return Err(io::Error::other("lab relay connection budget exhausted"));
             }
             if route.witness {
@@ -444,9 +535,11 @@ fn serve(role: &str, mode: Owner4Mode) -> io::Result<()> {
             }
             let mut route = route.clone();
             let stopped = Arc::clone(&router_b_stopped);
+            // Never clear the old fence. A rebound listener accepts fresh
+            // sockets after the previous incarnation's workers were joined.
             let owner4 = live_owner4
                 .as_ref()
-                .filter(|_| route.listen == owner4_address)
+                .filter(|_| route.listen == owner4_address && matches!(live_cut, LiveCut::Open))
                 .cloned();
             running.push(Session {
                 owner4: owner4.is_some(),
@@ -517,22 +610,26 @@ fn serve(role: &str, mode: Owner4Mode) -> io::Result<()> {
     ))
 }
 
+fn parse_mode(mut args: impl Iterator<Item = String>) -> io::Result<Owner4Mode> {
+    match args.next().as_deref() {
+        None => Ok(Owner4Mode::Normal),
+        Some("--owner4-gated") if args.next().is_none() => Ok(Owner4Mode::Gated),
+        Some("--owner4-live") if args.next().is_none() => Ok(Owner4Mode::Live),
+        Some("--owner4-repair") if args.next().is_none() => Ok(Owner4Mode::Repair),
+        _ => Err(io::ErrorKind::InvalidInput.into()),
+    }
+}
+
 fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     let role = args.next().unwrap_or_default();
-    let mode = match args.next().as_deref() {
-        None => Owner4Mode::Normal,
-        Some("--owner4-gated") if args.next().is_none() => Owner4Mode::Gated,
-        Some("--owner4-live") if args.next().is_none() => Owner4Mode::Live,
-        _ => return Err(io::ErrorKind::InvalidInput.into()),
-    };
-    serve(&role, mode)
+    serve(&role, parse_mode(args)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::SocketAddr;
+    use std::sync::mpsc;
 
     fn bind() -> TcpListener {
         TcpListener::bind(SocketAddrV4::new(LOCAL, 0)).unwrap()
@@ -684,6 +781,275 @@ mod tests {
         let _other_client =
             TcpStream::connect_timeout(&other_address.into(), CONNECT_LIMIT).unwrap();
         listeners[0].0.accept().unwrap();
+    }
+
+    #[test]
+    fn repair_mode_is_router_only_and_accepts_no_other_flag() {
+        let mode = |args: &[&str]| parse_mode(args.iter().map(ToString::to_string));
+        assert_eq!(mode(&["--owner4-repair"]).unwrap(), Owner4Mode::Repair);
+        assert_eq!(mode(&["--owner4-live"]).unwrap(), Owner4Mode::Live);
+        assert!(mode(&["--owner4-repair", "--owner4-gated"]).is_err());
+        assert!(mode(&["--owner4-repair", "--owner4-repair"]).is_err());
+        assert_eq!(
+            serve("control", Owner4Mode::Repair).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn repair_rejects_early_markers_and_an_expired_rebind() {
+        let route = route(LOCAL, CONTROL, OWNER4_PORT);
+        let mut listeners = Vec::new();
+        for mut cut in [
+            LiveCut::Open,
+            LiveCut::Draining {
+                until: short(),
+                route: route.clone(),
+            },
+        ] {
+            assert!(
+                cut.poll_rejoin(|| Ok(true), &mut listeners, short())
+                    .is_err()
+            );
+        }
+        let mut closed = LiveCut::Closed(route);
+        assert_eq!(
+            closed
+                .poll_rejoin(|| Ok(true), &mut listeners, Instant::now())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert!(matches!(closed, LiveCut::Closed(_)));
+        assert!(listeners.is_empty());
+        assert!(
+            LiveCut::Reopened
+                .poll_rejoin(
+                    || panic!("the marker was already consumed"),
+                    &mut listeners,
+                    short()
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn expired_drain_cannot_reopen_while_the_old_worker_remains() {
+        let route = route(LOCAL, CONTROL, OWNER4_PORT);
+        let address = route.listen;
+        let mut listeners = Vec::new();
+        let mut cut = LiveCut::Draining {
+            until: Instant::now(),
+            route,
+        };
+        let witness = Owner4Witness::default();
+        witness.fenced.store(true, Ordering::Release);
+
+        let (release, held) = mpsc::channel::<()>();
+        let running = [Session {
+            owner4: true,
+            task: thread::spawn(move || {
+                let _ = held.recv();
+            }),
+        }];
+        let error = cut
+            .poll(true, &witness, address, &mut listeners, &running, short())
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "owner4 relay drain");
+        assert!(
+            cut.poll_rejoin(|| Ok(true), &mut listeners, short())
+                .is_err()
+        );
+        assert!(matches!(cut, LiveCut::Draining { .. }));
+        assert!(listeners.is_empty());
+        assert!(witness.fenced());
+        assert!(!running[0].task.is_finished());
+        drop(release);
+        let [session] = running;
+        session.task.join().unwrap();
+    }
+
+    fn accept_bounded(listener: &TcpListener) -> (TcpStream, SocketAddr) {
+        listener.set_nonblocking(true).unwrap();
+        let until = short();
+        loop {
+            match listener.accept() {
+                Ok(pair) => return pair,
+                Err(error) if retry(&error) && Instant::now() < until => thread::yield_now(),
+                Err(error) => panic!("accept: {error}"),
+            }
+        }
+    }
+
+    fn connected(listener: &TcpListener) -> (TcpStream, TcpStream) {
+        let client = TcpStream::connect_timeout(&addr(listener).into(), CONNECT_LIMIT).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        (client, accept_bounded(listener).0)
+    }
+
+    fn exact(socket: &mut TcpStream, bytes: &[u8]) {
+        let mut actual = [0; 16];
+        socket.read_exact(&mut actual[..bytes.len()]).unwrap();
+        assert_eq!(&actual[..bytes.len()], bytes);
+    }
+
+    #[test]
+    fn repair_rebind_is_one_shot_after_join_and_does_not_leak_the_old_tail() {
+        let owner = bind();
+        let owner_upstream = bind();
+        let survivor = bind();
+        let survivor_upstream = bind();
+        let owner_route = Route {
+            listen: addr(&owner),
+            first: addr(&owner_upstream),
+            fallback: None,
+            witness: false,
+        };
+        let survivor_route = Route {
+            listen: addr(&survivor),
+            first: addr(&survivor_upstream),
+            fallback: None,
+            witness: false,
+        };
+        let address = owner_route.listen;
+        let (mut old_client, mut old_input) = connected(&owner);
+        let (mut old_output, mut old_peer) = connected(&owner_upstream);
+        let (mut survivor_client, mut survivor_input) = connected(&survivor);
+        let (mut survivor_output, mut survivor_peer) = connected(&survivor_upstream);
+        let mut listeners = vec![(owner, owner_route), (survivor, survivor_route)];
+
+        let witness = Arc::new(Owner4Witness::default());
+        let old_witness = Arc::clone(&witness);
+        let (fenced, observed_fence) = mpsc::channel();
+        let (release, tail) = mpsc::channel();
+        let until = Instant::now() + Duration::from_secs(8);
+        let mut running = vec![
+            Session {
+                owner4: true,
+                task: thread::spawn(move || {
+                    assert_eq!(
+                        pump(
+                            &mut old_input,
+                            &mut old_output,
+                            until,
+                            || old_witness.fenced(),
+                            |_| {}
+                        )
+                        .unwrap(),
+                        PumpEnd::Fenced
+                    );
+                    // Keep both retiring sockets alive while the peer sends a tail.
+                    fenced.send(()).unwrap();
+                    tail.recv_timeout(Duration::from_secs(2)).unwrap();
+                }),
+            },
+            Session {
+                owner4: false,
+                task: thread::spawn(move || {
+                    let _ = pump(
+                        &mut survivor_input,
+                        &mut survivor_output,
+                        until,
+                        || false,
+                        |_| {},
+                    );
+                }),
+            },
+        ];
+        old_peer.write_all(b"warm").unwrap();
+        exact(&mut old_client, b"warm");
+
+        let mut cut = LiveCut::Open;
+        assert!(
+            !cut.poll(true, &witness, address, &mut listeners, &running, until)
+                .unwrap()
+        );
+        observed_fence.recv_timeout(Duration::from_secs(2)).unwrap();
+        old_peer.write_all(b"stale").unwrap();
+        assert!(cut.poll_rejoin(|| Ok(true), &mut listeners, until).is_err());
+        assert!(
+            !cut.poll(false, &witness, address, &mut listeners, &running, until)
+                .unwrap()
+        );
+        require_refused(address, CONNECT_LIMIT).unwrap();
+        survivor_client.write_all(b"during").unwrap();
+        exact(&mut survivor_peer, b"during");
+
+        release.send(()).unwrap();
+        let join_until = short();
+        while running.iter().any(|session| session.owner4) {
+            assert!(Instant::now() < join_until);
+            reap_finished(&mut running).unwrap();
+            thread::yield_now();
+        }
+        assert!(
+            cut.poll(false, &witness, address, &mut listeners, &running, until)
+                .unwrap()
+        );
+        assert_eq!(running.len(), 1);
+        let mut byte = [0];
+        match old_client.read(&mut byte) {
+            Ok(0) => {}
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+            result => panic!("old socket leaked a response or stayed open: {result:?}"),
+        }
+
+        cut.poll_rejoin(|| Ok(false), &mut listeners, until)
+            .unwrap();
+        require_refused(address, CONNECT_LIMIT).unwrap();
+        let occupied = TcpListener::bind(address).unwrap();
+        assert_eq!(
+            cut.poll_rejoin(|| Ok(true), &mut listeners, until)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AddrInUse
+        );
+        assert_eq!(listeners.len(), 1);
+        assert!(matches!(cut, LiveCut::Closed(_)));
+        drop(occupied);
+        cut.poll_rejoin(|| Ok(true), &mut listeners, until).unwrap();
+        let (listener, route) = &listeners[1];
+        assert_eq!(route.listen, address);
+        assert_eq!(route.first, addr(&owner_upstream));
+        let (probe, peer) = accept_bounded(listener);
+        assert!(!cut.confirm_probe(addr(&listeners[0].0), peer).unwrap());
+        assert!(
+            !cut.confirm_probe(address, SocketAddrV4::new(LOCAL, 0).into())
+                .unwrap()
+        );
+        assert!(cut.confirm_probe(address, peer).unwrap());
+        drop(probe);
+        assert!(!cut.confirm_probe(address, peer).unwrap());
+        assert!(witness.fenced());
+        cut.poll_rejoin(|| panic!("reopen must be one-shot"), &mut listeners, until)
+            .unwrap();
+
+        let (listener, route) = &listeners[1];
+        let (mut fresh_client, mut fresh_input) = connected(listener);
+        let (mut fresh_output, _) = dial(route).unwrap();
+        let (mut fresh_peer, _) = accept_bounded(&owner_upstream);
+        fresh_peer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let worker = thread::spawn(move || {
+            let _ = pump(&mut fresh_input, &mut fresh_output, until, || false, |_| {});
+        });
+        fresh_client.write_all(b"new request").unwrap();
+        exact(&mut fresh_peer, b"new request");
+        fresh_peer.write_all(b"new response").unwrap();
+        exact(&mut fresh_client, b"new response");
+        survivor_peer.write_all(b"survived").unwrap();
+        exact(&mut survivor_client, b"survived");
+
+        drop((fresh_peer, fresh_client, survivor_peer, survivor_client));
+        worker.join().unwrap();
+        running.pop().unwrap().task.join().unwrap();
     }
 
     #[test]

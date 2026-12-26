@@ -98,7 +98,7 @@ cleanup() {
 live_log() {
     case "$1" in
         router-pool) [ "${growth_pool_spool:-0}" = 0 ] ;;
-        relay|large-live-stream) [ "${growth_live_relay:-0}" = 1 ] ;;
+        relay|large-live-stream|large-live-repair) [ "${growth_live_relay:-0}" = 1 ] ;;
         *) return 1 ;;
     esac
 }
