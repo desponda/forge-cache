@@ -83,6 +83,12 @@ The [offline K3s lifecycle lab](K3S_REOPEN.md) exercises two isolated layouts us
 
 ## Static cluster mode
 
+The [replacement preflight](MAINTENANCE_COMMANDS.md#live-replacement-preflight) checks
+the live local authority against the committed map and merges one index page
+from each surviving pinned owner. It makes no placement change. Standard
+two-ack authorities can [replace one owner while serving](REPLACE_LIVE.md).
+The offline rebuild remains available for stopped clusters.
+
 The optional [guest lab](GUEST_DISKS.md) assigns up to four ordered triples of private point-to-point links to isolated test VMs. One router owns action metadata, membership and repair debt on its own volume. Each owner has its own ext4 filesystem. The owner port selects a fixed link, and restart checks enforce the committed layout and pinned identities. The ordinary service listeners bind loopback. The explicit guest topology supports the [fixed-placement scale sweep](GUEST_SCALE.md) and [live append with direct replica audit](GUEST_EXPANSION.md). Its address checks assume trusted links and all guests share a physical failure domain.
 
 [Repair scheduling](decisions/0013-repair-completion.md#progress-past-a-connected-stall) uses one paced job in the normal path. After a job runs for 100 ms, the worker can also pace and process work from one ready group on the same page. At most two repairs run at once, in different groups. A page with no eligible second group or spare transfer capacity waits for the active job.
@@ -98,6 +104,14 @@ A [streaming router](ROUTER_MEMORY.md) hashes the full cold response while retai
 [Live edges](decisions/0016-live-edges.md) lease the placement only for direct immutable reads. Writes and authoritative checks use a pinned delegate. The publisher stops new leases, drains previous ones and leaves a local read confirmation after the database receipt commits. A previously idle edge can read across multiple confirmed appends even during an authority restart.
 
 [Static cluster edges](EDGE.md#static-edges) share the placement lock through shutdown. A same-UID local status socket confirms an enrolled authority at startup. Action RPCs carry a pin binding directory device and inode, port, base placement, generation and ordered membership. Edges default to three CAS acknowledgements. [Opt-in degraded edges](decisions/0012-edge-repair.md) synchronously record missing copies at the existing authority. No edge keeps its own ledger. A stopped authority prevents action service, degraded confirmations and new edge starts.
+
+The [local replacement recovery format](decisions/online-replacement-readiness.md#gate-before-starting-replacement-on-a-running-authority)
+wraps the predecessor in an authority-only membership envelope. It keeps
+direct readers fenced across authority loss while strict two-ack reopen
+restores the exact operation and leaves the retired slot masked. The copy bridge sends new writes to the fresh volume and both survivors.
+Publication waits for the survivor, repair and action walks and for admitted
+mutations to finish. Cold reopen matches the exact prepared successor or
+keeps the predecessor masked. A retired generation cannot clear current debt.
 
 The [live append protocol](decisions/0015-live-growth.md) switches per-RPC routing snapshots while retaining one action store and shared transport limits. While publication remains possible, a moving write must reach the entire new triple before the old group. In two-copy mode a transient destination failure can cancel publication and leave the existing group serving. [Background repair](decisions/0015-live-growth.md#degraded-writes-and-repair) follows generation changes and verifies its authority to retire debt under the publication lock. A bounded copy walk and action dependency audit run behind this write barrier. One durable pending receipt binds the prior layout to its exact successor. A strict restart can [follow the committed map](LIVE_GROWTH.md#restart-without-changing-the-command) without an operator changing the shard count during the rollout.
 

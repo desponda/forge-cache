@@ -18,7 +18,7 @@ mod growth;
 mod health;
 mod large;
 mod live;
-pub(crate) use live::grow_live;
+pub(crate) use live::{grow_live, replace_live};
 mod members;
 mod metrics;
 mod placement;
@@ -36,12 +36,14 @@ mod reclaim;
 mod reconcile;
 mod repair;
 mod repair_status;
+mod replacement;
 mod scrub;
 mod union;
 pub(crate) use members::enroll;
 pub(crate) use rebuild::rebuild;
 pub(crate) use reconcile::reconcile;
 pub(crate) use repair_status::status as repair_status;
+pub(crate) use replacement::run as replacement_preflight;
 pub(crate) use scrub::scrub;
 mod availability;
 mod rotation;
@@ -362,7 +364,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     let spool = large::configure(root, edge_repair, local_verify, early_fallback)?;
     let large_repair = spool.is_some() && tolerate_one;
     let mut lease = None;
-    let (ports, membership, guard, authority_port) = match role {
+    let (ports, snapshot, mut guard, authority_port) = match role {
         Role::Authority(Layout::Exact(groups)) if spool.is_some() => {
             let requested = layout(groups, address.port())?;
             check_ports(&requested, address.port())?;
@@ -370,7 +372,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
             crate::guest::validate(&requested)?;
             let (base, membership, guard) =
                 large::enroll(root, &requested, require_existing).await?;
-            (base, membership, Some(guard), address.port())
+            (base, membership.into(), Some(guard), address.port())
         }
         Role::Authority(Layout::Exact(groups)) if !require_existing => {
             let requested = layout(groups, address.port())?;
@@ -389,14 +391,14 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
             if membership.ports(&ports)? != requested {
                 return Err("cluster groups differ from committed membership".into());
             }
-            (ports, membership, Some(guard), address.port())
+            (ports, membership.into(), Some(guard), address.port())
         }
         Role::Authority(groups) => {
             let guard = members::lock(root, true)?;
             let ports = read_layout(dir)?;
             guard.sync_all()?;
-            let membership = members::Members::load(root, &ports)?;
-            let committed = membership.ports(&ports)?;
+            let snapshot = replacement::AuthorityMembership::load(root, &ports)?;
+            let committed = snapshot.members().ports(&ports)?;
             check_ports(&committed, address.port())?;
             #[cfg(feature = "guest-lab")]
             crate::guest::validate(&committed)?;
@@ -413,7 +415,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
                 }
                 _ => {}
             }
-            (ports, membership, Some(guard), address.port())
+            (ports, snapshot, Some(guard), address.port())
         }
         Role::Edge(authority) | Role::Following(authority) => {
             if following && edge_repair {
@@ -437,52 +439,91 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
             let ports = read_layout(dir)?;
             let membership = members::Members::snapshot(root, &ports)?;
             check_ports(&membership.ports(&ports)?, authority)?;
-            (ports, membership, guard, authority)
+            (ports, membership.into(), guard, authority)
         }
     };
+    let membership = snapshot.members();
     let placement = membership
         .placements(&ports)?
         .pop()
         .ok_or("missing placement")?;
-    let mut peers = membership.connect(&ports)?;
-    if spool.is_some() {
+    // Probe large owners before accepting the action-store receipt. Standard
+    // peers are built after recovery identifies any retired slot.
+    let large_peers = if spool.is_some() {
+        let mut peers = membership.connect(&ports)?;
         members::require_large_members(&mut peers, require_existing).await?;
-    }
-    let pin = action_pin(root, &ports, &membership, authority_port)?;
+        Some(peers)
+    } else {
+        None
+    };
+    let pin = action_pin(root, &ports, membership, authority_port)?;
     let follower_pin = if spool.is_none() && !edge_repair && !matches!(role, Role::Edge(_)) {
         Some(live::follower_pin(
             root,
             authority_port,
             tolerate_one,
-            &membership,
+            membership,
         )?)
     } else {
         None
     };
+    let replacement_profile = spool.is_none() && tolerate_one && !edge_repair && ram.is_none();
+    let (store, masked, replacement_lease) = if matches!(role, Role::Authority(_)) {
+        // Read large debt with its own size policy even during strict
+        // rollback. The check below rejects a nonempty backlog before
+        // serving and distinguishes valid debt from a corrupt row.
+        let mut store = if spool.is_some() {
+            forge_service::store::Store::open_large_authority(
+                root,
+                crate::limit("FORGE_MAX_BYTES", 1 << 30)?,
+                crate::limit("FORGE_MAX_OBJECTS", 65536)?,
+                crate::limit("FORGE_MAX_PARTS", 262144)?,
+                require_existing,
+            )?
+        } else {
+            crate::open_local_store_mode(dir, require_existing)?
+        };
+        let lease = if require_existing
+            && replacement_profile
+            && (snapshot.intent().is_some() || store.replacement_state()?.active.is_some())
+        {
+            // The database lock excludes another authority. Drain direct edge
+            // placement leases and validate again across the lock change.
+            drop(guard.take());
+            let lease = replacement::PlacementLease::acquire(root)?;
+            if lease.load(&ports)? != snapshot {
+                return Err("replacement membership changed during placement drain".into());
+            }
+            Some(lease)
+        } else {
+            None
+        };
+        let masked = replacement::reopen_authority(
+            &mut store,
+            &snapshot,
+            &ports,
+            require_existing,
+            replacement_profile,
+        )?;
+        (Some(store), masked, lease.filter(|_| masked.is_some()))
+    } else {
+        (None, None, None)
+    };
+    let slot = masked.map(|record| {
+        let plan = record.intent.plan;
+        (usize::from(plan.group), usize::from(plan.slot))
+    });
+    let peers = match large_peers {
+        Some(peers) => peers,
+        None => membership.connect_masked(&ports, slot)?,
+    };
+    let follower_pin = follower_pin.filter(|_| slot.is_none());
     let (notify, failed) = tokio::sync::oneshot::channel();
     let mut server = None;
     let mut debt = None;
     let (actions, recover, admission) = match role {
         Role::Authority(_) => {
-            // Read large debt with its own size policy even during strict
-            // rollback. The check below rejects a nonempty backlog before
-            // serving and distinguishes valid debt from a corrupt row.
-            let mut store = if spool.is_some() {
-                forge_service::store::Store::open_large_authority(
-                    root,
-                    crate::limit("FORGE_MAX_BYTES", 1 << 30)?,
-                    crate::limit("FORGE_MAX_OBJECTS", 65536)?,
-                    crate::limit("FORGE_MAX_PARTS", 262144)?,
-                    require_existing,
-                )?
-            } else {
-                crate::open_local_store_mode(dir, require_existing)?
-            };
-            if require_existing {
-                membership.require_receipt(&ports, &mut store)?;
-            } else {
-                membership.accept(&ports, &mut store)?;
-            }
+            let mut store = store.expect("local authority store opened");
             store.on_commit_failure(move || {
                 let _ = notify.send(());
             });
@@ -491,6 +532,8 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
                 let socket = endpoint.bind()?;
                 server = Some((endpoint, socket));
             }
+            // Retirement is fenced for the entire local store during an
+            // intent. Leave all tickets queued without issuing repair I/O.
             let recover = tolerate_one || !store.pending_repairs(None)?.is_empty();
             if spool.is_some() && !large_repair && recover {
                 return Err("large cluster cannot admit pending repairs".into());
@@ -553,7 +596,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
     let routes = live::Router::new(live::Route {
         cluster: router.clone(),
         generation: membership.generation,
-        fingerprint: repair_status::fingerprint(&membership, &ports)?,
+        fingerprint: repair_status::fingerprint(membership, &ports)?,
         action_pin: pin,
         follower_pin,
         follower: lease.map(|index| {
@@ -577,6 +620,7 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
                 metrics_port,
                 &routes,
                 &admission,
+                replacement_lease,
             )?);
         }
         if (router.spool.is_none() || large_repair)
@@ -585,10 +629,10 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
             eprintln!("repair status listener unavailable ({error})");
         }
     }
-    // Static edges retain their shared lock through drain. The authority
-    // owns the database lock. A live edge leases placement per direct read.
-    if !matches!(role, Role::Edge(_)) {
-        drop(guard);
+    // Masked authority keeps the exclusive lock through service and drain.
+    // Static edges keep their shared lock. Live edges lease per direct read.
+    if slot.is_none() && !matches!(role, Role::Edge(_)) {
+        drop(guard.take());
     }
     if shutdown.requested().await {
         return Ok(());
@@ -626,19 +670,38 @@ async fn launch(dir: &str, port: u16, role: Role<'_>) -> Result<(), Box<dyn Erro
 }
 
 fn connect_owner(port: u16) -> Result<Arc<owner::Owner>, Box<dyn Error>> {
+    connect_owner_masked(port, false)
+}
+
+fn connect_owner_masked(port: u16, masked: bool) -> Result<Arc<owner::Owner>, Box<dyn Error>> {
     let endpoint = Channel::from_shared(format!("http://127.0.0.1:{port}"))?
         .buffer_size(8)
         .connect_timeout(Duration::from_secs(2));
-    Ok(owner::Owner::new(endpoint, port))
+    Ok(if masked {
+        owner::Owner::with_mask(endpoint, port, true)
+    } else {
+        owner::Owner::new(endpoint, port)
+    })
 }
 
 fn connect(ports: Vec<Ports>) -> Result<Vec<[Frontend; 3]>, Box<dyn Error>> {
+    connect_masked(ports, None)
+}
+
+fn connect_masked(
+    ports: Vec<Ports>,
+    masked: Option<(usize, usize)>,
+) -> Result<Vec<[Frontend; 3]>, Box<dyn Error>> {
+    if masked.is_some_and(|(group, member)| group >= ports.len() || member >= 3) {
+        return Err("masked owner is outside membership".into());
+    }
     let mut peers = Vec::new();
     let mut pools: Option<Frontend> = None;
-    for group in ports {
+    for (group, ports) in ports.into_iter().enumerate() {
         let mut triple = Vec::new();
-        for port in group {
-            let owner = connect_owner(port)?; // Every destination shares the same body and transfer budgets.
+        for (member, port) in ports.into_iter().enumerate() {
+            // Every destination shares the same body and transfer budgets.
+            let owner = connect_owner_masked(port, masked == Some((group, member)))?;
             let peer = match &pools {
                 None => Frontend::new(owner, false),
                 Some(first) => Frontend {

@@ -4,6 +4,10 @@ Deliver a production-grade Linux CAS for Bazel and native builds, horizontally s
 
 ## Current status and next work
 
+Use the [release candidate roadmap](ROADMAP.md) for the order of work,
+the supported profile and the next acceptance check. The results below
+record what individual configurations have demonstrated.
+
 [Directory outputs](DIRECTORY_OUTPUTS.md) extend file action reuse to a
 bounded set of nested outputs. Keep publication opt-in through the reader
 upgrade. Verify repair and restart with the complete file and directory
@@ -231,6 +235,14 @@ These are objectives. Use the [production gates](PRODUCTION.md) to evaluate them
 - Explain each artifact and write category through inventory and telemetry. Make installation and operation reproducible from a clean environment.
 
 ## Active work
+
+[Live mirror replacement](REPLACE_LIVE.md) keeps a local two-ack
+authority online during a standard volume change. The [Linux drills](VERIFICATION.md#live-same-port-mirror-replacement)
+cover concurrent uploads and actions, recovery after interruption, restore
+after an earlier committed replacement and verification of repair debt.
+Next exercise real builds across both replacement and live expansion.
+Handle an abandoned candidate when the original volume is permanently lost.
+Measure sustained progress under load and repeat on independent hosts.
 
 In the [Linux foreground cluster](LOCAL_CLUSTER.md), the router kept
 serving with two healthy copies while one managed volume was missing.

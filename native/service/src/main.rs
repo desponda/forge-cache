@@ -31,6 +31,8 @@ mod local_cluster;
 mod local_verify;
 mod metrics;
 mod migration;
+#[cfg(target_os = "linux")]
+mod prepare_member;
 mod probe;
 mod shutdown;
 mod startup;
@@ -397,10 +399,7 @@ fn limit(key: &str, default: u64) -> Result<u64, Box<dyn std::error::Error>> {
 }
 
 fn open_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
-    if Path::new(dir).join("placement.v1").try_exists()? {
-        return Err("use cluster mode for an action directory".into());
-    }
-    open_local_store(dir)
+    open_owner_store(dir, false, OwnerProfile::Standard, None)
 }
 
 fn open_local_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
@@ -458,9 +457,6 @@ fn open_owner_store(
     if pins.is_some() && (profile != OwnerProfile::Standard || !require_existing) {
         return Err("pinned owner requires strict standard recovery".into());
     }
-    if !require_existing && profile == OwnerProfile::Standard {
-        return open_store(dir);
-    }
     for name in ["placement.v1", "members.v1"] {
         match Path::new(dir).join(name).symlink_metadata() {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -498,8 +494,10 @@ fn open_owner_store(
             return Err("pinned owner requires Linux".into());
         }
     } else {
-        open_local_store_mode(dir, true)?
+        open_local_store_mode(dir, require_existing)?
     };
+    // A partial restore can omit the files checked above. The action
+    // database still carries its placement receipt and remains an authority.
     if store.placement_receipt()?.is_some() {
         return Err("use cluster mode for an action directory".into());
     }
@@ -532,6 +530,18 @@ fn existing_store(dir: &str) -> Result<Store, Box<dyn std::error::Error>> {
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
+    if matches!(args.as_slice(), [_, cmd, ..] if cmd == "prepare-member") {
+        let [_, _, dir] = args.as_slice() else {
+            return Err("usage: forge-service prepare-member DIR".into());
+        };
+        #[cfg(target_os = "linux")]
+        return prepare_member::run(dir);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = dir;
+            return Err("prepare-member requires Linux".into());
+        }
+    }
     if std::env::var_os("FORGE_CLUSTER_SPOOL_DIR").is_some()
         && !matches!(args.as_slice(), [_, command, _, _, _, ..] if command == "cluster")
     {
@@ -644,6 +654,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .await;
         }
+        [_, cmd, dir, operation, generation, attempt, port, candidate] if cmd == "replace-live" => {
+            return frontend::cluster::replace_live(
+                dir,
+                operation,
+                generation.parse()?,
+                attempt.parse()?,
+                port.parse()?,
+                candidate,
+            )
+            .await;
+        }
         [_, cmd, dir, generation, weight, triple] if cmd == "grow-live" => {
             return frontend::cluster::grow_live(dir, generation.parse()?, weight.parse()?, triple)
                 .await;
@@ -743,6 +764,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cursor,
             )
             .await;
+        }
+        [
+            _,
+            cmd,
+            dir,
+            authority,
+            generation,
+            missing,
+            max_rows,
+            cursor,
+        ] if cmd == "replacement-preflight" => {
+            return frontend::cluster::replacement_preflight(
+                dir,
+                authority.parse()?,
+                generation.parse()?,
+                missing.parse()?,
+                max_rows.parse()?,
+                cursor,
+            )
+            .await;
+        }
+        [_, cmd, ..] if cmd == "replacement-preflight" => {
+            return Err("usage: forge-service replacement-preflight ACTION_DIR AUTHORITY_PORT GENERATION MISSING_PORT MAX_ROWS CURSOR".into());
         }
         [_, cmd, dir] if cmd == "enroll" => return frontend::cluster::enroll(dir).await,
         [_, cmd, dir, port, a, b, target] if cmd == "rebuild" => {
@@ -892,7 +936,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             ""
         };
-        return Err(format!("usage: forge-service DIR PORT | local-cluster DIR PORT OWNER_PORT1 OWNER_PORT2 OWNER_PORT3 | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | quorum-init CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-router CONFIG PORT | quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-status CONFIG | quorum-health CONFIG | quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION | quorum-resume CONFIG GENERATION WEIGHT P1,P2,P3 WORKER_REVISION | cluster-current ACTION_DIR PORT | cluster-edge ACTION_DIR PORT AUTHORITY_PORT | cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT | inspect-cluster ACTION_DIR | cluster-health ACTION_DIR | cluster-capacity ACTION_DIR | repair-status ACTION_DIR | plan-growth ACTION_DIR WEIGHT | estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3 | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS... | reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR{guest_health}").into());
+        return Err(format!("usage: forge-service DIR PORT | local-cluster DIR PORT OWNER_PORT1 OWNER_PORT2 OWNER_PORT3 | frontend OWNER_PORT PORT | cluster ACTION_DIR PORT P1,P2,P3 ... | quorum-init CONFIG E1,E2,E3 P1,P2,P3 ... | quorum-router CONFIG PORT | quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-grow CONFIG GENERATION WEIGHT P1,P2,P3 | quorum-status CONFIG | quorum-health CONFIG | quorum-abort CONFIG GENERATION WEIGHT P1,P2,P3 REVISION | quorum-resume CONFIG GENERATION WEIGHT P1,P2,P3 WORKER_REVISION | cluster-current ACTION_DIR PORT | cluster-edge ACTION_DIR PORT AUTHORITY_PORT | cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT | inspect-cluster ACTION_DIR | cluster-health ACTION_DIR | cluster-capacity ACTION_DIR | repair-status ACTION_DIR | plan-growth ACTION_DIR WEIGHT | estimate-growth ACTION_DIR WEIGHT GROUP MAX_ROWS CURSOR | prepare-member DIR | replacement-preflight ACTION_DIR AUTHORITY_PORT GENERATION MISSING_PORT MAX_ROWS CURSOR | prefill ACTION_DIR WEIGHT P1,P2,P3 MAX_OBJECTS NEW1 NEW2 NEW3 | grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3 | replace-live ACTION_DIR OPERATION GENERATION ATTEMPT OWNER_PORT CANDIDATE | grow/finish-growth ACTION_DIR WEIGHT P1,P2,P3 OLD_DIRS... NEW1 NEW2 NEW3 | scrub ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reconcile ACTION_DIR GENERATION GROUP MAX_ROWS CURSOR | reclaim preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS CURSOR OWNER_DIRS... | reclaim-batch preview/apply ACTION_DIR GENERATION SOURCE_PORT MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIRS... | enroll ACTION_DIR | rebuild ACTION_DIR PORT SOURCE_A SOURCE_B EMPTY_DIR | repair ACTION_DIR SHA256 SIZE | check | maintenance preview DIR SHA256 | maintenance evict DIR SHA256 | maintenance trim DIR | maintenance compact DIR{guest_health}").into());
     };
     serve_owner(dir, port, false, None).await
 }

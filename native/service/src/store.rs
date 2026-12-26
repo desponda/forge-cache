@@ -123,6 +123,10 @@ mod retention_metrics;
 mod tree_marker;
 pub use debt::{RepairCount, RepairFreeze, RepairReader, RepairSnapshot};
 pub use large_read::{LARGE_READ_BUFFER_LIMIT, LargeRead};
+pub use placement::replacement::{
+    ReplacementIntent, ReplacementPhase, ReplacementPlan, ReplacementRecord, ReplacementRecovery,
+    ReplacementState,
+};
 pub use presence::PresenceIndex;
 mod space;
 pub use retention::{RetainingStore, RetentionPolicy, RetentionResult};
@@ -508,6 +512,12 @@ impl Store {
                         ErrorKind::InvalidInput,
                         "large repair authority cannot use an owner volume",
                     ));
+                }
+                let replacement = placement::replacement::state(&tx)?;
+                if (format != StoreFormat::Standard || repair_policy != debt::Policy::Standard)
+                    && (replacement.active.is_some() || replacement.last.is_some())
+                {
+                    return Err(corrupt());
                 }
                 debt::audit(&tx, repair_policy)?;
                 let usage = tx.open_table(USAGE).map_err(Error::other)?;

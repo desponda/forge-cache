@@ -1,9 +1,11 @@
 //! Append a pinned triple while staying on the same RPC listener. The old
 //! route remains authoritative until destination-first writes and a complete
 //! inventory walk cover every key that will move.
-mod audit;
+pub(super) mod audit;
 mod bridge;
-pub(super) use bridge::Bridge;
+pub(super) use bridge::{Bridge, ReplacementWrite};
+mod candidate;
+mod change;
 mod confirmation;
 mod control;
 mod copy;
@@ -11,12 +13,14 @@ mod follow;
 #[cfg(test)]
 mod growth_fence_tests;
 mod lease;
-pub(super) use follow::{Follower, follower_pin};
+pub(super) use follow::{Follower, exclusive, follower_pin};
 #[cfg(test)]
 mod planning_tests;
+mod replacement;
+mod restore;
 mod route;
-pub(crate) use control::grow_live;
 pub(super) use control::serve;
+pub(crate) use control::{grow_live, replace_live};
 pub(super) use copy::stage_output;
 pub(super) use route::{Route, Router};
 
@@ -65,6 +69,13 @@ struct State {
     // A still-running dual writer from a previous attempt must not escape
     // the drain of a subsequent attempt with a different destination.
     retired: Weak<Route>,
+    // A masked recovery retains its placement lease until strict restoration
+    // or a fully verified successor. An incomplete initial drain owns the
+    // lease itself until the last predecessor channel has closed.
+    replacement_lease: Option<Arc<super::replacement::PlacementLease>>,
+    pending_start: Option<replacement::Started>,
+    candidate: Option<candidate::Candidate>,
+    retired_bridge: Option<(Arc<Bridge>, Weak<Route>)>,
 }
 
 impl Coordinator {
@@ -75,6 +86,7 @@ impl Coordinator {
         metrics_port: Option<u16>,
         router: &Router,
         admission: &AdmissionLayer,
+        lease: Option<super::replacement::PlacementLease>,
     ) -> Result<Self> {
         Ok(Self {
             socket: control::Socket::bind(root)?,
@@ -87,6 +99,10 @@ impl Coordinator {
                 admission: admission.clone(),
                 copy_budget: copy::CopyBudget::new(),
                 retired: Weak::new(),
+                replacement_lease: lease.map(Arc::new),
+                pending_start: None,
+                candidate: None,
+                retired_bridge: None,
             },
         })
     }
@@ -103,6 +119,9 @@ struct Plan {
 
 impl State {
     async fn plan(&self, request: control::Request, client: &mut UnixStream) -> Result<Plan> {
+        if self.replacement_lease.is_some() || self.pending_start.is_some() {
+            return Err("finish mirror replacement before growing the placement".into());
+        }
         let current = self.router.snapshot();
         if current.generation != request.generation {
             return Err("expected generation differs from serving generation".into());
@@ -122,9 +141,19 @@ impl State {
         let root = self.root.clone();
         let base = self.base.clone();
         let large = current.cluster.spool.is_some();
+        let store = current.cluster.local_actions()?.store.clone();
         let load = tokio::task::spawn_blocking(move || -> io::Result<_> {
             let load = || -> Result<_> {
                 let guard = follow::exclusive(&root)?;
+                {
+                    let backend = store.try_read().map_err(|_| "action store unavailable")?;
+                    let Backend::Standard(db) = &*backend else {
+                        return Err("live growth requires standard storage".into());
+                    };
+                    if db.replacement_state()?.active.is_some() {
+                        return Err("an unresolved mirror replacement fences live growth".into());
+                    }
+                }
                 let encode = if large {
                     super::large::manifest
                 } else {

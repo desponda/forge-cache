@@ -26,6 +26,11 @@ use tonic::{Code, Request, Response, codegen::BoxStream, transport::Server};
 
 const LEFT: &[u8] = b"beta";
 const RIGHT: &[u8] = b"south";
+const COLLIDING_OUTPUTS: [&[u8]; 2] = [b"live audit output 43", b"live audit output 169"];
+const SMALL_OUTPUTS: [&[&[u8]]; 2] = [
+    &[LEFT, COLLIDING_OUTPUTS[0], COLLIDING_OUTPUTS[1]],
+    &[RIGHT],
+];
 const LARGE_SIZE: usize = OBJECT_LIMIT + 1;
 static LARGE_FRAME: [u8; FRAME] = [0x5a; FRAME];
 type Visits = Arc<Mutex<Vec<(usize, String)>>>;
@@ -155,11 +160,18 @@ impl ByteStream for Peer {
             });
             return Ok(Response::new(Box::pin(iter(frames))));
         }
-        let bytes = if self.slot < 3 { LEFT } else { RIGHT };
-        assert_eq!(
-            request.resource_name,
-            stream::blob_name(key(bytes), bytes.len() as u64)
-        );
+        let bytes = SMALL_OUTPUTS[self.slot / 3]
+            .iter()
+            .copied()
+            .find(|bytes| {
+                request.resource_name == stream::blob_name(key(bytes), bytes.len() as u64)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "unexpected resource on owner {}: {}",
+                    self.slot, request.resource_name
+                )
+            });
         let mut visits = self.visits.lock().unwrap();
         assert!(visits.len() < 12);
         visits.push((self.slot, request.resource_name));
@@ -353,6 +365,46 @@ async fn repeated_outputs_use_one_triple_check_per_attempt() {
         let mut visits = fixture.visits.lock().unwrap();
         assert_eq!(visits.len(), 6);
         visits.clear();
+    }
+}
+
+#[tokio::test]
+async fn colliding_outputs_use_one_full_triple_per_digest_and_size_per_walk() {
+    let [left, right] = COLLIDING_OUTPUTS;
+    let [first, second] = COLLIDING_OUTPUTS.map(key);
+    assert_ne!(first, second);
+    assert_ne!(left.len(), right.len());
+    for digest in [first, second] {
+        assert_eq!(u16::from_le_bytes([digest[0], digest[1]]) & 0x0fff, 964);
+    }
+
+    let fixture = Fixture::new(Fault::None).await;
+    assert_eq!(fixture.target.shard(&first), 0);
+    assert_eq!(fixture.target.shard(&second), 0);
+    let outputs = api::ActionResult {
+        stdout_digest: Some(digest(left)),
+        stderr_digest: Some(digest(right)),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    for size in [1, 2] {
+        fixture.put(size, &outputs);
+    }
+
+    let mut expected: Vec<_> = (0..3)
+        .flat_map(|slot| {
+            [
+                (slot, stream::blob_name(first, left.len() as u64)),
+                (slot, stream::blob_name(second, right.len() as u64)),
+            ]
+        })
+        .collect();
+    expected.sort_unstable();
+    for _ in 0..2 {
+        assert_eq!(fixture.verify().await.unwrap(), 2);
+        let mut actual = std::mem::take(&mut *fixture.visits.lock().unwrap());
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
     }
 }
 

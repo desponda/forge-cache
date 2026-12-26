@@ -1413,6 +1413,45 @@ the only available owner of the affected shard.
 
 The static cluster contract checks first boot with a missing owner, duplicate identities, re-enrollment refusal, live locks, wrong sources and rejection of both an unrecognized volume and the retired volume at the original port. The replacement must recover distinct partial writes from both survivors. Other Rust tests cover identity commit faults, membership sync failures on either side of rename, corrupt input, pagination and insufficient destination capacity. [Run the static cluster tests](#sharded-mirrors)
 
+Run the live [replacement preflight](MAINTENANCE_COMMANDS.md#live-replacement-preflight)
+fixture on Linux with locked dependencies cached.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test owner_capacity replacement_preflight
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test owner_capacity live_union_estimate_matches_stopped_growth_and_historical_paging
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --bin forge-service replacement_refuses_a_missing_owner_that_returns_during_observation
+```
+
+The outage fixture checks exact union counts and byte totals, then inserts
+objects on both sides of a saved cursor. It refuses continuation during loss of
+a survivor and against a same-port substitute, then resumes at the same cursor
+after strict reopen of the pinned survivor. A fresh pass finds the insertion
+behind the cursor. Direct reads on all three owners, the stored action and the
+durable generation receipt check for unintended changes. The growth fixture
+checks a genuinely stale generation-1 request after generation 2 is published.
+The focused unit fixture starts a listener during sampling to exercise the
+second missing-port probe.
+
+Run the replacement intent and restart fixtures separately from the online
+preflight. The storage tests inject failures before and after index sync and
+require a whole receipt revision with repair tickets preserved. The authority
+tests check publication from the exact prepared membership, reconstruct an
+intent after the envelope and before the index commit, and refuse missing,
+torn or mismatched predecessor envelopes. Envelope tests cut file and
+directory sync and prove that an exact retry repeats both barriers. The idle
+edge fixture compares an intent-only control with the real envelope before
+and after the index commit using a reserved loopback owner port.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --lib store::placement::replacement
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --bin forge-service frontend::cluster::replacement
+```
+
 For a fresh cluster, start all owners before the router. To upgrade a known port-only cluster, stop the router and upgrade all owners together. Inspect each store and confirm the original port assignments. With every owner running, execute the following once from the repository root.
 
     service=native/service/target/release/forge-service
@@ -1427,6 +1466,78 @@ To replace the first member of the second triple in the README example, stop the
     "$service" rebuild "$ACTION_DIR" 9201 "$DIR_9202" "$DIR_9203" "$NEW_DIR"
 
 After success start the new directory on 9201 and restart the survivors and router on their original ports. Confirm a complete write and FindMissingBlobs on the affected shard and read known outputs directly from the new owner. A failed rebuild can leave a partial destination. Preserve it and both source stores, especially after an uncertain directory sync. On restart the router accepts only the selected identity. Check a three-member presence query against the recovered configuration before resuming traffic. Do not edit the map or reuse a partially built directory for another attempt.
+
+### Live same-port mirror replacement
+
+Use a replacement-capable Linux checkout with the locked dependencies
+cached. The fixtures exercise one loopback `cluster` authority with
+`FORGE_MIRROR_ACKS=2` and externally managed standard owners with
+`FORGE_PREFILL_SOURCE=1` for pinned inventory. The supported client paths
+are the authority and ordinary forwarding frontends. Keep RAM and edge
+repair disabled and leave cluster spooling unset. Direct-routing edges,
+quorum, large and chunk-mapping owners, retention and concurrent placement
+or offline maintenance are outside this profile. [Operator runbook](REPLACE_LIVE.md)
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test owner_capacity replacement::
+CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test prepare_member --test replace_concurrent --test replacement_traffic --test replace_live_abort
+```
+
+- `prepare_member` verifies offline identity creation and retry, strict owner
+  startup on that volume and refusal of an action store even if its external
+  layout files are missing.
+- `owner_capacity` walks the two pinned survivor inventories with a mutable
+  cursor and checks the observed union and disagreements. It refuses a stale
+  generation, an occupied retired port, a missing survivor and a wrong-pin
+  substitute. The placement and membership files remain byte-identical.
+  The observations describe indexed rows in each page.
+- `replacement_traffic` checks the mask across strict reopen with the
+  retired owner still answering. Batch and ByteStream writes need both
+  survivors and exact repair debt. Losing one survivor refuses new writes
+  and completed upload status while verified reads remain available.
+- `replace_concurrent` holds a candidate copy while `BatchUpdateBlobs`,
+  ByteStream writes and action publication progress. The per-ticket checks
+  expect `QueryWriteStatus` to report completion for each newly acknowledged
+  write and `NotFound` for a seed without debt on the masked route. The test
+  verifies that the successor worker retires the carried tickets, then reads
+  back routed content and all three direct copies after strict reopen.
+- `replace_live_abort` refuses restore with the candidate pin at the port,
+  interrupts the authority after restore publishes and before its reply is
+  received, then retries after strict reopen. It checks the exact predecessor
+  receipt, refuses reuse of the abandoned candidate identity, and checks
+  repair debt for acknowledged writes on the restored route.
+
+Run the separate ignored drills explicitly.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test replace_live replace_live_preserves_acknowledged_cas_and_actions -- --ignored --exact
+CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test replace_recovery --test replace_restore_reopen -- --ignored --test-threads=1
+CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --test replace_tree nested_tree_requires_candidate_leaf_and_survives_same_port_replacement \
+  -- --ignored --exact
+```
+
+The restore drill commits a replacement, interrupts another and checks
+that restore returns to the last committed volume and retires outstanding
+repairs. These drills check generation advance with unchanged ports and layout,
+exact retry and stale-attempt refusal, and cold readback after publication.
+The process-loss cases cover a partially copied candidate, repeated quota
+refusal, a prepared successor that never renamed, and strict recovery of
+the published successor. The Tree fixture holds a nested leaf back from a
+candidate that already has the descriptor. It requires `FailedPrecondition`
+for the update and exact survival of the previous action, then checks all
+three copies and both acknowledged results after publication. The authority
+reopens and reads those stored Tree actions with new directory publication
+disabled. [Directory output profile](DIRECTORY_OUTPUTS.md)
+
+The fixtures use disposable stores on one physical host. They exercise
+process loss and control reply loss. Independent failure domains,
+power-loss durability and sustained foreground and repair costs require
+separate qualification. [Production recovery gates](PRODUCTION.md#live-mirror-replacement-rollout)
 
 ### Live capacity expansion
 
@@ -1825,4 +1936,8 @@ The tonic fixture recognizes the HTTP/2 `NO_ERROR` reset through the transport c
 
 The historical Node fixture at `96596a1` recognized only the exact grpc-js diagnostic when the client received an HTTP/2 `NO_ERROR` reset without status trailers.
 
-Linux verification has a 25-minute outer deadline after a ten-minute run expired during Bazel replay. Per-command deadlines and the Windows job limit remain unchanged.
+The Linux job has a 35-minute outer deadline. On `cd0dc476` the 25-minute
+limit interrupted live growth replay before the final rebuild check. The
+Rust service step passed in 20 minutes 48 seconds. A cancelled run leaves
+the release gate open. Per-command deadlines, coverage and the ten-minute
+Windows job limit remain unchanged.

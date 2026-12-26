@@ -2,6 +2,7 @@
 
 use super::{
     EXIT, START, process,
+    replacement::{Preflight, refusal},
     rpc::{Blob, Client},
     support::{Service, TestRoot},
 };
@@ -503,6 +504,14 @@ async fn live_union_estimate_matches_stopped_growth_and_historical_paging() {
         &actions,
         router_port,
         &[groups[0], groups[1], new_ports],
+    );
+    // The generation-1 request must fail even against the same authority
+    // port after the generation-2 layout has been durably published.
+    refusal(
+        Preflight::new(&root, &actions, router_port, ports[0])
+            .run(1, ROW_LIMIT, "start")
+            .await,
+        Some("generation changed"),
     );
     let moved = |item: &Blob| grown[bucket(item)] == 2;
     for service in &added {

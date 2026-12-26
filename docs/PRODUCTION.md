@@ -253,6 +253,41 @@ Keep shared fills, early fallback and parallel scrub disabled by default. Before
 
 Verify [staggered restarts](STAGGER.md), [strict-mode recovery](REPAIR_RESUMPTION.md), [reclamation after SIGKILL](RECLAIM_RESUME.md) and [repair progress](REPAIR_FAIRNESS.md) before changing recovery behavior. Persistent-device latency, longer-term allocation and simultaneous independent host failures remain open.
 
+## Live mirror replacement rollout
+
+Qualify same-port replacement on the exact build in use. The supported
+profile is one trusted Linux loopback authority with two required owner
+acknowledgements, externally managed append-only standard owners with
+pinned inventory and ordinary forwarding frontends. Keep the retired owner
+offline and preserve the original and candidate volumes and the complete
+action directory. Direct-routing edges, quorum, RAM, large or chunk-mapping
+owners, retention and concurrent growth or offline maintenance are outside
+this profile. [Operator runbook](REPLACE_LIVE.md)
+
+- Keep an independent acknowledgement ledger for CAS and actions. Exercise
+  healthy traffic, the two-survivor mask, loss of another survivor and the
+  candidate copy and cutover. Verify exact payloads and action dependencies
+  on the selected owners after strict reopen, including nested Tree files
+  when directory outputs are enabled. Check that the retired volume receives
+  no new writes and that successful degraded writes have matching debt.
+- Interrupt before and after membership publication, lose a control reply,
+  and retry the same attempt against the strict reopen. Require the exact
+  predecessor or successor receipt, preservation of outstanding obligations,
+  rejection of stale attempts and wrong pins, and repair retirement only
+  after verifying the selected copies. Exercise abort and restore from the
+  original volume and candidate refusal at quota.
+- On representative persistent storage, measure foreground p99 and
+  refusals during masking, copying, cutover and repair. Account for logical
+  bytes copied, data and index allocation on both volumes, verification
+  reads, repair backlog and device writes separately. Verify bounded memory,
+  queue occupancy and recovery time while competing with foreground traffic.
+
+The [Linux fixtures](VERIFICATION.md#live-same-port-mirror-replacement)
+cover local process failures with one authority. A second unavailable owner
+can block new writes, and clients must reconnect after authority restart.
+Independent host or disk loss, network partitions, power-loss recovery and
+sustained cost remain open release gates.
+
 ## Verification driver changes
 
 Use the same workload, corpus, rejection cases and successful output checks when changing test clients. Record the driver for every timing result. Require a successful run with a real external build client alongside Rust wire tests. Keep existing CI gates until the [migration inventory](TOOLING.md) has matching positive and negative evidence.

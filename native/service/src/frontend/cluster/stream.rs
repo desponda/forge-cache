@@ -2,6 +2,7 @@ mod tree;
 use super::{
     Authority, Cluster, WaveKind,
     cas::{check_live_write_time, live_lookup, live_write},
+    live::ReplacementWrite,
     ranges::Plan,
 };
 use crate::bytestream::{FRAME, ReadRange, resource, timed, transfer, upload, validate_read};
@@ -393,6 +394,18 @@ async fn verify_frames(
 }
 
 impl Cluster {
+    fn check_stream_replacement_profile(&self) -> Result<(), Status> {
+        if self.spool.is_some()
+            && (self.replacement_group().is_some()
+                || (0..self.shards.len()).any(|group| self.masked_member(group).is_some()))
+        {
+            return Err(Status::failed_precondition(
+                "replica replacement is unavailable with cluster spooling",
+            ));
+        }
+        Ok(())
+    }
+
     async fn upload_status_omitted(
         &self,
         group: usize,
@@ -430,6 +443,7 @@ impl Cluster {
         name: &str,
         payload: VerifiedUpload,
         until: Option<Instant>,
+        replacement: Option<Arc<ReplacementWrite>>,
     ) -> Result<bool, Status> {
         check_live_write_time(until)?;
         let group = self.shard(&key);
@@ -437,6 +451,7 @@ impl Cluster {
         let payload = match payload {
             VerifiedUpload::Buffered(payload) => payload,
             VerifiedUpload::Sealed { spool, transfer } => {
+                self.check_stream_replacement_profile()?;
                 let until = until.ok_or_else(|| Status::internal("missing replay deadline"))?;
                 if self.tolerate_one {
                     let size = spool.len();
@@ -501,8 +516,23 @@ impl Cluster {
                 self.record(vec![item]).await
             })
             .await?;
-        } else if omitted {
-            self.record(vec![(key, size)]).await?;
+        } else {
+            if replacement.is_some() {
+                let exact = self.masked_member(group).is_some_and(|masked| {
+                    acknowledgements
+                        .iter()
+                        .enumerate()
+                        .all(|(member, ack)| ack.is_none() == (member == masked))
+                });
+                if !exact {
+                    return Err(Status::failed_precondition(
+                        "replacement requires both surviving replicas",
+                    ));
+                }
+            }
+            if omitted {
+                self.record_mutation(vec![(key, size)], replacement).await?;
+            }
         }
         if omitted {
             if let Some(metrics) = self.mirror_metrics(group) {
@@ -549,6 +579,8 @@ impl Cluster {
         // handler holds its route and writer guard through both waves.
         let (view, revision) = self.routed()?;
         let route = view.as_ref();
+        route.check_stream_replacement_profile()?;
+        let group = route.shard(&key);
         if sealed
             && route.tolerate_one
             && (route.spool.is_none() || route.debt.is_some() || route.staging.is_some())
@@ -562,8 +594,33 @@ impl Cluster {
         } else {
             rpc_deadline
         };
-        let (recorded, writer, revision) = if let Some(target) = route.destination()
-            && target.shard(&key) != route.shard(&key)
+        let (recorded, writer, revision) = if route.replacement_group() == Some(group) {
+            if !route.tolerate_one || route.masked_member(group).is_none() {
+                return Err(Status::failed_precondition(
+                    "replacement requires one masked replica",
+                ));
+            }
+            let replacement = route.admit_replacement_write()?;
+            let until = replay_deadline.unwrap_or_else(|| Instant::now() + PEER_TIMEOUT);
+            // Keep the replacement lease through the candidate, the two
+            // survivors and the durable repair record.
+            let recorded = live_write(until, async {
+                let VerifiedUpload::Buffered(buffered) = &payload else {
+                    return Err(Status::failed_precondition(
+                        "replacement requires a buffered upload",
+                    ));
+                };
+                let peer = replacement.candidate();
+                let channel = peer.dispatch(peer.upload_slot()?)?;
+                write_channel(channel, name.to_owned(), buffered, until).await?;
+                route
+                    .write_upload(key, name, payload, Some(until), Some(replacement))
+                    .await
+            })
+            .await?;
+            (recorded, std::borrow::Cow::Borrowed(route), revision)
+        } else if let Some(target) = route.destination()
+            && target.shard(&key) != group
         {
             let until = replay_deadline.unwrap_or_else(|| Instant::now() + PEER_TIMEOUT);
             live_write(until, async {
@@ -572,17 +629,19 @@ impl Cluster {
                 let end = route.destination_deadline(until);
                 let staged = route.resolve_destination(
                     target
-                        .write_upload(key, name, payload.clone(), Some(end))
+                        .write_upload(key, name, payload.clone(), Some(end), None)
                         .await,
                 );
                 let (writer, revision) = self.after_destination(route, revision, staged).await?;
-                let recorded = writer.write_upload(key, name, payload, Some(until)).await?;
+                let recorded = writer
+                    .write_upload(key, name, payload, Some(until), None)
+                    .await?;
                 Ok((recorded, writer, revision))
             })
             .await?
         } else {
             let recorded = route
-                .write_upload(key, name, payload, replay_deadline)
+                .write_upload(key, name, payload, replay_deadline, None)
                 .await?;
             (recorded, std::borrow::Cow::Borrowed(route), revision)
         };
@@ -688,6 +747,7 @@ impl Cluster {
         size: u64,
         publish: bool,
     ) -> Result<bool, Status> {
+        self.check_stream_replacement_profile()?;
         let _permit = self.stream_permit().await?;
         if size > self.verification_limit() as u64 {
             return Err(Status::not_found("blob exceeds owner limit"));
@@ -700,10 +760,15 @@ impl Cluster {
         let mut bytes = Vec::new();
         let mut skipped = false;
         let group = self.shard(&key);
+        let masked = self.masked_member(group);
         for member in 0..self.shards[group].len() {
             let read = self.read_candidate(group, member, &plan, &mut bytes, None);
             if let Err(error) = self.mirror(group, member, &mut skipped, read).await {
-                if self.tolerate_one && !skipped && error.code() == Code::NotFound {
+                if self.tolerate_one
+                    && !skipped
+                    && masked.is_none()
+                    && error.code() == Code::NotFound
+                {
                     skipped = true;
                 } else {
                     return Err(error);
@@ -728,10 +793,20 @@ impl Cluster {
         let mut bytes = Vec::with_capacity(plan.retain.len());
         let mut failure = Status::not_found("missing blob");
         let group = self.shard(&plan.key);
-        let [primary, second, third] = self.rotation.order(group);
+        let masked = self.masked_member(group);
+        let mut eligible = self
+            .rotation
+            .order(group)
+            .into_iter()
+            .filter(|&member| masked != Some(member));
+        let primary = eligible.next().expect("a replacement leaves two survivors");
         let mut deferred = false;
-        for (index, member) in [primary, second, third, primary].into_iter().enumerate() {
-            if index == 3 && !deferred {
+        for (index, member) in std::iter::once(primary)
+            .chain(eligible)
+            .chain(std::iter::once(primary))
+            .enumerate()
+        {
+            if index != 0 && member == primary && !deferred {
                 break;
             }
             let budget = if index == 0 { first_budget } else { None };
@@ -836,6 +911,7 @@ impl ByteStream for Cluster {
         }
         let (view, _) = self.routed()?;
         let route = view.as_ref();
+        route.check_stream_replacement_profile()?;
         let permit = route.stream_permit().await?;
         let deadline = Instant::now() + OWNER_TIMEOUT;
         if range.size > OBJECT_LIMIT as u64 {
@@ -913,6 +989,7 @@ impl ByteStream for Cluster {
         };
         let (view, revision) = self.routed()?;
         let route = view.as_ref();
+        route.check_stream_replacement_profile()?;
         let group = route.shard(&key);
         // Before the walker reaches an existing receipt, only its current
         // triple is authoritative. Always check that triple. New receipts

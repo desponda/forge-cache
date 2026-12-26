@@ -29,6 +29,10 @@ pub(in crate::frontend::cluster) struct Route {
 #[derive(Clone)]
 pub(in crate::frontend::cluster) struct Router(watch::Sender<Arc<Route>>);
 
+tokio::task_local! {
+    static MUTATION_ROUTE: Arc<Route>;
+}
+
 impl Router {
     pub(in crate::frontend::cluster) fn new(route: Route) -> Self {
         Self(watch::channel(Arc::new(route)).0)
@@ -36,6 +40,13 @@ impl Router {
 
     pub(in crate::frontend::cluster) fn snapshot(&self) -> Arc<Route> {
         self.0.borrow().clone()
+    }
+
+    // A canceled RPC can leave a blocking action or debt commit queued. Keep
+    // its original route pinned until the blocking job exits so the preceding
+    // masked route drains before replacement inventory and closure scans.
+    pub(in crate::frontend::cluster) fn mutation_snapshot() -> Option<Arc<Route>> {
+        MUTATION_ROUTE.try_with(Arc::clone).ok()
     }
 
     // An old worker must never pin a routing snapshot through drain. Cancellation
@@ -48,6 +59,17 @@ impl Router {
                 let route = revision.borrow_and_update();
                 (route.cluster.clone(), route.generation)
             };
+            if cluster
+                .shards
+                .iter()
+                .flatten()
+                .any(|peer| peer.owner.is_masked())
+            {
+                if revision.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            }
             tokio::select! {
                 _ = cluster.recover(generation) => return,
                 changed = revision.changed() => if changed.is_err() { return; }
@@ -88,7 +110,9 @@ impl ActionCache for Router {
         match self.access(false).await? {
             Access::Direct(route, _lease) => {
                 let _writer = route.cluster.foreground_writer();
-                route.cluster.update_action_result(request).await
+                MUTATION_ROUTE
+                    .scope(route.clone(), route.cluster.update_action_result(request))
+                    .await
             }
             Access::Delegate(authority) => authority.update_action_result(request).await,
         }
@@ -113,7 +137,9 @@ impl ContentAddressableStorage for Router {
         match self.access(false).await? {
             Access::Direct(route, _lease) => {
                 let _writer = route.cluster.foreground_writer();
-                route.cluster.batch_update_blobs(request).await
+                MUTATION_ROUTE
+                    .scope(route.clone(), route.cluster.batch_update_blobs(request))
+                    .await
             }
             Access::Delegate(authority) => authority.batch_update_blobs(request).await,
         }
@@ -147,7 +173,9 @@ impl ByteStream for Router {
         match self.access(false).await? {
             Access::Direct(route, _lease) => {
                 let _writer = route.cluster.foreground_writer();
-                route.cluster.write(request).await
+                MUTATION_ROUTE
+                    .scope(route.clone(), route.cluster.write(request))
+                    .await
             }
             Access::Delegate(authority) => authority.write(request).await,
         }

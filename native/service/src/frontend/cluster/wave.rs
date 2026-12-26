@@ -208,7 +208,8 @@ impl Cluster {
         let peers = &self.shards[group];
         let disconnect_only = self.mirror_requires_disconnect();
         let omit = if self.tolerate_one && !disconnect_only {
-            (0..3).find(|&member| self.rotation.cooling(group, member))
+            self.masked_member(group)
+                .or_else(|| (0..3).find(|&member| self.rotation.cooling(group, member)))
         } else {
             None
         };

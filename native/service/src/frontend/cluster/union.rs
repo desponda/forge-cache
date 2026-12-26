@@ -18,8 +18,8 @@ mod observed;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Key = [u8; 32];
 pub(super) type Page = (Vec<(Key, u64)>, bool);
-const ROWS: usize = 128;
-type ObservedRow = (Key, u64, [Option<bool>; 3]);
+pub(super) const ROWS: usize = 128;
+pub(super) type ObservedRow = (Key, u64, [Option<bool>; 3]);
 
 #[derive(Debug)]
 pub(super) struct Observation {
@@ -45,6 +45,26 @@ pub(super) async fn observed(
         observed::observe_peer(c, after, until, profile),
     );
     observed::merge_pages([a?, b?, c?], after, limit, profile)
+}
+
+/// Both selected survivors must answer under the caller's deadline. Keep the
+/// third slot unknown and advance only through the shared merge frontier.
+pub(super) async fn survivors(
+    peers: [&Frontend; 2],
+    after: Option<Key>,
+    limit: usize,
+) -> Result<Observation> {
+    check_limit(limit)?;
+    let [a, b] = peers;
+    if a.replica.is_none() || b.replica.is_none() {
+        return Err("survivor inventory requires pinned owner identities".into());
+    }
+    let request = request(after);
+    let (a, b) = tokio::try_join!(
+        fetch_once(a, request.clone(), Profile::Standard),
+        fetch_once(b, request, Profile::Standard)
+    )?;
+    observed::merge_pages([Some(a), Some(b), None], after, limit, Profile::Standard)
 }
 
 /// Query the three pinned owners once each. Every call reads fresh store

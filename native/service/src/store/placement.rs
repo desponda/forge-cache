@@ -2,6 +2,8 @@
 //! isolated snapshot rollback, not restoring the two together.
 use super::*;
 
+pub(super) mod replacement;
+
 pub(super) const RECEIPT: TableDefinition<u8, (u64, &Key, &Key)> =
     TableDefinition::new("placement.receipt.v1");
 
@@ -34,6 +36,23 @@ impl Pending {
             .finalize()
             .into()
     }
+
+    fn stage(self, tx: &redb::WriteTransaction) -> io::Result<()> {
+        tx.open_table(PENDING)
+            .map_err(Error::other)?
+            .insert(
+                0,
+                (
+                    self.current.0,
+                    &self.current.1,
+                    self.next.0,
+                    &self.next.1,
+                    &self.checksum(),
+                ),
+            )
+            .map_err(Error::other)?;
+        Ok(())
+    }
 }
 
 fn checksum(generation: u64, fingerprint: &Key) -> Key {
@@ -45,13 +64,23 @@ fn checksum(generation: u64, fingerprint: &Key) -> Key {
         .into()
 }
 
-pub(super) fn read(tx: &redb::ReadTransaction) -> io::Result<Option<(u64, Key)>> {
+fn replacement_fence((generation, fingerprint): Receipt) -> Key {
+    Sha256::new()
+        .chain_update(b"forge-placement-replacement-v1\0")
+        .chain_update(generation.to_le_bytes())
+        .chain_update(fingerprint)
+        .finalize()
+        .into()
+}
+
+fn read_fenced(tx: &redb::ReadTransaction) -> io::Result<Option<(Receipt, bool)>> {
     let table = match tx.open_table(RECEIPT) {
         Ok(table) => table,
         Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
         Err(error) => return Err(Error::other(error)),
     };
-    if table.len().map_err(Error::other)? != 1 {
+    let len = table.len().map_err(Error::other)?;
+    if !(1..=2).contains(&len) {
         return Err(corrupt());
     }
     let row = table.get(0).map_err(Error::other)?.ok_or_else(corrupt)?;
@@ -59,7 +88,19 @@ pub(super) fn read(tx: &redb::ReadTransaction) -> io::Result<Option<(u64, Key)>>
     if generation == 0 || checksum(generation, fingerprint) != *expected {
         return Err(corrupt());
     }
-    Ok(Some((generation, *fingerprint)))
+    let current = (generation, *fingerprint);
+    if len == 2 {
+        let guard = table.get(1).map_err(Error::other)?.ok_or_else(corrupt)?;
+        let (g, f, seal) = guard.value();
+        if (g, *f) != current || *seal != replacement_fence(current) {
+            return Err(corrupt());
+        }
+    }
+    Ok(Some((current, len == 2)))
+}
+
+pub(super) fn read(tx: &redb::ReadTransaction) -> io::Result<Option<Receipt>> {
+    Ok(read_fenced(tx)?.map(|(receipt, _)| receipt))
 }
 
 fn read_pending(tx: &redb::ReadTransaction, current: Receipt) -> io::Result<Option<Pending>> {
@@ -94,6 +135,7 @@ impl Store {
     /// Check at startup or under the offline placement lock. Reopening the
     /// same generation without a pending change costs no metadata write.
     pub fn accept_placement(&mut self, generation: u64, fingerprint: Key) -> io::Result<()> {
+        self.require_no_replacement()?;
         if generation == 0 {
             return Err(corrupt());
         }
@@ -119,6 +161,7 @@ impl Store {
     }
 
     fn write_prepared_placement(&mut self, expected: Receipt, next: Receipt) -> io::Result<()> {
+        self.require_no_replacement()?;
         let proposed = Pending {
             current: expected,
             next,
@@ -136,19 +179,7 @@ impl Store {
         }
         let mut tx = self.index()?.begin_write().map_err(Error::other)?;
         tx.set_durability(Durability::Immediate);
-        tx.open_table(PENDING)
-            .map_err(Error::other)?
-            .insert(
-                0,
-                (
-                    expected.0,
-                    &expected.1,
-                    next.0,
-                    &next.1,
-                    &proposed.checksum(),
-                ),
-            )
-            .map_err(Error::other)?;
+        proposed.stage(&tx)?;
         self.commit(tx)
     }
 
@@ -156,6 +187,7 @@ impl Store {
     /// membership remains usable after an interrupted prepare. A published
     /// successor can finalize only the exact durable transition.
     pub fn resume_placement(&mut self, generation: u64, fingerprint: Key) -> io::Result<()> {
+        self.require_no_replacement()?;
         let requested = (generation, fingerprint);
         let (current, pending) = self.placement_transition()?;
         if requested == current {
@@ -195,11 +227,22 @@ impl Store {
         self.index_mutation(|store| store.write_placement_receipt(receipt))
     }
 
-    fn write_placement_receipt(&mut self, (generation, fingerprint): Receipt) -> io::Result<()> {
+    fn write_placement_receipt(&mut self, receipt: Receipt) -> io::Result<()> {
         let mut tx = self.index()?.begin_write().map_err(Error::other)?;
         tx.set_durability(Durability::Immediate);
-        tx.open_table(RECEIPT)
-            .map_err(Error::other)?
+        stage_receipt(&tx, receipt)?;
+        self.commit(tx)
+    }
+}
+
+fn stage_receipt(
+    tx: &redb::WriteTransaction,
+    (generation, fingerprint): Receipt,
+) -> io::Result<()> {
+    {
+        let mut table = tx.open_table(RECEIPT).map_err(Error::other)?;
+        table.remove(1).map_err(Error::other)?;
+        table
             .insert(
                 0,
                 (
@@ -209,9 +252,9 @@ impl Store {
                 ),
             )
             .map_err(Error::other)?;
-        tx.delete_table(PENDING).map_err(Error::other)?;
-        self.commit(tx)
     }
+    tx.delete_table(PENDING).map_err(Error::other)?;
+    Ok(())
 }
 
 #[cfg(test)]

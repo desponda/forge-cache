@@ -3,7 +3,11 @@
 use super::super::{Cluster, reconcile, stream};
 use crate::{Backend, actions::stored_dependencies, storage_error};
 use forge_service::store::{LARGE_OBJECT_LIMIT, OBJECT_LIMIT, Store};
-use std::{error::Error, sync::RwLock};
+use std::{
+    collections::{HashSet, VecDeque},
+    error::Error,
+    sync::RwLock,
+};
 use tonic::Status;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -41,14 +45,34 @@ impl Profile {
 /// admission rule. Neither the index snapshot nor the store lock spans an
 /// owner RPC.
 pub(super) async fn verify(target: &Cluster) -> Result<u64> {
+    walk(target, None, &|| Ok(())).await
+}
+
+pub(in crate::frontend::cluster) async fn verify_group(
+    target: &Cluster,
+    group: usize,
+    advanced: &impl Fn() -> Result<()>,
+) -> Result<u64> {
+    walk(target, Some(group), advanced).await
+}
+
+async fn walk(
+    target: &Cluster,
+    group: Option<usize>,
+    advanced: &impl Fn() -> Result<()>,
+) -> Result<u64> {
     let actions = target.local_actions()?;
     let profile = Profile::for_target(target)?;
     let mut after = None;
     let mut checked = 0u64;
     // Dedicated pinned owners do not evict during the walk. Remember only
     // successful full-triple checks, local to this one target and attempt.
-    // A collision replaces the slot and can only cause a repeat check.
-    let mut verified = vec![None; 4096];
+    // Exact keys avoid re-reading and pacing two large dependencies on
+    // every action when their digest prefixes coincide. Bound both the
+    // membership index and its FIFO to a single walk.
+    const REMEMBER: usize = 4096;
+    let mut verified = HashSet::with_capacity(REMEMBER);
+    let mut order = VecDeque::with_capacity(REMEMBER);
 
     loop {
         let page = actions
@@ -59,6 +83,11 @@ pub(super) async fn verify(target: &Cluster) -> Result<u64> {
             })
             .await?
             .into_inner();
+        if page.more && page.entries.is_empty() {
+            return Err(
+                Status::data_loss("live action audit returned an empty nonterminal page").into(),
+            );
+        }
         for entry in page.entries {
             let key = (entry.digest, entry.size);
             let dependencies = actions
@@ -76,13 +105,24 @@ pub(super) async fn verify(target: &Cluster) -> Result<u64> {
                 .await?
                 .into_inner();
             for (digest, size) in dependencies {
-                let index =
-                    usize::from(u16::from_le_bytes([digest[0], digest[1]])) % verified.len();
-                if verified[index] != Some((digest, size)) {
+                if group.is_some_and(|group| target.shard(&digest) != group) {
+                    continue;
+                }
+                let dependency = (digest, size);
+                if !verified.contains(&dependency) {
                     verify_dependency(target, profile, digest, size).await?;
-                    verified[index] = Some((digest, size));
+                    advanced()?;
+                    if order.len() == REMEMBER {
+                        verified.remove(&order.pop_front().expect("nonempty audit FIFO"));
+                    }
+                    verified.insert(dependency);
+                    order.push_back(dependency);
                 }
             }
+            if after.is_some_and(|cursor| key <= cursor) {
+                return Err(Status::data_loss("live action audit cursor did not advance").into());
+            }
+            advanced()?;
             after = Some(key);
             checked = checked
                 .checked_add(1)
@@ -94,7 +134,7 @@ pub(super) async fn verify(target: &Cluster) -> Result<u64> {
     }
 }
 
-fn read<T>(
+pub(in crate::frontend::cluster) fn read<T>(
     backend: &RwLock<Backend>,
     inspect: impl FnOnce(&Store) -> std::result::Result<T, Status>,
 ) -> std::result::Result<T, Status> {

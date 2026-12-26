@@ -1,5 +1,9 @@
-use super::{Authority, Cluster};
+use super::{
+    Authority, Cluster,
+    live::{ReplacementWrite, Router},
+};
 use crate::{
+    Backend,
     actions::{Closure, Stored, action_key, validate_publication},
     api::{
         ActionResult, GetActionResultRequest, UpdateActionResultRequest,
@@ -7,6 +11,8 @@ use crate::{
     },
     scope, storage_error,
 };
+use std::sync::Arc;
+use tokio::time::{Instant, timeout_at};
 use tonic::{Code, Request, Response, Status};
 
 fn publication_error(error: Status) -> Status {
@@ -22,7 +28,7 @@ impl Cluster {
         &self,
         result: &ActionResult,
         publish: bool,
-    ) -> Result<(i64, Closure), Status> {
+    ) -> Result<(i64, Closure, Option<Arc<ReplacementWrite>>), Status> {
         let call = self.check_outputs(result, publish);
         if result.output_directories.is_empty() {
             return call.await;
@@ -38,7 +44,7 @@ impl Cluster {
         &self,
         result: &ActionResult,
         publish: bool,
-    ) -> Result<(i64, Closure), Status> {
+    ) -> Result<(i64, Closure, Option<Arc<ReplacementWrite>>), Status> {
         let mut pending = Vec::new();
         let mut outputs = Closure::new(result)?;
         let descriptors = outputs.descriptors();
@@ -73,8 +79,15 @@ impl Cluster {
         } else {
             route
         };
+        let replacement_group = route.replacement_group().filter(|_| publish);
+        let replaces = |key| replacement_group.is_some_and(|group| route.shard(&key) == group);
         for &(key, size) in &descriptors {
-            let (bytes, degraded) = verifier.verified_tree(key, size, publish).await?;
+            // For a replaced group, get the exact descriptor from the live
+            // source. The complete successor proof runs under the mutation
+            // guard below, before any dependency can be recorded.
+            let (bytes, degraded) = verifier
+                .verified_tree(key, size, publish && !replaces(key))
+                .await?;
             outputs.expand((key, size), &bytes)?;
             if degraded {
                 pending.push((key, size));
@@ -92,23 +105,49 @@ impl Cluster {
                 ));
             }
         }
-        // Keep one verified output at a time. The initial Tree fetch
-        // already covered the descriptor replicas under this placement.
-        for (key, size) in descriptors.into_iter().chain(outputs.payloads()) {
-            if !outputs.is_descriptor((key, size))
-                && verifier.verify_dependency(key, size, publish).await?
-            {
-                pending.push((key, size));
+        // Discover affected dependencies after expansion. A Tree may be
+        // outside the replaced group even when a nested leaf is inside it.
+        let edges = || descriptors.iter().copied().chain(outputs.payloads());
+        let replacement = if replacement_group.is_some() && edges().any(|(key, _)| replaces(key)) {
+            Some(route.admit_replacement_write()?)
+        } else {
+            None
+        };
+        let verify = async {
+            for (key, size) in edges() {
+                if let Some(replacement) = &replacement
+                    && replaces(key)
+                {
+                    replacement.verify_output(key, size).await?;
+                    pending.push((key, size));
+                    continue;
+                }
+                // The initial Tree fetch already checked unaffected
+                // descriptors. Payloads still need their own owner proof.
+                if !outputs.is_descriptor((key, size))
+                    && verifier.verify_dependency(key, size, publish).await?
+                {
+                    pending.push((key, size));
+                }
+                if publish && let Some(target) = route.destination() {
+                    let until = Instant::now() + super::stream::PEER_TIMEOUT;
+                    route
+                        .stage_write(until, super::live::stage_output(route, target, key, size))
+                        .await?;
+                }
             }
-            if publish && let Some(target) = route.destination() {
-                let until = tokio::time::Instant::now() + super::stream::PEER_TIMEOUT;
-                route
-                    .stage_write(until, super::live::stage_output(route, target, key, size))
-                    .await?;
-            }
+            route.record_mutation(pending, replacement.clone()).await
+        };
+        if replacement.is_some() {
+            timeout_at(Instant::now() + crate::frontend::OWNER_TIMEOUT, verify)
+                .await
+                .map_err(|_| {
+                    Status::deadline_exceeded("replacement action verification timed out")
+                })??;
+        } else {
+            verify.await?;
         }
-        route.record(pending).await?;
-        Ok((revision, outputs))
+        Ok((revision, outputs, replacement))
     }
 }
 
@@ -140,7 +179,7 @@ impl ActionCache for Cluster {
                 .into_inner()
         };
         let stored = Stored::decode(&bytes)?;
-        let (_, verified) = self.verify_outputs(&stored.result, false).await?;
+        let (_, verified, _) = self.verify_outputs(&stored.result, false).await?;
         verified.check(stored.edges.as_deref())?;
         Ok(Response::new(stored.result))
     }
@@ -163,7 +202,7 @@ impl ActionCache for Cluster {
             // A confirmed placement mismatch invalidates the owner proofs.
             // Re-check the outputs. A lost transaction reply is never retried.
             for _ in 0..3 {
-                let (revision, outputs) = self
+                let (revision, outputs, _) = self
                     .verify_outputs(&result, true)
                     .await
                     .map_err(publication_error)?;
@@ -179,18 +218,27 @@ impl ActionCache for Cluster {
                 "placement changed repeatedly during action publication",
             ));
         }
-        let (_, outputs) = self
+        let (_, outputs, replacement) = self
             .verify_outputs(&result, true)
             .await
             .map_err(publication_error)?;
+        let snapshot = Router::mutation_snapshot();
         self.local_actions()?
             .run(move |store| {
+                let _snapshot = snapshot;
                 let bytes = outputs.encode(&result)?;
-                store
+                let mut store = store
                     .write()
-                    .map_err(|_| Status::internal("action store unavailable"))?
-                    .put_action(key, size, &bytes)
-                    .map_err(storage_error)?;
+                    .map_err(|_| Status::internal("action store unavailable"))?;
+                if let Some(replacement) = &replacement {
+                    let Backend::Standard(db) = &*store else {
+                        return Err(Status::failed_precondition(
+                            "replacement requires standard storage",
+                        ));
+                    };
+                    replacement.check_commit(db)?;
+                }
+                store.put_action(key, size, &bytes).map_err(storage_error)?;
                 Ok(result)
             })
             .await

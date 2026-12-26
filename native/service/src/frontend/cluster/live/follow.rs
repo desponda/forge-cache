@@ -49,7 +49,7 @@ pub(in crate::frontend::cluster) fn follower_pin(
 
 // Announce intent before draining existing direct readers. An older static
 // edge may hold its placement lock indefinitely, so always bound the wait.
-pub(super) fn exclusive(root: &Path) -> Result<File> {
+pub(in crate::frontend::cluster) fn exclusive(root: &Path) -> Result<File> {
     let until = Instant::now() + Duration::from_secs(1);
     let _intent = loop {
         match lease::try_intent(root) {

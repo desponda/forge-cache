@@ -110,6 +110,10 @@ async fn observe_write(
         }),
     ));
     let channel = RequestChannel {
+        owner: crate::frontend::owner::Owner::new(
+            Endpoint::from_static("http://in-memory.test"),
+            0,
+        ),
         replica: Some(EXPECTED_PIN.parse().unwrap()),
         permit: Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap()),
         channel,

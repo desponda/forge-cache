@@ -336,6 +336,7 @@ async fn tree_publication_requires_all_descriptors_and_large_nested_leaves() {
                 .route
                 .verify_outputs(&oversized, true)
                 .await
+                .map(|_| ())
                 .unwrap_err()
                 .code(),
             Code::ResourceExhausted
@@ -348,6 +349,7 @@ async fn tree_publication_requires_all_descriptors_and_large_nested_leaves() {
                 .route
                 .verify_outputs(result, true)
                 .await
+                .map(|_| ())
                 .unwrap_err()
                 .code(),
             Code::Unavailable
@@ -360,6 +362,7 @@ async fn tree_publication_requires_all_descriptors_and_large_nested_leaves() {
                 .route
                 .verify_outputs(result, true)
                 .await
+                .map(|_| ())
                 .unwrap_err()
                 .code(),
             Code::NotFound

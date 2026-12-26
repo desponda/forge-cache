@@ -1,7 +1,12 @@
 //! An immutable write may tolerate one unavailable transport only after
 //! both other members acknowledge and repair work is durable.
-use super::{Cluster, repair};
+use super::{
+    Cluster,
+    live::{ReplacementWrite, Router},
+    repair,
+};
 use crate::{Backend, storage_error};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tonic::{Code, Status};
 
@@ -48,6 +53,28 @@ fn order_page(
 }
 
 impl Cluster {
+    pub(super) fn masked_member(&self, group: usize) -> Option<usize> {
+        self.shards[group]
+            .iter()
+            .position(|peer| peer.owner.is_masked())
+    }
+
+    pub(super) fn omit_masked(
+        &self,
+        group: usize,
+        member: usize,
+        skipped: &mut bool,
+    ) -> Result<(), Status> {
+        if !self.tolerate_one || *skipped {
+            return Err(Status::unavailable("owner slot masked for replacement"));
+        }
+        if let Some(metrics) = self.mirror_metrics(group) {
+            metrics.peers[member].skipped_calls.add(1);
+        }
+        *skipped = true;
+        Ok(())
+    }
+
     pub(super) fn mirror_requires_disconnect(&self) -> bool {
         // A hint from an earlier outage cannot vouch for the typed pin
         // at the endpoint now. Each large two-copy wave observes it anew.
@@ -64,10 +91,13 @@ impl Cluster {
         call: impl Future<Output = Result<T, Status>>,
     ) -> Result<Option<T>, Status> {
         let disconnect_only = self.mirror_requires_disconnect();
-        if self.tolerate_one
-            && !disconnect_only
-            && !*skipped
-            && self.rotation.cooling(group, member)
+        let masked = self.masked_member(group);
+        let can_omit = self.tolerate_one && !*skipped;
+        if masked == Some(member) {
+            self.omit_masked(group, member, skipped)?;
+            return Ok(None);
+        }
+        if can_omit && !disconnect_only && masked.is_none() && self.rotation.cooling(group, member)
         {
             if let Some(metrics) = self.mirror_metrics(group) {
                 metrics.peers[member].skipped_calls.add(1);
@@ -78,7 +108,7 @@ impl Cluster {
         match self.observe_mirror(group, member, call).await {
             Ok(reply) => Ok(Some(reply)),
             Err(error) => {
-                if self.tolerate_one && !*skipped && mirror_outage(&error, disconnect_only) {
+                if can_omit && masked.is_none() && mirror_outage(&error, disconnect_only) {
                     *skipped = true;
                     Ok(None)
                 } else {
@@ -139,6 +169,14 @@ impl Cluster {
     }
 
     pub(super) async fn record(&self, items: Vec<Item>) -> Result<(), Status> {
+        self.record_mutation(items, None).await
+    }
+
+    pub(super) async fn record_mutation(
+        &self,
+        items: Vec<Item>,
+        replacement: Option<Arc<ReplacementWrite>>,
+    ) -> Result<(), Status> {
         if items.len() > crate::ITEMS {
             return Err(Status::resource_exhausted("too many degraded dependencies"));
         }
@@ -154,15 +192,20 @@ impl Cluster {
                 .await?;
             return Ok(());
         }
+        let snapshot = Router::mutation_snapshot();
         let generation = self.ledger_generation;
         self.local_actions()?
             .run(move |store| {
+                let _snapshot = snapshot;
                 let mut db = store
                     .write()
                     .map_err(|_| Status::internal("action store unavailable"))?;
                 let Backend::Standard(db) = &mut *db else {
                     return Err(Status::internal("unexpected retaining authority"));
                 };
+                if let Some(replacement) = &replacement {
+                    replacement.check_commit(db)?;
+                }
                 if let Some(generation) = generation
                     && db
                         .placement_receipt()

@@ -152,6 +152,7 @@ impl Frontend {
         Ok(RequestChannel {
             replica: self.replica.clone(),
             channel: self.owner.channel(&permit)?,
+            owner: self.owner.clone(),
             permit,
         })
     }
@@ -183,6 +184,7 @@ impl Frontend {
 struct RequestChannel {
     replica: Option<hyper::header::HeaderValue>,
     channel: Channel,
+    owner: Arc<owner::Owner>,
     permit: Arc<OwnedSemaphorePermit>,
 }
 
@@ -193,20 +195,19 @@ impl RequestChannel {
 }
 
 type HttpRequest = hyper::Request<tonic::body::Body>;
-type HttpResponse = hyper::Response<tonic::body::Body>;
 
 impl tower::Service<HttpRequest> for RequestChannel {
     type Response = <Channel as tower::Service<HttpRequest>>::Response;
     type Error = tonic::transport::Error;
-    type Future = tower::util::future::MapResponseFuture<
-        <Channel as tower::Service<HttpRequest>>::Future,
-        fn(HttpResponse) -> HttpResponse,
-    >;
+    type Future = owner::ResponseFuture;
 
     fn poll_ready(
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), Self::Error>> {
+        if self.owner.is_retiring() {
+            return std::task::Poll::Ready(Ok(()));
+        }
         self.channel.poll_ready(cx)
     }
 
@@ -216,11 +217,8 @@ impl tower::Service<HttpRequest> for RequestChannel {
                 .headers_mut()
                 .insert(crate::incoming::REPLICA, id.clone());
         }
-        use tower::ServiceExt as _;
-        let request = request.map(|body| crate::incoming::charge_body(body, self.permit.clone()));
-        (&mut self.channel)
-            .map_response(completion::inspect as fn(HttpResponse) -> HttpResponse)
-            .call(request)
+        self.owner
+            .call(&mut self.channel, request, self.permit.clone())
     }
 }
 

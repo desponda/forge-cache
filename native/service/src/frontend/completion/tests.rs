@@ -99,6 +99,10 @@ async fn proof(wire: Wire) -> Result<Entry, Status> {
         ),
     ));
     let channel = RequestChannel {
+        owner: crate::frontend::owner::Owner::new(
+            Endpoint::from_static("http://in-memory.test"),
+            0,
+        ),
         replica: None,
         permit: Arc::new(Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap()),
         channel,

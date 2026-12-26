@@ -279,6 +279,96 @@ any owner probe fails. [Capacity diagnostics](CAPACITY.md#committed-local-cluste
 
 Use [live growth](LIVE_GROWTH.md) with pinned inventories on every owner. Both acknowledgement modes support this operation on the local authority. Keep `FORGE_EDGE_REPAIR=0` and exclude static edges for this configuration. The `cluster-current` restart form always requires the existing layout and action store, even if the optional strict startup setting is unset. The offline prefill rate setting does not control the live worker.
 
+### Same-port live mirror replacement
+
+Use one running Linux loopback action authority with a committed standard
+placement, externally managed standard owners and `FORGE_MIRROR_ACKS=2`.
+After initial enrollment, use `FORGE_REQUIRE_EXISTING_STORE=1` on the
+authority and owners.
+Use the same replacement-capable build throughout recovery. Keep router RAM
+disabled, leave `FORGE_CLUSTER_SPOOL_DIR` unset, disable edge repair and keep
+edges out of the procedure. Large-object and quorum profiles are outside
+this command's scope. Suspend growth and other placement changes. Enable
+`FORGE_PREFILL_SOURCE=1` on both surviving owners and on the candidate.
+If the authority uses `FORGE_LOCAL_VERIFY=1`, enable it on the candidate too.
+Keep the original owner stopped and prevent its supervisor from reclaiming
+the port.
+
+```sh
+forge-service inspect-cluster "$ACTION_DIR"
+forge-service replacement-preflight "$ACTION_DIR" "$AUTHORITY_PORT" \
+  "$GENERATION" "$OWNER_PORT" 128 start
+```
+
+Take `GENERATION` and `OWNER_PORT` from the committed placement.
+Use the live authority's gRPC port for `AUTHORITY_PORT`. The read-only
+[preflight](MAINTENANCE_COMMANDS.md#live-replacement-preflight) checks
+the live placement, the two pinned survivor inventories and connection
+refusal at the selected port. Use successive `next_cursor` values until
+`done`, with 1–128 rows per page. Repeat a failed page with its original
+cursor. A changed membership requires a new pass from `start`.
+The report describes sampled metadata. Payloads, action dependencies
+and destination capacity still require verification.
+
+Prepare a fresh, private directory on the candidate volume. Use a clean
+environment with no `FORGE_*` variables. This Linux command provisions a
+standard owner without opening a listener. Preserve the returned identity.
+
+```sh
+CANDIDATE=$(forge-service prepare-member "$CANDIDATE_DIR") || exit 1
+```
+
+A retry on that same unused standard volume returns its existing identity.
+See [candidate preparation](REPLACE_LIVE.md#prepare-and-fence-the-same-port-candidate)
+for file and ownership requirements. Set `ATTEMPT` to `1` for the first replacement
+and increment the last resolved attempt number for each fresh attempt,
+up to 4096.
+Run all control commands locally as the authority's effective user.
+Keep the original generation, attempt, port and candidate unchanged
+throughout one attempt.
+
+```sh
+forge-service replace-live "$ACTION_DIR" begin "$GENERATION" "$ATTEMPT" "$OWNER_PORT" "$CANDIDATE"
+# After begin reports state=masked, start the stopped candidate on the original port.
+FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 forge-service "$CANDIDATE_DIR" "$OWNER_PORT"
+# Run in the control shell after the candidate is ready.
+forge-service replace-live "$ACTION_DIR" resume "$GENERATION" "$ATTEMPT" "$OWNER_PORT" "$CANDIDATE"
+```
+
+`begin` persists the intent and drains the retiring slot before reporting
+`state=masked`. `resume` installs the write bridge, verifies the affected
+copies and action dependencies, and reports `state=committed` at generation
+`GENERATION + 1` after publication. The listener, owner port order and
+bucket map stay the same. Verify acknowledged content through the original
+authority and directly on the candidate. A missing control reply leaves the
+outcome unknown. An exact `resume` retry can report the committed result.
+
+If the candidate fails before publication, preserve the action and owner
+volumes. Strictly reopen the same candidate on the same port and retry
+`resume` with the recorded arguments. It rechecks existing copies from the
+start of the scan. If the authority must restart, use the same action
+directory and listener, `FORGE_MIRROR_ACKS=2`,
+`FORGE_REQUIRE_EXISTING_STORE=1` and the original ordered port list. Keep
+the durable membership and attempt records intact.
+
+To abandon an uncommitted candidate, keep the original attempt arguments.
+
+```sh
+forge-service replace-live "$ACTION_DIR" abort "$GENERATION" "$ATTEMPT" "$OWNER_PORT" "$CANDIDATE"
+# After state=abandoned, stop and reap the candidate, then start the original owner.
+FORGE_REQUIRE_EXISTING_STORE=1 FORGE_PREFILL_SOURCE=1 forge-service "$ORIGINAL_DIR" "$OWNER_PORT"
+# Run in the control shell after the original owner is ready.
+forge-service replace-live "$ACTION_DIR" restore "$GENERATION" "$ATTEMPT" "$OWNER_PORT" "$CANDIDATE"
+```
+
+`state=abandoned` leaves the slot masked and keeps its repair obligations.
+Restore requires the original pinned owner. Require `state=restored` at
+the original generation and verify known content and repair drain.
+If the original volume is unavailable, keep the route masked and preserve
+the two survivors. A fresh attempt requires resolution of the previous
+operation and a new identity. An abandoned attempt currently requires the
+original volume for restoration. [Replacement recovery states](decisions/online-replacement-readiness.md)
+
 ## Supervised local cluster
 
 On Linux, `forge-service local-cluster DIR PORT OWNER_PORT1 OWNER_PORT2 OWNER_PORT3`
@@ -355,7 +445,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
 
 ```json native-config-inventory
 {
-  "usageCommands": ["local-cluster", "quorum-init", "quorum-router", "quorum-status", "quorum-health", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
+  "usageCommands": ["local-cluster", "quorum-init", "quorum-router", "quorum-status", "quorum-health", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "prepare-member", "replacement-preflight", "replace-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
   "variables": [
     { "name": "FORGE_MAX_BYTES", "role": "owner and cluster router local stores", "default": "1073741824 bytes", "accepted": "unsigned byte count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_OBJECTS", "role": "owner and cluster router local stores", "default": "65536", "accepted": "unsigned count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },

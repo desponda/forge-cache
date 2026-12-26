@@ -313,7 +313,8 @@ mod cancellation {
         });
         let predecessor = Arc::downgrade(&router.snapshot());
         let mut coordinator =
-            Coordinator::bind(root, &base, authority_port, None, &router, &admission).unwrap();
+            Coordinator::bind(root, &base, authority_port, None, &router, &admission, None)
+                .unwrap();
         let request = control::Request {
             generation: receipt.0,
             weight: 2,
