@@ -8,6 +8,13 @@ placements. Check every assigned copy without router RAM before declaring
 recovery. Include the full service manager lifecycle, full catalog, backup
 restore and upgrade under traffic.
 
+The [team rebuild](QUORUM_REPLACE.md) keeps the same port and changes
+one member identity. Qualify recovery after abrupt drive loss with
+foreground reads and writes. Check every acknowledgement at the current
+pins, including work admitted during the proof scan. Test the limit on
+replacement history, a failed destination and a stale returning disk.
+A successful worker exit alone cannot establish three-copy redundancy.
+
 The [quorum lab](QUORUM.md) demonstrates metadata process replacement and
 recovery on a single machine. A production claim requires independent
 physical failure domains, concurrent foreground writes through loss and

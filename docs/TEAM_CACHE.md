@@ -43,9 +43,16 @@ A changed source build or modified unit needs separate operator review.
 
 ```sh
 ./team-cache status
+./team-cache summary
 journalctl --user -u forge-team-pool.service -n 30
 ./team-cache stop
 ```
+
+`summary` prints a [capacity report](QUORUM_CAPACITY.md#read-the-summary)
+with the active route, repair count, replacement slots and per-owner
+limits. Check the exit status. A complete report can show a full store.
+An incomplete report can still show the observations that succeeded.
+The wrapper also checks the pool invocation.
 
 `status` probes the catalog, owner health and capacity. It requires the
 same active pool invocation and its startup readiness record before and
@@ -226,8 +233,14 @@ Lost quorum can block reads of published data as well as writes.
 One owner outage can allow new writes with two durable replies plus a
 quorum repair ticket. A second loss, invalid pin, full store or
 exhausted repair ledger can refuse writes. Preserve the original
-state after a refusal. Never bootstrap replacement volumes into this
-layout. See [quorum repair and limits](QUORUM.md#publication-and-limits).
+state after a refusal. See [quorum repair and limits](QUORUM.md#publication-and-limits).
+
+For a permanently lost volume, use the [team replacement procedure](QUORUM_REPLACE.md)
+only after checking both surviving members, the current generation,
+the lost pin and the remaining replacement slots. Keep the original
+bootstrap and voters. A newly installed owner at the same port needs a
+new identity. Selecting it changes the catalog format and requires
+compatible binaries for every route reader going forward.
 
 ## Budget and qualify
 

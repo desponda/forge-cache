@@ -153,6 +153,16 @@ for diagnosis. This single-host rehearsal covers process loss and strict
 reopen. Separate physical hosts and power-loss behavior require independent
 [production verification](PRODUCTION.md#evidence-required-before-release).
 
+## Optional replacement of a team disk
+
+Use a separate disposable run after step 3. Follow the
+[installed replacement rehearsal](VERIFICATION.md#recover-a-lost-team-volume)
+and [operator guide](QUORUM_REPLACE.md). Preserve the original disk
+offline. Require a partial `./team-cache summary` with a failing exit
+status while the owner is lost. Confirm a new pin, healthy capacity and
+zero repairs after reconstruction. The route format change persists
+after completion.
+
 ## Optional retirement of one action
 
 Run this only after all acceptance phases above passed, on the disposable
