@@ -156,8 +156,11 @@ pass_mount() {
 pass_owner() {
     local slot=$1 profile=$2
     unchanged_run volume-check "$slot"
-    printf 'Local owner volume checks passed for slot %s (port %s, %s profile).\n' \
-        "$slot" "$((19100 + slot))" "$profile" | cmp -s -- "$tmp/out" -
+    {
+        printf 'Local owner volume checks passed for slot %s (port %s, %s profile).\n' \
+            "$slot" "$((19100 + slot))" "$profile"
+        printf '%s\n' 'Layout only. Owner pins, checksums, catalog membership, and stored bytes are unverified.'
+    } | cmp -s -- "$tmp/out" -
     [[ ! -s $tmp/err ]]
 }
 

@@ -218,7 +218,7 @@ check_owner_slot() {
         [[ ! -e $reuse_gaps && ! -L $reuse_gaps ]] || die 'gap reuse is unsupported on large team owners'
         private_file "$dir/payload.v1.seg" &&
             private_file "$dir/index.large.v1.redb" && [[ -s $dir/index.large.v1.redb ]] &&
-            [[ ! -e $dir/index.v1.redb && ! -L $dir/index.v1.redb ]] ||
+            [[ ! -L $dir/index.v1.redb && ! -e $dir/index.v1.redb ]] ||
             die "missing or mixed dedicated large owner pair in $dir; preserve the volume"
     elif [[ -e $reuse_gaps || -L $reuse_gaps ]]; then
         private_file "$reuse_gaps" && [[ $(stat -c %a -- "$reuse_gaps") == 600 ]] &&
@@ -231,7 +231,7 @@ check_owner_slot() {
 check_owner_volume() {
     # Local layout only. The catalog and the native store validate pins
     # and data when the services reopen.
-    local dir owner_reuse_gaps size
+    local dir owner_reuse_gaps size name
     local index=index.v1.redb magic=forge-catalog-config-2a complete=$standard_mark
     check_config
     check_owner_slot
@@ -241,9 +241,16 @@ check_owner_volume() {
         complete=$large_mark
     else
         private_file "$dir/payload.v1.seg" && private_file "$dir/$index" && [[ -s $dir/$index ]] &&
-            [[ ! -e $dir/index.large.v1.redb && ! -L $dir/index.large.v1.redb ]] ||
+            [[ ! -L $dir/index.large.v1.redb && ! -e $dir/index.large.v1.redb ]] ||
             die "missing or mixed standard owner pair in $dir; preserve the volume"
     fi
+    # Match Store::open_mode's alternate index and legacy file exclusions.
+    [[ ! -L $dir/index.mapping.v1.redb && ! -e $dir/index.mapping.v1.redb ]] ||
+        die "unsupported mapping index at $dir/index.mapping.v1.redb. Preserve the volume."
+    for name in index.db payload.seg forge.db forge.db-wal forge.db-shm forge.db-journal; do
+        [[ ! -L $dir/$name && ! -e $dir/$name ]] ||
+            die "legacy store artifact $name in $dir. Preserve the volume."
+    done
     printf '%s\n' "$complete" | cmp -s -- /proc/self/fd/8 - ||
         die 'bootstrap completion marker differs from the installed profile'
     if ((slot > 3)); then
@@ -257,6 +264,7 @@ check_owner_volume() {
         die 'quorum.conf header differs from the installed two-ack profile'
     [[ -r $dir/payload.v1.seg && -r $dir/$index ]] || die "cannot read the owner store files in $dir"
     printf 'Local owner volume checks passed for slot %s (port %s, %s profile).\n' "$slot" "$((19100 + slot))" "$profile"
+    printf '%s\n' 'Layout only. Owner pins, checksums, catalog membership, and stored bytes are unverified.'
 }
 
 check_voter() {
