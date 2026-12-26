@@ -1,0 +1,354 @@
+//! Two local catalog routers accepting directly from one inherited listener.
+mod process;
+
+use super::{Config, Role, bootstrap, policy, serve_config};
+use crate::local_cluster::{Nonblocking, Signals};
+use process::{Worker, report};
+use rustix::{
+    fs::{FileType, OFlags, fcntl_getfl, fstat},
+    io::{FdFlags, fcntl_setfd},
+    process::{Pid, Signal, getppid, set_parent_process_death_signal},
+};
+use sha2::{Digest, Sha256};
+use std::{
+    error::Error,
+    ffi::OsString,
+    io,
+    net::{Ipv4Addr, SocketAddrV4, TcpListener},
+    os::fd::AsFd,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::time::{Instant, sleep, timeout};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+const STARTUP: Duration = Duration::from_secs(30);
+const POLL: Duration = Duration::from_millis(25);
+const STABLE: Duration = Duration::from_secs(30);
+const DRAIN: Duration = Duration::from_secs(32);
+const REAP: Duration = Duration::from_secs(2);
+const BACKOFF_MS: [u64; 4] = [250, 500, 1000, 2000];
+
+struct Settings {
+    env: Vec<(OsString, OsString)>,
+    inventory: bool,
+}
+
+impl Settings {
+    fn parse(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Self> {
+        let mut settings = Self {
+            env: Vec::new(),
+            inventory: false,
+        };
+        let mut two_copy = false;
+        for (key, value) in vars {
+            if !key.as_encoded_bytes().starts_with(b"FORGE_") {
+                continue;
+            }
+            match key.to_str() {
+                Some("FORGE_MIRROR_ACKS") if value == "2" => two_copy = true,
+                Some("FORGE_MIRROR_ACKS") => {
+                    return Err("quorum-pool requires FORGE_MIRROR_ACKS=2".into());
+                }
+                Some("FORGE_INVENTORY_PORT") if value == "0" => settings.inventory = true,
+                Some("FORGE_INVENTORY_PORT") => {
+                    return Err("quorum-pool requires FORGE_INVENTORY_PORT=0 or unset".into());
+                }
+                Some(
+                    "FORGE_FRONTEND_RAM_BYTES"
+                    | "FORGE_FRONTEND_RAM_ADMISSION"
+                    | "FORGE_FRONTEND_RAM_COALESCE",
+                ) => {}
+                _ => {
+                    return Err(
+                        format!("{} is unsupported by quorum-pool", key.to_string_lossy()).into(),
+                    );
+                }
+            }
+            settings.env.push((key, value));
+        }
+        if !two_copy {
+            return Err("quorum-pool requires FORGE_MIRROR_ACKS=2".into());
+        }
+        Ok(settings)
+    }
+}
+
+fn address(port: &str) -> Result<SocketAddrV4> {
+    let port = port
+        .parse()
+        .ok()
+        .filter(|&port| port != 0)
+        .ok_or("quorum-pool requires a nonzero u16 port")?;
+    Ok(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+}
+
+fn config(path: &Path, addr: SocketAddrV4) -> Result<(Config, String)> {
+    let config = bootstrap(path, &policy(Role::Router)?)?;
+    config.validate(addr.port())?;
+    #[cfg(feature = "guest-lab")]
+    crate::guest::validate_catalog(config.endpoints, &config.groups)?;
+    // Decode and re-encode the bounded canonical bootstrap before pinning.
+    // The child uses that same decoded value for membership and CONFIG checks.
+    let pin = format!("{:x}", Sha256::digest(config.encode()?));
+    Ok((config, pin))
+}
+
+struct Launch {
+    executable: PathBuf,
+    file: PathBuf,
+    pin: String,
+    addr: SocketAddrV4,
+    inode: u64,
+    listener: TcpListener,
+    settings: Settings,
+}
+
+pub(crate) async fn run(file: &str, port: &str) -> Result<()> {
+    let addr = address(port)?;
+    let settings = Settings::parse(std::env::vars_os())?;
+    // Apply the normal RAM parser before creating a listener or spawning.
+    drop(super::super::super::ram::Cache::from_env(
+        settings.inventory,
+    )?);
+    let mut signals = Signals::install()?;
+    let file = std::path::absolute(file)?;
+    if file.to_str().is_none() {
+        return Err("quorum-pool bootstrap path must be UTF-8".into());
+    }
+    let (_, pin) = config(&file, addr)?;
+    let listener = TcpListener::bind(addr)?;
+    listener.set_nonblocking(true)?;
+    let launch = Launch {
+        executable: std::env::current_exe()?,
+        file,
+        pin,
+        addr,
+        inode: fstat(&listener)?.st_ino,
+        listener,
+        settings,
+    };
+    let mut pool = Pool::default();
+    let outcome = tokio::select! {
+        biased;
+        () = signals.wait() => Ok(()),
+        result = pool.serve(&launch) => result,
+    };
+    // Only the workers can still hold the listener during graceful drain.
+    drop(launch);
+    let stopped = pool.stop().await;
+    match (outcome, stopped) {
+        (Err(error), Err(cleanup)) => Err(format!("{error}; worker cleanup: {cleanup}").into()),
+        (outcome, stopped) => outcome.and(stopped),
+    }
+}
+
+fn inherited(fd: &impl AsFd, addr: SocketAddrV4, inode: u64) -> Result<TcpListener> {
+    let meta = fstat(fd)?;
+    if FileType::from_raw_mode(meta.st_mode) != FileType::Socket
+        || meta.st_ino != inode
+        || !fcntl_getfl(fd)?.contains(OFlags::NONBLOCK)
+    {
+        return Err("invalid inherited quorum-pool listener".into());
+    }
+    let listener = TcpListener::from(fd.as_fd().try_clone_to_owned()?);
+    if listener.local_addr()? != addr.into() {
+        return Err("inherited quorum-pool listener has the wrong loopback endpoint".into());
+    }
+    Ok(listener)
+}
+
+pub(crate) async fn worker(
+    parent: &str,
+    file: &str,
+    port: &str,
+    inode: &str,
+    pin: &str,
+) -> Result<()> {
+    let parent = Pid::from_raw(parent.parse()?).ok_or("invalid quorum-pool parent")?;
+    set_parent_process_death_signal(Some(Signal::KILL))?;
+    if getppid() != Some(parent) {
+        return Err("quorum-pool supervisor disappeared".into());
+    }
+    let shutdown = crate::shutdown::Shutdown::install()?;
+    Settings::parse(std::env::vars_os())?;
+    let addr = address(port)?;
+    let stdin = io::stdin();
+    fcntl_setfd(&stdin, FdFlags::CLOEXEC)?;
+    let listener = inherited(&stdin, addr, inode.parse()?)?;
+    let (config, observed) = config(Path::new(file), addr)?;
+    if observed != pin {
+        return Err("quorum-pool immutable bootstrap changed".into());
+    }
+    serve_config(
+        config,
+        shutdown,
+        tokio::net::TcpListener::from_std(listener)?,
+    )
+    .await
+}
+
+pub(crate) fn fail(error: impl std::fmt::Display) -> ! {
+    report(format_args!("{error}"));
+    std::process::exit(1)
+}
+
+#[derive(Default)]
+struct Pool {
+    workers: [Option<Worker>; 2],
+    retries: [usize; 2],
+}
+
+impl Pool {
+    async fn serve(&mut self, launch: &Launch) -> Result<()> {
+        for slot in 0..self.workers.len() {
+            self.start(launch, slot)?;
+        }
+        timeout(STARTUP, async {
+            self.wait_ready(launch).await?;
+            let output = Nonblocking::new(io::stdout())?;
+            let line = format!("{}\n", launch.addr);
+            let mut bytes = line.as_bytes();
+            while !bytes.is_empty() {
+                self.poll(launch)?;
+                match output.write(bytes) {
+                    Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                    Ok(n) => bytes = &bytes[n..],
+                    Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => sleep(POLL).await,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await
+        .map_err(|_| "quorum-pool startup deadline exceeded")??;
+
+        loop {
+            for slot in 0..self.workers.len() {
+                let worker = self.workers[slot].as_mut().expect("running worker");
+                if let Err(error) = worker.poll(launch) {
+                    if worker.stable() {
+                        self.retries[slot] = 0;
+                    }
+                    self.replace(launch, slot, error).await?;
+                }
+            }
+            sleep(POLL).await;
+        }
+    }
+
+    fn start(&mut self, launch: &Launch, slot: usize) -> Result<()> {
+        assert!(self.workers[slot].is_none());
+        self.workers[slot] = Some(Worker::spawn(launch, slot)?);
+        self.workers[slot].as_mut().unwrap().configure()
+    }
+
+    fn poll(&mut self, launch: &Launch) -> Result<bool> {
+        let [Some(left), Some(right)] = &mut self.workers else {
+            return Err("expected two quorum-pool workers".into());
+        };
+        left.poll(launch)?;
+        right.poll(launch)?;
+        if left.inventory().is_some() && left.inventory() == right.inventory() {
+            return Err("quorum-pool workers share an inventory address".into());
+        }
+        Ok(left.is_ready() && right.is_ready())
+    }
+
+    async fn wait_ready(&mut self, launch: &Launch) -> Result<()> {
+        while !self.poll(launch)? {
+            sleep(POLL).await;
+        }
+        Ok(())
+    }
+
+    async fn replace(
+        &mut self,
+        launch: &Launch,
+        slot: usize,
+        mut error: Box<dyn Error>,
+    ) -> Result<()> {
+        let other = 1 - slot;
+        loop {
+            report(format_args!("{error}"));
+            if let Some(worker) = &mut self.workers[slot] {
+                worker.kill_and_reap().await?;
+            }
+            self.workers[slot] = None;
+            let Some(&delay) = BACKOFF_MS.get(self.retries[slot]) else {
+                return Err(format!(
+                    "quorum-pool worker {slot} exhausted its restart budget: {error}"
+                )
+                .into());
+            };
+            self.retries[slot] += 1;
+            let resume = Instant::now() + Duration::from_millis(delay);
+            loop {
+                self.workers[other]
+                    .as_mut()
+                    .expect("surviving worker")
+                    .poll(launch)?;
+                if Instant::now() >= resume {
+                    break;
+                }
+                sleep(POLL).await;
+            }
+            error = match self.start(launch, slot) {
+                Ok(()) => match timeout(STARTUP, self.wait_ready(launch)).await {
+                    Ok(Ok(())) => return Ok(()),
+                    Ok(Err(error)) => error,
+                    Err(_) => {
+                        format!("quorum-pool worker {slot} missed its restart deadline").into()
+                    }
+                },
+                Err(error) => error,
+            };
+            self.workers[other]
+                .as_mut()
+                .expect("surviving worker")
+                .poll(launch)?;
+        }
+    }
+
+    async fn stop(&mut self) -> Result<()> {
+        let mut failure = None;
+        for worker in self.workers.iter_mut().flatten() {
+            if let Err(error) = worker.terminate() {
+                failure.get_or_insert(error);
+            }
+        }
+        let start = Instant::now();
+        let mut forced = false;
+        loop {
+            for slot in &mut self.workers {
+                let Some(worker) = slot else { continue };
+                match worker.reap() {
+                    Ok(true) => *slot = None,
+                    Ok(false) => {}
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+            if self.workers.iter().all(Option::is_none) {
+                return failure.map_or(Ok(()), Err);
+            }
+            if !forced && start.elapsed() >= DRAIN {
+                for worker in self.workers.iter_mut().flatten() {
+                    worker.kill();
+                }
+                failure
+                    .get_or_insert_with(|| "quorum-pool worker shutdown deadline exceeded".into());
+                forced = true;
+            }
+            if start.elapsed() >= DRAIN + REAP {
+                return Err("could not reap quorum-pool workers before the deadline".into());
+            }
+            sleep(POLL).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
