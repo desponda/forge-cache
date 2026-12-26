@@ -14,8 +14,10 @@ clean restart on one host. [Verify both outputs](VERIFICATION.md#persistent-larg
 on fresh output bases. This profile still uses a single action authority.
 In a [paired trial](VERIFY_LOAD.md#large-action-lookup), checking files at
 their owners reduced owner-to-router traffic for three lookups from
-403 MB to 274 bytes. A download still fetched a full copy. Next isolate
-the 21-second upload cost and measure device reads during concurrent
+403 MB to about 263 bytes. Three direct lookups took 437 ms instead of
+851 ms at the median. The 21-second upload in an early trial came from
+the counting relay. A direct upload with three acknowledgements took
+about 1.2 seconds on tmpfs. Next measure device reads during concurrent
 lookups, downloads and repair on separate hosts.
 
 The [Rust workspace trial](FIRST_BUILD.md#build-three-rust-tools) keeps

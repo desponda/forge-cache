@@ -103,6 +103,43 @@ and records a separate workload version. The router can still fall back to
 serial dispatch if its bounded wave is busy. All three acknowledgements
 and all three strict reopens are still required.
 
+### 128 MiB lookup and transfer results
+
+The commands above passed at `64fee985` on ARM64 Linux 7.3.9, four
+virtual CPUs and 4 GiB RAM, with stores and scratch on tmpfs. The
+release service SHA-256 was
+`f5f16357879f0e501581c0af3a2e6a85e68b85dba0643e5bd425ad47898aa865`.
+The 16 MiB + 37 byte quick run checked fixture behavior. All four
+128 MiB runs used the same file and service binary. Every arm verified
+the download and all three owner copies after strict reopen.
+
+Use the direct run for times and the counted run for traffic. The table
+reports the median of two arms per setting, with serial replica writes.
+The lookup row sums three lookups in each arm. Each other row has one
+operation. Times are rounded to milliseconds. The upload row counts
+traffic toward the owners. The other rows count traffic toward the router.
+
+| Operation | Streamed, ms | At owner, ms | Streamed, TCP bytes | At owner, TCP bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Upload | 1,251 | 1,228 | 403,017,681 | 403,017,740 |
+| Publish action | 868 | 854 | 403,006,570 | 403,006,615 |
+| Three lookups | 851 | 437 | 403,006,617 | 263 |
+| Download | 485 | 485 | 134,339,972 | 134,338,941 |
+
+Requesting parallel owner writes in a separate direct run reduced the
+median upload to 698 ms with streamed checks and 681 ms with owner
+checks. The matching counted run still sent about 403 MB to the owners
+per upload. The direct lookup totals rose to 872 and 445 ms respectively.
+These are separate runs with one client. They do not identify which waves
+actually overlapped, measure disk costs or establish a tail latency gain.
+
+The first relay prototype used default TCP buffering and made uploads
+take about 21 seconds. A same-binary control compared two ordinary
+relay runs with two `TCP_NODELAY` runs. The four upload times in order
+were 18.14, 1.38, 1.36 and 17.72 seconds. Even with `TCP_NODELAY`, the
+counted serial uploads took 1.37–1.40 seconds at the median for each
+setting. Keep the direct control when reporting elapsed time.
+
 ## Shared catalog
 
 Use `verify-load-shared-v1` to decide whether to enable
