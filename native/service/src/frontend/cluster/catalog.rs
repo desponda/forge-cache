@@ -5,6 +5,8 @@ mod client;
 mod config;
 pub(super) mod growth;
 mod operations;
+#[cfg(target_os = "linux")]
+pub(super) mod pool;
 mod record;
 mod routes;
 mod routing;
@@ -199,6 +201,14 @@ pub(crate) async fn run(file: &str, port: u16) -> Result<(), Box<dyn Error>> {
     crate::guest::validate_catalog(config.endpoints, &config.groups)?;
     let shutdown = crate::shutdown::Shutdown::install()?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+    serve_config(config, shutdown, listener).await
+}
+
+async fn serve_config(
+    config: Config,
+    shutdown: crate::shutdown::Shutdown,
+    listener: TcpListener,
+) -> Result<(), Box<dyn Error>> {
     let addr = listener.local_addr()?;
     config.validate(addr.port())?;
     let mut catalog = Catalog::new(&config)?;
