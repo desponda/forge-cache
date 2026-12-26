@@ -840,10 +840,17 @@ leave at least 3 GiB free for the basic and repair runs or 4 GiB for the
 append run on each filesystem containing the login home or the evidence
 directory. Use matching append-capable sources for the append run.
 
+The replacement drill also requires 4 GiB free on each filesystem holding
+the home, state and evidence. First [pin a dedicated data mount](TEAM_CACHE.md#require-an-installed-data-mount)
+on the new account. Leave it mounted throughout the trial. The script
+moves a stopped store aside on the same filesystem and keeps the original
+for comparison. Do not run it on an existing installation.
+
 ```sh
 test/team-cache/large.sh --disposable-user "$BAZEL" "$QUORUM_AUDIT" "$EVIDENCE_PARENT"
 test/team-cache/large.sh --disposable-user "$BAZEL" "$QUORUM_AUDIT" "$EVIDENCE_PARENT" --repair
 test/team-cache/large-growth.sh --disposable-user "$BAZEL" "$QUORUM_AUDIT" "$EVIDENCE_PARENT"
+test/team-cache/large-replacement.sh --disposable-user "$BAZEL" "$QUORUM_AUDIT" "$EVIDENCE_PARENT"
 ```
 
 The drills check exact Bazel outputs, pinned placement and strict reopen.
@@ -851,6 +858,17 @@ The repair run checks acknowledged data and retirement of repair debt.
 The append run checks migration to newly assigned owners, listener
 continuity and six-owner cold restart. These are separate one-host tests.
 The large installation has no stopped-copy or restore workflow.
+
+The [installed replacement drill](TEAM_CACHE.md#replace-a-lost-installed-large-owner)
+checks rollback before selection and rebuild on a new pin. Stop both
+survivors and require a remote hit with exact outputs through a separate
+router with RAM caching disabled. Then stop the installation, verify
+that all listeners have closed and start the team from source again.
+Require seven new systemd invocations, the committed pins and catalog,
+another exact remote hit and identical receipt and action inventories.
+Compare the saved original store and bootstrap checksums. This passed
+on ARM64 Linux with separate ext4 system and state volumes. It exercises
+loss of one owner directory with the voter state intact.
 
 On ARM64 Linux with a real systemd user manager and ext4, the repair
 and append drills passed in separate guests. After repair the matching

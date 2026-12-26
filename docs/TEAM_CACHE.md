@@ -275,7 +275,7 @@ For an isolated acceptance run, use a separate disposable unprivileged
 Linux account with a working user manager, matching offline Cargo
 inputs, trusted Bazel 7.6.1 and the matching `quorum-audit` example.
 Run the [installed large acceptance drills](VERIFICATION.md#installed-large-team)
-to check strict reopen, repair, and live append with real builds. Each
+to check strict reopen, repair, replacement and live append with real builds. Each
 run provisions a fresh installation and keeps its evidence and stores.
 
 ## Attach and verify a workspace
@@ -407,8 +407,12 @@ Save the three ordered `slot=… port=… pin=…` lines from provisioning.
 Before growing, confirm current unit readiness and compare the large
 Capabilities pins on all three ports with that receipt. A completed
 large provision uses the `forge-team-cache-large-extra-v1` marker.
-Keep the extra target enabled for restart after activation. Before cold
-pool startup, the installer waits for its enabled extra owners.
+Keep the extra target enabled for restart after activation. On a cold
+large start, the installer waits for the current readiness records of
+the original three owners and any enabled extra triple. They share a
+30-second deadline. A missing record stops the launcher before it starts
+the pool. Inspect the named unit and the pinned volume, correct the cause
+and rerun the launcher. A running pool continues to handle owner outages.
 
 If provisioning is interrupted, inspect the original root and use
 `quorum-status` with the original CONFIG and `FORGE_MIRROR_ACKS=2` to

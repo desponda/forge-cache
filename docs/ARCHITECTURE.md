@@ -397,6 +397,11 @@ read counts as coverage without adding to the worker's restored count.
 The worker never replays that upload or retires the routers' repair row.
 See the [volume lifetime decision](decisions/0030-replaceable-data-volumes.md)
 for placement, replacement history and the remaining host-loss gate.
+The [installed procedure](TEAM_CACHE.md#replace-a-lost-installed-large-owner)
+uses the same route change. Preparing an empty directory does not enroll
+its identity. Rollback to the original pin is available only before
+selection. The source launcher waits for current owner invocations on a
+cold large restart and checks the pool against the committed catalog.
 
 With [two acknowledgements](LARGE_REPAIR.md) the local authority can
 accept a write after a locally observed owner disconnect. It durably records
