@@ -1,4 +1,7 @@
 //! Permanent disk loss against real voters, with a failed initial rebuild.
+#[path = "replace/interrupted.rs"]
+mod interrupted;
+
 use super::{
     CALL, CAPTURE, Result, START, api, catalog::Catalog, connect, process, refusal, rpc, service,
     triple,
