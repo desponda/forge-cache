@@ -82,6 +82,49 @@ Copy the row strings verbatim. For mark, take `GENERATION` from
 `generation` and `REVISION` from `placement_revision`. The separate
 `revision` field is the observed catalog cut.
 
+Before choosing rows, inspect catalog pressure and per-group eligibility
+at one cut:
+
+```bash
+"$service" quorum-turnover plan "$CONFIG" 16
+```
+
+Use a canonical decimal `LIMIT` from 1 through 16. This read-only command
+requires an active two-ACK placement, enabled turnover and no mark. It keeps
+the existing candidate report fields and entries in canonical order, changing
+the schema to `forge-quorum-turnover-plan-v1` and adding `pressure`. It uses
+the candidate scan guards and five-minute deadline. The plan is not a
+reservation; refresh status and plan before a later mark.
+
+`pressure.referenced`, `repair_excluded`,
+`referenced_and_repair_excluded`, `eligible_rows` and
+`eligible_distinct_digests` are JSON integer counts of receipt rows, except
+that the last counts distinct digest values. Referenced rows include all
+authenticated action-closure dependencies. `eligible_logical_bytes` is a
+decimal string summing the exact size of every eligible row. A row excluded
+by both a reference and a repair ticket is counted once in each exclusion
+and once in the overlap. `eligible_rows` is `receipts - referenced -
+repair_excluded + referenced_and_repair_excluded`. Different sizes for one
+digest remain separate receipt rows and contribute their own exact bytes.
+Each `pressure.by_group` entry
+has `group`, `ports`, `receipts`,
+`referenced`, `repair_excluded`, `referenced_and_repair_excluded`,
+`eligible_rows` and `eligible_logical_bytes`, in active group order with the
+exact ordered ports. Group counts are JSON integers and
+`eligible_logical_bytes` is a decimal string. `pressure.action_rows` and
+`pressure.action_bytes` equal reconciled `USAGE`, as an integer and a decimal
+string respectively.
+
+The plan authenticates the receipt, repair-ticket and action walks at one
+catalog cut, with one page in flight and at most eight group summaries; it
+does not retain action values or change indexed state. `LIMIT` caps returned
+candidate entries, not the scan; no separate count call or additional scan is
+added.
+Compare catalog receipt headroom with `quorum-capacity`: retiring a receipt
+can release a catalog slot, but leaves its owner bytes and any shared chunks
+in place. It does not shrink etcd files or filesystem usage. Physical owner
+space and quota headroom require separate owner and filesystem samples.
+
 The limit caps output, while the scan checks all receipts, repair
 tickets and action dependencies at one cut. It retains a table of up to
 65,536 receipts. It reads actions in pages of at most eight rows with

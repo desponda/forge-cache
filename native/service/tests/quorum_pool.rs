@@ -48,6 +48,8 @@ mod turnover_capacity;
 mod turnover_growth;
 #[path = "quorum_pool/turnover_loop.rs"]
 mod turnover_loop;
+#[path = "quorum_pool/turnover_plan.rs"]
+mod turnover_plan;
 #[path = "quorum_pool/turnover_ram.rs"]
 mod turnover_ram;
 #[path = "quorum_pool/turnover_receipt_edges.rs"]

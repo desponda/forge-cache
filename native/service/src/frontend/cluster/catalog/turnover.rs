@@ -135,9 +135,9 @@ async fn sweep(
 pub(crate) async fn run(sweeping: bool, args: &[String]) -> Result<()> {
     if !sweeping
         && let [verb, file, limit] = args
-        && verb == "candidates"
+        && matches!(verb.as_str(), "candidates" | "plan")
     {
-        return inventory::candidates(file, limit).await;
+        return inventory::candidates(file, limit, verb == "plan").await;
     }
     let request = request::parse(sweeping, args)?;
     let catalog = growth::open(request.file, Role::Operator).await?;

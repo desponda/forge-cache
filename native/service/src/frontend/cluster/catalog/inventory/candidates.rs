@@ -1,10 +1,15 @@
 //! Read-only selection for one bounded retirement cohort.
-use super::super::client::{CANDIDATE_RECEIPT_LIMIT, CandidateReceiptPage, ReceiptBucket};
+use super::super::{
+    super::{Ports, placement::MAX_GROUPS},
+    client::{CANDIDATE_RECEIPT_LIMIT, CandidateReceiptPage, ReceiptBucket},
+};
 use super::{
     Catalog, Collection, Entry, Kind, LIMIT, Output, Page, Result, Role, Snapshot, Status,
     authenticate_receipt, damaged, decode_pair, growth, json, record, row_identity, visit_actions,
 };
 use crate::action_record::Edge;
+use serde_json::Value;
+
 use std::{
     io::{self, Write},
     time::Duration,
@@ -16,9 +21,10 @@ const DEADLINE: Duration = Duration::from_secs(300);
 pub(in crate::frontend::cluster::catalog) async fn candidates(
     file: &str,
     limit: &str,
+    plan: bool,
 ) -> Result<()> {
     let limit = parse_limit(limit)?;
-    let report = tokio::time::timeout(DEADLINE, observe(file, limit))
+    let report = tokio::time::timeout(DEADLINE, observe(file, limit, plan))
         .await
         .map_err(|_| "receipt candidate scan timed out")??;
     writeln!(io::stdout().lock(), "{report}")?;
@@ -36,7 +42,8 @@ fn parse_limit(limit: &str) -> Result<usize> {
 struct Receipt {
     pair: Edge,
     created: i64,
-    excluded: bool,
+    referenced: bool,
+    repair_excluded: bool,
 }
 
 struct Receipts(Vec<Receipt>);
@@ -55,7 +62,7 @@ impl Receipts {
             // The action decoder has already authenticated the implicit empty
             // digest. There is no receipt for it.
             if pair.1 != 0 {
-                self.get_mut(pair)?.excluded = true;
+                self.get_mut(pair)?.referenced = true;
             }
         }
         Ok(())
@@ -66,24 +73,169 @@ impl Receipts {
         if created < receipt.created {
             return Err(damaged());
         }
-        receipt.excluded = true;
+        receipt.repair_excluded = true;
         Ok(())
     }
 
-    fn eligible(&self) -> impl Iterator<Item = &Receipt> {
+    // Yield every row for exact pressure accounting. Preview entries still
+    // select only the first eligible size per digest.
+    fn classified(&self) -> impl Iterator<Item = (&Receipt, bool)> {
         let mut last = None;
-        self.0.iter().filter(move |receipt| {
+        self.0.iter().map(move |receipt| {
             let digest = receipt.pair.0;
-            if receipt.excluded || last == Some(digest) {
-                return false;
+            let first = receipt.eligible() && last != Some(digest);
+            if first {
+                last = Some(digest);
             }
-            last = Some(digest);
-            true
+            (receipt, first)
+        })
+    }
+
+    fn select(
+        &self,
+        limit: usize,
+        plan: bool,
+        ports: &[Ports],
+        route: impl Fn(&record::Key) -> usize,
+    ) -> std::result::Result<Selection, Status> {
+        let mut entries = Vec::with_capacity(limit);
+        let mut pressure = plan.then(Pressure::default);
+        for (row, first) in self.classified() {
+            if pressure.is_none() && entries.len() == limit {
+                break;
+            }
+            let preview = first && entries.len() < limit;
+            if pressure.is_none() && !preview {
+                continue;
+            }
+            let (key, size) = row.pair;
+            let group = route(&key);
+            let assigned = ports.get(group).ok_or_else(damaged)?;
+            if let Some(pressure) = &mut pressure {
+                pressure.total.observe(row);
+                pressure
+                    .by_group
+                    .get_mut(group)
+                    .ok_or_else(damaged)?
+                    .observe(row);
+                pressure.eligible_distinct_digests += u64::from(first);
+            }
+            if preview {
+                entries.push(json!({
+                    "sha256": format!("{:x}", Output::<sha2::Sha256>::from(key)),
+                    "size": size.to_string(),
+                    "created_revision": row.created.to_string(),
+                    "group": group,
+                    "ports": assigned,
+                }));
+            }
+        }
+        Ok(Selection { entries, pressure })
+    }
+}
+
+impl Receipt {
+    fn eligible(&self) -> bool {
+        !self.referenced && !self.repair_excluded
+    }
+}
+
+#[derive(Default)]
+struct Counts {
+    receipts: u64,
+    referenced: u64,
+    repair_excluded: u64,
+    overlap: u64,
+    eligible_rows: u64,
+    eligible_logical_bytes: u64,
+}
+
+impl Counts {
+    fn observe(&mut self, receipt: &Receipt) {
+        self.receipts += 1;
+        self.referenced += u64::from(receipt.referenced);
+        self.repair_excluded += u64::from(receipt.repair_excluded);
+        self.overlap += u64::from(receipt.referenced && receipt.repair_excluded);
+        if receipt.eligible() {
+            self.eligible_rows += 1;
+            // At most MAX_BLOBS rows of at most OBJECT_LIMIT bytes each.
+            self.eligible_logical_bytes += receipt.pair.1;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Pressure {
+    total: Counts,
+    by_group: [Counts; MAX_GROUPS],
+    eligible_distinct_digests: u64,
+}
+
+impl Pressure {
+    fn report(&self, ports: &[Ports], usage: record::Usage) -> Value {
+        let total = &self.total;
+        let by_group: Vec<_> = self
+            .by_group
+            .iter()
+            .zip(ports)
+            .enumerate()
+            .map(|(group, (counts, ports))| {
+                json!({
+                    "group": group,
+                    "ports": ports,
+                    "receipts": counts.receipts,
+                    "referenced": counts.referenced,
+                    "repair_excluded": counts.repair_excluded,
+                    "referenced_and_repair_excluded": counts.overlap,
+                    "eligible_rows": counts.eligible_rows,
+                    "eligible_logical_bytes": counts.eligible_logical_bytes.to_string(),
+                })
+            })
+            .collect();
+        json!({
+            "referenced": total.referenced,
+            "repair_excluded": total.repair_excluded,
+            "referenced_and_repair_excluded": total.overlap,
+            "eligible_rows": total.eligible_rows,
+            "eligible_distinct_digests": self.eligible_distinct_digests,
+            "eligible_logical_bytes": total.eligible_logical_bytes.to_string(),
+            "by_group": by_group,
+            "action_rows": usage.actions,
+            "action_bytes": usage.action_bytes.to_string(),
         })
     }
 }
 
-async fn observe(file: &str, limit: usize) -> Result<String> {
+struct Selection {
+    entries: Vec<Value>,
+    pressure: Option<Pressure>,
+}
+
+impl Selection {
+    fn report(
+        self,
+        cut: i64,
+        placement_revision: i64,
+        generation: u64,
+        ports: &[Ports],
+        usage: record::Usage,
+    ) -> Value {
+        let mut report = json!({
+            "schema": "forge-quorum-turnover-candidates-v1",
+            "revision": cut,
+            "placement_revision": placement_revision,
+            "generation": generation,
+            "entries": self.entries,
+        });
+        if let Some(pressure) = self.pressure {
+            report["schema"] = json!("forge-quorum-turnover-plan-v1");
+            report["pressure"] = pressure.report(ports, usage);
+        }
+        report
+    }
+}
+
+async fn observe(file: &str, limit: usize, plan: bool) -> Result<String> {
     let catalog = growth::open(file, Role::Operator).await?;
     let (snapshot, repairs) = catalog.repair_snapshot().await?;
     let epoch = &snapshot.epoch;
@@ -119,7 +271,8 @@ async fn observe(file: &str, limit: usize) -> Result<String> {
             receipts.0.push(Receipt {
                 pair,
                 created: row.created,
-                excluded: false,
+                referenced: false,
+                repair_excluded: false,
             });
             Ok(())
         },
@@ -145,22 +298,6 @@ async fn observe(file: &str, limit: usize) -> Result<String> {
         .placements(&catalog.base.groups)?
         .pop()
         .ok_or_else(damaged)?;
-    let entries: Vec<_> = receipts
-        .eligible()
-        .take(limit)
-        .map(|row| {
-            let (key, size) = row.pair;
-            let group = placement.route(&key);
-            Ok(json!({
-                "sha256": format!("{:x}", Output::<sha2::Sha256>::from(key)),
-                "size": size.to_string(),
-                "created_revision": row.created.to_string(),
-                "group": group,
-                "ports": ports.get(group).ok_or_else(damaged)?,
-            }))
-        })
-        .collect::<std::result::Result<_, Status>>()?;
-
     // Ordinary action and receipt updates may have happened after the cut.
     // The operator must still use mark and retire to recheck admissibility.
     let current = catalog.snapshot(&[]).await?;
@@ -169,14 +306,16 @@ async fn observe(file: &str, limit: usize) -> Result<String> {
             Status::aborted("catalog configuration changed during candidate selection").into(),
         );
     }
-    Ok(json!({
-        "schema": "forge-quorum-turnover-candidates-v1",
-        "revision": snapshot.cut,
-        "placement_revision": epoch.revision,
-        "generation": routes.current.generation,
-        "entries": entries,
-    })
-    .to_string())
+    Ok(receipts
+        .select(limit, plan, &ports, |key| placement.route(key))?
+        .report(
+            snapshot.cut,
+            epoch.revision,
+            routes.current.generation,
+            &ports,
+            snapshot.usage,
+        )
+        .to_string())
 }
 
 async fn scan_receipts(
@@ -263,7 +402,8 @@ mod tests {
         Receipt {
             pair: ([digest; 32], size),
             created,
-            excluded: false,
+            referenced: false,
+            repair_excluded: false,
         }
     }
 
@@ -378,6 +518,125 @@ mod tests {
     }
 
     #[test]
+    fn pressure_plan_preserves_preview_and_counts_rows_and_digests_separately() {
+        let stdout = ([0x11; 32], 7);
+        let tree = ([0x22; 32], 41);
+        let leaf = ([0x23; 32], 13);
+        let mut receipts = Receipts(vec![
+            receipt(0x11, 7, 10),
+            receipt(0x11, 9, 11),
+            receipt(0x11, 10, 12),
+            receipt(0x12, 11, 13),
+            receipt(0x22, 41, 14),
+            receipt(0x23, 13, 15),
+            receipt(0x24, 16, 16),
+        ]);
+        let (action, _) = super::super::turnover_tests::tree_row(&[stdout, tree, leaf]);
+        let dependencies = super::super::action_row(&action).unwrap().dependencies;
+        receipts.protect(&dependencies).unwrap();
+        receipts.protect(&[stdout]).unwrap();
+        receipts.ticket(stdout, 10).unwrap();
+        receipts.ticket(([0x12; 32], 11), 14).unwrap();
+
+        let ports = [
+            [19101, 19102, 19103],
+            [19104, 19105, 19106],
+            [19107, 19108, 19109],
+        ];
+        let route = |key: &record::Key| usize::from(key[0] >= 0x20);
+        let usage = record::Usage {
+            blobs: 7,
+            actions: 2,
+            action_bytes: 8193,
+        };
+        let render = |plan| {
+            receipts
+                .select(1, plan, &ports, route)
+                .unwrap()
+                .report(83, 63, 2, &ports, usage)
+        };
+        let preview = render(false);
+        assert_eq!(
+            preview,
+            json!({
+                "schema": "forge-quorum-turnover-candidates-v1",
+                "revision": 83,
+                "placement_revision": 63,
+                "generation": 2,
+                "entries": [{
+                    "sha256": "11".repeat(32),
+                    "size": "9",
+                    "created_revision": "11",
+                    "group": 0,
+                    "ports": [19101, 19102, 19103],
+                }],
+            })
+        );
+        let mut plan = render(true);
+        assert_eq!(plan["schema"], "forge-quorum-turnover-plan-v1");
+        assert_eq!(
+            plan["pressure"],
+            json!({
+                "referenced": 3,
+                "repair_excluded": 2,
+                "referenced_and_repair_excluded": 1,
+                "eligible_rows": 3,
+                "eligible_distinct_digests": 2,
+                "eligible_logical_bytes": "35",
+                "by_group": [
+                    {
+                        "group": 0, "ports": [19101, 19102, 19103], "receipts": 4,
+                        "referenced": 1, "repair_excluded": 2,
+                        "referenced_and_repair_excluded": 1, "eligible_rows": 2,
+                        "eligible_logical_bytes": "19",
+                    },
+                    {
+                        "group": 1, "ports": [19104, 19105, 19106], "receipts": 3,
+                        "referenced": 2, "repair_excluded": 0,
+                        "referenced_and_repair_excluded": 0, "eligible_rows": 1,
+                        "eligible_logical_bytes": "16",
+                    },
+                    {
+                        "group": 2, "ports": [19107, 19108, 19109], "receipts": 0,
+                        "referenced": 0, "repair_excluded": 0,
+                        "referenced_and_repair_excluded": 0, "eligible_rows": 0,
+                        "eligible_logical_bytes": "0",
+                    },
+                ],
+                "action_rows": 2,
+                "action_bytes": "8193",
+            })
+        );
+        plan.as_object_mut().unwrap().remove("pressure");
+        plan["schema"] = preview["schema"].clone();
+        assert_eq!(plan, preview);
+    }
+
+    #[test]
+    fn pressure_plan_reports_all_eight_groups_when_empty() {
+        let receipts = Receipts(Vec::new());
+        let ports = std::array::from_fn::<_, 8, _>(|group| {
+            let start = 19101 + 3 * group as u16;
+            [start, start + 1, start + 2]
+        });
+        let plan = receipts
+            .select(16, true, &ports, |_| unreachable!())
+            .unwrap()
+            .report(42, 40, 8, &ports, record::Usage::default());
+        assert_eq!(plan["entries"], json!([]));
+        assert_eq!(plan["pressure"]["eligible_distinct_digests"], 0);
+        assert_eq!(plan["pressure"]["action_bytes"], "0");
+        let groups = plan["pressure"]["by_group"].as_array().unwrap();
+        assert_eq!(groups.len(), 8);
+        for (group, row) in groups.iter().enumerate() {
+            assert_eq!(row["group"], json!(group));
+            assert_eq!(row["ports"], json!(ports[group]));
+            assert_eq!(row["receipts"], 0);
+            assert_eq!(row["eligible_logical_bytes"], "0");
+        }
+    }
+
+    #[test]
     fn candidates_exclude_exact_dependencies_and_ticketed_receipts() {
         let mut receipts = Receipts(vec![
             receipt(1, 5, 10),
@@ -391,7 +650,10 @@ mod tests {
             .protect(&[([1; 32], 5), ([2; 32], 9), ([3; 32], 11)])
             .unwrap();
         receipts.ticket(([4; 32], 13), 14).unwrap();
-        let selected: Vec<_> = receipts.eligible().map(|r| (r.pair, r.created)).collect();
+        let selected: Vec<_> = receipts
+            .classified()
+            .filter_map(|(r, first)| first.then_some((r.pair, r.created)))
+            .collect();
         assert_eq!(selected, [(([1; 32], 7), 11), (([4; 32], 15), 15)]);
     }
 
@@ -405,7 +667,7 @@ mod tests {
         ] {
             assert_eq!(result.unwrap_err().code(), Code::DataLoss);
         }
-        assert_eq!(receipts.eligible().count(), 1);
+        assert_eq!(receipts.classified().filter(|(_, first)| *first).count(), 1);
     }
 
     #[test]
@@ -427,16 +689,17 @@ mod tests {
                 .map(|pair| Receipt {
                     pair,
                     created: 10,
-                    excluded: false,
+                    referenced: false,
+                    repair_excluded: false,
                 })
                 .collect(),
         );
         assert_eq!(receipts.0.len() as u64, record::MAX_BLOBS);
         receipts.protect(&action.dependencies).unwrap();
         let chosen = receipts
-            .eligible()
-            .take(MAX_CANDIDATES)
-            .map(|receipt| receipt.pair);
+            .classified()
+            .filter_map(|(receipt, first)| first.then_some(receipt.pair))
+            .take(MAX_CANDIDATES);
         assert!(chosen.eq((1..=MAX_CANDIDATES as u32).map(make_pair)));
     }
 
@@ -447,9 +710,9 @@ mod tests {
             .collect();
         let receipts = Receipts(rows);
         let selected: Vec<_> = receipts
-            .eligible()
+            .classified()
+            .filter_map(|(r, first)| first.then_some(r.pair))
             .take(parse_limit("16").unwrap())
-            .map(|r| r.pair)
             .collect();
         assert!(
             selected
