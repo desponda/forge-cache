@@ -51,8 +51,10 @@ previous-cache build. The exit-zero JSON receipt contains outcome counts
 and the selected output digests in argument order. Logs and output bases
 are held in private temporary storage and removed after the run. Expect
 up to eight selected files, 128 MiB per file, 256 MiB of selected output
-bytes per phase, and 4 MiB or 1,024 spawn records per execution log. Give
-`TMPDIR` room for Bazel's installation and four output trees.
+bytes per phase and at most 1,024 spawn records per execution log. The
+parser accepts up to 4 MiB per log. Bazel can write more between size
+checks. Budget temporary storage separately for logs, Bazel's installation
+and four output trees.
 
 A successful rehearsal lets you point only the canary's next builds at
 the new URL. Expand scope after each target or workload passes its own
@@ -122,9 +124,12 @@ shutdown. Keep the printed evidence directory with the positive
 `migration.jsonl`, the negative `drift.jsonl`, and the separate
 `fixture.jsonl` verdict.
 
-On Linux, Ctrl-C or SIGTERM cancels the migration. The runner stops the
-active Bazel process group, waits up to five seconds to reap its leader
-and removes the private scratch tree. Cancellation exits with an error.
+On Linux, Ctrl-C or SIGTERM cancels the migration. For an active build,
+the runner first interrupts Bazel and allows up to four seconds for Bazel
+to cancel local actions. It then stops the remaining process group, waits
+up to five seconds to reap the leader and removes the private scratch tree.
+A detached action that ignores Bazel's cancellation can survive a forced
+stop. Run trusted targets in an isolated job. Cancellation exits with an error.
 Work already acknowledged by the destination remains there, and the
 optional evidence file is retained. Synchronous filesystem operations
 can delay cleanup. SIGKILL bypasses this cleanup.

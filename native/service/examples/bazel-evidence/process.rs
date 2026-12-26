@@ -232,6 +232,28 @@ impl Process {
             .fold(error, |error, capture| with_log(error, &capture.path)))
     }
 
+    /// A local Bazel action can run in a separate session. Give the build
+    /// leader a bounded chance to cancel its actions before force-stopping
+    /// the original process group. The unreaped child pins the leader PID.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn cancel_build(&mut self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self.status.is_none() && !self.leader_exited()? {
+            let pid = Pid::from_child(&self.child);
+            if rustix::process::kill_process(pid, Signal::INT).is_ok() {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while Instant::now() < deadline {
+                    match self.poll() {
+                        Ok(Some(_)) => return Ok(()),
+                        Ok(None) => pause(deadline),
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        self.stop()
+    }
+
     pub(crate) fn stop(&mut self) -> Result<()> {
         if self.status.is_some() {
             return Ok(());
