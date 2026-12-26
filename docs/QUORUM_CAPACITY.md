@@ -1,22 +1,28 @@
 # Shared-catalog capacity
 
-Run `forge-service quorum-capacity CONFIG` on the trusted loopback deployment host with the
-original bootstrap file. A pinned voter majority must be available. The
-probe connects directly to standard storage owners, so the router can be
-serving or stopped. Each owner must already serve the capacity RPC, enabled
-with `FORGE_PREFILL_SOURCE=1`. Run the operator command in a clean shell
-with the enrolled `FORGE_MIRROR_ACKS` value, either 2 or 3 (default).
+Run `quorum-summary CONFIG` for a human-readable inspection or
+`quorum-capacity CONFIG` for the JSON report. Both use the same
+revision-fenced observation. Run them on the trusted loopback deployment
+host with the original bootstrap file and a reachable pinned voter majority.
+They probe standard storage owners directly, whether the router is running
+or stopped. Each owner must serve the capacity RPC with
+`FORGE_PREFILL_SOURCE=1`. Use a clean operator shell with the enrolled
+`FORGE_MIRROR_ACKS` value, either 2 or 3 (default).
+
+```sh
+FORGE_MIRROR_ACKS="$ACKS" timeout -k 5s 30s forge-service quorum-summary "$CONFIG"
+```
 
 ```sh
 FORGE_MIRROR_ACKS="$ACKS" timeout -k 5s 30s "$FORGE" quorum-capacity "$CONFIG" \
   >capacity.json 2>capacity.stderr
 ```
 
-| Exit | Standard output | Interpretation |
-| --- | --- | --- |
-| 0 | One JSON object | All expected owners returned usable quota and filesystem samples. A known limit can still be exhausted. |
-| 1 | One JSON object | One or more owners are fenced, unreachable, or missing a usable capacity sample. Other observations remain available. |
-| 1 | Empty | Invalid configuration, unavailable metadata, an invalid placement or a placement change, or the observation deadline prevented a report. See stderr. |
+| Exit | Summary | Capacity JSON | Interpretation |
+| --- | --- | --- | --- |
+| 0 | `Capacity observation: complete` | One object with `complete: true` | All expected owners returned usable quota and filesystem samples. A known limit can still be exhausted. |
+| 1 | `Capacity observation: incomplete` | One object with `complete: false` | An owner is fenced, unreachable, or missing a usable capacity sample. Read stdout for the observations that succeeded and stderr for the diagnostic. |
+| 1 | Empty | Empty | Configuration, metadata, placement validation, a changed CONFIG revision or the observation deadline prevented a report. Read stderr. |
 
 The schema is `forge-quorum-capacity-v1`. The command reads the initial
 placement, probes each ordered owner once, then reads live catalog quotas
@@ -30,6 +36,33 @@ The 20-second asynchronous deadline covers catalog access, owner probes
 and the final fence. The external timeout also covers synchronous bootstrap
 file access and blocked report output, subject to kernel I/O behavior.
 Keep only one observation in flight per catalog.
+
+## Read the summary
+
+| Label | Meaning |
+| --- | --- |
+| `Quorum:` | Shows state (`active`, `copying`, or `rebuilding`), `generation`, `CONFIG revision` and `required ACKs`. |
+| `Rebuilding owner:` | During a rebuild, shows the zero-based group, the flattened zero-based slot and the selected owner's port. |
+| `Catalog headroom:` | Remaining `receipts`, `actions` and `action B` from catalog accounting. |
+| `Pending repairs:` | In two-ACK mode, shows pending tickets against the limit and `admission enabled` or `admission paused`. |
+| `Replacement history:` | In two-ACK mode, shows used and remaining replacement slots across the catalog. Three-ACK mode shows `Pending repairs and replacement slots: disabled in three-ACK mode`. |
+| `Group N (active)` or `Group N (prepared destination)` | Shows the zero-based group, weight and bucket count. |
+| `Group quota minima:` | Smallest remaining byte, object and part quota in the group. `unknown` means at least one sample failed or was write-fenced. |
+| `Group filesystem minima:` | Smallest sampled available bytes for the payload and index paths, separately. `Group filesystem samples: incomplete` means a required sample is missing or unusable. |
+| `Port PORT:` | Shows each ordered owner's probe status and any known headroom. A failed probe reports `capacity unknown`. A valid sample reports `pinned sample` and can still show `payload write-fenced` or an `unknown` filesystem reading. |
+| `Next:` | A suggested operator action based on the observation. |
+
+Failed port statuses are `identity mismatch`, `transport error`,
+`probe timeout`, `owner busy`, `capacity probe unsupported`,
+`invalid capacity reply`, and `capacity RPC error`.
+
+A measured zero is pressure on the named resource. For example,
+`0 action B` under `Catalog headroom:` means the action-byte quota is exhausted,
+even if there are action rows left and the command exits 0. An incomplete
+probe means group headroom cannot be established from that observation.
+Inspect the affected port and use `quorum-capacity` to see the detailed
+status and accounting. Report completeness does not guarantee space for
+a write or establish that the router is ready.
 
 ## Find the limiting resource
 
@@ -49,7 +82,8 @@ Keep only one observation in flight per catalog.
   top-level `replacement_history` counts used, limit and remaining changes
   across all groups in a two-ack catalog. It is null in a three-ack catalog.
   During `copying`, `destination` is the prepared group and its
-  proposed weight and bucket count. It is `null` during `active`. Inspect
+  proposed weight and bucket count. It is `null` during `active` and
+  `rebuilding`. Inspect
   both active and prepared groups for writes that must cross the bridge.
 - For each group, `quota_headroom` is the minimum remaining byte, object
   and part quota across the three owners. It is `null` if any probe failed
@@ -81,7 +115,7 @@ Run the report fixtures on Linux using the locked dependencies.
 ```sh
 CARGO_BUILD_JOBS=1 cargo test --offline --locked \
   --manifest-path native/service/Cargo.toml --bin forge-service \
-  'catalog::capacity::tests::'
+  'catalog::capacity::'
 CARGO_BUILD_JOBS=1 cargo test --offline --locked \
   --manifest-path native/service/Cargo.toml --test catalog_presence \
   capacity_smoke::quorum_capacity_reports_live_limits_and_a_stopped_owner -- --exact

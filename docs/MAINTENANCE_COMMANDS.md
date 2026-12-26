@@ -17,6 +17,7 @@ service=native/service/target/release/forge-service
 "$service" quorum-router "$CONFIG" "$PORT"
 FORGE_MIRROR_ACKS=2 "$service" quorum-pool "$CONFIG" "$PORT"
 "$service" quorum-capacity "$CONFIG"
+"$service" quorum-summary "$CONFIG"
 FORGE_MIRROR_ACKS=2 "$service" quorum-replace "$CONFIG" "$GENERATION" "$PORT" "$OLD_PIN" "$NEW_PIN"
 FORGE_MIRROR_ACKS=2 "$service" quorum-rebuild "$CONFIG" "$REBUILD_GENERATION" "$PORT" "$NEW_PIN" "$WORKER_REVISION"
 "$service" quorum-inventory "$CONFIG" receipts 64 -
@@ -144,6 +145,7 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "quorum-pool", "usage": "quorum-pool CONFIG PORT", "prefix": ["quorum-pool"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/quorum_pool.rs", "text": "service(\"quorum-pool\")" }] },
     { "id": "quorum-status", "usage": "quorum-status CONFIG", "prefix": ["quorum-status"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "test/guest/quorum-growth/abort.sh", "text": "quorum-status \"$config\"" }] },
     { "id": "quorum-capacity", "usage": "quorum-capacity CONFIG", "prefix": ["quorum-capacity"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/catalog_presence/capacity_smoke.rs", "text": ".arg(\"quorum-capacity\")" }] },
+    { "id": "quorum-summary", "usage": "quorum-summary CONFIG", "prefix": ["quorum-summary"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/src/main.rs", "text": "if cmd == \"quorum-summary\"" }] },
     { "id": "quorum-replace", "usage": "quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN", "prefix": ["quorum-replace"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "native/service/src/main.rs", "text": "if cmd == \"quorum-replace\"" }] },
     { "id": "quorum-rebuild", "usage": "quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION", "prefix": ["quorum-rebuild"], "minArgs": 6, "maxArgs": 6, "evidence": [{ "file": "native/service/src/main.rs", "text": "if cmd == \"quorum-rebuild\"" }] },
     { "id": "prepare-member", "usage": "prepare-member DIR", "prefix": ["prepare-member"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/src/main.rs", "text": "return prepare_member::run(dir)" }] },
