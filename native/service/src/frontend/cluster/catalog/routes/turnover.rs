@@ -1,4 +1,5 @@
-//! V3 wraps the canonical legacy placement with a separate lifecycle serial.
+//! V3 and V4 wrap the canonical legacy placement with a lifecycle serial.
+//! V4 changes only the magic and records irreversible protected withdrawal.
 //! The checksum covers the little-endian serial, candidate count, nested
 //! length, sorted candidate records and complete legacy bytes.
 
@@ -8,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::io;
 
 pub(super) const MAGIC: &[u8] = b"forge-catalog-routes-v3\0";
+pub(super) const PROTECTED_MAGIC: &[u8; MAGIC.len()] = b"forge-catalog-routes-v4\0";
 const MAX_CANDIDATES: usize = 16;
 const CANDIDATE_BYTES: usize = 32 + 8 + 8;
 const HEADER_BYTES: usize = 8 + 1 + 2;
@@ -19,6 +21,7 @@ pub(in crate::frontend::cluster::catalog) type Candidate = ([u8; 32], u64, i64);
 #[derive(Clone, Default)]
 pub(super) struct Turnover {
     serial: u64,
+    protected: bool,
     marked: Vec<Candidate>,
 }
 
@@ -33,6 +36,7 @@ fn valid_candidates(marked: &[Candidate]) -> bool {
 impl Turnover {
     pub(super) fn validate(&self, two_copy: bool, active: bool) -> io::Result<()> {
         if self.serial != 0 && !two_copy
+            || self.protected && self.serial == 0
             || !valid_candidates(&self.marked)
             || !self.marked.is_empty() && (self.serial < 2 || !active)
         {
@@ -45,14 +49,20 @@ impl Turnover {
         let Some(steps) = self.serial.checked_sub(prior.serial) else {
             return false;
         };
+        if prior.protected && !self.protected {
+            return false;
+        }
+        let activates = self.protected && !prior.protected;
         if steps == 0 {
             // Without a lifecycle update the same mark cannot coexist with
             // a placement transition, even when that transition was skipped.
-            return self.marked == prior.marked && (!changed_placement || self.marked.is_empty());
+            return !activates
+                && self.marked == prior.marked
+                && (!changed_placement || self.marked.is_empty());
         }
-        // A skipped history must have room to enable, clear the old mark
-        // and create the new mark as required. Other steps may be barriers.
-        let minimum = u64::from(prior.serial == 0)
+        // Protection can enable lifecycle directly. From V3 it needs a
+        // separate step, after clearing a mark and before setting a new one.
+        let minimum = u64::from(prior.serial == 0 || activates)
             + u64::from(!prior.marked.is_empty())
             + u64::from(!self.marked.is_empty());
         steps >= minimum
@@ -69,7 +79,12 @@ impl Turnover {
                 + nested.len()
                 + DIGEST_BYTES,
         );
-        bytes.extend_from_slice(MAGIC);
+        let magic = if self.protected {
+            PROTECTED_MAGIC
+        } else {
+            MAGIC
+        };
+        bytes.extend_from_slice(magic);
         bytes.extend(self.serial.to_le_bytes());
         bytes.push(self.marked.len() as u8);
         bytes.extend((nested.len() as u16).to_le_bytes());
@@ -94,9 +109,14 @@ impl Turnover {
         if &Sha256::digest(body)[..] != checksum {
             return Err(invalid("invalid catalog turnover checksum"));
         }
-        let (header, payload) = body[MAGIC.len()..]
-            .split_first_chunk::<HEADER_BYTES>()
-            .unwrap();
+        let (protected, payload) = if let Some(payload) = body.strip_prefix(PROTECTED_MAGIC) {
+            (true, payload)
+        } else if let Some(payload) = body.strip_prefix(MAGIC) {
+            (false, payload)
+        } else {
+            return Err(invalid("unknown catalog turnover record format"));
+        };
+        let (header, payload) = payload.split_first_chunk::<HEADER_BYTES>().unwrap();
         let serial = u64::from_le_bytes(header[..8].try_into().unwrap());
         let count = usize::from(header[8]);
         let nested_len = usize::from(u16::from_le_bytes(header[9..].try_into().unwrap()));
@@ -120,7 +140,14 @@ impl Turnover {
                 )
             })
             .collect();
-        Ok((Self { serial, marked }, nested))
+        Ok((
+            Self {
+                serial,
+                protected,
+                marked,
+            },
+            nested,
+        ))
     }
 }
 
@@ -128,7 +155,7 @@ impl Routes {
     pub(super) fn decode_turnover(base: &Config, bytes: &[u8], listener: u16) -> io::Result<Self> {
         let (turnover, nested) = Turnover::unwrap(bytes)?;
         // The legacy decoder already checks exact base bytes or canonical
-        // member records and replacement history. Do not decode another V3.
+        // member records and replacement history. Never unwrap a nested lifecycle record.
         let mut routes = Self::decode_legacy(base, nested, listener)?;
         turnover.validate(base.two_copy, routes.is_active())?;
         routes.turnover = turnover;
@@ -142,6 +169,21 @@ impl Routes {
 
     pub(in crate::frontend::cluster::catalog) fn marked(&self) -> &[Candidate] {
         &self.turnover.marked
+    }
+
+    pub(in crate::frontend::cluster::catalog) fn protected_turnover(&self) -> bool {
+        self.turnover.protected
+    }
+
+    pub(in crate::frontend::cluster::catalog) fn protect_turnover(&self) -> io::Result<Self> {
+        if self.current.large || self.protected_turnover() || !self.marked().is_empty() {
+            return Err(invalid(
+                "catalog turnover protection requires an unprotected standard catalog without a mark",
+            ));
+        }
+        let mut protected = self.advance_turnover(Vec::new())?;
+        protected.turnover.protected = true;
+        Ok(protected)
     }
 
     pub(in crate::frontend::cluster::catalog) fn enable_turnover(&self) -> io::Result<Self> {
@@ -189,7 +231,11 @@ impl Routes {
             .serial()
             .checked_add(1)
             .ok_or_else(|| invalid("catalog turnover serial exhausted"))?;
-        let turnover = Turnover { serial, marked };
+        let turnover = Turnover {
+            serial,
+            protected: self.protected_turnover(),
+            marked,
+        };
         turnover.validate(self.two_copy, true)?;
         let routes = Self {
             turnover,
@@ -230,7 +276,11 @@ mod tests {
     // Independent wire oracle. Also makes semantically invalid frames with
     // the correct checksum so validation cannot delegate to the checksum.
     fn wire(nested: &[u8], serial: u64, marked: &[Candidate]) -> Vec<u8> {
-        let mut bytes = b"forge-catalog-routes-v3\0".to_vec();
+        wire_version(b"forge-catalog-routes-v3\0", nested, serial, marked)
+    }
+
+    fn wire_version(magic: &[u8], nested: &[u8], serial: u64, marked: &[Candidate]) -> Vec<u8> {
+        let mut bytes = magic.to_vec();
         bytes.extend(serial.to_le_bytes());
         bytes.push(marked.len() as u8);
         bytes.extend((nested.len() as u16).to_le_bytes());
@@ -448,6 +498,178 @@ mod tests {
             .unwrap();
         assert!(old_serial.version().unwrap() > weight_two.version().unwrap());
         assert!(!old_serial.follows(&weight_two));
+    }
+
+    #[test]
+    fn protection_uses_one_serial_and_reopens_exactly() {
+        let config = base(true);
+        let initial = Routes::initial(&config);
+        let grown = initial
+            .begin(&config, FIRST, PINS, 17)
+            .unwrap()
+            .finish()
+            .unwrap()
+            .begin_replacement(&config, 4, PINS[1], [55; 32])
+            .unwrap()
+            .finish_replacement()
+            .unwrap();
+        for prior in [initial, grown.enable_turnover().unwrap()] {
+            let nested = prior.encode_legacy(&config).unwrap();
+            let protected = prior.protect_turnover().unwrap();
+            let serial = prior.serial() + 1;
+            let magic = b"forge-catalog-routes-v4\0";
+            let bytes = protected.encode(&config).unwrap();
+            assert_eq!(bytes, wire_version(magic, &nested, serial, &[]));
+            // The previous decoder recognized only V3 as an envelope
+            // and otherwise delegated to the unchanged legacy decoder.
+            assert!(!bytes.starts_with(b"forge-catalog-routes-v3\0"));
+            assert!(Routes::decode_legacy(&config, &bytes, 0).is_err());
+            let protected = reopen(&config, &protected);
+            assert!(protected.protected_turnover());
+            assert_eq!(protected.current, prior.current);
+            assert_eq!(protected.version().unwrap(), prior.version().unwrap() + 1);
+            assert!(protected.follows(&prior));
+            assert!(protected.protect_turnover().is_err());
+            let marked = protected.mark_turnover(vec![A]).unwrap();
+            assert_eq!(
+                marked.encode(&config).unwrap(),
+                wire_version(magic, &nested, serial + 1, &[A])
+            );
+            let cleared = marked.clear_turnover().unwrap().barrier().unwrap();
+            assert!(reopen(&config, &cleared).protected_turnover());
+            assert!(cleared.follows(&marked));
+            assert!(cleared.follows(&prior));
+        }
+    }
+
+    #[test]
+    fn protection_refuses_invalid_states_and_impossible_skips() {
+        let config = base(true);
+        let strict = base(false);
+        let mut large = config.clone();
+        large.members.large = true;
+        for unsupported in [strict, large] {
+            let nested = unsupported.encode().unwrap();
+            assert!(Routes::initial(&unsupported).protect_turnover().is_err());
+            assert!(
+                Routes::decode(
+                    &unsupported,
+                    &wire_version(b"forge-catalog-routes-v4\0", &nested, 1, &[]),
+                    0
+                )
+                .is_err()
+            );
+        }
+
+        let initial = Routes::initial(&config);
+        let nested = initial.encode(&config).unwrap();
+        let enabled = initial.enable_turnover().unwrap();
+        let marked = enabled.mark_turnover(vec![A]).unwrap();
+        let copying = enabled.begin(&config, FIRST, PINS, 2).unwrap();
+        let rebuilding = enabled
+            .begin_replacement(&config, 0, [1; 32], [44; 32])
+            .unwrap();
+        for blocked in [&marked, &copying, &rebuilding] {
+            assert!(blocked.protect_turnover().is_err());
+        }
+        let protected = marked
+            .clear_turnover()
+            .unwrap()
+            .protect_turnover()
+            .unwrap()
+            .mark_turnover(vec![B])
+            .unwrap();
+        assert!(protected.follows(&marked));
+        for serial in [2, 3, 4] {
+            let forged = wire_version(b"forge-catalog-routes-v4\0", &nested, serial, &[B]);
+            assert!(
+                !Routes::decode(&config, &forged, 0)
+                    .unwrap()
+                    .follows(&marked)
+            );
+        }
+        let downgrade = marked
+            .clear_turnover()
+            .unwrap()
+            .barrier()
+            .unwrap()
+            .barrier()
+            .unwrap()
+            .barrier()
+            .unwrap();
+        assert!(downgrade.serial() > protected.serial());
+        assert!(!downgrade.follows(&protected));
+
+        let magic = b"forge-catalog-routes-v4\0";
+        let valid = wire_version(magic, &nested, 2, &[A]);
+        for end in 0..valid.len() {
+            assert!(Routes::decode(&config, &valid[..end], 0).is_err());
+        }
+        for (serial, candidates) in [(0, &[][..]), (1, &[A][..]), (2, &[A, A][..])] {
+            assert!(
+                Routes::decode(
+                    &config,
+                    &wire_version(magic, &nested, serial, candidates),
+                    0
+                )
+                .is_err()
+            );
+        }
+        assert!(Routes::decode(&config, &wire_version(magic, &valid, 2, &[]), 0).is_err());
+        let last = wire_version(magic, &nested, i64::MAX as u64 - 1, &[]);
+        assert!(
+            Routes::decode(&config, &last, 0)
+                .unwrap()
+                .barrier()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn protection_retains_placement_lineage_across_skipped_growth() {
+        let config = base(true);
+        let initial = Routes::initial(&config);
+        let protected = initial.protect_turnover().unwrap();
+        let rebuilding = protected
+            .begin_replacement(&config, 0, [1; 32], [44; 32])
+            .unwrap();
+        let replaced = rebuilding.finish_replacement().unwrap();
+        let copying = replaced.begin(&config, FIRST, PINS, 17).unwrap();
+        let grown = copying.finish().unwrap();
+        for routes in [&rebuilding, &replaced, &copying, &grown] {
+            assert!(reopen(&config, routes).protected_turnover());
+            assert_eq!(routes.serial(), 1);
+            assert!(routes.follows(&initial));
+        }
+        assert!(grown.follows(&rebuilding));
+        assert_eq!(
+            grown.current.ids,
+            vec![[44; 32], [2; 32], [3; 32], PINS[0], PINS[1], PINS[2]]
+        );
+        assert_eq!(grown.current.added, vec![(FIRST, 17)]);
+        assert!(
+            grown
+                .begin_replacement(&config, 0, [44; 32], [1; 32])
+                .is_err()
+        );
+
+        let newer_unprotected = initial
+            .enable_turnover()
+            .unwrap()
+            .begin_replacement(&config, 0, [1; 32], [44; 32])
+            .unwrap()
+            .finish_replacement()
+            .unwrap()
+            .begin(&config, FIRST, PINS, 17)
+            .unwrap()
+            .finish()
+            .unwrap()
+            .barrier()
+            .unwrap();
+        assert!(!newer_unprotected.follows(&protected));
+        let real_successor = newer_unprotected.protect_turnover().unwrap();
+        assert!(real_successor.follows(&newer_unprotected));
+        assert!(real_successor.follows(&protected));
     }
 
     #[test]

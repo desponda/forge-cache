@@ -145,6 +145,13 @@ The router rebuilds masks for appended and replaced volumes. Ordinary
 reads retain their fallback set. Mutations still use the same required
 owner set. No shared metadata or background probes are added.
 
+Shared large routers can [verify action outputs at the owner](LARGE_TEAM.md#verify-action-dependencies-without-changing-data-transfers).
+The setting stays local to serving processes. A hit still needs published
+receipts, complete verified file proofs and a final placement revision
+check. A router accepts only the enrolled identity and a complete response.
+Actual downloads, action publication, CAS presence checks, copy and repair
+keep their existing streamed verification. No proof is cached across hits.
+
 The [copy worker](QUORUM_GROWTH.md#verify-copies-at-the-destination-owners)
 can request fresh digest verification on the pinned destination owners.
 This replaces three complete readbacks with compact replies while leaving
@@ -205,6 +212,15 @@ Withdrawal and accounting commit together. Reads still require an
 authorizing receipt, even when an owner or router retains the payload.
 An optional offline owner sweep fences delayed acknowledgements before
 removing unreferenced local manifests. There is no automatic eviction.
+
+[Protected withdrawal](decisions/0031-protected-withdrawal.md) adds
+an optional v4 format for standard two-acknowledgement catalogs. Marked
+dependencies now make an action lookup miss. Direct CAS downloads can
+still use their receipts. The retirement command confirms the exact
+mark, waits 60 seconds and checks it again before scanning actions.
+Streaming action lookups recheck CONFIG after the last owner proof,
+including before activation. This costs a read on the standard two-copy
+path. No hit updates persistent metadata.
 
 [Pressure planning](QUORUM_TURNOVER.md#plan-a-batch) uses the same
 read-only cut as candidate selection. The operator pages through all
@@ -380,6 +396,15 @@ The guest commands explicitly select the large profile. A profile mismatch
 stops the command. This lab wiring does not change the ordinary service
 or enable independent-host deployment.
 
+In the [same-disk repair trial](VERIFICATION.md#rejoin-during-an-upload-and-repair-trial),
+the host waits for two partial client responses before stopping one
+storage VM. It closes both routes, verifies the repair record from an
+upload to the two survivors and restarts only the stopped guest. The
+Linux guest build exposes the identity loaded on strict reopen. Both
+routes stay closed until that identity matches the original pin and
+the guest reports a fresh boot on the same disk. Rejoin requires no
+placement change. A blank replacement volume follows a different path.
+
 A [large owner rebuild](QUORUM_REPLACE.md#replace-a-large-owner) preserves
 placement weights and the port of the lost volume. The coordinator checks
 the two surviving identities and the empty replacement, then changes
@@ -395,6 +420,11 @@ read counts as coverage without adding to the worker's restored count.
 The worker never replays that upload or retires the routers' repair row.
 See the [volume lifetime decision](decisions/0030-replaceable-data-volumes.md)
 for placement, replacement history and the remaining host-loss gate.
+The [installed procedure](TEAM_CACHE.md#replace-a-lost-installed-large-owner)
+uses the same route change. Preparing an empty directory does not enroll
+its identity. Rollback to the original pin is available only before
+selection. The source launcher waits for current owner invocations on a
+cold large restart and checks the pool against the committed catalog.
 
 With [two acknowledgements](LARGE_REPAIR.md) the local authority can
 accept a write after a locally observed owner disconnect. It durably records

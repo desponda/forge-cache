@@ -5,7 +5,7 @@
 //! `--parallel-owners` requests parallel waves on the router only. The flag
 //! in the workload receipt records configuration, since dispatch can fall
 //! back to serial under resource pressure.
-mod blob;
+pub(super) mod blob;
 
 use crate::{
     Result, api,
@@ -23,10 +23,10 @@ use tonic::transport::Endpoint;
 
 pub const RUN_LIMIT: Duration = Duration::from_secs(600);
 const ARM_LIMIT: Duration = Duration::from_secs(140);
-const RPC_LIMIT: Duration = Duration::from_secs(30);
-const MAX_BYTES: u64 = 192 << 20;
-const MAX_OBJECTS: u64 = 16;
-const MAX_PARTS: u64 = 16_384;
+pub(super) const RPC_LIMIT: Duration = Duration::from_secs(30);
+pub(super) const MAX_BYTES: u64 = 192 << 20;
+pub(super) const MAX_OBJECTS: u64 = 16;
+pub(super) const MAX_PARTS: u64 = 16_384;
 const COMPACT_MAX: u64 = 128 << 10;
 const QUIET_TICK: Duration = Duration::from_millis(15);
 
@@ -58,7 +58,7 @@ pub fn size(raw: &OsStr) -> Result<usize> {
     Ok(bytes)
 }
 
-fn command(binary: &Path, root: &Path, local_verify: bool) -> std::process::Command {
+pub(super) fn command(binary: &Path, root: &Path, local_verify: bool) -> std::process::Command {
     let mut child = Server::command(binary, root);
     child
         .env("FORGE_MAX_BYTES", MAX_BYTES.to_string())
@@ -135,14 +135,14 @@ fn difference(before: Counts, after: Counts) -> Result<Counts> {
     Ok(delta)
 }
 
-struct Phase {
-    counts: Option<Counts>,
-    elapsed: Duration,
+pub(super) struct Phase {
+    pub(super) counts: Option<Counts>,
+    pub(super) elapsed: Duration,
     resources: Value,
 }
 
 impl Phase {
-    fn report(&self, actions: usize) -> Value {
+    pub(super) fn report(&self, actions: usize) -> Value {
         let mut report = json!({
             "completed": actions,
             "elapsed_ns": self.elapsed.as_nanos() as u64,
@@ -162,7 +162,7 @@ impl Phase {
     }
 }
 
-fn totals(counts: Counts) -> [u64; 2] {
+pub(super) fn totals(counts: Counts) -> [u64; 2] {
     counts
         .into_iter()
         .fold([0, 0], |[up, down], (_, transmit, receive)| {
@@ -170,7 +170,7 @@ fn totals(counts: Counts) -> [u64; 2] {
         })
 }
 
-async fn measure(
+pub(super) async fn measure(
     relays: Option<&[Relay; 3]>,
     pids: [u32; 4],
     isolated_loopback: bool,
@@ -348,7 +348,7 @@ async fn trial(
     Ok(())
 }
 
-fn lookup_matches(
+pub(super) fn lookup_matches(
     owner_tcp_bytes: u64,
     fixture: u64,
     completed: usize,

@@ -1,6 +1,6 @@
 use crate::Result;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs};
+use std::{collections::BTreeMap, fs, io::Read as _};
 
 pub const ROLES: [&str; 4] = ["router", "owner_0", "owner_1", "owner_2"];
 const IO: [&str; 7] = [
@@ -141,6 +141,40 @@ fn stat_fields(stat: &str) -> Option<([u64; 2], u64)> {
     Some((cpu, suffix.nth(6)?.parse().ok()?))
 }
 
+pub(super) fn clock_ticks() -> Result<u64> {
+    // Linux publishes the unit used by /proc/PID/stat as AT_CLKTCK.
+    const LIMIT: u64 = 8192;
+    let mut bytes = Vec::new();
+    fs::File::open("/proc/self/auxv")?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("Linux auxiliary vector exceeds capture bound".into());
+    }
+    parse_clock_ticks(&bytes)
+}
+
+fn parse_clock_ticks(bytes: &[u8]) -> Result<u64> {
+    const WORD: usize = size_of::<usize>();
+    const AT_CLKTCK: usize = 17;
+    let (pairs, trailing) = bytes.as_chunks::<{ 2 * WORD }>();
+    if !trailing.is_empty() {
+        return Err("truncated Linux auxiliary vector".into());
+    }
+    let mut ticks = None;
+    for pair in pairs {
+        let tag = usize::from_ne_bytes(pair[..WORD].try_into()?);
+        let value = usize::from_ne_bytes(pair[WORD..].try_into()?);
+        if tag == 0 {
+            return ticks.ok_or_else(|| "missing Linux clock tick frequency".into());
+        }
+        if tag == AT_CLKTCK && (value == 0 || ticks.replace(value as u64).is_some()) {
+            return Err("invalid Linux clock tick frequency".into());
+        }
+    }
+    Err("missing end of Linux auxiliary vector".into())
+}
+
 pub fn loopback() -> Option<[u64; NET.len()]> {
     parse_loopback(&fs::read_to_string("/proc/net/dev").ok()?)
 }
@@ -165,6 +199,26 @@ fn parse_loopback(text: &str) -> Option<[u64; NET.len()]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kernel_tick_rate_requires_one_positive_native_width_entry_and_end() {
+        let bytes = |words: &[usize]| {
+            words
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(parse_clock_ticks(&bytes(&[17, 250, 0, 0])).unwrap(), 250);
+        for words in [
+            &[17, 0, 0, 0][..],
+            &[17, 250, 17, 250, 0, 0],
+            &[1, 100, 0, 0],
+            &[17, 250],
+            &[17],
+        ] {
+            assert!(parse_clock_ticks(&bytes(words)).is_err());
+        }
+    }
 
     #[test]
     fn stat_parser_handles_parentheses_in_comm() {

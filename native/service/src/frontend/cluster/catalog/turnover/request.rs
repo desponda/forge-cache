@@ -14,6 +14,7 @@ pub(super) struct Request<'a> {
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Operation<'a> {
     Enable,
+    Protect,
     Cancel,
     Retire,
     Mark(Vec<([u8; 32], u64, i64)>),
@@ -71,6 +72,7 @@ pub(super) fn parse(sweep: bool, args: &[String]) -> Result<Request<'_>> {
     }
     let op = match (verb, fields) {
         ("enable", []) => Operation::Enable,
+        ("protect", []) => Operation::Protect,
         ("cancel", []) => Operation::Cancel,
         ("retire", []) => Operation::Retire,
         ("mark", fields) => {
@@ -180,6 +182,7 @@ mod tests {
     fn parses_simple_turnover_verbs_and_rejects_unknown_or_wrong_arity() {
         for (verb, operation) in [
             ("enable", Operation::Enable),
+            ("protect", Operation::Protect),
             ("cancel", Operation::Cancel),
             ("retire", Operation::Retire),
         ] {
@@ -192,6 +195,28 @@ mod tests {
         }
         assert!(parse(false, &strings(&["unknown", "c", "1", "1"])).is_err());
         assert!(parse(false, &[]).is_err());
+    }
+
+    #[test]
+    fn protect_accepts_the_upper_bounds_without_a_grace_argument() {
+        let args = strings(&[
+            "protect",
+            "catalog",
+            "18446744073709551615",
+            "9223372036854775807",
+        ]);
+        let parsed = parse(false, &args).unwrap();
+        assert_eq!(
+            parsed,
+            Request {
+                file: "catalog",
+                generation: u64::MAX,
+                revision: i64::MAX,
+                op: Operation::Protect,
+            }
+        );
+        assert!(parse(false, &strings(&["protect", "", "2", "3"])).is_err());
+        assert!(parse(false, &strings(&["protect", "catalog", "2", "3", "0"])).is_err());
     }
 
     #[test]
@@ -227,11 +252,13 @@ mod tests {
 
     #[test]
     fn rejects_noncanonical_numbers_bad_hashes_and_oversize_items() {
-        for generation in ["0", "01", "+1", "18446744073709551616"] {
-            assert!(parse(false, &strings(&["enable", "c", generation, "1"])).is_err());
-        }
-        for revision in ["0", "01", "+1", "9223372036854775808"] {
-            assert!(parse(false, &strings(&["enable", "c", "1", revision])).is_err());
+        for verb in ["enable", "protect"] {
+            for generation in ["0", "01", "+1", "18446744073709551616"] {
+                assert!(parse(false, &strings(&[verb, "c", generation, "1"])).is_err());
+            }
+            for revision in ["0", "01", "+1", "9223372036854775808"] {
+                assert!(parse(false, &strings(&[verb, "c", "1", revision])).is_err());
+            }
         }
         for created in ["0", "01", "+1", "9223372036854775808"] {
             let args = strings(&["mark", "c", "1", "1", &hash('a'), "1", created]);

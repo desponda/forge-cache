@@ -8,6 +8,7 @@
 //! replacement count and one-byte rebuild flag before the nested records,
 //! followed by that many (u64 LE generation, u8 slot, old pin, new pin) entries.
 //! V3 wraps the unchanged canonical placement record with the turnover state.
+//! V4 uses the same payload and a distinct magic for protected withdrawal.
 //! Large catalogs use V1 and V2 with large-profile member seals.
 
 mod replacement;
@@ -63,7 +64,9 @@ impl Routes {
     }
 
     pub(super) fn decode(base: &Config, bytes: &[u8], listener: u16) -> io::Result<Self> {
-        if !base.members.large && bytes.starts_with(turnover::MAGIC) {
+        if !base.members.large
+            && (bytes.starts_with(turnover::MAGIC) || bytes.starts_with(turnover::PROTECTED_MAGIC))
+        {
             return Self::decode_turnover(base, bytes, listener);
         }
         Self::decode_legacy(base, bytes, listener)
