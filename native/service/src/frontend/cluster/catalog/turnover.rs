@@ -95,7 +95,7 @@ async fn change(catalog: &Catalog, epoch: &Epoch, keys: &[Candidate], retire: bo
         // A transport error can follow a committed withdrawal.
         if catalog
             .client
-            .turnover((&epoch.bytes, epoch.revision), bytes.clone(), keys, debit)
+            .turnover(epoch, bytes.clone(), keys, debit)
             .await?
         {
             return Ok(());
@@ -205,14 +205,30 @@ fn pause_after_absence(revision: i64) -> io::Result<()> {
 }
 
 pub(crate) async fn run(sweeping: bool, args: &[String]) -> Result<()> {
+    run_profile(sweeping, args, Role::Operator).await
+}
+
+pub(crate) async fn run_large(args: &[String]) -> Result<()> {
+    run_profile(false, args, Role::LargeTurnover).await
+}
+
+async fn run_profile(sweeping: bool, args: &[String], role: Role) -> Result<()> {
+    let large = role == Role::LargeTurnover;
     if !sweeping
         && let [verb, file, limit] = args
         && matches!(verb.as_str(), "candidates" | "plan")
     {
-        return inventory::candidates(file, limit, verb == "plan").await;
+        return inventory::candidates(file, limit, verb == "plan", large).await;
     }
-    let request = request::parse(sweeping, args)?;
-    let catalog = growth::open(request.file, Role::Operator).await?;
+    let request = if large {
+        request::parse_large(args)?
+    } else {
+        request::parse(sweeping, args)?
+    };
+    let catalog = growth::open(request.file, role).await?;
+    if large && !catalog.large() {
+        return Err("large receipt turnover requires a shared large catalog".into());
+    }
     let (snapshot, _) = catalog.repair_snapshot().await?;
     let epoch = &snapshot.epoch;
     if !catalog.base.two_copy
@@ -222,6 +238,9 @@ pub(crate) async fn run(sweeping: bool, args: &[String]) -> Result<()> {
         || request.revision != epoch.revision
     {
         return Err("expected the current active two-ack generation and CONFIG revision".into());
+    }
+    if large && !epoch.routes.protected_turnover() && !matches!(&request.op, Operation::Protect) {
+        return Err("large receipt turnover requires protection before changing a mark".into());
     }
     let result = match request.op {
         Operation::Enable => {
@@ -247,7 +266,7 @@ pub(crate) async fn run(sweeping: bool, args: &[String]) -> Result<()> {
             format!("marked={}", keys.len())
         }
         Operation::Retire => {
-            let count = if epoch.routes.protected_turnover() {
+            let count = if large || epoch.routes.protected_turnover() {
                 // Construct the monotonic timer only after confirming the mark.
                 retire_after(&catalog, epoch, async {
                     tokio::time::sleep(Duration::from_secs(RETIREMENT_GRACE_SECONDS)).await;

@@ -13,6 +13,7 @@ mod group_fences;
 mod group_handoff;
 mod group_quota;
 mod large_actions;
+mod large_grace;
 mod large_proof_race;
 mod pressure_count;
 mod pressure_fences;
@@ -1036,7 +1037,8 @@ async fn compare_conflict_preserves_the_winner_and_replans_only_missing_objects(
             .catalog
             .missing(&[(FIRST.0, FIRST.1 + 1)])
             .await
-            .unwrap(),
+            .unwrap()
+            .missing,
         HashSet::from([(FIRST.0, FIRST.1 + 1)])
     );
     fixture
@@ -1304,7 +1306,11 @@ async fn preflight_prices_the_whole_request_across_publication_and_snapshot_boun
         let baseline = [OBJECT_LIMIT - room as u64, 0, 0];
         let fixture = Fixture::start(baseline).await;
         let items = distinct_fixtures(room + 1);
-        fixture.catalog.preflight(&items[..room]).await.unwrap();
+        fixture
+            .catalog
+            .preflight(&items[..room])
+            .await
+            .unwrap();
         let failure = fixture.catalog.preflight(&items).await.unwrap_err();
         assert_eq!(failure.code(), Code::ResourceExhausted);
 

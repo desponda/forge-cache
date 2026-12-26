@@ -209,7 +209,7 @@ async fn marked_receipt_refuses_its_whole_batch_without_blocking_a_later_batch()
         catalog
             .client
             .turnover(
-                (&enabled.bytes, enabled.revision),
+                &enabled,
                 marked.encode(&catalog.base).unwrap(),
                 &cohort,
                 None,

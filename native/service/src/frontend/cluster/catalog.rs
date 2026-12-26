@@ -14,7 +14,7 @@ mod operations;
 mod pressure;
 pub(crate) use pressure::run as quorum_action_pressure;
 mod turnover;
-pub(crate) use turnover::run as quorum_turnover;
+pub(crate) use turnover::{run as quorum_turnover, run_large as quorum_large_turnover};
 mod reclaim;
 pub(crate) use reclaim::reclaim as quorum_reclaim;
 #[cfg(target_os = "linux")]
@@ -197,6 +197,7 @@ enum Role {
     Inspect,
     Operator,
     ActionPressure,
+    LargeTurnover,
 }
 
 struct Policy {
