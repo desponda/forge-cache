@@ -192,17 +192,24 @@ fn closed(port: u16) {
 
 fn check_closed(port: u16, mut connect: impl FnMut(Duration) -> io::Result<TcpStream>) {
     let deadline = Instant::now() + RPC;
+    let remaining_budget = || {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "port {port}: closure probe deadline");
+        remaining
+    };
     let result = match connect(RPC) {
         Ok(stream) if stream.local_addr().unwrap() == stream.peer_addr().unwrap() => {
             // Linux may pick the just-freed destination as the ephemeral source
             // and connect to itself. Keep that tuple occupied while requiring a
             // real refusal within the original probe budget.
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), "port {port}: closure probe deadline");
-            let result = connect(remaining);
+            let result = connect(remaining_budget());
             drop(stream);
             result
         }
+        // A reset racing owner teardown proves neither closure nor a live
+        // listener. Demand a refusal on one fresh connection, with no new
+        // deadline. Any success or second reset still fails the check.
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => connect(remaining_budget()),
         result => result,
     };
     match result {
@@ -217,6 +224,32 @@ fn check_closed(port: u16, mut connect: impl FnMut(Duration) -> io::Result<TcpSt
             "port {port}: {error}"
         ),
     }
+}
+
+#[test]
+fn reset_during_shutdown_still_requires_a_real_refusal() {
+    let mut attempts = 0;
+    check_closed(8123, |budget| {
+        attempts += 1;
+        assert!(budget <= RPC);
+        Err(match attempts {
+            1 => io::ErrorKind::ConnectionReset.into(),
+            2 => io::ErrorKind::ConnectionRefused.into(),
+            _ => panic!("unexpected additional probe"),
+        })
+    });
+    assert_eq!(attempts, 2);
+}
+
+#[test]
+#[should_panic(expected = "port 8123:")]
+fn repeated_resets_are_not_proof_of_closure() {
+    let mut attempts = 0;
+    check_closed(8123, |_| {
+        attempts += 1;
+        assert!(attempts <= 2, "unexpected additional probe");
+        Err(io::ErrorKind::ConnectionReset.into())
+    });
 }
 
 #[tokio::test]
