@@ -76,9 +76,22 @@ impl VerifiedUpload {
 }
 
 // These are actual attempts, not the omissions produced by the generic
-// mirror scheduler. Hard errors always win over disconnections.
+// mirror scheduler. Hard errors always win over possible omissions.
 type SealedReplies = [Option<Result<replay_upload::PeerAck, Status>>; 3];
 type UploadReceipt = ([u8; 32], u64);
+
+// Replay wraps peer errors so the other two proofs can finish. Observe
+// these deadlines separately without skipping future sealed attempts.
+fn sealed_deadlines(replies: &SealedReplies) -> impl Iterator<Item = usize> + '_ {
+    replies
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, reply)| match reply {
+            Some(Ok(replay_upload::PeerAck::Silent)) => Some(slot),
+            Some(Err(error)) if error.code() == Code::DeadlineExceeded => Some(slot),
+            _ => None,
+        })
+}
 
 fn sealed_omission(replies: SealedReplies, tolerate_one: bool) -> Result<bool, Status> {
     let mut omitted = 0;
@@ -90,10 +103,16 @@ fn sealed_omission(replies: SealedReplies, tolerate_one: bool) -> Result<bool, S
                 omitted += 1;
                 first.get_or_insert(error);
             }
+            replay_upload::PeerAck::Silent => {
+                omitted += 1;
+                if first.is_none() {
+                    first = Some(Status::deadline_exceeded("owner timed out"));
+                }
+            }
         }
     }
     if omitted > usize::from(tolerate_one) {
-        return Err(first.expect("omitted peers supplied a disconnect"));
+        return Err(first.expect("omitted peers supplied a failure"));
     }
     Ok(omitted == 1)
 }
@@ -487,25 +506,34 @@ impl Cluster {
         spool: Arc<SpoolFile>,
         transfer: Arc<OwnedSemaphorePermit>,
         until: Instant,
+        allow_silence: bool,
     ) -> Result<SealedReplies, Status> {
         let size = spool.len();
         let wave_end = wave_deadline(until)?;
         // Reuse the body budget without cooldown omissions. Each call must
-        // prove an exact commit or report its own typed disconnection.
+        // prove an exact commit or report an eligible omission.
         let mut wave = self.clone();
         wave.tolerate_one = false;
-        wave.mirror_wave(group, WaveKind::Upload, async move |channel| {
-            let deadline = sealed_peer_deadline(Instant::now(), wave_end, size);
-            Ok(replay_upload::send_degraded(
-                channel,
-                &name,
-                spool.clone(),
-                transfer.clone(),
-                deadline,
-            )
-            .await)
-        })
-        .await
+        let replies = wave
+            .mirror_wave(group, WaveKind::Upload, async move |channel| {
+                let deadline = sealed_peer_deadline(Instant::now(), wave_end, size);
+                Ok(replay_upload::send_degraded(
+                    channel,
+                    &name,
+                    spool.clone(),
+                    transfer.clone(),
+                    deadline,
+                    allow_silence,
+                )
+                .await)
+            })
+            .await?;
+        if let Some(metrics) = self.mirror_metrics(group) {
+            for slot in sealed_deadlines(&replies) {
+                metrics.peers[slot].deadline_failures.add(1);
+            }
+        }
+        Ok(replies)
     }
 
     fn check_shared_sealed_view(&self, revision: i64) -> Result<(), Status> {
@@ -561,7 +589,7 @@ impl Cluster {
         let expired = || Status::deadline_exceeded("sealed quorum upload deadline exhausted");
         tokio::time::timeout_at(until, async {
             catalog.preflight(&[receipt]).await?;
-            let (view, revision) = self.routed()?;
+            let (view, revision, rebuilding) = self.routed_state()?;
             let route = view.as_ref();
             route.check_shared_sealed_view(revision)?;
             let pins = route.shared_sealed_pins()?;
@@ -606,6 +634,7 @@ impl Cluster {
                                 spool,
                                 transfer,
                                 end,
+                                !rebuilding && matches!(admission, SharedSealedRoute::Active),
                             )
                             .await
                     }
@@ -673,7 +702,7 @@ impl Cluster {
                 if self.tolerate_one {
                     let size = spool.len();
                     let replies = self
-                        .sealed_attempts(group, name, spool, transfer, until)
+                        .sealed_attempts(group, name, spool, transfer, until, false)
                         .await?;
                     let degraded = finish_sealed_wave(replies, (key, size), until, async |item| {
                         self.record(vec![item]).await

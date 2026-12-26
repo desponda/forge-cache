@@ -156,6 +156,35 @@ open its bootstrap with a standard-profile or older binary.
 - One machine is one failure domain. This is a lab profile, not production
   qualification.
 
+## Sealed uploads with a delayed owner
+
+This policy applies only to immutable ByteStream CAS writes replayed from
+sealed scratch on the active shared-large two-ack route. Buffered writes,
+prepared placements, member replacement and action publication retain
+their existing policies.
+
+The peer budget is five seconds through 16 MiB and eight seconds for
+larger files. The remaining request budget can shorten it. Each sealed
+upload still attempts every member, so a silent member can cost that
+wait repeatedly. The per-owner `deadline_failures` counter includes
+these timeouts even on a successful two-copy write. An omission requires request DATA handed to
+the local HTTP/2 transport, no response delivered to the upload task by
+that cutoff, and replay stopped between successful scratch reads. The
+owner's outcome remains unknown. Even a complete reply may still be
+buffered below the router's decoder when the timer expires. An observed
+hard refusal or an incomplete reply after observable response headers
+prevents publication through this exception.
+
+Success still requires two exact pinned acknowledgements and an atomic
+catalog receipt with a repair obligation under the admitted placement.
+A second omission prevents publication. Restore the original pinned
+owner on its original volume using strict reopen and check repair debt
+with the [status and health commands](#strict-restart-and-rollback).
+Repair clears the exact ticket only after freshly verifying the bytes on
+all three pinned owners. A late reply alone cannot clear it. Use the
+[acceptance checks](VERIFICATION.md#check-a-silent-owner-during-sealed-upload)
+to exercise the cutoff and verify the two surviving copies during repair.
+
 ## Online append
 
 Use the [large quorum append procedure](QUORUM_GROWTH.md#large-quorum-append)
