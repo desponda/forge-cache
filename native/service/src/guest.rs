@@ -38,12 +38,25 @@ pub fn accepts(local: SocketAddr, peer: SocketAddr) -> bool {
     })
 }
 
-static ROUTER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+// The explicitly selected guest profile must match the durable bootstrap.
+// None keeps the ordinary loopback path even in a guest-lab build.
+static ROUTER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 const VOTERS: [u16; 3] = [19201, 19202, 19203];
 
 pub fn validate_catalog(endpoints: [u16; 3], groups: &[[u16; 3]]) -> Result<(), &'static str> {
     if ROUTER.get().is_some() && (endpoints != VOTERS || groups != &PORTS[..1]) {
         return Err("expected one guest owner triple and three fixed guest voters");
+    }
+    Ok(())
+}
+
+pub fn validate_catalog_profile(large: bool) -> Result<(), &'static str> {
+    if ROUTER.get().is_some_and(|&expected| expected != large) {
+        return Err(if large {
+            "large guest catalog requires explicit --large"
+        } else {
+            "--large requires a dedicated large guest catalog"
+        });
     }
     Ok(())
 }
@@ -65,15 +78,16 @@ pub fn router_active() -> bool {
     ROUTER.get().is_some()
 }
 
-pub fn router() {
-    ROUTER.set(()).expect("one command per process");
+pub fn router(large: bool) {
+    ROUTER.set(large).expect("one command per process");
 }
 
 pub fn validate(groups: &[[u16; 3]]) -> Result<(), &'static str> {
-    if ROUTER.get().is_none() {
-        return Ok(());
+    match ROUTER.get() {
+        None => Ok(()),
+        Some(true) if groups.len() > 2 => Err("large guest layout supports only two owner triples"),
+        Some(_) => validate_links(groups),
     }
-    validate_links(groups)
 }
 
 fn validate_links(groups: &[[u16; 3]]) -> Result<(), &'static str> {

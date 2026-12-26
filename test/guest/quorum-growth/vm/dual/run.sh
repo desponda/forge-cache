@@ -14,11 +14,34 @@ set -o noclobber
 check() {
     (cd "$root" && shasum -a 256 -c inputs.sha256 --quiet && shasum -a 256 -c phase-inputs.sha256 --quiet)
 }
+check
+launch_verb=launch
+if [[ -e "$root/inputs/profile" || -L "$root/inputs/profile" ]]; then
+    [[ -f "$root/inputs/profile" && ! -L "$root/inputs/profile" ]] &&
+        printf '%s\n' shared-large-append-v1 | cmp -s - "$root/inputs/profile" || exit 2
+    launch_verb=launch-large
+    available=$(df -Pk "$root" | awk 'NR==2 {print $4}')
+    if [[ "$available" != <-> || "$available" -lt 3670016 ]]; then
+        print -u2 -- 'reserve 3.5 GiB of physical scratch for shared-large'
+        exit 2
+    fi
+fi
 for phase in fresh reopen; do
     check
     dir="$root/$phase"
+    if [[ "$launch_verb" == launch-large ]]; then
+        [[ -f "$dir/bin/profile" && ! -L "$dir/bin/profile" ]] &&
+            cmp -s "$root/inputs/profile" "$dir/bin/profile" || exit 2
+        available=$(df -Pk "$root" | awk 'NR==2 {print $4}')
+        if [[ "$available" != <-> || "$available" -lt 1048576 ]]; then
+            print -u2 -- 'reserve 1 GiB of physical scratch before either shared-large boot'
+            exit 2
+        fi
+    elif [[ -e "$dir/bin/profile" || -L "$dir/bin/profile" ]]; then
+        exit 2
+    fi
     [[ ! -e "$dir/host.log" && ! -L "$dir/host.log" && ! -e "$dir/host.running" && ! -L "$dir/host.running" ]] || exit 2
-    if /usr/bin/timeout -k 5 325 "$root/dual-host" launch "$root" "$phase" >"$dir/host.running" 2>"$dir/host.err"; then
+    if /usr/bin/timeout -k 5 325 "$root/dual-host" "$launch_verb" "$root" "$phase" >"$dir/host.running" 2>"$dir/host.err"; then
         mv -n -- "$dir/host.running" "$dir/host.log"
         [[ ! -e "$dir/host.running" ]] || exit 1
     else

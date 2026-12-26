@@ -411,6 +411,33 @@ checks the still-active router remains usable. These tests exercise one-host
 loopback voters and owners. They do not establish behavior across independent
 hosts or sustained capacity and throughput.
 
+### Expand a large team across guest disks
+
+Follow the [twelve-guest large trial](../test/guest/quorum-growth/vm/dual/large/README.md).
+Use the opt-in guest build for the fixed topology. This trial starts two
+pool guests, one control guest, three voters and six owners. It writes
+during prepare, activates the new triple and shuts the entire lab down
+before strict reopen. Require all 12 direct reads in each phase, the same
+committed CONFIG and revision on reboot, four objects and zero repairs.
+The negative fixtures exercise the launcher, staged executables, output
+capture and transcripts. Run them from the checkout root.
+
+```sh
+(
+  set -e
+  cd test/guest/quorum-growth/vm/dual
+  bash tests/large-launch.sh
+  bash tests/large-transcripts.sh
+  bash tests/pool-capture.sh
+  bash tests/stage-tools.sh
+)
+```
+
+An ARM64 trial verified 100,664,178 bytes directly on assigned owners in
+each phase at committed revision 10. The disks were virtual volumes on
+one machine. This test covers a clean restart. Use distinct trials for
+missing disks, interrupted requests and independent hardware.
+
 ### Recover a large owner volume
 
 Run [the real-voter replacement checks](QUORUM_REPLACE.md#exercise-original-and-appended-slots)

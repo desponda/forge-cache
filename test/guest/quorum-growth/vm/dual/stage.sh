@@ -6,7 +6,9 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 vm=$here/..
 growth=$vm/..
 fail() { echo "dual stage: $*" >&2; exit 1; }
-[ "$#" = 6 ] || fail 'usage: stage.sh NEW_TRIAL STOCK_DIR BOOT_DIR ETCD_DIR IMAGE_TEMPLATES TOOL_DIR'
+profile=
+if [ "${1:-}" = --large ]; then profile=shared-large-append-v1; shift; fi
+[ "$#" = 6 ] || fail 'usage: stage.sh [--large] NEW_TRIAL STOCK_DIR BOOT_DIR ETCD_DIR IMAGE_TEMPLATES TOOL_DIR'
 state=$1 stock=$2 boot=$3 etcd=$4 templates=$5 tools=$6
 [ ! -e "$state" ] && [ ! -L "$state" ] || fail 'trial already exists'
 bytes() { stat -f '%z' "$1"; }
@@ -43,6 +45,9 @@ codesign --verify --strict "$tools/dual-host"
 parent=$(cd -- "$(dirname -- "$state")" && pwd -P)
 available=$(df -Pk "$parent" | awk 'NR==2 {print $4}')
 [[ "$available" =~ ^[0-9]+$ && "$available" -ge 1171875 ]] || fail 'reserve 1.2 GB of physical scratch'
+if [ -n "$profile" ]; then
+    [ "$available" -ge 3670016 ] || fail 'reserve 3.5 GiB of physical scratch for shared-large'
+fi
 images=()
 uuid_list=
 for slot in {1..12}; do
@@ -93,6 +98,13 @@ for tool in forge-service etcd etcdctl; do
     [ "$(grep -Fc "\$DUAL_TOOLS_DIR/$tool\"" "$state/inputs/$script.sh")" -eq 2 ] ||
         fail "could not redirect $script executable $tool"
 done
+if [ -n "$profile" ]; then
+    printf '%s\n' "$profile" >"$state/inputs/profile"
+    chmod 0444 "$state/inputs/profile"
+    install -m 0444 "$here/large/control-large.sh" "$here/large/spool.sh" "$state/inputs/"
+    sh "$here/large/owner-profile.sh" "$state/inputs/owner.sh" >"$state/inputs/owner.large"
+    mv -- "$state/inputs/owner.large" "$state/inputs/owner.sh"
+fi
 chmod 0444 "$state/inputs/"{owner,voter}.sh
 for tool in forge-service quorum-growth-probe etcd etcdctl client relay; do
     path=$state/inputs/$tool
@@ -110,7 +122,7 @@ done
 for phase in fresh reopen; do
     for item in "$state/inputs/"*; do ln -- "$item" "$state/$phase/bin/"; done
     printf '%s\n' "$phase" >"$state/$phase/bin/settings"
-    : >"$state/$phase/bin/outage-mode"
+    if [ -z "$profile" ]; then : >"$state/$phase/bin/outage-mode"; fi
 done
 (
     cd "$state"

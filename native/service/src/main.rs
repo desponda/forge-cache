@@ -25,6 +25,9 @@ mod flights;
 mod frontend;
 #[cfg(feature = "guest-lab")]
 mod guest;
+#[cfg(all(feature = "guest-lab", target_os = "linux"))]
+#[path = "guest/large.rs"]
+mod guest_large;
 mod incoming;
 mod inventory;
 #[cfg(target_os = "linux")]
@@ -603,6 +606,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if std::env::var_os("FORGE_CLUSTER_SPOOL_DIR").is_some() {
         let accepts_spool = match args.as_slice() {
+            #[cfg(all(feature = "guest-lab", target_os = "linux"))]
+            [_, cmd, flag, ..] if flag == "--large" && guest_large::coordinator_spool(cmd) => true,
             [_, cmd, _, _, _, ..] if cmd == "cluster" => true,
             [_, cmd, _, _] if matches!(cmd.as_str(), "quorum-router" | "quorum-pool") => true,
             [_, cmd, _, _, _, _] if cmd == "quorum-grow" => true,
@@ -671,8 +676,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "guest-lab")]
     let args = {
         let mut args = args;
-        if let Some(verb) = args.get_mut(1)
-            && matches!(
+        if args.get(1).is_some_and(|verb| {
+            matches!(
                 verb.as_str(),
                 "guest-quorum-status"
                     | "guest-quorum-health"
@@ -681,18 +686,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     | "guest-quorum-abort"
                     | "guest-quorum-resume"
             )
-        {
-            // The operator parser is shared. Its guest path accepts only
-            // the fixed base voters, owner links and consecutive additions.
-            guest::router();
-            *verb = verb["guest-".len()..].to_owned();
+        }) {
+            // Use the same mutation parser and catalog fences as loopback.
+            if args.get(2).is_some_and(|flag| flag == "--large") {
+                #[cfg(not(target_os = "linux"))]
+                return Err("the large guest lab requires Linux".into());
+                #[cfg(target_os = "linux")]
+                {
+                    guest_large::large_catalog(&args[1], &args[3..])?;
+                    args.remove(2);
+                }
+            } else {
+                if args[2..].iter().any(|arg| arg == "--large") {
+                    return Err("invalid guest command".into());
+                }
+                guest::router(false);
+            }
+            args[1].drain(.."guest-".len());
         }
         args
     };
     #[cfg(feature = "guest-lab")]
     match args.as_slice() {
+        #[cfg(target_os = "linux")]
+        [_, cmd, flag, file] if cmd == "guest-quorum-init" && flag == "--large" => {
+            guest_large::large_catalog(cmd, &args[3..])?;
+            return frontend::cluster::quorum_init(
+                file,
+                "19201,19202,19203",
+                &guest::layout(&[])?,
+                true,
+            )
+            .await;
+        }
+        #[cfg(target_os = "linux")]
+        [_, cmd, flag, dir, port] if cmd == "guest-owner" && flag == "--large" => {
+            guest_large::large_owner(dir, port)?;
+            return serve_owner_profile(dir, port, true, true, None).await;
+        }
+        // The explicit large forms above own this selector. In particular,
+        // a missing argument must not reinterpret it as a standard store path.
+        [_, cmd, rest @ ..]
+            if cmd.starts_with("guest-") && rest.iter().any(|arg| arg == "--large") =>
+        {
+            return Err("invalid guest command".into());
+        }
         [_, cmd, file] if cmd == "guest-quorum-init" => {
-            guest::router();
+            guest::router(false);
             return frontend::cluster::quorum_init(
                 file,
                 "19201,19202,19203",
@@ -702,12 +742,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await;
         }
         [_, cmd, file, port] if cmd == "guest-quorum-router" => {
-            guest::router();
+            guest::router(false);
             return frontend::cluster::quorum_router(file, port.parse()?).await;
         }
         #[cfg(target_os = "linux")]
         [_, cmd, file, port] if cmd == "guest-quorum-pool" && port == "19000" => {
-            guest::router();
+            guest::router(false);
             return match frontend::cluster::quorum_pool(file, port).await {
                 Ok(()) => Ok(()),
                 Err(error) => frontend::cluster::quorum_pool_fail(error),
@@ -717,19 +757,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         [_, cmd, parent, file, port, inode, pin]
             if cmd == "guest-quorum-pool-worker" && port == "19000" =>
         {
-            guest::router();
+            guest::router(false);
             return frontend::cluster::quorum_pool_worker(parent, file, port, inode, pin).await;
         }
         [_, cmd, dir, port] if cmd == "guest-owner" => {
             return serve_owner(dir, port, true, None).await;
         }
         [_, cmd, dir] if cmd == "guest-health" => {
-            guest::router();
+            guest::router(false);
             return frontend::cluster::health(dir).await;
         }
         [_, cmd, dir, count @ ..] if cmd == "guest-router" => {
             let groups = guest::layout(count)?;
-            guest::router();
+            guest::router(false);
             return frontend::cluster::run(dir, 19000, &groups).await;
         }
         [_, cmd, ..] if cmd.starts_with("guest-") => return Err("invalid guest command".into()),
@@ -1130,6 +1170,16 @@ async fn serve_owner(
     guest_owner: bool,
     replacement: Option<([u8; 32], [std::fs::File; 2])>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    serve_owner_profile(dir, port, guest_owner, false, replacement).await
+}
+
+async fn serve_owner_profile(
+    dir: &str,
+    port: &str,
+    guest_owner: bool,
+    large_guest: bool,
+    replacement: Option<([u8; 32], [std::fs::File; 2])>,
+) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "guest-lab"))]
     debug_assert!(!guest_owner);
     use startup::Phase;
@@ -1196,11 +1246,21 @@ async fn serve_owner(
     if large_inventory && !std::env::var_os("FORGE_LARGE_BLOBS").is_some_and(|value| value == "1") {
         return Err("FORGE_LARGE_INVENTORY=1 requires FORGE_LARGE_BLOBS=1".into());
     }
+    // Refuse the wrong guest slot before touching its persistent owner
+    // volume. A bound socket is not advertised until the store is ready.
+    let large_guest_listener = if large_guest {
+        let started = startup.point();
+        let listener = TcpListener::bind((bind, port)).await?;
+        startup.finish(Phase::GrpcBind, started);
+        Some(listener)
+    } else {
+        None
+    };
     let staging = match std::env::var_os("FORGE_LARGE_BLOBS").as_deref() {
         None => None,
         Some(v) if v == "0" => None,
         Some(v) if v == "1" => {
-            if guest_owner || policy.is_some() || track || prefill {
+            if (guest_owner && !large_guest) || policy.is_some() || track || prefill {
                 return Err("FORGE_LARGE_BLOBS requires a dedicated standard owner".into());
             }
             Some(bytestream::Budget::open_with_floor(
@@ -1271,9 +1331,14 @@ async fn serve_owner(
     if shutdown.requested().await {
         return Ok(());
     }
-    let grpc_bind = startup.point();
-    let listener = TcpListener::bind((bind, port)).await?;
-    startup.finish(Phase::GrpcBind, grpc_bind);
+    let listener = if let Some(listener) = large_guest_listener {
+        listener
+    } else {
+        let grpc_bind = startup.point();
+        let listener = TcpListener::bind((bind, port)).await?;
+        startup.finish(Phase::GrpcBind, grpc_bind);
+        listener
+    };
     let retention = match &store {
         Backend::Standard(_) => None,
         Backend::Retaining(db, _) => Some(db.monitor()),
