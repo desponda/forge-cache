@@ -1,5 +1,16 @@
 # Architecture
 
+A [team deployment](TEAM_CACHE.md) gives the client one loopback address.
+[Decision 0023](decisions/0023-team-endpoint.md) covers the listener and
+metadata admission limits.
+A supervisor binds the socket once. Two independent router processes
+accept connections directly on it. Each checks the original bootstrap
+identity, reads the shared placement and owns a separate bounded RAM cache.
+A worker restart loses its own connections and cached bytes. The other
+worker can accept new connections while a replacement starts. The
+[pool](QUORUM_POOL.md) does not retry ambiguous writes. A supervisor or
+host failure still requires separate recovery.
+
 The [shared catalog](QUORUM.md) coordinates independent routers.
 Routers share CAS publication receipts, encoded action results and accounting
 in a dedicated three-voter etcd cluster. Owners still hold the bytes. New

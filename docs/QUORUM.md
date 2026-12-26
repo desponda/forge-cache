@@ -7,6 +7,11 @@ This opt-in profile tests router and metadata recovery and online placement
 appends in an isolated Linux lab. The normal build connects to loopback services only. Do not
 expose the experimental catalog or issue writes directly to its members.
 
+For a persistent local installation, follow the [team service kit](TEAM_CACHE.md).
+The kit configures [a supervised pair of routers](QUORUM_POOL.md) and
+bounded RAM per worker. Use the manual instructions below for separately
+managed routers.
+
 ## Choose one authority
 
 | Requirement | Shared catalog | Local action store |
@@ -22,8 +27,9 @@ These profiles have separate catalogs. Keep their storage and configuration
 separate and choose one authority for the lifetime of a layout. Use
 `quorum-*` with the shared catalog and `grow-live` with the local action
 store. The latter uses its own placement, repair debt and recovery
-procedures. Clients using a single router address still need their own
-failover procedure.
+procedures. A client using a single unsupervised router needs a failover
+procedure. A pooled endpoint survives an individual worker restart on the
+same host. Existing connections to that worker must reconnect.
 
 ## Start a disposable cluster
 
@@ -100,8 +106,8 @@ The [endpoint drills](../native/service/examples/quorum-drill/ENDPOINT.md)
 test one stable client address across a router replacement. The client
 opens a new TCP connection to the same address. An interrupted read must
 return a terminal error and restart from byte zero. The test relay runs
-only in the disposable fixture. Plan and qualify endpoint failover
-separately for each deployment.
+only in the disposable fixture. The [pool recovery checks](VERIFICATION.md#shared-endpoint-and-storage-recovery)
+use the actual listener. Qualify host failover separately.
 
 ## Publication and limits
 

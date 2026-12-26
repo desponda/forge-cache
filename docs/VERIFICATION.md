@@ -1,5 +1,56 @@
 # Verification and benchmark protocol
 
+## Persistent team service
+
+The [Linux team service](TEAM_CACHE.md) uses three voters, two router workers,
+one shared listener, one or two triples of standard storage owners and a
+two-acknowledgement catalog. Run the [Bazel rehearsal](TEAM_ACCEPTANCE.md)
+in a disposable environment. Also run the following from a Linux checkout
+with the locked dependencies cached. The final drill requires absolute paths
+in `FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` to etcd and etcdctl 3.7.5.
+
+```sh
+bash deploy/team/test-kit.sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test quorum_pool --test quorum_capacity --test quorum_burst
+cargo test --locked --offline --manifest-path native/service/Cargo.toml \
+  --test quorum_pool -- --ignored --exact \
+  quorum_pool_rolling_loss_preserves_the_listener_and_exact_receipts
+```
+
+### Shared endpoint and storage recovery
+
+In an ARM64 Linux guest with persistent ext4 storage, three etcd 3.7.5
+voters and a real Bazel 7.6.1 client, a cold build at `5ad41e55` completed
+locally at three jobs but reported failed uploads. A second run recorded
+six metadata admission refusals and committed only two actions. Reducing
+the workload to one job let all six publish. That control did not qualify
+the three-job workload.
+
+With the [bounded transaction queue](QUORUM.md#publication-and-limits)
+at `73276f3d`, two three-job trials completed the following checks. Each ran
+the kit's role commands as an unprivileged user. Each build used a fresh
+output base. Every hit-only build disabled uploads and the verifier compared
+the six output files to the expected bytes. The harness treated any cache
+upload or fallback warning as a failure even when the build succeeded.
+
+| Step | Expected and observed in both runs |
+| --- | --- |
+| Cold, then warm | Six local executions, then six remote hits. |
+| Kill one pool worker between builds | A replacement started. The next build used the same endpoint and had six hits. |
+| Stop one owner | Six hits. The second trial also stopped one voter until after the degraded edit. Capacity showed an incomplete sample. |
+| Edit one input, then replay | Four hits and two local executions. The comparison identified the changed input. The next build had six hits. |
+| Return the original storage | Four catalog repair tickets drained to zero. |
+| Prepare another triple, then activate it | Six hits while prepared and six after activation. The two runs moved eight and nine objects respectively out of 22. |
+| Stop and reopen all services | Six hits at the original address. The catalog reported generation 2, 22 receipts, eight actions and no pending repairs. |
+
+This covers worker loss between builds. It does not establish uninterrupted
+RPCs, an edit overlapping the copy loop, a supervisor or host failure, or
+device-level performance. The two guest runs invoked the role commands
+directly. The separate systemd unit checks cover unit syntax and stop
+budgets. They do not exercise an installed user manager. Consult the
+[production gates](PRODUCTION.md#evidence-required-before-release) before rollout.
+
 ## Shared metadata
 
 Run the [owner identity and placement checks](QUORUM_HEALTH.md) and the
@@ -333,6 +384,10 @@ stops before starting a build. Termination covers processes in that job.
 A forced launcher exit can leave its disposable scratch directory.
 
 ## Node reference baseline
+
+On Windows with Node 24.24.0 the seeded replay inserted an 8 MiB blob and a version prefixed with one byte. The second version added 141,529 bytes. The two manifests referenced 100 distinct chunks totaling 8,530,137 bytes for 16,777,217 logical bytes. A repeated upload left the revision at two. Database and WAL file contents matched before and after the read loop.
+
+This synthetic case exercises boundary recovery. It cannot establish NVMe endurance, representative build deduplication or competitive superiority. The [historical benchmark guide](BOUNDED.md) identifies the source revision for reproduction.
 
 Historical. The retired SQLite server and its original Bash and Node
 commands are available in the [reference checkout](BOUNDED.md). Its
