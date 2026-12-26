@@ -74,8 +74,10 @@ before treating availability as restored.
   properties inside a Tree and inline output or log bytes are unsupported.
 - An action allows up to 32 distinct Tree descriptors totaling 1 MiB,
   256 encoded directories per descriptor, 4,096 expanded tree entries
-  across its outputs, and up to 4,096 unique CAS dependencies totaling
-  64 MiB. The encoded action record is capped at 1 MiB.
+  across its outputs, and up to 4,096 unique CAS dependencies. The
+  standard dependency budget is 64 MiB. A [large local authority](LARGE_CLUSTER.md#publish-and-read-action-results)
+  permits 192 MiB total, 128 MiB per file and 64 MiB of distinct logs.
+  The encoded action record is capped at 1 MiB.
 
 The wire uses existing REAPI ActionCache, CAS and ByteStream messages.
 Existing file-only clients keep their usual behavior. The directory replay
