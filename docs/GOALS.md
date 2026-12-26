@@ -37,7 +37,10 @@ any unexpected local execution.
 The [persistent first build](FIRST_BUILD.md#cache-a-build-from-your-project)
 uses `forge-service explain` to compare cold, warm and strict-reopen Bazel logs.
 The [diagnosis tests](VERIFICATION.md#offline-bazel-execution-log-diagnosis)
-verify cache outcome counts and changed inputs. The [team service trial](VERIFICATION.md#shared-endpoint-and-storage-recovery)
+verify cache outcome counts and changed inputs. A [digest-selected report](CACHE_DIAGNOSIS.md#explain-a-known-output-digest)
+matches one output across two execution logs and omits paths and labels.
+It records the observed changes without inferring why a remote lookup missed.
+The [team service trial](VERIFICATION.md#shared-endpoint-and-storage-recovery)
 also exercised that workflow on a persistent catalog. A worker restart,
 simultaneous voter and owner outage, four repairs, expansion to six owners
 and a cold restart passed on one Linux host. A separate

@@ -1,127 +1,123 @@
-# Forge Cache
+# Kiln
+
+<a name="forge-cache"></a>
+<img align="right" width="144" src="docs/assets/kiln.svg" alt="">
 
 [![Verify and release](https://github.com/desponda/forge-cache/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/desponda/forge-cache/actions/workflows/verify.yml)
-[Quick start](#try-it-on-linux) · [Run a cache](#cache-your-own-project) · [Operations](docs/README.md) · [Architecture](docs/ARCHITECTURE.md) · [Contribute](CONTRIBUTING.md)
+[Quick start](#cache-your-own-project) · [Run the trial](#try-it-on-linux) · [Deployments](#choose-a-deployment) · [Operations](docs/README.md) · [Architecture](docs/ARCHITECTURE.md) · [Contribute](CONTRIBUTING.md)
 
-**A Rust remote build cache for Bazel on Linux.** Reuse build outputs,
-find out why a target rebuilt, and keep serving cached files while a
-storage process restarts.
+**Your team already built it.** Kiln is a remote cache for Bazel, written
+in Rust. Developers and CI can reuse the same build outputs. Serve hot
+files from RAM, keep copies on disk and trace a rebuild back to the inputs
+that changed.
 
-The difficult moment comes *after* a cache hit. Bazel has decided to skip
-an action. What happens if the storage process holding its output goes
-offline before Bazel downloads it? In a [real Bazel trial](docs/VERIFICATION.md#deferred-bazel-downloads),
-Forge served **all 16 delayed downloads** from the surviving copies with
-the router RAM cache disabled.
+Kiln lives in the `forge-cache` repository and uses the existing
+`forge-service` and `try-forge` commands.
 
 > [!NOTE]
-> **Pre-production.** Try Forge on a trusted, isolated Linux host.
-> The normal service listens on loopback. The [release roadmap](docs/ROADMAP.md)
-> tracks independent host loss, long-running storage pressure and performance.
-> A project license is pending. Vendored schemas retain their upstream terms.
-
-## Try it on Linux
-
-From a checkout with Rust 1.89 or newer, a C toolchain and standalone
-Bazel 7.6.1, run the disposable trial as an unprivileged user.
-
-```sh
-./try-forge
-```
-
-The trial uses a fresh Bazel output base for each build, so local
-outputs cannot explain the remote hits.
-
-| During the trial | What to look for |
-| --- | --- |
-| Build from scratch | Six actions run and populate the cache. |
-| Rebuild the same target | All six actions hit the remote cache. |
-| Stop one owner and edit an input | Four actions hit. Only the two affected actions rerun. |
-| Replace the volume, grow online and restart | Forge checks the build outputs and all 24 assigned copies. |
-
-To see the same idea with a real compiler, run
-[`./try-forge --rust-workspace`](docs/FIRST_BUILD.md#build-three-rust-tools).
-It compiles and tests three Rust utilities with one owner offline, changes
-one input, then checks the repaired copies after that owner returns.
+> **Pre-production.** Use a trusted, isolated Linux host. The default
+> listeners bind to loopback. A project license is pending. Vendored
+> schemas retain their upstream terms.
 
 ## Cache your own project
 
-Start a persistent cache in the foreground from the Forge checkout. Pick
-a **new** directory under an existing parent. This command builds the
-service with Cargo. It does not require Bazel on the cache host.
+From the checkout, use an unprivileged Linux account with Cargo,
+Rust 1.89 or newer and a native C toolchain. Pick a new cache directory
+under an existing parent. The first launch compiles the service with Cargo.
 
 ```sh
 ./try-forge --new-cache "$HOME/forge-cache-data"
 ```
 
-Wait for `127.0.0.1:19092 inventory=127.0.0.1:<port>`. In another terminal
-on the same host, run a build from your Bazel workspace.
+Wait for `127.0.0.1:19092 inventory=127.0.0.1:<port>`. Keep the launcher
+running, then [build one target from your Bazel workspace](docs/FIRST_BUILD.md#cache-a-build-from-your-project).
+The check uses Bazel 7.6.1, a fresh output base for each build and uploads
+disabled on the second. Check for remote hits with zero local executions
+in the build report, compare one output's bytes, then open the inventory
+link to confirm that digest is indexed.
+
+To keep using the cache, use the launcher's printed Bazel command with your
+target. It explicitly enables reads and uploads at `grpc://127.0.0.1:19092`.
+To restart, press Ctrl-C and wait for the launcher to exit. Reopen the same directory
+with `./try-forge --resume-cache "$HOME/forge-cache-data"` and
+[repeat the upload-disabled check](docs/FIRST_BUILD.md#reopen-and-check-a-remote-hit).
+
+## Try it on Linux
+
+Run the trial from the checkout with standalone Bazel 7.6.1 and the same
+native toolchain.
 
 ```sh
-bazel build --remote_cache=grpc://127.0.0.1:19092 //...
+./try-forge
 ```
 
-Open `http://127.0.0.1:<port>/` with the announced inventory port to see
-storage capacity, replica placement and which blobs are in RAM. Press
-**Ctrl-C** in the first terminal to stop. Reopen the same stores from the Forge checkout.
+The [disposable trial](docs/VERIFICATION.md#combined-bazel-recovery-trial)
+checks six remote hits and zero local executions on the warm build. After
+an edit with one owner stopped, four actions hit and two rerun. The final
+check verifies the build and all 24 assigned copies after replacement,
+expansion and strict reopen on one Linux host. For a compiler workload,
+run [`./try-forge --rust-workspace`](docs/FIRST_BUILD.md#build-three-rust-tools).
 
-```sh
-./try-forge --resume-cache "$HOME/forge-cache-data"
-```
+## Why use Kiln?
 
-Resume refuses an empty or incomplete installation. The launcher uses
-three local storage processes, two acknowledgements per write and a
-32 MiB router cache that admits verified blobs on the second read.
-[Check a real remote hit after restart](docs/FIRST_BUILD.md#use-a-persistent-cache).
+<a name="why-use-forge"></a>
 
-## Why use Forge?
-
-| When you need to… | How Forge helps |
-| --- | --- |
-| Understand a slow rebuild | [Compare two Bazel execution logs](docs/CACHE_DIAGNOSIS.md) to see which actions ran locally and which inputs changed. |
-| Locate a cached file | Paste its SHA-256 into the [dashboard](docs/CLUSTER_DASHBOARD.md). See its shard and which owners index it. [Scrub](docs/SCRUB.md) to verify the bytes. |
-| Avoid repeated disk work | [Router RAM](docs/ROUTER_RAM.md) can serve hot blobs from any shard. Ordinary reads do not move a blob on disk to refresh its age. |
-| Reuse data across builds | Content-defined chunking lets one owner store unchanged regions once, even when edits shift their offsets. [Measure write amplification](docs/MEASURING_WRITES.md) on your workload. |
-| Add storage or replace a failed disk | Follow the team procedures for [online growth](docs/QUORUM_GROWTH.md) and [member replacement](docs/QUORUM_REPLACE.md). |
+- **See what is on disk.** Look up a file by SHA-256 to see its shard and
+  which owners index it. The dashboard also shows action digests, router
+  RAM and storage headroom. [Dashboard guide](docs/CLUSTER_DASHBOARD.md)
+- **Explain a rebuild.** Compare two Bazel execution logs for remote hits
+  and local executions. [Select one output by digest](docs/CACHE_DIAGNOSIS.md#explain-a-known-output-digest)
+  to see which input digests changed without printing paths or labels.
+- **Reuse bytes across edits.** Content-defined chunking lets an owner
+  share unchanged regions across outputs, even when their offsets move.
+  Ordinary reads leave stored bytes in place.
+  [Storage write accounting](docs/MEASURING_WRITES.md)
 
 ## Choose a deployment
 
-[Compare setups](docs/CHOOSE_A_CACHE.md) by file size, outage behavior
-and how much you want to manage.
-
-| Setup | What runs | Good fit |
+| Start here | What runs | When to use it |
 | --- | --- | --- |
-| [Single store](docs/README.md#rust-service) · [Helm](deploy/helm/forge-cache/README.md) | One server, one volume | Minimal setup when losing the cache is acceptable. |
-| [Local cluster](docs/LOCAL_CLUSTER.md) | One router with a local action store and three storage processes | A persistent development cache with automatic owner restart. |
-| [Large files](docs/FIRST_BUILD.md#cache-a-project-with-large-file-outputs) | One local authority, three dedicated owners and separate scratch | Cache Bazel actions that produce files through 128 MiB. |
-| [Team cache](docs/TEAM_CACHE.md) | Two router workers behind one listener, three metadata voters and groups of three storage processes | Rehearse sharding, repair, [backups](docs/TEAM_RESTORE.md) and [upgrades](docs/TEAM_UPGRADE.md) on one host. |
+| [Single disk](docs/README.md#rust-service) · [Helm](deploy/helm/forge-cache/README.md) | One server and one volume | Keep the setup small when a cache outage is acceptable. |
+| [Persistent local cache](docs/FIRST_BUILD.md#use-a-persistent-cache) | One router, a local action store and three managed owners | Reuse builds and rehearse an owner restart on one Linux host. |
+| [Team cache](docs/TEAM_CACHE.md#start-from-source) | Two router workers sharing a listener, three metadata voters and one owner triple | Rehearse repair, [backup and restore](docs/TEAM_RESTORE.md), and [upgrades](docs/TEAM_UPGRADE.md) with the systemd user kit. |
+| [Local cache for large files](docs/FIRST_BUILD.md#cache-a-project-with-large-file-outputs) | One local authority, three dedicated large owners and separate scratch | Cache files through 128 MiB. The [Bazel trial](docs/VERIFICATION.md#persistent-large-files) checked a 128 MiB output and its 31-byte companion after a clean restart. |
 
-**What a replica buys you.** Each shard has three storage owners. With
-two acknowledgements enabled, writes can continue during one owner
-outage. Forge records missing copies for repair. Replication costs
-extra storage and writes. Processes sharing a machine also share its
-failure domain. The team service needs a metadata majority, and
-clients on a failed router worker must reconnect.
+To move from one disk or a local cache to the team setup, provision a
+fresh team catalog and owner volumes. Seed the new endpoint from a build
+and verify a warm hit before switching clients. The installed team kit
+supports one live append from three to six owners at the same client
+address. Check headroom and finish repairs before preparing the append.
+[Team growth procedure](docs/TEAM_CACHE.md#add-three-owners-without-stopping-the-pool)
 
-**Before sizing a deployment.** Standard blobs are limited to 16 MiB.
-The [128 MiB trial](docs/VERIFICATION.md#persistent-large-files) checks
-both a large output and its companion file after restart. This mode uses
-a local action store. An optional [file check at the owner](docs/LARGE_ROUTER.md#opt-in-to-action-dependency-verification)
-keeps file contents off the network during an action lookup. Downloads
-still transfer the file.
+### What survives a failure?
 
-The separate shared catalog enforces independent limits of 65,536 blob
-receipts, 16,384 actions and 64 MiB of encoded action data. Two-ack
-mode also caps outstanding repairs at 4,096. A full catalog can refuse
-writes while disks still have space.
-[Measure headroom](docs/QUORUM_CAPACITY.md) before filling it.
-[Receipt retirement](docs/QUORUM_TURNOVER.md) requires an explicit
-format upgrade. Recovering disk blocks is a separate step.
+A single-store cache becomes unavailable while its server is down.
+With mirrors, a surviving owner can serve a verified copy. Two-ack mode
+can accept eligible blob writes on two owners and records the missing
+copy for repair. In the large local profile, publishing a new action
+requires three verified copies of each dependency. [Recovery rules](docs/CHOOSE_A_CACHE.md#what-happens-when-an-owner-stops)
+
+In the team kit, the surviving worker can accept new connections while
+its peer restarts. Clients on the failed connection must reconnect.
+The shared catalog requires a metadata majority. The
+[deferred-download trial](docs/VERIFICATION.md#deferred-bazel-downloads)
+verified all 16 downloads after one owner stopped between action lookup
+and file fetch, with router RAM disabled. These trials cover process loss
+on one host. Independent hardware, power-loss recovery and sustained
+pressure remain [production gates](docs/PRODUCTION.md).
+
+### Before sizing a cache
+
+Standard blobs are limited to 16 MiB, with a 3 MiB aggregate batch limit.
+The team catalog caps live usage at 65,536 blob receipts, 16,384 actions,
+64 MiB of encoded action data and 4,096 outstanding repair tickets. Check
+catalog headroom separately from owner disk space with `./team-cache summary`.
+[Capacity guide](docs/QUORUM_CAPACITY.md)
 
 ## Build and contribute
 
-Start with the [contributor guide](CONTRIBUTING.md) or the
-[documentation index](docs/README.md). For performance work, compare
-[reproducible trials](docs/VERIFICATION.md) with the same durability
-settings and report both tail latency and device traffic.
+Use the [documentation index](docs/README.md) and
+[contributor guide](CONTRIBUTING.md). Reproduce a recorded workload before
+comparing latency or device traffic. [Verification](docs/VERIFICATION.md)
 
-[Project goals](docs/GOALS.md) · [Release checks](docs/PRODUCTION.md) · [Design decisions](docs/ARCHITECTURE.md) · [Engineering workflow](AGENTS.md)
+[Project goals](docs/GOALS.md) · [Release roadmap](docs/ROADMAP.md) · [Engineering workflow](AGENTS.md)
