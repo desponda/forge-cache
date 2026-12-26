@@ -18,15 +18,56 @@ const INPUT_LIMIT: usize = 100_000;
 type Fingerprint = [u8; 32];
 type Inputs = BTreeMap<String, Option<Fingerprint>>;
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Key {
     pub(super) target: Option<String>,
     pub(super) mnemonic: String,
     pub(super) outputs: Vec<String>,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct CasDigest<'a> {
+    pub(super) hash: &'a str,
+    pub(super) size: u64,
+}
+
+pub(super) fn sha256(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn cas_digest(row: &Value) -> Option<CasDigest<'_>> {
+    if row
+        .get("symlinkTargetPath")
+        .is_some_and(|target| target != "")
+    {
+        return None;
+    }
+    let digest = row.get("digest")?;
+    let hash = digest["hash"].as_str().filter(|hash| sha256(hash))?;
+    let size = digest["sizeBytes"].as_u64().or_else(|| {
+        let raw = digest["sizeBytes"].as_str()?;
+        raw.parse::<u64>()
+            .ok()
+            .filter(|size| size.to_string() == raw)
+    })?;
+    (size <= i64::MAX as u64 && digest["hashFunctionName"] == "SHA-256")
+        .then_some(CasDigest { hash, size })
+}
+
+pub(super) enum Selection<'a> {
+    All,
+    Output(CasDigest<'a>),
+    Prior(&'a SelectedOutput),
+}
+
+pub(super) struct SelectedOutput {
+    pub(super) key: Key,
+    pub(super) path: String,
+}
+
 pub(super) struct Action {
     pub(super) inputs: Option<Inputs>,
+    pub(super) cas_inputs: BTreeMap<String, (String, u64)>,
     pub(super) command: Option<Fingerprint>,
     pub(super) env: Option<Fingerprint>,
     pub(super) runner: Option<&'static str>,
@@ -81,6 +122,8 @@ pub(super) struct Log {
     pub(super) noncacheable: usize,
     pub(super) outcomes: [usize; Outcome::LABELS.len()],
     pub(super) actions: BTreeMap<Key, Option<Action>>,
+    pub(super) selected: Option<SelectedOutput>,
+    pub(super) prior_output: Option<(String, u64)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -107,7 +150,7 @@ fn open(path: &Path) -> Result<File, String> {
     File::open(path).map_err(|e| e.to_string())
 }
 
-pub(super) fn read(path: &Path) -> Result<Log, String> {
+pub(super) fn read(path: &Path, selection: Selection<'_>) -> Result<Log, String> {
     let file = open(path)?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
     if !metadata.is_file() {
@@ -123,7 +166,7 @@ pub(super) fn read(path: &Path) -> Result<Log, String> {
     if text.len() as u64 > FILE_LIMIT {
         return Err("execution log exceeds 32 MiB".into());
     }
-    parse(&text)
+    parse_selected(&text, selection)
 }
 
 fn key(row: &Value) -> Option<Key> {
@@ -226,7 +269,12 @@ fn runner(row: &Value) -> Option<&'static str> {
     .find(|name| row["runner"].as_str() == Some(*name))
 }
 
-pub(super) fn parse(mut text: &str) -> Result<Log, String> {
+#[cfg(test)]
+pub(super) fn parse(text: &str) -> Result<Log, String> {
+    parse_selected(text, Selection::All)
+}
+
+pub(super) fn parse_selected(mut text: &str, selection: Selection<'_>) -> Result<Log, String> {
     let mut log = Log::default();
     let mut entries = 0;
     loop {
@@ -261,7 +309,60 @@ pub(super) fn parse(mut text: &str) -> Result<Log, String> {
         let cache_hit = row.get("cacheHit");
         log.outcomes[Outcome::from_log(runner, cache_hit) as usize] += 1;
         log.noncacheable += usize::from(cacheable == Some(false));
-        let Some(key) = key(&row) else {
+        let key = key(&row);
+        let selected = match &selection {
+            Selection::All => false,
+            Selection::Prior(expected) => {
+                let matches = key.as_ref() == Some(&expected.key);
+                if matches {
+                    let mut outputs = row["actualOutputs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|output| output["path"] == expected.path.as_str());
+                    if let Some(output) = outputs.next() {
+                        if outputs.next().is_some() {
+                            return Err("ambiguous matching output path in before log".into());
+                        }
+                        log.prior_output =
+                            cas_digest(output).map(|digest| (digest.hash.to_owned(), digest.size));
+                    }
+                }
+                matches
+            }
+            Selection::Output(expected) => {
+                let outputs = row["actualOutputs"].as_array().into_iter().flatten();
+                let mut matches = outputs
+                    .clone()
+                    .filter(|output| cas_digest(output).as_ref() == Some(expected));
+                if let Some(output) = matches.next() {
+                    let path = output["path"]
+                        .as_str()
+                        .filter(|path| !path.is_empty())
+                        .ok_or("output digest has no recorded path")?;
+                    if log.selected.is_some()
+                        || matches.next().is_some()
+                        || outputs
+                            .filter(|output| output["path"] == path)
+                            .take(2)
+                            .count()
+                            != 1
+                    {
+                        return Err("ambiguous output digest in after log".into());
+                    }
+                    log.selected = Some(SelectedOutput {
+                        key: key
+                            .clone()
+                            .ok_or("output producer has no action identity")?,
+                        path: path.to_owned(),
+                    });
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        let Some(key) = key else {
             log.unkeyed += 1;
             continue;
         };
@@ -279,6 +380,19 @@ pub(super) fn parse(mut text: &str) -> Result<Log, String> {
         }
         action.insert(Some(Action {
             inputs: paths.and_then(|rows| inputs(rows)),
+            cas_inputs: if selected {
+                paths
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| {
+                        let path = item["path"].as_str()?;
+                        let digest = cas_digest(item)?;
+                        Some((path.to_owned(), (digest.hash.to_owned(), digest.size)))
+                    })
+                    .collect()
+            } else {
+                BTreeMap::new()
+            },
             command: command(&row),
             env: environment(&row),
             runner,

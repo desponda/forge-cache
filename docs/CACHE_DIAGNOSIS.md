@@ -6,7 +6,7 @@ Use Bazel 7 and two fresh output bases so Bazel's local incremental state
 does not skip the actions you want to compare. Use the same target, flags,
 inputs and remote endpoint for a warm-cache comparison. If investigating
 an edit, make only that edit between the builds. For a local cache, start
-with the [first build](FIRST_BUILD.md). Set `service` to the Forge binary,
+with the [first build](FIRST_BUILD.md). Set `service` to the `forge-service` binary,
 `target` to the Bazel label and `remote_cache` to your trusted cache URL.
 Compare the logs after both Bazel builds exit successfully.
 
@@ -36,6 +36,58 @@ The tool reads completed JSON execution logs locally, up to 32 MiB and
 the detail list. Keep the logs and report private because target labels
 and paths can be sensitive. Diagnosing a remote lookup or upload failure
 requires separate Bazel or cache-service evidence.
+
+## Explain a known output digest
+
+Use the lowercase SHA-256 and exact decimal byte size recorded in the
+after log's `actualOutputs`. Keep the two completed execution logs local.
+
+```sh
+forge-service explain --output "$SHA256" "$SIZE" before.json after.json
+```
+
+This mode writes one `forge-explain-output-v1` JSON object. It finds a
+unique output occurrence in the after log, then matches the same action
+identity in both logs. Missing or ambiguous producers cause a nonzero
+exit. The report compares the selected output with the digest recorded
+for the same output path in the before log. `output_changed` is null
+when that digest is unavailable. A different output with zero recorded
+input changes leaves the cause unknown. Each input addition, removal or
+change includes its recorded SHA-256 and byte size on each applicable side. A null digest
+means that side is absent or lacks a usable SHA-256 digest. Null change
+counts mean the logs lacked comparable input lists. Output and input
+sizes are decimal strings. The report includes at most 48 changes and
+omits paths, labels, command arguments and environment values.
+
+These observations describe the two logs. They do not establish why a
+remote request missed, whether the output was published, or where a
+verified copy is available.
+
+For a minimal generated-input example, add these rules to a disposable
+workspace and create a source file named `message.txt`:
+
+```starlark
+genrule(
+    name = "prepare_message",
+    srcs = ["message.txt"],
+    outs = ["prepared.txt"],
+    cmd = "cat $(location message.txt) > $@",
+)
+
+genrule(
+    name = "report",
+    srcs = [":prepared.txt"],
+    outs = ["report.txt"],
+    cmd = "(printf 'report: '; cat $(location :prepared.txt)) > $@",
+)
+```
+
+Build `//:report` with the two fresh output bases from the comparison
+above, editing `message.txt` between builds. In the after build's output
+base, find `report.txt` under `bazel info bazel-bin`. Use `sha256sum`
+and `wc -c` on that file for the selector. Expect one changed input
+and `output_changed: true`. The prefix gives the report a digest
+distinct from the generated input.
 
 ## Follow one output through the cache
 

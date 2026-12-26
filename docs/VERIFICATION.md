@@ -376,6 +376,21 @@ volume changes. The shared-large profile remains fixed-roster; keep the
 original voter and owner volumes for strict reopen. This evidence does not
 establish independent-host availability.
 
+### Stop a storage owner between lookup and download
+
+Repeat the [shared large-file test in deferred mode](../test/try-forge/large-team/README.md#deferred-download-after-an-action-hit).
+On the same ARM64 setup, the relay saw a successful ActionResult with
+both output digests and the local gate held the consumer. Owner 19101
+then stopped before either file was requested. The consumer verified
+the lengths and SHA-256 digests of both downloads. The execution log
+showed one remote hit, one local gate and one local consumer.
+
+A fresh build hit after the original disk rejoined. Each of the two
+routers also served a hit after strict reopen. The routed checks do not
+identify which copy supplied the bytes. No writes took place during
+the outage and all receipts were already present. Zero repair debt in
+this trial means no repair was needed.
+
 ### Check large action dependencies on their owners
 
 Run these focused checks in the same disposable Linux environment from
@@ -397,6 +412,13 @@ counts, and the [rollout guide](LARGE_ROUTER.md#opt-in-to-action-dependency-veri
 to return to streamed checks.
 
 ## Persistent launcher with a real client
+
+On Linux, run the documented launch, seed, warm hit and digest lookup
+against the small bundle fixture. See the [test prerequisites](../test/try-forge/README.md).
+
+```sh
+sh test/try-forge/smoke.sh --real-quickstart /absolute/path/to/bazel
+```
 
 Reproduce with a cacheable target using the
 [persistent cache commands](FIRST_BUILD.md#use-a-persistent-cache).
@@ -1372,6 +1394,25 @@ On Linux with standalone Bazel 7.6.1 and cached Rust dependencies, use
 `CARGO_NET_OFFLINE=true ./try-forge`. Verify the shell entrypoint separately
 with `sh test/try-forge/smoke.sh`. [First-build guide](FIRST_BUILD.md)
 
+To measure elapsed seconds from launch to the first verified warm row,
+including preflight, Cargo and fixture setup, use Bash:
+
+```bash
+set -o pipefail
+started=$SECONDS
+CARGO_NET_OFFLINE=true ./try-forge | while IFS= read -r line; do
+  printf '%s\n' "$line"
+  case $line in
+    '  warm '*' 6 remote '*' 0 local '*)
+      printf 'First verified warm build after %s seconds\n' "$((SECONDS - started))" >&2 ;;
+  esac
+done
+```
+
+Record whether the Cargo target started empty or already held the matching
+release build. `warm` times the build phase itself. Require the final success
+line and zero exit status for the full trial.
+
 On ARM64 Linux with ext4, the full shell command passed on fresh exports
 of `315f4dfb` and `df0ba15d`. The first built from an empty target directory.
 The second reused compiler outputs and rebuilt the changed service. Both
@@ -1411,14 +1452,16 @@ or verify the command with local execution-log fixtures.
 CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
   --test explain_build
 CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
-  --bin forge-service explain::tests
+  --bin forge-service explain::
 ```
 
 Require two remote hits, one local execution and one action with a changed
 input in the three-action CLI fixture. Also check disk and unknown counts,
 malformed-log refusal, redaction and bounded detail output. These fixtures
-exercise the log reader and report. The build and restart checks verify the
-actual outputs independently.
+exercise the log reader and report. For [digest selection](CACHE_DIAGNOSIS.md#explain-a-known-output-digest),
+require the exact SHA-256 and size, an unambiguous producer and a bounded
+list of at most 48 changes. The CLI fixture checks that names stay out of
+the report. The build and restart checks verify the actual outputs independently.
 
 ## Native process loss
 
