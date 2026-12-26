@@ -9,8 +9,8 @@ pub(super) const USAGE_KEY: &[u8] = b"/forge/v1/usage";
 pub(super) const MAX_PAYLOAD: usize = 1 << 20;
 
 pub(super) const MAX_BLOBS: u64 = 65_536;
-const MAX_ACTIONS: u64 = 16_384;
-const MAX_ACTION_BYTES: u64 = 64 << 20;
+pub(super) const MAX_ACTIONS: u64 = 16_384;
+pub(super) const MAX_ACTION_BYTES: u64 = 64 << 20;
 
 pub(super) const DEBT_COUNT: &[u8] = b"/forge/v1/debt";
 pub(super) const DEBT_PREFIX: &[u8] = b"/forge/v1/d/";

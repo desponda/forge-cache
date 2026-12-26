@@ -1,5 +1,13 @@
 # Production requirements
 
+The [team service rehearsal](VERIFICATION.md#shared-endpoint-and-storage-recovery)
+covers process failures on one Linux host. Require the same address to work
+through a router host failure, measure actual interrupted RPCs under load,
+and lose an independent storage host during both active and prepared
+placements. Check every assigned copy without router RAM before declaring
+recovery. Include the full service manager lifecycle, full catalog, backup
+restore and upgrade under traffic.
+
 The [quorum lab](QUORUM.md) demonstrates metadata process replacement and
 recovery on a single machine. A production claim requires independent
 physical failure domains, concurrent foreground writes through loss and

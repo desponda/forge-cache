@@ -1,0 +1,26 @@
+[Unit]
+Description=Forge team cache shared loopback endpoint
+Wants=forge-team-backend.target
+After=forge-team-backend.target
+PartOf=forge-team-backend.target
+StartLimitIntervalSec=90s
+StartLimitBurst=8
+
+[Service]
+Type=exec
+ExecStart=%h/.local/libexec/forge-team-cache %h/.local/state/forge-team-cache %h/.local/bin pool
+UnsetEnvironment=BASH_ENV ENV
+UMask=0077
+Restart=on-failure
+RestartSec=3s
+# The supervisor signals and reaps both router workers.
+KillMode=mixed
+TimeoutStopSec=40s
+MemoryHigh=1024M
+MemoryMax=1536M
+TasksMax=128
+LimitNOFILE=4096
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

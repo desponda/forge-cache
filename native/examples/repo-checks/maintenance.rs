@@ -12,6 +12,8 @@ const GUIDES: &[&str] = &[
     "README.md",
     "docs/HEALTH.md",
     "docs/CAPACITY.md",
+    "docs/QUORUM_CAPACITY.md",
+    "docs/QUORUM_POOL.md",
     "docs/OPERATIONS.md",
     "docs/RECLAIM.md",
     "docs/RECLAIM_BATCH.md",
@@ -43,7 +45,9 @@ const BARE_COMMANDS: &[&str] = &[
     "grow-live",
     "quorum-init",
     "quorum-router",
+    "quorum-pool",
     "quorum-status",
+    "quorum-capacity",
     "quorum-prepare",
     "quorum-grow",
     "quorum-abort",
@@ -558,6 +562,61 @@ mod tests {
     }
 
     #[test]
+    fn quorum_pool_checks_the_operator_form_and_rejects_stale_examples() {
+        let (data, _) = inventory(
+            include_str!("../../../docs/MAINTENANCE_COMMANDS.md"),
+            "maintenance-cli-inventory",
+            "missing machine-readable CLI inventory",
+        )
+        .unwrap();
+        let forms = list(&data, "forms").unwrap();
+        let usage = service_usage(include_str!("../../service/src/main.rs")).unwrap();
+        let expected = "quorum-pool CONFIG PORT";
+        assert!(usage.split(" | ").any(|command| command == expected));
+        let entry = form(forms, &["quorum-pool", "config", "19000"]).unwrap();
+        assert_eq!(entry["usage"], expected);
+        assert!(!forms.iter().any(|form| named(form, "quorum-pool-worker")));
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .canonicalize()
+            .unwrap();
+        let mut scan = Scan {
+            root: &root,
+            forms,
+            usage,
+            documented: BTreeSet::new(),
+            errors: Vec::new(),
+        };
+        assert!(GUIDES.contains(&"docs/QUORUM_POOL.md"));
+        scan.guide(
+            include_str!("../../../docs/QUORUM_POOL.md"),
+            "docs/QUORUM_POOL.md",
+        );
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        assert!(scan.documented.contains("quorum-pool"));
+
+        scan.guide(
+            r#"Use `quorum-pool CONFIG`.
+
+```sh
+FORGE=native/service/target/release/forge-service
+FORGE_MIRROR_ACKS=2 "$FORGE" quorum-pool "$CONFIG" 19000 extra
+./forge-service quorum-pool-worker parent config 19000 inode pin
+```"#,
+            "stale pool guide",
+        );
+        assert_eq!(
+            scan.errors,
+            [
+                "stale pool guide: extra arguments for quorum-pool: got 4, max 3",
+                "stale pool guide: unknown forge-service command quorum-pool-worker",
+                "stale pool guide: missing arguments for quorum-pool: got 2, need 3",
+            ]
+        );
+    }
+
+    #[test]
     fn distinguishes_build_targets_and_replay_inputs_from_commands() {
         let mut scan = Scan {
             root: Path::new(env!("CARGO_MANIFEST_DIR")),
@@ -668,7 +727,7 @@ mod tests {
             errors: Vec::new(),
         };
         scan.guide(
-            "Read with `scrub ACTION_DIR 1 0 128 start`. Mention `scrub` and `maintenance preview`.\n\n```sh\nscrub ACTION_DIR 1 0 128 start\nquorum-resume CONFIG 1 2 19104,19105,19106 42\n```",
+            "Read with `scrub ACTION_DIR 1 0 128 start`. Mention `scrub` and `maintenance preview`.\n\n```sh\nscrub ACTION_DIR 1 0 128 start\nquorum-resume CONFIG 1 2 19104,19105,19106 42\nquorum-pool CONFIG PORT\n```",
             "guide.md",
         );
         assert_eq!(
@@ -676,6 +735,7 @@ mod tests {
             [
                 "guide.md: unknown forge-service command scrub",
                 "guide.md: unknown forge-service command quorum-resume",
+                "guide.md: unknown forge-service command quorum-pool",
                 "guide.md: unknown forge-service command scrub",
             ]
         );

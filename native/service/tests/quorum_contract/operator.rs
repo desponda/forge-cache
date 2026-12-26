@@ -4,9 +4,10 @@ use super::{
 };
 use std::{fs, path::Path, process::Command};
 
-const OPERATORS: [&str; 6] = [
+const OPERATORS: [&str; 7] = [
     "quorum-status",
     "quorum-health",
+    "quorum-capacity",
     "quorum-prepare",
     "quorum-grow",
     "quorum-abort",
@@ -43,7 +44,8 @@ fn malformed_operator_arity_never_falls_back_to_a_standalone_owner() {
     // Make that directory real and empty so a fallback is observable even
     // when the service fails before announcing readiness.
     let stores = OPERATORS.map(|verb| root.store(verb).unwrap());
-    let tails: [&[&str]; 6] = [
+    let tails: [&[&str]; 7] = [
+        &["absent.conf"],
         &["absent.conf"],
         &["absent.conf"],
         &["absent.conf", "1", "1", "19101,19102,19103"],
@@ -67,7 +69,7 @@ fn malformed_operator_arity_never_falls_back_to_a_standalone_owner() {
         }
         refuse_clean(&extra, &diagnostic);
 
-        // Status and health take one argument, so "0" names a missing
+        // Status, health and capacity take one argument, so "0" names a missing
         // file. The standalone DIR PORT fallback must never serve it.
         let zero_error = if complete.len() == 1 {
             "no such file or directory"

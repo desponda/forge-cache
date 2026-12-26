@@ -7,6 +7,11 @@ This opt-in profile tests router and metadata recovery and online placement
 appends in an isolated Linux lab. The normal build connects to loopback services only. Do not
 expose the experimental catalog or issue writes directly to its members.
 
+For a persistent local installation, follow the [team service kit](TEAM_CACHE.md).
+The kit configures [a supervised pair of routers](QUORUM_POOL.md) and
+bounded RAM per worker. Use the manual instructions below for separately
+managed routers.
+
 ## Choose one authority
 
 | Requirement | Shared catalog | Local action store |
@@ -22,8 +27,9 @@ These profiles have separate catalogs. Keep their storage and configuration
 separate and choose one authority for the lifetime of a layout. Use
 `quorum-*` with the shared catalog and `grow-live` with the local action
 store. The latter uses its own placement, repair debt and recovery
-procedures. Clients using a single router address still need their own
-failover procedure.
+procedures. A client using a single unsupervised router needs a failover
+procedure. A pooled endpoint survives an individual worker restart on the
+same host. Existing connections to that worker must reconnect.
 
 ## Start a disposable cluster
 
@@ -90,15 +96,18 @@ together. A policy mismatch calls for correcting the process configuration.
 
 Run [`quorum-health CONFIG`](QUORUM_HEALTH.md) with the enrolled policy
 to inspect owner identities in the active and prepared placements.
-`quorum-status` reports the catalog state and repair count. Neither
-command exercises a build client or reads the indexed payloads.
+`quorum-status` reports the catalog state and repair count. Use
+[quorum capacity](QUORUM_CAPACITY.md) to compare catalog quota headroom
+with each pinned standard owner's quotas and filesystem space. Preserve
+its JSON on a degraded exit. These probes leave client and payload
+verification to the recovery drills.
 
 The [endpoint drills](../native/service/examples/quorum-drill/ENDPOINT.md)
 test one stable client address across a router replacement. The client
 opens a new TCP connection to the same address. An interrupted read must
 return a terminal error and restart from byte zero. The test relay runs
-only in the disposable fixture. Plan and qualify endpoint failover
-separately for each deployment.
+only in the disposable fixture. The [pool recovery checks](VERIFICATION.md#shared-endpoint-and-storage-recovery)
+use the actual listener. Qualify host failover separately.
 
 ## Publication and limits
 
@@ -145,12 +154,18 @@ separately for each deployment.
   fence. Concurrent updates to one key can both succeed in order. Read the
   authoritative result after an ambiguous response. Blind replay could
   overwrite a newer result.
-* Per router, the catalog admits four simultaneous metadata transactions.
-  The per-endpoint attempt budget is 1.8 seconds. Read-only requests can try
-  another pinned endpoint on unavailability. Mutations receive no automatic
-  transport replay. Latency across all pages and retries can be longer.
-  Loss of a voter majority can block routed reads of published data as
-  well as fresh writes. The owner copies alone cannot authorize visibility.
+* Each catalog client admits four simultaneous metadata transactions and
+  up to 16 FIFO waiters for at most 250 ms. Queue overflow and expiration
+  return `RESOURCE_EXHAUSTED` before contacting a voter. Queued transactions
+  have the existing 1 MiB plus 32 KiB wire limit and a 1 MiB plus 64 KiB
+  retained transaction budget, or at most 17 MiB per client's full queue
+  excluding allocator overhead and the caller's other RPC state. Waiting
+  creates no encoded request or clone. The per-endpoint attempt budget
+  remains 1.8 seconds. Read-only requests can try another pinned endpoint
+  on unavailability. Mutations receive no automatic transport replay.
+  Latency across all pages and attempts can be longer. Loss of a voter
+  majority can block routed reads of published data as well as fresh
+  writes. The owner copies alone cannot authorize visibility.
 * Fixed live limits are 65,536 blob receipts, 16,384 actions, 1 MiB per
   encoded action and 64 MiB of total action payload. Owners keep the
   16 MiB standard object limit and their own byte, object and part quotas.

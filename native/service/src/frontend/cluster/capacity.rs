@@ -29,7 +29,7 @@ use tonic::{
 
 use crate::migration::{LARGE_INVENTORY, LARGE_INVENTORY_VERSION, Profile};
 
-type Reading = Result<CapacityResponse, &'static str>;
+pub(super) type Reading = Result<CapacityResponse, &'static str>;
 const METHOD: &str = "/forge.migration.v1.Migration/GetCapacity";
 const REPLY_LIMIT: usize = 512;
 
@@ -42,25 +42,15 @@ pub(crate) async fn capacity(config: &str) -> Result<(), Box<dyn Error>> {
     let ports = health::checked_ports(&members, &base)?;
     #[cfg(feature = "guest-lab")]
     crate::guest::validate(&ports)?;
-    let deadline = Instant::now() + health::PROBE_LIMIT;
-    let mut pending = JoinSet::new();
-    for (&port, identity) in ports.iter().flatten().zip(members.ids) {
-        let endpoint = health::endpoint(Ipv4Addr::LOCALHOST, port)?;
-        pending.spawn(async move { (port, probe(endpoint, identity, deadline).await) });
-    }
-    let mut readings = HashMap::new();
-    while let Some(joined) = pending.join_next().await {
-        let (port, reading) = joined?;
-        readings.insert(port, reading);
-    }
+    let readings = probe_groups(&ports, &members.ids).await?;
     drop(guard);
 
     let mut complete = true;
     let groups: Vec<_> = ports
         .into_iter()
+        .zip(readings)
         .enumerate()
-        .map(|(index, ports)| {
-            let readings = ports.map(|port| readings.remove(&port).expect("one probe per port"));
+        .map(|(index, (ports, readings))| {
             complete &= readings.iter().all(Result::is_ok);
             group(index, Some(ports), readings)
         })
@@ -73,6 +63,28 @@ pub(crate) async fn capacity(config: &str) -> Result<(), Box<dyn Error>> {
     } else {
         Err("one or more committed owners failed their capacity probe".into())
     }
+}
+
+/// Callers validate the placement and its ordered identities before probing.
+pub(super) async fn probe_groups(
+    ports: &[Ports],
+    identities: &[[u8; 32]],
+) -> Result<Vec<[Reading; 3]>, Box<dyn Error>> {
+    let deadline = Instant::now() + health::PROBE_LIMIT;
+    let mut pending = JoinSet::new();
+    for (&port, &identity) in ports.iter().flatten().zip(identities) {
+        let endpoint = health::endpoint(Ipv4Addr::LOCALHOST, port)?;
+        pending.spawn(async move { (port, probe(endpoint, identity, deadline).await) });
+    }
+    let mut readings = HashMap::with_capacity(identities.len());
+    while let Some(joined) = pending.join_next().await {
+        let (port, reading) = joined?;
+        readings.insert(port, reading);
+    }
+    Ok(ports
+        .iter()
+        .map(|ports| ports.map(|port| readings.remove(&port).expect("one probe per port")))
+        .collect())
 }
 
 async fn probe(endpoint: Endpoint, identity: [u8; 32], deadline: Instant) -> Reading {
@@ -240,7 +252,7 @@ fn quotas(value: &CapacityResponse) -> [Option<&CapacityQuota>; 3] {
     ]
 }
 
-fn group(index: usize, ports: Option<Ports>, readings: [Reading; 3]) -> Value {
+pub(super) fn group(index: usize, ports: Option<Ports>, readings: [Reading; 3]) -> Value {
     let mut minimum = Some([u64::MAX; 3]);
     let owners: [_; 3] = std::array::from_fn(|i| {
         let mut row = match &readings[i] {

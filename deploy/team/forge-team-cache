@@ -1,0 +1,259 @@
+#!/bin/bash
+# A fixed, private loopback quorum. The operator runs bootstrap and enroll.
+set -euo pipefail
+umask 077
+export LC_ALL=C
+export PATH=/usr/bin:/bin
+
+die() { printf 'forge-team-cache: %s\n' "$*" >&2; exit 1; }
+
+[[ $# -ge 3 ]] || die 'usage: forge-team-cache ROOT BIN_DIR bootstrap|enroll|prepare-extra|check|pool|voter SLOT|owner SLOT'
+root=$1 bin=$2 action=$3
+shift 3
+[[ $root == /* && $root != / && $bin == /* ]] || die 'ROOT and BIN_DIR must be absolute paths'
+[[ $(uname -s) == Linux ]] || die 'Linux is required'
+forge=$bin/forge-service
+etcd=$bin/etcd
+ctl=$bin/etcdctl
+config=$root/quorum.conf
+ready=$root/bootstrap.complete
+mark=forge-team-cache-v1
+extra_mark=forge-team-cache-extra-v1
+extra_claim=$root/extra.claimed
+extra_ready=$root/extra.complete
+ports=2379,2381,2383
+endpoints=http://127.0.0.1:2379,http://127.0.0.1:2381,http://127.0.0.1:2383
+peers=voter1=http://127.0.0.1:2380,voter2=http://127.0.0.1:2382,voter3=http://127.0.0.1:2384
+owners=19101,19102,19103
+router=19000
+
+clean=(env -i PATH="$PATH" LC_ALL=C)
+bounded=(timeout --kill-after=2s 30s)
+slot=''
+case $action in
+    voter)
+        [[ $# == 1 && $1 == [123] ]] || die 'voter requires SLOT 1, 2 or 3'
+        slot=$1
+        ;;
+    owner)
+        [[ $# == 1 && $1 == [1-6] ]] || die 'owner requires SLOT 1 through 6'
+        slot=$1
+        ;;
+    bootstrap|enroll|prepare-extra|check|pool)
+        [[ $# == 0 ]] || die "$action takes no extra arguments"
+        ;;
+    *) die "unknown command $action" ;;
+esac
+
+executable() { [[ -f $1 && -x $1 ]] || die "missing executable $1"; }
+private_dir() {
+    [[ -d $1 && ! -L $1 && -O $1 && $(stat -c %a -- "$1") == 700 ]] ||
+        die "expected an owned mode-0700 directory at $1"
+}
+private_file() { [[ -f $1 && ! -L $1 && -O $1 && $(stat -c %h -- "$1") == 1 ]]; }
+
+marker() {
+    private_file "$1" && [[ $(stat -c %s -- "$1") == $((${#2} + 1)) ]] &&
+        [[ $(cat -- "$1") == "$2" ]]
+}
+
+check_ready() {
+    private_dir "$root"
+    marker "$ready" "$mark" ||
+        die 'missing valid bootstrap completion marker; preserve the original state root'
+}
+
+check_config() {
+    private_file "$config" && [[ -s $config ]] || die 'missing original quorum.conf; enrollment is explicit'
+}
+
+check_voter() {
+    local dir=$root/voter-$1 wal
+    private_dir "$dir"
+    private_dir "$dir/member"
+    private_dir "$dir/member/snap"
+    private_dir "$dir/member/wal"
+    private_file "$dir/member/snap/db" && [[ -s $dir/member/snap/db ]] ||
+        die "missing original backend in $dir"
+    for wal in "$dir"/member/wal/*.wal; do
+        if private_file "$wal" && [[ -s $wal ]]; then
+            return
+        fi
+    done
+    die "missing original WAL in $dir"
+}
+
+voter_exec() {
+    local n=$1 state=$2
+    local client=http://127.0.0.1:$((2377 + 2 * n))
+    local peer=http://127.0.0.1:$((2378 + 2 * n))
+    local -a command=(
+        "${clean[@]}" GOMAXPROCS=2 GOMEMLIMIT=384MiB "$etcd"
+        --name "voter$n" --data-dir "$root/voter-$n"
+        --listen-client-urls "$client" --advertise-client-urls "$client"
+        --listen-peer-urls "$peer" --initial-advertise-peer-urls "$peer"
+        --initial-cluster "$peers" --initial-cluster-token forge-team-cache-v1
+        --initial-cluster-state "$state" --quota-backend-bytes 268435456
+        --max-wals 5 --max-snapshots 5 --auto-compaction-mode periodic
+        --auto-compaction-retention 1h --log-level warn
+    )
+    if [[ $state == new ]]; then
+        exec timeout --foreground --preserve-status --kill-after=20s 90s "${command[@]}"
+    fi
+    exec "${command[@]}"
+}
+
+pids=()
+stop_bootstrap_voters() {
+    local pid i active=0 failed=0 rc
+    for pid in "${pids[@]}"; do
+        kill -TERM "$pid" 2>/dev/null || failed=1
+    done
+    for ((i=0; i<220; i++)); do
+        active=0
+        for pid in "${pids[@]}"; do
+            if kill -0 "$pid" 2>/dev/null; then active=1; fi
+        done
+        if ((active == 0)); then break; fi
+        sleep 0.1
+    done
+    if ((active)); then
+        failed=1
+        for pid in "${pids[@]}"; do kill -KILL "$pid" 2>/dev/null || :; done
+    fi
+    for pid in "${pids[@]}"; do
+        rc=0
+        wait "$pid" || rc=$?
+        if [[ $rc != 0 && $rc != 143 ]]; then
+            printf 'temporary voter exit status: %s\n' "$rc" >&2
+            failed=1
+        fi
+    done
+    pids=()
+    return "$failed"
+}
+
+wait_voters() {
+    local n
+    # A cold systemd start can precede the election. Wait on read-only
+    # health probes before submitting the one enrollment request.
+    for ((n=0; n<10; n++)); do
+        if timeout --kill-after=1s 3s "${clean[@]}" "$ctl" \
+            --endpoints="$endpoints" --dial-timeout=1s --command-timeout=2s \
+            endpoint health; then return; fi
+        sleep 1
+    done
+    die 'three-voter health deadline expired'
+}
+
+bootstrap() {
+    local n etcd_version ctl_version
+    executable "$forge"
+    executable "$etcd"
+    executable "$ctl"
+    etcd_version=$("${bounded[@]}" "${clean[@]}" "$etcd" --version)
+    ctl_version=$("${bounded[@]}" "${clean[@]}" "$ctl" version)
+    [[ ${etcd_version%%$'\n'*} == 'etcd Version: 3.7.5' &&
+       ${ctl_version%%$'\n'*} == 'etcdctl version: 3.7.5' ]] ||
+        die 'bootstrap requires matching etcd and etcdctl version 3.7.5'
+
+    mkdir -m 700 -- "$root" || die 'bootstrap requires a new state root; preserve any incomplete attempt'
+    private_dir "$root"
+    exec 9<"$root"
+    flock -n 9 || die 'state root is busy'
+    for n in 1 2 3; do
+        mkdir -m 700 -- "$root/owner-$n" "$root/voter-$n"
+        "${bounded[@]}" "${clean[@]}" "$forge" prepare-member "$root/owner-$n" >/dev/null
+    done
+
+    trap 'stop_bootstrap_voters || :' EXIT
+    trap 'exit 1' HUP INT TERM
+    for n in 1 2 3; do
+        (voter_exec "$n" new) &
+        pids+=("$!")
+    done
+    wait_voters
+    stop_bootstrap_voters || die 'temporary voter exit could not be confirmed'
+    trap - EXIT HUP INT TERM
+    for n in 1 2 3; do check_voter "$n"; done
+    # Publish the marker only after the data filesystem has synced.
+    timeout --kill-after=2s 20s sync -f -- "$root"
+    (set -o noclobber; printf '%s\n' "$mark" >"$ready")
+    timeout --kill-after=2s 20s sync -f -- "$root"
+}
+
+case $action in
+    bootstrap) bootstrap ;;
+    voter)
+        executable "$etcd"
+        check_ready
+        check_voter "$slot"
+        voter_exec "$slot" existing
+        ;;
+    owner)
+        executable "$forge"
+        check_ready
+        if ((slot > 3)); then
+            private_dir "$extra_claim"
+            marker "$extra_ready" "$extra_mark" ||
+                die 'additional owner triple is incomplete; preserve its original volumes'
+        fi
+        dir=$root/owner-$slot
+        private_dir "$dir"
+        exec "${clean[@]}" FORGE_REQUIRE_EXISTING_STORE=1 \
+            FORGE_PREFILL_SOURCE=1 FORGE_MAX_BYTES=1073741824 \
+            FORGE_MAX_OBJECTS=65536 FORGE_MAX_PARTS=262144 \
+            "$forge" "$dir" "$((19100 + slot))"
+        ;;
+    enroll)
+        executable "$forge"
+        executable "$ctl"
+        check_ready
+        exec 9<"$root"
+        flock -n 9 || die 'enrollment already in progress'
+        [[ ! -e $config && ! -L $config ]] || die 'quorum.conf already exists; preserve it and run check'
+        wait_voters >&2
+        "${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" quorum-init "$config" "$ports" "$owners"
+        check_config
+        ;;
+    prepare-extra)
+        executable "$forge"
+        check_ready
+        check_config
+        exec 9<"$root"
+        flock -n 9 || die 'another operator command owns the state root'
+        for n in 4 5 6; do
+            dir=$root/owner-$n
+            [[ ! -e $dir && ! -L $dir ]] || die "preserve existing extra owner directory $dir"
+        done
+        [[ ! -e $extra_ready && ! -L $extra_ready ]] || die 'extra triple already prepared; preserve its volumes'
+        "${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" quorum-status "$config"
+        mkdir -m 700 -- "$extra_claim" || die 'extra triple already claimed; preserve the original state'
+        timeout --kill-after=2s 20s sync -f -- "$root"
+        for n in 4 5 6; do
+            dir=$root/owner-$n
+            mkdir -m 700 -- "$dir"
+            "${bounded[@]}" "${clean[@]}" "$forge" prepare-member "$dir" >/dev/null
+        done
+        timeout --kill-after=2s 20s sync -f -- "$root"
+        (set -o noclobber; printf '%s\n' "$extra_mark" >"$extra_ready")
+        timeout --kill-after=2s 20s sync -f -- "$root"
+        ;;
+    pool)
+        executable "$forge"
+        check_ready
+        check_config
+        exec "${clean[@]}" FORGE_MIRROR_ACKS=2 FORGE_FRONTEND_RAM_BYTES=33554432 \
+            FORGE_FRONTEND_RAM_ADMISSION=second-hit "$forge" quorum-pool "$config" "$router"
+        ;;
+    check)
+        executable "$forge"
+        check_ready
+        check_config
+        "${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" quorum-status "$config"
+        result=0
+        "${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" quorum-health "$config" || result=1
+        "${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" quorum-capacity "$config" || result=1
+        exit "$result"
+        ;;
+esac
