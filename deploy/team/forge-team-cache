@@ -140,6 +140,36 @@ check_config() {
     private_file "$config" && [[ -s $config ]] || die 'missing original quorum.conf; enrollment is explicit'
 }
 
+large_replacement_cut() {
+    local digest status groups size
+    local natural='(0|[1-9][0-9]{0,18})' positive='([1-9][0-9]{0,18})'
+    local layout='(\[\[19101,19102,19103\](,\[19104,19105,19106\])?\])'
+    local active='^\{"aborts":'
+    active+=$natural',"acks":2,"actions":'$natural',"destination":null,"generation":'$positive
+    active+=',"groups":'$layout',"objects":'$natural',"repairs":'$natural',"revision":'$positive
+    active+=',"state":"active","weight":null,"worker_revision":null\}$'
+    [[ /proc/self/fd/9 -ef $root && /proc/self/fd/8 -ef $ready ]] &&
+        marker "$ready" "$large_mark" || die 'large team state or completion marker changed'
+    check_config
+    size=$(stat -c %s -- "$config") || die 'could not size the large quorum.conf'
+    [[ $size =~ ^[0-9]{1,4}$ && $size -le 4096 ]] &&
+        printf 'forge-catalog-config-2L\0' | cmp -s - <(head -c 24 -- "$config") ||
+        die 'expected an initialized large quorum.conf'
+    digest=$(sha256sum <"$config") || die 'could not fingerprint the large bootstrap'
+    status=$("${bounded[@]}" "${clean[@]}" FORGE_MIRROR_ACKS=2 "$forge" quorum-status "$config") ||
+        die 'cannot confirm the large catalog placement; preserve the existing state'
+    # quorum-status is trusted native output in canonical compact field
+    # order. Accept exactly the two installed layouts and no transition.
+    [[ $status =~ $active ]] ||
+        die 'large replacement requires an active two-ack placement with no pending operation'
+    groups=${BASH_REMATCH[4]}
+    [[ $slot -le 3 || $groups == '[[19101,19102,19103],[19104,19105,19106]]' ]] ||
+        die 'replacement slot is not in the committed large placement'
+    # Capture generation and CONFIG mod_revision, independent of live
+    # object/action/repair counts. Any later durable transition fences this cut.
+    printf '%s %s %s %s\n' "${digest%% *}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[8]}" "$groups"
+}
+
 check_extra_owner() {
     private_dir "$extra_claim"
     marker "$extra_ready" "$extra_mark" ||
@@ -328,7 +358,6 @@ case $action in
         check_config
         ;;
     prepare-replacement)
-        [[ $profile == standard ]] || die 'guarded replacement preparation requires a standard team'
         executable "$forge"
         check_config
         exec 9<"$root"
@@ -339,12 +368,30 @@ case $action in
             die 'could not check the replacement owner listener port'
         [[ -z $occupied ]] || die 'the replacement owner port is already occupied'
         dir=$root/owner-$slot
+        if [[ $profile == large ]]; then
+            [[ ! -e $dir && ! -L $dir ]] ||
+                die 'replacement requires an absent owner directory; preserve existing state'
+            admitted=$(large_replacement_cut)
+        fi
         mkdir -m 700 -- "$dir" || die 'replacement requires an absent owner directory; preserve existing state'
-        pin=$("${bounded[@]}" "${clean[@]}" "$forge" prepare-member "$dir") ||
-            die 'replacement provisioning failed; preserve the incomplete directory'
+        if [[ $profile == large ]]; then
+            # Keep trailing newlines observable. Only the native one-line
+            # identity receipt authorizes returning a pin to the operator.
+            pin=$("${bounded[@]}" "${clean[@]}" "$forge" prepare-member --large "$dir" &&
+                printf '.') || die 'replacement provisioning failed; preserve the incomplete directory'
+            [[ $pin == *$'\n.' ]] || die 'invalid prepared identity; preserve the replacement directory'
+            pin=${pin%$'\n.'}
+        else
+            pin=$("${bounded[@]}" "${clean[@]}" "$forge" prepare-member "$dir") ||
+                die 'replacement provisioning failed; preserve the incomplete directory'
+        fi
         [[ $pin =~ ^[0-9a-f]{64}$ && $pin =~ [1-9a-f] ]] ||
             die 'invalid prepared identity; preserve the replacement directory'
         timeout --kill-after=2s 20s sync -f -- "$root"
+        if [[ $profile == large ]]; then
+            [[ $(large_replacement_cut) == "$admitted" ]] ||
+                die 'large replacement placement changed; preserve the prepared directory and recheck status'
+        fi
         printf '%s\n' "$pin"
         ;;
     prepare-extra)

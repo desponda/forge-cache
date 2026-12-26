@@ -90,7 +90,11 @@ team_cache() {
 ```
 
 If bootstrap or enrollment fails, preserve the original state root and
-inspect the unit journals. After a failed or interrupted fresh start, the
+inspect the unit journals. Once the kit or pool unit has been installed,
+a start with a missing state root refuses provisioning. This also covers
+an interrupted first install after publication. Preserve the installed
+files and diagnose or restore the original state before starting again.
+After a failed or interrupted fresh start, the
 entry point stops and checks the units it requested. It reports cleanup
 failures separately from the startup error. The entry point refuses a root
 with a missing bootstrap marker or catalog file. For a completed bootstrap with no
@@ -182,7 +186,8 @@ Both `./team-cache status` and `./team-cache summary` refuse observations
 when the enrolled mount cannot be verified. Use `./team-cache stop`
 during a marker failure. The [guarded standard owner
 replacement](QUORUM_REPLACE.md#provision-and-start-the-new-owner) can
-prepare a fresh slot on the intact enrolled filesystem.
+prepare a fresh slot on the intact enrolled filesystem. For a large team,
+follow [installed large owner replacement](#replace-a-lost-installed-large-owner).
 Keep both markers outside the copied state tree in your recovery records.
 A missing volume, foreign volume marker or lost store is a refusal.
 Stop the team before planned unmounts or storage changes. Reattach the
@@ -565,6 +570,128 @@ the lost pin and the remaining replacement slots. Keep the original
 bootstrap and voters. A newly installed owner at the same port needs a
 new identity. Selecting it changes the catalog format and requires
 compatible binaries for every route reader going forward.
+
+### Replace a lost installed large owner
+
+Use this procedure for one permanently lost owner store on an otherwise
+intact, enrolled single-host large team. If the original large payload and
+index are intact, use the [strict same-store restart](#restart-and-recover)
+with the original pin. Loss of the entire installed data volume also loses
+the voters and cannot be repaired by this procedure. For replaceable payload
+disks, provision owners separately from persistent voters and qualify that
+failure model on the intended hardware.
+[Volume qualification plan](decisions/0030-replaceable-data-volumes.md)
+
+**Check the surviving team.** Keep the original bootstrap, both volume
+markers, and the `bootstrap.complete` large profile marker. Use matching
+installed binaries and wrapper with large replacement support. Upgrade all
+route readers before selection. The first replacement writes a
+`forge-catalog-routes-v2` record that older large readers cannot open,
+including after rebuild. The original `quorum.conf` remains the bootstrap.
+
+Run as the installed service user. The example selects slot 2. Set
+`SLOT` to the confirmed lost slot. Slots 4 through 6 require the extra
+provisioning markers and a committed second triple.
+
+```sh
+STATE="$HOME/.local/state"
+ROOT="$STATE/forge-team-cache"
+BIN="$HOME/.local/bin"
+KIT="$HOME/.local/libexec/forge-team-cache"
+FORGE="$BIN/forge-service"
+CONFIG="$ROOT/quorum.conf"
+SLOT=2
+PORT=$((19100 + SLOT))
+UNIT="forge-team-owner@$SLOT.service"
+
+"$KIT" "$ROOT" "$BIN" volume-check || exit 1
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 "$FORGE" quorum-status "$CONFIG" || exit 1
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 "$FORGE" quorum-capacity "$CONFIG"
+```
+
+Require an active two-acknowledgement placement with no pending append or
+rebuild, an original voter majority, two healthy pinned survivors in the
+affected triple, and space in the 32-entry retired identity history.
+Record `GENERATION`, the CONFIG revision and the ordered expected pins.
+Set `OLD_PIN` to the `expected_member` for `PORT` even if that member is
+down. The capacity command can return a partial report with a nonzero exit
+status. Match its generation and revision to status. Resolve any unknown
+or inconsistent survivor or pin before continuing.
+
+**Prepare and start the candidate.** Stop only the failed unit. Keep the
+pool, original voters and surviving owners running. Preserve any remaining
+original files offline. The old port must be unbound and `$ROOT/owner-$SLOT`
+must be absent, including links or empty directories.
+
+```sh
+systemctl --user stop "$UNIT" || exit 1
+NEW_PIN=$("$KIT" "$ROOT" "$BIN" prepare-replacement "$SLOT") || exit 1
+printf '%s\n' "$NEW_PIN"
+systemctl --user start "$UNIT" || exit 1
+```
+
+Preparation provisions a dedicated empty large store, syncs it and rechecks
+that the bootstrap and placement cut still match. It returns one raw
+64-digit lowercase pin on success. The catalog changes only during
+selection. Keep the pin and confirm that the candidate serves it at its
+original port using the [direct capabilities check](QUORUM_REPLACE.md#replace-a-large-owner).
+The installed unit strictly opens the large payload and index pair. If the
+unit has exhausted its restart limit, correct the cause before using
+`systemctl --user reset-failed "$UNIT"` and starting it again.
+
+**Select and rebuild.** Set `REBUILD_SPOOL` to a dedicated, existing, empty
+canonical absolute directory owned by the service user with mode 0700.
+Its filesystem must support `O_TMPFILE` and read-only reopen via procfs.
+Allow one additional 128 MiB of coordinator scratch. Keep it separate from
+pool and owner scratch, stores and any append coordinator. Allow room for
+the rebuilt copy within the installed quota of 1 GiB, 65,536 objects and
+262,144 parts. Leave separate space for indexes and filesystem overhead.
+[Installed scratch and catalog limits](#install-the-large-profile)
+
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  FORGE_CLUSTER_SPOOL_DIR="${REBUILD_SPOOL:?set REBUILD_SPOOL}" "$FORGE" \
+  quorum-replace "$CONFIG" "${GENERATION:?set GENERATION}" "$PORT" \
+  "${OLD_PIN:?set OLD_PIN}" "$NEW_PIN"
+```
+
+Selection advances generation by one. The worker uses verified surviving
+copies to restore the selected owner's data. Existing read and publication
+requirements still apply during rebuild. If preparation refuses or loses its
+reply, preserve any candidate files and inspect the failure and current
+placement before proceeding. If selection or rebuild fails or loses its
+reply, stop and reap the old coordinator and reread status and expected
+pins. If the original generation and pin are still active, resolve the
+cause and revalidate the same candidate before retrying. Return an intact
+old store to service only after proving the original placement is still
+active and no coordinator can publish a selection. After selection keep the
+candidate in place. Require `rebuilding` at the expected new generation,
+`rebuilding_slot` equal to `SLOT - 1` and the new pin. If needed, start
+the same candidate through its installed unit. Resume with the
+post-selection generation and exact current `worker_revision` (use `0`
+only for a null claim).
+
+```sh
+env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+  FORGE_CLUSTER_SPOOL_DIR="$REBUILD_SPOOL" "$FORGE" \
+  quorum-rebuild "$CONFIG" "${REBUILD_GENERATION:?set REBUILD_GENERATION}" \
+  "$PORT" "$NEW_PIN" "${WORKER_REVISION:?set WORKER_REVISION}"
+```
+
+If the expected new generation is already active, verify completion. For
+an unexpected generation, slot or pin, or unavailable catalog status, pause
+mutations and reconcile the recorded operation.
+
+**Verify before closing the incident.** Save the worker's coverage report
+and check active status at the expected generation, unchanged group order,
+the exact new pin at the selected port and no worker claim. Check repair debt
+separately and confirm it drains. Strictly restart the candidate and verify
+the same pin. Read exact acknowledged artifacts and actions through the
+original client endpoint and verify representative large bytes directly on
+all assigned pins. For an installed rollout rehearsal, repeat the pinned
+readback after a coordinated cold reopen and retain the evidence. A unit
+start or a successful rebuild line alone does not establish these results.
+[Large owner verification guide](VERIFICATION.md#recover-a-large-owner-volume)
 
 ## Budget and qualify
 

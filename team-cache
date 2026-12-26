@@ -135,8 +135,16 @@ check_state() {
         die 'requested profile does not match the existing installation'
 }
 
+require_uninstalled_root() {
+    # These installer files live outside the state volume. An absent root
+    # after publication is ambiguous with loss of an enrolled cache.
+    [[ ! -e $kit && ! -L $kit && ! -e $units/$pool && ! -L $units/$pool ]] ||
+        die 'installed team state root is missing; restore or diagnose the original state before starting'
+}
+
 # Publish each file in the same directory by a hard link that cannot replace
-# an existing name. An interrupted install before bootstrap is resumable.
+# an existing name. A missing state root after publishing the kit
+# requires diagnosis before another start.
 publish() {
     local mode=$1 from=$2 to=$3 stage
     if [[ -e $to || -L $to ]]; then
@@ -309,7 +317,8 @@ volume_required=0
 if [[ -e $storage_policy || -L $storage_policy || -e $volume_marker || -L $volume_marker ]]; then
     volume_required=1
     check_volume
-else
+elif [[ ! -d $state_parent ]]; then
+    require_uninstalled_root
     mkdir -p -- "$state_parent"
 fi
 exec 9<"$state_parent"
@@ -321,6 +330,7 @@ if [[ -e $root || -L $root ]]; then
     [[ -f $forge && ! -L $forge && -O $forge && -x $forge ]] ||
         die "preserve the team state and restore the original matching executable at $forge"
 else
+    require_uninstalled_root
     fresh=1
     need ss
     occupied=$(ss -H -ltn '( sport = :19000 or sport = :19101 or sport = :19102 or sport = :19103 or sport = :2379 or sport = :2380 or sport = :2381 or sport = :2382 or sport = :2383 or sport = :2384 )') ||
