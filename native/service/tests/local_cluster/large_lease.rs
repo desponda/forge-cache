@@ -1,7 +1,7 @@
 //! Two unrelated managed clusters race for one dedicated large spool.
 use super::{
     Launch, PORT_FIXTURE, START, TestRoot, address, api, closed, ready, refused, request, reserve,
-    timeout, wire,
+    timeout,
 };
 use std::{
     fs::{self, File, TryLockError},
@@ -12,8 +12,7 @@ use std::{
     time::Duration,
 };
 
-#[path = "../large_two_ack/protocol.rs"]
-mod protocol;
+use crate::protocol;
 
 fn command(launch: &Launch, dir: &Path, ports: [u16; 4], scratch: &Path, strict: bool) -> Command {
     let mut command = launch.command(dir, ports, strict);

@@ -1,9 +1,9 @@
 //! The managed large-owner restart preserves the pinned volume and repairs
 //! an acknowledged sealed write made while the original owner was dead.
 use super::{
-    Launch, PORT_FIXTURE, ROLES, START, TestRoot, address, closed, ready,
+    Launch, PORT_FIXTURE, ROLES, TestRoot, address, closed, ready,
     recover_owner::{PausedController, children, debt, expected_debt, replacement_pid, wait_state},
-    reserve, timeout, wire,
+    reserve, timeout,
 };
 use forge_service::store::{LARGE_INDEX_FILE, STANDARD_INDEX_FILE, STORE_SEGMENT_FILE};
 use rustix::{
@@ -18,8 +18,7 @@ use std::{
     time::Duration,
 };
 
-#[path = "../large_two_ack/protocol.rs"]
-mod protocol;
+use crate::protocol;
 
 const FAILED: usize = 3;
 const SIZE: usize = (16 << 20) + 37;

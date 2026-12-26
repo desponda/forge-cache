@@ -3,7 +3,7 @@
 //! cargo test --offline --locked --manifest-path native/service/Cargo.toml --test local_cluster large::supervised_large_store_refuses_a_standard_reopen_and_preserves_pins -- --exact
 use super::{
     Launch, PORT_FIXTURE, START, TestRoot, address, api, closed, ready, refused, request, reserve,
-    timeout, wire,
+    timeout,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -16,8 +16,7 @@ use std::{
     time::Duration,
 };
 
-#[path = "../large_two_ack/protocol.rs"]
-mod protocol;
+use crate::protocol;
 
 const SIZE: usize = (16 << 20) + 37;
 const MAX_OBSERVED_FILE: u64 = 32 << 20;

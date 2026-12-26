@@ -30,6 +30,8 @@ mod lifecycle;
 #[allow(dead_code)]
 #[path = "../examples/growth-load/process.rs"]
 mod process;
+#[path = "large_two_ack/protocol.rs"]
+mod protocol;
 #[path = "local_cluster/ram.rs"]
 mod ram;
 #[path = "local_cluster/recover_missing.rs"]

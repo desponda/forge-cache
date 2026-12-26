@@ -1,7 +1,7 @@
 //! Exercise a real owner byte quota without filling the test filesystem.
 use super::{
-    Launch, PORT_FIXTURE, START, TestRoot, address, api, closed, exact, put, ready, request,
-    reserve, timeout, wire,
+    Launch, PORT_FIXTURE, TestRoot, address, api, closed, exact, put, ready, request, reserve,
+    timeout, wire,
 };
 use api::{
     action_cache_client::ActionCacheClient,
@@ -18,8 +18,7 @@ use std::{
 use tonic::{Code, Request, transport::Channel};
 use wire::google::bytestream::{QueryWriteStatusRequest, WriteRequest};
 
-#[path = "../large_two_ack/protocol.rs"]
-mod protocol;
+use crate::protocol;
 
 const SIZE: usize = OBJECT_LIMIT + 37;
 const OWNER_QUOTA: usize = 18 << 20;
