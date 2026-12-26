@@ -121,3 +121,10 @@ same serving process, then checks the original payload again after
 shutdown. Keep the printed evidence directory with the positive
 `migration.jsonl`, the negative `drift.jsonl`, and the separate
 `fixture.jsonl` verdict.
+
+On Linux, Ctrl-C or SIGTERM cancels the migration. The runner stops the
+active Bazel process group, waits up to five seconds to reap its leader
+and removes the private scratch tree. Cancellation exits with an error.
+Work already acknowledged by the destination remains there, and the
+optional evidence file is retained. Synchronous filesystem operations
+can delay cleanup. SIGKILL bypasses this cleanup.

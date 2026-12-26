@@ -264,6 +264,15 @@ fn run_scenario(root: &Path, owner: &Path, bazel: &Path, jobs: u8, mode: Mode) -
 }
 
 pub(super) fn check_bazel_version(bazel: &Path, root: &Path) -> Result<()> {
+    check_bazel_version_while(bazel, root, || Ok(()))
+}
+
+pub(super) fn check_bazel_version_while(
+    bazel: &Path,
+    root: &Path,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    check()?;
     let version_log = root.join("bazel-version.log");
     let version_errors = root.join("bazel-version.stderr");
     let mut version = command(bazel, root);
@@ -274,7 +283,8 @@ pub(super) fn check_bazel_version(bazel: &Path, root: &Path) -> Result<()> {
         &version_log,
         Some(&version_errors),
     )?
-    .finish(STARTUP_TIMEOUT, || Ok(()))?;
+    .finish(STARTUP_TIMEOUT, &mut check)?;
+    check()?;
     let actual = read_prefix(&version_log, 64)?;
     if actual.strip_suffix(b"\n") != Some(b"bazel 7.6.1") {
         return Err(process::with_log(

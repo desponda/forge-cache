@@ -75,6 +75,13 @@ fn fixture(remote: bool) -> (serde_json::Value, Vec<(String, proof::Artifact)>) 
     (
         json!({
             "targetLabel": "//package:bundle",
+            "commandArgs": ["/bin/bash", "-c", "cat input > output"],
+            "inputs": [{"path": "input", "digest": {
+                "hash": "a".repeat(64), "sizeBytes": "3", "hashFunctionName": "SHA-256"
+            }}],
+            "environmentVariables": [{"name": "LC_ALL", "value": "C"}],
+            "timeoutMillis": "0",
+            "digest": {"hash": "b".repeat(64), "sizeBytes": "148", "hashFunctionName": "SHA256"},
             "mnemonic": "Genrule",
             "listedOutputs": [name],
             "actualOutputs": [{"path": name, "digest": {
@@ -257,6 +264,7 @@ fn a_nonzero_child_exit_is_observed_without_fabricating_hit_counts() {
             &root.path().join("not-written"),
             &console,
             journal,
+            || Ok(()),
         )?;
         panic!("the failing child cannot provide a verified build");
     })
@@ -282,3 +290,6 @@ fn a_nonzero_child_exit_is_observed_without_fabricating_hit_counts() {
     assert_eq!(rows[4], json!({"kind":"terminal","outcome":"failed"}));
     assert_eq!(rows.len(), 5);
 }
+
+#[cfg(target_os = "linux")]
+mod cancelled;

@@ -1,10 +1,12 @@
 //! Verify a canary project against separate trusted loopback cache endpoints.
+mod cancellation;
 mod journal;
 mod proof;
 #[cfg(test)]
 mod tests;
 
 use crate::{evidence, evidence::Result, process::Process, runner};
+use cancellation::Cancellation;
 use journal::Journal;
 use serde_json::{Value, json};
 use std::{
@@ -107,16 +109,18 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     else {
         return Err("usage: bazel-evidence migrate [--evidence PATH] BAZEL WORKSPACE PREVIOUS_URL DESTINATION_URL TARGET OUTPUT [OUTPUT ...]".into());
     };
+    let mut cancellation = Cancellation::new()?;
     let mut journal = Journal::open(evidence_path, selected.len())?;
     let result = run_trial(
         Path::new(bazel),
         Path::new(workspace),
-        previous,
-        destination,
+        [previous, destination],
         target,
         selected,
         &mut journal,
-    );
+        &mut cancellation,
+    )
+    .and_then(|report| cancellation.check().map(|()| report));
     let terminal = journal.terminal(result.is_ok());
     match (result, terminal) {
         (Ok(report), Ok(())) => {
@@ -131,12 +135,13 @@ pub(super) fn run(args: &[String]) -> Result<()> {
 fn run_trial(
     bazel: &Path,
     workspace: &Path,
-    previous: &str,
-    destination: &str,
+    [previous, destination]: [&str; 2],
     target: &str,
     selected: &[String],
     journal: &mut Journal,
+    cancellation: &mut Cancellation,
 ) -> Result<Value> {
+    cancellation.check()?;
     let previous = endpoint(previous)?;
     let destination = endpoint(destination)?;
     if previous == destination {
@@ -158,15 +163,22 @@ fn run_trial(
         return Err("expected a Bazel workspace root with a WORKSPACE file".into());
     }
     let bazel = runner::standalone_bazel(bazel)?;
-    let scratch = runner::Scratch::new(&env::temp_dir())?;
-    let trial = Trial {
-        root: scratch.path(),
-        workspace,
-        bazel,
-        target,
-        selected,
-    };
-    let result = trial.verify(previous, destination, journal);
+    cancellation.check()?;
+    with_scratch(&env::temp_dir(), |root| {
+        Trial {
+            root,
+            workspace,
+            bazel,
+            target,
+            selected,
+        }
+        .verify(previous, destination, journal, cancellation)
+    })
+}
+
+fn with_scratch<T>(parent: &Path, run: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let scratch = runner::Scratch::new(parent)?;
+    let result = run(scratch.path());
     let cleanup = scratch.remove();
     match (result, cleanup) {
         (Ok(report), Ok(())) => Ok(report),
@@ -215,14 +227,22 @@ fn verify_phases(
 }
 
 impl Trial<'_> {
-    fn verify(&self, previous: &str, destination: &str, journal: &mut Journal) -> Result<Value> {
+    fn verify(
+        &self,
+        previous: &str,
+        destination: &str,
+        journal: &mut Journal,
+        cancellation: &mut Cancellation,
+    ) -> Result<Value> {
+        cancellation.check()?;
         for name in ["home", "tmp"] {
             fs::create_dir(self.root.join(name)).map_err(|e| format!("create {name}: {e}"))?;
         }
-        runner::check_bazel_version(&self.bazel, self.root)?;
+        runner::check_bazel_version_while(&self.bazel, self.root, || cancellation.check())?;
         let baseline = verify_phases(previous, destination, journal, |phase, address, journal| {
-            self.build(phase, address, journal)
+            self.build(phase, address, journal, cancellation)
         })?;
+        cancellation.check()?;
         let actions = baseline.actions.len();
         let phases: Vec<_> = Phase::ALL
             .iter()
@@ -265,7 +285,9 @@ impl Trial<'_> {
         phase: Phase,
         address: &str,
         journal: &mut Journal,
+        cancellation: &mut Cancellation,
     ) -> Result<proof::Observation> {
+        cancellation.check()?;
         let name = phase.name();
         let base = self.root.join(name);
         let log = self.root.join(format!("{name}.json"));
@@ -292,7 +314,10 @@ impl Trial<'_> {
             .args(phase.flags(address))
             .args(["--", self.target]);
         let mut child = Process::start(command, name, &console, None)?;
-        wait_build(&mut child, phase, &log, &console, journal)?;
+        wait_build(&mut child, phase, &log, &console, journal, || {
+            cancellation.check()
+        })?;
+        cancellation.check()?;
         let transcript = evidence::read_file(&console, 1 << 20)?;
         if String::from_utf8_lossy(&transcript).lines().any(|line| {
             let lower = line.to_ascii_lowercase();
@@ -307,19 +332,28 @@ impl Trial<'_> {
                 &console,
             ));
         }
-        let selected = proof::artifacts(&base, &self.bin_path(&base, name)?, &self.selected)
+        let bin = self.bin_path(&base, name, cancellation)?;
+        let selected = proof::artifacts(&base, &bin, &self.selected)
             .map_err(|error| format!("{name}: {error}"))?;
+        cancellation.check()?;
         let raw = evidence::read_file(&log, evidence::LOG_LIMIT)?;
         let text = std::str::from_utf8(&raw).map_err(|_| format!("{name}: log is not UTF-8"))?;
         let actions = proof::check_log(text, &selected, phase != Phase::Seed)
             .map_err(|error| format!("{name}: {error}"))?;
+        cancellation.check()?;
         Ok(proof::Observation {
             actions,
             outputs: selected,
         })
     }
 
-    fn bin_path(&self, base: &Path, phase: &str) -> Result<PathBuf> {
+    fn bin_path(
+        &self,
+        base: &Path,
+        phase: &str,
+        cancellation: &mut Cancellation,
+    ) -> Result<PathBuf> {
+        cancellation.check()?;
         let output = self.root.join(format!("{phase}-bin.path"));
         let errors = self.root.join(format!("{phase}-bin.stderr"));
         let mut command = self.command(base);
@@ -331,7 +365,8 @@ impl Trial<'_> {
             "bazel-bin",
         ]);
         Process::start(command, "Bazel output directory", &output, Some(&errors))?
-            .finish(INFO_TIMEOUT, || Ok(()))?;
+            .finish(INFO_TIMEOUT, || cancellation.check())?;
+        cancellation.check()?;
         let bytes = evidence::read_file(&output, 4096)?;
         let path = std::str::from_utf8(&bytes)
             .ok()
@@ -348,9 +383,13 @@ fn wait_build(
     log: &Path,
     console: &Path,
     journal: &mut Journal,
+    mut check: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     let deadline = Instant::now() + BUILD_TIMEOUT;
     let error = loop {
+        if let Err(error) = check() {
+            break error;
+        }
         match child.poll() {
             Ok(Some(status)) => {
                 journal.build_exit(phase, status.success())?;
