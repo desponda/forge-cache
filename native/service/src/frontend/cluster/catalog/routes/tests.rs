@@ -24,11 +24,7 @@ const PINS_A: [[u8; 32]; 3] = [[31; 32], [32; 32], [33; 32]];
 const PINS_B: [[u8; 32]; 3] = [[41; 32], [42; 32], [43; 32]];
 
 fn initial(base: &Config) -> Routes {
-    Routes {
-        aborts: 0,
-        current: base.members.clone(),
-        next: None,
-    }
+    Routes::initial(base)
 }
 
 fn rechecksum(bytes: &mut Vec<u8>) {
@@ -87,8 +83,10 @@ fn each_policy_pins_bootstrap_and_expanded_routes() {
 
         let pending = initial(base).begin(base, FIRST, PINS_A, 1).unwrap();
         let active = pending.finish().unwrap();
-        for routes in [pending, active] {
+        let aborted = pending.abort().unwrap();
+        for routes in [pending, active, aborted] {
             let bytes = routes.encode(base).unwrap();
+            assert_eq!(bytes, frame(base, &routes));
             let loaded = Routes::decode(base, &bytes, 0).unwrap();
             assert_eq!(loaded.encode(base).unwrap(), bytes);
             assert!(Routes::decode(other, &bytes, 0).is_err());
@@ -253,3 +251,5 @@ fn rejects_collisions_and_capacity_overruns() {
     assert!(Routes::decode(&base, &bytes, base.endpoints[0]).is_err());
     assert!(Routes::decode(&base, &bytes, base.groups[0][0]).is_err());
 }
+
+mod replacement;
