@@ -435,6 +435,14 @@ async fn live_union_estimate_matches_stopped_growth_and_historical_paging() {
     let retry = left.page(&root, &actions, ROW_LIMIT, cursor).await;
     left.compare(&retry, &sorted_left[128..]);
     assert_eq!(retry["next_cursor"], "done");
+    // Reserve the new triple while the old roster still owns every
+    // endpoint. Binding port zero after shutdown can reuse a saved port.
+    let reservations: [_; 3] =
+        std::array::from_fn(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+    let new_ports = reservations
+        .each_ref()
+        .map(|listener| listener.local_addr().unwrap().port());
+    let [a, b, c] = new_ports;
     for (i, service) in owners.into_iter().enumerate() {
         let service = service.unwrap();
         verify(&service, &old_groups[i / 3], |index, _| {
@@ -446,20 +454,24 @@ async fn live_union_estimate_matches_stopped_growth_and_historical_paging() {
     assert_eq!(members(&actions), original);
     crash(open);
 
-    let reservations: [_; 3] =
-        std::array::from_fn(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
-    let new_ports = reservations
-        .each_ref()
-        .map(|listener| listener.local_addr().unwrap().port());
-    let [a, b, c] = new_ports;
     let targets: [_; 3] = std::array::from_fn(|i| root.store(&format!("target{i}")).unwrap());
-    let mut grow = cmd(&root);
-    grow.arg("grow")
-        .arg(&actions)
-        .args(["2", &format!("{a},{b},{c}")])
-        .args(&old_dirs)
-        .args(&targets);
-    let output = success(run(grow).await);
+    let grow = |first: u16| {
+        let mut command = cmd(&root);
+        command
+            .arg("grow")
+            .arg(&actions)
+            .args(["2", &format!("{first},{b},{c}")])
+            .args(&old_dirs)
+            .args(&targets);
+        command
+    };
+    // Reproduce the collision deterministically. The original roster
+    // and the empty target directories must still permit a valid retry.
+    let duplicate = run(grow(ports[0])).await;
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("replica ports must be distinct"));
+    refuse(duplicate, false);
+    assert_eq!(members(&actions), original);
+    let output = success(run(grow(a)).await);
     let fields: Vec<_> = output.split_whitespace().collect();
     let moved_count = moved_left.count + moved_right.count;
     let moved_bytes = moved_left.bytes + moved_right.bytes;
