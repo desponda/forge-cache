@@ -41,15 +41,32 @@ upload, and the warm and repeat phases only read.
 
 Read `explain-warm-edit.txt` in the printed evidence directory. It should
 show the input change in `fixtures/after.stat`, then the derived change in
-`disk.report` consumed by `release.report`. The verifier checks exact small
-output bytes, the hash of each binary and report, and the two-output change
-set. It fails on an unexpected cache outcome, build error, or cache warning.
-Retain the scratch directory to inspect raw spawn logs, transcripts, and
-fingerprints, or recheck the generated receipts offline:
+`disk.report` consumed by `release.report`. The verifier checks every saved
+hash against the original artifact in each phase's retained Bazel output
+base, checks copied small outputs byte-for-byte, and requires all six ELF
+outputs to remain present and match their hashes. It reruns `forge-service
+explain` on each pair of raw phase JSON logs and requires byte-identical
+explanations. It fails on an unexpected cache outcome, build error, or cache
+warning.
+
+Keep the whole scratch directory, including the sibling `base-cold`,
+`base-warm`, `base-edit`, and `base-repeat` output bases, for offline
+inspection or failure replay. Supply the evidence directory and the same
+trusted Forge executable used for the trial:
 
 ```sh
-test/team-workspace/verify.sh /absolute/path/to/evidence
+test/team-workspace/verify.sh \
+  /absolute/path/printed/by/the/runner/evidence \
+  /opt/forge/bin/forge-service
 ```
+
+The verifier accepts only the runner's `evidence` directory, its exact
+sibling phase output bases, and a canonical absolute executable path. It
+checks only the known artifact names, bounds receipts and Forge output to
+1 MiB, bounds each build output to 8 MiB, and gives each explanation a
+10-second deadline. A managed runner sets `FORGE_WORKSPACE_MANAGED=1` to use
+GNU `timeout --foreground` for those explanation subprocesses so the outer
+process group can stop descendants.
 
 This checks one pinned toolchain on one Linux machine. The rules use the
 supplied host compiler and linker. The trial does not establish cross-host
