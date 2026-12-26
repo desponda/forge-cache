@@ -13,6 +13,8 @@ mod child;
 #[path = "../examples/forge-verify/process.rs"]
 #[allow(dead_code)]
 mod process;
+#[path = "quorum_pool/retire_action.rs"]
+mod retire_action;
 #[allow(dead_code)]
 mod support;
 #[path = "quorum_pool/wire.rs"]

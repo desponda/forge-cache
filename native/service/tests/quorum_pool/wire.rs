@@ -13,7 +13,7 @@ use tonic::{
 pub(super) struct Item {
     bytes: Vec<u8>,
     digest: api::Digest,
-    action: api::Digest,
+    pub(super) action: api::Digest,
 }
 
 impl Item {
@@ -29,7 +29,7 @@ impl Item {
         }
     }
 
-    fn result(&self) -> api::ActionResult {
+    pub(super) fn result(&self) -> api::ActionResult {
         api::ActionResult {
             stdout_digest: Some(self.digest.clone()),
             exit_code: 7,
@@ -94,7 +94,11 @@ pub(super) async fn seed(channel: &Channel, item: &Item) -> Result<()> {
         .into_inner();
     let [row]: [_; 1] = reply.responses.try_into().expect("one write receipt");
     assert_eq!(row.digest.as_ref(), Some(&item.digest));
-    assert_eq!(row.status.expect("explicit write status").code, 0);
+    assert_eq!(
+        row.status.as_ref().map_or(0, |status| status.code),
+        0,
+        "{row:?}"
+    );
     let result = item.result();
     let echoed = actions
         .update_action_result(request(api::UpdateActionResultRequest {

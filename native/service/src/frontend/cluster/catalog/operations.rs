@@ -311,6 +311,48 @@ impl Catalog {
         Ok(data.to_vec())
     }
 
+    pub(super) async fn retire_action_at(
+        &self,
+        digest: Key,
+        size: u64,
+        expected: i64,
+    ) -> Result<(), Status> {
+        if expected <= 0 || size > i64::MAX as u64 {
+            return Err(Status::invalid_argument("invalid action size or revision"));
+        }
+        let key = record::action_key(digest, size);
+        let snapshot = self.snapshot(std::slice::from_ref(&key)).await?;
+        if snapshot.epoch.routes.next.is_some() {
+            return Err(Status::failed_precondition(
+                "action retirement requires active placement",
+            ));
+        }
+        let row = snapshot.rows[0]
+            .as_ref()
+            .ok_or_else(|| Status::not_found("missing action"))?;
+        if row.revision != expected {
+            return Err(Status::aborted("action revision changed"));
+        }
+        let bytes = record::open_action(&key, &row.value)?.len() as u64;
+        let usage = snapshot.usage.retire_action(bytes)?;
+        // A concurrent change or ambiguous response requires a new inventory
+        // observation, never an automatic re-plan or replay.
+        if !self
+            .client
+            .retire_action(
+                (&snapshot.epoch.bytes, snapshot.epoch.revision),
+                (digest, size, expected),
+                (usage, snapshot.revision),
+            )
+            .await?
+        {
+            return Err(Status::aborted(
+                "action, catalog usage, or placement changed during retirement",
+            ));
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     async fn put_action(&self, digest: Key, size: u64, data: &[u8]) -> Result<(), Status> {
         self.put_action_at(digest, size, data, None)

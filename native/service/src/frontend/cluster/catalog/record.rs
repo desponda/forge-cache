@@ -216,6 +216,22 @@ impl Usage {
             ..self
         })
     }
+
+    pub(super) fn retire_action(self, size: u64) -> Result<Self, Status> {
+        self.validate()?;
+        let invalid = || Status::data_loss("inconsistent existing catalog action size");
+        let actions = self.actions.checked_sub(1).ok_or_else(invalid)?;
+        let action_bytes = self
+            .action_bytes
+            .checked_sub(size)
+            .filter(|&bytes| size <= MAX_PAYLOAD as u64 && bytes <= actions * MAX_PAYLOAD as u64)
+            .ok_or_else(invalid)?;
+        Ok(Self {
+            actions,
+            action_bytes,
+            ..self
+        })
+    }
 }
 
 fn add_with_limit(current: u64, n: u64, limit: u64, message: &'static str) -> Result<u64, Status> {
