@@ -64,6 +64,23 @@ another item's corruption, a fallback miss cannot clear a prior
 integrity or availability error, and a rebuilding catalog keeps the
 streaming path. A successful verified retry may still complete the hit.
 
+## Weighted cache-hit evidence
+
+Run the [paired Bazel log comparison](CACHE_DIAGNOSIS.md#weight-remote-hits-by-reference-execution-time)
+on two completed builds with fresh output bases. Check exact reference
+nanoseconds, coverage when a spawn changes, and full exclusion of
+ambiguous or contradictory records.
+
+For a reproducible Bazel 7.6.1 gate, run the
+[Rust workspace trial and its offline weighted acceptance check](../test/team-workspace/README.md#check-execution-time-weighted-cache-hits).
+It checks the original logs, the edit and repeat, a cold control, and a
+private copy with one hit marker removed.
+
+```sh
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin forge-service explain
+cargo test --locked --offline --manifest-path native/service/Cargo.toml --test explain_build
+```
+
 ## Concurrent batch publication
 
 Use the [pressure launcher](../native/service/examples/quorum-pressure/README.md)
@@ -528,6 +545,22 @@ Run [the real-voter replacement checks](QUORUM_REPLACE.md#exercise-original-and-
 for both an original and an appended owner. Confirm that each test runs
 and that it rejects the retired volume. The copy worker and the routers
 need distinct scratch directories. These are Linux loopback checks.
+
+Run the focused copy tests before the real-voter trial.
+
+```sh
+cargo test --offline --locked --manifest-path native/service/Cargo.toml \
+  --bin forge-service rebuild_large::tests
+```
+
+Require a complete verified read after another worker fills the missing
+copy. Check that a permanent staging refusal, a different capacity error
+and a failed final status all stop the worker without a second upload. For a timing check,
+repeat the original-slot trial five times on each of two simultaneous
+Linux guests with separate stores. On one ARM64 host, three of five runs
+of the original worker on one guest failed with busy upload staging under
+competing load. With bounded readback both guests passed all five trials.
+This sample exercises the race and gives no fleet failure rate.
 
 The focused worker test uses six local owner stores and a test catalog.
 It holds 65 repair records for a mismatched owner across two scan pages.

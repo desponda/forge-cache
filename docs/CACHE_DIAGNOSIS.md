@@ -37,6 +37,75 @@ the detail list. Keep the logs and report private because target labels
 and paths can be sensitive. Diagnosing a remote lookup or upload failure
 requires separate Bazel or cache-service evidence.
 
+## Weight remote hits by reference execution time
+
+Use the same Bazel 7 version, target, inputs and build configuration in
+both runs. Use a trusted cache endpoint so Bazel records an action digest.
+The reference forces local execution and can seed the cache. The candidate
+reads from the cache. Reuse `service`, `target` and `remote_cache` from
+the steps above, with a fresh private log directory.
+
+```sh
+umask 077
+logs=$(mktemp -d) || exit 1
+for phase in reference candidate; do
+  case "$phase" in
+    reference) accept=false; upload=true ;;
+    candidate) accept=true; upload=false ;;
+  esac
+  bazel --output_base="$logs/base-$phase" build "$target" \
+    --remote_cache="$remote_cache" --remote_executor= --disk_cache= \
+    --remote_accept_cached="$accept" --remote_upload_local_results="$upload" \
+    --noexperimental_remote_cache_async --remote_download_outputs=all \
+    --execution_log_json_file="$logs/$phase.json" || exit 1
+done
+"$service" explain --weighted "$logs/reference.json" "$logs/candidate.json"
+```
+
+The reference must record a successful, remotely cacheable local spawn
+with a positive `metrics.executionWallTime`. The report matches the
+spawn identity and exact logged SHA-256 action digest, including size.
+It corroborates the digest with the recorded command, environment, input
+paths and SHA-256 digests or symlink targets, tool flags, platform
+properties, and timeout. Duplicate environment names or input paths and
+malformed selected fields leave an action unscored. An omitted tool flag,
+link target, platform, or timeout uses the Bazel default. The report uses
+only these selected fields from trusted logs. Use separate checks for
+execution environment equivalence and cached output integrity.
+
+A repeated key or digest, changed action, missing evidence, or unknown
+candidate outcome leaves the reference action unscored. A candidate
+remote hit requires both the remote cache runner and `cacheHit: true`.
+Matched executions and disk hits contribute to the weight denominator
+and earn zero remote-hit weight.
+
+Each declared output path must have a single claimant in each log.
+A shared path excludes the entire action, including a multi-output
+action. Failed, canceled and unkeyed rows can still claim paths in
+`listedOutputs`. A reference overlap contributes to `ambiguous_output`
+and removes its weight from the eligible time. A candidate overlap
+contributes to `ambiguous_candidate` and leaves the eligible reference
+time intact. The checker compares exact declared paths and caps each log
+at 100,000 output claims.
+
+The `forge-explain-weighted-v1` JSON report includes reference and
+candidate record counts, matched actions, matched remote hits, and
+exclusion counts. Candidate remote-hit records include unscored
+observations, for example a hit on a changed action. Nanoseconds are
+exact decimal strings. The two rates are rounded down to parts per
+million and are null when their denominator is zero.
+
+| Rate | Numerator | Denominator |
+| --- | --- | --- |
+| `matched_reference_time_coverage_ppm` | Reference execution time of all matches | Reference execution time of all eligible actions |
+| `matched_weighted_remote_hit_rate_ppm` | Reference execution time of matched remote hits | Reference execution time of all matches |
+
+Check both rates together. A high hit rate at low coverage describes a
+small share of eligible reference execution time. Summed local execution times can
+overlap. Use separate evidence for build wall time, worker CPU, endpoint
+attribution and spend. The report omits paths, action digests, labels,
+arguments and environment values.
+
 ## Explain a known output digest
 
 Use the lowercase SHA-256 and exact decimal byte size recorded in the

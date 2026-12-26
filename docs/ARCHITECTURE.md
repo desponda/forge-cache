@@ -380,6 +380,12 @@ the enrolled identity in a version 2 catalog record. All routers must
 understand that format before selection. A resumed worker takes a fresh
 cut and checks copies already on the replacement. A completion report
 covers the selected receipts. New repair obligations can still be pending.
+For objects above 16 MiB, both routers may be repairing the same missing
+copy when a rebuild tries to upload it. If the owner refuses staging as
+busy, the worker spends its existing readback budget on up to six checks
+of that pin. Only a clean absence allows another check. A complete verified
+read counts as coverage without adding to the worker's restored count.
+The worker never replays that upload or retires the routers' repair row.
 See the [volume lifetime decision](decisions/0030-replaceable-data-volumes.md)
 for placement, replacement history and the remaining host-loss gate.
 
