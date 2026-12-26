@@ -152,7 +152,7 @@ fn pause_after_absence(revision: i64) -> io::Result<()> {
     gate.write_all(&revision.to_be_bytes())?;
     let mut release = [0];
     gate.read_exact(&mut release)?;
-    if release != [b'R'] {
+    if release != *b"R" {
         return Err(io::Error::other("invalid sweep drill release"));
     }
     Ok(())
