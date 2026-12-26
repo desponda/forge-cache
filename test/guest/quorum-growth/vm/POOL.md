@@ -66,3 +66,23 @@ across boots.
 CARGO_BUILD_JOBS=1 cargo run --locked --offline \
   --manifest-path native/service/Cargo.toml --example quorum-guests -- pooled-outage "$ROOT"
 ```
+
+## Observed paired run
+
+Harness revision `53a78f50` passed both phases on one Apple Silicon
+host with ten isolated Linux guests. The Linux service and probe were
+the unchanged ARM64 musl development binaries built at `4a0d680e`.
+The two earlier fresh attempts ended after the six-row debt audit.
+The diagnostic attempt captured only one original worker-ready line
+through the stderr pipe, and the probe refused to signal a worker.
+Bounded regular-file capture let the probe verify both original workers
+and the replacement in the next run.
+
+The paired verifier matched all ten original files across twenty boot
+identities and checked all four owner and voter outage witnesses. It
+confirmed eight outage writes and their actions, unchanged debt of six
+across replacement, and zero debt after owner rejoin while the third
+voter was down. Reopen verified nine objects and actions on both client
+channels and 27 direct copies. All guests exited cleanly and the six
+bridge receipts reported zero drops. Re-running the verifier produced
+the same report. This was a correctness run on one physical host.
