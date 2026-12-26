@@ -23,7 +23,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{task::JoinSet, time::timeout};
+use tokio::{sync::oneshot, time::timeout};
 
 const VERSION: &str = "paused-owner-writeback-v1";
 const USAGE: &str = "streamed-owner-cost writeback FORGE_SERVICE --dedicated-volume";
@@ -112,19 +112,29 @@ async fn sync_volume(path: &Path, volume: &File, root: &Arc<TrialDir>) -> Result
     let fd = volume.try_clone()?;
     let root = root.clone();
     let started = Instant::now();
-    // Dropping the set cancels queued work. An in-progress kernel flush
-    // retains the trial directory and the original open volume descriptor.
-    let mut worker = JoinSet::new();
-    worker.spawn_blocking(move || {
+    flush(move || {
         let _root = root;
         syncfs(&fd).map_err(io::Error::from)
-    });
-    timeout(SYNC_LIMIT, worker.join_next())
-        .await
-        .map_err(|_| "dedicated-volume syncfs deadline exceeded")?
-        .ok_or("missing writeback worker")???;
+    })
+    .await?;
     check_mount(path, volume)?;
     Ok(ns(started))
+}
+
+async fn flush(job: impl FnOnce() -> io::Result<()> + Send + 'static) -> Result<()> {
+    // The kernel flush cannot be cancelled. A runtime-owned blocking job
+    // would make shutdown wait even after the RPC deadline. Only one flush
+    // runs at a time. A timeout ends the trial without starting another.
+    let (done, wait) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("owner-syncfs".into())
+        .spawn(move || {
+            let _ = done.send(job());
+        })?;
+    timeout(SYNC_LIMIT, wait)
+        .await
+        .map_err(|_| "dedicated-volume syncfs deadline exceeded")???;
+    Ok(())
 }
 
 fn require_segment(sample: &Sample, expected: u64) -> Result<()> {
@@ -280,6 +290,40 @@ pub(super) async fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn cancellation_can_exit_while_the_device_is_still_busy() {
+        use std::sync::mpsc;
+        let (release, waiting) = mpsc::channel();
+        let (exited, shutdown) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        let runner = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let (started, entered) = tokio::sync::oneshot::channel();
+                let blocked = flush(move || {
+                    started.send(()).unwrap();
+                    waiting.recv_timeout(Duration::from_secs(15)).unwrap();
+                    finished.send(()).unwrap();
+                    Ok(())
+                });
+                tokio::select! {
+                    result = blocked => panic!("unexpected early flush {result:?}"),
+                    event = entered => event.unwrap(),
+                }
+            });
+            drop(rt);
+            exited.send(()).unwrap();
+        });
+        let stopped = shutdown.recv_timeout(Duration::from_secs(3));
+        release.send(()).unwrap();
+        runner.join().unwrap();
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        stopped.expect("runtime shutdown waited for the blocked flush");
+    }
 
     #[test]
     fn requires_one_binary_and_exact_dedicated_volume_flag() {
