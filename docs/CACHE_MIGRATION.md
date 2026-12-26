@@ -118,6 +118,12 @@ This exercises the selected target and files. It does not copy cache
 databases or metadata, populate untouched targets, copy new entries
 back to the previous endpoint, or verify every physical replica.
 Different flags or toolchains may generate different cache keys.
+
+For a bounded 13-action workspace rehearsal that seeds only one target and
+checks a closed destination plus route-back, see the
+[partial workspace migration guide](../test/team-workspace/MIGRATION.md).
+An earlier run recorded 13 source hits, 4 destination hits plus 9 local
+executions, and 13 rollback hits. The stricter script trial is still pending.
 For an output mismatch or an unexpected action outcome, use the
 [cache diagnosis guide](CACHE_DIAGNOSIS.md) with locally collected logs.
 
