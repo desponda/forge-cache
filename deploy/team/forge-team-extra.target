@@ -1,0 +1,7 @@
+[Unit]
+Description=Forge team cache opt-in second storage triple
+PartOf=forge-team-backend.target
+Wants=forge-team-owner@4.service forge-team-owner@5.service forge-team-owner@6.service
+
+[Install]
+WantedBy=forge-team-backend.target
