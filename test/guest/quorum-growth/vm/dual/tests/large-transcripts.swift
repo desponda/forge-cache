@@ -426,6 +426,17 @@ private func testLiveLoss(_ root: URL) throws {
         "DUAL_OWNER4_RELAY slot=\(slot) boot=\(boot(slot)) state=\(state)"
     }
 
+    var warmProbe = ProbeFixture(verb: "large-live-warm")
+    for _ in 1...3 { warmProbe.append("read", .file, router: "a") }
+    warmProbe.append("get_action", .action, router: "a")
+    var heldProbe = ProbeFixture(verb: "large-live-held")
+    heldProbe.append("read", .file, router: "a")
+    heldProbe.append("read", .sidecar, router: "a")
+    func block(_ probe: ProbeFixture) -> [String] {
+        ["DUAL_REPORT \(probe.verb)"] + probe.rows + ["DUAL_REPORT_END \(probe.verb)"]
+    }
+    let warmBlock = block(warmProbe), heldBlock = block(heldProbe)
+
     var consoles: [[String]] = []
     for slot in 1...12 {
         let cold = root.appendingPathComponent("reopen/node\(slot).log")
@@ -447,7 +458,7 @@ private func testLiveLoss(_ root: URL) throws {
             }
             let status = try report(rows, "large-cold-status")[0]
             let end = rows.firstIndex(of: "DUAL_REPORT_END large-cold")! + 1
-            rows.insert(contentsOf: ["DUAL_REPORT large-disk-loss"] + probe + [
+            rows.insert(contentsOf: warmBlock + heldBlock + ["DUAL_REPORT large-disk-loss"] + probe + [
                 "DUAL_REPORT_END large-disk-loss", "DUAL_REPORT large-live-loss-status", status,
                 "DUAL_REPORT_END large-live-loss-status"
             ], at: end)
@@ -495,9 +506,17 @@ private func testLiveLoss(_ root: URL) throws {
     try refuses("invalid or late owner4 stop receipt") { _ = try largeLaunch(root, phase: "live-loss", recovery: cut) }
     try seal(consoles, slowStop: true)
     try refuses("invalid or late owner4 stop receipt") { _ = try largeLaunch(root, phase: "live-loss", recovery: cut) }
-    try seal(consoles, cutEvidence: cutRow.replacingOccurrences(of: "warm_slot=11", with: "warm_slot=12"))
-    try refuses("missing or mismatched pre-cut owner4 payload") { _ = try largeLaunch(root, phase: "live-loss", recovery: cut) }
     var bad = consoles
+    let routerBClose = bad[11].firstIndex(of: relay(12, "closed"))!
+    bad[11].insert(relay(12, "warm bytes=1048576"), at: routerBClose)
+    try seal(bad, cutEvidence: cutRow.replacingOccurrences(of: "warm_slot=11", with: "warm_slot=12"))
+    try refuses("missing or mismatched pre-cut owner4 payload") { _ = try largeLaunch(root, phase: "live-loss", recovery: cut) }
+    bad = consoles
+    let heldLast = bad[0].firstIndex(of: "DUAL_REPORT_END large-live-held")! - 1
+    bad[0][heldLast] = bad[0][heldLast].replacingOccurrences(of: #""size":97"#, with: #""size":96"#)
+    try seal(bad)
+    try refuses("invalid large-live-held probe") { _ = try largeLaunch(root, phase: "live-loss", recovery: cut) }
+    bad = consoles
     bad[10] = bad[10].map { $0.replacingOccurrences(of: "bytes=1048576", with: "bytes=1048575") }
     try seal(bad)
     try refuses("invalid warm owner4 payload receipt") { _ = try largeLaunch(root, phase: "live-loss", recovery: cut) }
@@ -532,11 +551,26 @@ private func testLiveLoss(_ root: URL) throws {
     premature[10].insert(warmRow, at: premature[10].firstIndex(where: { $0.hasPrefix("DUAL_LARGE_SPOOL ") })!)
     try refuses("owner4 payload was observed before go") { _ = try live.next(premature) }
     guard case .mark("go")? = try live.next(partial),
-          try live.next(partial) == nil,
-          case .stopOwner4(slot: 11, bytes: 1048576)? = try live.next(premature) else {
+          try live.next(premature) == nil else {
+        throw Failure("cut released before the client warm report")
+    }
+    var onlyB = partial
+    onlyB[0] += warmBlock
+    onlyB[11].insert(relay(12, "warm bytes=1048576"), at: onlyB[11].firstIndex(where: { $0.hasPrefix("DUAL_LARGE_SPOOL ") })!)
+    try require(try live.next(onlyB) == nil, "router B payload released the router A cut")
+    var malformedWarm = premature
+    malformedWarm[0] += warmBlock
+    let warmStart = malformedWarm[0].firstIndex(of: "DUAL_REPORT large-live-warm")! + 1
+    malformedWarm[0][warmStart] = malformedWarm[0][warmStart].replacingOccurrences(of: #""via":"a""#, with: #""via":"b""#)
+    try refuses("invalid large-live-warm probe") { _ = try live.next(malformedWarm) }
+    premature[0] += warmBlock
+    guard case .stopOwner4(slot: 11, bytes: 1048576)? = try live.next(premature) else {
         throw Failure("live owner4 cut did not follow the exact warm report")
     }
     partial = premature
+    var earlyHeld = partial
+    earlyHeld[0] += heldBlock
+    try refuses("held probe reported before owner4-routes-closed") { _ = try live.next(earlyHeld) }
     partial[10].insert(relay(11, "closed"), at: partial[10].firstIndex(where: { $0.hasPrefix("DUAL_LARGE_SPOOL ") })!)
     try refuses("owner4 relay closed before the owner stopped") { _ = try live.next(partial) }
     try live.owner4StopConfirmed()
@@ -544,6 +578,13 @@ private func testLiveLoss(_ root: URL) throws {
     partial[11].insert(relay(12, "closed"), at: partial[11].firstIndex(where: { $0.hasPrefix("DUAL_LARGE_SPOOL ") })!)
     guard case .mark("owner4-routes-closed")? = try live.next(partial) else {
         throw Failure("both route closures did not release the live-loss probe")
+    }
+    var earlyDegraded = partial
+    earlyDegraded[0].append("DUAL_REPORT large-disk-loss")
+    try refuses("degraded probe started before the held read report") { _ = try live.next(earlyDegraded) }
+    partial[0] = consoles[0].filter { !$0.hasPrefix("FORGE_VM_EXIT=") }
+    guard case .mark("stop")? = try live.next(partial), live.readyToStop else {
+        throw Failure("validated held and degraded reads did not complete")
     }
 }
 

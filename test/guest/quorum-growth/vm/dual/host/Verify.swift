@@ -250,7 +250,7 @@ func hostReceipt(_ rows: [String], _ phase: String, _ consoles: [GuestConsole], 
                     ["disk-loss", "live-loss"].contains(phase) && f["slot"] == "2" || f["isolated"] == "0"),
                 "invalid or lossy LAN record")
         } else if want == "HOST_OWNER4_CUT_REQUEST " {
-            guard let slot = number(f["warm_slot"]), (11...12).contains(slot),
+            guard let slot = number(f["warm_slot"]), slot == 11,
                   let bytes = number(f["warm_bytes"]), disks.count == slots,
                   record == "HOST_OWNER4_CUT_REQUEST slot=5 boot=\(consoles[4].boot) disk=\(disks[4]) warm_slot=\(slot) warm_bytes=\(bytes)",
                   try liveOwner4Relay(consoles[slot - 1].rows, slot: slot, boot: consoles[slot - 1].boot).warm == bytes else {

@@ -202,7 +202,7 @@ struct Evidence {
         var profiles = 0
         var owner4RoutesOpen = 0
         var liveClosed = 0
-        var warm: (slot: Int, bytes: Int)?
+        var warmRouterA: Int?
         for (index, rows) in lines.enumerated() {
             if let boot = try one(rows, "DUAL_BOOT ") {
                 let f = try words(boot)
@@ -241,7 +241,7 @@ struct Evidence {
                 let receipt = try liveOwner4Relay(rows, slot: index + 1, boot: boots[index])
                 if let bytes = receipt.warm {
                     try require(replay || step >= 3, "owner4 payload was observed before go")
-                    if warm == nil { warm = (index + 1, bytes) }
+                    if index == 10 { warmRouterA = bytes }
                 }
                 if receipt.closed {
                     try require(replay || owner4Stopped, "owner4 relay closed before the owner stopped")
@@ -266,9 +266,21 @@ struct Evidence {
         let observed = boots.filter { !$0.isEmpty }
         try require(Set(observed).count == observed.count, "duplicate boot identity")
         let control = lines[0]
-        if liveLoss != nil && !replay && step < 5 {
-            try require(try one(control, "DUAL_REPORT large-disk-loss") == nil,
-                        "degraded probe started before owner4-routes-closed")
+        if let liveLoss, !replay {
+            let heldEnd = try one(control, "DUAL_REPORT_END large-live-held")
+            if step < 5 {
+                try require(heldEnd == nil && one(control, "DUAL_REPORT large-live-held") == nil,
+                            "held probe reported before owner4-routes-closed")
+                try require(try one(control, "DUAL_REPORT large-disk-loss") == nil,
+                            "degraded probe started before owner4-routes-closed")
+            } else if step == 5 {
+                if let degraded = control.firstIndex(of: "DUAL_REPORT large-disk-loss") {
+                    guard let heldEnd, let held = control.firstIndex(of: heldEnd), held < degraded else {
+                        throw Failure("degraded probe started before the held read report")
+                    }
+                }
+                if heldEnd != nil { try validateLiveHeld(control, cut: liveLoss) }
+            }
         }
         if candidateAttached != nil && step < 6 {
             try require(try one(control, "DUAL_REPORT large-disk-candidate") == nil,
@@ -305,10 +317,11 @@ struct Evidence {
             step = 3
             return .mark("go")
         case 3 where liveLoss != nil:
-            guard let liveLoss, let warm, control.contains("DUAL_REPORT_END large-cold") else { return nil }
-            try validateLiveWarm(control, cut: liveLoss)
+            guard let liveLoss, control.contains("DUAL_REPORT_END large-live-warm") else { return nil }
+            try validateLiveStreamWarm(control, cut: liveLoss)
+            guard let bytes = warmRouterA else { return nil }
             step = 4
-            return .stopOwner4(slot: warm.slot, bytes: warm.bytes)
+            return .stopOwner4(slot: 11, bytes: bytes)
         case 4 where liveLoss != nil:
             guard owner4Stopped && liveClosed == 2 else { return nil }
             step = 5

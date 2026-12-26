@@ -73,9 +73,24 @@ func validateLiveWarm(_ control: [String], cut: RecoveryCut) throws {
     try validateLargeProbes(Array(control[(begin+1)..<end]), verb: "large-cold", pins: cut.pins)
 }
 
+func validateLiveStreamWarm(_ control: [String], cut: RecoveryCut) throws {
+    try validateLiveWarm(control, cut: cut)
+    guard let coldEnd = control.firstIndex(of: "DUAL_REPORT_END large-cold"),
+          let warmStart = control.firstIndex(of: "DUAL_REPORT large-live-warm"),
+          coldEnd < warmStart else {
+        throw Failure("live stream warm report precedes the cold probe")
+    }
+    try validateLargeProbes(report(control, "large-live-warm"), verb: "large-live-warm", pins: cut.pins)
+}
+
+func validateLiveHeld(_ control: [String], cut: RecoveryCut) throws {
+    try validateLargeProbes(report(control, "large-live-held"), verb: "large-live-held", pins: cut.pins)
+}
+
 func validateLiveLossReports(_ control: [String], cut: RecoveryCut) throws {
     var expected = ["DUAL_BOOT", "DUAL_LARGE_PROFILE", "DUAL_BOOTSTRAP", "DUAL_COLD", "DUAL_LARGE_CONFIG"]
-    for name in ["large-cold-status", "large-cold", "large-disk-loss", "large-live-loss-status"] {
+    for name in ["large-cold-status", "large-cold", "large-live-warm", "large-live-held",
+                 "large-disk-loss", "large-live-loss-status"] {
         expected += ["DUAL_REPORT \(name)", "DUAL_REPORT_END \(name)"]
     }
     expected += ["DUAL_LARGE_SPOOL", "DUAL_CONTROL_COMPLETE"]
@@ -84,7 +99,8 @@ func validateLiveLossReports(_ control: [String], cut: RecoveryCut) throws {
         return row.hasPrefix("DUAL_REPORT") ? row : String(row.prefix { $0 != " " })
     }
     try require(observed == expected, "unexpected or reordered live-loss control reports")
-    try validateLiveWarm(control, cut: cut)
+    try validateLiveStreamWarm(control, cut: cut)
+    try validateLiveHeld(control, cut: cut)
     _ = try checkLargeStatus(control, name: "large-live-loss-status", revision: cut.revision, generation: 2, objects: 4)
     try validateLargeProbes(report(control, "large-disk-loss"), verb: "large-disk-loss", pins: cut.pins)
 }
@@ -98,5 +114,5 @@ func verifyLiveLoss(_ root: URL) throws {
                 "live-loss did not use the original verified images")
     try require(try verifiedLargeManifest(root.appendingPathComponent("live-loss"), "live-loss", launch.rows) == cut.manifest,
                 "live-loss executable manifest differs from the prior boots")
-    print("DUAL_LIVE_LOSS_VERIFIED ms=\(launch.duration) revision=\(cut.revision) generation=2 owner=4 warm_direct_copies=12 degraded_direct_copies=9 routed_results_per_probe=10")
+    print("DUAL_LIVE_LOSS_VERIFIED ms=\(launch.duration) revision=\(cut.revision) generation=2 owner=4 warm_direct_copies=12 degraded_direct_copies=9 routed_results_per_probe=10 held_stream_reads=2")
 }
