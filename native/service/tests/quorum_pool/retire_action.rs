@@ -9,6 +9,8 @@ use support::Service;
 
 use tonic::Code;
 
+#[path = "retire_action/concurrent.rs"]
+mod concurrent;
 #[path = "retire_action/ledger.rs"]
 mod ledger;
 #[path = "retire_action/pressure.rs"]
