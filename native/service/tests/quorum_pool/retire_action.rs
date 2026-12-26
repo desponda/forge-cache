@@ -3,6 +3,7 @@ use super::*;
 use ledger::Ledger;
 use prost::Message;
 use rpc::{Blob, Client};
+use serde_json::Value;
 use std::fs;
 use support::Service;
 
@@ -21,9 +22,47 @@ fn retirement(config: &Path, action: &api::Digest, revision: i64) -> Command {
     command
 }
 
-fn retire(config: &Path, action: &api::Digest, revision: i64) -> Output {
-    process::output(&mut retirement(config, action, revision), START, CAPTURE)
-        .expect("bounded retirement command")
+fn retire(command: &mut Command) -> Output {
+    process::output(command, START, CAPTURE).expect("bounded retirement command")
+}
+
+fn list_actions(config: &Path, limit: &str, cursor: &str) -> Value {
+    let output = process::output(
+        service("quorum-inventory")
+            .env("FORGE_MIRROR_ACKS", "2")
+            .arg(config)
+            .args(["actions", limit, cursor]),
+        Duration::from_secs(25),
+        32 * 1024,
+    )
+    .expect("bounded inventory command");
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+    let page: Value = serde_json::from_slice(&output.stdout).expect("inventory page JSON");
+    assert_eq!(page["schema"], "forge-quorum-inventory-v1");
+    assert_eq!(page["kind"], "actions");
+    page
+}
+
+fn check_selection(row: &Value, action: &api::Digest, revision: i64) {
+    assert_eq!(row["sha256"], action.hash);
+    assert_eq!(row["size"], action.size_bytes.to_string());
+    assert_eq!(row["mod_revision"], revision.to_string());
+}
+
+fn retire_selection(config: &Path, row: &Value) -> Command {
+    let mut command = service("quorum-retire-action");
+    command.env("FORGE_MIRROR_ACKS", "2").arg(config);
+    for field in ["sha256", "size", "mod_revision"] {
+        command.arg(
+            row[field]
+                .as_str()
+                .expect("decimal revision and digest fields"),
+        );
+    }
+    command
 }
 
 #[test]
@@ -89,10 +128,10 @@ async fn exercise() -> Result<()> {
     assert_eq!(receipts.len(), 3);
     assert_eq!(ledger.usage(), [3, 0, 0]);
 
-    let selected = rpc::digest(b"action identity");
-    let sibling = api::Digest {
-        size_bytes: selected.size_bytes + 1,
-        ..selected.clone()
+    let sibling = rpc::digest(b"action identity");
+    let selected = api::Digest {
+        size_bytes: sibling.size_bytes + 1,
+        ..sibling.clone()
     };
     let prior = result("first.txt", &prior_blob);
     let updated = result("updated-with-a-longer-path.txt", &new_blob);
@@ -105,25 +144,60 @@ async fn exercise() -> Result<()> {
     let old_revision = row.mod_revision;
     assert!(old_revision > 0);
     assert_eq!(a.update(&sibling, &other).await?, other);
+    let before = ledger.actions();
+    assert_eq!(before.len(), 2);
+    let other_key = before.keys().find(|candidate| *candidate != key).unwrap();
+    let first_page = list_actions(&catalog.config, "1", "-");
+    let [first_row] = first_page["entries"].as_array().unwrap().as_slice() else {
+        panic!("expected one action on the first page");
+    };
+    check_selection(first_row, &sibling, before[other_key].mod_revision);
+    assert_eq!(first_page["remaining"], 1);
+    let cursor = first_page["next_cursor"].as_str().expect("continuation");
+
     assert_eq!(b.update(&selected, &updated).await?, updated);
     let both = ledger.actions();
     let revision = both[key].mod_revision;
     assert!(revision > old_revision);
     assert_eq!(both.len(), 2);
-    let other_key = both.keys().find(|candidate| *candidate != key).unwrap();
     let total = (other.encoded_len() + updated.encoded_len()) as u64;
     assert_eq!(ledger.usage(), [3, 2, total]);
 
-    let stale = refusal(&mut retirement(&catalog.config, &selected, old_revision));
+    let historical = list_actions(&catalog.config, "1", cursor);
+    assert_eq!(historical["revision"], first_page["revision"]);
+    assert_eq!(
+        historical["placement_revision"],
+        first_page["placement_revision"]
+    );
+    assert_eq!(historical["remaining"], 0);
+    assert!(historical["next_cursor"].is_null());
+    let [stale_row] = historical["entries"].as_array().unwrap().as_slice() else {
+        panic!("expected one action on the historical continuation");
+    };
+    check_selection(stale_row, &selected, old_revision);
+    assert_eq!(stale_row["result_bytes"], prior.encoded_len().to_string());
+    let stale = refusal(&mut retire_selection(&catalog.config, stale_row));
     assert!(stale.contains("action revision changed"), "{stale}");
     assert_eq!(a.action(&selected).await?, updated);
     assert_eq!(ledger.actions(), both);
     assert_eq!(ledger.usage(), [3, 2, total]);
 
+    let fresh = list_actions(&catalog.config, "2", "-");
+    let [sibling_row, current_row] = fresh["entries"].as_array().unwrap().as_slice() else {
+        panic!("expected both actions on a fresh inventory cut");
+    };
+    assert_eq!(sibling_row, first_row);
+    check_selection(current_row, &selected, revision);
+    assert_eq!(
+        current_row["result_bytes"],
+        updated.encoded_len().to_string()
+    );
+    assert!(fresh["revision"].as_i64().unwrap() > historical["revision"].as_i64().unwrap());
+
     let foreign = root.path().join("foreign.conf");
     fs::copy(&catalog.config, &foreign)?;
     catalog::perturb(&foreign);
-    let changed = refusal(&mut retirement(&foreign, &selected, revision));
+    let changed = refusal(&mut retire_selection(&foreign, current_row));
     assert!(
         changed.contains("catalog placement does not match the pinned history"),
         "{changed}"
@@ -131,7 +205,7 @@ async fn exercise() -> Result<()> {
     assert_eq!(ledger.actions(), both);
     assert_eq!(ledger.usage(), [3, 2, total]);
 
-    let retired = retire(&catalog.config, &selected, revision);
+    let retired = retire(&mut retire_selection(&catalog.config, current_row));
     assert!(
         retired.status.success(),
         "exact revision retirement failed: {retired:?}"
@@ -151,9 +225,16 @@ async fn exercise() -> Result<()> {
     assert_eq!(remaining[other_key], both[other_key]);
     assert_eq!(ledger.usage(), [3, 1, other.encoded_len() as u64]);
     assert_eq!(ledger.receipts(), receipts);
+    let after = list_actions(&catalog.config, "2", "-");
+    assert_eq!(
+        after["entries"].as_array().unwrap().as_slice(),
+        std::slice::from_ref(sibling_row)
+    );
+    assert_eq!(after["remaining"], 0);
+    assert!(after["next_cursor"].is_null());
 
     // An operator retry after losing a response must never debit the row twice.
-    let replay = refusal(&mut retirement(&catalog.config, &selected, revision));
+    let replay = refusal(&mut retire_selection(&catalog.config, current_row));
     assert!(replay.contains("missing action"), "{replay}");
     assert_eq!(ledger.actions(), remaining);
     assert_eq!(ledger.usage(), [3, 1, other.encoded_len() as u64]);
