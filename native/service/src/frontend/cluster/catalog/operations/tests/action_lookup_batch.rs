@@ -45,10 +45,15 @@ fn index_of(d: &api::Digest) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Healthy,
+    Rebuilding,
     Singleton,
     Publish,
     UnaryBusy,
     Corrupt,
+    CorruptThenBusy,
+    RecoveredAfterCorruption,
+    UnavailableThenBusy,
+    MixedFailures,
     WrongMember,
     MissingReceipt,
     Pause,
@@ -62,6 +67,7 @@ struct Trace {
 
 #[derive(Clone)]
 struct Owner {
+    slots: Arc<tokio::sync::Semaphore>,
     trace: Arc<Mutex<Trace>>,
     mode: Mode,
     entered: Arc<Notify>,
@@ -71,7 +77,13 @@ struct Owner {
 impl Owner {
     fn pin<T>(&self, request: &Request<T>) -> Result<u8, Status> {
         let received = request.metadata().get(REPLICA).unwrap();
-        let member = (1..=3)
+        let pins = if self.mode == Mode::Rebuilding {
+            [1, 9, 3]
+        } else {
+            [1, 2, 3]
+        };
+        let member = pins
+            .into_iter()
             .find(|&i| received.as_encoded_bytes() == member_header(&[i; 32]).as_bytes())
             .expect("expected a standard owner pin");
         if self.mode == Mode::WrongMember {
@@ -93,6 +105,9 @@ impl ByteStream for Owner {
             .find(|&i| *name == format!("blobs/{}/{}", digest(i).hash, FILE_BYTES))
             .expect("fixture resource");
         self.trace.lock().unwrap().streams.push((member, index));
+        if matches!(self.mode, Mode::CorruptThenBusy | Mode::UnavailableThenBusy) {
+            return Err(Status::not_found("stream fallback miss"));
+        }
         Ok(Response::new(Box::pin(iter([Ok(ReadResponse {
             data: data(index),
         })]))))
@@ -130,6 +145,17 @@ impl ContentAddressableStorage for Owner {
             assert_eq!(unique.len(), indexes.len());
             trace.batches.push(unique);
         }
+        if matches!(
+            self.mode,
+            Mode::CorruptThenBusy | Mode::RecoveredAfterCorruption | Mode::UnavailableThenBusy
+        ) {
+            // The first owner replied. Make every subsequent unary admission
+            // fail without racing response delivery or the peer rotation.
+            self.slots.close();
+        }
+        if self.mode == Mode::UnavailableThenBusy {
+            return Err(Status::unavailable("owner unavailable"));
+        }
         if self.mode == Mode::Pause {
             self.entered.notify_one();
             self.release.notified().await;
@@ -139,14 +165,28 @@ impl ContentAddressableStorage for Owner {
                 .digests
                 .into_iter()
                 .zip(indexes)
-                .map(|(digest, index)| batch_read_blobs_response::Response {
-                    digest: Some(digest),
-                    data: data(if self.mode == Mode::Corrupt && index == 0 {
-                        1
-                    } else {
-                        index
-                    }),
-                    ..Default::default()
+                .enumerate()
+                .map(|(position, (digest, index))| {
+                    if self.mode == Mode::MixedFailures && position == 0 {
+                        return batch_read_blobs_response::Response {
+                            digest: Some(digest),
+                            status: crate::status(Some(Status::not_found("first item missing"))),
+                            ..Default::default()
+                        };
+                    }
+                    let corrupt = self.mode == Mode::MixedFailures
+                        || (index == 0
+                            && matches!(
+                                self.mode,
+                                Mode::Corrupt
+                                    | Mode::CorruptThenBusy
+                                    | Mode::RecoveredAfterCorruption
+                            ));
+                    batch_read_blobs_response::Response {
+                        digest: Some(digest),
+                        data: data(if corrupt { FILES } else { index }),
+                        ..Default::default()
+                    }
                 })
                 .collect(),
         }))
@@ -191,17 +231,26 @@ async fn exercise(mode: Mode) {
         drop(ledger.apply_mutations(updates.into_iter().map(|op| op.op.unwrap())));
     }
     let epoch = operator.installed().unwrap().unwrap();
+    if mode == Mode::Rebuilding {
+        let rebuilding = epoch
+            .routes
+            .begin_replacement(&operator.base, 1, [2; 32], [9; 32])
+            .unwrap();
+        operator.advance(&epoch, &rebuilding, None).await.unwrap();
+    }
     let writer = Arc::new(Catalog::new(&operator.base).unwrap());
     let mut router = base_router(writer).unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let channel = connect_owner(listener.local_addr().unwrap().port()).unwrap();
+    let slots = Arc::new(tokio::sync::Semaphore::new(usize::from(
+        mode != Mode::UnaryBusy,
+    )));
     for peer in Arc::make_mut(&mut router.shards).iter_mut().flatten() {
         peer.owner = channel.clone();
-        if mode == Mode::UnaryBusy {
-            peer.unary = Arc::new(tokio::sync::Semaphore::new(0));
-        }
+        peer.unary = slots.clone();
     }
     let owner = Owner {
+        slots,
         trace: Arc::default(),
         mode,
         entered: Arc::default(),
@@ -263,7 +312,9 @@ async fn exercise(mode: Mode) {
         match mode {
             Mode::Singleton => 1,
             Mode::Publish => 3 * FILES,
-            Mode::UnaryBusy => FILES,
+            Mode::UnaryBusy | Mode::Rebuilding => FILES,
+            Mode::CorruptThenBusy | Mode::UnavailableThenBusy => 3,
+            Mode::RecoveredAfterCorruption => 1,
             _ => 0,
         }
     );
@@ -272,7 +323,7 @@ async fn exercise(mode: Mode) {
             assert_eq!(reply.unwrap().into_inner(), result);
             assert_eq!(trace.batches, [(0..FILES).collect::<BTreeSet<_>>()]);
         }
-        Mode::Singleton | Mode::UnaryBusy => {
+        Mode::Singleton | Mode::UnaryBusy | Mode::Rebuilding => {
             assert_eq!(reply.unwrap().into_inner(), result);
             assert!(trace.batches.is_empty());
         }
@@ -297,6 +348,24 @@ async fn exercise(mode: Mode) {
                     BTreeSet::from([0]),
                 ]
             );
+        }
+        Mode::CorruptThenBusy | Mode::UnavailableThenBusy => {
+            let expected = if mode == Mode::CorruptThenBusy {
+                Code::DataLoss
+            } else {
+                Code::Unavailable
+            };
+            assert_eq!(reply.unwrap_err().code(), expected);
+            assert_eq!(trace.batches.len(), 1);
+        }
+        Mode::RecoveredAfterCorruption => {
+            assert_eq!(reply.unwrap().into_inner(), result);
+            assert_eq!(trace.batches.len(), 1);
+            assert_eq!(trace.streams[0].1, 0);
+        }
+        Mode::MixedFailures => {
+            assert_eq!(reply.unwrap_err().code(), Code::DataLoss);
+            assert_eq!(trace.batches.len(), 3);
         }
         Mode::WrongMember => {
             assert_eq!(reply.unwrap_err().code(), Code::Unavailable);
@@ -341,7 +410,28 @@ async fn batch_action_hit_uses_stream_proofs_when_unary_admission_is_busy() {
 }
 
 #[tokio::test]
+async fn fallback_miss_preserves_observed_corruption_until_bytes_are_verified() {
+    exercise(Mode::RecoveredAfterCorruption).await;
+    exercise(Mode::CorruptThenBusy).await;
+}
+
+#[tokio::test]
+async fn fallback_miss_preserves_observed_unavailability() {
+    exercise(Mode::UnavailableThenBusy).await;
+}
+
+#[tokio::test]
+async fn first_missing_item_does_not_mask_other_corrupt_batch_items() {
+    exercise(Mode::MixedFailures).await;
+}
+
+#[tokio::test]
 async fn singleton_lookup_and_action_publication_keep_stream_proofs() {
     exercise(Mode::Singleton).await;
     exercise(Mode::Publish).await;
+}
+
+#[tokio::test]
+async fn rebuilding_catalog_uses_streams_under_the_selected_pins() {
+    exercise(Mode::Rebuilding).await;
 }
