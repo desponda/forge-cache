@@ -37,6 +37,8 @@ stop reconstruction mid-copy and resume against the published placement.
 
 1. **Finish a build through disk loss.** The [live guest stop](../test/guest/quorum-growth/vm/dual/large/README.md#hold-a-router-connection-across-live-owner-loss)
    preserved both deferred downloads on one connection after a hit.
+   A [second run](VERIFICATION.md#rejoin-during-an-upload-and-repair-trial)
+   kept two streams open and repaired a new upload after same-disk rejoin.
    Exercise an entire build under pressure on independent hosts. Bound
    failure time with no spare, then [rebuild online](QUORUM_REPLACE.md#when-a-local-disk-disappears)
    with a repair bandwidth limit.

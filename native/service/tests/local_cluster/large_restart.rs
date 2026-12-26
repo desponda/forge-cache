@@ -2,7 +2,10 @@
 //! an acknowledged sealed write made while the original owner was dead.
 use super::{
     Launch, PORT_FIXTURE, ROLES, TestRoot, address, closed, ready,
-    recover_owner::{PausedController, children, debt, expected_debt, replacement_pid, wait_state},
+    recover_owner::{
+        PausedController, children, debt, expected_debt, replacement_pid, wait_group_exit,
+        wait_stopped,
+    },
     reserve, timeout,
 };
 use forge_service::store::{LARGE_INDEX_FILE, STANDARD_INDEX_FILE, STORE_SEGMENT_FILE};
@@ -95,7 +98,7 @@ async fn exercise() {
     // serving, while the victim cannot be replaced until we release the gate.
     let controller = PausedController::pause(parent).await;
     pidfd_send_signal(&originals[FAILED], Signal::KILL).unwrap();
-    wait_state(before[FAILED], b'Z').await;
+    wait_group_exit(&originals[FAILED]).await;
     closed(ports[FAILED]);
     protocol::read(&mut routed, None, &kept).await;
     protocol::write(&mut routed, &fresh).await;
@@ -107,8 +110,8 @@ async fn exercise() {
     }
     let pending = expected_debt(1, SIZE);
     debt(&root, &actions, pending.clone(), None).await;
-    wait_state(parent, b'T').await;
-    wait_state(before[FAILED], b'Z').await;
+    wait_stopped(parent).await;
+    wait_group_exit(&originals[FAILED]).await;
     closed(ports[FAILED]);
     drop(controller);
 

@@ -6,10 +6,11 @@ extra_phase=
 case "${1:-}" in
     --disk-loss) extra_phase=disk-loss; shift ;;
     --live-loss) extra_phase=live-loss; shift ;;
+    --live-repair) extra_phase=live-repair; shift ;;
 esac
 here=${0:A:h}
 [[ $# == 2 && -d "$1" && ! -L "$1" && -f "$2" && ! -L "$2" ]] || {
-    print -u2 -- "usage: $0 [--disk-loss|--live-loss] STAGED_TRIAL SHARED_WORKER_LOCK"
+    print -u2 -- "usage: $0 [--disk-loss|--live-loss|--live-repair] STAGED_TRIAL SHARED_WORKER_LOCK"
     exit 2
 }
 root=${1:A}
@@ -39,6 +40,19 @@ check_extra() {
             [[ -f "$root/$marker" && ! -L "$root/$marker" ]] &&
                 printf 'shared-large-live-loss-v1 owner=4\n' | cmp -s - "$root/$marker" || exit 2
         done
+    elif [[ "$extra_phase" == live-repair ]]; then
+        for input in live-repair-plan live-repair.sh repair-relay.sh; do
+            for entry in "inputs/$input" "live-repair/bin/$input"; do
+                [ -f "$root/$entry" ] && [ -s "$root/$entry" ] && [ ! -L "$root/$entry" ] || exit 2
+            done
+            cmp -s "$root/inputs/$input" "$root/live-repair/bin/$input" || exit 2
+            awk -v entry="inputs/$input" '$2 == entry {n++} END {exit n != 1}' "$root/inputs.sha256"
+            awk -v entry="live-repair/bin/$input" '$2 == entry {n++} END {exit n != 1}' "$root/live-repair-inputs.sha256"
+        done
+        printf 'shared-large-live-repair-v1 owner=4\n' | cmp -s - "$root/inputs/live-repair-plan" || exit 2
+        [ -f "$root/live-repair/bin/settings" ] && [ ! -L "$root/live-repair/bin/settings" ] &&
+            printf 'live-repair\n' | cmp -s - "$root/live-repair/bin/settings" || exit 2
+        awk '$2 == "live-repair/bin/settings" {n++} END {exit n != 1}' "$root/live-repair-inputs.sha256"
     fi
     (cd "$root" && shasum -a 256 -c "$extra_phase-inputs.sha256" --quiet)
 }
@@ -66,7 +80,9 @@ for phase in "${phases[@]}"; do
         exit 2
     fi
     [[ ! -e "$dir/host.log" && ! -L "$dir/host.log" && ! -e "$dir/host.running" && ! -L "$dir/host.running" ]] || exit 2
-    if /usr/bin/timeout -k 5 325 "$root/dual-host" "$launch_verb" "$root" "$phase" >"$dir/host.running" 2>"$dir/host.err"; then
+    phase_limit=325
+    if [[ "$phase" == live-repair ]]; then phase_limit=240; fi
+    if /usr/bin/timeout -k 5 "$phase_limit" "$root/dual-host" "$launch_verb" "$root" "$phase" >"$dir/host.running" 2>"$dir/host.err"; then
         mv -n -- "$dir/host.running" "$dir/host.log"
         [[ ! -e "$dir/host.running" ]] || exit 1
     else
