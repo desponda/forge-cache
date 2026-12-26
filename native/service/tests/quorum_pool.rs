@@ -204,10 +204,9 @@ async fn exercise() -> Result<()> {
         unreachable!()
     };
     let contested = refusal(&mut pool(&catalog.config, addr.port()));
+    let address_in_use = rustix::io::Errno::ADDRINUSE.raw_os_error();
     assert!(
-        contested
-            .to_ascii_lowercase()
-            .contains("address already in use"),
+        contested.contains(&format!("(os error {address_in_use})")),
         "{contested}"
     );
     assert!(TcpStream::connect_timeout(&addr.into(), CALL).is_ok());
