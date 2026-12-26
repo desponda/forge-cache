@@ -324,6 +324,24 @@ case $tool in
     forge-service|forge-double)
         event "forge:$*"
         case ${1-} in
+            quorum-summary)
+                [ "$#" -eq 2 ] && [ "$2" = "$state/quorum.conf" ] &&
+                    [ "$0" = "$home/.local/bin/forge-service" ] &&
+                    [ "$PATH" = /usr/bin:/bin ] && [ "$LC_ALL" = C ] &&
+                    [ "${FORGE_MIRROR_ACKS-}" = 2 ] && [ -z "${CARGO_NET_OFFLINE+x}" ] ||
+                    unexpected 'quorum-summary requires the installed executable, clean environment and exact enrolled config'
+                [ -s "$state/quorum.conf" ] && [ -f "$fixture/active-backend" ] || exit 1
+                case $mode in
+                    summary-partial)
+                        printf '%s\n' 'Capacity observation: incomplete' 'Port 19102: transport error'
+                        printf '%s\n' 'one or more owners lack a complete capacity observation' >&2
+                        exit 1
+                        ;;
+                    summary-pool-exits) rm "$fixture/active-pool" ;;
+                    summary-invocation-changes) : >"$fixture/invocation-changed" ;;
+                esac
+                printf '%s\n' 'Quorum: active | generation 1 | required ACKs: 2' 'Capacity observation: complete'
+                ;;
             check|probe|ready|readiness)
                 case " $* " in
                     *19000*) pool_readiness ;;
