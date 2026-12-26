@@ -62,6 +62,10 @@ const ANOTHER_FRAME_FIRST: u8 = 2;
 type Item = ([u8; 32], u64);
 type ReadStream = Pin<Box<dyn Stream<Item = Result<ReadResponse, Status>> + Send>>;
 
+// A sibling process between fork and exec can briefly inherit a segment
+// descriptor from another test. Keep strict, immediate reopen checks.
+static TOPOLOGY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Blob {
     item: Item,
     data: [u8; 4],
@@ -113,9 +117,16 @@ struct Gate {
     release: watch::Receiver<bool>,
 }
 
+// Stopping a tonic listener does not join connections or blocking reads.
+// The last reference releases the segment before dropping its sender.
+struct SourceData {
+    store: Store,
+    _alive: mpsc::Sender<()>,
+}
+
 #[derive(Clone)]
 struct Source {
-    store: Arc<Store>,
+    data: Arc<SourceData>,
     identity: MetadataValue<Ascii>,
     rows: Arc<Vec<Blob>>,
     first_frame: Arc<AtomicU8>,
@@ -182,7 +193,7 @@ impl ByteStream for Source {
                         .map_err(|_| Status::cancelled("fixture gate dropped"))?;
                     drop(live);
                 }
-                let data = tokio::task::spawn_blocking(move || source.store.get(key, size))
+                let data = tokio::task::spawn_blocking(move || source.data.store.get(key, size))
                     .await
                     .map_err(|_| Status::internal("fixture source task failed"))?
                     .map_err(|_| Status::data_loss("fixture source integrity failure"))?
@@ -199,12 +210,16 @@ async fn start_source(
     rows: Arc<Vec<Blob>>,
     first_frame: Arc<AtomicU8>,
     gate: Gate,
+    alive: mpsc::Sender<()>,
     scripted: &mut JoinSet<()>,
 ) -> u16 {
     let mut store = open(path);
     let identity = sha2::digest::Output::<Sha256>::from(store.ensure_member_id().unwrap());
     let source = Source {
-        store: Arc::new(store),
+        data: Arc::new(SourceData {
+            store,
+            _alive: alive,
+        }),
         identity: format!("{identity:x}").parse().unwrap(),
         rows,
         first_frame,
@@ -224,8 +239,12 @@ async fn start_source(
     port
 }
 
+#[track_caller]
 fn open(path: &Path) -> Store {
-    Store::open(path, 16 << 20, 1024, 4096).unwrap()
+    match Store::open(path, 16 << 20, 1024, 4096) {
+        Ok(store) => store,
+        Err(e) => panic!("open {}: {e:?}", path.display()),
+    }
 }
 
 fn start(root: &TestRoot, command: std::process::Command) -> Service {
@@ -301,6 +320,7 @@ struct Fixture {
     ports: [[u16; 3]; 2],
     owners: Vec<Service>,
     scripted: JoinSet<()>,
+    drained: mpsc::Receiver<()>,
     first_frame: Arc<AtomicU8>,
     release: [watch::Sender<bool>; 2],
     events: [mpsc::Receiver<Held>; 2],
@@ -338,6 +358,7 @@ impl Fixture {
         let first_frame = Arc::new(AtomicU8::new(0));
         let mut ports = [[0; 3]; 2];
         let mut scripted = JoinSet::new();
+        let (alive, drained) = mpsc::channel(1);
         let mut owners = Vec::with_capacity(4);
         for (group, (dirs, gate)) in dirs.iter().zip(gates).enumerate() {
             ports[group][0] = start_source(
@@ -345,6 +366,7 @@ impl Fixture {
                 ledger[group].clone(),
                 first_frame.clone(),
                 gate,
+                alive.clone(),
                 &mut scripted,
             )
             .await;
@@ -362,6 +384,7 @@ impl Fixture {
             ports,
             owners,
             scripted,
+            drained,
             first_frame,
             release: [release0, release1],
             events: [events0, events1],
@@ -400,7 +423,12 @@ impl Fixture {
         for mut owner in self.owners {
             stop(&mut owner);
         }
-        timeout(STOP, self.scripted.shutdown()).await.unwrap();
+        timeout(STOP, async {
+            self.scripted.shutdown().await;
+            assert!(self.drained.recv().await.is_none());
+        })
+        .await
+        .expect("scripted source still owns a segment");
         for ((paths, blobs), count) in self.dirs.iter().zip(&self.ledger).zip(counts) {
             for path in paths {
                 let store = open(path);
@@ -423,6 +451,7 @@ fn crash(router: &mut Service) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connected_source_stall_does_not_pin_another_groups_durable_repairs() {
+    let _topology = TOPOLOGY.lock().await;
     let mut fixture = Fixture::start([true, false]).await;
     let debt: Vec<_> = fixture
         .ledger
@@ -467,6 +496,7 @@ async fn connected_source_stall_does_not_pin_another_groups_durable_repairs() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn primary_retires_while_its_admitted_helper_is_stalled() {
+    let _topology = TOPOLOGY.lock().await;
     let mut fixture = Fixture::start([true, true]).await;
     let debt = fixture.ledger.each_ref().map(|blobs| blobs[0].item);
     let port = fixture.seed(&debt);

@@ -51,10 +51,11 @@ rejected the original disk after replacing its identity. One process died
 after an action hit. Both delayed downloads completed with that volume
 offline and the catalog stayed unchanged through those reads. Next run the
 [replaceable disk trial](decisions/0030-replaceable-data-volumes.md)
-under sustained traffic on independent hosts. Rehearse the
-[installed repair and append drills](VERIFICATION.md#installed-large-team)
-under a real Linux user manager and verify that a missing required mount
-stops provisioning before it can touch the underlying filesystem.
+under sustained traffic on independent hosts. The [installed repair and append drills](VERIFICATION.md#installed-large-team)
+passed with real Bazel and a systemd user manager. A separate guest
+refused a missing mount and a mismatched volume marker. The installed
+kit keeps voters and owners together. Keep it on persistent storage
+while qualifying replaceable data disks with separate voters.
 
 The [Rust workspace trial](FIRST_BUILD.md#build-three-rust-tools) keeps
 one owner down for four builds and directly checks the repaired copies.
