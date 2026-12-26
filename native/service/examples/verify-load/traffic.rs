@@ -54,6 +54,20 @@ pub struct Action {
 }
 
 impl Action {
+    pub fn large_file(file: &Digest) -> Self {
+        Self {
+            key: digest(b"verify-load large file v1"),
+            result: ActionResult {
+                output_files: vec![OutputFile {
+                    path: "out/large-file".into(),
+                    digest: Some(file.clone()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        }
+    }
+
     pub fn new(id: u32, file: &Digest, log: &Digest) -> Self {
         Self {
             key: digest(&id.to_le_bytes()),
@@ -86,31 +100,46 @@ pub enum Op {
     Lookup,
 }
 
-fn request<T>(value: T) -> Request<T> {
+fn request_with_timeout<T>(value: T, limit: Duration) -> Request<T> {
     let mut request = Request::new(value);
-    request.set_timeout(TIMEOUT);
+    request.set_timeout(limit);
     request
+}
+
+fn request<T>(value: T) -> Request<T> {
+    request_with_timeout(value, TIMEOUT)
 }
 
 impl Op {
     async fn check(self, client: &mut Client, action: &Action) -> std::result::Result<(), Status> {
-        timeout(TIMEOUT, async {
+        self.check_with_timeout(client, action, TIMEOUT).await
+    }
+
+    pub async fn check_with_timeout(
+        self,
+        client: &mut Client,
+        action: &Action,
+        limit: Duration,
+    ) -> std::result::Result<(), Status> {
+        timeout(limit, async {
             let result = match self {
                 Self::Publish => {
+                    let message = UpdateActionResultRequest {
+                        action_digest: Some(action.key.clone()),
+                        action_result: Some(action.result.clone()),
+                        ..Default::default()
+                    };
                     client
-                        .update_action_result(request(UpdateActionResultRequest {
-                            action_digest: Some(action.key.clone()),
-                            action_result: Some(action.result.clone()),
-                            ..Default::default()
-                        }))
+                        .update_action_result(request_with_timeout(message, limit))
                         .await?
                 }
                 Self::Lookup => {
+                    let message = GetActionResultRequest {
+                        action_digest: Some(action.key.clone()),
+                        ..Default::default()
+                    };
                     client
-                        .get_action_result(request(GetActionResultRequest {
-                            action_digest: Some(action.key.clone()),
-                            ..Default::default()
-                        }))
+                        .get_action_result(request_with_timeout(message, limit))
                         .await?
                 }
             }

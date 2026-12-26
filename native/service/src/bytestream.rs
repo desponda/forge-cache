@@ -14,6 +14,7 @@ mod large;
 mod staging;
 mod timed;
 
+pub(crate) use large::AbortQueued;
 pub(crate) mod replay;
 pub(crate) use staging::Budget;
 pub(crate) use timed::timed;

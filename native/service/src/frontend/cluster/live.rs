@@ -245,7 +245,12 @@ impl State {
         if large {
             // Never extend the startup allowance for one absent owner to a
             // newly discovered triple. Require all typed pins before staging.
-            members::require_large_members(std::slice::from_mut(&mut triple), false).await?;
+            members::require_large_members(
+                std::slice::from_mut(&mut triple),
+                false,
+                current.cluster.local_verify,
+            )
+            .await?;
             union::live_profile_page(&triple, None, 1, crate::migration::Profile::Large).await?;
         } else {
             union::live_page(&triple, None, 1).await?;

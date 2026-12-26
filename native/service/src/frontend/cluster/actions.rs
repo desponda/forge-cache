@@ -91,8 +91,8 @@ impl Cluster {
         }
         // Large two-copy CAS acknowledgements do not relax ActionCache
         // publication. Require actual reads from all pins, even when the
-        // CAS route would skip a cooling owner. Lookups retain their
-        // existing behavior and dependency checks still stream the bytes.
+        // CAS route would skip a cooling owner. Only a fresh lookup may
+        // use the large owner's compact confirmation.
         let strict;
         let verifier = if publish && route.tolerate_one && profile == OutputProfile::Large {
             strict = Self {
@@ -273,5 +273,7 @@ impl ActionCache for Cluster {
     }
 }
 
+#[cfg(test)]
+mod large_lookup_tests;
 #[cfg(test)]
 mod large_two_ack_tests;

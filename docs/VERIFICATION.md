@@ -282,6 +282,26 @@ the file through the router and the companion at each original owner.
 Check [the limits and downgrade procedure](decisions/0028-large-action-files.md)
 before enabling large actions. None of these trials used independent hosts.
 
+### Check large action dependencies on their owners
+
+Run these focused checks in the same disposable Linux environment from
+`native/service`. The process tests exercise separate owner and router
+processes and deliberately corrupt bytes on disposable owner volumes.
+
+```sh
+cargo test --locked --offline --bin forge-service -- local_verify:: large_lookup_tests::
+cargo test --locked --offline --test large_cluster -- --include-ignored --test-threads=1 local_hit:: owner_local:: profile_growth::
+```
+
+Check that fresh setup and live append refuse a responding owner without
+support. On strict reopen, a single disconnected owner can be absent.
+Require a fresh check of file and directory dependencies, including after
+corruption and with RAM enabled. A lost or mismatched verification reply
+must never establish a hit. Publication still needs all three copies.
+Use the [paired workload](VERIFY_LOAD.md#large-action-lookup) for traffic
+counts, and the [rollout guide](LARGE_ROUTER.md#opt-in-to-action-dependency-verification)
+to return to streamed checks.
+
 ## Persistent launcher with a real client
 
 Reproduce with a cacheable target using the

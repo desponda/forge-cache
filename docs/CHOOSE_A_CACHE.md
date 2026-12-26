@@ -39,6 +39,13 @@ before depending on new action hits during an outage. Losing a second
 managed owner or the router can stop a local cluster. All profiles need
 a surviving copy from a hit through the later file download.
 
+In the large profile, [verification at the owner](LARGE_ROUTER.md#opt-in-to-action-dependency-verification)
+can avoid moving file bytes during a hit check. A download still needs
+those bytes. A failed read can try another owner before the response
+starts. If the client loses an open response, it must retry. Publishing
+a large action requires three verified copies even when a two-ack policy
+allows degraded [blob uploads](LARGE_REPAIR.md).
+
 For a [local cluster](LOCAL_CLUSTER.md#recover-from-a-managed-owner-exit),
 check [repair status](REPAIR_STATUS.md). After an orderly stop, run
 `./try-forge --resume-cache DIR` or `./try-forge --resume-large-cache DIR SPOOL`
@@ -46,7 +53,9 @@ with the original paths. Strict reopen checks the existing stores.
 
 For a [team cache](TEAM_CACHE.md), use `./team-cache status` and
 `./team-cache summary` to check health, pending repair and headroom.
-The [catalog limits](QUORUM_CAPACITY.md) are 65,536 blob receipts,
-16,384 actions, 64 MiB of encoded action values and 4,096 repair tickets.
+The [catalog limits](QUORUM_CAPACITY.md) apply independently. Allow for
+65,536 published blob receipts, 16,384 live actions and 64 MiB of encoded
+action values. Two-ack mode also caps outstanding repair tickets at 4,096.
+A full catalog can stop writes even with free space on the owners.
 Plan [receipt retirement](QUORUM_TURNOVER.md) before the catalog fills.
 Recovering disk space takes a separate owner maintenance step.

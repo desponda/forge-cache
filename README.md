@@ -105,8 +105,14 @@ clients on a failed router worker must reconnect.
 **Before sizing a deployment.** Standard blobs are limited to 16 MiB.
 The [128 MiB trial](docs/VERIFICATION.md#persistent-large-files) checks
 both a large output and its companion file after restart. This mode uses
-a local action store. The separate shared catalog currently holds up to
-65,536 blob receipts and 16,384 actions or 64 MiB of action data.
+a local action store. An optional [file check at the owner](docs/LARGE_ROUTER.md#opt-in-to-action-dependency-verification)
+keeps file contents off the network during an action lookup. Downloads
+still transfer the file.
+
+The separate shared catalog enforces independent limits of 65,536 blob
+receipts, 16,384 actions and 64 MiB of encoded action data. Two-ack
+mode also caps outstanding repairs at 4,096. A full catalog can refuse
+writes while disks still have space.
 [Measure headroom](docs/QUORUM_CAPACITY.md) before filling it.
 [Receipt retirement](docs/QUORUM_TURNOVER.md) requires an explicit
 format upgrade. Recovering disk blocks is a separate step.

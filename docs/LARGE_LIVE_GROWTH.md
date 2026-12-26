@@ -16,9 +16,21 @@ binaries and preserve both the current and proposed ordered port lists.
 
 | Role | Required settings |
 | --- | --- |
-| Each owner | Run `forge-service DIR PORT` with `FORGE_LARGE_BLOBS=1` and `FORGE_LARGE_INVENTORY=1`. Keep retention, owner tracking, prefill and owner-local verification disabled. |
-| Authority | Run the explicit `forge-service cluster ACTION_DIR PORT P1,P2,P3 ...` with at least one triple, `FORGE_MIRROR_ACKS=3` and `FORGE_CLUSTER_SPOOL_DIR` pointing to an existing absolute private directory separate from the action directory. Keep owner-only settings out of this process. Leave `FORGE_LOCAL_VERIFY`, `FORGE_CLUSTER_READ_FALLBACK` and `FORGE_EDGE_REPAIR` unset or `0`. |
+| Each owner | Run `forge-service DIR PORT` with `FORGE_LARGE_BLOBS=1` and `FORGE_LARGE_INVENTORY=1`. Keep retention, owner tracking and prefill disabled. `FORGE_LOCAL_VERIFY` stays off unless opting into large `GetActionResult` checks. If enabled, set it on every current owner before starting the authority and on each proposed destination owner before append. |
+| Authority | Run the explicit `forge-service cluster ACTION_DIR PORT P1,P2,P3 ...` with at least one triple, `FORGE_MIRROR_ACKS=3` and `FORGE_CLUSTER_SPOOL_DIR` pointing to an existing absolute private directory separate from the action directory. Keep owner-only settings out of this process. `FORGE_LOCAL_VERIFY` stays off by default. When opted in, set it only after all current owners are ready with the setting. Keep `FORGE_CLUSTER_READ_FALLBACK` and `FORGE_EDGE_REPAIR` unset or `0`. |
 | Control client | Run `forge-service grow-live ACTION_DIR GENERATION WEIGHT P1,P2,P3` on the authority host as its user. Clear the spool and dashboard settings from the control client environment. |
+
+With large local verification enabled, authority startup and each live
+append make one implicit empty-blob `ContentVerifier/Verify` probe per
+responding pinned owner. A responding owner without the service refuses
+fresh placement startup or append. Strict reopen can still admit one
+disconnected endpoint. This readiness check does not replace a dependency
+proof. The option changes only fresh `GetActionResult` file dependency
+verification, including directory leaves. Growth copies and repair retain
+their existing verification paths, and action publication still requires
+three verified copies. Use the [large-router rollout and rollback
+procedure](LARGE_ROUTER.md#opt-in-to-action-dependency-verification) for the
+service restarts.
 
 This example uses three acknowledgements and explicit processes.
 See [supervised startup](LOCAL_CLUSTER.md#use-dedicated-large-owners)
@@ -220,6 +232,8 @@ FORGE_CLUSTER_SPOOL_DIR="$SCRATCH" FORGE_MIRROR_ACKS=3 \
 
 The authority reads the generation from disk. It checks the base,
 profile, committed order, action receipt and owner pins before serving.
+If local verification is enabled, retain `FORGE_LOCAL_VERIFY=1` on every
+large owner and the authority at strict reopen.
 Strict startup can tolerate one qualifying disconnected endpoint across
 the placement. Affected writes still require all three acknowledgements.
 Restore the full placement before the next append. Verify exact

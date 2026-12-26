@@ -1,9 +1,14 @@
 //! Measure streamed versus owner-local action dependency validation.
 #![forbid(unsafe_code)]
 
+mod large;
 #[allow(dead_code)]
 #[path = "../ram-load/local.rs"]
 mod local;
+#[allow(dead_code)]
+#[cfg_attr(test, allow(clippy::byte_char_slices, clippy::sliced_string_as_bytes))]
+#[path = "../quorum-drill/relay.rs"]
+mod owner_relay;
 mod procfs;
 mod shared;
 mod traffic;
@@ -20,7 +25,9 @@ use local::{Server, TrialDir};
 use procfs::Sample;
 use serde_json::json;
 use std::{
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     path::Path,
     process::{Command, Stdio},
     sync::Arc,
@@ -201,28 +208,74 @@ async fn run(binary: &Path, quick: bool, loopback_requested: bool) -> Result<()>
     Ok(())
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> Result<()> {
-    let usage = "usage: verify-load FORGE_SERVICE [--quick] [--isolated-loopback]
+const USAGE: &str = "usage: verify-load FORGE_SERVICE [--quick] [--isolated-loopback]
 \
-                 verify-load FORGE_SERVICE --shared ETCD ETCDCTL --isolated-loopback [--quick]";
-    let mut args = env::args_os().skip(1);
-    let binary = args.next().ok_or(usage)?;
+                     verify-load FORGE_SERVICE --shared ETCD ETCDCTL --isolated-loopback [--quick]
+\
+                     verify-load FORGE_SERVICE --large BYTES [--quick] [--isolated-loopback | --no-tcp-proxy] [--parallel-owners]";
+
+struct Arguments {
+    binary: OsString,
+    quick: bool,
+    loopback: bool,
+    large_controls: large::Controls,
+    shared_tools: Option<[OsString; 2]>,
+    large_size: Option<usize>,
+}
+
+fn parse_arguments(mut args: impl Iterator<Item = OsString>) -> Result<Arguments> {
+    let binary = args.next().ok_or(USAGE)?;
     let (mut quick, mut loopback) = (false, false);
+    let mut large_controls = large::Controls::default();
     let mut shared_tools = None;
+    let mut large_size = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--quick") if !quick => quick = true,
             Some("--isolated-loopback") if !loopback => loopback = true,
-            Some("--shared") if shared_tools.is_none() => {
-                shared_tools = Some(shared::Tools::new(
-                    args.next().ok_or(usage)?,
-                    args.next().ok_or(usage)?,
-                )?);
+            Some("--no-tcp-proxy") if !large_controls.no_tcp_proxy => {
+                large_controls.no_tcp_proxy = true;
             }
-            _ => return Err(usage.into()),
+            Some("--parallel-owners") if !large_controls.parallel_owners => {
+                large_controls.parallel_owners = true;
+            }
+            Some("--large") if large_size.is_none() => {
+                large_size = Some(large::size(&args.next().ok_or(USAGE)?)?);
+            }
+            Some("--shared") if shared_tools.is_none() => {
+                shared_tools = Some([args.next().ok_or(USAGE)?, args.next().ok_or(USAGE)?]);
+            }
+            _ => return Err(USAGE.into()),
         }
     }
+    if large_controls.no_tcp_proxy && (large_size.is_none() || loopback || shared_tools.is_some()) {
+        return Err(
+            "--no-tcp-proxy requires --large without --isolated-loopback or --shared".into(),
+        );
+    }
+    if large_controls.parallel_owners && (large_size.is_none() || shared_tools.is_some()) {
+        return Err("--parallel-owners requires --large without --shared".into());
+    }
+    Ok(Arguments {
+        binary,
+        quick,
+        loopback,
+        large_controls,
+        shared_tools,
+        large_size,
+    })
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn main() -> Result<()> {
+    let Arguments {
+        binary,
+        quick,
+        loopback,
+        large_controls,
+        shared_tools,
+        large_size,
+    } = parse_arguments(env::args_os().skip(1))?;
     if !cfg!(target_os = "linux") {
         return Err("verify-load requires Linux procfs".into());
     }
@@ -234,9 +287,20 @@ async fn main() -> Result<()> {
         return Err("shared verify-load requires an isolated loopback-only namespace".into());
     }
     let run = async {
-        match shared_tools {
-            Some(tools) => timeout(shared::RUN_LIMIT, shared::run(&binary, &tools, quick)).await?,
-            None => timeout(RUN_LIMIT, run(&binary, quick, loopback)).await?,
+        match (shared_tools, large_size) {
+            (Some(_), Some(_)) => Err(USAGE.into()),
+            (Some([etcd, etcdctl]), None) => {
+                let tools = shared::Tools::new(etcd, etcdctl)?;
+                timeout(shared::RUN_LIMIT, shared::run(&binary, &tools, quick)).await?
+            }
+            (None, Some(bytes)) => {
+                timeout(
+                    large::RUN_LIMIT,
+                    large::run(&binary, bytes, quick, loopback, large_controls),
+                )
+                .await?
+            }
+            (None, None) => timeout(RUN_LIMIT, run(&binary, quick, loopback)).await?,
         }
     };
     let mut terminate = signal(SignalKind::terminate())?;
@@ -247,5 +311,70 @@ async fn main() -> Result<()> {
             result?;
             Err("interrupted by SIGINT".into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Arguments> {
+        parse_arguments(
+            std::iter::once("forge-service")
+                .chain(args.iter().copied())
+                .map(OsString::from),
+        )
+    }
+
+    #[test]
+    fn large_controls_parse_independently_and_together() {
+        let fixture = "134217728";
+        let plain = parse(&["--large", fixture]).unwrap();
+        assert!(!plain.large_controls.no_tcp_proxy && !plain.large_controls.parallel_owners);
+
+        let direct = parse(&["--no-tcp-proxy", "--large", fixture]).unwrap();
+        assert!(direct.large_controls.no_tcp_proxy && !direct.large_controls.parallel_owners);
+
+        let parallel = parse(&[
+            "--large",
+            fixture,
+            "--parallel-owners",
+            "--isolated-loopback",
+        ])
+        .unwrap();
+        assert!(!parallel.large_controls.no_tcp_proxy && parallel.large_controls.parallel_owners);
+        assert!(parallel.loopback);
+
+        let combined = parse(&[
+            "--large",
+            fixture,
+            "--no-tcp-proxy",
+            "--parallel-owners",
+            "--quick",
+        ])
+        .unwrap();
+        assert!(combined.large_controls.no_tcp_proxy && combined.large_controls.parallel_owners);
+        assert_eq!(combined.large_size, Some(134_217_728));
+        assert!(combined.quick);
+    }
+
+    #[test]
+    fn large_controls_reject_wrong_modes_and_duplicates() {
+        for flag in ["--no-tcp-proxy", "--parallel-owners"] {
+            assert!(parse(&[flag]).is_err());
+            assert!(parse(&["--large", "134217728", flag, flag]).is_err());
+            assert!(
+                parse(&["--shared", "etcd", "etcdctl", "--large", "134217728", flag,]).is_err()
+            );
+        }
+        assert!(
+            parse(&[
+                "--large",
+                "134217728",
+                "--no-tcp-proxy",
+                "--isolated-loopback",
+            ])
+            .is_err()
+        );
     }
 }

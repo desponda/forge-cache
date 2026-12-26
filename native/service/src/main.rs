@@ -1167,7 +1167,7 @@ async fn serve_owner(
         None => None,
         Some(v) if v == "0" => None,
         Some(v) if v == "1" => {
-            if guest_owner || policy.is_some() || track || local_verify || prefill {
+            if guest_owner || policy.is_some() || track || prefill {
                 return Err("FORGE_LARGE_BLOBS requires a dedicated standard owner".into());
             }
             Some(bytestream::Budget::open_with_floor(
@@ -1298,7 +1298,10 @@ async fn serve_owner(
         verifier: replica
             .as_ref()
             .filter(|_| local_verify)
-            .map(|id| local_verify::Verifier::new(cache.clone(), id.clone())),
+            .map(|id| match profile {
+                OwnerProfile::Large => local_verify::Verifier::new_large(cache.clone(), id.clone()),
+                _ => local_verify::Verifier::new(cache.clone(), id.clone()),
+            }),
     };
     let server = serve(shutdown, listener, cache, admission, Some(services));
     // A listening socket would keep passing TCP readiness on an unusable index.

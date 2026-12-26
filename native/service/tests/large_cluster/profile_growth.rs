@@ -159,3 +159,74 @@ async fn large_live_growth_refuses_a_reachable_source_without_inventory() {
     );
     sources.into_iter().chain(destinations).for_each(stop);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_lookup_verifier_is_required_on_responding_members_before_use() {
+    let root = TestRoot::new().unwrap();
+    let owner = |name: String, verify: bool| {
+        let dir = root.store(&name).unwrap();
+        let mut command = root.owner(&dir, 0);
+        command
+            .env("FORGE_LARGE_BLOBS", "1")
+            .env("FORGE_LARGE_INVENTORY", "1")
+            .env("FORGE_LOCAL_VERIFY", if verify { "1" } else { "0" });
+        root.start(command, START)
+            .expect("start pinned fixture owner")
+    };
+    let sources: [Service; 3] = std::array::from_fn(|i| owner(format!("source-{i}"), true));
+    let targets: [Service; 3] = std::array::from_fn(|i| owner(format!("target-{i}"), i != 2));
+    let ports = sources.each_ref().map(|owner| owner.ready.address.port());
+    let next = targets.each_ref().map(|owner| owner.ready.address.port());
+    let spool = root.store("verify-spool").unwrap().canonicalize().unwrap();
+    let command = |dir: &Path, listen, group, existing| {
+        let mut job = root.router(dir, listen, &[group]);
+        job.env("FORGE_CLUSTER_SPOOL_DIR", &spool)
+            .env("FORGE_LOCAL_VERIFY", "1")
+            .env(
+                "FORGE_REQUIRE_EXISTING_STORE",
+                if existing { "1" } else { "0" },
+            );
+        job
+    };
+
+    let refused = root.store("refused-authority").unwrap();
+    let error = match root.start(command(&refused, 0, next, false), START) {
+        Err(error) => error,
+        Ok(_) => panic!("startup accepted a responding large owner without Verify"),
+    };
+    let exit = error.exit.expect("refused router exits before readiness");
+    assert_eq!(exit.status.code(), Some(1), "{exit:?}");
+    assert!(exit.stderr.contains("cannot verify content"), "{exit:?}");
+    assert!(!refused.join("index.v1.redb").exists());
+
+    let authority = root.store("verify-authority").unwrap();
+    let cluster = root
+        .start(command(&authority, 0, ports, false), START)
+        .unwrap();
+    let router_port = cluster.ready.address.port();
+    let membership = fs::read(authority.join("members.v1")).unwrap();
+    let mut grow = Command::new(env!("CARGO_BIN_EXE_forge-service"));
+    grow.env_clear()
+        .arg("grow-live")
+        .arg(&authority)
+        .args(["1", "1"])
+        .arg(next.map(|port| port.to_string()).join(","));
+    let (_stdout, writer) = std::io::pipe().unwrap();
+    let exit = root.start_report(grow, writer).unwrap().wait(RPC).unwrap();
+    assert_eq!(exit.status.code(), Some(1), "{exit:?}");
+    assert!(exit.stderr.contains("cannot verify content"), "{exit:?}");
+    assert_eq!(fs::read(authority.join("members.v1")).unwrap(), membership);
+    check_router_limit(connect(cluster.ready.address).await).await;
+    stop(cluster);
+
+    // A pinned but disconnected owner is still allowed on strict reopen.
+    let [first, second, offline] = sources;
+    stop(offline);
+    let reopened = root
+        .start(command(&authority, router_port, ports, true), START)
+        .expect("strict resume allows one disconnected owner");
+    check_router_limit(connect(reopened.ready.address).await).await;
+    stop(reopened);
+    [first, second].into_iter().chain(targets).for_each(stop);
+    assert_empty_spool(&spool);
+}

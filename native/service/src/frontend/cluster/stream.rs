@@ -179,7 +179,7 @@ pub(super) async fn check_peer(
 // The trusted owner performs a fresh whole-object verification. A compact
 // receipt is valid for this one dependency only. Never use it for blob data.
 async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, Status> {
-    use crate::incoming::REPLICA;
+    use crate::incoming::{LARGE_REPLICA, REPLICA};
     use crate::wire::forge::migration::v1::Entry;
     let expected = peer
         .replica
@@ -213,6 +213,7 @@ async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, St
         let mut ids = pins.iter();
         if ids.next().map(|v| v.as_encoded_bytes()) != Some(expected.as_bytes())
             || ids.next().is_some()
+            || reply.metadata().contains_key(LARGE_REPLICA)
         {
             return Err(invalid());
         }
@@ -227,12 +228,16 @@ async fn verify_at_owner(peer: &Frontend, plan: &Plan) -> Result<ReadAttempt, St
         let trailers = completion::finish(&mut body)
             .await
             .map_err(after_evidence)?;
-        if trailers.contains_key(REPLICA) {
+        if trailers.contains_key(REPLICA) || trailers.contains_key(LARGE_REPLICA) {
             return Err(invalid());
         }
         Ok(Response::new(()))
     };
-    forward_until(check, Instant::now() + PEER_TIMEOUT).await?;
+    forward_until(
+        check,
+        Instant::now() + payload_peer_timeout(plan.size as u64),
+    )
+    .await?;
     Ok(ReadAttempt::Verified)
 }
 
@@ -753,7 +758,12 @@ impl Cluster {
         if size > self.verification_limit() as u64 {
             return Err(Status::not_found("blob exceeds owner limit"));
         }
-        let plan = Plan::verify_only(key, size, self.local_verify);
+        let at_owner = if publish {
+            self.verify_mutations_at_owner()
+        } else {
+            self.local_verify
+        };
+        let plan = Plan::verify_only(key, size, at_owner);
         if !publish {
             self.fetch_verified(&plan, None).await?;
             return Ok(false);

@@ -32,11 +32,7 @@ impl Profile {
                 local_verify: target.local_verify,
             });
         }
-        if target.tolerate_one
-            || target.local_verify
-            || target.early_fallback
-            || target.debt.is_some()
-        {
+        if target.tolerate_one || target.early_fallback || target.debt.is_some() {
             return Err(Status::failed_precondition(
                 "large live action audit requires strict streaming verification",
             ));

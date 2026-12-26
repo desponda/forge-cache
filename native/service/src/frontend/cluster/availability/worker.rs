@@ -199,7 +199,17 @@ async fn copy(
         Some(lease) if size > OBJECT_LIMIT as u64 => {
             repair::copy_large_verified(peers, key, size, permit, lease, first).await
         }
-        _ => repair::copy_verified(peers, key, size, permit, cluster.local_verify, first).await,
+        _ => {
+            repair::copy_verified(
+                peers,
+                key,
+                size,
+                permit,
+                cluster.verify_mutations_at_owner(),
+                first,
+            )
+            .await
+        }
     }
 }
 

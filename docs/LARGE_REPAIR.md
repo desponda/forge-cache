@@ -26,8 +26,10 @@ FORGE_CLUSTER_SPOOL_DIR="$SCRATCH" FORGE_MIRROR_ACKS=2 \
 
 Use `FORGE_REQUIRE_EXISTING_STORE=0` only for initial setup. Save the
 committed generation, full ordered triples, original ports, volume
-identities, paths and feature settings. Keep early read fallback, local
-replica verification and edge repair disabled. Keep the owners append-only.
+identities, paths and feature settings. Keep early read fallback and
+edge repair disabled. This drill uses streamed checks. Optional
+[verification at the owner](LARGE_ROUTER.md#opt-in-to-action-dependency-verification)
+affects only action lookups. Keep the owners append-only.
 
 Budget up to two 128 MiB scratch files on the authority, shared by
 large reads, uploads, repair and growth. At most one file is for background

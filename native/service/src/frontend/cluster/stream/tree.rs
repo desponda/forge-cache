@@ -25,7 +25,7 @@ impl Cluster {
             return Ok((self.fetch_verified(&whole, None).await?, false));
         }
 
-        let verify = Plan::verify_only(key, size, self.local_verify);
+        let verify = Plan::verify_only(key, size, self.verify_mutations_at_owner());
         let mut tree = None;
         let mut scratch = Vec::with_capacity(size as usize);
         let mut skipped = false;

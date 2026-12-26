@@ -67,6 +67,7 @@ fn verify_large_member(
 pub(super) async fn require_large_members(
     peers: &mut [[Frontend; 3]],
     require_existing: bool,
+    local_verify: bool,
 ) -> Result<()> {
     if peers.is_empty() || peers.len() > super::placement::MAX_GROUPS {
         return Err("invalid large owner group count".into());
@@ -77,6 +78,18 @@ pub(super) async fn require_large_members(
     let mut offline = false;
     for (position, peer) in peers.iter_mut().flatten().enumerate() {
         match require_large_member(peer).await {
+            Ok(()) if local_verify => {
+                // Every responding owner must prove support before this
+                // authority serves or appends a group. Only the initial
+                // capabilities probe may use the strict-reopen allowance.
+                let empty = Sha256::digest([]).into();
+                super::stream::check_peer(peer, empty, 0, true).await.map_err(|e| {
+                    format!(
+                        "large owner at position {} cannot verify content ({:?}). Check FORGE_LOCAL_VERIFY=1 on this owner",
+                        position + 1, e.code()
+                    )
+                })?;
+            }
             Ok(()) => {}
             Err(error) if require_existing && !offline && disconnected(&error) => offline = true,
             Err(error) => {
@@ -586,7 +599,7 @@ mod tests {
 
     #[tokio::test]
     async fn large_membership_rejects_an_empty_owner_list() {
-        assert!(require_large_members(&mut [], true).await.is_err());
+        assert!(require_large_members(&mut [], true, false).await.is_err());
     }
 
     #[test]

@@ -12,8 +12,9 @@ for explicit two-ack operation and its live growth procedure.
 
 1. Prepare fresh private directories for each owner and the action
    authority. Keep the owner `index.large.v1.redb` and `payload.v1.seg`
-   together on durable storage. Keep retention, owner tracking, prefill,
-   and local replica verification disabled.
+   together on durable storage. Keep retention, owner tracking and prefill
+   disabled. `FORGE_LOCAL_VERIFY` remains off unless you explicitly opt in
+   using the rollout below.
 2. Create a private scratch directory on the intended mounted filesystem,
    separate from the action directory. Give the router exclusive use of it
    and set `SPOOL` to its absolute path. Both router and owner filesystems
@@ -33,14 +34,59 @@ for explicit two-ack operation and its live growth procedure.
    ```
 
 Keep `FORGE_LARGE_BLOBS` and `FORGE_LARGE_INVENTORY` out of the router
-environment. Leave router `FORGE_LOCAL_VERIFY`,
-`FORGE_CLUSTER_READ_FALLBACK`, and `FORGE_EDGE_REPAIR` unset or `0`. The
-router uses serial mirror calls by default. Use the explicit `cluster`
+environment. `FORGE_LOCAL_VERIFY` defaults to off. See the opt-in rollout
+below. Keep `FORGE_CLUSTER_READ_FALLBACK` and `FORGE_EDGE_REPAIR` unset or
+`0`. The router uses serial mirror calls by default. Use the explicit `cluster`
 command with the full committed list of triples in order on restart.
 This placement excludes `cluster-current`, edges, shared-catalog routers,
 and standard offline repair, scrub and reclaim tools. For local two-ack
 operation, set `FORGE_MIRROR_ACKS=2` on the authority and use the
 [large repair runbook](LARGE_REPAIR.md).
+
+## Opt in to action dependency verification
+
+With this optional setting, authority startup checks support once on each
+responding pinned owner, and each live append repeats that probe. A fresh
+`GetActionResult` also verifies its file dependencies at the owners. Keep the
+default off unless every large owner in the committed placement is configured
+first. For each owner, retain
+`FORGE_LARGE_BLOBS=1`, add `FORGE_LOCAL_VERIFY=1`, and restart on its original
+volume and port. Preserve `FORGE_LARGE_INVENTORY=1` where used. Wait for all
+owners to report ready before starting the authority with both
+`FORGE_LOCAL_VERIFY=1` and its existing `FORGE_CLUSTER_SPOOL_DIR`.
+The implicit empty-blob probe uses `ContentVerifier/Verify`. A fresh placement
+or live append refuses a responding owner that lacks this service. A strict
+reopen may still admit one disconnected endpoint. The probe is only a service
+readiness check and never stands in for action dependency verification.
+
+For an existing placement, use strict reopen on both roles. For example,
+repeat the owner command for every owner, then restart the authority with the
+full ordered list.
+
+```sh
+FORGE_LARGE_BLOBS=1 FORGE_LARGE_INVENTORY=1 FORGE_LOCAL_VERIFY=1 \
+  FORGE_REQUIRE_EXISTING_STORE=1 forge-service "$OWNER1" 19101
+FORGE_CLUSTER_SPOOL_DIR="$SPOOL" FORGE_MIRROR_ACKS=3 \
+  FORGE_LOCAL_VERIFY=1 FORGE_REQUIRE_EXISTING_STORE=1 \
+  forge-service cluster "$ACTIONS" 19000 19101,19102,19103
+```
+
+The router makes a fresh, pinned `ContentVerifier/Verify` request for each
+file dependency of every large `GetActionResult`, including files at or below
+16 MiB, and uses the ordinary pinned-peer failover behavior. For directory
+outputs, it downloads and decodes each Tree descriptor, then checks the
+referenced file leaves at their owners. Presence and resident RAM are not
+substitutes for this verification. Client ByteStream reads still return
+payload bytes and keep their existing full-object checks. Action
+publication still streams and verifies all three required copies. This
+setting does not change growth, repair, or other profiles.
+
+To roll back, stop and restart the authority with `FORGE_LOCAL_VERIFY` unset
+or `0` while all owners still support verification. Then restart owners with
+the same volume and port, `FORGE_LARGE_BLOBS=1`, and `FORGE_LOCAL_VERIFY`
+unset or `0`. Keep `FORGE_REQUIRE_EXISTING_STORE=1`, the same spool and the
+committed ordered list during these restarts. The setting defaults to `0`.
+Launchers do not enable it.
 
 Budget **two 128 MiB scratch files** on the router, shared by large reads
 and writes, live growth and automatic repair. Budget **another two
@@ -82,7 +128,8 @@ Use exact ByteStream readback to check content. [Dashboard views and paging](CLU
 | ByteStream `Read` | A large read, even for a short range, fetches and verifies a whole copy before sending bytes. It can try another pinned owner within the deadline. Scratch replay authenticates every intersecting 64 KiB block. Check terminal RPC status before accepting a response. |
 | `QueryWriteStatus` and `FindMissingBlobs` | Check the pinned triple. A complete upload status under the default policy requires all three owners. With an eligible omission in two-ack mode, both confirming replies and matching durable debt are required. Presence can report a miss for a digest with no matching debt during an omission. |
 | `BatchUpdateBlobs` and `BatchReadBlobs` | Use these within the 3 MiB aggregate limit. Use ByteStream for larger payloads. |
-| `UpdateActionResult` and `GetActionResult` | Action results use the local authority index. A [large action](LARGE_CLUSTER.md#publish-and-read-action-results) may reference 192 MiB of distinct dependencies, with a 128 MiB limit per file and a combined 64 MiB for distinct logs. Updates verify all three required copies per triple under either CAS policy. Gets verify a readable copy of each dependency. |
+| `UpdateActionResult` | Action results use the local authority index. A [large action](LARGE_CLUSTER.md#publish-and-read-action-results) may reference 192 MiB of distinct dependencies, with a 128 MiB limit per file and a combined 64 MiB for distinct logs. Updates continue streaming and verifying all three required copies per triple under either CAS policy. Local owner verification does not replace publication checks. |
+| `GetActionResult` | Checks a readable copy of every file dependency before returning the stored result. With the optional large local-verification setting, each required file is freshly verified at a pinned owner. This applies at every supported size. Tree descriptors are still fetched as bytes and decoded, then file leaves are checked. The setting does not use presence or RAM as proof. |
 
 In two-ack mode, only a socket refusal or reset classified by the authority
 can justify omitting a peer. For a sealed upload, it must occur before
@@ -152,7 +199,9 @@ Keep all owner files and the authority's placement, membership, and action
 database intact. Reuse the owner startup commands with their original
 ports and flags. Start the authority with its original spool and the
 full committed ordered list, including any appended triples. Set
-`FORGE_REQUIRE_EXISTING_STORE=1` on both roles. Use the
+`FORGE_REQUIRE_EXISTING_STORE=1` on both roles. If large local verification
+is enabled, retain `FORGE_LOCAL_VERIFY=1` on every large owner and the
+authority. Use the
 [strict reopen command](LARGE_CLUSTER.md#reopen-and-verify) after an append.
 Start all three pinned owners per triple when possible. A strict authority
 reopen can proceed with **one disconnected endpoint** across the entire
