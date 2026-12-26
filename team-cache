@@ -105,7 +105,7 @@ check_unit_paths() {
 check_state() {
     [[ -d $root && ! -L $root && -O $root && $(stat -c %a -- "$root") == 700 ]] &&
         [[ -f $root/bootstrap.complete && ! -L $root/bootstrap.complete && -O $root/bootstrap.complete ]] &&
-        cmp -s -- "$root/bootstrap.complete" <(printf 'forge-team-cache-v1\n') &&
+        printf 'forge-team-cache-v1\n' | cmp -s -- "$root/bootstrap.complete" - &&
         [[ -s $root/quorum.conf && -f $root/quorum.conf && ! -L $root/quorum.conf && -O $root/quorum.conf ]] ||
         die 'team state is missing or incomplete; preserve it and see docs/TEAM_CACHE.md'
 }
