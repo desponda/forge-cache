@@ -112,19 +112,20 @@ procedure](QUORUM_GROWTH.md#recover-an-interrupted-append).
 
 Match the next step to the exhausted dimension. Catalog limits stay fixed as you add owners.
 
-- For receipt slots, an active two-ack catalog with turnover enabled and no
-  mark can run `quorum-turnover plan CONFIG 16`. Review eligible rows,
+- For standard receipt slots, an active two-ack catalog with turnover
+  enabled and no mark can run `quorum-turnover plan CONFIG 16`. Review eligible rows,
   references and repair exclusions, then use the exact-revision
   [turnover procedure](QUORUM_TURNOVER.md) only for deliberately disposable
   objects. The plan is read-only and receipt retirement leaves owner
   bytes intact. If turnover's prerequisites fail, stop.
-- For action rows or action bytes, page `quorum-inventory CONFIG actions 64 -`
-  and follow each `next_cursor` until the row is visible. [Retire only a
-  known-obsolete action](QUORUM_ACTION_RETIRE.md) by its exact row revision. Only that row is removed and
-  its CAS receipts and repair obligations remain. On an active two-ack
-  shared-large catalog a single operator can also use the [action pressure
-  worker](LARGE_ACTION_PRESSURE.md) to drain a full action budget.
-  Both options leave physical disk usage unchanged.
+- For action rows or bytes in a **standard catalog**, page
+  `quorum-inventory CONFIG actions 64 -` and follow each `next_cursor` until
+  the row is visible. [Retire only a known-obsolete action](QUORUM_ACTION_RETIRE.md)
+  by its exact row revision.
+- For action rows or bytes in an **active two-ack shared-large catalog**,
+  use the [action pressure worker](LARGE_ACTION_PRESSURE.md) with a single
+  operator. It samples rows by key and can retire a popular result. Both
+  action procedures preserve CAS receipts, repair tickets and owner files.
 - For repair tickets, reduce incoming writes, restore the pinned owner or
   voter majority, and let a matching router drain verified repairs. Never
   clear tickets or reset the counter. Growth requires zero repair debt.
