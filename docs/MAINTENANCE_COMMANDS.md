@@ -15,6 +15,7 @@ service=native/service/target/release/forge-service
 "$service" local-cluster "$DIR" "$PORT" "$OWNER_PORT1" "$OWNER_PORT2" "$OWNER_PORT3"
 "$service" quorum-init "$CONFIG" "$E1,$E2,$E3" "$P1,$P2,$P3"
 "$service" quorum-router "$CONFIG" "$PORT"
+FORGE_MIRROR_ACKS=2 "$service" quorum-pool "$CONFIG" "$PORT"
 "$service" quorum-capacity "$CONFIG"
 "$service" grow-live "$ACTION_DIR" "$GENERATION" 2 "$P1,$P2,$P3"
 "$service" plan-growth "$ACTION_DIR" 2
@@ -37,6 +38,11 @@ service=native/service/target/release/forge-service
 
 `explain` compares two completed Bazel execution logs locally. It can run
 while the cache serves builds. [Collect and compare logs](CACHE_DIAGNOSIS.md#compare-two-builds-offline)
+
+On Linux, [`quorum-pool CONFIG PORT`](QUORUM_POOL.md) serves an enrolled
+two-copy catalog on one fixed IPv4 loopback endpoint. Run it in the
+foreground with `FORGE_MIRROR_ACKS=2` and a nonzero port. A surviving router
+can accept new connections at that address while its sibling restarts.
 
 `reconcile` accepts 1–128 inventory rows and returns a cursor bound to group and membership. Repeat a successful page with its `next_cursor` until `done`; restart at `start` after a membership change. `reclaim` accepts 1–8 victims per page and requires every current owner directory in the exact membership order. Preview and apply both check current replicas. An apply can have committed earlier victims before a later error; preserve the failed page's input cursor for retry.
 
@@ -124,6 +130,7 @@ The checker discovers command names from the service usage text and uses this JS
     { "id": "cluster-live-edge", "usage": "cluster-live-edge ACTION_DIR PORT AUTHORITY_PORT", "prefix": ["cluster-live-edge"], "minArgs": 4, "maxArgs": 4, "evidence": [{ "file": "native/service/tests/live_growth/follow.rs", "text": "cluster-live-edge" }] },
     { "id": "quorum-init", "usage": "quorum-init CONFIG E1,E2,E3 P1,P2,P3 ...", "prefix": ["quorum-init"], "minArgs": 4, "maxArgs": null, "evidence": [{ "file": "native/service/examples/quorum-drill/drill.rs", "text": "init_args(config: &Path, clients: [u16; 3], owners: [u16; 3])" }] },
     { "id": "quorum-router", "usage": "quorum-router CONFIG PORT", "prefix": ["quorum-router"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/examples/quorum-drill/drill.rs", "text": "router_args(config: &Path, port: u16)" }] },
+    { "id": "quorum-pool", "usage": "quorum-pool CONFIG PORT", "prefix": ["quorum-pool"], "minArgs": 3, "maxArgs": 3, "evidence": [{ "file": "native/service/tests/quorum_pool.rs", "text": "service(\"quorum-pool\")" }] },
     { "id": "quorum-status", "usage": "quorum-status CONFIG", "prefix": ["quorum-status"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "test/guest/quorum-growth/abort.sh", "text": "quorum-status \"$config\"" }] },
     { "id": "quorum-capacity", "usage": "quorum-capacity CONFIG", "prefix": ["quorum-capacity"], "minArgs": 2, "maxArgs": 2, "evidence": [{ "file": "native/service/tests/catalog_presence/capacity_smoke.rs", "text": ".arg(\"quorum-capacity\")" }] },
     { "id": "quorum-prepare", "usage": "quorum-prepare CONFIG GENERATION WEIGHT P1,P2,P3", "prefix": ["quorum-prepare"], "minArgs": 5, "maxArgs": 5, "evidence": [{ "file": "test/guest/quorum-growth/abort.sh", "text": "quorum-prepare \"$config\" 1 1 \"$target_triple\"" }] },
@@ -158,4 +165,10 @@ Run the static checks from the repository root on macOS or Linux with the locked
 cargo run --offline --locked --manifest-path native/Cargo.toml --no-default-features --example repo-checks
 ```
 
-It checks active operator guides, including the [live growth](LIVE_GROWTH.md) and [supervised launch and restart examples](LOCAL_CLUSTER.md). The inventory defines valid command forms, aliases, and modes. Historical verification transcripts and decision records are excluded. The checker includes offline fault cases for stale forms, missing or extra arguments, broken local paths, and accepted placeholders.
+It checks active operator guides, including [live growth](LIVE_GROWTH.md),
+[local cluster startup and restart](LOCAL_CLUSTER.md), and
+[quorum pool startup](QUORUM_POOL.md). The inventory defines valid command
+forms, aliases, and modes. Historical verification transcripts and decision
+records are excluded. The checker includes offline fault cases for stale
+forms, missing or extra arguments, broken local paths, and accepted
+placeholders.
