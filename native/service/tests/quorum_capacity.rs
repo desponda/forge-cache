@@ -198,6 +198,29 @@ async fn quorum_capacity_reports_one_fenced_catalog_cut_and_real_owner_headroom(
                     > 0
             );
         }
+        // Only catalog accounting changes. The same physical headroom must
+        // still be reported after retiring a receipt and recording a repair.
+        lab.remove_receipt(PARTIAL);
+        lab.repair_ticket(WARM_BATCH);
+        let changed = run(&lab.config);
+        assert!(
+            changed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&changed.stderr)
+        );
+        let updated: serde_json::Value = serde_json::from_slice(&changed.stdout).unwrap();
+        assert_eq!(
+            updated["catalog"]["receipts"],
+            json!({"used": "2", "limit": "65536", "remaining": "65534"})
+        );
+        assert_eq!(
+            updated["catalog"]["repairs"],
+            json!({"used": "1", "limit": "4096", "remaining": "4095"})
+        );
+        assert_eq!(
+            updated["groups"][0]["quota_headroom"],
+            group["quota_headroom"]
+        );
         stop(&mut owners);
         lab.shutdown().await;
     })
