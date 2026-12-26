@@ -29,21 +29,52 @@ update that publishes after retirement can recreate the action. Delete
 conflicts return an error. Re-read inventory and reconsider the new action
 before requesting another retirement.
 
-If the command disconnects or times out, observe the action again through a
-healthy catalog before acting. An absent row may mean the deletion committed.
-A newer row needs a new explicit operator decision. The command sends the
-mutation once and never retries it to resolve an ambiguous result.
+## Operator sequence
 
-On Linux, run the transaction tests from the checkout root:
+Use a fresh `actions` inventory page, inspect the exact action identity, and
+record that row's `sha256`, `size`, `mod_revision`, and `charged_bytes`. Do not
+copy the top-level inventory `revision` or `placement_revision` into the
+retirement command. The first three values are its arguments; `charged_bytes`
+is the expected quota decrease. `result_bytes` is informational and
+`record_bytes` includes seal overhead, so neither is the action-byte debit.
+For a catalog with more rows, follow `next_cursor` until the intended row is
+visible; a visible row from a historical continuation can already be stale.
+
+Run `quorum-capacity` immediately before retirement and require a complete,
+healthy sample for the active placement. Do not run this drill during builds,
+publishes, or growth. Then issue one `quorum-retire-action` with the exact row
+values. On confirmed success, take a new capacity sample and a new actions
+inventory starting with `-`. In a quiescent catalog, require action count to
+decrease by one, `action_bytes.used` to decrease by exactly that row's
+`charged_bytes`, and `receipts.used` to remain unchanged. Use a complete fresh
+actions scan to confirm the selected `(sha256, size)` is absent. CAS quota is
+accounting for receipt rows; this check does not prove physical owner bytes
+were reclaimed. The real-router integration test below separately verifies
+that the referenced CAS bytes remain readable on both routers and all owners.
+
+If the command reports `action revision changed`, stop and get a new
+inventory cut; do not reuse the saved revision. If a command times out or its
+response is lost, do not retry it. Recheck capacity and inventory: an absent
+row means the deletion may have committed, while a newer row requires a new
+operator decision. An incomplete capacity report or a changed placement is a
+stop condition. No etcd key editing is part of this procedure.
+
+## Verification
+
+Run the transaction tests from the checkout root:
 
 ```sh
 cargo test --offline --locked --manifest-path native/service/Cargo.toml \
   --bin forge-service catalog::operations::tests::retire_action
 ```
 
-With `FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` pointing to trusted local
-binaries, the disposable three-voter fixture exercises the command through
-two serving routers and verifies CAS bytes on all three owners.
+With `FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL` set to absolute paths of
+trusted local etcd and etcdctl 3.7.5 binaries, the disposable Linux fixture
+creates its own three-voter catalog, three owners and two routers under a
+temporary test root. It exercises stale and exact revisions, action-only
+quota accounting, the lost-response case, strict owner reopen, republishing,
+and CAS readback through both routers and on all three owners. It does not
+start or modify an installed team-cache service.
 
 ```sh
 cargo test --offline --locked --manifest-path native/service/Cargo.toml \

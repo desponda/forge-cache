@@ -55,7 +55,12 @@ action row's `sha256`, `size`, and `mod_revision` as the hash, size, and
 revision arguments. An inventory continuation can still show the old
 revision after replacement. A concurrent replacement makes that old
 revision fail the retirement comparison. Reopen inventory with `-` and
-review the replacement before deciding whether to retire it.
+review the replacement before deciding whether to retire it. Record
+`charged_bytes` from the same row to check the expected action quota debit;
+do not substitute `result_bytes`, `record_bytes`, or the top-level cut
+revision. For the end-to-end disposable procedure, including before/after
+capacity evidence and ambiguity handling, see the [final action-retirement
+check](TEAM_ACCEPTANCE.md#optional-final-check-retire-one-action).
 
 ## Failure handling
 

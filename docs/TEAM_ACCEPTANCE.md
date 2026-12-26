@@ -157,3 +157,82 @@ remote hits with the exact edited bytes. Retain the logs and original volumes
 for diagnosis. This single-host rehearsal covers process loss and strict
 reopen. Separate physical hosts and power-loss behavior require independent
 [production verification](PRODUCTION.md#evidence-required-before-release).
+
+## Optional final check: retire one action
+
+Run this only after all acceptance phases above passed, on the disposable
+kit, with no build or publisher active. It removes one ActionCache row, so
+keep it last: the six-hit assertions above depend on their warm rows. It
+does not delete CAS receipts or owner payloads. The commands below use the
+same open Bash shell and `team_cache` function from [Provision once](TEAM_CACHE.md#provision-once).
+Python 3's standard library is used only to display JSON action rows; no
+Python package is needed.
+
+```bash
+set -euo pipefail
+FORGE="$HOME/.local/bin/forge-service"
+CONFIG="$HOME/.local/state/forge-team-cache/quorum.conf"
+team_quorum() {
+  local verb=$1
+  shift
+  env -i PATH=/usr/bin:/bin LC_ALL=C FORGE_MIRROR_ACKS=2 \
+    "$FORGE" "$verb" "$CONFIG" "$@"
+}
+team_cache check
+team_quorum quorum-inventory actions 16 - >"$lab/actions-before.json"
+python3 - "$lab/actions-before.json" <<'PY'
+import json, sys
+p = json.load(open(sys.argv[1]))
+assert p["schema"] == "forge-quorum-inventory-v1" and p["kind"] == "actions"
+for i, row in enumerate(p["entries"]):
+    print(i, row["sha256"], row["size"], row["mod_revision"], row["charged_bytes"])
+print("next_cursor", p["next_cursor"])
+PY
+```
+
+Review the listed rows and choose one known test action that is no longer
+needed. If `next_cursor` is not null, continue the scan as described in
+[inventory](QUORUM_INVENTORY.md) and select a row you actually reviewed.
+Copy that row's `sha256`, `size`, and `mod_revision` exactly; do not use the
+inventory cut revision. Recheck the pool and capacity immediately before the
+mutation:
+
+```bash
+team_cache check
+team_quorum quorum-capacity >"$lab/capacity-before.json"
+```
+
+Require `forge-quorum-capacity-v1`, `complete: true`, active generation 2,
+no destination and no pending repairs. If any owner or capacity sample is
+missing, stop without retiring. Set the values from the reviewed row:
+
+```bash
+ACTION_SHA='paste the selected sha256'
+ACTION_SIZE='paste the selected size'
+ACTION_REVISION='paste the selected mod_revision'
+ACTION_CHARGED='paste the selected charged_bytes'
+test -n "$ACTION_SHA" && test -n "$ACTION_SIZE" &&
+  test -n "$ACTION_REVISION" && test -n "$ACTION_CHARGED"
+team_quorum quorum-retire-action "$ACTION_SHA" "$ACTION_SIZE" "$ACTION_REVISION"
+team_quorum quorum-capacity >"$lab/capacity-after.json"
+team_quorum quorum-inventory actions 16 - >"$lab/actions-after.json"
+```
+
+Require the retirement confirmation to name `ACTION_REVISION`. Compare the
+before and after JSON: `catalog.actions.used` must decrease by one,
+`catalog.action_bytes.used` by exactly `ACTION_CHARGED`, and
+`catalog.receipts.used` must stay the same. Require a complete fresh action
+scan with the selected `(ACTION_SHA, ACTION_SIZE)` absent. The test kit has
+six action rows, so its first page of 16 is complete; for a larger catalog,
+follow every cursor before claiming absence. Run `team_cache check` again.
+Do not expect filesystem bytes to change: inventory and capacity prove
+catalog accounting, while the dedicated [retirement integration test](QUORUM_ACTION_RETIRE.md#verification)
+proves that CAS remains readable through both routers and from all three
+owners.
+
+If retirement reports `action revision changed`, discard the selection and
+repeat inventory review from `-`; do not reuse that revision. For a timeout,
+disconnect, incomplete capacity report or placement change, stop and inspect
+fresh inventory and capacity before any further action. Never automatically
+retry a retirement whose response was lost. Preserve the state and logs if
+the outcome is unclear. Do not edit etcd directly.
