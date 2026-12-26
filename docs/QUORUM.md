@@ -284,6 +284,13 @@ attempts and transfer admission. They can rise more than once per ticket.
 See the [loopback retry fixture](QUORUM_DRILL.md#retry-ordering-and-metrics-fixtures)
 for the measured source read budget.
 
+## Recover space after a committed append
+
+The [reclaim procedure](QUORUM_RECLAIM.md) verifies the new copies and
+removes historical manifests from one stopped source. The catalog and
+routers stay online. It preserves published receipts, so this helps
+owner quotas only. A full catalog still refuses new receipts.
+
 ## Placement during online growth
 
 Keep the bootstrap file unchanged. It pins the catalog cluster and its three

@@ -36,8 +36,13 @@ limits and sustained etcd growth remain separate qualification work.
 receipt and action audits. At the 64 MiB action limit,
 [retiring one revision](QUORUM_ACTION_RETIRE.md) let a second router
 publish the refused result. The original receipt and three copies stayed
-intact. Physical turnover under load still needs a protocol that protects
-in-flight writes, action dependencies, replacement and repair.
+intact. [After an append](QUORUM_RECLAIM.md), verified historical
+copies can be removed one owner at a time. A capped standard owner
+[reused an interior gap](VERIFICATION.md#recover-space-after-team-growth)
+for a missing replica without extending the segment. Next, retire
+unreferenced receipts while protecting in-flight writes, action
+dependencies, replacement and repair. The shared catalog still has
+a hard receipt limit.
 
 [Directory outputs](DIRECTORY_OUTPUTS.md) extend file action reuse to a
 bounded set of nested outputs. Keep publication opt-in through the reader

@@ -63,7 +63,7 @@ copies. [Rollout and recovery](QUORUM.md#verify-on-the-destination-owners)
 Unset the following variables for quorum commands. Any presence,
 including a disabled or empty value, causes refusal.
 
-- `FORGE_RETENTION`, `FORGE_TRACK_OWNERS`, `FORGE_SHARE_READS` and `FORGE_PREFILL_SOURCE`
+- `FORGE_RETENTION`, `FORGE_TRACK_OWNERS`, `FORGE_SHARE_READS`, `FORGE_REUSE_GAPS` and `FORGE_PREFILL_SOURCE`
 - `FORGE_MIN_FREE_BYTES`, `FORGE_REQUIRE_EXISTING_STORE` and `FORGE_LARGE_BLOBS`
 - `FORGE_EDGE_REPAIR`, `FORGE_CLUSTER_PARALLEL`, `FORGE_CLUSTER_READ_FALLBACK` and `FORGE_CLUSTER_SPOOL_DIR`
 
@@ -213,6 +213,11 @@ Pins are 64 lowercase hexadecimal digits. The placement groups and weights
 stay fixed, and outstanding repair tickets remain durable. Use
 replacement-aware router and operator binaries throughout the recovery.
 
+After a committed append, [reclaim historical copies](QUORUM_RECLAIM.md)
+on one stopped standard owner with `quorum-reclaim`. Both modes require
+an active two-copy catalog, a matching pin and source access. Verify the
+current group directly and return the source before stopping a peer.
+
 ## Storage owner and router action store
 
 The owner opens its local CAS store. A cluster router opens a local action store and uses the three quotas below. Offline owner and cluster maintenance use the same quotas when opening stores. A frontend has no local store and rejects these quota variables if set.
@@ -251,6 +256,7 @@ for mount, identity and data checks.
 | `FORGE_OWNER_STARTUP_PHASES` | `0` | `0` or `1` | Direct owner only. Emit a single [phase timing record](RESTART_COST.md) to stderr before serving. |
 | `FORGE_RETENTION` | Unset (`off`) | `off`, `fifo`, `second-chance` | Standard owner only. FIFO or second chance enables startup ownership validation and bounded automatic CAS eviction. Frontend and cluster router reject it, including `off`. |
 | `FORGE_PREFILL_SOURCE` | `0` | `0` or `1` | Standard owner only. Set `1` on independently managed owners for pinned inventory and capacity probes over the owner's gRPC port, including inventory for live growth. It is invalid with retention enabled. Frontend and cluster router reject it. |
+| `FORGE_REUSE_GAPS` | `0` | `0` or `1` | Dedicated standard CAS owner only. Use `1` with strict reopen and prefill on an enrolled owner to [reuse audited interior space](QUORUM_RECLAIM.md#use-interior-space). Requires no local actions, unpublished tail, retention, ownership tracking flag, directory outputs or replacement mode. |
 
 Setting only owner `FORGE_INVENTORY_PORT` enables basic occupancy inventory. `FORGE_TRACK_OWNERS=1` adds audited ownership data and action dependency inspection. The dashboard contains artifact and ownership metadata; expose it only through a trusted local tunnel.
 
@@ -280,7 +286,7 @@ reject the three RAM settings, even when set to zero.
 | `FORGE_FRONTEND_METRICS_PORT` | Unset (disabled) | Port `0`–`65535`; `0` asks the OS for a port | Single-upstream frontend only. Binds loopback HTTP metrics at `/metrics` on a port distinct from the owner. Routers reject this setting and use `FORGE_INVENTORY_PORT`. |
 | `FORGE_SHARE_READS` | `0` | `0` or `1` | Frontend only. Enables sharing concurrent singleton batch reads before owner dispatch. Cluster router rejects it; the storage owner does not use it. |
 
-The frontend rejects `FORGE_INVENTORY_PORT`, `FORGE_PREFILL_SOURCE`, `FORGE_TRACK_OWNERS`, `FORGE_RETENTION`, `FORGE_MAX_BYTES`, `FORGE_MAX_PARTS`, `FORGE_MAX_OBJECTS`, `FORGE_MIN_FREE_BYTES`, `FORGE_REQUIRE_EXISTING_STORE`, `FORGE_LARGE_BLOBS`, `FORGE_LARGE_INVENTORY` and `FORGE_CLUSTER_SPOOL_DIR` whenever present. Keep storage and frontend settings in separate process environments.
+The frontend rejects `FORGE_REUSE_GAPS`, `FORGE_INVENTORY_PORT`, `FORGE_PREFILL_SOURCE`, `FORGE_TRACK_OWNERS`, `FORGE_RETENTION`, `FORGE_MAX_BYTES`, `FORGE_MAX_PARTS`, `FORGE_MAX_OBJECTS`, `FORGE_MIN_FREE_BYTES`, `FORGE_REQUIRE_EXISTING_STORE`, `FORGE_LARGE_BLOBS`, `FORGE_LARGE_INVENTORY` and `FORGE_CLUSTER_SPOOL_DIR` whenever present. Keep storage and frontend settings in separate process environments.
 
 ## Cluster router and maintenance command
 
@@ -297,7 +303,7 @@ The frontend rejects `FORGE_INVENTORY_PORT`, `FORGE_PREFILL_SOURCE`, `FORGE_TRAC
 | `FORGE_PREFILL_MIB_PER_SECOND` | `64` | `1`–`4096` MiB/s | Paces logical transfer bytes for `prefill`, `quorum-grow` and `quorum-resume`. `quorum-prepare` also validates it before changing placement. Running owners, frontends and routers do not read it. |
 | `FORGE_SCRUB_PARALLEL` | `0` (serial) | `0` or `1` | `scrub` command only. `1` reads one digest across three replicas concurrently when their payload buffers fit within 16 MiB. Larger digests use serial reads. |
 
-The cluster router rejects `FORGE_RETENTION`, `FORGE_TRACK_OWNERS`, `FORGE_SHARE_READS`, `FORGE_PREFILL_SOURCE`, `FORGE_MIN_FREE_BYTES`, `FORGE_LARGE_BLOBS` and `FORGE_LARGE_INVENTORY` whenever present. It accepts `FORGE_MAX_*` for its local action store, `FORGE_MIRROR_ACKS` for mirror writes, and `FORGE_INVENTORY_PORT` for mirror metrics.
+The cluster router rejects `FORGE_REUSE_GAPS`, `FORGE_RETENTION`, `FORGE_TRACK_OWNERS`, `FORGE_SHARE_READS`, `FORGE_PREFILL_SOURCE`, `FORGE_MIN_FREE_BYTES`, `FORGE_LARGE_BLOBS` and `FORGE_LARGE_INVENTORY` whenever present. It accepts `FORGE_MAX_*` for its local action store, `FORGE_MIRROR_ACKS` for mirror writes, and `FORGE_INVENTORY_PORT` for mirror metrics.
 
 For large-object placement, keep `FORGE_LARGE_BLOBS=1` on each dedicated
 owner and `FORGE_CLUSTER_SPOOL_DIR` on the authority. Use the full committed
@@ -494,7 +500,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
 
 ```json native-config-inventory
 {
-  "usageCommands": ["local-cluster", "quorum-init", "quorum-router", "quorum-pool CONFIG PORT", "quorum-status", "quorum-health", "quorum-capacity", "quorum-summary CONFIG", "quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN", "quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION", "quorum-inventory", "quorum-retire-action", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "prepare-member", "replacement-preflight", "replace-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
+  "usageCommands": ["local-cluster", "quorum-init", "quorum-router", "quorum-pool CONFIG PORT", "quorum-status", "quorum-health", "quorum-capacity", "quorum-summary CONFIG", "quorum-replace CONFIG GENERATION PORT OLD_PIN NEW_PIN", "quorum-rebuild CONFIG GENERATION PORT NEW_PIN WORKER_REVISION", "quorum-reclaim preview/apply CONFIG GENERATION SOURCE_PORT SOURCE_PIN MAX_VICTIMS MAX_PAGES CURSOR OWNER_DIR", "quorum-inventory", "quorum-retire-action", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "prepare-member", "replacement-preflight", "replace-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
   "variables": [
     { "name": "FORGE_MAX_BYTES", "role": "owner and cluster router local stores", "default": "1073741824 bytes", "accepted": "unsigned byte count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_OBJECTS", "role": "owner and cluster router local stores", "default": "65536", "accepted": "unsigned count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
@@ -511,6 +517,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
     { "name": "FORGE_OWNER_STARTUP_PHASES", "role": "direct owner", "default": "0", "accepted": "0 or 1", "restrictions": "One optional stderr record during startup.", "source": "native/service/src/main.rs" },
     { "name": "FORGE_RETENTION", "role": "standard storage owner", "default": "unset (off)", "accepted": "off, fifo or second-chance", "restrictions": "frontend and router reject it; prefill source must be disabled", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
     { "name": "FORGE_PREFILL_SOURCE", "role": "standard storage owner", "default": "0", "accepted": "0 or 1", "restrictions": "1 is incompatible with retention; frontend, router and local-cluster parent reject it; supervised owner children receive 1", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
+    { "name": "FORGE_REUSE_GAPS", "role": "standard storage owner", "default": "0", "accepted": "0 or 1", "restrictions": "1 requires a dedicated pinned CAS owner with strict reopen and prefill, a clean tail and no stored actions, incompatible with retention, tracking and directory outputs", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
     { "name": "FORGE_FRONTEND_RAM_BYTES", "role": "frontend or serving router", "default": "0", "accepted": "0-268435456 bytes", "restrictions": "volatile cache only", "source": "native/service/src/frontend/ram.rs" },
     { "name": "FORGE_FRONTEND_RAM_ADMISSION", "role": "frontend or serving router", "default": "first-hit", "accepted": "first-hit or second-hit", "restrictions": "validated while RAM is disabled", "source": "native/service/src/frontend/ram.rs" },
     { "name": "FORGE_FRONTEND_RAM_COALESCE", "role": "frontend or serving router", "default": "0", "accepted": "0 or 1", "restrictions": "requires a positive RAM budget to share fills; validated while RAM is disabled", "source": "native/service/src/frontend/ram.rs" },

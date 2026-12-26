@@ -207,6 +207,11 @@ fresh prepare. Keep both triples. A retry can reverify copies from
 an interrupted attempt. Never re-enroll the catalog or initialize a
 missing committed owner.
 
+After growth, [reclaim historical copies](QUORUM_RECLAIM.md) on one
+original owner at a time. Keep the current owners available. Check the
+manifest count and the physical segment length separately. A shared
+chunk can stay live after a historical manifest is gone.
+
 ## Restart and recover
 
 Use `systemctl --user restart forge-team-owner@2.service` or
