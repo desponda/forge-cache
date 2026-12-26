@@ -715,6 +715,11 @@ verified six outputs. Every phase expecting only hits disabled uploads.
 | After live replacement and expansion | 6 | 0 |
 | After strict reopen | 6 | 0 |
 
+Before replacement, the trial requires at least two pending repairs across
+the cluster. The aggregate count does not identify which outputs need repair.
+Verified reads on the same connection are sampled while awaiting maintenance.
+Those samples do not establish overlap with the copy itself.
+
 The run verified 24 assigned copies directly and a fresh frontend reported
 three verified cold fills and 24 RAM hits. Cache files occupied 6,568 KiB
 across 11 stores, including 596 KiB on the retired volume. The footprint
