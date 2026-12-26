@@ -98,6 +98,10 @@ live data, stored actions or a placement receipt prevent startup. Investigate
 the cause before using the [maintenance commands](MAINTENANCE_COMMANDS.md).
 Do not truncate a file by hand.
 
+For the installed team kit, [enable reuse per slot](TEAM_CACHE.md#enable-gap-reuse-on-one-stopped-owner).
+Use matching service and helper versions. An older helper ignores the
+marker. The default installation disables reuse.
+
 For an independently managed owner, preserve its original limits,
 directory, port and pin. Include these three settings on its next start.
 

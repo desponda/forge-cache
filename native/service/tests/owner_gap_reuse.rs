@@ -130,7 +130,10 @@ impl Fixture {
         assert_eq!(&bytes[..BLOCK], &self.guard.data);
         assert_eq!(&bytes[HOLE_END..], &self.shared.data);
         let mut actual = bytes[BLOCK..HOLE_END]
-            .chunks_exact(BLOCK)
+            .as_chunks::<BLOCK>()
+            .0
+            .iter()
+            .map(<[u8; BLOCK]>::as_slice)
             .collect::<Vec<_>>();
         let mut expected = self.fresh.each_ref().map(|blob| blob.data.as_slice());
         actual.sort_unstable();

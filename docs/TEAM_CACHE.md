@@ -212,6 +212,79 @@ original owner at a time. Keep the current owners available. Check the
 manifest count and the physical segment length separately. A shared
 chunk can stay live after a historical manifest is gone.
 
+## Enable gap reuse on one stopped owner
+
+On an installation of this checkout, enable [interior gap reuse](QUORUM_RECLAIM.md#use-interior-space)
+per installed CAS owner. The marker is absent by default. The helper
+checks `owner-N.reuse-gaps` directly under `ROOT` for the selected owner
+unit, where `N` is 1 through 6 for an enrolled slot. The file must be
+owned by the service account, regular, single-link, mode `0600`, and
+contain exactly `forge-team-reuse-gaps-v1` followed by one newline.
+An invalid marker, including a dangling symlink, refuses that owner's
+start. The helper starts the selected owner with `FORGE_REUSE_GAPS=1`
+and the existing limits. Other slots, voters and the pool keep their
+usual environment.
+
+The service strictly reopens the original pinned standard owner and
+audits ownership before binding the listener. It requires a clean
+segment with no unpublished tail, local actions or local placement
+receipt. The owner serves CAS and refuses direct action publication.
+The team quorum router still owns ActionCache metadata. Append remains
+the first choice when the upload fits. Gap reuse is bounded and needs
+an eligible span. Enabling it leaves the configured limits in place.
+
+Confirm all committed members are healthy, placement
+is active and pending repairs are zero. Exclude concurrent operator
+starts, reboots and topology changes. Set `N` to the selected enrolled
+slot and `ROOT` to `$HOME/.local/state/forge-team-cache`. Stop only its unit and check `ss` reports no
+listener on its port. The example requires a clean stop before creating
+the marker.
+
+```bash
+(
+  set -eu
+  [[ ${N-} == [1-6] ]]
+  unit=forge-team-owner@$N.service
+  port=$((19100 + N))
+  marker=$ROOT/owner-$N.reuse-gaps
+  timeout --kill-after=2s 40s systemctl --user stop "$unit"
+  state=$(systemctl --user show "$unit" --property=ActiveState,MainPID,ControlPID,Result --all)
+  grep -qx 'ActiveState=inactive' <<< "$state"
+  grep -qx 'MainPID=0' <<< "$state"
+  grep -qx 'ControlPID=0' <<< "$state"
+  grep -qx 'Result=success' <<< "$state"
+  listeners=$(ss -H -ltn "sport = :$port")
+  [[ -z $listeners && ! -e $marker && ! -L $marker ]]
+  umask 077
+  temp=$(mktemp "$ROOT/.owner-$N.reuse-gaps.XXXXXXXX")
+  trap 'rm -f -- "$temp"' EXIT
+  printf '%s\n' forge-team-reuse-gaps-v1 > "$temp"
+  chmod 0600 -- "$temp"
+  mv -nT -- "$temp" "$marker"
+  [[ ! -e $temp ]]
+  [[ -f $marker && ! -L $marker && -O $marker && $(stat -c '%a:%h' -- "$marker") == 600:1 ]]
+  printf '%s\n' forge-team-reuse-gaps-v1 | cmp -s -- "$marker" -
+  systemctl --user start "$unit"
+)
+```
+
+Check the current owner invocation's readiness at `127.0.0.1:PORT` in
+its journal. Run the matching checkout's `team-cache status` and require
+the original pin for the selected port, unchanged placement and drained
+repair debt. A write while this member was offline may have queued work. Directly read back known CAS bytes from that owner and
+verify known ActionResults through the pool before working on another owner.
+
+To restore the default admission behavior, repeat the stop and listener
+checks for the same owner. Move only its marker into a private archive
+outside the recognized path, then start the same unit and repeat the
+readiness and content checks. This changes future admissions while
+preserving the data and chunk placements already committed. If startup
+refuses an invalid marker or the store audit fails, preserve the volume.
+Diagnose the journal with the owner stopped. Correct or archive the
+marker, then use `systemctl --user reset-failed "forge-team-owner@$N.service"` if the restart
+limit was reached. Treat any audit error as unresolved until the original
+store is verified.
+
 ## Restart and recover
 
 Use `systemctl --user restart forge-team-owner@2.service` or

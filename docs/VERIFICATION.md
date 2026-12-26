@@ -3,17 +3,20 @@
 ## Recover space after team growth
 
 Use disposable Linux volumes. Run the [owner procedure](QUORUM_RECLAIM.md).
-For the second command set `FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL`
+For the voter test set `FORGE_TEST_ETCD` and `FORGE_TEST_ETCDCTL`
 to absolute paths to the 3.7.5 binaries.
 
 ```sh
+bash deploy/team/test-owner-reuse-gaps.sh
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test owner_gap_reuse
 cargo test --locked --offline --manifest-path native/service/Cargo.toml \
   --test quorum_pool -- --ignored --test-threads=1 reclaim
 ```
 
-The first suite starts real owner services. Check a full segment with and
+The shell check runs the kit against a fake owner. It exercises all six
+slots, malformed markers, environment isolation and the default limits.
+The Rust owner suite starts real services. Check a full segment with and
 without reuse, mixed grouped admissions, exact bytes after a process
 kill, incompatible modes, damaged payloads, unpublished tails and
 refused local action publication. The voter tests require that reclaim
