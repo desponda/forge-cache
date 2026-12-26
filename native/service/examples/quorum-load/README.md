@@ -132,3 +132,98 @@ other router, then cross-reads again. A partial write can pass if both
 routers make progress and all original acknowledgements verify. An
 ordinary cluster can pass this mode. Use a catalog-audited mode for the
 quorum and capacity comparisons above.
+
+## Nonempty ActionCache hit width
+
+Use two healthy loopback routers sharing a fresh standard catalog and
+pinned owners. Start every owner and router in an arm from the same
+selected release service binary. The [disposable quorum procedure](../../../../docs/QUORUM.md#start-a-disposable-cluster)
+sets up the voters and placement. Build `quorum-load` once and reuse the
+same executable for the control and candidate.
+
+```sh
+quorum-load action-hits 19000 19001 > action-hits.json
+```
+
+The driver sends four bounded CAS seed batches through the first router,
+verifies all 64 deterministic 4 KiB objects through the other, and
+publishes three actions with 1, 8, and 64 distinct file dependencies.
+Both logs point to the first file's digest, adding two references without
+adding distinct dependencies. One serial client uses the other router
+for four untimed warm hits and 32 timed hits per width, rotating width
+order. The strict unary response is decoded within the timer. Exact
+ActionResult equality is checked for every call, and both routers must
+return the exact seeded bytes after the samples. A missing-dependency
+action must fail publication and remain a miss on both routers. Any
+incomplete reply, missed expected hit or unexpected result exits nonzero.
+
+Record `quorum-health` and `quorum-status` outside the timed phase. Require
+the same active generation and pinned groups throughout, zero repairs,
+and a final count of 64 receipts and three actions. Keep owner verification
+mode fixed across arms, or repeat with separate explicitly labeled modes.
+Use a fresh catalog and owner stores for each trial. Record binary hashes,
+alternate arm order and preserve all runs. The report gives sorted
+samples and nearest-rank percentiles for each width. With 32 samples,
+p99 is the maximum. The printed dependency bytes are logical sizes.
+Owner calls, actual wire bytes and device I/O need independent counters.
+
+
+For a small-proof comparison, enroll with two acknowledgements, disable
+router RAM and in-place owner verification, and enable owner metrics with
+`FORGE_INVENTORY_PORT`. Require a stable initial receipt format. Run
+control, candidate, candidate, control on fresh lab directories with the
+same local budgets. Scrape each owner's `/metrics` just before and after
+the workload and retain the raw snapshots. Validate these healthy deltas
+across all six owners.
+
+| Service | BatchRead calls | BatchRead hits | BatchRead payload bytes | ByteStream origins |
+| --- | ---: | ---: | ---: | ---: |
+| Stream proofs | 24 | 192 | 786432 | 2847 |
+| Small batch proofs | 240 | 2676 | 10960896 | 363 |
+
+The 8-dependency hit has three files in one group and five in the other.
+One batch and three streams replace eight streams. The 64-dependency
+hit has 29 and 35 files, which take five owner batches. The singleton
+retains one stream. The counts include the workload's seed checks,
+publication proofs, warm calls and final readbacks. Compact proofs are
+measured separately. Physical reads and bytes on the wire require
+separate instrumentation.
+
+
+### Same action as the cross-group acceptance test
+
+Pass `--split-22` to select the 22 dependency fixture from
+[the real-owner test](../../tests/quorum_pool/action_proofs.rs).
+It uses the same output paths, action key and 4 KiB objects, with 17
+dependencies in group 0 and five in group 1. Stdout and stderr repeat
+one dependency in each group. The first lookup is reported separately.
+It is one of four untimed warm-up calls, followed by 32 timed calls.
+The first lookup comes after seeding and publication. It does not
+represent cold device I/O.
+
+```sh
+quorum-load action-hits 19000 19001 --split-22 > action-hits-22.json
+```
+
+Keep the same release driver and run reference, candidate, candidate,
+reference with fresh catalog and owner state for each arm. Compare the
+`action_result_sha256` across arms. Check equivalent ordered groups,
+generation, weight, and acknowledgement policy. Confirm all six pinned
+owners before and after, with stable CONFIG revision and bootstrap
+within each arm. Fresh deployments may have different owner and voter IDs.
+
+For the entire workload including setup, publication and three
+readback passes, require the following owner counter deltas. An owner
+stream transmits one exact 4096-byte dependency on this fixture, so
+its origin count times 4096 gives application payload bytes. These
+counts exclude wire framing and physical I/O.
+
+| Service | Group | Batch calls | Batch items | ByteStream origins |
+| --- | ---: | ---: | ---: | ---: |
+| Reference | 0 | 6 | 51 | 663 |
+| Reference | 1 | 3 | 15 | 195 |
+| Candidate | 0 | 78 | 663 | 51 |
+| Candidate | 1 | 39 | 195 | 15 |
+
+On individual hits the owner RPC expectation is 22 streams versus
+three batches. Both paths read 90,112 payload bytes per hit.

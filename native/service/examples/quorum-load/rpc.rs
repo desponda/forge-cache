@@ -13,6 +13,9 @@ const SHA256: i32 = 1;
 const REPLICA: &str = "x-forge-static-replica-v1";
 const WRONG_MEMBER: &str = "wrong storage member";
 
+#[path = "rpc/action_hits.rs"]
+pub(super) mod action_hits;
+
 #[path = "rpc/strict.rs"]
 mod strict;
 

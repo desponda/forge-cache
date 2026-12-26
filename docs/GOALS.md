@@ -21,6 +21,11 @@ affected objects on the returned volume after every repair. The
 runs slowed down. Repeat against independent disks with a growing
 catalog and real build traffic before sizing a deployment.
 
+The [small dependency check](VERIFICATION.md#small-action-dependency-verification)
+should reduce owner RPCs for wide file-only hits. Compare the same first
+and repeated hits across fresh catalogs, and check interference from
+concurrent ordinary CAS traffic before drawing a latency conclusion.
+
 The [large-file launcher](FIRST_BUILD.md#cache-a-project-with-large-file-outputs)
 served a Bazel action with a 128 MiB file and a 31-byte companion after
 clean restart on one host. [Verify both outputs](VERIFICATION.md#persistent-large-files)

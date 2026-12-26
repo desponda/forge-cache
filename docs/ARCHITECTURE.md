@@ -68,6 +68,16 @@ catalog visibility and placement. This changes where the bytes are read,
 leaving receipt, publication and repair obligations in place. The router
 still downloads Trees for traversal and source bytes for missing copies.
 
+Without in-place verification, a shared standard router can verify several
+small file or log dependencies in one pinned owner call. The action row
+and its receipts must be checked against the same active placement. The
+router hashes the complete response bytes and rechecks CONFIG before
+returning the action. This path uses the initial receipt format, a stable
+placement with no pending append or replacement, and files up to 16 KiB.
+A batch contains at most 16 dependencies from one owner group. The router
+releases the checked bytes after each batch. See the
+[small dependency verification trial](VERIFICATION.md#small-action-dependency-verification).
+
 A [lost team volume](decisions/0024-shared-owner-replacement.md) can be
 replaced in its original slot in an active two-copy catalog. The CONFIG
 transaction installs the new pin and increments the generation before

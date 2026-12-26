@@ -406,7 +406,8 @@ impl Catalog {
         }
     }
 
-    pub(in super::super) async fn action(&self, key: Key, size: u64) -> Result<Vec<u8>, Status> {
+    #[cfg(test)]
+    async fn action(&self, key: Key, size: u64) -> Result<Vec<u8>, Status> {
         self.action_at(key, size).await.map(|(bytes, _)| bytes)
     }
 

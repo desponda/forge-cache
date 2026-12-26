@@ -12,6 +12,28 @@ cargo test --locked --offline --manifest-path native/service/Cargo.toml --bin fo
 cargo test --locked --offline --manifest-path native/service/Cargo.toml --test economics_cli
 ```
 
+## Small action dependency verification
+
+Run the pinned owner and fake-voter fixtures with one offline job.
+
+```sh
+cargo test --offline --locked --jobs 1 \
+  --manifest-path native/service/Cargo.toml --bin forge-service action_lookup_batch::
+```
+
+Expect one owner batch for eight distinct 4 KiB dependencies in one
+group. The fixtures also check corruption, owner identity refusal, a
+missing receipt, a CONFIG change during verification, and unary queue
+pressure. A singleton lookup still needs one owner stream. Publishing all
+eight dependencies in a healthy group still needs a stream from every pin
+for each distinct dependency.
+
+The [paired driver](../native/service/examples/quorum-load/README.md#nonempty-actioncache-hit-width)
+covers 1, 8 and 64 dependencies on two groups. Its owner RPC expectations
+include setup, readbacks and warm calls. Compare the separate timed width
+samples and record faults or incomplete runs. Test ordinary CAS pressure
+separately to check for shared unary capacity contention.
+
 ## Concurrent batch publication
 
 Use the [pressure launcher](../native/service/examples/quorum-pressure/README.md)

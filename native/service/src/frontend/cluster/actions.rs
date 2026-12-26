@@ -37,6 +37,15 @@ impl Cluster {
         result: &ActionResult,
         publish: bool,
     ) -> Result<(i64, Closure, Option<Arc<ReplacementWrite>>), Status> {
+        self.verify_outputs_at(result, publish, None).await
+    }
+
+    async fn verify_outputs_at(
+        &self,
+        result: &ActionResult,
+        publish: bool,
+        action_epoch: Option<i64>,
+    ) -> Result<(i64, Closure, Option<Arc<ReplacementWrite>>), Status> {
         let profile = self.action_output_profile();
         if let Some(catalog) = self.catalog()
             && (catalog.large() != self.spool.is_some() || (catalog.large() && self.local_verify))
@@ -52,7 +61,7 @@ impl Cluster {
             }
             OutputProfile::Standard => None,
         };
-        let call = self.check_outputs(result, publish, profile, deadline);
+        let call = self.check_outputs(result, publish, profile, deadline, action_epoch);
         let Some(deadline) = deadline else {
             return call.await;
         };
@@ -99,6 +108,7 @@ impl Cluster {
         publish: bool,
         profile: OutputProfile,
         deadline: Option<Instant>,
+        action_epoch: Option<i64>,
     ) -> Result<(i64, Closure, Option<Arc<ReplacementWrite>>), Status> {
         let mut pending = Vec::new();
         let mut outputs = Closure::with_profile(result, profile)?;
@@ -122,6 +132,24 @@ impl Cluster {
             return Err(Status::aborted(
                 "receipt lifecycle changed during action admission",
             ));
+        }
+        if !publish
+            && profile == OutputProfile::Standard
+            && descriptors.is_empty()
+            && action_epoch == Some(revision)
+            && serial == 0
+            && !route.local_verify
+            && route.destination().is_none()
+            && route.replacement_group().is_none()
+            && let Some(catalog) = self.catalog()
+            && route
+                .verify_small_action_payloads(outputs.payloads())
+                .await?
+        {
+            // Withdrawal requires a new CONFIG revision. Fence it and any
+            // placement change after the last batch and fallback owner proof.
+            catalog.confirm_action_epoch(revision).await?;
+            return Ok((revision, outputs, None));
         }
         // Large two-copy CAS acknowledgements do not relax ActionCache
         // publication. Require actual reads from all pins, even when the
@@ -234,12 +262,8 @@ impl ActionCache for Cluster {
         scope(&r.instance_name, r.digest_function, 0)?;
         let (key, size) = action_key(r.action_digest.as_ref())?;
         let (bytes, action_epoch) = if let Some(catalog) = self.catalog() {
-            if catalog.large() {
-                let (bytes, revision) = catalog.action_at(key, size).await?;
-                (bytes, Some(revision))
-            } else {
-                (catalog.action(key, size).await?, None)
-            }
+            let (bytes, revision) = catalog.action_at(key, size).await?;
+            (bytes, Some(revision))
         } else {
             let bytes = self
                 .local_actions()?
@@ -256,8 +280,12 @@ impl ActionCache for Cluster {
             (bytes, None)
         };
         let stored = Stored::decode(&bytes)?;
-        let (revision, verified, _) = self.verify_outputs(&stored.result, false).await?;
-        if action_epoch.is_some_and(|epoch| epoch != revision) {
+        let (revision, verified, _) = self
+            .verify_outputs_at(&stored.result, false, action_epoch)
+            .await?;
+        if self.catalog().is_some_and(|catalog| catalog.large())
+            && action_epoch.is_some_and(|epoch| epoch != revision)
+        {
             return Err(Status::aborted("placement changed during action lookup"));
         }
         verified.check(stored.edges.as_deref())?;

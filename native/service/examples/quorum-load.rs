@@ -199,7 +199,12 @@ async fn main() -> ExitCode {
     async fn execute() -> Result<bool> {
         let args: Vec<_> = env::args().skip(1).take(receipts::MAX_ARGS + 1).collect();
         if args == ["--help"] {
-            println!("{USAGE}\n\n{}\n\n{}", receipts::USAGE, direct::USAGE);
+            println!(
+                "{USAGE}\n\n{}\n\n{}\n\n{}",
+                receipts::USAGE,
+                direct::USAGE,
+                rpc::action_hits::USAGE
+            );
             return Ok(true);
         }
         let report = tokio::time::timeout(RUN_LIMIT, async {
@@ -211,6 +216,7 @@ async fn main() -> ExitCode {
                     receipts::run(rest, receipts::Mode::Singletons).await
                 }
                 [mode, rest @ ..] if mode == "verify-restored-owner" => direct::run(rest).await,
+                [mode, rest @ ..] if mode == "action-hits" => rpc::action_hits::run(rest).await,
                 _ => run(Options::parse(&args)?).await,
             }
         })
