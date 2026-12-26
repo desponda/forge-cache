@@ -40,6 +40,23 @@ marker() {
         [[ $(cat -- "$1") == "$2" ]]
 }
 
+volume_refusal() {
+    printf 'forge-team-cache: %s\n' "$1" >&2
+    case $action in
+        owner|prepare-replacement)
+            printf 'Owner %s (%s) expects %q.\n' "$slot" "forge-team-owner@$slot.service" "$root/owner-$slot" >&2 ;;
+        voter)
+            printf 'Voter %s (%s) expects %q.\n' "$slot" "forge-team-voter@$slot.service" "$root/voter-$slot" >&2 ;;
+        pool)
+            printf 'Router pool (forge-team-pool.service) expects %q.\n' "$root/quorum.conf" >&2 ;;
+        *)
+            printf 'Team state for %s is %q.\n' "$action" "$root" >&2 ;;
+    esac
+    printf 'Inspect the expected mount with findmnt --mountpoint %q --submounts -o TARGET,SOURCE,FSTYPE,OPTIONS\n' "${root%/*}" >&2
+    printf 'Restore the original volume and matching markers. Recheck with %q %q %q volume-check\n' "$0" "$root" "$bin" >&2
+    exit 1
+}
+
 # Opt in from outside the data mount, so a missing mount cannot remove
 # the requirement along with its data. Never initialize either marker here.
 volume_guard() {
@@ -49,37 +66,37 @@ volume_guard() {
         [[ $action != volume-check && $action != prepare-replacement &&
             ! -e $parent/.forge-team-data-volume &&
             ! -L $parent/.forge-team-data-volume ]] ||
-            die 'installed data-volume requirement is missing'
+            volume_refusal 'installed data-volume requirement is missing'
         return
     fi
     private_file "$policy" && [[ $(stat -c '%a:%s' -- "$policy") == 600:37 ]] ||
-        die 'invalid installed data-volume requirement'
+        volume_refusal 'invalid installed data-volume requirement'
     id=$(cat -- "$policy")
     [[ $id =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] ||
-        die 'invalid installed data-volume identity'
-    [[ -n $leaf && $leaf != . && $leaf != .. ]] || die 'expected a named state root on the data volume'
+        volume_refusal 'invalid installed data-volume identity'
+    [[ -n $leaf && $leaf != . && $leaf != .. ]] || volume_refusal 'expected a named state root on the data volume'
     [[ $(realpath -e -- "$parent") == "$parent" ]] ||
-        die 'required data-volume mount path is missing or not canonical'
+        volume_refusal 'required data-volume mount path is missing or not canonical'
     # An exact mount-point lookup prevents falling back to an ancestor.
     # Additional mount IDs would let a role escape the enrolled mount.
     mounts=$(timeout -k 1s 3s findmnt --mountpoint "$parent" --submounts --noheadings --raw --output ID,OPTIONS) ||
-        die 'required data-volume mount is absent or cannot be verified'
+        volume_refusal 'required data-volume mount is absent or cannot be verified'
     read -r mount_id options <<< "$mounts"
     [[ $mounts != *$'\n'* && $mount_id =~ ^[1-9][0-9]*$ &&
         ,$options, == *,rw,* && ,$options, != *,ro,* ]] ||
-        die 'required data volume is read-only, has nested mounts, or has an invalid mount identity'
-    exec 7<"$parent" || die 'could not pin the required data volume'
+        volume_refusal 'required data volume is read-only, has nested mounts, or has an invalid mount identity'
+    exec 7<"$parent" || volume_refusal 'could not pin the required data volume'
     held=$(awk '$1 == "mnt_id:" { print $2 }' /proc/self/fdinfo/7) ||
-        die 'could not read the pinned data-volume mount identity'
+        volume_refusal 'could not read the pinned data-volume mount identity'
     device=$(stat -Lc %d -- /proc/self/fd/7) && outside=$(stat -c %d -- "$parent/..") &&
         policy_device=$(stat -c %d -- "$policy") ||
-        die 'could not determine the data-volume filesystem device'
+        volume_refusal 'could not determine the data-volume filesystem device'
     [[ $held == "$mount_id" && /proc/self/fd/7 -ef $parent && $device != "$outside" ]] ||
-        die 'required data-volume mount changed or shares its parent filesystem'
-    [[ $device != "$policy_device" ]] || die 'installed data-volume requirement must be outside the data filesystem'
+        volume_refusal 'required data-volume mount changed or shares its parent filesystem'
+    [[ $device != "$policy_device" ]] || volume_refusal 'installed data-volume requirement must be outside the data filesystem'
     marker /proc/self/fd/7/.forge-team-data-volume "$id" &&
         [[ $(stat -c %a -- /proc/self/fd/7/.forge-team-data-volume) == 600 ]] ||
-        die 'required data-volume marker is missing or different'
+        volume_refusal 'required data-volume marker is missing or different'
     case $action in
         # Pool scratch already pins its directory by inode and needs a
         # canonical path without procfs symlinks.

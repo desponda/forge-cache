@@ -678,6 +678,13 @@ for action in 'volume-check' bootstrap 'owner 2' 'voter 1' prepare-extra pool su
     refuses 'required data-volume mount is absent or cannot be verified' "${args[@]}"
     [[ ! -e $root ]]
 done
+refuses 'required data-volume mount is absent or cannot be verified' owner 2
+printf -v owner_path '%q' "$root/owner-2"
+printf -v mount_path '%q' "${root%/*}"
+printf -v recheck '%q %q %q volume-check' "$kit" "$root" "$bin"
+grep -Fxq "Owner 2 (forge-team-owner@2.service) expects $owner_path." "$tmp/err"
+grep -Fq "findmnt --mountpoint $mount_path --submounts" "$tmp/err"
+grep -Fq "Recheck with $recheck" "$tmp/err"
 cmp "$policy" "${root%/*}/.forge-team-data-volume"
 rm "$policy"
 refuses 'installed data-volume requirement is missing' bootstrap

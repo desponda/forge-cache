@@ -68,6 +68,9 @@ unit_names=("$backend" "$extra" "$pool" "${backend_roles[@]}" forge-team-owner@{
 need() { command -v "$1" >/dev/null || die "$1 is required"; }
 control() { timeout --kill-after=2s 75s systemctl --user "$@"; }
 run_kit() { "$kit" "$root" "$bin" "$@"; }
+volume_configured() {
+    [[ -e $storage_policy || -L $storage_policy || -e $volume_marker || -L $volume_marker ]]
+}
 check_volume() {
     "$source_kit/forge-team-cache" "$root" "$bin" volume-check ||
         die 'required data volume is unavailable; preserve the installation'
@@ -119,11 +122,20 @@ check_unit_paths() {
     done
 }
 
+refuse_missing_state() {
+    # When status cannot reach its usual kit observer, use the same
+    # mount guard to distinguish a missing mount from incomplete state.
+    if [[ $action == status || $action == summary ]] && volume_configured; then
+        check_volume
+    fi
+    die "$1"
+}
+
 check_state() {
     [[ -d $root && ! -L $root && -O $root && $(stat -c %a -- "$root") == 700 ]] &&
         [[ -f $root/bootstrap.complete && ! -L $root/bootstrap.complete && -O $root/bootstrap.complete ]] &&
         [[ -s $root/quorum.conf && -f $root/quorum.conf && ! -L $root/quorum.conf && -O $root/quorum.conf ]] ||
-        die 'team state is missing or incomplete; preserve it and see docs/TEAM_CACHE.md'
+        refuse_missing_state 'team state is missing or incomplete; preserve it and see docs/TEAM_CACHE.md'
     if printf '%s\n' forge-team-cache-v1 | cmp -s -- "$root/bootstrap.complete" -; then
         profile=standard
     elif printf '%s\n' forge-team-cache-large-v1 | cmp -s -- "$root/bootstrap.complete" -; then
@@ -263,7 +275,7 @@ fresh_exit() {
 if [[ $action != start ]]; then
     check_kit_files
     check_unit_paths installed
-    [[ -d $state_parent ]] || die 'no team installation to control'
+    [[ -d $state_parent ]] || refuse_missing_state 'no team installation to control'
     exec 9<"$state_parent"
     flock -n 9 || die 'another team-cache command is running'
     if [[ $action == stop ]]; then
@@ -314,7 +326,7 @@ host=$(printf '%s\n' "$toolchain" | sed -n 's/^host: //p')
     die 'Rust must target the local Linux host'
 
 volume_required=0
-if [[ -e $storage_policy || -L $storage_policy || -e $volume_marker || -L $volume_marker ]]; then
+if volume_configured; then
     volume_required=1
     check_volume
 elif [[ ! -d $state_parent ]]; then

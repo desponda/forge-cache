@@ -547,6 +547,22 @@ succeeds stop
 stopped
 cmp "$fixture/config.original" "$state/quorum.conf"
 
+case_setup status-mount-missing
+enroll_volume
+succeeds start
+succeeds stop
+stopped
+mv "${state%/*}" "$fixture/original-state-parent"
+mode mount-unavailable
+for observation in status summary; do
+    : >"$fixture/events"
+    refuses 'stub data-volume verification failed' "$observation"
+    grep -qx 'kit:volume-check' "$fixture/events" || fail 'observation did not diagnose the mount'
+    if grep -Eq '^kit:(check|summary)$' "$fixture/events"; then fail 'observation invoked the quorum'; fi
+    no_install_work
+    [ ! -e "${state%/*}" ] || fail 'observation re-created the missing mountpoint'
+done
+
 case_setup mount-bootstrap-interrupted
 enroll_volume
 mode bootstrap-fails

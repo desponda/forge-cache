@@ -183,8 +183,10 @@ matching volume marker. Owner and voter paths use the pinned mount
 descriptor, and strict reopen still requires their existing files. The
 catalog continues to enforce the original owner and voter identities.
 Both `./team-cache status` and `./team-cache summary` refuse observations
-when the enrolled mount cannot be verified. Use `./team-cache stop`
-during a marker failure. The [guarded standard owner
+when the enrolled mount cannot be verified. The refusal names the
+expected path and prints a read-only mount inspection command and a
+`volume-check` command to use after restoring the original volume.
+Use `./team-cache stop` during a marker failure. The [guarded standard owner
 replacement](QUORUM_REPLACE.md#provision-and-start-the-new-owner) can
 prepare a fresh slot on the intact enrolled filesystem. For a large team,
 follow [installed large owner replacement](#replace-a-lost-installed-large-owner).

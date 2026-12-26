@@ -151,6 +151,14 @@ inventory() {
             "$run/$phase.$kind" >"$run/$phase.$kind.rows"
     done
 }
+team_invocations() {
+    local service id
+    for service in "$pool" forge-team-voter@{1,2,3}.service forge-team-owner@{1,2,3}.service; do
+        id=$(control show "$service" -p InvocationID --value)
+        [[ $id =~ ^[0-9a-f]{32}$ && $id =~ [1-9a-f] ]] || die "missing invocation for $service"
+        printf '%s\n' "$id"
+    done
+}
 
 started=1
 timeout -k 2s 145s "$entry" start >"$run/restart.out" 2>"$run/restart.err"
@@ -242,6 +250,7 @@ inventory after
 cmp "$run/before.receipts.rows" "$run/after.receipts.rows"
 cmp "$run/before.actions.rows" "$run/after.actions.rows"
 [[ $(control show "$pool" -p InvocationID --value) == "$pool_id" ]]
+team_invocations >"$run/before-cold-restart.invocations"
 
 # A fresh ingress with RAM disabled has never read the original data.
 # With both surviving owners offline, the new pinned owner must serve it.
@@ -261,7 +270,34 @@ stop_owner 3
 hit rebuilt "$other_port"
 owner_stopped 1
 owner_stopped 3
+
+# Reopen all persisted roles through the source installer. Require a clean
+# listener gap, new systemd invocations, and the same committed catalog cut.
+kill -TERM "$router_pid"
+wait "$router_pid" || :
+router_pid=
+timeout -k 2s 145s "$entry" stop >"$run/cold-restart.stop" 2>"$run/cold-restart.stop.err"
+for stopped_port in 19000 "$other_port" {19101..19103} {2379..2384}; do
+    sockets=$(listener "$stopped_port")
+    [[ -z $sockets ]] || die "listener $stopped_port survived the full stop"
+done
+timeout -k 2s 145s "$entry" start >"$run/cold-restart.start" 2>"$run/cold-restart.start.err"
+grep -Fxq grpc://127.0.0.1:19000 "$run/cold-restart.start"
+team_invocations >"$run/cold-restart.invocations"
+paste "$run/before-cold-restart.invocations" "$run/cold-restart.invocations" |
+    awk 'NF != 2 || $1 == $2 {exit 1} END {if (NR != 7) exit 1}' || die 'expected seven fresh invocations'
+[[ $(stat -c '%d:%i' -- "$store") == "$candidate_id" ]] || die 'cold restart changed the replacement directory'
+capacity_ok cold-restart "$new_pin"
+grep -oE '"expected_member":"[0-9a-f]{64}"' "$run/cold-restart.capacity" >"$run/cold-restart.pins"
+cmp "$run/expected.pins" "$run/cold-restart.pins"
+hit cold-restart 19000
+quorum 25 quorum-status >"$run/cold-restart.status"
+cmp "$run/reopened.status" "$run/cold-restart.status"
+inventory cold-restart
+cmp "$run/after.receipts.rows" "$run/cold-restart.receipts.rows"
+cmp "$run/after.actions.rows" "$run/cold-restart.actions.rows"
 sha256sum -c "$seed/bootstrap.sha256"
 sha256sum -c "$run/original.sha256"
 [[ $(stat -c '%d:%i' -- "$backup/original") == "$owner_id" ]]
+printf '%s\n' 'Installed large replacement passed full cold restart and installed-endpoint Bazel replay.'
 printf '%s\n' 'Installed large replacement passed old-pin rollback and new-pin-only Bazel replay.'
