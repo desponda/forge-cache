@@ -207,7 +207,13 @@ impl State {
 
     fn range(&self, request: &Range, cut: i64) -> Read {
         let is_range = !request.end.is_empty();
-        assert_eq!(request.order, if is_range { 1 } else { 0 });
+        // A historical inventory page must apply LIMIT in natural key
+        // order. An explicit sort would materialize the remaining suffix.
+        assert_eq!(request.order, 0);
+        if is_range {
+            assert!(request.revision > 0);
+            assert!((1..=64).contains(&request.limit));
+        }
         let all: Vec<_> = self
             .rows
             .keys()
