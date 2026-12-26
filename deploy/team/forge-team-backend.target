@@ -1,0 +1,4 @@
+[Unit]
+Description=Forge team cache local votes and storage
+Wants=forge-team-voter@1.service forge-team-voter@2.service forge-team-voter@3.service
+Wants=forge-team-owner@1.service forge-team-owner@2.service forge-team-owner@3.service

@@ -1,0 +1,19 @@
+[Unit]
+Description=Forge team cache etcd voter %i
+PartOf=forge-team-backend.target
+StartLimitIntervalSec=60s
+StartLimitBurst=8
+
+[Service]
+Type=exec
+ExecStart=%h/.local/libexec/forge-team-cache %h/.local/state/forge-team-cache %h/.local/bin voter %i
+UnsetEnvironment=BASH_ENV ENV
+UMask=0077
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=20s
+MemoryHigh=512M
+MemoryMax=768M
+TasksMax=128
+LimitNOFILE=4096
+NoNewPrivileges=yes
