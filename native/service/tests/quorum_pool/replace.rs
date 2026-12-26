@@ -80,9 +80,11 @@ fn status(config: &Path) -> Value {
         .expect("single quorum status JSON object")
 }
 
-fn check_status(report: &Value, groups: [[u16; 3]; 2], state: &str, generation: u64, repairs: u64) {
+fn check_status(report: &Value, groups: &[[u16; 3]], state: &str, generation: u64, repairs: u64) {
     assert_eq!(report["groups"], json!(groups), "{report}");
     assert_eq!(report["state"], state, "{report}");
+    let slot = (state == "rebuilding").then(|| json!(0));
+    assert_eq!(report.get("rebuilding_slot"), slot.as_ref(), "{report}");
     assert_eq!(report["generation"], generation, "{report}");
     assert_eq!(report["acks"], 2, "{report}");
     assert_eq!(report["repairs"], repairs, "{report}");
@@ -249,8 +251,12 @@ async fn exercise() -> Result<()> {
     let owed = Blob::new(b"degraded-ticket-2".to_vec());
     let unaffected = Blob::new(b"unaffected-seed-0".to_vec());
     let foreground = Blob::new(b"unaffected-new-write-0".to_vec());
+    // This single byte fits the limited candidate. Its bucket starts in the
+    // affected group and moves to the third group on the next equal append.
+    let moving = Blob::new(b"a".to_vec());
     let prior_action = Action::new(b"pre-loss action", &affected);
     let next_action = Action::new(b"during-rebuild action", &foreground);
+    let moving_action = Action::new(b"action for the moving byte", &moving);
     a.put(&[&affected, &unaffected]).await?;
     prior_action.put(&a).await?;
     copies(&catalog.owners, &[&affected], &[&unaffected]).await?;
@@ -266,7 +272,7 @@ async fn exercise() -> Result<()> {
             .await?;
     }
     let before = status(config);
-    check_status(&before, groups, "active", 2, 1);
+    check_status(&before, &groups, "active", 2, 1);
     assert_eq!(before["objects"], 3);
     assert_eq!(before["actions"], 1);
 
@@ -293,7 +299,7 @@ async fn exercise() -> Result<()> {
 
     run(&mut replace(config, 2, port, old, &new), false);
     let pending = status(config);
-    check_status(&pending, groups, "rebuilding", 3, 1);
+    check_status(&pending, &groups, "rebuilding", 3, 1);
     assert!(revision(&pending) > revision(&before));
     assert_eq!(pending["objects"], 3);
     assert_eq!(pending["actions"], 1);
@@ -317,11 +323,33 @@ async fn exercise() -> Result<()> {
     next_action.put(&b).await?;
     a.verify(&[&foreground], &[]).await?;
     next_action.verify(&a).await?;
+
+    // The worker has stopped with a durable marker. A successful RPC alone
+    // could be a two-copy acknowledgement from the survivors, so require the
+    // fresh payload on the limited candidate and independently on both survivors.
+    assert_eq!(pin(&candidate, Some(&new)).await?, new);
+    Client::connect(&candidate)
+        .await?
+        .verify(&[], &[&moving])
+        .await?;
+    write(&b, &moving).await?;
+    moving_action.put(&b).await?;
+    moving_action.verify(&a).await?;
+    Client::connect(&candidate)
+        .await?
+        .verify(&[&moving], &[&affected, &owed])
+        .await?;
+    for survivor in &catalog.owners[1..3] {
+        Client::connect(survivor)
+            .await?
+            .verify(&[&moving], &[])
+            .await?;
+    }
     let after_foreground = status(config);
-    check_status(&after_foreground, groups, "rebuilding", 3, 1);
+    check_status(&after_foreground, &groups, "rebuilding", 3, 1);
     assert_eq!(revision(&after_foreground), revision(&pending));
-    assert_eq!(after_foreground["objects"], 4);
-    assert_eq!(after_foreground["actions"], 2);
+    assert_eq!(after_foreground["objects"], 5);
+    assert_eq!(after_foreground["actions"], 3);
     run(&mut replace(config, 2, port, old, &new), false);
     assert_eq!(
         status(config),
@@ -342,14 +370,14 @@ async fn exercise() -> Result<()> {
     assert_eq!(wrong.code(), Code::Unavailable);
     Client::connect(&stale)
         .await?
-        .verify(&[&affected], &[&owed])
+        .verify(&[&affected], &[&owed, &moving])
         .await?;
     run(
         &mut rebuild(config, 3, port, &new, worker(&after_foreground)),
         false,
     );
     let after_stale = status(config);
-    check_status(&after_stale, groups, "rebuilding", 3, 1);
+    check_status(&after_stale, &groups, "rebuilding", 3, 1);
     assert_eq!(revision(&after_stale), revision(&pending));
     stop(&mut stale);
 
@@ -364,14 +392,14 @@ async fn exercise() -> Result<()> {
     );
     run(&mut rebuild(config, 3, port, &new, resume), true);
     let rebuilt = status(config);
-    check_status(&rebuilt, groups, "active", 3, 1);
+    check_status(&rebuilt, &groups, "active", 3, 1);
     assert_eq!(worker(&rebuilt), 0);
     assert!(revision(&rebuilt) > revision(&pending));
-    assert_eq!(rebuilt["objects"], 4);
-    assert_eq!(rebuilt["actions"], 2);
+    assert_eq!(rebuilt["objects"], 5);
+    assert_eq!(rebuilt["actions"], 3);
     copies(
         &catalog.owners,
-        &[&affected, &owed],
+        &[&affected, &owed, &moving],
         &[&unaffected, &foreground],
     )
     .await?;
@@ -391,25 +419,69 @@ async fn exercise() -> Result<()> {
     }
     copies(
         &catalog.owners,
-        &[&affected, &owed],
+        &[&affected, &owed, &moving],
         &[&unaffected, &foreground],
     )
     .await?;
     let mut cold = router(&root, config);
     let reader = Client::connect(&cold).await?;
     reader
-        .verify(&[&affected, &owed, &unaffected, &foreground], &[])
+        .verify(&[&affected, &owed, &unaffected, &foreground, &moving], &[])
         .await?;
     prior_action.verify(&reader).await?;
     next_action.verify(&reader).await?;
+    moving_action.verify(&reader).await?;
     let repaired = super::until(START, "pre-loss ticket verified on current pins", || {
         let report = status(config);
         (report["repairs"] == 0).then_some(report)
     })
     .await;
-    check_status(&repaired, groups, "active", 3, 0);
-    assert_eq!(repaired["objects"], 4);
-    assert_eq!(repaired["actions"], 2);
+    check_status(&repaired, &groups, "active", 3, 0);
+    assert_eq!(repaired["objects"], 5);
+    assert_eq!(repaired["actions"], 3);
+    assert_eq!(fs::read(config)?, bootstrap);
+
+    // Now append a third triple. Check the replacement pin survived the new
+    // CONFIG revision and that the new group got exactly the moved object.
+    for slot in 6..9 {
+        let dir = root.store(&format!("owner-{slot}"))?;
+        catalog.owners.push(root.start(root.owner(&dir, 0), START)?);
+    }
+    let extra = std::array::from_fn(|slot| catalog.owners[6 + slot].ready.address.port());
+    run(
+        command("quorum-grow", config).args(["3", "1", &triple(extra)]),
+        true,
+    );
+    let appended = status(config);
+    check_status(&appended, &[groups[0], groups[1], extra], "active", 4, 0);
+    assert!(revision(&appended) > revision(&repaired));
+    assert_eq!(worker(&appended), 0);
+    assert_eq!(appended["objects"], 5);
+    assert_eq!(appended["actions"], 3);
+    // These owners leave capacity sampling disabled. The incomplete
+    // report still identifies the expected member at this catalog revision.
+    let capacity: Value =
+        serde_json::from_slice(&run(&mut command("quorum-capacity", config), false).stdout)?;
+    assert_eq!(capacity["complete"], false, "{capacity}");
+    assert_eq!(capacity["generation"], 4, "{capacity}");
+    assert_eq!(revision(&capacity), revision(&appended));
+    let replacement = &capacity["groups"][0]["owners"][0];
+    assert_eq!(replacement["port"], port);
+    assert_eq!(replacement["status"], "unsupported");
+    assert_eq!(replacement["expected_member"], pins[0]);
+    assert_eq!(pin(&catalog.owners[0], Some(&pins[0])).await?, pins[0]);
+    for owner in &catalog.owners[6..] {
+        Client::connect(owner)
+            .await?
+            .verify(&[&moving], &[&affected, &owed, &unaffected, &foreground])
+            .await?;
+    }
+    reader
+        .verify(&[&affected, &owed, &unaffected, &foreground, &moving], &[])
+        .await?;
+    prior_action.verify(&reader).await?;
+    next_action.verify(&reader).await?;
+    moving_action.verify(&reader).await?;
     assert_eq!(fs::read(config)?, bootstrap);
     drop(reader);
     stop(&mut cold);
