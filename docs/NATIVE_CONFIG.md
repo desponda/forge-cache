@@ -24,6 +24,13 @@ This reference covers environment variables read by the native Rust service and 
   line, `127.0.0.1:<bound-port>`, with no HTTP listener. That line confirms
   router startup. Owner identities are checked on routed requests, so startup
   alone does not establish that the owner triple is available.
+- [`quorum-pool CONFIG PORT`](QUORUM_POOL.md) starts two Linux quorum routers
+  on one IPv4 loopback listener. Use the original two-copy bootstrap file,
+  explicit `FORGE_MIRROR_ACKS=2` and a nonzero port distinct from all owner and
+  voter ports. The supervisor prints a single gRPC address after both
+  workers are ready. A surviving worker accepts new connections on that
+  address during replacement. RPCs on a failed worker can fail, and the
+  supervisor never replays writes.
 
 `CONFIG` names a regular file in an existing directory. Initialization
 commits or verifies the catalog configuration before creating and syncing
@@ -72,14 +79,22 @@ bytes in total. Keep owner strict-reopen settings in the owner environment.
 `ACTION_DIR` layout. Keep these formats separate. See
 [shared metadata](QUORUM.md) for the visibility contract and fault drills.
 
-Among quorum commands, only the serving `quorum-router` accepts
-`FORGE_INVENTORY_PORT`. Unset it for init, status, prepare, grow, resume
-and abort, even when the intended value is `0`. The router accepts
+Among quorum commands, the serving `quorum-router` and `quorum-pool` accept
+`FORGE_INVENTORY_PORT`. Unset it for non-serving commands, even when the
+intended value is `0`. A standalone router accepts
 ports `0`–`65535` and binds only IPv4 loopback. Use a port distinct from
 the gRPC listener, voter endpoints and committed or pending owner ports.
 The default starts no metrics listener. When set, the startup line
 appends `inventory=127.0.0.1:PORT` and enables
 [`GET /metrics`](QUORUM.md#loopback-router-metrics).
+
+The pool accepts `FORGE_INVENTORY_PORT=0` for independent ephemeral loopback
+metrics listeners, reported on stderr at each worker's readiness. Its RAM
+settings (`FORGE_FRONTEND_RAM_BYTES`, `FORGE_FRONTEND_RAM_ADMISSION` and
+`FORGE_FRONTEND_RAM_COALESCE`) apply per worker. Budget twice the configured
+cache capacity across the pool, plus both workers' transport and metadata
+costs. The pool refuses any other `FORGE_*` setting, including
+`FORGE_LOCAL_VERIFY=0` and owner-only settings.
 
 ### Quorum two-copy repair
 
@@ -199,7 +214,7 @@ for mount, identity and data checks.
 
 | Variable | Default | Accepted values | Scope and restrictions |
 | --- | --- | --- | --- |
-| `FORGE_INVENTORY_PORT` | Unset (listener disabled) | Port `0`–`65535`. `0` asks the OS for a port. | Storage owner, local cluster router or serving quorum router. Binds loopback HTTP. Owners expose dashboard and inventory APIs. Routers expose mirror counters at `/metrics`. Local authorities can also opt into the router dashboard. Frontends and non-serving quorum commands reject it. |
+| `FORGE_INVENTORY_PORT` | Unset (listener disabled) | Port `0`–`65535`. `0` asks the OS for a port. | Storage owner, local cluster router or serving quorum router. A pool accepts only port `0`, independently for each worker. Binds loopback HTTP. Owners expose dashboard and inventory APIs. Routers expose mirror counters at `/metrics`. Local authorities can also opt into the router dashboard. Frontends and non-serving quorum commands reject it. |
 | `FORGE_TRACK_OWNERS` | `0` | `0` or `1` | Standard owner only. `1` requires `FORGE_INVENTORY_PORT` and enables the full startup ownership audit. Frontend and cluster router reject it. |
 | `FORGE_CHUNK_MAPPING` | Unset (`0`) | `0` or `1` | Dedicated [direct mapping owner](CHUNK_MAPPING.md) only. `1` enables REAPI 2.13 `GetChunkMapping` and `RegisterChunkMapping`. Use a fresh mapping volume and retain this flag on strict reopen and [offline maintenance](CHUNK_MAPPING.md#recover-space-after-an-interrupted-upload). Disable directory outputs, retention, tracking, large blobs, prefill and local replica verification. Mapping owners cannot enroll in a cluster. |
 | `FORGE_LARGE_BLOBS` | Unset (`0`) | `0` or `1` | Dedicated Linux owner serving direct clients or a [large-object authority](LARGE_ROUTER.md). `1` selects the [128 MiB ByteStream profile](LARGE_OBJECTS.md) and `index.large.v1.redb`. Requires retention, owner tracking, prefill source and local replica verification off. Guest owners reject enablement. Frontends, cluster routers and edges reject the variable whenever present. |
@@ -450,7 +465,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
 
 ```json native-config-inventory
 {
-  "usageCommands": ["local-cluster", "quorum-init", "quorum-router", "quorum-status", "quorum-health", "quorum-capacity", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "prepare-member", "replacement-preflight", "replace-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
+  "usageCommands": ["local-cluster", "quorum-init", "quorum-router", "quorum-pool CONFIG PORT", "quorum-status", "quorum-health", "quorum-capacity", "quorum-prepare", "quorum-grow", "quorum-abort", "quorum-resume", "cluster ACTION_DIR PORT P1,P2,P3", "cluster-edge", "cluster-live-edge", "cluster-current", "cluster-capacity", "grow-live", "prepare-member", "replacement-preflight", "replace-live", "repair-status", "estimate-growth", "reconcile", "reclaim-batch", "enroll", "rebuild"],
   "variables": [
     { "name": "FORGE_MAX_BYTES", "role": "owner and cluster router local stores", "default": "1073741824 bytes", "accepted": "unsigned byte count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
     { "name": "FORGE_MAX_OBJECTS", "role": "owner and cluster router local stores", "default": "65536", "accepted": "unsigned count", "restrictions": "frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
@@ -458,7 +473,7 @@ The JSON list below is the checker's inventory. Keep each entry's role, default,
     { "name": "FORGE_MIN_FREE_BYTES", "role": "storage owner", "default": "0 bytes (disabled)", "accepted": "unsigned byte count", "restrictions": "frontend and cluster router reject it; sampled free bytes must cover the floor and estimated write; large scratch admission includes outstanding unwritten reservations", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
     { "name": "FORGE_DIRECTORY_OUTPUTS", "role": "owner or action authority", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "Upgrade all participants before enabling new directory publications. Old binaries cannot open upgraded action stores.", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_DIRECTORY_OUTPUTS must be 0 or 1" }] },
     { "name": "FORGE_REQUIRE_EXISTING_STORE", "role": "serving owner and cluster authority", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "1 requires the regular file pair for the selected profile, a persisted member identity on a non-retaining owner, and a matching membership receipt on an authority; frontend rejects it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }] },
-    { "name": "FORGE_INVENTORY_PORT", "role": "storage owner, local cluster router or serving quorum router", "default": "unset", "accepted": "port 0-65535", "restrictions": "loopback listener; routers expose mirror metrics; frontend and non-serving quorum commands reject it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster/catalog.rs", "text": "requires a serving quorum router" }] },
+    { "name": "FORGE_INVENTORY_PORT", "role": "storage owner, local cluster router or serving quorum router", "default": "unset", "accepted": "port 0-65535", "restrictions": "loopback listener; pool accepts only 0, independently per worker; routers expose mirror metrics; frontend and non-serving quorum commands reject it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster/catalog.rs", "text": "requires a serving quorum router" }] },
     { "name": "FORGE_CLUSTER_DASHBOARD", "role": "local cluster authority", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "1 requires cluster, cluster-current or local-cluster and a valid FORGE_INVENTORY_PORT; loopback read-only views", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_CLUSTER_DASHBOARD must be 0 or 1" }, { "file": "native/service/src/main.rs", "text": "FORGE_CLUSTER_DASHBOARD=1 requires cluster or cluster-current" }, { "file": "native/service/src/main.rs", "text": "FORGE_CLUSTER_DASHBOARD=1 requires FORGE_INVENTORY_PORT" }] },
     { "name": "FORGE_TRACK_OWNERS", "role": "standard storage owner", "default": "0", "accepted": "0 or 1", "restrictions": "1 requires FORGE_INVENTORY_PORT; frontend and router reject it", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }] },
     { "name": "FORGE_CHUNK_MAPPING", "role": "dedicated direct standard owner", "default": "unset (0)", "accepted": "0 or 1", "restrictions": "1 selects a dedicated direct REAPI 2.13 mapping volume with GetChunkMapping and RegisterChunkMapping. Keep it enabled on strict reopen and offline maintenance. It rejects enabled directory outputs, retention, ownership tracking, large blobs, prefill source, local verification, guest mode and replacement mode. Frontend, cluster router and edge reject the variable.", "source": "native/service/src/main.rs", "rejections": [{ "file": "native/service/src/main.rs", "text": "FORGE_CHUNK_MAPPING requires a dedicated standard owner" }, { "file": "native/service/src/frontend.rs", "text": "applies only to storage" }, { "file": "native/service/src/frontend/cluster.rs", "text": "is unsupported on cluster routers" }, { "file": "native/service/src/frontend/cluster/catalog.rs", "text": "is unsupported on quorum routers" }] },

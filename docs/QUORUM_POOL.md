@@ -19,8 +19,15 @@ compares them with the supervisor's startup pin, then validates the catalog
 and loads its current route before serving.
 
 ```sh
+FORGE=native/service/target/release/forge-service
 FORGE_MIRROR_ACKS=2 FORGE_FRONTEND_RAM_BYTES=67108864 \
   "$FORGE" quorum-pool "$CONFIG" 19000
+```
+
+Check catalog status from a separate shell while the pool runs.
+
+```sh
+FORGE=native/service/target/release/forge-service
 FORGE_MIRROR_ACKS=2 "$FORGE" quorum-status "$CONFIG"
 ```
 
@@ -38,7 +45,10 @@ stderr readiness line. The address may change on restart, and counters
 start at zero.
 Leave the setting unset to disable metrics. A fixed inventory port and
 other `FORGE_*` settings outside the pool's acknowledgement, RAM and
-inventory options fail startup. Scope these settings to the pool process.
+inventory options fail startup, even when set to an empty or disabled value.
+Scope these settings to the pool process. See the
+[operator command inventory](MAINTENANCE_COMMANDS.md) and
+[native settings](NATIVE_CONFIG.md#quorum-lab).
 
 ## Verify and stop
 
