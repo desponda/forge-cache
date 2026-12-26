@@ -219,9 +219,11 @@ fn trial(root: &Path, service: &Path, bazel: &Path, jobs: u8, fleet: &mut Fleet<
     build(&replay, fleet, "edited-warm", &[])?;
     let pending = repair_count(fleet, 1, 2)?;
     if pending < 2 {
-        return Err("expected repair records for both changed outputs".into());
+        return Err(format!(
+            "expected at least two pending repairs across the cluster, observed {pending}"
+        ));
     }
-    println!("  {pending} pending repairs on shard 0. Replacing the missing volume.");
+    println!("  Cluster-wide repair backlog: {pending}. Replacing the missing volume.");
     replace(root, fleet, &canary, first[0], &mut original)?;
     health(fleet, ACTIONS, [first, second], 2, &[])?;
     outputs.replaced(&original, &other)?;
